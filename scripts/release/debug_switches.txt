@@ -92,6 +92,7 @@ openInboxSources
 openIslandDiagnostics
 openIslandSettings
 openKnowledgeSelection
+openLabsSettings
 openLauncherDetails
 openLauncherEditor
 openLauncherPage
@@ -297,6 +298,7 @@ showFreezeProbe
 showFromSeq
 showFullOutput
 showGitReload
+showGroupAccess
 showHandOffNewAgent
 showHealthActivityExample
 showHealthHomeTrendsExample

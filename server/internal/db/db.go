@@ -47,8 +47,10 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
-	pool *pgxpool.Pool
-	sets Sets
+	pool          *guardedPool // the pools and their guards (guardedpool.go)
+	sets          Sets
+	todoStateOnce sync.Once
+	todoState     TodoStateMachine
 	// olderHub: the hub's database is shared with the default manager's settings table, which a hub build from before
 	// hub_settings reads (followOlderHub): the hub's keys are kept there too.
 	olderHub  atomic.Bool
@@ -67,6 +69,12 @@ func (d *DB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
 // Transaction runs fn in one transaction on the existing pool.
 func (d *DB) Transaction(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, d.pool, fn)
+}
+
+// TransactionContext is Transaction whose fn gets the transaction's ctx: a query through d on it (rather than on tx)
+// asks the pool for a second connection, which the pool guard counts as a re-entrant acquire (guardedpool.go).
+func (d *DB) TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	return d.pool.txFunc(ctx, pgx.TxOptions{}, fn)
 }
 
 // ReadSnapshot runs related reads against the same committed state.
@@ -110,17 +118,20 @@ func (p *pidSet) list() []int32 {
 
 // Open connects and applies the pending migrations of sets. It retries for a while so the hub can start alongside
 // the container.
-func Open(ctx context.Context, url string, sets Sets) (*DB, error) {
+//
+// opts size and name its pools (WithMaxConns, WithPoolRole, WithRolePool: a manager's bulkheads) and tune their guards;
+// without any it is one pool of 8 connections named for sets, as before.
+func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
 	if sets == 0 || sets&^AllSets != 0 {
 		return nil, fmt.Errorf("db.Open: bad migration sets %d", sets)
 	}
-	pids := &pidSet{}
-	pool, err := connectTracked(ctx, url, appName(sets), pids)
+	d, err := attach(ctx, url, sets, opts)
 	if err != nil {
 		return nil, err
 	}
-	d := &DB{pool: pool, sets: sets, pids: pids}
-	if err := d.migrate(ctx); err != nil {
+	pool := d.pool
+	// Migrations queue on the advisory lock behind another process's on purpose: their acquire is not bounded.
+	if err := d.migrate(WithAcquireWait(ctx, 0)); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -135,9 +146,15 @@ func Open(ctx context.Context, url string, sets Sets) (*DB, error) {
 
 // Attach connects the way Open does for sets, migrating nothing and taking up nothing (a tool that looks at a database
 // another build owns: assistant drop-shared-tables).
-func Attach(ctx context.Context, url string, sets Sets) (*DB, error) {
+func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
+	return attach(ctx, url, sets, opts)
+}
+
+func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {
+	cfg := newOpenConfig(opts)
 	pids := &pidSet{}
-	pool, err := connectTracked(ctx, url, appName(sets), pids)
+	cfg.pids = pids
+	pool, err := openPools(ctx, url, appName(sets), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +176,47 @@ func Check(ctx context.Context, url string) error {
 // process that must tell its own sessions from another writer's (the hub,
 // quiescing its own writers for a snapshot) passes them as the ones to ignore.
 func (d *DB) BackendPIDs() []int32 { return d.pids.list() }
+
+// dialDedicatedConn opens a standalone non-pooled connection using the primary pool's
+// connection config, registering its backend PID with d.pids until closeFn runs.
+// Session-level advisory locks (LockKeyRotation, LockManagerMove) use this instead of
+// borrowing a pooled slot (#18578).
+func (d *DB) dialDedicatedConn(ctx context.Context, purpose string) (*pgx.Conn, func(), error) {
+	cfg := d.pool.primary.p.Config().ConnConfig.Copy()
+	cfg.Tracer = nil
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = map[string]string{}
+	}
+	delete(cfg.RuntimeParams, "idle_in_transaction_session_timeout")
+	delete(cfg.RuntimeParams, "lock_timeout")
+	if base := cfg.RuntimeParams["application_name"]; base != "" && purpose != "" {
+		cfg.RuntimeParams["application_name"] = base + ":" + purpose
+	} else if base == "" {
+		name := appName(d.sets)
+		if purpose != "" {
+			name += ":" + purpose
+		}
+		cfg.RuntimeParams["application_name"] = name
+	}
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	pid := c.PgConn().PID()
+	if d.pids != nil {
+		d.pids.add(pid)
+	}
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			if d.pids != nil {
+				d.pids.remove(pid)
+			}
+			_ = c.Close(context.Background())
+		})
+	}
+	return c, closeFn, nil
+}
 
 // appName is the application_name a part's connections give Postgres, so a part can tell the other's connections
 // (and ones of a build from before, which give none) on a database they share (managerdb.go).
@@ -184,6 +242,13 @@ func connect(ctx context.Context, url, app string) (*pgxpool.Pool, error) {
 
 // connectTracked is connect, keeping the server process id of each connection in pids while it is open (nil: none).
 func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpool.Pool, error) {
+	return connectPool(ctx, url, app, PoolPrimary, 8, pids, nil, nil)
+}
+
+// connectPool connects one pool of maxConns connections named app with role's suffix (an application_name the
+// database_url sets keeps its own name and gets the suffix too, so a manager's stays prefixed by AppManager where it
+// was). rp, when not nil, is the guarded pool it becomes: its holders are forgotten as connections go back.
+func connectPool(ctx context.Context, url, app string, role PoolRole, maxConns int32, pids *pidSet, rp *rolePool, openCfg *openConfig) (*pgxpool.Pool, error) {
 	if url == "" {
 		return nil, errors.New("hub 的数据库还没装好。运行 personad hub setup，它会帮你建好。")
 	}
@@ -191,19 +256,37 @@ func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpoo
 	if err != nil {
 		return nil, fmt.Errorf("parse database_url: %w", err)
 	}
-	if _, set := cfg.ConnConfig.RuntimeParams["application_name"]; !set && app != "" {
-		cfg.ConnConfig.RuntimeParams["application_name"] = app
+	if name, set := cfg.ConnConfig.RuntimeParams["application_name"]; set {
+		if role != PoolPrimary {
+			cfg.ConnConfig.RuntimeParams["application_name"] = appWithRole(name, role)
+		}
+	} else if app != "" {
+		cfg.ConnConfig.RuntimeParams["application_name"] = appWithRole(app, role)
 	}
-	cfg.MaxConns = 8
+	applySessionTimeouts(cfg.ConnConfig.RuntimeParams, role, openCfg)
+	cfg.MaxConns = maxConns
+	if rp != nil && rp.sem != nil {
+		cfg.ConnConfig.Tracer = releaseTracer{rp: rp}
+	}
 	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		utcTimes(c.TypeMap())
 		if pids != nil {
 			pids.add(c.PgConn().PID())
 		}
+		if rp != nil {
+			rp.open.Add(1)
+		}
 		return nil
 	}
-	if pids != nil {
-		cfg.BeforeClose = func(c *pgx.Conn) { pids.remove(c.PgConn().PID()) }
+	if pids != nil || rp != nil {
+		cfg.BeforeClose = func(c *pgx.Conn) {
+			if pids != nil {
+				pids.remove(c.PgConn().PID())
+			}
+			if rp != nil {
+				rp.open.Add(-1)
+			}
+		}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -482,6 +565,9 @@ func migrateSet(ctx context.Context, conn *pgxpool.Conn, fsys fs.FS, part string
 			return err
 		}
 		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, string(sql)); err != nil {
 				return err
 			}
@@ -540,58 +626,61 @@ func renumberMigration(ctx context.Context, conn *pgxpool.Conn, from, to string)
 	})
 }
 
-// TruncateForTest clears tables in tests: those of them the database's sets have, with what refers to them.
+// TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
-	cascade, err := d.truncateCascade(ctx, []string{"workspace_board", "workspace_snapshots", "push_device_retirements", "devices",
-		"assistant_entries",
-		"device_tokens", "live_activities", "phone_tools", "phone_write_queue", "node_sessions", "session_views", "mail_accounts", "interactions",
-		"settings", "inbox_items", "assistant_external_inbox_events", "assistant_external_source_policies", "kb_entities", "connector_secrets", "machine_systems", "machine_metrics", "sent_messages",
-		"todos", "todo_agents", "deleted_request_gates", "assistant_always", "machine_trust", "hub_settings", "manager_outbox", "handed_over",
-		"machine_audit", "sent_as_user", "session_work_events", "hub_push_sent", "urgent_calls", "model_usage", "conversation_histories",
-		"project_review_state", "project_review_deliveries", "project_review_owner_relay", "project_review_owner_managers",
-		"assistant_conversation_spaces", "assistant_tracks", "assistant_track_kinds", "assistant_space_recordings", "assistant_info_categories", "assistant_captures", "assistant_extension_trust", "assistant_extension_grants", "logical_conversations", "conversation_segment_closures", "conversation_prepared_candidates", "health_intake", "health_tells", "repo_mirrors", "file_transfer_audit"})
+	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("discover test tables: %w", err)
 	}
-	return d.truncateNonEmpty(ctx, cascade)
+	return d.truncateNonEmpty(ctx, tables)
 }
 
-// truncateCascade is what TRUNCATE tables CASCADE empties: those of tables the database has, and each table whose
-// foreign key refers to one of these, and so on.
-func (d *DB) truncateCascade(ctx context.Context, tables []string) ([]string, error) {
-	var out []string
-	err := d.pool.QueryRow(ctx, `WITH RECURSIVE c(rel) AS (
-			SELECT to_regclass(t) FROM unnest($1::text[]) AS t WHERE to_regclass(t) IS NOT NULL
-			UNION SELECT k.conrelid FROM pg_constraint k JOIN c ON k.confrelid = c.rel WHERE k.contype = 'f')
-		SELECT coalesce(array_agg(rel::regclass::text ORDER BY rel::regclass::text), '{}') FROM c`, tables).Scan(&out)
-	return out, err
+// tablesToTruncateForTest finds business tables independently of the search path.
+// A heap with no descendants and zero main-fork bytes has no rows to probe. Tables with
+// allocated pages, inheritance, partitioning, or a different access method still need EXISTS.
+// includeEmpty bypasses the physical check when testing migration coverage.
+func (d *DB) tablesToTruncateForTest(ctx context.Context, includeEmpty bool) ([]string, error) {
+	var tables []string
+	err := d.pool.QueryRow(ctx, `SELECT ARRAY(
+		SELECT pg_catalog.quote_ident(t.schemaname) || '.' || pg_catalog.quote_ident(t.tablename)
+		FROM pg_catalog.pg_tables t
+		JOIN pg_catalog.pg_namespace n ON n.nspname = t.schemaname
+		JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename
+		WHERE left(t.schemaname, 3) <> 'pg_' AND t.schemaname <> 'information_schema'
+			AND t.tablename <> 'schema_migrations'
+			AND ($1 OR CASE WHEN c.relkind = 'r' AND NOT c.relhassubclass
+				AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap')
+				THEN pg_catalog.pg_relation_size(c.oid) > 0 ELSE true END)
+		ORDER BY t.schemaname, t.tablename)`, includeEmpty).Scan(&tables)
+	return tables, err
 }
 
-// truncateNonEmpty empties tables (truncateCascade's) with one TRUNCATE ... CASCADE of those that have a row. TRUNCATE
-// gives every table it names new files, a row in it or not: clearing two dozen tables, mostly empty, cost a test
-// more than most of what it then did. The tables left empty are the same.
+// truncateNonEmpty uses one TRUNCATE ... CASCADE for tables with rows and their foreign-key dependents.
+// Skipping unrelated empty tables saves their exclusive locks and file rewrites.
 //
-// The probe and the TRUNCATE are two statements: a row not yet committed when the probe looks, or written to a table it
-// found empty after it, stays, where one TRUNCATE of every table would wait for the writer's lock and clear it. So it is
-// for the start of a test, before anything it starts writes there.
+// Discovery and the row probe run before TRUNCATE. Call the reset at the start of a test,
+// before its writers start: a row committed after a probe observes an empty table can remain.
 func (d *DB) truncateNonEmpty(ctx context.Context, tables []string) error {
 	if len(tables) == 0 {
 		return nil
 	}
 	probe := make([]string, len(tables))
 	for i, t := range tables {
-		probe[i] = `SELECT ` + strconv.Itoa(i) + ` WHERE EXISTS (SELECT FROM ` + t + `)`
+		probe[i] = `EXISTS (SELECT FROM ` + t + `)`
 	}
-	var rowful []int
-	if err := d.pool.QueryRow(ctx, `SELECT coalesce(array_agg(i), '{}') FROM (`+strings.Join(probe, " UNION ALL ")+`) AS p(i)`).Scan(&rowful); err != nil {
+	var hasRows []bool
+	if err := d.pool.QueryRow(ctx, `SELECT ARRAY[`+strings.Join(probe, ", ")+`]`).Scan(&hasRows); err != nil {
 		return err
 	}
-	if len(rowful) == 0 {
-		return nil
+	// Keep catalog order when taking the truncate locks.
+	var names []string
+	for i, found := range hasRows {
+		if found {
+			names = append(names, tables[i])
+		}
 	}
-	names := make([]string, len(rowful))
-	for i, n := range rowful {
-		names[i] = tables[n]
+	if len(names) == 0 {
+		return nil
 	}
 	_, err := d.pool.Exec(ctx, `TRUNCATE `+strings.Join(names, ", ")+` CASCADE`)
 	return err

@@ -231,3 +231,99 @@ func TestStrictExportTranscriptHubContract(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionItemsPreservesCommittedToSeqWhenPresent(t *testing.T) {
+	for _, committed := range []*int{nil, func() *int { v := 2; return &v }()} {
+		name := "absent"
+		if committed != nil {
+			name = "present"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := wireNodeRPC(t, func(_ context.Context, _ string, _ json.RawMessage) (any, error) {
+				out := map[string]any{
+					"items":    []proto.Item{{ID: "i#0", Seq: 9, Role: "assistant", Kind: "text", Text: "live"}},
+					"has_more": false,
+					"history":  "agy:s1:projected:live1",
+					"to_seq":   9,
+				}
+				if committed != nil {
+					out["committed_to_seq"] = *committed
+				}
+				return out, nil
+			})
+			h := &Hub{}
+			req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?turns=1&lazy_images=1", nil)
+			req.SetPathValue("sid", "s1")
+			w := httptest.NewRecorder()
+			h.sessionItems(w, req, m)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			var got map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			_, has := got["committed_to_seq"]
+			if committed == nil && has {
+				t.Fatalf("committed_to_seq should be omitted when absent, got %v", got)
+			}
+			if committed != nil && (!has || got["committed_to_seq"] != float64(*committed) || got["to_seq"] != float64(9)) {
+				t.Fatalf("expected committed_to_seq=%d and to_seq=9, got %v", *committed, got)
+			}
+		})
+	}
+}
+
+// Regression for #18751 (3): Hub accepts a multi-segment logical strict=1 page
+// when the combined payload preserves strict_read:true, and rejects it with
+// 409 node_outdated when strict_read is absent/false.
+func TestSessionItemsStrictLogicalPageContract(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		strictAck  bool
+		wantStatus int
+	}{
+		{name: "logical_strict_ack_returns_200", strictAck: true, wantStatus: http.StatusOK},
+		{name: "logical_missing_strict_ack_returns_409", strictAck: false, wantStatus: http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := wireNodeRPC(t, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+				if method != "session.items" {
+					t.Fatalf("unexpected method %q", method)
+				}
+				var p map[string]any
+				if err := json.Unmarshal(raw, &p); err != nil || p["strict_read"] != true {
+					t.Fatalf("expected strict_read=true, got %s (%v)", raw, err)
+				}
+				resp := map[string]any{
+					"history":  "logical:v1:h1",
+					"from_seq": 0,
+					"to_seq":   8,
+					"has_more": false,
+					"items": []proto.Item{
+						{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "seg1"},
+						{ID: "segment:two:u2#0", Seq: 7, Role: "user", Kind: proto.KindText, Text: "seg2"},
+					},
+				}
+				if tc.strictAck {
+					resp["strict_read"] = true
+				}
+				return resp, nil
+			})
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/logical-chat/items?strict=1&limit=100", nil)
+			req.SetPathValue("sid", "logical-chat")
+			w := httptest.NewRecorder()
+			(&Hub{}).sessionItems(w, req, m)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d (body=%s)", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if tc.strictAck {
+				if !strings.Contains(w.Body.String(), `"strict_read":true`) || !strings.Contains(w.Body.String(), `"segment:two:u2#0"`) {
+					t.Fatalf("expected strict_read:true and projected segment item, got %s", w.Body.String())
+				}
+			} else if !strings.Contains(w.Body.String(), proto.CodeNodeOutdated) {
+				t.Fatalf("expected %s, got %s", proto.CodeNodeOutdated, w.Body.String())
+			}
+		})
+	}
+}

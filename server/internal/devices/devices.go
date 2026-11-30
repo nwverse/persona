@@ -116,13 +116,18 @@ type Options struct {
 	// UsageExtension asks an extension (contributes.usage) about a launcher's gateway: usage.query, whose answer is the
 	// accounts to draw (usagesource.ExtensionAnswer). The extensions are the manager's, so it owns this; it holds the
 	// launcher's key and sends the extension's requests with it. nil: extension sources cannot be read.
-	UsageExtension func(ctx context.Context, extension, launcher string) (json.RawMessage, error)
+	UsageExtension     func(ctx context.Context, extension, launcher string) (json.RawMessage, error)
+	DirectUsageSources func() []DirectUsageSource
+	DirectUsageQuery   func(context.Context, DirectUsageSource) (json.RawMessage, error)
 	// TailcatKey is the identity file the computers reached over tailcat trust (tunnel.LoadOrCreateHubKey); "": this
 	// machine's data directory's (tunnel.HubKeyPath).
 	TailcatKey string
 	// HeldChanged: what is held for a machine's Agents changed (held.go): its rows are published again, with
 	// HeldMessages' read anew (the assistant's publishSessions). nil: nobody draws them.
 	HeldChanged func(machine string)
+	// DoctorChecks returns manager-side self-check entries appended to a machine's node.doctor / node.doctor.fix
+	// report (for example, mismatches between selectable picker launchers and the execution catalog). nil: none.
+	DoctorChecks func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck
 }
 
 // Devices is every computer the manager carries.
@@ -131,6 +136,7 @@ type Devices struct {
 	logf func(format string, args ...any)
 
 	transfers  transfers     // computer to computer file transfers running or just over (transfer.go)
+	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
 	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
 	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
 
@@ -164,9 +170,11 @@ type Devices struct {
 	clipboard clipboardSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
 	fileTransfer fileTransferSwitches
-	links        linkSet
-	stopping     atomic.Bool
-	workers      sync.WaitGroup
+	// orcaChats: the machines the user turned "Start new Agents as Orca chats" on for (orca_chat_starts.go).
+	orcaChats orcaChatSwitches
+	links     linkSet
+	stopping  atomic.Bool
+	workers   sync.WaitGroup
 
 	// attention: the assistant's latest "Needs you" summary for Persona Link (attention.go); nil before the first.
 	attention atomic.Pointer[link.Attention]
@@ -201,9 +209,10 @@ type Devices struct {
 	metricWrites chan db.MachineSample
 	metricsWait  time.Duration
 
-	usageWin usageWindowsHub // subscription rate-limit windows across machines (usagewindows.go, #2432)
-	usageGW  usageGateways   // the account-pool gateways that add accounts to it (usagegateways.go, #2595)
-	usageBal usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
+	usageWin    usageWindowsHub // subscription rate-limit windows across machines (usagewindows.go, #2432)
+	routeEpochs routeEpochGen   // process-start-scoped session route lease epochs (route_leases.go, #12604)
+	usageGW     usageGateways   // the account-pool gateways that add accounts to it (usagegateways.go, #2595)
+	usageBal    usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
 
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
 	reqPrefix string
@@ -218,6 +227,7 @@ func New(o Options) *Devices {
 	d := &Devices{opts: o, logf: o.Logf, gotCh: make(chan struct{}), ready: make(chan struct{}), byID: map[string]*Machine{}, ownWait: ownListWait,
 		reportDue: make(chan struct{}, 1), usageWrites: make(chan usageWrite, 1024), usageWait: usageGather,
 		metricWrites: make(chan db.MachineSample, metricsQueue), metricsWait: metricsGather, reqPrefix: strconv.FormatInt(time.Now().UnixNano(), 36)}
+	d.net.token = randomHex(6)
 	// The account-pool gateways' usage windows (usagegateways.go, #2595): manager.json's usage section as it is now.
 	var usage UsageConfig
 	if o.ConfigFile != "" {
@@ -231,6 +241,8 @@ func New(o Options) *Devices {
 	d.usageGW.init(usage, d.usageWin.invalidate, d.logf)
 	d.usageWin.balances = d.usageBal.accounts
 	d.usageGW.fetchExtension = o.UsageExtension
+	d.usageGW.discoverDirect = o.DirectUsageSources
+	d.usageGW.fetchDirect = o.DirectUsageQuery
 	d.usageBal.init(o.LauncherBalances, d.usageWin.invalidate, d.logf)
 	return d
 }
@@ -249,6 +261,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	d.mu.Lock()
 	d.ctx = mctx
 	d.mu.Unlock()
+	d.closeOpenNetTunnels(ctx)
 	d.loadWarm(ctx)
 	d.loadPathUIDs(ctx)
 	d.restoreRuntimeUsage(ctx, time.Now())
@@ -289,6 +302,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	}
 	<-ctx.Done()
 	d.stopping.Store(true)
+	d.netCutAll(nodeproto.NetCutManagerRestart)
 	sctx, cancel := context.WithTimeout(mctx, 5*time.Second)
 	d.saveWarm(sctx)
 	cancel()
@@ -336,6 +350,7 @@ func (d *Devices) Configure(cfg devicewire.Config) {
 		}
 	}
 	d.fleetRegroup()
+	d.netRecheckConfig()
 	// Where the hub is, what it is called, whether the computer waits to be confirmed: Persona Link shows them.
 	if was := linkSays(old); was != linkSays(cfg) {
 		d.links.sendEndpoints(d.linkEndpoints)
@@ -475,6 +490,7 @@ func (d *Devices) startMachines(ctx context.Context) {
 	}
 	d.entries = keep
 	d.mu.Unlock()
+	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
 		m.stop()
@@ -706,6 +722,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if strings.HasPrefix(p.Method, "session.codex.takeover.") {
 		return nil, &rpc.Error{Code: "user_confirmation_required", Message: i18n.Err("codex-takeover.user_only").Error()}
 	}
+	if strings.HasPrefix(p.Method, "net.") {
+		return nil, errReservedNetMethod
+	}
 	m := d.machineByID(p.MachineID)
 	if m == nil {
 		return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("no machine %q", p.MachineID)}
@@ -773,7 +792,10 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		snapshot = new(sessionSnapshot)
 	}
 	modeSID, modeFrom, modeTo, recordMode := m.modeSetFrom(p, params) // the record of mode changes (mode_changes.go)
-	var nodeParams any = params
+	var out json.RawMessage
+	var err error
+	var routeMeta routeWriteMeta
+	invoked := false
 	if p.Method == devicewire.MethodPortDial {
 		var dial devicewire.PortDial
 		if err := json.Unmarshal(params, &dial); err != nil {
@@ -783,12 +805,20 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 		if p.StreamVersion == devicewire.PortStreamHalfCloseV1 {
 			dial.StreamVersion = p.StreamVersion
 		}
-		nodeParams = dial
+		invoked = true
+		err = m.callWithSnapshot(ctx, p.Method, dial, &out, snapshot)
+	} else {
+		params, routeMeta, err = m.callWithSessionLane(ctx, p.Method, params, func(callParams json.RawMessage) error {
+			invoked = true
+			out = nil
+			return m.callWithSnapshot(ctx, p.Method, callParams, &out, snapshot)
+		})
 	}
-	var out json.RawMessage
-	err := m.callWithSnapshot(ctx, p.Method, nodeParams, &out, snapshot)
 	if try, ok := ctx.Value(heldDeliveryKey{}).(*heldTry); ok {
-		try.called, try.err = true, err // a held delivery is judged on this call alone (held.go)
+		try.called, try.err = invoked, err // a held delivery is judged on this call alone (held.go)
+	}
+	if err == nil && routeMeta.route.Valid() {
+		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)
 	}
 	if recordMode && err == nil {
 		m.recordModeSet(p.Actor, modeSID, modeFrom, modeTo, out)
@@ -812,8 +842,16 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 			Sessions []proto.Session `json:"sessions"`
 		}
 		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			m.acceptSessionsList(snapshot, list.Sessions, true)
+			sessions, accepted := m.acceptSessionsList(snapshot, list.Sessions, true)
+			if accepted && m.hasRouteLeaseAnnotations() {
+				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
+					out = raw
+				}
+			}
 		}
+	}
+	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
+		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}
 	if out == nil {
 		out = json.RawMessage(`{}`)
@@ -854,6 +892,10 @@ func (d *Devices) Notify(p devicewire.NodeEvent) {
 	if strings.HasPrefix(p.Event, "session.codex.takeover.") {
 		return
 	}
+	if hubEventBlocked(p.Event, p.Params) {
+		d.logf("[%s] dropped hub %s for reserved tunnel namespace", p.MachineID, p.Event)
+		return
+	}
 	m := d.machineByID(p.MachineID)
 	if m == nil {
 		return
@@ -885,6 +927,22 @@ func (d *Devices) List() []Summary {
 	return out
 }
 
+// ConnectedNodeIDs lists the nodes with a live transport, including those that have yet to report sessions.
+func (d *Devices) ConnectedNodeIDs() []string {
+	var ids []string
+	for _, m := range d.machinesNow() {
+		m.mu.Lock()
+		peer, id := m.peer, m.cfg.ID
+		m.mu.Unlock()
+		if peer != nil {
+			if _, live := peer.TransportEpoch(); live {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
 // summaryOf is one machine as List has it.
 func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
@@ -892,7 +950,6 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
 		Online: m.online || m.warmLocked(time.Now())}
 	m.mu.Unlock()
-	s.Trust = d.machineTrust(m)
 	s.Reachable = m.reachable()
 	return s
 }
@@ -945,7 +1002,6 @@ func (d *Devices) Views() []View {
 		v := View{Summary: Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 			DataDir: m.info.DataDir, Online: m.online || m.warmLocked(time.Now())}, Info: m.info}
 		m.mu.Unlock()
-		v.Trust = d.machineTrust(m)
 		v.Reachable = m.reachable()
 		out = append(out, v)
 	}
@@ -990,7 +1046,7 @@ func (d *Devices) Relist(ctx context.Context, id string) error {
 
 // Summary is one machine for the assistant (assistantwire.Device).
 type Summary struct {
-	ID, Name, Kind, SSHHost, Home, DataDir, Trust string
+	ID, Name, Kind, SSHHost, Home, DataDir string
 	// HomeReal is Home with its links followed, when the node says it is another path (proto.NodeInfo.HomeReal).
 	HomeReal string
 	// Executable is the file its node runs from (proto.NodeInfo.Executable), as the node.info its connection began with
@@ -1072,6 +1128,9 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	if reservedOwnerControl(method) {
 		return nil, errReservedOwnerControl
 	}
+	if strings.HasPrefix(method, "net.") {
+		return nil, errReservedNetMethod
+	}
 	m := d.machineByID(id)
 	if m == nil {
 		return nil, ErrNoMachine
@@ -1081,7 +1140,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	if carriesOwnerInput(method) {
 		var err error
-		params, err = rewriteOwnerInput(params, false)
+		params, err = rewriteOwnerInput(params, method == "session.send" && devicewire.IsOwnerAnswer(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1097,11 +1156,21 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
 	var out json.RawMessage
-	if err := m.call(ctx, method, params, &out); err != nil {
+	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
+		out = nil
+		return m.call(ctx, method, callParams, &out)
+	})
+	if err != nil {
 		return nil, err
+	}
+	if routeMeta.route.Valid() {
+		m.recordRouteWriteSuccess(routeMeta.sessionID, routeMeta.route)
 	}
 	if record {
 		m.recordModeSet(actor, sid, from, to, out)
+	}
+	if method == "node.doctor" || method == "node.doctor.fix" {
+		out = m.enrichDoctor(ctx, method, params, out)
 	}
 	return out, nil
 }

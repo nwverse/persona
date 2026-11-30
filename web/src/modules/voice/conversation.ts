@@ -87,6 +87,7 @@ export interface VoiceSnapshot {
   resendable: readonly string[];
   model?: string;
   voice?: string;
+  mustTapToInterrupt: boolean;
 }
 
 /** The microphone and the speaker of a call (audio.ts in a browser, a fake in the tests). */
@@ -98,6 +99,8 @@ export interface VoiceAudio {
   setMuted(on: boolean): void;
   /** PCM16 little-endian at `rate`, after what is already queued, with no gap. */
   play(pcm: ArrayBuffer, rate: number): void;
+  /** Optional: marks a protocol-2 reply's start or end so playback buffers a small cushion and drains on end. */
+  reply?(open: boolean): void;
   /** Drops everything queued and playing. */
   clear(): void;
   cue(cue: VoiceCue): void;
@@ -177,7 +180,7 @@ export class VoiceConversation {
   readonly extensionID: string;
   private snap: VoiceSnapshot = {
     phase: { kind: "connecting" }, link: "live", captions: [], runs: [], askingID: null, features: [], notice: null, tools: [],
-    muted: false, dismissed: [], resendable: [],
+    muted: false, dismissed: [], resendable: [], mustTapToInterrupt: false,
   };
   private listeners = new Set<() => void>();
   private readonly deps: VoiceDeps;
@@ -297,7 +300,7 @@ export class VoiceConversation {
     this.ready = false;
     this.playing = false;
     this.hearing = false;
-    this.set({ phase: { kind: "ended", end: reason }, tools: [], askingID: null, link: "live" });
+    this.set({ phase: { kind: "ended", end: reason }, tools: [], askingID: null, link: "live", mustTapToInterrupt: false });
   }
 
   // ── what the page does ──
@@ -306,6 +309,7 @@ export class VoiceConversation {
   say(text: string): void {
     const words = text.trim();
     if (!words || !this.ready || !this.socket) return;
+    if (this.snap.notice?.code === "text_not_sent") this.set({ notice: null });
     this.socket.send(textFrame(words));
     this.lastActivity = this.deps.now();
   }
@@ -384,7 +388,7 @@ export class VoiceConversation {
     const generation = ++this.generation;
     this.ready = false;
     // A new connection is a new conversation with the extension, which reports again what still holds.
-    this.set({ link: "live", askingID: null, notice: null });
+    this.set({ link: "live", askingID: null, notice: null, mustTapToInterrupt: false });
     let opened = false;
     const sock = this.deps.openSocket(url);
     sock.binaryType = "arraybuffer";
@@ -451,7 +455,7 @@ export class VoiceConversation {
     this.ready = false;
     this.uplink.hold();
     this.dropSpeech();
-    this.set({ tools: [] });
+    this.set({ tools: [], mustTapToInterrupt: false });
     if (!opened) {
       const status = await this.deps.probe();
       if (generation !== this.generation || this.over) return;
@@ -507,6 +511,9 @@ export class VoiceConversation {
         if (frame.state === "reconnecting" && this.snap.link !== "reconnecting") this.audio?.cue("reconnecting");
         this.set({ link: frame.state });
         return;
+      case "reply":
+        if (this.ready) this.audio?.reply?.(frame.state === "start");
+        return;
       case "error":
         if (frame.failure.fatal) this.end({ kind: "failed", code: frame.failure.code, message: frame.failure.message });
         else this.set({ notice: frame.failure });
@@ -532,7 +539,8 @@ export class VoiceConversation {
       if (sock.readyState === 1) sock.send(bytes);
     });
     this.lastActivity = this.deps.now();
-    this.set({ features: r.features, target: r.target ?? this.snap.target });
+    this.set({ features: r.features, target: r.target ?? this.snap.target,
+      mustTapToInterrupt: r.streamingTTS === true && this.audio?.cancelsEcho === false });
     this.refreshPhase();
   }
 

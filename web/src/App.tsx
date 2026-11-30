@@ -25,7 +25,7 @@ import { askSide } from "./lib/side-panel";
 import { resolveSessionLink, sessionLinkRoute, type SessionLink } from "./lib/session-link";
 import { engineSwitchHome } from "./lib/engine-switch";
 import { askSubagentPanel, followChildSession, splitSubagentLink } from "./lib/subagent-link";
-import { href, inWorkView, navigate, onLinkClick, type Route, routePath, useRoute, withWorkView } from "./lib/router";
+import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripExtensionState, useRoute, withWorkView } from "./lib/router";
 import { agentChatKey, noteChatShown, personaChatKey } from "./lib/recent-chats";
 import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
@@ -35,6 +35,8 @@ import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
 import { watchRoster } from "./lib/managers";
+import { useChosenManager } from "./lib/manager-choice";
+import { startOutboxRechecks } from "./lib/outbox";
 import { t } from "./i18n";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
@@ -57,10 +59,11 @@ import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette";
 import { sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useMacChromeMode } from "./lib/mac-chrome";
-import { useSidebarTransition, type SidebarMode } from "./lib/sidebar-transition";
-import { MacBayTools, MacMainContour, type MacContourDriver } from "./views/MacChrome";
+import { useSidebarTransition, type MacContourDriver, type SidebarMode } from "./lib/sidebar-transition";
+import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
+import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
 import { closePanel, usePanel } from "./lib/panel";
@@ -102,6 +105,7 @@ const History = lazyPage(() => import("./views/assistant/History").then((m) => m
 const Profile = lazyPage(() => import("./views/assistant/Profile").then((m) => m.Profile), { routes: ["profile"] });
 const Routines = lazyPage(() => import("./views/assistant/Routines").then((m) => m.Routines), { routes: ["routines"] });
 const Inbox = lazyPage(() => import("./views/inbox/Inbox").then((m) => m.Inbox), { routes: ["inbox"] });
+const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m) => m.MessagesPage), { routes: ["messages"] });
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TodosView = lazyPage(() => import("./views/Todos").then((m) => m.TodosView), { routes: ["todos"] });
@@ -190,6 +194,8 @@ export function App() {
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
   const [joining, setJoining] = useState(() => Boolean(linked?.token));
   const [linkError, setLinkError] = useState("");
+
+  useEffect(() => authed ? startOutboxRechecks() : undefined, [authed]);
 
   useEffect(() => {
     if (!linked?.token) return;
@@ -577,9 +583,18 @@ function Shell() {
   useSessionPanels(at, pane, chat);
 
   const trackTitle = useTrackTitle(route.name === "track" ? route.slug : "");
-  const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "")?.title;
+  const extensionPicked = useChosenManager();
+  const extensionSwitchRef = useRef(extensionPicked);
+  const switchedExtension = route.name === "extension" && !moduleExtensionAt(route.extension) && extensionSwitchRef.current !== extensionPicked;
+  useEffect(() => {
+    extensionSwitchRef.current = extensionPicked;
+    if (!switchedExtension) return;
+    const next = stripExtensionState();
+    if (next !== null) navigate(next, true);
+  }, [extensionPicked, switchedExtension]);
+  const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "", extensionPicked ?? undefined)?.title;
   const title =
-    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "starred" ? t("starred.title")
+    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title")
       : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? route.space : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
 
@@ -632,6 +647,9 @@ function Shell() {
     case "inbox":
       main = <Inbox id={route.id} manager={route.manager} onToggleSidebar={toggle} />;
       break;
+    case "messages":
+      main = <MessagesPage path={route.path} onToggleSidebar={toggle} />;
+      break;
     case "starred":
       main = <StarredMessages onToggleSidebar={toggle} />;
       break;
@@ -682,7 +700,7 @@ function Shell() {
       // a reserved extension-page id a feature module draws (the health module's water and protein pages, #13176)
       main = moduleExtensionAt(route.extension)
         ? <ModuleExtensionPage key={`${route.extension}/${route.ui}${location.search}`} extension={route.extension} ui={route.ui} onToggleSidebar={toggle} />
-        : <ExtensionNavPage key={`${route.extension}/${route.ui}`} extension={route.extension} ui={route.ui} onToggleSidebar={toggle} />;
+        : <ExtensionNavPage key={`${extensionPicked ?? ""}/${route.extension}/${route.ui}`} extension={route.extension} ui={route.ui} state={switchedExtension ? "" : (route.state ?? "")} onToggleSidebar={toggle} />;
       break;
     case "not-found":
       main = <NotFound onToggleSidebar={toggle} />;
@@ -735,7 +753,7 @@ function Shell() {
             )}
             style={leavingSidebar === "expanded" || (sidebarAnimating && sidebarMode === "expanded") ? { width: "var(--sidebar-w, 284px)" } : undefined}
           >
-            <Sidebar active={narrow ? drawer : sidebarMode === "expanded"} route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} onNavigate={close} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+            <Sidebar active={narrow ? drawer : sidebarMode === "expanded" || leavingSidebar === "expanded"} route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} onNavigate={close} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
           </div>
         )}
         {!narrow && (sidebarMode === "rail" || leavingSidebar === "rail") && (
@@ -765,7 +783,7 @@ function Shell() {
         className={cx("fixed inset-0 z-20 bg-black/20 transition-opacity duration-200 lg:hidden", drawer ? "opacity-100 starting:opacity-0" : "pointer-events-none opacity-0", !scrimShown && "hidden")}
         onClick={close}
       />
-      <main ref={setMainRef} inert={a11y.modal || undefined} className="relative flex min-w-0 flex-1 flex-col">
+      <main ref={setMainRef} inert={a11y.modal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
         {macChrome !== undefined && <MacMainContour mainEl={mainEl} bay={macBay} animating={macWindowed && sidebarAnimating} contourRef={contourDriverRef} />}
         {/* dropped after loading: which phase, and a click explains with "Retry now" (views/ConnectionPill.tsx). A strip
             over the page that pushes it down while it shows, never a layer over its header, its fields or its title
@@ -809,6 +827,7 @@ function Shell() {
       {/* the counts for the desktop app's island at the MacBook notch (#7669), only in a desktop app that has it */}
       {window.personaDesktop?.setIslandState && <DesktopIslandSignals />}
       <TextLookupHost />
+      <NodePrompt />
     </div>
   );
 }

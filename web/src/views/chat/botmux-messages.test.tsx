@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
+import { t } from "../../i18n";
 import { setBotmuxMode } from "../../lib/botmux-mode";
 import { segments } from "../../lib/turns";
 import type { Item, Session } from "../../lib/types";
@@ -11,9 +12,9 @@ import { SegmentView } from "./SegmentView";
 
 // A botmux session's exchange as the node sends it (docs/protocol/protocol.md "BotMux messages"): the message with
 // botmux's blocks, and the `botmux send` call that answered it in Lark.
-const raw = "<botmux_reminder>reply with botmux send</botmux_reminder>\n\n<user_message>\nship it\n</user_message>\n\n<sender type=\"user\" open_id=\"ou_example_alex\" name=\"Alex Chen\" />";
+const raw = "<botmux_reminder>reply with botmux send</botmux_reminder>\n\n<user_message>\nship it\n</user_message>\n\n<sender type=\"user\" open_id=\"ou_example_alex\" name=\"Alex Rivera\" />";
 const items: Item[] = [
-  { id: "u1#0", seq: 1, role: "user", kind: "text", text: raw, botmux: { kind: "message", text: "ship it", sender: "Alex Chen", sender_type: "user" } },
+  { id: "u1#0", seq: 1, role: "user", kind: "text", text: raw, botmux: { kind: "message", text: "ship it", sender: "Alex Rivera", sender_type: "user" } },
   { id: "a1#0", seq: 2, role: "assistant", kind: "tool_use", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "botmux send --response-kind final 'shipped v2'" }, botmux: { kind: "reply", text: "shipped v2", final: true } },
   { id: "r1#0", seq: 3, role: "user", kind: "tool_result", tool_use_id: "t1", text: "{\"ok\":true}" },
 ];
@@ -39,7 +40,7 @@ describe("botmux sessions in the chat", () => {
     const html = await render();
     expect(html).toContain('data-botmux-message="message"');
     expect(html).toContain("ship it");
-    expect(html).toContain("Alex Chen");
+    expect(html).toContain("Alex Rivera");
     expect(html).not.toContain("&lt;user_message&gt;");
     expect(html).toContain("data-botmux-original");
     expect(html).toContain("data-botmux-reply");
@@ -100,12 +101,77 @@ describe("botmux sessions in the chat", () => {
     expect(lineBreak?.nextSibling?.textContent?.trim()).toBe("line two");
   });
 
+  it("reads a decoded reply line by line without breaking its tables and code blocks", async () => {
+    const text = "Title\nField: value\n\n| Field | Meaning |\n| --- | --- |\n| a | b |\n\n```\nline 1\nline 2\n```";
+    const html = await render([items[0], { ...items[1], botmux: { kind: "reply", text } }, items[2]]);
+    const host = document.createElement("div");
+    host.innerHTML = html;
+    const reply = host.querySelector("[data-botmux-reply]")!;
+    expect(reply.querySelector("p br")?.previousSibling?.textContent).toBe("Title");
+    expect(Array.from(reply.querySelectorAll("table td"), (td) => td.textContent)).toEqual(["a", "b"]);
+    expect(reply.querySelector("table br")).toBeNull();
+    expect(reply.querySelector("pre")?.textContent).toContain("line 1\nline 2");
+    expect(reply.querySelector("pre br")).toBeNull();
+  });
+
   it("as they are: the transcript's words, no tags, no reply block", async () => {
     setBotmuxMode("all");
     const html = await render();
     expect(html).not.toContain("data-botmux-message");
     expect(html).not.toContain("data-botmux-reply");
     expect(html).toContain("user_message");
+  });
+
+  // A Codex botmux turn that answered with a card (`botmux send --card-file … --response-kind final`) and ended on
+  // BotMux's control line: the reply carries no words when BotMux's record has none.
+  const card = (text: string, last = "BOTMUX_NOTHING_TO_SEND"): Item[] => [
+    items[0],
+    { ...items[1], tool_input: { command: "botmux send --card-file /tmp/card.json --response-kind final" }, botmux: { kind: "reply", text, final: true } },
+    { ...items[2], text: "{\"success\":true,\"messageId\":\"om_example_card\"}" },
+    { id: "m1#0", seq: 4, role: "assistant", kind: "text", text: last },
+  ];
+
+  it("decoded: a card reply without words reads as sent, and the bare sentinel is not drawn", async () => {
+    const html = await render(card(""));
+    expect(html).toContain("data-botmux-reply");
+    expect(html).toContain("飞书最终回复");
+    expect(html).toContain("data-botmux-no-text");
+    expect(html).toContain("已发送非文字内容（如卡片），请在飞书中查看。");
+    expect(html).not.toContain("BOTMUX_NOTHING_TO_SEND");
+    expect(html).not.toContain("data-latest-text");
+  });
+
+  it("decoded: a card reply with words draws them, without the sentinel", async () => {
+    const html = await render(card("Cart fields: **extra_interactive_area**"));
+    expect(html).toContain("<strong>extra_interactive_area</strong>");
+    expect(html).not.toContain("data-botmux-no-text");
+    expect(html).not.toContain("BOTMUX_NOTHING_TO_SEND");
+  });
+
+  it("decoded: the sentinel with blank space around it is still only the control line", async () => {
+    const html = await render(card("", "  BOTMUX_NOTHING_TO_SEND\n"));
+    expect(html).not.toContain("BOTMUX_NOTHING_TO_SEND");
+    expect(html).toContain("data-botmux-no-text");
+  });
+
+  it("decoded: last words beside the sentinel stay as written", async () => {
+    const html = await render(card("", "Sent the card.\nBOTMUX_NOTHING_TO_SEND"));
+    expect(html).toContain("data-latest-text");
+    expect(html).toContain("Sent the card.");
+    expect(html).toContain("BOTMUX_NOTHING_TO_SEND");
+  });
+
+  it("raw: the sentinel and the transcript stay whole, no reply block", async () => {
+    setBotmuxMode("all");
+    const html = await render(card(""));
+    expect(html).toContain("data-latest-text");
+    expect(html).toContain("BOTMUX_NOTHING_TO_SEND");
+    expect(html).not.toContain("data-botmux-reply");
+  });
+
+  it("another session's bare sentinel is not hidden", async () => {
+    const html = await render([{ id: "u9#0", seq: 1, role: "user", kind: "text", text: "explain the marker" }, { id: "m9#0", seq: 2, role: "assistant", kind: "text", text: "BOTMUX_NOTHING_TO_SEND" }]);
+    expect(html).toContain("BOTMUX_NOTHING_TO_SEND");
   });
 
   it("shows a one-line composer notice when botmux falls back to external-event trigger", async () => {
@@ -115,6 +181,17 @@ describe("botmux sessions in the chat", () => {
     await act(async () => root.render(<AgentStatusLine session={session} />));
     expect(host.innerHTML).toContain('data-testid="botmux-external-trigger-note"');
     expect(host.textContent).toContain("3.59.23");
+    act(() => root.unmount());
+  });
+
+  it("says why when no BotMux Owner Union ID is set, not to upgrade", async () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const session = { machine_id: "m", session_id: "s", title: "t", cwd: "/tmp", status: "idle", botmux_external_trigger: true,
+      botmux_external_trigger_reason: "owner_unset" } as Session;
+    await act(async () => root.render(<AgentStatusLine session={session} />));
+    expect(host.querySelector('[data-testid="botmux-external-trigger-note"]')?.textContent).toBe(t("chat-botmux.owner_unset_notice"));
+    expect(host.textContent).not.toContain("3.59.23");
     act(() => root.unmount());
   });
 

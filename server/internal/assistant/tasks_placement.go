@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -60,11 +61,8 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	if !ok {
 		return false
 	}
-	alt, note, moved := s.healthDetour(ctx, m, s.startLauncher(ctx, t.Launcher), func(alt Device) bool {
-		if t.Role == roleLeader && s.isWorkMachine(alt.ID) { // a task leader never lands on a work-trust computer
-			placementOf(ctx).hit(alt.ID, "leader_work_machine", nil)
-			return false
-		}
+	launcher := s.startLauncher(ctx, t.Launcher)
+	suitable := func(alt Device) bool {
 		if t.scratchWorkspace() {
 			if !alt.ScratchWorkspace {
 				placementOf(ctx).hit(alt.ID, "scratch_unsupported", nil)
@@ -73,7 +71,22 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 			return true
 		}
 		return s.taskDirectoryExists(ctx, alt.ID, rehome(t.Cwd, m, alt))
-	})
+	}
+	var alt Device
+	var note string
+	var moved bool
+	if t.tierChoice != nil && t.tierChoice.quotaBlocked {
+		alt, moved = s.healthyMachine(ctx, launcher, m.ID, func(alt Device) bool {
+			ok, _, _ := s.availabilityOn(alt.ID).check(ctx, launcher)
+			return ok && suitable(alt)
+		})
+		if moved {
+			note = s.quotaMachineDetourNote(ctx, m, alt, t.tierChoice)
+			t.Dispatch.QuotaNote = note
+		}
+	} else {
+		alt, note, moved = s.healthDetour(ctx, m, launcher, suitable)
+	}
 	t.noteWhy(note)
 	if moved {
 		// Keep the machine the task was first placed on across repeated moves; each move refreshes the landing and the
@@ -92,16 +105,6 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		}
 	}
 	return moved
-}
-
-// leaderOnWorkMachine refuses a task leader placed on a work-trust computer: its agents there get only the reporting
-// tools, so the role could not work, and the privacy boundary is not widened for it.
-func (s *Service) leaderOnWorkMachine(t *PlanTask, m Device) error {
-	if t.Role == roleLeader && s.isWorkMachine(m.ID) {
-		return fmt.Errorf("role \"leader\" cannot run on %s: a work-trust computer gives its agents only the reporting tools, so it could "+
-			"not supervise workers. Put the task leader on a computer you own", m.Name)
-	}
-	return nil
 }
 
 // noteWhy adds note to t's why (once), in brackets after the assistant's reason: the card shows it.
@@ -125,6 +128,9 @@ func checkAliasAgent(aliases proto.ModelAliases, agent startAgent) error {
 }
 
 func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, own startPick, params map[string]any) (startAgent, error) {
+	if t.Pool != "" {
+		params["require_launcher"] = true // the pool's launcher, named or chosen by it, is never swapped for another
+	}
 	note, agent, err := s.fitNewLauncher(ctx, m, own, params)
 	if err != nil {
 		return agent, err
@@ -180,8 +186,8 @@ func (s *Service) readonlyLauncherRefusal(ctx context.Context, m Device, params 
 }
 
 // readonlyLaunchersOn are the launchers of m a read-only task can start on, as its picker lists them (plain claude
-// when m has Claude Code, its own, hub.json's and the managed ones): those that start Claude Code or Codex. Only plain
-// claude when the list can't be read and m has Claude Code; none otherwise.
+// when m has Claude Code, its own, hub.json's and the managed ones): Antigravity companion, Claude Code, or Codex,
+// ordered agy > Claude > Codex. Only plain claude when the list can't be read and m has Claude Code; none otherwise.
 func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -189,11 +195,24 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	if err != nil && m.ClaudeVersion != "" {
 		return []string{"claude"}
 	}
-	var names []string
+	var matched []ConfiguredLauncher
+	seen := map[string]bool{}
 	for _, l := range list {
-		if (l.AgentType == "claude" || l.AgentType == "codex") && l.Name != "" && !slices.Contains(names, l.Name) {
-			names = append(names, l.Name)
+		if l.Name == "" || seen[l.Name] {
+			continue
 		}
+		if replacementReadonlyCompatible(l.Name, l.AgentType, l.Source) &&
+			(l.AgentType == "claude" || l.AgentType == "codex" || (l.AgentType == "agy" && compat.Source(l.Source) == proto.HostAgy)) {
+			seen[l.Name] = true
+			matched = append(matched, l)
+		}
+	}
+	sortReplacementOrder(matched, func(l ConfiguredLauncher) (string, string) {
+		return l.Name, l.AgentType
+	})
+	names := make([]string, 0, len(matched))
+	for _, l := range matched {
+		names = append(names, l.Name)
 	}
 	return names
 }
@@ -203,6 +222,16 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 // identical checks coalesce in-flight, and positive confirmations are reused within the same logical placement
 // decision (placementOf(ctx)); separate requests always re-check live so deleted directories are rejected immediately.
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
+	status := s.taskDirectoryStatus(ctx, machine, dir)
+	if status == "" {
+		return true
+	}
+	placementOf(ctx).hit(machine, status, nil)
+	return false
+}
+
+// taskDirectoryStatus returns an empty key for an existing directory, or the placement diagnostic for the probe.
+func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	flightKey := taskDirCacheKey(machine, dir)
@@ -210,35 +239,41 @@ func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) 
 	if pl := placementOf(ctx); pl != nil && pl.ID != "" {
 		cacheKey = pl.ID + "\x00" + flightKey
 	}
-	exists, err := s.tasks.dirMeta.dirExists.getOrFetch(
+	status, err := s.tasks.dirMeta.dirStatus.getOrFetch(
 		ctx,
 		s.taskMetaNow,
 		flightKey,
 		cacheKey,
 		5*time.Second,
-		func(ok bool) bool { return ok },
+		func(status string) bool { return status == "" },
 		nil,
-		func(callCtx context.Context) (bool, error) {
+		func(callCtx context.Context) (string, error) {
 			var res struct {
 				Stats []struct {
-					Path string `json:"path"`
-					Kind string `json:"kind"`
+					Path             string `json:"path"`
+					Kind             string `json:"kind"`
+					MissingConfirmed bool   `json:"missing_confirmed"`
 				} `json:"stats"`
 			}
 			if err := s.call(callCtx, machine, "fs.stat", map[string]any{"paths": []string{dir}}, &res); err != nil {
-				return false, err
+				return "", err
 			}
-			return len(res.Stats) == 1 && res.Stats[0].Path == dir && res.Stats[0].Kind == "dir", nil
+			if len(res.Stats) == 1 && res.Stats[0].Path == dir {
+				stat := res.Stats[0]
+				switch {
+				case stat.Kind == "dir":
+					return "", nil
+				case stat.Kind == "file", stat.Kind == "missing" && stat.MissingConfirmed:
+					return "directory_missing", nil
+				}
+			}
+			return "directory_unknown", nil
 		},
 	)
 	if err != nil {
-		placementOf(ctx).hit(machine, "directory_unknown", nil)
-		return false
+		return "directory_unknown"
 	}
-	if !exists {
-		placementOf(ctx).hit(machine, "directory_missing", nil)
-	}
-	return exists
+	return status
 }
 
 // deferredTaskStart is the first input of a Companion session that answered Starting after defer_mcp. It is activated
@@ -296,6 +331,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		return "", "", err
 	}
 	if err := s.checkRequestStart(ctx, *t); err != nil {
+		return "", "", err
+	}
+	if err := s.checkTodoStartReadiness(ctx, *t); err != nil {
 		return "", "", err
 	}
 	if (t.HandoffID != "" || t.HandoffOperationID != "") && (t.Permission != "" || t.Readonly) {
@@ -357,6 +395,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
 	}
 	tierCtx, tierSlot := withTierStart(ctx, t.Machine)
+	tierSlot.taskDispatch = true
 	// Another Agent of the same task (a retry, a continuation, a queued or restarted start read back) keeps the
 	// candidate its previous Agent ran on, unless this start names a launcher, a model or another tier of its own
 	// (candidate_keep.go, #14701): the tier's pick keeps it, or re-picks it on a clear problem.
@@ -418,6 +457,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}()
 	if err != nil {
 		return "", "", err
+	}
+	if tierSlot.pick != nil {
+		if m.ID != tierSlot.machine {
+			if t.Dispatch.QuotaNote == tierSlot.pick.quotaNote {
+				t.Dispatch.QuotaNote = "" // the estimate belongs to the original computer
+			}
+		} else if tierSlot.pick.quotaBlocked {
+			return "", "", errors.New(tierSlot.pick.quotaNote)
+		}
 	}
 	if t.Parent != "" && params["host"] == nil && s.taskWorktreeKind(ctx, t) == proto.EngineOrca {
 		params["host"] = proto.EngineOrca
@@ -490,7 +538,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		// login-shell checks and authentication gates are not bypassed.
 		// A failing record is probed once on the spot first, as a detour does: periodic checks may be off, and a
 		// record a fix made stale would otherwise refuse this machine until someone rechecked by hand.
-		if r, bad := s.launcherUnusableNow(ctx, m.ID, s.startLauncher(ctx, t.Launcher)); bad && !(retry && r.Kind == errKindNotInTerminal) {
+		launcher := s.startLauncher(ctx, t.Launcher)
+		r, bad := s.launcherUnusableNow(ctx, m.ID, launcher)
+		if bad && r.Kind == errKindUsageLimit && tierSlot.pick != nil {
+			available, _, _ := s.availabilityOn(m.ID).check(ctx, launcher)
+			bad = !available
+		}
+		if bad && !(retry && r.Kind == errKindNotInTerminal) {
 			return "", "", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 				"machine": m.ID, "launcher": t.Launcher, "reason": r.Error,
 			})
@@ -520,8 +574,19 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	prompt := t.Prompt
 	if t.HandoffID != "" {
-		if handoffSummary := strings.TrimSpace(s.todoHandoffSummary(ctx, t.HandoffID)); handoffSummary != "" {
-			prompt = agentprompt.WithContext(fit.agent, prompt, handoffSummary)
+		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+		if err != nil {
+			return "", "", err
+		}
+		if handoff == nil || handoff.TodoID != t.TodoID {
+			return "", "", errors.New("the saved handoff for this to-do is unavailable")
+		}
+		if err := checkHandoffBrief(t, *handoff); err != nil {
+			return "", "", err
+		}
+		prompt = agentprompt.WithContext(fit.agent, prompt, strings.TrimSpace(handoff.Summary))
+		if !retry {
+			params["op_id"] = handoff.ID
 		}
 	}
 	if t.usesPreparedWorkspace() && len(t.WorkspaceResolved.Repositories) > 0 {
@@ -550,8 +615,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
 		prompt += "\n\n" + prompts.RenderTaskDoneWhen(t.DoneWhen)
 	}
-	var entry prompts.TaskHandoff // none verified: a work machine, no to-do
-	if t.TodoID != "" && !s.isWorkMachine(m.ID) {
+	var entry prompts.TaskHandoff // none verified: no to-do
+	if t.TodoID != "" {
 		entry = s.taskEntry(ctx, m.ID, fit)
 		rules = append(rules, prompts.RenderTaskHandoff(entry))
 	}
@@ -565,12 +630,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// Files for the user are named by path, never pasted into the reply (task_files.go, #10511). Always asked for,
 	// unlike the closeout form below, which depends on a switch.
 	rules = append(rules, prompts.RenderTaskFiles(answerLanguage(s.hello(ctx).Locale)))
-	// One structured closeout carries delivery too when both switches are on.
-	delivery := !t.Readonly && s.doneNeedsDelivery(ctx)
-	brief := s.closeoutBrief(ctx, m.ID, delivery)
-	if delivery { // what done means: live and checked (delivery.go)
-		rules = append(rules, prompts.RenderTaskDelivery(brief != ""))
+	contract, _ := s.briefOfTodo(t.TodoID)
+	if t.Brief != nil {
+		contract = *t.Brief
 	}
+	delivery := !t.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive
+	if delivery {
+		rules = append(rules, prompts.RenderTaskDelivery(string(s.lang(ctx))))
+	}
+	brief := s.closeoutBrief(ctx, m.ID, delivery)
 	if brief != "" {
 		rules = append(rules, brief)
 	}
@@ -741,6 +809,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
 			return err
 		}
+		if err := s.checkTodoStartReadiness(ctx, *t); err != nil {
+			return err
+		}
 		bindCtx := context.WithValue(ctx, placementBindKey{}, p)
 		if !t.usesPreparedWorkspace() {
 			return s.call(bindCtx, m.ID, DeviceSessionStart, params, &res)
@@ -791,7 +862,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	if err != nil {
 		var stateErr *gatewayQueueStateError
-		if err == errGatewayTaskHandled || errors.As(err, &stateErr) {
+		var blocked *todoStartBlocked
+		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) {
 			return "", "", err
 		}
 		s.recordStartFailure(ctx, m.ID, s.startLauncher(ctx, picked), err)

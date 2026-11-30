@@ -10,15 +10,19 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/term"
 
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -45,15 +49,16 @@ const (
 
 // ExtensionAuth is an extension's sign-in as the apps see it.
 type ExtensionAuth struct {
-	Title         string     `json:"title"`
-	Description   string     `json:"description,omitempty"`
-	Page          string     `json:"page,omitempty"`
-	State         string     `json:"state"`
-	Account       string     `json:"account,omitempty"`
-	Message       string     `json:"message,omitempty"`
-	MessageDetail string     `json:"message_detail,omitempty"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	CheckedAt     *time.Time `json:"checked_at,omitempty"`
+	Title         string          `json:"title"`
+	Description   string          `json:"description,omitempty"`
+	Page          string          `json:"page,omitempty"`
+	Flows         []wire.AuthMode `json:"flows,omitempty"`
+	State         string          `json:"state"`
+	Account       string          `json:"account,omitempty"`
+	Message       string          `json:"message,omitempty"`
+	MessageDetail string          `json:"message_detail,omitempty"`
+	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
+	CheckedAt     *time.Time      `json:"checked_at,omitempty"`
 }
 
 // authStatus is the program's answer to auth.status and auth.logout.
@@ -66,10 +71,55 @@ type authStatus struct {
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 }
 
-// authPrompt is a sign-in step: the connectors' Prompt, and when its code or link stops working.
+func authStatusFromWire(status wire.AuthStatus) authStatus {
+	st := authStatus{State: status.State, Account: status.Account, Message: status.Message}
+	if !status.ExpiresAt.IsZero() {
+		expiresAt := status.ExpiresAt
+		st.ExpiresAt = &expiresAt
+	}
+	return st
+}
+
+// authPrompt is a sign-in step: the connectors' Prompt, loopback OAuth state, and when its code or link stops working.
 type authPrompt struct {
 	connector.Prompt
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	State     wire.AuthPromptState `json:"state,omitempty"`
+	ExpiresAt *time.Time           `json:"expires_at,omitempty"`
+}
+
+func authPromptFromWire(wp wire.AuthPrompt) authPrompt {
+	var fields []connector.Field
+	if len(wp.Fields) > 0 {
+		fields = make([]connector.Field, len(wp.Fields))
+		for i, f := range wp.Fields {
+			fields[i] = connector.Field{
+				Name:        f.Name,
+				Label:       f.Label,
+				Secret:      f.Secret,
+				Placeholder: f.Placeholder,
+			}
+		}
+	}
+	pr := authPrompt{
+		Prompt: connector.Prompt{
+			Step:     wp.Step,
+			Fields:   fields,
+			Kind:     string(wp.Kind),
+			URL:      wp.URL,
+			UserCode: wp.UserCode,
+			Interval: wp.Interval,
+			Hint:     wp.Hint,
+			Error:    wp.Error,
+			Done:     wp.Done,
+			Account:  wp.Account,
+		},
+		State: wp.State,
+	}
+	if !wp.ExpiresAt.IsZero() {
+		t := wp.ExpiresAt
+		pr.ExpiresAt = &t
+	}
+	return pr
 }
 
 // authCache is the last status of each extension that signs in.
@@ -207,7 +257,7 @@ func (ps *extensions) cachedAuthView(p *extension.Extension, langs ...i18n.Lang)
 		return nil, false
 	}
 	spec := p.Full.Auth
-	v = &ExtensionAuth{Title: spec.Title, Description: spec.Description, Page: spec.Page, State: authUnknown}
+	v = &ExtensionAuth{Title: spec.Title, Description: spec.Description, Page: spec.Page, Flows: slices.Clone(spec.Flows), State: authUnknown}
 	if !ps.authRuns(p) {
 		return v, true
 	}
@@ -290,8 +340,9 @@ func (ps *extensions) askAuth(ctx context.Context, id string) (*ExtensionAuth, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, authStatusWait)
 	defer cancel()
-	var st authStatus
-	if err := proc.Call(ctx, "auth.status", map[string]any{}, &st); err != nil {
+	status, err := buswire.Call(ctx, proc, extwire.AuthStatusMethod, buswire.None{})
+	st := authStatusFromWire(status)
+	if err != nil {
 		var remote *rpc.Error
 		st = authStatus{State: authError, Message: err.Error(), hubMessage: !errors.As(err, &remote) || errors.As(err, new(*i18n.Message))}
 	} else if !validAuthState(st.State) {
@@ -325,6 +376,7 @@ func (ps *extensions) keepAuthAt(p *extension.Extension, epoch uint64, st authSt
 
 // forgetAuth drops what is known of id's sign-in (its program stopped, it was removed) and tells the apps.
 func (ps *extensions) forgetAuth(id string) {
+	ps.loopback.dropExtension(id)
 	if !ps.auth.drop(id) {
 		return
 	}
@@ -427,12 +479,19 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 			return
 		}
 		var in struct {
-			Step   string            `json:"step"`
-			Values map[string]string `json:"values"`
+			Step        string            `json:"step"`
+			Values      map[string]string `json:"values"`
+			CallbackURL string            `json:"callback_url,omitempty"`
 		}
 		if err := decodeJSONBody(w, r, &in, 16<<10); err != nil {
 			writeBodyErr(w, err, err)
 			return
+		}
+		if in.CallbackURL != "" {
+			if err := extwire.ValidateLoopbackCallbackURL(in.CallbackURL); err != nil {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "invalid_callback_url", i18n.Err("hub-extension_auth.invalid_callback_url"))
+				return
+			}
 		}
 		if in.Values == nil {
 			in.Values = map[string]string{}
@@ -448,11 +507,16 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), authStepWait)
 		defer cancel()
-		var pr authPrompt
-		if err := proc.Call(ctx, "auth.step", map[string]any{"step": in.Step, "values": in.Values}, &pr); err != nil {
+		wp, err := buswire.Call(ctx, proc, extwire.AuthStepMethod, wire.AuthStepParams{
+			Step:        in.Step,
+			Values:      in.Values,
+			CallbackURL: in.CallbackURL,
+		})
+		if err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, err)
 			return
 		}
+		pr := authPromptFromWire(wp)
 		if err := authQR(&pr.Prompt); err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, err)
 			return
@@ -476,11 +540,12 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 		epoch := ps().auth.epochOf(p.Record.ID)
 		ctx, cancel := context.WithTimeout(r.Context(), authStepWait)
 		defer cancel()
-		var st authStatus
-		if err := proc.Call(ctx, "auth.logout", map[string]any{}, &st); err != nil {
+		status, err := buswire.Call(ctx, proc, extwire.AuthLogoutMethod, buswire.None{})
+		if err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, err)
 			return
 		}
+		st := authStatusFromWire(status)
 		ps().reg.Audit(r.Context(), p.Record.ID, "auth_logout", actor(r), nil)
 		cur := ps().reg.Snapshot(p.Record.ID)
 		if cur != nil && cur.Full != nil && cur.Full.Auth != nil {
@@ -498,6 +563,7 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 		v, _ := ps().cachedAuthView(p, h.requestLang(r))
 		writeExtensionJSON(w, r, v)
 	}))
+	h.loopbackAuthRoutes(api, full, running)
 }
 
 // authChanged is a program's auth.changed event: ask it again.

@@ -193,7 +193,7 @@ func normalizeOutsideDecision(in assistantwire.OutsideDecisionRequest) (reviewDe
 	}
 	options := make([]DecisionOption, 0, len(in.Options))
 	for _, o := range in.Options {
-		options = append(options, DecisionOption{ID: string(o.ID), Label: o.Label, LeadsTo: o.LeadsTo})
+		options = append(options, DecisionOption{ID: assistantwire.TodoDecisionOptionID(o.ID), Label: o.Label, LeadsTo: o.LeadsTo})
 	}
 	d, err := readDecision(in.WhyOwner, in.Title, in.Recommend, in.CostOfWaiting, options)
 	if err != nil {
@@ -431,7 +431,7 @@ func (s *Service) withdrawOutsideDecision(ctx context.Context, caller *outsideCa
 // answerOutside records one owner/default answer without any Agent or
 // supervisor delivery. Its caller holds the backing row's action lock.
 func (s *Service) answerOutside(ctx context.Context, id, asked string, answer outsideAnswer, byDefault bool) (acceptResult, error) {
-	a, err := s.askRound(id, asked)
+	a, err := s.askRound(ctx, id, asked)
 	if err != nil || a == nil || a.OutsideID == "" {
 		return acceptResult{}, err
 	}

@@ -205,6 +205,33 @@ func TestSendRefusedForAnotherReasonIsNotKept(t *testing.T) {
 	}
 }
 
+// A conversation whose runtime can no longer read it (404 not_found, reason session_unreadable) fails immediately
+// instead of being kept and retried for a day (#17176).
+func TestSendToUnreadableConversationIsNotKept(t *testing.T) {
+	const raw = "Failed to read session s1; retry, or load it with session/load"
+	h, m, k := undeliveredHub(t, func(context.Context) error {
+		return &rpc.Error{
+			Code:    proto.CodeNotFound,
+			Message: raw,
+			Data:    json.RawMessage(`{"delivered":"none","reason":"session_unreadable"}`),
+		}
+	})
+	w := sendAs(h, m, `{"text":"hi","client_msg_id":"keep-unreadable"}`)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("answer: %d %s, want 404", w.Code, w.Body)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["code"] != proto.CodeNotFound || out["reason"] != proto.NotFoundSessionUnreadable || out["delivered"] != "none" || out["detail"] != raw {
+		t.Fatalf("unexpected body: %v", out)
+	}
+	if kept := k.keeps(); len(kept) != 0 {
+		t.Fatalf("kept %+v", kept)
+	}
+}
+
 // Older owner messages to the conversation are kept: the manager refuses to prepare a newer one, and the hub keeps it
 // behind them without typing anything.
 func TestSendBehindKeptMessagesIsKeptToo(t *testing.T) {
@@ -265,5 +292,48 @@ func TestSendWithoutIDIsNotKept(t *testing.T) {
 	h, m, k := undeliveredHub(t, func(context.Context) error { return errors.New("did not start") })
 	if w := sendAs(h, m, `{"text":"hi"}`); w.Code < 500 || len(k.keeps()) != 0 {
 		t.Fatalf("answer: %d %s, keeps %d", w.Code, w.Body, len(k.keeps()))
+	}
+}
+
+// A conversation that is compacting its context refuses the owner's message (CodeConversationCompacting, nothing
+// typed): the hub keeps it with its file tags and inline base64 images, answers 202 delivered:"later", and a second
+// message sent while compaction is still running hits CodeUndeliveredAhead and is kept behind it in FIFO order.
+func TestSendRefusedCompactingIsKeptWithAttachmentsAndFIFO(t *testing.T) {
+	var tries atomic.Int32
+	h, m, k := undeliveredHub(t, func(context.Context) error {
+		tries.Add(1)
+		return &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: "conversation is still compacting"}
+	})
+	body1 := `{"text":"please check <persona-file path=\"/tmp/photo.jpg\"/>","images":["data:image/png;base64,iVBORw0KGgo="],"client_msg_id":"compact-1"}`
+	w1 := sendAs(h, m, body1)
+	if w1.Code != http.StatusAccepted || !strings.Contains(w1.Body.String(), `"delivered":"later"`) {
+		t.Fatalf("first answer: %d %s, want 202 delivered:later", w1.Code, w1.Body)
+	}
+	// Once the first message is kept, manager reports undelivered_ahead for subsequent messages.
+	k.mu.Lock()
+	k.ahead = true
+	k.mu.Unlock()
+	w2 := sendAs(h, m, `{"text":"follow-up during compaction","client_msg_id":"compact-2"}`)
+	if w2.Code != http.StatusAccepted || !strings.Contains(w2.Body.String(), `"delivered":"later"`) {
+		t.Fatalf("second answer: %d %s, want 202 delivered:later", w2.Code, w2.Body)
+	}
+	if tries.Load() != 1 {
+		t.Fatalf("node send tries = %d, want 1 (second message must queue without hitting node)", tries.Load())
+	}
+	kept := k.keeps()
+	if len(kept) != 2 {
+		t.Fatalf("kept %d messages, want 2: %+v", len(kept), kept)
+	}
+	if kept[0].Code != assistantwire.CodeConversationCompacting {
+		t.Fatalf("kept[0].Code = %q, want %q", kept[0].Code, assistantwire.CodeConversationCompacting)
+	}
+	if gotText, _ := kept[0].Params["text"].(string); !strings.Contains(gotText, `<persona-file path="/tmp/photo.jpg"/>`) {
+		t.Fatalf("kept[0] text = %q, want <persona-file> preserved", gotText)
+	}
+	if imgs, _ := kept[0].Params["images"].([]any); len(imgs) != 1 || imgs[0] != "data:image/png;base64,iVBORw0KGgo=" {
+		t.Fatalf("kept[0] images = %#v, want inline base64 image preserved", kept[0].Params["images"])
+	}
+	if kept[1].Code != assistantwire.CodeUndeliveredAhead || kept[1].Params["text"] != "follow-up during compaction" {
+		t.Fatalf("kept[1] = %+v, want undelivered_ahead second message in FIFO order", kept[1])
 	}
 }

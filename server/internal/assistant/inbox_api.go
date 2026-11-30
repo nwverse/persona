@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -48,10 +49,10 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		if q := r.URL.Query(); q.Has("since") { // only what changed since a list it had (inbox_delta.go)
-			s.writeInboxSince(w, inboxShape{all: q.Get("sources") == "all", lean: q.Get("chain") == "last"}, q.Get("since"))
+			s.writeInboxSince(r.Context(), w, inboxShape{all: q.Get("sources") == "all", lean: q.Get("chain") == "last"}, q.Get("since"))
 			return
 		}
-		s.writeInboxList(w, r.URL.Query().Get("sources") == "all") // from each item's kept bytes (inbox_list_memo.go)
+		s.writeInboxList(r.Context(), w, r.URL.Query().Get("sources") == "all") // from each item's kept bytes (inbox_list_memo.go)
 	})
 	s.handle("GET /api/v1/inbox/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -241,14 +242,35 @@ func (s *Service) inboxRoutes() {
 		if !s.inboxUp(w, r) {
 			return
 		}
-		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, map[string]any{"round": assistantwire.RoundFull}, nil); err != nil {
+		var body struct {
+			LarkReplay json.RawMessage `json:"lark_replay"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("expected one JSON object"))
+			return
+		}
+		in := assistantwire.InboxCollectRequest{Round: assistantwire.RoundFull}
+		if len(body.LarkReplay) > 0 {
+			if err := json.Unmarshal(body.LarkReplay, &in.LarkReplay); err != nil || in.LarkReplay == nil {
+				apierr.Write(w, http.StatusBadRequest, errors.New("lark_replay must be an object"))
+				return
+			}
+			in.Round = ""
+		}
+		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, in, nil); err != nil {
 			s.logf("inbox: refresh: %v", err)
 			l := i18n.OfWriter(w)
 			apierr.WriteBody(w, http.StatusBadGateway, map[string]any{"code": assistantwire.CodeInboxRefreshFailed,
 				"error": i18n.T(l, "assistant-inbox.refresh_failed"), "detail": i18n.Localize(err, l), "retryable": true})
 			return
 		}
-		s.writeInboxList(w, r.URL.Query().Get("sources") == "all")
+		s.writeInboxList(r.Context(), w, r.URL.Query().Get("sources") == "all")
 	})
 }
 

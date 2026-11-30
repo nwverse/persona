@@ -571,9 +571,9 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Severity**: P2. **Platform**: iOS.
 - **Location**: `apple/Persona/Views/Chats/ChatsView.swift:2570`, `apple/Persona/Views/Chats/ChatsView.swift:2597`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift:1063`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift:1066`, `apple/Persona/Views/Assistant/AssistantSidebar.swift:1396`.
 - **Violates**: [Gestures][gest] and [Context menus](https://developer.apple.com/design/human-interface-guidelines/context-menus): every action also exists elsewhere.
-- **Problem**: Agents rows deliberately have no swipe, so Pin, Interrupt, Close and Mark as Seen live only in a long-press menu. Memory entries delete only by swipe on iOS (the menu copy is macOS only; a Delete in the detail view was not found). Swipe actions reach VoiceOver and Switch Control as custom actions, which limits the harm. Drawer Archive has swipe plus menu.
-- **Evidence**: `#if os(macOS)` around the memory context menu.
-- **Fix**: drop the macOS guard on the memory menu and add Delete to its detail; add Pin and Mark as Seen to the chat's More menu; add named accessibility actions on rows.
+- **Problem**: Agents rows deliberately have no swipe, so Pin, Interrupt, Close and Mark as Seen live only in a long-press menu. Memory entries now offer a visible Delete with confirmation in the detail view (#18015). Swipe actions reach VoiceOver and Switch Control as custom actions, which limits the harm. Drawer Archive has swipe plus menu.
+- **Evidence**: the Agents row still depends on its long-press menu.
+- **Remaining fix**: add Pin and Mark as Seen to the chat's More menu and add named accessibility actions on rows.
 
 #### HIG-061 Image viewer disables system dismiss, shows a back chevron as Close, no escape action
 - **Severity**: P2. **Platform**: iOS.
@@ -646,6 +646,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Problem**: the first launch after pairing shows the system alert over the first screen, with no screen saying what will be sent. The code comment justifies the early grant (approval pushes are core) and the HIG exception for obviously required features partly applies. Repeated call sites do not re-prompt (the system asks once). The Notification settings page and Open Settings button are good.
 - **Evidence**: `try? await center.requestAuthorization(options: [.alert, .sound, .badge, .timeSensitive])`.
 - **Fix**: add one explainer step after pairing with a single Continue button that triggers the request; elsewhere only register when already granted. Consider provisional authorization.
+- **Resolved** (#18008): launch, pairing and sign-out only register when already allowed (`PushRegistrar.registerIfPossible`); the prompt comes from `PushRegistrar.requestPermission`, behind a one-sentence ask on the checklist and on the main screen once a Needs you card or a working agent appears (`apple/Persona/Views/Assistant/PushPermissionAsk.swift`).
 
 #### HIG-070 Haptic types do not match meaning
 - **Severity**: P2. **Platform**: iOS.
@@ -670,6 +671,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Problem**: approvals, questions, plans, screens, elicitations and the to-do decision push all break through Focus. Defensible when an agent is blocked on a person, and quiet hours downgrade to passive, but form-fill and recommendation cards are lower urgency. The per-kind selection code was not reviewed. No in-app per-kind setting exists; the view points to system Settings.
 - **Evidence**: `"interruption-level": "time-sensitive"`.
 - **Fix**: keep time-sensitive for permission and plan approvals; use active for the rest; optionally add a per-kind break-through preference.
+- **Resolved** (#18008): `time-sensitive` only for P0 permissions and screen dialogs; questions, plans, forms and decisions are `active`, P2 cards and summaries `passive` (`server/internal/hub/push_interruption.go`). Plans stay `active`: a plan waits for the user without holding a tool call. In the foreground, another chat's non-urgent notification is an in-app banner (`apple/Persona/App/ForegroundNotice.swift`).
 
 #### HIG-073 Notification Deny action is styled destructive
 - **Severity**: P2. **Platform**: iOS.

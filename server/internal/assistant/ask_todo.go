@@ -74,6 +74,9 @@ type askTodo struct {
 	// ByDefault reserves recommendation delivery, including recovery after a lost claim. A failed default clears it
 	// (askDefaultFailed), returning the question to the owner even though DueAt stays set.
 	ByDefault bool `json:"by_default,omitempty"`
+	// CardSource preserves the originating ask_user card's ledger source (e.g. decision_irreversible) so overdue
+	// deadline reminders keep the owner decision class instead of falling back to category-0 cardDecisionDeadline.
+	CardSource string `json:"card_source,omitempty"`
 }
 
 // held: an answer of a's is being sent.
@@ -133,6 +136,10 @@ func (s *Service) ownQuestionExpired(ix proto.Interaction) bool {
 
 // askExpired opens the to-do ask_user ix becomes now that its card expired (or finds the one it became already).
 func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (Todo, error) {
+	return s.questionTodo(ctx, ix, s.askTodoNotes(ctx, ix))
+}
+
+func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes string) (Todo, error) {
 	b := &s.askTodos
 	b.making.Lock()
 	defer b.making.Unlock()
@@ -145,7 +152,7 @@ func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (Todo, e
 		questions = append(questions, strings.TrimSpace(q.Question))
 	}
 	rec := askTodo{TodoID: id, Interaction: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
-		Questions: questions, QuestionDetails: ix.Questions, AskedAt: ix.CreatedAt}
+		Questions: questions, QuestionDetails: ix.Questions, AskedAt: ix.CreatedAt, CardSource: questionOwnerSource(ix)}
 	if d, ok := askDeadlineOf(ix); ok {
 		rec.Deadline, rec.Reversible, rec.Recommends = d.At, d.Reversible, d.Recommends
 	}
@@ -156,7 +163,7 @@ func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (Todo, e
 		return t, nil
 	}
 	title := clip(oneLine(questions[0]), askTitleRunes)
-	t, err := s.newTodoAs(ctx, id, title, s.askTodoNotes(ctx, ix), "", "", false) // no origin: it is no task
+	t, err := s.newTodoAs(ctx, id, title, notes, "", "", false) // no origin: it is no task
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) && pg.Code == "23505" { // another assistant on the store made it a moment ago
 		return Todo{ID: id, Title: title}, nil
@@ -167,7 +174,7 @@ func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (Todo, e
 	if _, queued, _ := s.laterQueue(ctx, id, ix.MachineID, ix.SessionID, questionLine(ix), time.Now()); !queued {
 		s.logf("ask_user %s: to-do %s is not in the briefing's queue (it is full or can't be written)", ix.ID, id)
 	}
-	s.logf("ask_user %s: expired unanswered, now to-do %s", ix.ID, id)
+	s.logf("ask_user %s: now to-do %s", ix.ID, id)
 	return t, nil
 }
 

@@ -3,9 +3,10 @@
 import { useState } from "react";
 import { PLAN_PERMISSIONS, planEditsChanged, planEditsOf, planEditsToSend, type PlanTask, type PlanTaskEdit, type TaskPlan } from "../../lib/feed";
 import { getState, hubHas, useStore } from "../../lib/store";
-import { machineStartBlocked, ULTRACODE_FEATURE } from "../../lib/ultracode";
+import { machineStartBlocked, planOffersUltracode, ULTRACODE_FEATURE } from "../../lib/ultracode";
 import { Button, Dialog } from "../../ui/atoms";
-import { UltracodeStartRow } from "../chat/Ultracode";
+import { askConfirm } from "../../ui/confirm";
+import { UltracodeStartRow } from "../chat/UltracodeControls";
 import { t } from "../../i18n";
 import { TaskWorkspaceEditor } from "./TaskWorkspace";
 
@@ -42,8 +43,8 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
   const [tasks, setTasks] = useState<PlanTaskEdit[]>(before);
   const set = (i: number, patch: Partial<PlanTaskEdit>) => setTasks((list) => list.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   const close = () => {
-    if (planEditsChanged(before, tasks) && !confirm(t("assistant-taskeditor.plan_edit_discard"))) return;
-    onClose();
+    if (!planEditsChanged(before, tasks)) return onClose();
+    void askConfirm({ title: t("assistant-taskeditor.plan_edit_discard"), message: t("assistant-taskeditor.plan_edit_discard_body"), confirmLabel: t("assistant-taskeditor.plan_edit_discard_action"), destructive: true }).then((ok) => ok && onClose());
   };
   const ready = tasks.every((x) => x.title.trim() && x.cwd.trim() && x.prompt.trim());
   return (
@@ -105,7 +106,7 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
                 <label htmlFor={`${id}-model`} className={LABEL}>{t("assistant-taskeditor.plan_edit_model")}</label>
                 <input id={`${id}-model`} value={task.model ?? ""} spellCheck={false} autoCapitalize="off" autoCorrect="off" placeholder={modelPlaceholder(plan.tasks[i]?.model, plan.tasks[i]?.tier)} onChange={(e) => set(i, { model: e.target.value })} className={FIELD} />
               </div>
-              {ultracodeOffered && (
+              {ultracodeOffered && planOffersUltracode(plan.tasks[i]!) && (
                 <div data-testid="plan-edit-ultracode">
                   <UltracodeStartRow on={task.ultracode} blocked={machineStartBlocked({ features, machines }, task.machine)} onChange={(on) => set(i, { ultracode: on })} />
                 </div>

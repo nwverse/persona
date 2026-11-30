@@ -60,6 +60,13 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 					if reviewer == "no ledger" && boundary == "ledger" {
 						continue
 					}
+					if reviewer != "leader" && verdict == reviewCancelled && activity == "view" {
+						// An open page alone does not hold a cancellation by the conversation that reviews the task
+						// (TestMainConversationCancelIgnoresAnOpenPage). That goes for a to-do without a ledger too: its
+						// first check always made the exemption, and its write boundary carries it since #18538
+						// (TestMainConversationCancelOfALedgerlessTodoIgnoresAnOpenPage).
+						continue
+					}
 					t.Run(strings.Join([]string{reviewer, verdict, activity, boundary}, "/"), func(t *testing.T) {
 						ctx := context.Background()
 						var s *Service
@@ -111,7 +118,7 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 						if boundary == "closure" {
 							lock = &s.todos.writing
 							if reviewer == "no ledger" && verdict == reviewCancelled {
-								method = "reviewDoneTodo"
+								method = "commitReviewedTodo"
 							}
 						}
 						lock.Lock()
@@ -202,20 +209,20 @@ func (st *reviewActivityStore) PutSetting(ctx context.Context, key string, value
 	return st.DB.PutSetting(ctx, key, value)
 }
 
-func (st *reviewActivityStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, guard func() error) (*db.TodoRow, bool, error) {
-	return st.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, func() error {
+func (st *reviewActivityStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
+	return st.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, expected, func() error {
 		st.beforeCommit()
 		return guard()
 	})
 }
 
-func (st *reviewActivityStore) AutoDoneTodo(ctx context.Context, id, reason string, at, work time.Time, guard func() error) (*db.TodoRow, bool, error) {
+func (st *reviewActivityStore) AutoDoneTodo(ctx context.Context, id, reason string, at, work time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error) {
 	return st.DB.AutoDoneTodo(ctx, id, reason, at, work, func() error {
 		if st.beforeCommit != nil {
 			st.beforeCommit()
 		}
 		return guard()
-	})
+	}, runs...)
 }
 
 func TestTaskReviewActivityDuringDatabaseWriteRollsBack(t *testing.T) {
@@ -237,6 +244,14 @@ func TestTaskReviewActivityDuringDatabaseWriteRollsBack(t *testing.T) {
 			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 				"todo_id": todo.ID, "verdict": verdict, "checks": checks,
 			})
+			if verdict == reviewCancelled {
+				// The commit-time recheck applies the same exemption as the first check: an open page alone does not
+				// hold a cancellation from the supervising conversation (taskCloseExempt.viewers).
+				if err != nil || todoNow(s, todo.ID).DoneAt == nil {
+					t.Fatalf("a page opened during the write held the cancellation: %v", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), "cannot be closed") {
 				t.Fatalf("activity during the transaction did not refuse the review: %v", err)
 			}

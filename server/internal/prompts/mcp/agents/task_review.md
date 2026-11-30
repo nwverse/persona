@@ -1,10 +1,8 @@
-accepted closes after delivery_gate (default merged: park verified open PRs; linked issues must close). user_check keeps task/Agent open until owner Pass and routes feedback there. If opted in at Start, accepted done cleans the idle tab unless user_check; report closed/skipped/pending, never close tabs yourself. rework caps stalled/low-ROI churn at 2 rounds (external_input/substantive_new: 10 total); accept with a note over low-ROI edge/style nitpicks. Replace stopped Agents via agent_start. Use parked with evidence for external waits; needs_user if only the owner can contact, approve, or trigger work.
+accepted closes after delivery_gate (default merged: park verified open PRs and issues). user_check keeps the task and Agent open until owner Pass. Active-work closure: accepted+user_check makes Pass confirm; needs_user never releases it. Start may opt in to idle-tab cleanup after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework: stalled/low-ROI cap 2; external_input/substantive_new cap 10 total. Replace stopped Agents with agent_start. Park external waits with evidence.
 
-For accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence), even with user_check; outcome=cannot, cancelled and criteria-free tasks keep prior rules. Other verdicts may omit checks and keep progress. Report each criterion met/not_met/dropped, then also_done. Judge the scoped brief over handovers/Agent claims; uncovered scope needs needs_user, user_check, or a linked follow-up to-do—never chat text alone.
+For accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. Outcome=cannot, cancelled and criteria-free tasks keep prior rules. For uncovered scope or outstanding Closeout Missing/Waiting, use needs_user, or record the outstanding text in deferred_scope with an open linked follow_up_todo_id. Before acceptance, including user_check, confirm each finding disposition with verdict=findings.
 
-If an outcome decision or your review leaves part of the original brief for later, use needs_user to ask, or include deferred_scope with user_check or an open linked follow_up_todo_id. Keep the remaining scope visible even when every done_when check passes.
-
-Give accepted outcome/reason/link; pass direct PR/MR/doc URL in link for needs_user when available. The hub sends conclusion cards and passes verification unless user_check. needs_user can default to recommend at 24h/deadline; irreversible/visible_to_others only remind. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. “You decide”, “This isn't what I asked for” and “Tell me the background first” return to supervision. Clarify without repeating or acting irreversibly/externally.
+Give accepted outcome/reason/link. Bare acceptance of requested read-only work needs a visible assistant reply after the latest Agent turn or the result in reason/note during supervision in its original chat. Give a direct PR/MR/doc link when available. The hub passes verification unless user_check. Reversible needs_user can default to recommend at 24h/deadline. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. Clarify owner replies without repeating or acting irreversibly/externally.
 
 A non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.{{template "shared/mcp_language" .}}
 
@@ -34,10 +32,12 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
             "required":["id"],
             "properties": {
               "id":{"type":"string"},
-              "follow_up_todo_id":{"type":"string","description":"Independent supervised to-do with the finding’s exact next action in done_when."},
-              "wait_target":{"type":"string","description":"A single finding may match the park evidence's target."},
-              "done_evidence":{"type":"string","description":"Evidence that this finding was resolved."},
-              "owner_drop_decision_id":{"type":"string","description":"Owner's manual decision, question 'Drop investigation finding <id>?', choice 'Drop', with reason."}
+              "follow_up_todo_id":{"type":"string","description":"Single supervised to-do for the exact next action in done_when (legacy)."},
+              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"Supervised to-dos splitting the next action; bind via part_of, done_when, or explicit next-action reference in title/notes. Exclusive with follow_up_todo_id."},
+              "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user card reason is the exact next action."},
+              "wait_target":{"type":"string","description":"May match one park evidence target."},
+              "done_evidence":{"type":"string","description":"Resolution evidence; the exact next action must be in done_when or a completed bound follow-up. Becomes the supervisor check."},
+              "owner_drop_decision_id":{"type":"string","description":"Owner's manual 'Drop investigation finding <id>?' decision with reason."}
             }
           }
         }
@@ -138,16 +138,16 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
     },
     "user_check": {
       "type": "boolean",
-      "description": "accepted only: user must inspect result (e.g. UI change); shows \"Please verify\" card awaiting \"Pass\" instead of auto-passing; default false"
+      "description": "accepted only: owner verifies the result or active-work closure; shows \"Please verify\" until \"Pass\"; default false"
     },
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "accepted: describe in the owner's language which work in the original brief is deferred or requires separate approval. The personal verification card shows the first 120 characters"
+      "description": "accepted: quote outstanding Closeout text or describe deferred scope in the owner's language"
     },
     "follow_up_todo_id": {
       "type": "string",
-      "description": "With deferred_scope and without user_check, identify the open to-do that owns the remaining work. Its part_of must name this to-do, or its after must name this piece of the same request"
+      "description": "Open follow-up for deferred_scope, linked through part_of or after"
     },
     "reversible": {
       "type": "boolean",

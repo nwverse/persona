@@ -78,6 +78,9 @@ func (n *Node) assistantInterrupt(id string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := p.cx.interrupt(ctx); err == nil {
+			p.mu.Lock()
+			p.turnInterrupted = true
+			p.mu.Unlock()
 			return nil
 		}
 	}
@@ -182,6 +185,19 @@ func (p *assistantProc) stop() {
 	if p.stopped.Swap(true) {
 		return
 	}
+	if p.runner != nil {
+		_ = p.runner.signal(false)
+		go func() {
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-p.exited:
+			case <-timer.C:
+				_ = p.runner.signal(true)
+			}
+		}()
+		return
+	}
 	if p.stdin != nil {
 		_ = p.stdin.Close()
 	}
@@ -264,6 +280,10 @@ func (n *Node) compactIdle(p *assistantProc) {
 	p.mu.Unlock()
 	state, _ := n.state.get(p.id)
 	if !same || !idle || state.SegmentRetired {
+		return
+	}
+	if p.cacheWarmTripped() {
+		n.recycleTrippedCacheWarm(p, false)
 		return
 	}
 	n.forgetCacheWarm(p.id)

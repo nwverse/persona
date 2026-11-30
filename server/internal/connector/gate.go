@@ -348,6 +348,21 @@ func ConfirmEach(ctx context.Context) context.Context {
 	return context.WithValue(ctx, confirmEachKey{}, true)
 }
 
+type outboundPrivacyKey struct{}
+
+// WithOutboundPrivacy lets the host require a fresh card on otherwise authorized writes.
+func WithOutboundPrivacy(ctx context.Context, needsOwner func(context.Context) bool) context.Context {
+	return context.WithValue(ctx, outboundPrivacyKey{}, needsOwner)
+}
+
+func outboundPrivacy(ctx context.Context) func(context.Context) bool {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(outboundPrivacyKey{}).(func(context.Context) bool)
+	return fn
+}
+
 func confirmsEach(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -379,9 +394,20 @@ func card(summary string) string {
 // how it was let through comes with it.
 func gate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage, ask Ask, onUsed func(ctx context.Context, id string, used int)) (*proto.ToolResult, LetThrough, *AutoConfirmApproval) {
 	each := confirmsEach(ctx)
-	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each)
+	privacy := outboundPrivacy(ctx)
+	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each && privacy == nil)
 	if d == Allow && each {
 		d = Confirm
+	}
+	if d == Allow && privacy != nil {
+		if privacy(ctx) {
+			d = Confirm
+		} else {
+			privacy = nil
+			if rule != nil && rule.use != nil {
+				d, rule, used = decide(rules, c.Manifest(), c.ID(), name, args, true)
+			}
+		}
 	}
 	if d == Allow && rule != nil && rule.use != nil && used > 0 && onUsed != nil && rule.use.id != "" {
 		onUsed(ctx, rule.use.id, used)
@@ -424,7 +450,7 @@ func gate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, c 
 								return &res, through, nil
 							}
 							summary = card(summary)
-							if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) {
+							if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) && (privacy == nil || !privacy(ctx)) {
 								through = LetThrough{
 									Kind:    ThroughAutoConfirm,
 									Summary: summary,

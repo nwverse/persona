@@ -7,6 +7,22 @@ import hubSettingsMessages from "./locales/en/settings-hubsettings.json";
 import notifyMessages from "./locales/en/notify.json";
 import assistantViewMessages from "./locales/en/lib-assistant-view.json";
 import assistantCardMessages from "./locales/en/ui-assistantcard.json";
+import engineMessages from "./locales/en/lib-engines.json";
+import workflowMessages from "./locales/en/lib-workflows.json";
+import attachedPhotoMessages from "./locales/en/chat-attachedphotos.json";
+import sidepanelMessages from "./locales/en/sidepanel.json";
+import closeoutMessages from "./locales/en/chat-closeout.json";
+import backgroundMessages from "./locales/en/chat-background.json";
+import agentStatusMessages from "./locales/en/chat-agent-status.json";
+import landMessageMessages from "./locales/en/chat-land-message.json";
+import workgroupDetailMessages from "./locales/en/chat-workgroup-details.json";
+import apiErrorDetailMessages from "./locales/en/chat-api-error-details.json";
+import agentQuotaMessages from "./locales/en/lib-agent-quota.json";
+import newAgentMessages from "./locales/en/lib-new-agent.json";
+import shortcutMessages from "./locales/en/lib-shortcuts.json";
+import nodeActionMessages from "./locales/en/lib-node-actions.json";
+import dictationMessages from "./locales/en/chat-dictation.json";
+import launcherHealthMessages from "./locales/en/lib-launcher-health.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -80,6 +96,108 @@ describe("startupMatcher", () => {
     const eagerCardKeys = new Set(["cannot_open", "from_card"]);
     for (const key of Object.keys(assistantCardMessages)) {
       expect(configured(`ui-assistantcard.${key}`), key).toBe(eagerCardKeys.has(key));
+    }
+  });
+
+  it("keeps only the cold engine, workflow, attached-photo and side-panel words in startup", () => {
+    const configured = startupMatcher(startup);
+    const catalogs: Record<string, Record<string, string>> = {
+      "lib-engines": engineMessages,
+      "lib-workflows": workflowMessages,
+      "chat-attachedphotos": attachedPhotoMessages,
+      sidepanel: sidepanelMessages,
+    };
+    // Prefix entries deliberately retain conversation_tasks_empty, agents_progress, agent_failed and background too.
+    const eager: Record<string, Set<string>> = {
+      "lib-engines": new Set(),
+      "lib-workflows": new Set([
+        "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
+        "phase_untitled", "expand_run", "collapse_run",
+      ]),
+      "chat-attachedphotos": new Set(["photo"]),
+      sidepanel: new Set(["back", "background", "close", "conversation_tasks", "conversation_tasks_empty"]),
+    };
+    for (const [namespace, messages] of Object.entries(catalogs)) {
+      for (const name of Object.keys(messages)) {
+        const key = `${namespace}.${name}`;
+        expect(configured(key), key).toBe(eager[namespace].has(name));
+      }
+    }
+  });
+
+  it("loads closeout and secondary detail words after the first screen", () => {
+    const configured = startupMatcher(startup);
+    const deferredCatalogs: Record<string, Record<string, string>> = {
+      "chat-closeout": closeoutMessages,
+      "chat-background": backgroundMessages,
+      "chat-agent-status": agentStatusMessages,
+      "chat-land-message": landMessageMessages,
+      "chat-workgroup-details": workgroupDetailMessages,
+      "chat-api-error-details": apiErrorDetailMessages,
+      "lib-agent-quota": agentQuotaMessages,
+      "lib-shortcuts": shortcutMessages,
+      "lib-node-actions": nodeActionMessages,
+      "chat-dictation": dictationMessages,
+      "lib-launcher-health": launcherHealthMessages,
+    };
+    for (const [namespace, messages] of Object.entries(deferredCatalogs)) {
+      for (const name of Object.keys(messages)) {
+        const key = `${namespace}.${name}`;
+        expect(configured(key), key).toBe(false);
+      }
+    }
+    expect(configured("chat-composer.dictate")).toBe(true);
+    for (const key of [
+      "assistant-tasks.tray_finished",
+      "assistant-tasks.tray_needs_you",
+      "assistant-tasks.tray_review",
+      "assistant-tasks.tray_running",
+      "assistant-tasks.tray_verify",
+    ]) {
+      expect(configured(key), key).toBe(true);
+    }
+    expect(typeof newAgentMessages.start_refused).toBe("string");
+    expect(configured("lib-new-agent.start_refused")).toBe(false);
+    expect(configured("terminal-full.cmd_terminal_mode")).toBe(false);
+    for (const key of [
+      "chat-interactions.reason_deny_submit",
+      "chat-interactions.reason_blocks_allow",
+      "chat-interactions.clear_deny_note",
+      "chat-interactions.outbound_sender_label",
+      "chat-interactions.outbound_sender_unavailable",
+      "chat-interactions.outbound_sender_pick_required",
+      "chat-interactions.outbound_sender_pick_available",
+      "chat-interactions.outbound_sender_none_available",
+      "chat-interactions.outbound_scope_owner_dm",
+      "chat-interactions.outbound_scope_bot_dm",
+      "agents-agentsview.cannot_send",
+      "assistant-tasks.summary_collapse",
+      "assistant-tasks.tray_empty_parked",
+      "assistant-tasks.tray_empty_pending",
+      "assistant-tasks.tray_empty_progress",
+      "assistant-tasks.tray_empty_review",
+      "assistant-tasks.tray_empty_verify",
+      "assistant-tasks.tray_expand",
+      "assistant-tasks.tray_restore",
+      "assistant-tasks.tray_shelved_hint",
+      "assistant-tasks.tray_shelved_one",
+      "assistant-tasks.tray_shelved_other",
+      "assistant-tasks.tray_view_details",
+      "assistant-tasks.tray_view_mode",
+      "assistant-tasks.tray_view_overview",
+      "chat-comments.edit",
+      "chat-comments.list_label",
+      "chat-comments.remove",
+      "lib-lark-pins.hub_upgrade",
+      "lib-todos.context_title",
+      "lib-todos.same_chat",
+      "lib-todos.spawned",
+      "lib-todos.with_project",
+      "settings.avatar",
+      "todos.ask_held",
+      "worktree.menu_new",
+    ]) {
+      expect(configured(key), key).toBe(false);
     }
   });
 });

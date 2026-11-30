@@ -464,10 +464,16 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 			platforms = u.developmentComputerPlatforms(false)
 		}
 	}
+	source := u.h.updateSource()
+	releaseURL := source.url
+	if releaseURL == "" && source.urlErr == nil && !u.h.cfg.Security.PrivateNetworkOnly {
+		// The first Web development build can also start from a hub with no release source.
+		releaseURL = officialReleaseUpdateURL
+	}
 	err := u.runDevelopment(ctx, operation, map[string]any{
 		"candidate": r.Development, "version": r.Manifest.Version, "build": r.Manifest.Build,
 		"backup_id": r.Development.BackupID, "runtime": u.h.cfg.dir,
-		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": u.h.updateURL()}, &built, nil)
+		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": releaseURL}, &built, nil)
 	if err != nil {
 		return err
 	}
@@ -529,6 +535,19 @@ func (u *updater) checkBackupBeforePause(ctx context.Context, cfg update.Develop
 	}, &struct{}{}, nil)
 }
 
+func developmentRecoveryPrograms(target string) (map[string]string, error) {
+	programs := map[string]string{"personad": target}
+	for _, name := range update.ProgramNames {
+		path := filepath.Join(filepath.Dir(target), name)
+		if _, err := os.Stat(path); err == nil {
+			programs[name] = path
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return programs, nil
+}
+
 func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, target string) (*update.DevelopmentBackup, error) {
 	u.mu.Lock()
 	updatedAt := u.currentUpdatedAtLocked()
@@ -540,14 +559,9 @@ func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, ta
 	u.startDevelopmentPhaseLocked(update.DevelopmentStep("backup", "preflight"), "")
 	u.mu.Unlock()
 	u.broadcastStatus()
-	programs := map[string]string{"personad": target}
-	for _, name := range update.ProgramNames {
-		path := filepath.Join(filepath.Dir(target), name)
-		if _, err := os.Stat(path); err == nil {
-			programs[name] = path
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, developmentPhaseError("backup", "preflight")
-		}
+	programs, err := developmentRecoveryPrograms(target)
+	if err != nil {
+		return nil, developmentPhaseError("backup", "preflight")
 	}
 	var saved update.DevelopmentBackup
 	// The hub's own writers pause around every dump and the file archive; with

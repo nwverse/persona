@@ -346,7 +346,7 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
+	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
 		return true
 	}
 	var re *rpc.Error
@@ -601,6 +601,12 @@ func localizeHeldReason(lang i18n.Lang, reason string) string {
 		return i18n.T(lang, "rpc-errors.not_delivered")
 	case i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"):
 		return i18n.T(lang, "rpc-errors.not_delivered_finished")
+	}
+	for _, key := range []string{"rpc-errors.not_delivered_botmux_owner_unresolved", "rpc-errors.not_delivered_botmux_owner_mismatch",
+		"rpc-errors.not_delivered_botmux_owner_refused"} {
+		if reason == i18n.T(i18n.Default, key) {
+			return i18n.T(lang, key)
+		}
 	}
 	if lang == i18n.ZhHans {
 		return reason
@@ -1054,8 +1060,8 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx = i18n.With(context.WithValue(cctx, heldDeliveryKey{}, try), l)
 	_, err := d.callNode(cctx, p)
 	switch {
-	case !try.called && ctx.Err() != nil:
-		return heldNotSent, "" // the manager stopping before the node was asked: it waits again
+	case !try.called && (ctx.Err() != nil || errors.Is(err, errLaneNotDispatched)):
+		return heldNotSent, "" // stopped or lane-wait timed out before the node was asked: it waits again
 	case !try.called:
 		return heldRefused, heldReason(l, err)
 	case try.err == nil:

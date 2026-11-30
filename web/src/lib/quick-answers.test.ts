@@ -1,13 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { approvalRules } from "./approval-impact-load";
 import { quickAnswers, withHeld, type HeldRow } from "./quick-answers";
 import type { Interaction } from "./types";
 
 const ix = (o: Partial<Interaction>): Interaction => ({ id: "i", machine_id: "m", session_id: "s", kind: "permission", ...o }) as Interaction;
 const opts = (n: number) => Array.from({ length: n }, (_, i) => ({ label: `选项 ${i + 1}` }));
 
+
+// the approval rules a permission row reads come in a chunk of their own (lib/approval-impact-load.ts, #18057)
+beforeAll(() => approvalRules.load());
+
 describe("quickAnswers (#4090, as iOS's 需要你 cards)", () => {
   it("allows or denies a permission with the chat card's bodies", () => {
-    const q = quickAnswers(ix({ tool_name: "Bash", tool_input: { command: "swift test" } }))!;
+    const q = quickAnswers(ix({ tool_name: "Bash", tool_input: { command: "git status" } }))!;
     expect(q.map((c) => c.label)).toEqual(["允许", "拒绝"]);
     expect(q[0].body).toEqual({ allow: true });
     expect(q[1].body).toEqual({ allow: false, message: "用户已拒绝" });
@@ -15,6 +20,18 @@ describe("quickAnswers (#4090, as iOS's 需要你 cards)", () => {
 
   it("leaves a permission with fields to fill in to its chat", () => {
     expect(quickAnswers(ix({ fields: [{ key: "password", label: "授权码", secret: true }] }))).toBeNull();
+  });
+
+  it("leaves a permission with sender_options to its chat so the owner inspects the sender picker", () => {
+    const withSenders = ix({
+      tool_name: "message_send",
+      sender_options: [
+        { key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot" },
+      ],
+      default_sender: "larkcli:bot",
+    });
+    expect(quickAnswers(withSenders)).toBeNull();
+    expect(quickAnswers(ix({ tool_name: "Bash", tool_input: { command: "git status" }, sender_options: [] }))).not.toBeNull();
   });
 
   it("answers one single-choice question of up to four options, by its wording", () => {

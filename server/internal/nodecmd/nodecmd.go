@@ -7,6 +7,9 @@ package nodecmd
 
 import (
 	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the modules that run on the node (Provider seams)
+	// A command started in a folder that does not answer: `tool` goes on from "/", the rest goes back to the folder
+	// (internal/startdir moves it before Go's os package would wait for the folder; settle decides once os has started).
+	_ "github.com/nwverse/persona/server/internal/startdir/settle"
 
 	"context"
 	"encoding/json"
@@ -65,7 +68,8 @@ const deviceUsage = `  personad resource status [resource]  shared runner status
                            words; docs/operations/link.md "Claude Code plugin")
   personad codex-start <file>
                            run the Codex launcher in file (written by the node, removed once read) with the first
-                           message as its last argument, no shell in between (docs/integrations/codex.md "Starting from the phone")`
+                           message as its last argument, no shell in between (docs/integrations/codex.md "Starting from the phone")
+` + netUsageLines
 
 // SysmonUsage is `sysmon`'s line in the usage text.
 const SysmonUsage = `  personad sysmon [n]       print this machine's system info and 1 + n metric samples (n default 3, at most 8640,
@@ -92,6 +96,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, sandbox.RunAgentExec(rest)
 	case "node":
 		return true, runNode(ctx, rest, b)
+	case "net":
+		os.Exit(netCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
@@ -136,7 +142,7 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	case "node-update-check":
 		return true, json.NewEncoder(os.Stdout).Encode(nodeupdate.Check{
 			Version: b.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Program: b.Program,
-			ResidentHandover: node.ResidentHandoverSupported, AdoptionMarker: true,
+			ResidentHandover: node.ResidentHandoverSupported, SocketHandover: node.SocketHandoverSupported, AdoptionMarker: true,
 		})
 	case "node-update-watch":
 		return true, runNodeUpdateWatch(ctx, rest)
@@ -160,7 +166,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "--attach":
-			supervised, err := residentArgs(args[1:])
+			supervised, macService, err := residentArgs(args[1:])
 			if err != nil {
 				exitNodeUsage(err)
 			}
@@ -169,7 +175,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 			// update watchdog, the herdr server, bridges) is this one's child now, and only this reaps it.
 			osproc.ReapInherited()
 			procs.AtStart()
-			return runResident(ctx, b, supervised)
+			return runResident(ctx, b, supervised, macService)
 		case "tailcat":
 			return runNodeTailcat(ctx, args[1:])
 		case "doctor":

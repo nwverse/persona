@@ -71,8 +71,10 @@ class SpkiTrustManager(
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
     private companion object {
+        private val PinPattern = Regex("[A-Za-z0-9_-]{43}")
+
         fun decodePin(pin: String): ByteArray {
-            require(pin.matches(Regex("[A-Za-z0-9_-]{43}"))) { "Invalid SPKI fingerprint" }
+            require(PinPattern.matches(pin)) { "Invalid SPKI fingerprint" }
             return Base64.getUrlDecoder().decode(pin).also { bytes ->
                 require(bytes.size == 32 && Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) == pin)
             }
@@ -229,8 +231,16 @@ class HubHttpClient(
      * endpoint stays pinned.
      */
     val systemOrigins: Set<String> = emptySet(),
+    /** Keep-alive for health-probe connections; shorter than the hub's 120 s IdleTimeout to avoid CLOSE-WAIT buildup. */
+    healthKeepAliveMillis: Long = HEALTH_KEEP_ALIVE_MILLIS,
+    /** Keep-alive for main API connections; shorter than the hub's 120 s IdleTimeout so Android closes idle sockets first. */
+    keepAliveMillis: Long = MAIN_KEEP_ALIVE_MILLIS,
 ) : AutoCloseable {
     val client: OkHttpClient
+    internal val mainConnectionPool = ConnectionPool(MAIN_MAX_IDLE_CONNECTIONS, keepAliveMillis, TimeUnit.MILLISECONDS)
+    internal val healthConnectionPool = ConnectionPool(HEALTH_MAX_IDLE_CONNECTIONS, healthKeepAliveMillis, TimeUnit.MILLISECONDS)
+    private val healthClient: OkHttpClient
+    private val clientHeaderValue = "android/$version"
     /** No fingerprint from pairing: HTTPS endpoints are checked against the system CAs and the host name. */
     val systemTrusted: Boolean = fingerprint == null
     private val trust = SpkiTrustManager(fingerprint, pins, if (systemTrusted || systemOrigins.isNotEmpty()) systemTrust() else null)
@@ -269,6 +279,7 @@ class HubHttpClient(
     init {
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         client = OkHttpClient.Builder()
+            .connectionPool(mainConnectionPool)
             .sslSocketFactory(tls.socketFactory, trust)
             .hostnameVerifier { host, session ->
                 val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
@@ -301,7 +312,7 @@ class HubHttpClient(
                 }
                 // The language the app shows, so the hub answers in it (docs/protocol/i18n.md); also on WebSocket upgrades.
                 val builder = request.newBuilder().header("Accept-Language", persona.core.contracts.ClientLanguage.tag)
-                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, "android/$version") }
+                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, clientHeaderValue) }
                 ProtocolCompatibility.operationHeaders.firstNotNullOfOrNull { request.header(it) }?.let { id ->
                     ProtocolCompatibility.operationHeaders.forEach { builder.header(it, id) }
                 }
@@ -347,6 +358,7 @@ class HubHttpClient(
                 chain.proceed(chain.request())
             }
             .build()
+        healthClient = client.newBuilder().connectionPool(healthConnectionPool).build()
     }
 
     /**
@@ -362,10 +374,12 @@ class HubHttpClient(
         expectedPin: String? = null,
     ): Health {
         val url = endpoint.baseUrl().hubUrl("/api/v1/health")
-        // A pool of its own, keeping its one connection a second after the call: with no idle connection allowed, OkHttp
-        // closes it as soon as the body's Content-Length bytes are read, and over HTTP/2 the stream's end can still be on
-        // its way in a frame of its own; the read that waits for it then fails ("Connection failed", #1519).
-        val caller = if (!fresh) client else client.newBuilder().connectionPool(ConnectionPool(1, 1, TimeUnit.SECONDS)).build()
+        // Non-fresh probes use a dedicated short-keep-alive pool (shorter than the hub's 120 s IdleTimeout) so
+        // probed-but-unselected endpoints do not linger in the main 5-minute pool and accumulate CLOSE-WAIT sockets.
+        // Fresh probes use a one-off pool keeping its one connection a second after the call: with no idle connection
+        // allowed, OkHttp closes it as soon as the body's Content-Length bytes are read, and over HTTP/2 the stream's
+        // end can still be on its way in a frame of its own; the read that waits for it then fails ("Connection failed", #1519).
+        val caller = if (!fresh) healthClient else client.newBuilder().connectionPool(ConnectionPool(1, 1, TimeUnit.SECONDS)).build()
         val proxied = systemOrigins.isNotEmpty() && systemTrusts(url)
         val call = try { caller.newCall(Request.Builder().url(url).build()).awaitResponse() }
         catch (error: Exception) {
@@ -398,7 +412,12 @@ class HubHttpClient(
      */
     fun evictConnections() {
         if (closed.get()) return
-        val _ = runCatching { client.dispatcher.executorService.execute { client.connectionPool.evictAll() } }
+        val _ = runCatching {
+            client.dispatcher.executorService.execute {
+                client.connectionPool.evictAll()
+                healthConnectionPool.evictAll()
+            }
+        }
     }
 
     private val closed = AtomicBoolean()
@@ -409,8 +428,25 @@ class HubHttpClient(
         // Closing a TLS connection writes close_notify, and callers close from the main thread (pairing's finally):
         // NetworkOnMainThreadException, thrown after the pairing was saved. The dispatcher's thread evicts instead.
         val executor = client.dispatcher.executorService
-        executor.execute { client.connectionPool.evictAll() }
+        executor.execute {
+            client.connectionPool.evictAll()
+            healthConnectionPool.evictAll()
+        }
         executor.shutdown()
+    }
+
+    companion object {
+        /** Max idle connections kept in the main API pool. */
+        const val MAIN_MAX_IDLE_CONNECTIONS = 5
+
+        /** Keep-alive for main API connections; shorter than the hub's 120 s IdleTimeout to prevent CLOSE-WAIT buildup. */
+        const val MAIN_KEEP_ALIVE_MILLIS = 60_000L
+
+        /** Max idle connections kept in the health-probe pool. */
+        const val HEALTH_MAX_IDLE_CONNECTIONS = 5
+
+        /** Keep-alive for health-probe connections; shorter than the hub's 120 s IdleTimeout to prevent CLOSE-WAIT buildup. */
+        const val HEALTH_KEEP_ALIVE_MILLIS = 30_000L
     }
 }
 

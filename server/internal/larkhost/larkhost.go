@@ -67,6 +67,10 @@ type Outbound interface {
 // ErrNoChannel: this build has no chat channel (the lark module is left out).
 var ErrNoChannel = errors.New("no chat channel in this build")
 
+// ErrGuestGone: the node no longer has the guest conversation, so the caller starts a fresh one. The module matches
+// this error by its text (modules/lark/guest.go); it cannot import this package.
+var ErrGuestGone = errors.New("the guest conversation is gone")
+
 // None is Outbound without a channel: as a bot that is switched off.
 type None struct{}
 
@@ -91,7 +95,7 @@ type Turns interface {
 	// TurnFolded: o went into a later run; owner is that run's state (Host.RunState), nil when it has none.
 	TurnFolded(ctx context.Context, o *channel.Run, owner any)
 	TurnRecalled(ctx context.Context, m channel.Folded)
-	TurnAnswer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End) error
+	TurnAnswer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End, strictTopic bool) (assistantwire.FeishuAnswerDelivery, error)
 	TurnProgressAfter(r *channel.Run) time.Duration
 	TurnProgressIdle() time.Duration
 	// Wait waits until the module's background work (the turns' workers, the chat's messages being handled) has
@@ -182,6 +186,20 @@ type Handoffs interface {
 	HandoffTick(ctx context.Context)
 }
 
+// Guests is a non-owner's @bot the group access policy let through (modules/lark/guest.go). It runs as a guest
+// conversation, one per chat and thread, and never enters the owner's conversations.
+type Guests interface {
+	// Guest accepts a trigger the manager already kept. The call returns once it is kept; the run starts afterwards.
+	// The conversation still answering its last question returns an error with assistantwire.CodeGuestBusy.
+	Guest(ctx context.Context, p assistantwire.FeishuGuestTurn) error
+	// GuestToolCall runs the guest's reply tool. own is false for any other tool, which the caller runs itself.
+	GuestToolCall(ctx context.Context, key, session, name string, args json.RawMessage) (proto.ToolResult, bool)
+	// GuestToolStep records one sanitized step of an owner-listed tool. The returned func finishes the step.
+	GuestToolStep(ctx context.Context, key, name string) func(failed bool)
+	// GuestTick ends turns nobody answered. The core's minute sweep calls it, as HandoffTick.
+	GuestTick(ctx context.Context)
+}
+
 // Layer is what the core asks of the lark module: the outbound port, the Feishu turns, the cards of what is asked, the
 // workbench, the board, the chat, pushes and the proxy replies (#13404).
 type Layer interface {
@@ -194,6 +212,7 @@ type Layer interface {
 	Board
 	Chat
 	Handoffs
+	Guests
 }
 
 // Chat is the bot's chat: the hub's events it takes (the owner's messages and presses, pairing, recalls, what the
@@ -252,6 +271,8 @@ type Host interface {
 	// What a to-do's topic lines (thread_posts.go) read of the core: the Feishu thread the to-do is bound to (ok
 	// false: none, or one of another channel), the to-do's web link, and the clock and timer the lines wait on.
 	ThreadOf(todoID string) (chatID, threadID string, ok bool)
+	// DeliverTopicLine records any outward commitment around the module's send.
+	DeliverTopicLine(ctx context.Context, todoID, chatID, threadID, anchor, key, text string, send func() error) error
 	TodoLink(web, todoID string) string
 	PostNow() time.Time
 	PostLater(d time.Duration, f func())
@@ -273,6 +294,7 @@ type Host interface {
 	OpenButton(ctx context.Context, machine, session string) botcard.Button
 	// Unreachable: the call did not reach the hub or did not come back; Offline: the hub is not connected.
 	Unreachable(err error) bool
+	AnswerDefinitelyRejected(err error) bool
 	Offline(err error) bool
 	// Answered reports a definitive hub refusal, so a status failure does not consume a push retry.
 	Answered(err error) bool
@@ -451,15 +473,26 @@ type Host interface {
 	StartHandoffGuest(ctx context.Context, handoff, text, launcher string) (machine, session string, err error)
 	RaiseHandoffDecision(ctx context.Context, handoff string, req assistantwire.OutsideDecisionRequest) (id string, err error)
 	WithdrawHandoffDecision(ctx context.Context, id string)
+	// What a group guest asks of the core (modules/lark/guest.go): start its conversation, and send a later question
+	// into the one it already has. A conversation the node no longer has comes back as ErrGuestGone.
+	StartGroupGuest(ctx context.Context, group, text, launcher string, tools []string) (machine, session string, err error)
+	SendGroupGuest(ctx context.Context, machine, session, turn, text string) error
 }
 
 // The Feishu turns without a channel: nothing is shown and an answer has nowhere to go (a run of the bot kept from a
 // build that had it ends).
+func (None) StartGroupGuest(context.Context, string, string, string, []string) (string, string, error) {
+	return "", "", ErrNoChannel
+}
+func (None) SendGroupGuest(context.Context, string, string, string, string) error {
+	return ErrNoChannel
+}
+
 func (None) TurnProgress(context.Context, *channel.Run, time.Duration, []string, string) {}
 func (None) TurnFolded(context.Context, *channel.Run, any)                               {}
 func (None) TurnRecalled(context.Context, channel.Folded)                                {}
-func (None) TurnAnswer(context.Context, *channel.Run, string, string, time.Duration, bool, bool, channel.End) error {
-	return nil
+func (None) TurnAnswer(context.Context, *channel.Run, string, string, time.Duration, bool, bool, channel.End, bool) (assistantwire.FeishuAnswerDelivery, error) {
+	return assistantwire.FeishuAnswerDelivery{}, nil
 }
 func (None) TurnProgressAfter(*channel.Run) time.Duration { return channel.ProgressAfter }
 func (None) TurnProgressIdle() time.Duration              { return channel.ProgressIdle }
@@ -540,6 +573,16 @@ func (None) HandoffToolCall(context.Context, string, string, json.RawMessage) pr
 }
 func (None) HandoffDecided(context.Context, string, string) {}
 func (None) HandoffTick(context.Context)                    {}
+
+// Group guests without a channel: nothing is taken, and a tool call is not the module's.
+func (None) Guest(context.Context, assistantwire.FeishuGuestTurn) error { return ErrNoChannel }
+func (None) GuestToolCall(context.Context, string, string, string, json.RawMessage) (proto.ToolResult, bool) {
+	return proto.ToolResult{}, false
+}
+func (None) GuestToolStep(context.Context, string, string) func(bool) {
+	return func(bool) {}
+}
+func (None) GuestTick(context.Context) {}
 
 // noBook is the records of a chat switched off: none, and nothing kept.
 type noBook struct{}

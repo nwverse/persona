@@ -202,6 +202,8 @@ type InboxItem struct {
 	// ChainSeq numbers the chain's entries; SuggestSeq is the last suggestion's version (a new one is the next).
 	ChainSeq   int `json:"chain_seq,omitempty"`
 	SuggestSeq int `json:"suggest_seq,omitempty"`
+	// ReplyApproval is the overdue reminder's receipt, not another owner request.
+	ReplyApproval *inboxReplyApproval `json:"reply_approval,omitempty"`
 	// ReplyPolicy is the latest server-side reply-policy classification for this item (inbox_reply_policy.go).
 	// Persisted, never listed.
 	ReplyPolicy *InboxReplyPolicySnapshot `json:"reply_policy,omitempty"`
@@ -309,9 +311,15 @@ func (it *InboxItem) listed() InboxItem {
 	c.RejectedReplyDrafts = nil
 	c.ArrivedAt = time.Time{}
 	c.Meta, c.Group = nil, nil
+	if c.Connector != nil && c.Connector.OwnerPromise != nil {
+		connector := *c.Connector
+		connector.OwnerPromise = nil // scoped source receipt for server actions, not a client target
+		c.Connector = &connector
+	}
 	c.ExternalPath = slices.Clone(it.ExternalPath)
 	c.ExternalAsked, c.ExternalRouteOf, c.externalMoves, c.externalChecking = "", "", nil, false
 	c.ChainSeq, c.SuggestSeq = 0, 0
+	c.ReplyApproval = nil
 	c.ReplyPolicy = nil
 	c.ReplyContentSources, c.ReplyContextTruncated, c.MailBodyTruncated = nil, false, nil
 	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts = nil, "", nil
@@ -335,7 +343,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if g := currentSuggestion(it); g != nil {
 		g := *g
-		g.Changes, g.Cwd = slices.Clone(g.Changes), ""
+		g.Mentions, g.Changes, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction = nil, "", ""
 		g.ReplyPublicationFailed = false
@@ -356,6 +364,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if it.Agent != nil { // the copy is encoded after the lock is released
 		a := *it.Agent
+		a.TaskMatchOf, a.TaskMatchHigh = "", false
 		if g := currentSuggestion(it); g != nil && suggestionAttempt(it, g.Version) != nil {
 			// Old clients send the unversioned draft through /reply. Once a version has a confirmed attempt,
 			// only its versioned retry can preserve the frozen payload and original send identity.

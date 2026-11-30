@@ -5,7 +5,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
@@ -22,7 +24,8 @@ type externalSourceStore interface {
 	UpdateExternalBinding(context.Context, assistantwire.ExternalBindingID, assistantwire.ExternalBindingInput) (assistantwire.ExternalBinding, error)
 	DeleteExternalBinding(context.Context, assistantwire.ExternalBindingID) error
 	LookupExternalBindings(context.Context, []assistantwire.ExternalRef) (assistantwire.ExternalBindingLookup, error)
-	ExternalSourceSummary(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID) (assistantwire.ExternalSourceSummary, error)
+	ExternalSourceSummary(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID, assistantwire.ExternalSummaryFilter) (assistantwire.ExternalSourceSummary, error)
+	ExternalSourceSummaryPage(context.Context, assistantwire.ExternalProvider, *assistantwire.ExternalChannelID, assistantwire.ExternalSummaryFilter, assistantwire.ExternalSummaryWindow) (assistantwire.ExternalSourceSummary, error)
 	ExternalSourcePolicies(context.Context, []assistantwire.ExternalRef, assistantwire.ExternalBindingID) ([]assistantwire.ExternalScopedPolicy, *assistantwire.ExternalBinding, error)
 	PutExternalSourcePolicy(context.Context, assistantwire.ExternalScopedPolicy) error
 }
@@ -53,6 +56,7 @@ func (x externalSourceRoutes) Register(k seam.Kernel) {
 	route(assistantwire.ExternalBindingsLookupRoute, x.lookup)
 	route(assistantwire.ExternalBindingsSummaryRoute, x.summary)
 	route(assistantwire.ExternalPoliciesReadRoute, x.readPolicy)
+	route(assistantwire.ExternalPoliciesBatchReadRoute, x.batchReadPolicies)
 	route(assistantwire.ExternalPoliciesWriteRoute, x.writePolicy)
 	route(assistantwire.ExternalPolicyEffectiveRoute, x.resolve)
 }
@@ -186,7 +190,33 @@ func (x externalSourceRoutes) lookup(w http.ResponseWriter, r *http.Request, sto
 }
 
 func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, store externalSourceStore) {
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_external_query")
+		return
+	}
+	includeDone, valid := externalSummaryBool(q, "include_done")
+	if !valid {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_include_done")
+		return
+	}
+	doneOnly, valid := externalSummaryBool(q, "done_only")
+	if !valid {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_done_only")
+		return
+	}
+	window, valid := externalSummaryWindow(q)
+	if !valid {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_summary_pagination")
+		return
+	}
+	filter := assistantwire.ExternalSummaryOpen
+	switch {
+	case doneOnly:
+		filter = assistantwire.ExternalSummaryDoneOnly
+	case includeDone:
+		filter = assistantwire.ExternalSummaryAll
+	}
 	var provider assistantwire.ExternalProvider
 	if q.Has("provider") {
 		p, err := externalbindingadapt.Provider(assistantwire.ExternalProvider(q.Get("provider")))
@@ -207,12 +237,66 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		}
 		channel = &path[0].Channel
 	}
-	summary, err := store.ExternalSourceSummary(r.Context(), provider, channel)
+	var summary assistantwire.ExternalSourceSummary
+	if window == nil {
+		summary, err = store.ExternalSourceSummary(r.Context(), provider, channel, filter)
+	} else {
+		summary, err = store.ExternalSourceSummaryPage(r.Context(), provider, channel, filter, *window)
+	}
 	if err != nil {
 		x.storeError(w, err)
 		return
 	}
 	apierr.WriteJSON(w, summary)
+}
+
+const (
+	externalSummaryDefaultLimit = 50
+	externalSummaryMaxLimit     = 100
+	externalSummaryMaxOffset    = 1_000_000
+)
+
+func externalSummaryWindow(q url.Values) (*assistantwire.ExternalSummaryWindow, bool) {
+	if !q.Has("limit") && !q.Has("offset") {
+		return nil, true
+	}
+	limit, valid := externalSummaryNumber(q, "limit", externalSummaryDefaultLimit, externalSummaryMaxLimit)
+	if !valid || limit == 0 {
+		return nil, false
+	}
+	offset, valid := externalSummaryNumber(q, "offset", 0, externalSummaryMaxOffset)
+	if !valid {
+		return nil, false
+	}
+	return &assistantwire.ExternalSummaryWindow{Limit: limit, Offset: offset}, true
+}
+
+func externalSummaryNumber(q url.Values, key string, defaultValue, maxValue int) (int, bool) {
+	values, present := q[key]
+	if !present {
+		return defaultValue, true
+	}
+	if len(values) != 1 {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(values[0], 10, 32)
+	return int(n), err == nil && n <= uint64(maxValue)
+}
+
+func externalSummaryBool(q url.Values, key string) (value, valid bool) {
+	values, present := q[key]
+	if !present {
+		return false, true
+	}
+	if len(values) == 1 {
+		switch values[0] {
+		case "true", "1":
+			return true, true
+		case "false", "0":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (x externalSourceRoutes) readPolicy(w http.ResponseWriter, r *http.Request, store externalSourceStore) {
@@ -230,6 +314,47 @@ func (x externalSourceRoutes) readPolicy(w http.ResponseWriter, r *http.Request,
 		saved = policies[0]
 	}
 	apierr.WriteJSON(w, saved)
+}
+
+const externalPolicyBatchMaxRefs = 100
+
+func (x externalSourceRoutes) batchReadPolicies(w http.ResponseWriter, r *http.Request, store externalSourceStore) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	in, err := readExternalBody[assistantwire.ExternalPolicyBatchReadRequest](w, r)
+	if err != nil {
+		return
+	}
+	if len(in.ExternalRefs) == 0 || len(in.ExternalRefs) > externalPolicyBatchMaxRefs {
+		writeExternalSourceError(w, http.StatusBadRequest, "invalid_external_refs")
+		return
+	}
+	refs := make([]assistantwire.ExternalRef, 0, len(in.ExternalRefs))
+	byRef := make(map[assistantwire.ExternalRef]assistantwire.ExternalPolicy, len(in.ExternalRefs))
+	for _, raw := range in.ExternalRefs {
+		path, err := externalbindingadapt.Path(raw)
+		if err != nil {
+			writeExternalSourceError(w, http.StatusBadRequest, "invalid_external_ref")
+			return
+		}
+		ref := path[0]
+		if _, seen := byRef[ref]; !seen {
+			refs = append(refs, ref)
+			byRef[ref] = assistantwire.ExternalPolicy{}
+		}
+	}
+	saved, _, err := store.ExternalSourcePolicies(r.Context(), refs, "")
+	if err != nil {
+		x.storeError(w, err)
+		return
+	}
+	for _, row := range saved {
+		byRef[row.ExternalRef] = row.Policy
+	}
+	out := assistantwire.ExternalPolicyBatchReadResponse{Policies: make([]assistantwire.ExternalScopedPolicy, 0, len(refs))}
+	for _, ref := range refs {
+		out.Policies = append(out.Policies, assistantwire.ExternalScopedPolicy{ExternalRef: ref, Policy: byRef[ref]})
+	}
+	apierr.WriteJSON(w, out)
 }
 
 func (x externalSourceRoutes) writePolicy(w http.ResponseWriter, r *http.Request, store externalSourceStore) {

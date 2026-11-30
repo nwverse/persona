@@ -266,7 +266,12 @@ func (c *Client) rpcOnce(ctx context.Context, method string, params any, out any
 		if cerr := ctx.Err(); cerr != nil {
 			return fmt.Errorf("herdr %s: %w", method, cerr)
 		}
-		return fmt.Errorf("%w: %v", errNoSocket, err)
+		// A dial timeout indicates a busy/overloaded herdr rather than a missing socket (#13578).
+		var ne net.Error
+		if dctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+			return fmt.Errorf("herdr %s: %w", method, err)
+		}
+		return fmt.Errorf("%w: %w", errNoSocket, err)
 	}
 	defer conn.Close()
 	return c.rpcConn(dctx, conn, method, params, out)
@@ -398,6 +403,12 @@ func (c *Client) run(ctx context.Context, out any, args ...string) error {
 func IsNotFound(err error) bool {
 	var he *Error
 	return errors.As(err, &he) && strings.HasSuffix(he.Code, "not_found")
+}
+
+// IsPaneNotFound reports whether herdr rejected a call because its target pane no longer exists.
+func IsPaneNotFound(err error) bool {
+	var he *Error
+	return errors.As(err, &he) && he.Code == "pane_not_found"
 }
 
 // IsBlocked: herdr refused an agent prompt because it takes the agent to be waiting on the user (agent_blocked).

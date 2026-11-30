@@ -65,6 +65,7 @@ import persona.core.contracts.api.ChatRepository
 import persona.core.designsystem.*
 import persona.core.designsystem.WorkStep as TimelineStep
 import persona.core.designsystem.dense
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.designsystem.row
 import persona.core.domain.lines.*
@@ -156,14 +157,19 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     }
     if (fences.isNotEmpty()) return ChatMarkdownCards(text, id, fences, bodyStyle, color, viewKeys, streaming)
     val cache = LocalChatMarkdownCache.current ?: remember { ChatMarkdownCache() }
-    // The paths there on the session's machine become links that open the files pane (PathLinks.kt).
+    // The paths there on the session's machine become links that open the files pane (PathLinks.kt) or image gallery.
     val actions = LocalChatRowActions.current
     val presence = actions?.paths
     val open = actions?.openPath
+    val gallery = LocalReplyGallery.current
+    val galleryLinks = gallery?.linkableLocalPaths().orEmpty()
     val asked = if (presence == null) emptyList() else ancillary?.paths ?:
         remember(text, presence) { PathLinks.asked(text) }
     if (presence != null && asked.isNotEmpty()) LaunchedEffect(presence, asked) { presence.ask(asked) }
-    val linkable = if (presence == null || open == null) emptySet() else asked.filterTo(LinkedHashSet(), presence::linkable)
+    val linkable = buildSet {
+        if (presence != null && open != null) asked.filterTo(this, presence::linkable)
+        if (presence == null) addAll(galleryLinks) else galleryLinks.filterTo(this, presence::linkable)
+    }
     val source = if (streaming == true) ancillaryStream.update(text, linkable = linkable).linkedMarkdown
         else remember(text, linkable) { PathLinks.markdown(text, linkable) }
     // Keep this message's rendered Markdown while its next parse runs. Falling back to raw text on each delta
@@ -177,7 +183,10 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     val outer = LocalUriHandler.current
-    val uriHandler = remember(outer, open) { if (open == null) outer else PathLinks.handler(outer, open) }
+    val openImage: ((String) -> Boolean)? = gallery?.let { g -> g::openLocalPath }
+    val uriHandler = remember(outer, open, openImage) {
+        if (open == null && openImage == null) outer else PathLinks.handler(outer, open, openImage)
+    }
     // Linked code opens its target; elsewhere a tap copies the code.
     val copy = rememberCopy()
     val codeInk = if (color == palette.ink) palette.replyCodeInk else Color.Unspecified
@@ -190,7 +199,6 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     annotator.delegate = remember(root, codeInk, copy, selecting) {
         copyingCode(root, codeInk, if (selecting) null else { words: String -> copy(words, null) })
     }
-    val gallery = LocalReplyGallery.current
     val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
     val components = remember(color, bodyStyle, palette, type, gallery) {
         markdownComponents(
@@ -213,7 +221,7 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
                 enabled = !LocalInPicture.current) },
             codeFence = { model ->
                 val raw = model.content.substring(model.node.startOffset, model.node.endOffset)
-                val group = gallery?.document?.group(raw)
+                val group = gallery?.document?.groupIndices(raw)
                 if (group != null) ReplyPictureRun(gallery, group) else MarkdownFence(raw, color, bodyStyle) {
                     // A card fence the hub's rules do not take as standalone (in a list or a quote): an example, drawn as
                     // code. Standalone ones never get here (ChatMarkdownCards).
@@ -461,25 +469,37 @@ internal fun ChatLineContent(
     val content: @Composable () -> Unit = { when (line) {
         is ChatLine.Row -> when (line.row.type) {
             "user" -> line.row.item?.item?.let { item ->
+                val injected = line.row.item?.injected
                 val source = persona.core.domain.sourceOf(item)
+                val sendFlight = LocalChatSendFlight.current
+                val flightBounds = if (sendFlight?.isTargetHidden(item.clientMsgId) == true) {
+                    Modifier.sendFlightTargetBounds(sendFlight, item.clientMsgId)
+                } else {
+                    Modifier
+                }
                 when {
+                    injected?.kind == "extension_event" -> ExtensionEventStrip(line.row.id, injected, showDetail = !hideTaskPrompts)
                     source != null -> SourceMessage(item, source, showSourceLabel, textUpdates[item.id],
                         images = userPictures(userImages, session, loader), hidePrompt = hideTaskPrompts)
-                    line.row.item?.injected != null -> InjectedLine(line.row.id, line.row.item!!.injected!!, showDetail = !hideTaskPrompts)
+                    injected != null -> InjectedLine(line.row.id, injected, showDetail = !hideTaskPrompts)
+                    // A BotMux message: as written in Lark while the chat decodes (BotmuxMessages.kt)
+                    item.botmux != null -> BotmuxUserMessage(item, userImages.isNotEmpty()) { shown ->
+                        MergedUserBubble(listOf(shown), if (shown === item) textUpdates else emptyMap(), onLastLine.takeIf { line.row.id == lastUserId },
+                            images = userPictures(userImages, session, loader), isLatest = line.row.id == lastUserId,
+                            openingSource = openingSource, bubbleModifier = flightBounds)
+                    }
                     else -> MergedUserBubble(listOf(item), textUpdates, onLastLine.takeIf { line.row.id == lastUserId },
-                        images = userPictures(userImages, session, loader), openingSource = openingSource)
+                        images = userPictures(userImages, session, loader), isLatest = line.row.id == lastUserId,
+                        openingSource = openingSource, bubbleModifier = flightBounds)
                 }
             }
-            "reply" -> line.row.item?.item?.let { item ->
+            "reply" -> line.row.item?.item?.takeUnless { botmuxSentinelHidden(it, agentSession) }?.let { item ->
                 WithLiveText(item, textUpdates[item.id], liveText[item.id], item.id in streamingItemIds) { update ->
                     val hideCloseout = closeoutReply == line.row.id && update?.streaming != true
                     // only the block goes; a reply that said nothing else is not drawn at all
                     if (!hideCloseout || !onlyCloseout(update?.text ?: item.text, cut = item.fullSize != null)) {
-                        Column(Modifier.fillMaxWidth()) {
-                            MessageContent(item, false, update, boxed = true, hideCloseout = hideCloseout)
-                            val usage = LocalReplyUsage.current[item.id]
-                            // A reply still streaming has no total yet (the web hides the bar while the turn is live).
-                            if (usage != null && update?.streaming != true) ReplyUsageFooter(item, usage)
+                        MessageContent(item, false, update, boxed = true, hideCloseout = hideCloseout) { target ->
+                            ReplyActionFooter(item, target, streaming = update?.streaming == true, usage = LocalReplyUsage.current[item.id])
                         }
                     }
                 }
@@ -494,6 +514,7 @@ internal fun ChatLineContent(
         }
         is ChatLine.Recaps -> RecapLine(line.items.map { it.item })
         is ChatLine.Viewed -> ViewedImagesRow(line.images, session, loader)
+        is ChatLine.BotmuxReplies -> BotmuxRepliesLine(line)
         is ChatLine.ModeChange -> ModeChangeDivider(line.change, agentSession)
         is ChatLine.EngineChanged -> EngineChangeDivider(line.change)
         // Glass: where the replies' model changed (#5055, ModelChanges.mark), as the transcript names both.
@@ -541,6 +562,7 @@ internal fun ChatLineContent(
         is ChatLine.End -> TimelineMark(pluralStringResource(R.plurals.chat_content_collapse_steps, line.count, line.count),
             Modifier.heightIn(min = 44.dp.row).clickable(role = Role.Button) { onToggle(line.groupId) })
         is ChatLine.Wakes -> ChatSystemLine(pluralStringResource(R.plurals.chat_content_wakes, line.turn.wakes.size, line.turn.wakes.size))
+        is ChatLine.EmptyResponse -> EmptyResponseRow(line)
     } }
     val blocks = LocalViewBlocks.current
     val views = remember(line, showToolViews) { if (showToolViews) line.toolViews() else emptyList() }
@@ -599,6 +621,19 @@ internal fun AssistantFoldLine(label: String, open: Boolean, modifier: Modifier 
 }
 
 @Composable
+private fun FoldLoadErrorRow(message: String, onRetry: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+    ) {
+        JIcon(PersonaIcons.error, null, size = Tokens.Space.m, tint = PersonaTheme.palette.cautionText, decorative = true)
+        Text(message, style = PersonaTheme.type.caption, color = PersonaTheme.palette.cautionText, modifier = Modifier.weight(1f))
+        JTextButton(stringResource(R.string.chat_failure_retry), onClick = onRetry)
+    }
+}
+
+@Composable
 private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, onFold: (Item) -> Unit,
     folding: Set<String>, errors: Map<String, String>, onFullText: (Item) -> Unit,
     style: ChatRenderStyle, textUpdates: Map<String, ChatTextUpdate>, liveText: Map<String, StateFlow<String>>,
@@ -607,13 +642,19 @@ private fun WorkStep(step: WorkItem, session: SessionKey, loader: ImageLoader, o
         is WorkItem.Folded -> {
             val item = step.item.item
             val loading = item.id in folding
-            WorkGroup(
-                summary = if (loading) pluralStringResource(R.plurals.chat_content_loading_steps, step.stepCount(), step.stepCount())
-                    else if (item.id in errors) stringResource(R.string.chat_content_load_failed)
-                    else pluralStringResource(R.plurals.chat_work_done_steps, step.stepCount(), step.stepCount()),
-                expanded = false, onToggle = { if (!loading) onFold(item) }, running = loading,
-            ) {}
-
+            val error = errors[item.id]
+            if (!loading && error != null) {
+                FoldLoadErrorRow(
+                    message = error.ifBlank { stringResource(R.string.chat_content_load_failed) },
+                    onRetry = { onFold(item) },
+                )
+            } else {
+                WorkGroup(
+                    summary = if (loading) pluralStringResource(R.plurals.chat_content_loading_steps, step.stepCount(), step.stepCount())
+                        else pluralStringResource(R.plurals.chat_work_done_steps, step.stepCount(), step.stepCount()),
+                    expanded = false, onToggle = { if (!loading) onFold(item) }, running = loading,
+                ) {}
+            }
         }
         is WorkItem.Tool -> {
             val call = step.call
@@ -753,9 +794,9 @@ private fun userPictures(images: List<Item>, session: SessionKey, loader: ImageL
  */
 @Composable
 internal fun UserBubble(text: String, id: String = "pending", pending: persona.core.contracts.api.DeliveryState? = null,
-    faded: Boolean = false, leading: (@Composable () -> Unit)? = null) {
+    faded: Boolean = false, leading: (@Composable () -> Unit)? = null, bubbleModifier: Modifier = Modifier) {
     MergedUserBubble(listOf(Item(id, role = "user", kind = "text", text = text)), menu = pending != null, pending = pending,
-        faded = faded, leading = leading)
+        faded = faded, leading = leading, bubbleModifier = bubbleModifier)
 }
 
 @Composable

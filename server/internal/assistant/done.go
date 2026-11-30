@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -889,6 +890,7 @@ func ownerActionLine(text string) string {
 
 // taskDoneCheck is one judgment, as POST /api/v1/todos/{id}/done-check answers it.
 type taskDoneCheck struct {
+	run        *db.TodoRun     // the execution observed before judging
 	Verdict    string          `json:"verdict"`
 	Reason     string          `json:"reason"`
 	WouldClose bool            `json:"would_close"`
@@ -903,6 +905,8 @@ type taskDoneCheck struct {
 	// reasonKey: the i18n key of the hub's own reason, when it decided without the model (the todo's check says it in
 	// the user's language, task_check.go); "" for the judge's.
 	reasonKey string
+	// A supervisor can look up candidates for these panes when it receives the notice.
+	unlinked []unlinkedPane
 }
 
 // autoDoneSkip says why the hub would not judge t now: "" when it would. work is when one of its agents last started
@@ -925,7 +929,7 @@ func autoDoneSkip(t Todo, work time.Time, worked bool) string {
 
 // taskReplies are the last replies of t's active agents: the whole last answer read from the agent's transcript, or
 // the session list's clipped last_text when that cannot be read.
-func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply, sideTurnBlocked bool) {
+func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply, sideTurnBlocked bool, unlinked []unlinkedPane) {
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
@@ -937,7 +941,11 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		resolved, sid, listed := s.resolveTaskSession(ctx, m.ID, a.SessionID)
 		earlier, items, read := s.lastTwoTurns(ctx, m.ID, sid)
 		if read && taskTurnAwaitingAnswer(items) {
-			return nil, false // one unfinished agent invalidates the whole task's completion evidence
+			return nil, false, nil // one unfinished agent invalidates the whole task's completion evidence
+		}
+		if listed && isUnlinkedAgyPane(resolved, items) {
+			unlinked = append(unlinked, unlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			continue // the list's preview can predate the loss of the pane's binding
 		}
 		ask, text := turnExchange(items)
 		text = s.taskAnswer(ctx, m.ID, a.SessionID, items, text)
@@ -983,7 +991,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		}
 		out = append(out, r)
 	}
-	return out, sideTurnBlocked
+	return out, sideTurnBlocked, unlinked
 }
 
 // lastTurn reads the latest exchange, not necessarily a user request about the task.
@@ -1145,21 +1153,35 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		}
 		return c, nil
 	}
-	replies, sideTurnBlocked := s.taskReplies(ctx, t)
+	replies, sideTurnBlocked, unlinked := s.taskReplies(ctx, t)
 	if c, ok := taskDoneWithoutModel(replies, sideTurnBlocked); ok {
+		if c.reasonKey == checkReasonNoReply && len(unlinked) > 0 {
+			c.reasonKey = checkReasonAgyUnlinked
+			c.Reason = i18n.T(s.lang(ctx), c.reasonKey)
+			c.unlinked = unlinked
+		}
 		if sideTurnBlocked {
 			s.logf("task %s: side-conversation reply without current task completion evidence: left open", t.ID)
 		}
 		return c, nil
 	}
-	in := taskDoneInput{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale), Delivery: s.doneNeedsDelivery(ctx),
-		Title: t.Title, Notes: t.Notes, Replies: replies}
-	if t.hasTaskRuntime() {
+	brief, hasBrief := s.briefOfTodo(t.ID)
+	in := taskDoneInput{Owner: s.owner(ctx), Language: answerLanguage(s.hello(ctx).Locale),
+		Delivery: s.deliveryGateForMode(ctx, brief.CompletionModeNow) == deliveryGateLive, Title: t.Title, Notes: t.Notes, Replies: replies}
+	if t.hasStructuredDelivery(brief) {
 		d := t.Delivery
 		if d == nil {
+			delivery, err := s.todoDeliveryPRs(ctx, t)
 			d = &TodoDelivery{State: deliveryNone}
-			if t.PRURL != "" || len(t.PRs) > 0 {
+			if err != nil || len(delivery) > 0 {
 				d.State = deliveryPR
+			}
+			var merged []string
+			if err == nil {
+				merged, err = s.todoPrerequisiteMergedPRs(ctx, t, s.settings(ctx).todosV2On())
+			}
+			if err == nil && len(merged) > 0 {
+				d.State = deliveryMerged
 			}
 		}
 		in.RuntimeDelivery = d
@@ -1174,12 +1196,15 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 			otherPR = otherPR || r.otherPR
 		}
 		in.Deployed = func(d TodoDelivery) TodoDelivery {
+			if d.State == "" && !otherPR && t.PRURL == "" && pr == "" {
+				d.State = deliveryNone
+			}
 			return s.gateDelivery(ctx, t, d, pr, otherPR)
 		}
 	}
 	// What it is judged against is its brief (#3822): the owner's words and the criteria as scope changes left them, not
 	// the latest hand-over prompt's.
-	if brief, ok := s.briefOfTodo(t.ID); ok {
+	if hasBrief {
 		in.Brief = &brief
 	}
 	if in.Brief != nil && len(in.Brief.Criteria) > 0 {
@@ -1316,31 +1341,22 @@ func judgeTaskDoneWith(ctx context.Context, m jsonModel, in taskDoneInput) (task
 	}
 	// Kept for wire compatibility. A judge may deliver a task for review, never close it (#5732).
 	c.WouldClose = false
-	if in.Checks {
-		d := judgedDelivery(out.Delivery, out.Gate, out.Unblock, in.Replies)
-		if !strings.EqualFold(strings.TrimSpace(out.Delivery), deliveryLive) &&
-			!strings.EqualFold(strings.TrimSpace(out.Delivery), deliveryOff) {
-			d.State = cmp.Or(strings.ToLower(strings.TrimSpace(out.Delivery)), deliveryNone) // live only on the judge's own word, never the agent's line alone
-		}
-		if !strings.EqualFold(strings.TrimSpace(out.Delivery), deliveryLive) && d.State == deliveryLive {
-			d.State = deliveryMerged
-		}
+	if in.Checks || in.Delivery {
+		d := judgedDelivery(out.Delivery, out.Gate, out.Unblock)
 		if in.Deployed != nil {
 			d = in.Deployed(d)
 		}
-		c.AutoCheck = autoCheckOf(in.Criteria, out.Checks, d.State)
-	}
-	if in.Delivery {
-		d := judgedDelivery(out.Delivery, out.Gate, out.Unblock, in.Replies)
-		if in.Deployed != nil {
-			d = in.Deployed(d) // live only when the running hub has the work (deploy_check.go)
+		if in.Checks {
+			c.AutoCheck = autoCheckOf(in.Criteria, out.Checks, d.State)
 		}
-		if d.State != "" {
-			d.At = time.Now()
-			c.Delivery = &d
-		}
-		if c.Verdict == verdictDone && !deliveryClosable(d.State) {
-			c.Verdict, c.WouldClose = verdictUndelivered, false
+		if in.Delivery {
+			if d.State != "" {
+				d.At = time.Now()
+				c.Delivery = &d
+			}
+			if c.Verdict == verdictDone && !deliveryClosable(d.State) {
+				c.Verdict = verdictUndelivered
+			}
 		}
 	}
 	return c, nil
@@ -1376,6 +1392,11 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 	if !s.taskCompletionCurrent(ctx, t, work) {
 		return
 	}
+	run, err := s.readTodoRun(ctx, t.ID)
+	if err != nil {
+		s.logf("task %s: read the round to judge: %v", t.ID, err)
+		return
+	}
 	c, err := s.judgeTaskDone(ctx, t)
 	if immediateRetry && err != nil && !ai.IsPaused(err) && !ai.IsNotConfigured(err) && ctx.Err() == nil {
 		// One failed call (a model service hiccup, a reply that was no verdict) is asked once more before the task is
@@ -1387,6 +1408,7 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		case <-ctx.Done():
 		}
 	}
+	c.run = run
 	stateCtx := ctx
 	if t.Supervision != nil && err != nil && ctx.Err() != nil {
 		// A judge timeout expires its own context. Use a fresh one only to verify that this is still the same stopped
@@ -1446,8 +1468,10 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if err == nil || ai.IsNotConfigured(err) {
 		s.keepTaskCheck(ctx, t, work, c) // why it is (not) done, on the todo (task_check.go)
 	}
-	if !t.hasTaskRuntime() && err == nil && c.Delivery != nil && c.Verdict != verdictNotDone {
-		s.writeTaskDelivery(ctx, t.ID, *c.Delivery, true)
+	if err == nil && c.Delivery != nil && c.Verdict != verdictNotDone {
+		if brief, _ := s.committedBriefOfTodo(t.ID); !t.hasStructuredDelivery(brief) {
+			s.writeTaskDelivery(ctx, t.ID, *c.Delivery, true)
+		}
 	}
 	if t.Supervision == nil {
 		if _, reporting := s.reporterOf(ctx, t.Origin); reporting {
@@ -1473,7 +1497,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			if !worked {
 				work = t.CreatedAt
 			}
-			ok, err := s.finishCurrentTask(ctx, t.ID, reason, work)
+			ok, err := s.finishCurrentTask(ctx, t.ID, reason, work, c.run)
 			switch {
 			case err != nil:
 				var hold *taskCloseHoldError
@@ -1513,7 +1537,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if !worked {
 		work = t.CreatedAt
 	}
-	if c.Verdict == verdictNeedsUser && !s.noteOwnerWait(ctx, t, work, c.Reason) {
+	if c.Verdict == verdictNeedsUser && !s.noteOwnerWait(ctx, t, work, c.Reason, c.run) {
 		// Do not mark the turn judged before its owner wait exists: recovery must apply this same work again after
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
 		return
@@ -1568,7 +1592,17 @@ func (s *Service) doneCheckRoute() {
 				t = cur
 			}
 		}
+		var run *db.TodoRun
+		if apply {
+			var err error
+			run, err = s.readTodoRun(ctx, t.ID)
+			if err != nil {
+				todoErr(w, err)
+				return
+			}
+		}
 		c, err := s.judgeTaskDone(ctx, t)
+		c.run = run
 		if err != nil && c.Verdict != verdictNeedsUser {
 			// An explicit owner action is deterministic and must still be applied; every other model error leaves the
 			// judgment indeterminate (#5732).
@@ -1589,6 +1623,9 @@ func (s *Service) doneCheckRoute() {
 				s.applyTaskDone(context.WithoutCancel(ctx), t, since, worked, c, nil)
 				applied = true
 			}
+		}
+		if c.reasonKey == checkReasonAgyUnlinked {
+			c.Reason = i18n.T(s.requestLang(r), c.reasonKey)
 		}
 		if !in.Apply {
 			apierr.WriteJSON(w, c)
@@ -1623,6 +1660,9 @@ func (s *Service) advanceFromLastReplies(ctx context.Context, t Todo) {
 		var replyAt time.Time
 		resolved, sid, listed := s.resolveTaskSession(ctx, m.ID, a.SessionID)
 		if items, read := s.lastTurnItems(ctx, m.ID, sid); read {
+			if listed && isUnlinkedAgyPane(resolved, items) {
+				continue
+			}
 			_, text = turnExchange(items)
 			for i := len(items) - 1; i >= 0; i-- {
 				if it := items[i]; it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) == text {

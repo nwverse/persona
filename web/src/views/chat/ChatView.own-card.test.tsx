@@ -44,6 +44,7 @@ const question = {
   questions: [{ question: "Which mock change should ship?", header: "Mock choice", options: [{ label: "Use mock", description: "Local fixture only" }] }],
   created_at: "2020-01-01T00:01:00Z",
 } as Interaction;
+const skippableQuestion = { ...question, id: "ix_question_skip", can_cancel: true } as Interaction;
 
 // A worker folded under the chat (#5120) asks too: its cards do not hold the chat's turn (lib/turn-asks.ts).
 const workerBash = { ...bash, id: "ix_worker_bash", session_id: "w1", session_title: "Worker", folded_under: "c1", folded_as: "worker" } as Interaction;
@@ -61,7 +62,7 @@ const card = (id = bash.id) => host.querySelector(`[data-card="${id}"]`);
 const tray = () => host.querySelector("[data-assistant-actionbar]");
 const nextOwn = () => host.querySelector<HTMLButtonElement>("[data-next-own-ask]");
 const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label);
-const resolves = () => fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${bash.id}/resolve`));
+const resolves = (id = bash.id) => fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${id}/resolve`));
 const revealed: string[] = [];
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 
@@ -132,6 +133,7 @@ describe("an assistant-owned approval question", () => {
     expect(area()).toBeNull();
     expect(getState().interactions.some((i) => i.id === prepared.id)).toBe(true);
     act(() => button(t("chat-interactions.allow"))!.click());
+    act(() => button(t("approval-impact.confirm"))!.click());
     await flush();
     const allows = fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/interactions/${prepared.id}/resolve`));
     expect(allows.length).toBe(1);
@@ -266,6 +268,7 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
     act(() => button(t("chat-interactions.allow"))!.click());
+    act(() => button(t("approval-impact.confirm"))!.click());
     await flush();
     expect(nextOwn()?.textContent).toBe(`${t("assistant-tasks.next_unanswered")}1`);
 
@@ -293,6 +296,7 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
     act(() => button(t("chat-interactions.allow"))!.click());
+    act(() => button(t("approval-impact.confirm"))!.click());
     await flush();
     expect(resolves().length).toBe(1);
     expect(JSON.parse(String((resolves()[0][1] as RequestInit).body))).toMatchObject({ allow: true });
@@ -313,16 +317,42 @@ describe("a Persona conversation's own approval card (#4883)", () => {
 // An approval the chat's own turn waits on starts in the visible decision pager. Needs you does not need a second copy.
 // A worker's or side session's card does not hold the turn and stays folded in the stack and behind Needs you.
 describe("cards the chat's own turn waits on", () => {
-  it("keeps an unavailable skip outside the answers and hand-back available without Skip", async () => {
+  it("keeps unavailable-Skip copy and screen cards free of implementation jargon", () => {
+    for (const key of ["chat-interactions.decision_skip_terminal", "chat-interactions.decision_skip_terminal_chat",
+      "chat-interactions.decision_skip_permission", "chat-interactions.decision_skip_plan", "chat-interactions.screen_kicker",
+      "chat-interactions.unsupported_form"]) {
+      expect(t(key)).not.toMatch(/terminal|终端|ターミナル/i);
+    }
+  });
+
+  it("does not name a hand-back action in unsupported-form copy in any language", () => {
+    for (const copy of [zh, en, ja]) {
+      expect(copy.unsupported_form).not.toMatch(/Leave to computer|交给电脑处理|コンピューターに任せる/);
+    }
+  });
+
+  it("omits unavailable Skip, keeps the plain reason, and leaves hand-back available", async () => {
     Object.assign(getState(), { interactions: [bash, question], answered: {} });
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
-    const disabledSkip = card(bash.id)?.querySelector<HTMLButtonElement>("[data-decision-actions] button[disabled]");
-    expect(disabledSkip).not.toBeNull();
-    expect(disabledSkip?.hasAttribute("data-card-answer")).toBe(false);
+    const skip = () => [...(card(bash.id)?.querySelectorAll<HTMLButtonElement>("[data-decision-actions] button") ?? [])].find((b) => b.textContent?.trim() === t("chat-interactions.decision_skip_label"));
+    expect(skip()).toBeUndefined();
+    expect(card(bash.id)?.textContent).toContain(t("chat-interactions.decision_skip_permission"));
+    expect(card(bash.id)?.textContent?.toLowerCase()).not.toContain("terminal");
     expect(card(bash.id)?.querySelector(`[aria-label="${t("chat-interactions.hand_back")}"]`)).not.toBeNull();
     act(() => above()!.querySelector<HTMLButtonElement>(`[aria-label="${t("assistant-tasks.next_decision")}"]`)!.click());
     expect(card(question.id)?.querySelector(`[aria-label="${t("chat-interactions.hand_back")}"]`)).not.toBeNull();
+  });
+
+  it("still offers Skip when the card can be skipped", async () => {
+    Object.assign(getState(), { interactions: [bash, skippableQuestion], answered: {} });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    act(() => above()!.querySelector<HTMLButtonElement>(`[aria-label="${t("assistant-tasks.next_decision")}"]`)!.click());
+    const skip = [...(card(skippableQuestion.id)?.querySelectorAll<HTMLButtonElement>("[data-decision-actions] button") ?? [])]
+      .find((b) => b.textContent?.trim() === t("chat-interactions.decision_skip_label"));
+    expect(skip).toBeDefined();
+    expect(skip?.disabled).toBe(false);
   });
 
   it("hands an approval back from the pager when Skip is unavailable", async () => {
@@ -338,6 +368,22 @@ describe("cards the chat's own turn waits on", () => {
 
   const above = () => host.querySelector("[data-decision-pager]");
   const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it("opens the selected Bash card in the assistant decision pager", async () => {
+    const second = { ...bash, id: "second-bash", tool_input: { command: "npm run build" } };
+    const previous = history.state;
+    try {
+      history.replaceState({ card: second.id }, "");
+      Object.assign(getState(), { interactions: [bash, second] });
+      act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+      await flush();
+      expect(above()?.contains(card(second.id))).toBe(true);
+      expect(card(bash.id)).toBeNull();
+      expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/resolve"))).toHaveLength(0);
+    } finally {
+      history.replaceState(previous, "");
+    }
+  });
 
   it("opens above the capsules and pages between requests without opening Needs you", async () => {
     Object.assign(getState(), { interactions: [bash, question], answered: {} });
@@ -388,5 +434,60 @@ describe("cards the chat's own turn waits on", () => {
     expect(host.querySelector(`[data-own-ask="${workerBash.id}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-own-ask="${workerQuestion.id}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-own-ask="${bash.id}"]`)).toBeNull();
+  });
+});
+
+describe("background supervisor interactions in main chat", () => {
+  const bgBash = {
+    id: "ix_bg_bash",
+    machine_id: "m1",
+    session_id: "bg1",
+    session_title: "assistant",
+    kind: "permission",
+    tool_name: "ATS",
+    tool_input: { command: "ats GET /tasks/task_75", description: "Read ATS task" },
+    created_at: "2020-01-01T00:00:00Z",
+  } as Interaction;
+
+  it("surfaces a background supervisor permission card above the main chat composer and resolves Allow", async () => {
+    upsertSession({ machine_id: "hub", session_id: "c1", title: "Persona", status: "idle", state: "idle", assistant: true, agent: "claude" } as Session);
+    upsertSession({ machine_id: "m1", session_id: "bg1", title: "assistant", status: "working", state: "needs_you", assistant: true, agent: "claude" } as Session);
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "c1", background_supervisor: "bg1", conversations: [] },
+      interactions: [bgBash],
+      answered: {},
+    });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    const bgCard = card(bgBash.id);
+    expect(bgCard).not.toBeNull();
+    expect(bgCard!.textContent).toContain(t("assistant-conversations.background_supervisor"));
+    expect(button(t("chat-interactions.allow"))).toBeDefined();
+    act(() => button(t("chat-interactions.allow"))!.click());
+    await flush();
+    expect(resolves(bgBash.id)).toHaveLength(0);
+    act(() => button(t("approval-impact.confirm"))!.click());
+    await flush();
+    const resolveCalls = resolves(bgBash.id);
+    expect(resolveCalls).toHaveLength(1);
+    expect(JSON.parse(String((resolveCalls[0][1] as RequestInit).body))).toMatchObject({ allow: true });
+  });
+
+  it("does not surface supervisor-held delegating permission cards or leak cards into non-main chats", async () => {
+    const heldBgBash = { ...bgBash, id: "ix_bg_held", delegating: true } as Interaction;
+    upsertSession({ machine_id: "hub", session_id: "other", title: "Other", status: "idle", state: "idle", assistant: true, agent: "claude" } as Session);
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "c1", background_supervisor: "bg1", conversations: [] },
+      interactions: [heldBgBash],
+      answered: {},
+    });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    expect(card(heldBgBash.id)).toBeNull();
+
+    Object.assign(getState(), { interactions: [bgBash], answered: {} });
+    act(() => root.render(<ChatView mid="hub" sid="other" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    expect(card(bgBash.id)).toBeNull();
   });
 });

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -187,6 +188,10 @@ func insertBeforeDashDash(args, extra []string) []string {
 // name, and its effort, which as the purpose's explicit choice takes precedence over the launcher's defaults.
 func codexExecutionArgs(argv []string, e modelExecution) []string {
 	var extra []string
+	argv = withoutCodexDefaultModel(argv)
+	if e.Model == "default" {
+		e.Model = ""
+	}
 	if e.Model != "" {
 		argv = withoutModelArgs(argv)
 		extra = append(extra, "--model", e.Model)
@@ -600,7 +605,12 @@ func codexThreadStart(path string) (time.Time, string) {
 		return time.Time{}, ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	reader, closeReader, err := codexRolloutReader(f)
+	if err != nil {
+		return time.Time{}, ""
+	}
+	defer closeReader()
+	sc := bufio.NewScanner(reader)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var began time.Time
 	for lines := 0; sc.Scan() && lines < 200; lines++ {
@@ -745,6 +755,11 @@ func runStartFile(f codexStartFile, codex bool) error {
 		env = append(withoutEnv(env, []string{"PERSONA_CODEX_START"}), codexStartMarker)
 		explicit = append(explicit, codexStartMarker)
 	}
+	if nodeDir := filepath.Dir(nodeclient.SocketPath()); opGuardActive(nodeDir) {
+		env = withOpGuardEnv(env, nodeDir)
+		explicit = append(explicit, opGuardEnvList(nodeDir)...)
+		explicit = append(explicit, opGuardBinCarrierEnv+"="+opGuardBinDir(nodeDir))
+	}
 	path, err := exec.LookPath(words[0])
 	if err != nil && words[0] == "codex" && runtime.GOOS != "windows" {
 		// A native launcher may exist only as an rc function or on the rc-provided PATH.
@@ -859,7 +874,7 @@ func codexShellEnvCarriers(assignments []string) (args, env []string) {
 const codexNativeStartScript = `
 builtin cd -- "$1" || exit
 shift
-` + codexShellRestoreEnv + `
+` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `
 if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
   function __persona_source_codex { "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@"; }
   if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
@@ -905,4 +920,24 @@ func codexStartExec(path string, argv, env, explicit []string) (string, []string
 		return path, argv, env, st
 	}
 	return wrapped[0], wrapped, wenv, st
+}
+
+// withoutCodexDefaultModel removes UI placeholder model flags even for a legacy saved launcher.
+func withoutCodexDefaultModel(argv []string) []string {
+	out := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--" {
+			out = append(out, argv[i:]...)
+			break
+		}
+		if argv[i] == "--model=default" {
+			continue
+		}
+		if (argv[i] == "--model" || argv[i] == "-m") && i+1 < len(argv) && argv[i+1] == "default" {
+			i++
+			continue
+		}
+		out = append(out, argv[i])
+	}
+	return out
 }

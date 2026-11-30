@@ -110,7 +110,13 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"done_when": nil})); isErr {
 		t.Fatalf("read-only with a goal and a time: %s", got)
 	}
-	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "goal": nil})); isErr {
+	first, ok := todoByTitle(s, "fix the login crash")
+	if !ok {
+		t.Fatal("the read-only plan made no to-do")
+	}
+	// Both plans answer the same request, so the second one says why it is separate work (#18725).
+	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "goal": nil,
+		"distinct_from": []TaskDistinctFrom{{TodoID: first.ID, Reason: "the read-only look stays apart from the fix"}}})); isErr {
 		t.Fatalf("writable with criteria and a time: %s", got)
 	}
 }
@@ -821,7 +827,7 @@ func TestContinuationUsesAuthorizedScope(t *testing.T) {
 	fresh, _ := f.starts[0]["prompt"].(string)
 	f.mu.Unlock()
 	plan := &TaskPlan{ID: "waiting-continuation", Conversation: "conv1", State: planOpen, Tasks: []PlanTask{
-		{Title: "Continue task", Prompt: "Continue the earlier work", Machine: "box", Continues: todo.ID, ContinuesWhy: "The earlier Agent stopped"},
+		{Title: "Continue task", Prompt: "Continue the earlier work", Machine: "box", Cwd: "/code/app", Continues: todo.ID, ContinuesWhy: "The earlier Agent stopped"},
 	}}
 	ctx := context.Background()
 	if err := s.planBriefs(ctx, "", plan.Conversation, plan.Tasks); err != nil {

@@ -42,6 +42,9 @@ export struct SettingsPage {
   private machineRevision: number = 0;
   private pairingOwnerScope: string = '';
   private mounted: boolean = false;
+  private connectorStartTimer: number = -1;
+  private connectorStartTicks: number = 0;
+  private connectorStartTarget: string = '';
   @Local appearanceRevision: number = 0;
   @Event onOpen: (page: string) => void = () => {};
   @Event onDetail: (page: string, row: ResourceRow) => void = () => {};
@@ -127,6 +130,7 @@ export struct SettingsPage {
     const current = (): boolean => this.mounted && this.active && this.page === 'appearance' && this.appearanceRevision === revision &&
       this.model === owner && owner.owns(generation, scope) && pairing === owner.pairingRevision();
     const context = this.getUIContext().getHostContext(); if (!context) return;
+    this.model.loadNextSuggestions().catch(() => undefined);
     try { await this.look.initialize(context as common.UIAbilityContext); }
     catch (_) { if (current()) this.look.error = 'device_look_storage_failed'; return; }
     if (!current()) return;
@@ -159,6 +163,7 @@ export struct SettingsPage {
     if (['session_permissions', 'session_effort', 'session_model'].includes(page) && owner.target() !== sessionTarget) return;
     this.permissionMode = Wire.text(owner.selected.data(), 'permission_mode'); this.effortMode = Wire.text(owner.selected.data(), 'effort');
     this.sessionModel = Wire.text(owner.selected.data(), 'model');
+    this.syncConnectorStartPoll();
   }
   private openDetail(page: string, item?: ManagementRow): void {
     if (!this.mounted || !this.active) return;
@@ -166,16 +171,16 @@ export struct SettingsPage {
     row.group = this.model.profile.id; row.manager = this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
-  aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; if (this.page === 'appearance') this.look.bind(undefined); }
+  aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
   @Monitor('management.extensionDetailMissing') extensionRemoved(): void { if (this.mounted && this.active && this.page === 'extension_detail' && this.management.extensionDetailMissing) this.onBack(); }
-  @Monitor('active') machineVisibilityChanged(): void { this.appearanceRevision++; if (!this.active) { this.machineRevision++; if (this.page === 'appearance') this.look.bind(undefined); } else if (this.mounted) { this.loadSettingsPage(); this.loadLook(); } }
-  @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } }
-  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); }
-  @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions'].includes(this.page)) this.loadSettingsPage(); }
+  @Monitor('active') machineVisibilityChanged(): void { this.appearanceRevision++; if (!this.active) { this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); } else if (this.mounted) { this.loadSettingsPage(); this.loadLook(); this.syncConnectorStartPoll(); } }
+  @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
+  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
+  @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions'].includes(this.page)) this.loadSettingsPage(); this.syncConnectorStartPoll(); }
   @Monitor('management.catalogRows') catalogRowsChanged(): void { this.syncCatalogRows(); }
 
   @Monitor('management.rows', 'management.scheduleRuns', 'management.channelDetail', 'management.selectedId', 'page', 'model.profile', 'machineOwner')
-  managementRowsChanged(): void { this.syncManagementRows(); }
+  managementRowsChanged(): void { this.syncManagementRows(); this.syncConnectorStartPoll(); }
 
   @Monitor('management.extensionConfigFields', 'management.extensionSecretFields', 'management.authFields', 'management.connectorFields', 'management.channelFields', 'management.selectedId', 'page', 'model.profile')
   inputRowsChanged(): void { this.syncInputRows(); }
@@ -869,7 +874,7 @@ export struct SettingsPage {
         Row({space:10}) {
           Button({type:ButtonType.Normal}) {
             Row({space:7}) { SymbolGlyph(Symbols.plus).fontSize(16).fontColor([Colors.link]); Text(tr('create')).fontSize(15).fontWeight(FontWeight.Medium).fontColor(Colors.link) }
-          }.height(38).padding({left:13,right:13}).borderRadius(18).backgroundColor(Colors.surface).bindMenu(this.scheduleCreateMenu).id('schedules.create')
+          }.height(38).padding({left:13,right:13}).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.surface).bindMenu(this.scheduleCreateMenu).id('schedules.create')
           Blank().layoutWeight(1)
           Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.refresh).fontSize(16).fontColor([Colors.ink]) }
             .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('refresh'))
@@ -881,7 +886,7 @@ export struct SettingsPage {
         ListItem() {
           Column() {
             Row({space:10}) {
-              Stack() { SymbolGlyph(Symbols.calendar).fontSize(18).fontColor([Colors.teal]) }.width(32).height(32).backgroundColor(Colors.control).borderRadius(8)
+              Stack() { SymbolGlyph(Symbols.calendar).fontSize(18).fontColor([Colors.teal]) }.width(32).height(32).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
               Column({space:4}) {
                 Text(binding.value.title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
                 if (binding.value.detail || Wire.text(binding.value.raw,'last_status'))
@@ -902,7 +907,7 @@ export struct SettingsPage {
         ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('run_started') }) })
       }.onClick(() => { const target = this.management.scheduleReceiptChat(this.model); if (target) this.onChat(target); }).id('schedule.receipt')
       if (!this.management.rows.length && !this.management.loading && !this.management.error)
-        ListItem() { Text(tr('phone_no_schedules')).fontSize(15).fontColor(Colors.secondary).padding(16).width('100%').backgroundColor(Colors.surface).borderRadius(14) }
+        ListItem() { Text(tr('phone_no_schedules')).fontSize(15).fontColor(Colors.secondary).padding(16).width('100%').backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard) }
       if (this.scheduleRunBindings.length) ListItem() { PhoneSectionTitle({text:tr('phone_history')}) }
       ForEach(this.scheduleRunBindings, (binding: BoundRow<ManagementRow>) => {
         ListItem() {
@@ -912,7 +917,7 @@ export struct SettingsPage {
               Text([Wire.text(binding.value.raw,'status'),this.scheduleTime(Wire.text(binding.value.raw,'at') || Wire.text(binding.value.raw,'due'))].filter((v:string) => !!v).join(' · ')).fontSize(13).fontColor(Colors.secondary)
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             SymbolGlyph(Symbols.expand).fontSize(13).fontColor([Colors.secondary])
-          }.padding(13).width('100%').backgroundColor(Colors.surface).borderRadius(12)
+          }.padding(13).width('100%').backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
         }.id('schedule.run.' + binding.value.id)
           .onClick(() => { const target = this.management.scheduleRunChat(this.model, binding.value); if (target) this.onChat(target); })
       }, (binding: BoundRow<ManagementRow>) => binding.key)
@@ -1145,18 +1150,61 @@ export struct SettingsPage {
     if (!this.model.larkModuleAllowed() && ['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot'].includes(normalized)) return false;
     return true;
   }
+  private connectorStarting(raw: Record<string, Object>): boolean {
+    return Wire.text(raw, 'status') === 'starting';
+  }
+  private connectorStatusText(status: string): string {
+    return status === 'starting' ? tr('connector_status_starting') : status;
+  }
+  private stopConnectorStartPoll(): void {
+    if (this.connectorStartTimer !== -1) {
+      clearInterval(this.connectorStartTimer);
+      this.connectorStartTimer = -1;
+    }
+    this.connectorStartTicks = 0;
+    this.connectorStartTarget = '';
+  }
+  private syncConnectorStartPoll(): void {
+    const raw = this.selectedConnector()?.raw;
+    const shouldPoll = this.mounted && this.active && this.page === 'connector_detail' && this.model.connected &&
+      this.connectorAllowed(this.management.selectedId) && !!raw && this.connectorStarting(raw) &&
+      Wire.bool(raw, 'enabled', true);
+    if (!shouldPoll) {
+      this.stopConnectorStartPoll();
+      return;
+    }
+    const target = this.model.scope() + '|' + this.model.profile.manager + '|' + this.management.selectedId;
+    if (this.connectorStartTimer !== -1 && this.connectorStartTarget === target) return;
+    this.stopConnectorStartPoll();
+    this.connectorStartTarget = target;
+    this.connectorStartTimer = setInterval(() => {
+      if (!this.mounted || !this.active || this.page !== 'connector_detail' || !this.model.connected ||
+        !this.model.isAppInForeground()) return;
+      if (this.management.loading || this.management.saving) return;
+      if (++this.connectorStartTicks > 60) {
+        this.stopConnectorStartPoll();
+        return;
+      }
+      void this.management.refreshConnectorDetail(this.model);
+    }, 3000);
+  }
   @Builder connectorDetailPage() {
     List() {
       if (!this.connectorAllowed(this.management.selectedId)) {
         ListItem() { Text(tr('read_only')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset) }
       } else {
-      if (Wire.text(this.selectedConnector()?.raw || {}, 'status')) ListItem() { Text(Wire.text(this.selectedConnector()?.raw || {}, 'status')).padding(Tokens.inset) }
+      if (Wire.text(this.selectedConnector()?.raw || {}, 'status')) ListItem() { Text(this.connectorStatusText(Wire.text(this.selectedConnector()?.raw || {}, 'status'))).padding(Tokens.inset) }
       if (this.selectedConnector() && Wire.text(this.selectedConnector()?.raw || {}, 'account'))
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('account'), secondaryText: Wire.text(this.selectedConnector()?.raw || {}, 'account') }) }) }
       if (this.selectedConnector() && Wire.text(this.selectedConnector()?.raw || {}, 'via'))
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('via'), secondaryText: Wire.text(this.selectedConnector()?.raw || {}, 'via') }) }) }
       if (this.selectedConnector() && Wire.text(this.selectedConnector()?.raw || {}, 'error'))
-        ListItem() { Text(Wire.text(this.selectedConnector()?.raw || {}, 'error')).fontColor($r('app.color.persona_danger')).padding(Tokens.inset) }
+        ListItem() {
+          Text(Wire.text(this.selectedConnector()?.raw || {}, 'error'))
+            .fontColor(['starting', 'rate_limited'].includes(Wire.text(this.selectedConnector()?.raw || {}, 'status'))
+              ? $r('sys.color.font_secondary') : $r('app.color.persona_danger'))
+            .padding(Tokens.inset)
+        }
       if (this.selectedConnector() && Wire.has(this.selectedConnector()?.raw || {}, 'enabled')) ListItem() {
         Row() {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('enabled') }) }).layoutWeight(1)
@@ -1178,12 +1226,12 @@ export struct SettingsPage {
             .onChange((value: boolean) => this.management.setConnectorSetting(this.model, this.selectedConnector() as ManagementRow, 'archive', value))
         }
       }
-      if (this.selectedConnector() && Wire.strings(this.selectedConnector()?.raw || {}, 'guide').length > 0) {
+      if (this.selectedConnector() && !['ok', 'starting'].includes(Wire.text(this.selectedConnector()?.raw || {}, 'status')) && Wire.strings(this.selectedConnector()?.raw || {}, 'guide').length > 0) {
         ForEach(Wire.strings(this.selectedConnector()?.raw || {}, 'guide'), (line: string) => {
           ListItem() { Text(line).padding(Tokens.inset) }
         }, (line: string) => line)
       }
-      if (this.selectedConnector() && Wire.strings(this.selectedConnector()?.raw || {}, 'capabilities').includes('login')) {
+      if (this.selectedConnector() && !this.connectorStarting(this.selectedConnector()?.raw || {}) && Wire.strings(this.selectedConnector()?.raw || {}, 'capabilities').includes('login')) {
         if (Wire.text(this.management.connectorPrompt, 'url')) ListItem() { Text(Wire.text(this.management.connectorPrompt, 'url')).copyOption(CopyOptions.LocalDevice).padding(Tokens.inset) }
         if (Wire.text(this.management.connectorPrompt, 'user_code')) ListItem() { Text(Wire.text(this.management.connectorPrompt, 'user_code')).copyOption(CopyOptions.LocalDevice).padding(Tokens.inset) }
         if (Wire.text(this.management.connectorPrompt, 'hint')) ListItem() { Text(Wire.text(this.management.connectorPrompt, 'hint')).padding(Tokens.inset) }
@@ -1462,6 +1510,34 @@ export struct SettingsPage {
                 .onSelect(this.appearanceSelector('group', this.appearanceRevision)).id('appearance.agent-grouping')
             } else LoadingProgress().width(Tokens.touch).height(Tokens.touch).accessibilityText(tr('loading'))
           }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine }).width('100%')
+          if (this.model.nextSuggestionsValue !== null) {
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+            Row({ space: Tokens.inset }) {
+              Column({ space: Tokens.fine }) {
+                Text(tr('next_suggestions_title'))
+                  .fontSize(Tokens.body)
+                  .maxFontScale(Tokens.interfaceFontMaxScale)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Text(tr('next_suggestions_note'))
+                  .fontSize(Tokens.caption)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.model.nextSuggestionsValue === true })
+                .selectedColor(Colors.action)
+                .enabled(!this.model.nextSuggestionsSaving && (this.model.connected || this.model.demo))
+                .onChange((value: boolean) => {
+                  if (this.model.nextSuggestionsValue !== null && value !== this.model.nextSuggestionsValue) {
+                    Haptics.selection();
+                    this.model.setNextSuggestions(value).catch(() => undefined);
+                  }
+                })
+                .accessibilityText(tr('next_suggestions_title'))
+                .id('appearance.next-suggestions')
+            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+          }
           if (this.model.agentsDisplaySupported) {
             Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
             Row({ space: Tokens.inset }) {
@@ -1530,6 +1606,29 @@ export struct SettingsPage {
       }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.gap })
       if (this.notifications.error) ListItem() { Text(trError(this.notifications.error)).fontColor($r('app.color.persona_danger')).padding(Tokens.page) }
       ListItem() { LiveViewSettingsCard() }
+      ListItem() {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.inset }) {
+            Text(tr('push_intercepts_title'))
+              .fontSize(Tokens.body)
+              .maxFontScale(Tokens.interfaceFontMaxScale)
+              .fontColor(Colors.ink)
+              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(Tokens.meta).fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.page, right: Tokens.page })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+        .onClick(() => { Haptics.tap(); this.onOpen('push_intercepts'); })
+        .id('settings.notifications.push_intercepts')
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
   }
 

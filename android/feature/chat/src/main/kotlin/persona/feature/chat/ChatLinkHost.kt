@@ -34,6 +34,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import persona.core.designsystem.*
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.feature.inbox.LarkDocumentLink
 import persona.feature.inbox.LarkDocumentPrefetch
@@ -83,6 +84,7 @@ fun ChatLinkHost(
     val resources = LocalResources.current
     val webFeatures = LocalChatWebFeatures.current
     val webDownloader = LocalChatWebDownloader.current
+    val directVideoProber = LocalChatDirectVideoProber.current
     val pool = remember(context, webFeatures) { ChatWebViewPool(context, webFeatures) }
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -91,15 +93,14 @@ fun ChatLinkHost(
     val appLinks by rememberUpdatedState(LocalChatAppLinks.current)
     val hubLinks by rememberUpdatedState(LocalChatHubLinks.current)
     val lark = LocalLarkFeatures.current
-    var url by remember { mutableStateOf<String?>(null) }
-    /** The manager the page that opened [url] named (ManagerUriHandler); null: [manager]. */
-    var linkManager by remember { mutableStateOf<String?>(null) }
-    /** "machine name :port" while the sheet shows one of the machine's ports (docs/operations/ports.md "Forwarding"). */
-    var forwarded by remember { mutableStateOf<String?>(null) }
+    val card = remember { ChatLinkCardState() }
+    var url by card::url
+    var linkManager by card::manager
+    var forwarded by card::forwarded
+    var unsupported by card::unsupported
+    var external by card::external
     val portsState = rememberUpdatedState(LocalChatPorts.current)
     val ports by portsState
-    var unsupported by remember { mutableStateOf(false) }
-    var external by remember { mutableStateOf<String?>(null) }
     var opening by remember { mutableIntStateOf(0) }
     var closeRequest by remember { mutableIntStateOf(0) }
     val linkMenu = remember { ChatLinkMenuState() }
@@ -141,26 +142,7 @@ fun ChatLinkHost(
         }
     } }
     val visibility by rememberUpdatedState(onVisibilityChanged)
-    LaunchedEffect(url) { visibility(url != null) }
-    DisposableEffect(pool, lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) pool.pause()
-            if (event == Lifecycle.Event.ON_START) pool.resume()
-        }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
-    }
-    // Memory pressure (the app in the background, or the system asks): pages not on screen go; each is a renderer.
-    DisposableEffect(pool, context) {
-        val callbacks = object : ComponentCallbacks2 {
-            override fun onTrimMemory(level: Int) { if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) pool.trimMemory() }
-            override fun onConfigurationChanged(newConfig: Configuration) = Unit
-            @Deprecated("Superseded by onTrimMemory")
-            override fun onLowMemory() = pool.trimMemory()
-        }
-        context.applicationContext.registerComponentCallbacks(callbacks)
-        onDispose { context.applicationContext.unregisterComponentCallbacks(callbacks) }
-    }
+    ChatLinkHostEffects(pool, context, lifecycle, url, visibility)
     ChatLinkPrefetch(preloadUrls, isScrolling, scrolling, lifecycleState, pool, portsState, lark, manager)
     val picks = if (onHandToPersona != null) listOf(ChatLinkPick.HandToPersona)
         else listOfNotNull(ChatLinkPick.Edit.takeIf { onEdit != null }, ChatLinkPick.Context.takeIf { onContext != null })
@@ -215,12 +197,24 @@ fun ChatLinkHost(
                 var generation by remember(target) { mutableIntStateOf(0) }
                 // A Feishu link the hub shows natively (the Lark extension, #1530): a document's reader or a Moments post.
                 val native = remember(target, lark) { larkNativeLink(target, lark) }
+                val directVideo = remember(target, native) { ChatLinkDirectVideoState(target, native) }
+                val directVideoUrl = directVideo.url
                 // Whether that native view switched to the web page ("Switch to web page", or a read that failed): then the card's
                 // "Refresh", progress and crash row are the page's again.
                 var nativeWebpage by remember(target) { mutableStateOf(false) }
                 val nativeShown = native != null && !nativeWebpage
-                // The WebView is only taken (and loaded) once a page shows it: a native view reads without it.
-                val view = remember(pool, target, generation, nativeShown) { if (nativeShown) null else pool.acquire(target) }
+                LaunchedEffect(target, native, directVideo.probedByExtension, directVideoProber) {
+                    if (native == null && !directVideo.probedByExtension && !isDirectDownloadUrl(target)) {
+                        directVideo.url = directVideoProber.probe(target)
+                    }
+                }
+                val directVideoShown = directVideoUrl != null
+                val directVideoState = remember(directVideoUrl) { ChatDirectVideoState() }
+                var directVideoFullscreen by remember(target) { mutableStateOf(false) }
+                // The WebView is only taken (and loaded) once a page shows it: native readers and direct videos render without it.
+                val view = remember(pool, target, generation, nativeShown, directVideoShown) {
+                    if (nativeShown || directVideoShown) null else pool.acquire(target)
+                }
                 var editing by remember(target) { mutableStateOf<ChatLinkContext?>(null) }
                 var handing by remember(target) { mutableStateOf<ChatLinkContext?>(null) }
                 var menu by remember { mutableStateOf(false) }
@@ -252,45 +246,49 @@ fun ChatLinkHost(
                 }
                 val currentDownloader by rememberUpdatedState(webDownloader)
                 val currentFeedback by rememberUpdatedState(feedback)
+                val viewBindings = remember(view) { ChatLinkViewBindings() }
                 if (view != null) {
-                    // Only a committed composition activates the view; acquires from abandoned compositions stay evictable.
-                    SideEffect { view.picks = picks; pool.activate(view) }
-                    // Only the view going away releases it: a change of picks must not destroy the page being shown.
-                    DisposableEffect(view) {
-                        val downloadJob = SupervisorJob(scope.coroutineContext[Job])
-                        val downloadScope = CoroutineScope(scope.coroutineContext + downloadJob)
-                        view.onPick = picked
-                        view.onExternal = { external = it }
-                        view.onDownload = { request ->
-                            val key = view.downloadGuard.tryStart(request.url)
-                            if (key != null) {
-                                val isForwardedPage = forwarded != null
-                                downloadScope.launch {
-                                    var completed = false
-                                    try {
-                                        val _ = handleWebDownload(context, resources, currentDownloader, request, isForwardedPage) { notice, style ->
-                                            val _ = currentFeedback?.notice(notice, style)
-                                        }
-                                        completed = true
-                                    } finally {
-                                        view.downloadGuard.finish(key, applyCooldown = completed)
+                    ChatLinkWebEffects(view, pool, picks, picked, scope, forwarded, viewBindings)
+                }
+                val directVideoDownloadGuard = remember(target) { ChatWebDownloadGuard() }
+                val startDirectVideoDownload: (() -> Unit)? = directVideoUrl?.takeIf { forwarded == null }?.let { mediaUrl ->
+                    {
+                        val key = directVideoDownloadGuard.tryStart(mediaUrl)
+                        if (key != null) {
+                            scope.launch {
+                                var completed = false
+                                try {
+                                    val request = ChatWebDownloadRequest(
+                                        url = mediaUrl,
+                                        userAgent = "",
+                                        contentDisposition = "",
+                                        mimeType = "",
+                                        contentLength = -1L,
+                                    )
+                                    val _ = handleWebDownload(context, resources, currentDownloader, request, isForwarded = false) { notice, style ->
+                                        val _ = currentFeedback?.notice(notice, style)
                                     }
+                                    completed = true
+                                } finally {
+                                    directVideoDownloadGuard.finish(key, applyCooldown = completed)
                                 }
                             }
                         }
-                        onDispose {
-                            downloadJob.cancel()
-                            view.downloadGuard.clear()
-                            pool.release(view)
-                        }
                     }
                 }
+                val openDirectVideoInBrowser: () -> Unit = {
+                    val mediaUrl = directVideoUrl ?: target
+                    val noBrowser = resources.getString(R.string.chat_link_no_browser)
+                    if (!openInSystemBrowser(context, mediaUrl)) currentFeedback?.notice(noBrowser)
+                }
                 fun close() {
+                    directVideoFullscreen = false
                     view?.exitCustomView()
                     scope.launch { drag.animateTo(LinkDetent.Hidden) }
                 }
                 fun back() {
                     when {
+                        directVideoFullscreen -> directVideoFullscreen = false
                         view != null && view.exitCustomView() -> Unit
                         view != null && !view.gone && view.canGoBack() -> view.goBack()
                         else -> close()
@@ -310,56 +308,31 @@ fun ChatLinkHost(
                     .shadow(Tokens.Space.s, shape).clip(shape).background(palette.surfaceOpaque)
                     .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Horizontal))
                     .consumeWindowInsets(safeDrawing.only(WindowInsetsSides.Top))) {
-                    Column(Modifier.fillMaxWidth().anchoredDraggable(drag, Orientation.Vertical)) {
-                        Box(Modifier.align(Alignment.CenterHorizontally).padding(top = Tokens.Space.s).size(Tokens.Space.Standard.xxl, Tokens.Space.Standard.xs)
-                            .clip(PersonaTheme.shapes.controlShape).background(palette.ink3))
-                        Row(Modifier.fillMaxWidth().padding(end = Tokens.Space.xs), verticalAlignment = Alignment.CenterVertically) {
-                            JIconButton(PhIcons.CaretLeft, stringResource(R.string.chat_link_back), { back() })
-                            Column(Modifier.weight(1f)) {
-                                Text((if (native != null && (nativeShown || view?.pageTitle.isNullOrBlank())) nativeTitle ?: nativeFallback else view?.pageTitle.orEmpty()).ifBlank { stringResource(R.string.chat_link_page) }, style = PersonaTheme.type.bodyStrong, color = palette.ink,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(forwarded ?: view?.currentUrl.orEmpty().ifBlank { target }, style = PersonaTheme.type.micro, color = palette.ink3,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            // The whole of a native page as context (iOS LinkSheet, web ContextButton): a document goes
-                            // by its link and the whole-document marker (the agent reads it), a post with its text once it is read.
-                            val whole = ChatLinkContext.whole(native, nativeWhole)
-                            if (whole != null && onContext != null) JIconButton(PhIcons.Quotes,
-                                stringResource(if (native is LarkNativeLink.Document) R.string.chat_link_context_doc else R.string.chat_link_context_post), {
-                                    picked(ChatLinkPick.Context, ChatLinkContext("context", nativeTitle ?: nativeFallback, target, whole))
-                                })
-                            JIconButton(if (drag.currentValue == LinkDetent.Full) PhIcons.CaretDown else PhIcons.CaretUp,
-                                stringResource(if (drag.currentValue == LinkDetent.Full) R.string.chat_link_peek else R.string.chat_link_full),
-                                { scope.launch { drag.animateTo(if (drag.currentValue == LinkDetent.Full) LinkDetent.Peek else LinkDetent.Full) } })
-                            Box {
-                                val copy = rememberCopy()
-                                val page = { view?.currentUrl?.let { ChatLinks.webUrl(it) } ?: target }
-                                JIconButton(PhIcons.DotsThree, stringResource(R.string.chat_link_actions), { menu = true })
-                                val copied = stringResource(R.string.chat_link_copied)
-                                val noBrowser = stringResource(R.string.chat_link_no_browser)
-                                // A forwarded port's address is the phone's own loopback: no other app could open it.
-                                JMenu(menu, { menu = false }, listOfNotNull(
-                                    JAction(stringResource(R.string.chat_link_copy), PhIcons.LinkSimple) {
-                                        copy(page(), copied)
-                                    }.takeIf { forwarded == null },
-                                    JAction(stringResource(R.string.chat_link_reload), PhIcons.ArrowClockwise, enabled = nativeShown || view?.gone == false) {
-                                        if (nativeShown) nativeRefresh++ else view?.reload()
-                                    },
-                                    if (forwarded != null) null else JAction(stringResource(R.string.chat_link_open_browser), PhIcons.ArrowSquareOut) {
-                                        val opened = runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page())).addCategory(Intent.CATEGORY_BROWSABLE))
-                                        }.isSuccess
-                                        if (!opened) feedback?.notice(noBrowser)
-                                    },
-                                    JAction(stringResource(R.string.chat_link_share), PhIcons.ShareNetwork) {
-                                        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, page())
-                                        val _ = runCatching { context.startActivity(Intent.createChooser(send, null)) }
-                                    }.takeIf { forwarded == null },
-                                ))
-                            }
-                            JIconButton(PhIcons.X, stringResource(R.string.chat_link_close), ::close)
-                        }
-                    }
+                    ChatLinkCardHeader(
+                        target = target,
+                        drag = drag,
+                        view = view,
+                        directVideoShown = directVideoShown,
+                        directVideoUrl = directVideoUrl,
+                        native = native,
+                        nativeShown = nativeShown,
+                        nativeTitle = nativeTitle,
+                        nativeFallback = nativeFallback,
+                        nativeWhole = nativeWhole,
+                        onContext = onContext,
+                        picked = picked,
+                        onBack = ::back,
+                        forwarded = forwarded,
+                        onAnimate = { scope.launch { drag.animateTo(it) } },
+                        menu = menu,
+                        onMenu = { menu = it },
+                        nativeRefresh = { nativeRefresh++ },
+                        directVideoState = directVideoState,
+                        startDirectVideoDownload = startDirectVideoDownload,
+                        context = context,
+                        feedback = feedback,
+                        close = ::close,
+                    )
                     if (view != null && !view.gone && view.loadProgress < 100 && view.failure == null)
                         JLinearProgress(view.loadProgress / 100f, Modifier.padding(horizontal = pagePadding))
                     if (view != null) (if (view.gone) stringResource(R.string.chat_link_crashed) else view.failure)?.let { error ->
@@ -387,6 +360,20 @@ fun ChatLinkHost(
                             else if (native is LarkNativeLink.MomentsPost)
                                 LarkMomentsLink(native.postId, target, Modifier.fillMaxWidth().weight(1f), nativePicks, nativeRefresh, read, page)
                         }
+                    } else if (directVideoUrl != null) {
+                        if (!directVideoFullscreen) {
+                            ChatDirectVideoPlayer(
+                                url = directVideoUrl,
+                                state = directVideoState,
+                                fullscreen = false,
+                                onFullscreenChange = { directVideoFullscreen = it },
+                                onOpenInBrowser = openDirectVideoInBrowser,
+                                onDownload = startDirectVideoDownload,
+                                modifier = Modifier.fillMaxWidth().weight(1f),
+                            )
+                        } else {
+                            Box(Modifier.fillMaxWidth().weight(1f).background(palette.mediaBackdrop))
+                        }
                     } else if (view != null && !view.gone) key(view) {
                         JPage(title = stringResource(R.string.chat_link_page), modifier = Modifier.fillMaxWidth().weight(1f), topBar = {}) { padding ->
                             ChatLinkWebSlot(view, Modifier.fillMaxSize().padding(padding).padding(horizontal = pagePadding))
@@ -408,72 +395,325 @@ fun ChatLinkHost(
                         close()
                     }
                 }
-                val customView = view?.takeUnless { it.gone }?.customView
-                if (view != null && customView != null) {
-                    JFullScreen(onDismiss = { view.exitCustomView() }) {
-                        val dialogView = LocalView.current
-                        SideEffect {
-                            (dialogView.parent as? DialogWindowProvider)?.window?.let { window ->
-                                WindowCompat.getInsetsController(window, dialogView).run {
-                                    isAppearanceLightStatusBars = false
-                                    isAppearanceLightNavigationBars = false
-                                }
-                            }
-                        }
-                        DisposableEffect(dialogView) {
-                            val controller = (dialogView.parent as? DialogWindowProvider)?.window?.let { window ->
-                                WindowCompat.getInsetsController(window, dialogView)
-                            }
-                            controller?.run {
-                                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                                hide(WindowInsetsCompat.Type.systemBars())
-                            }
-                            onDispose {
-                                controller?.show(WindowInsetsCompat.Type.systemBars())
-                            }
-                        }
-                        Box(Modifier.fillMaxSize().background(palette.mediaBackdrop).testTag("chat_link_custom_view")) {
-                            key(customView) {
-                                AndroidView(
-                                    factory = { (customView.parent as? ViewGroup)?.removeView(customView); customView },
-                                    modifier = Modifier.fillMaxSize(),
-                                    onRelease = { (it.parent as? ViewGroup)?.removeView(it) },
-                                )
-                            }
-                        }
-                    }
+                if (directVideoUrl != null && directVideoFullscreen) {
+                    ChatDirectVideoFullscreen(directVideoUrl, directVideoState, { directVideoFullscreen = it },
+                        openDirectVideoInBrowser, startDirectVideoDownload) { directVideoFullscreen = false }
                 }
+                val customView = view?.takeUnless { it.gone }?.customView
+                if (view != null && customView != null) ChatLinkCustomViewFullscreen(view, customView)
             }
         }
         linkMenu.target?.let { menuTarget ->
-            val copy = rememberCopy()
-            val copied = stringResource(R.string.chat_link_copied)
-            val noBrowser = stringResource(R.string.chat_link_no_browser)
-            ChatLinkMenuOverlay(
-                target = menuTarget,
-                resources = resources,
-                ports = ports,
-                onDismiss = linkMenu::close,
-                onOpenInApp = { link -> uriHandler.openUri(link, manager) },
-                onOpenInBrowser = { link -> if (!openInSystemBrowser(context, link)) feedback?.notice(noBrowser) },
-                onCopy = { link -> copy(link, copied) },
-                onShare = { link -> shareLinkText(context, link) },
-            )
+            ChatLinkHostMenuOverlay(menuTarget, resources, ports, linkMenu, context, feedback, manager, uriHandler)
         }
-        if (unsupported) JDialog(onDismiss = { unsupported = false }, title = stringResource(R.string.chat_link_unsupported_title),
-            text = stringResource(R.string.chat_link_unsupported_text), confirm = stringResource(R.string.chat_link_ok) to { unsupported = false }, dismiss = null)
-        external?.let { link ->
-            val prompt = remember(link, resources) { ChatLinks.externalPrompt(link, resources) }
-            val noApp = stringResource(R.string.chat_link_no_app)
-            JDialog(onDismiss = { external = null }, title = prompt.title, text = prompt.text, confirm = stringResource(R.string.chat_link_open) to {
-                external = null
-                if (!openExternal(context, link)) feedback?.notice(noApp)
-            })
-        }
+        ChatLinkHostDialogs(unsupported, { unsupported = false }, external, { external = null })
         // Declared after the card's own effects, which Compose forgets in reverse order: when the host goes, the pool closes first,
         // so the page's release only destroys it instead of building a replacement for a pool that is about to be destroyed.
         DisposableEffect(pool) { onDispose { pool.destroy() } }
     }
+}
+
+@Composable
+private fun ChatLinkHostMenuOverlay(
+    menuTarget: ChatLinkMenuTarget,
+    resources: android.content.res.Resources,
+    ports: ChatPorts?,
+    linkMenu: ChatLinkMenuState,
+    context: android.content.Context,
+    feedback: AppFeedback?,
+    manager: String?,
+    uriHandler: ManagerUriHandler,
+) {
+    val copy = rememberCopy()
+    val copied = stringResource(R.string.chat_link_copied)
+    val noBrowser = stringResource(R.string.chat_link_no_browser)
+    ChatLinkMenuOverlay(
+        target = menuTarget,
+        resources = resources,
+        ports = ports,
+        onDismiss = linkMenu::close,
+        onOpenInApp = { link -> uriHandler.openUri(link, manager) },
+        onOpenInBrowser = { link -> if (!openInSystemBrowser(context, link)) feedback?.notice(noBrowser) },
+        onCopy = { link -> copy(link, copied) },
+        onShare = { link -> shareLinkText(context, link) },
+    )
+}
+
+@Composable
+private fun ChatLinkHostDialogs(unsupported: Boolean, onUnsupportedDismiss: () -> Unit, external: String?, onExternalDismiss: () -> Unit) {
+    if (unsupported) ChatLinkUnsupportedDialog(onUnsupportedDismiss)
+    external?.let { link -> ChatLinkExternalDialog(link, onExternalDismiss) }
+}
+
+@Composable
+private fun ChatLinkCardHeader(
+    target: String,
+    drag: AnchoredDraggableState<LinkDetent>,
+    view: ChatSelectionWebView?,
+    directVideoShown: Boolean,
+    directVideoUrl: String?,
+    native: LarkNativeLink?,
+    nativeShown: Boolean,
+    nativeTitle: String?,
+    nativeFallback: String,
+    nativeWhole: String?,
+    onContext: ((ChatLinkContext) -> Unit)?,
+    picked: (ChatLinkPick, ChatLinkContext) -> Unit,
+    onBack: () -> Unit,
+    forwarded: String?,
+    onAnimate: (LinkDetent) -> Unit,
+    menu: Boolean,
+    onMenu: (Boolean) -> Unit,
+    nativeRefresh: () -> Unit,
+    directVideoState: ChatDirectVideoState,
+    startDirectVideoDownload: (() -> Unit)?,
+    context: android.content.Context,
+    feedback: AppFeedback?,
+    close: () -> Unit,
+) {
+    val palette = PersonaTheme.palette
+    Column(Modifier.fillMaxWidth().anchoredDraggable(drag, Orientation.Vertical)) {
+        Box(Modifier.align(Alignment.CenterHorizontally).padding(top = Tokens.Space.s).size(Tokens.Space.Standard.xxl, Tokens.Space.Standard.xs)
+            .clip(PersonaTheme.shapes.controlShape).background(palette.ink3))
+        Row(Modifier.fillMaxWidth().padding(end = Tokens.Space.xs), verticalAlignment = Alignment.CenterVertically) {
+            JIconButton(PhIcons.CaretLeft, stringResource(R.string.chat_link_back), onBack)
+            Column(Modifier.weight(1f)) {
+                val headerTitle = when {
+                    directVideoShown -> directVideoTitle(directVideoUrl.orEmpty()) ?: stringResource(R.string.chat_link_video)
+                    native != null && (nativeShown || view?.pageTitle.isNullOrBlank()) -> nativeTitle ?: nativeFallback
+                    else -> view?.pageTitle.orEmpty()
+                }.ifBlank { stringResource(R.string.chat_link_page) }
+                Text(headerTitle, style = PersonaTheme.type.bodyStrong, color = palette.ink,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(forwarded ?: view?.currentUrl.orEmpty().ifBlank { target }, style = PersonaTheme.type.micro, color = palette.ink3,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            // The whole of a native page as context (iOS LinkSheet, web ContextButton): a document goes
+            // by its link and the whole-document marker (the agent reads it), a post with its text once it is read.
+            val whole = ChatLinkContext.whole(native, nativeWhole)
+            if (whole != null && onContext != null) JIconButton(PhIcons.Quotes,
+                stringResource(if (native is LarkNativeLink.Document) R.string.chat_link_context_doc else R.string.chat_link_context_post), {
+                    picked(ChatLinkPick.Context, ChatLinkContext("context", nativeTitle ?: nativeFallback, target, whole))
+                })
+            JIconButton(if (drag.currentValue == LinkDetent.Full) PhIcons.CaretDown else PhIcons.CaretUp,
+                stringResource(if (drag.currentValue == LinkDetent.Full) R.string.chat_link_peek else R.string.chat_link_full),
+                { onAnimate(if (drag.currentValue == LinkDetent.Full) LinkDetent.Peek else LinkDetent.Full) })
+            Box {
+                val copy = rememberCopy()
+                val page = { view?.currentUrl?.let { ChatLinks.webUrl(it) } ?: target }
+                JIconButton(PhIcons.DotsThree, stringResource(R.string.chat_link_actions), { onMenu(true) })
+                val copied = stringResource(R.string.chat_link_copied)
+                val noBrowser = stringResource(R.string.chat_link_no_browser)
+                // A forwarded port's address is the phone's own loopback: no other app could open it.
+                JMenu(menu, { onMenu(false) }, listOfNotNull(
+                    JAction(stringResource(R.string.chat_link_copy), PhIcons.LinkSimple) {
+                        copy(page(), copied)
+                    }.takeIf { forwarded == null },
+                    JAction(stringResource(R.string.chat_link_reload), PhIcons.ArrowClockwise, enabled = nativeShown || directVideoShown || view?.gone == false) {
+                        when {
+                            nativeShown -> nativeRefresh()
+                            directVideoShown -> directVideoState.resetForReload()
+                            else -> view?.reload()
+                        }
+                    },
+                    startDirectVideoDownload?.let { download ->
+                        JAction(stringResource(R.string.chat_link_download), PersonaIcons.down) { download() }
+                    },
+                    if (forwarded != null) null else JAction(stringResource(R.string.chat_link_open_browser), PhIcons.ArrowSquareOut) {
+                        val opened = runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page())).addCategory(Intent.CATEGORY_BROWSABLE))
+                        }.isSuccess
+                        if (!opened) feedback?.notice(noBrowser)
+                    },
+                    JAction(stringResource(R.string.chat_link_share), PhIcons.ShareNetwork) {
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, page())
+                        val _ = runCatching { context.startActivity(Intent.createChooser(send, null)) }
+                    }.takeIf { forwarded == null },
+                ))
+            }
+            JIconButton(PhIcons.X, stringResource(R.string.chat_link_close), close)
+        }
+    }
+}
+
+@Stable
+private class ChatLinkCardState {
+    var url by mutableStateOf<String?>(null)
+    /** The manager the page that opened [url] named (ManagerUriHandler); null: the conversation's manager. */
+    var manager by mutableStateOf<String?>(null)
+    /** "machine name :port" while the sheet shows one of the machine's ports (docs/operations/ports.md "Forwarding"). */
+    var forwarded by mutableStateOf<String?>(null)
+    var unsupported by mutableStateOf(false)
+    var external by mutableStateOf<String?>(null)
+}
+
+@Stable
+private class ChatLinkDirectVideoState(target: String, native: LarkNativeLink?) {
+    val probedByExtension = native == null && isDirectVideoUrl(target)
+    var url by mutableStateOf(target.takeIf { probedByExtension })
+}
+
+private class ChatLinkViewBindings {
+    var picked: (ChatLinkPick, ChatLinkContext) -> Unit = { _, _ -> }
+    var forwarded: String? = null
+    var onExternal: (String) -> Unit = {}
+}
+
+@Composable
+private fun ChatLinkHostEffects(
+    pool: ChatWebViewPool,
+    context: android.content.Context,
+    lifecycle: Lifecycle,
+    url: String?,
+    visibility: (Boolean) -> Unit,
+) {
+    LaunchedEffect(url) { visibility(url != null) }
+    DisposableEffect(pool, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) pool.pause()
+            if (event == Lifecycle.Event.ON_START) pool.resume()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    // Memory pressure (the app in the background, or the system asks): pages not on screen go; each is a renderer.
+    DisposableEffect(pool, context) {
+        val callbacks = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) { if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) pool.trimMemory() }
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+            @Deprecated("Superseded by onTrimMemory")
+            override fun onLowMemory() = pool.trimMemory()
+        }
+        context.applicationContext.registerComponentCallbacks(callbacks)
+        onDispose { context.applicationContext.unregisterComponentCallbacks(callbacks) }
+    }
+}
+
+@Composable
+private fun ChatLinkWebEffects(
+    view: ChatSelectionWebView,
+    pool: ChatWebViewPool,
+    picks: List<ChatLinkPick>,
+    picked: (ChatLinkPick, ChatLinkContext) -> Unit,
+    scope: CoroutineScope,
+    forwarded: String?,
+    bindings: ChatLinkViewBindings,
+) {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val downloader by rememberUpdatedState(LocalChatWebDownloader.current)
+    val feedback by rememberUpdatedState(LocalAppFeedback.current)
+    // Only a committed composition activates the view; acquires from abandoned compositions stay evictable.
+    SideEffect {
+        bindings.picked = picked
+        bindings.forwarded = forwarded
+        view.picks = picks
+        pool.activate(view)
+    }
+    // Only the view going away releases it: a change of picks must not destroy the page being shown.
+    DisposableEffect(view) {
+        val downloadJob = SupervisorJob(scope.coroutineContext[Job])
+        val downloadScope = CoroutineScope(scope.coroutineContext + downloadJob)
+        view.onPick = { kind, selected -> bindings.picked(kind, selected) }
+        view.onExternal = { bindings.onExternal(it) }
+        view.onDownload = { request ->
+            val key = view.downloadGuard.tryStart(request.url)
+            if (key != null) {
+                val isForwardedPage = bindings.forwarded != null
+                downloadScope.launch {
+                    var completed = false
+                    try {
+                        val _ = handleWebDownload(context, resources, downloader, request, isForwardedPage) { notice, style ->
+                            val _ = feedback?.notice(notice, style)
+                        }
+                        completed = true
+                    } finally {
+                        view.downloadGuard.finish(key, applyCooldown = completed)
+                    }
+                }
+            }
+        }
+        onDispose {
+            downloadJob.cancel()
+            view.downloadGuard.clear()
+            pool.release(view)
+        }
+    }
+}
+
+@Composable
+private fun ChatLinkMediaFullscreen(
+    testTag: String,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    JFullScreen(onDismiss = onDismiss) {
+        val dialogView = LocalView.current
+        SideEffect {
+            (dialogView.parent as? DialogWindowProvider)?.window?.let { window ->
+                WindowCompat.getInsetsController(window, dialogView).run {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+        DisposableEffect(dialogView) {
+            val controller = (dialogView.parent as? DialogWindowProvider)?.window?.let { window ->
+                WindowCompat.getInsetsController(window, dialogView)
+            }
+            controller?.run {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.systemBars())
+            }
+            onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+        }
+        Box(Modifier.fillMaxSize().background(PersonaTheme.palette.mediaBackdrop).testTag(testTag)) { content() }
+    }
+}
+
+@Composable
+private fun ChatDirectVideoFullscreen(
+    url: String,
+    state: ChatDirectVideoState,
+    onFullscreenChange: (Boolean) -> Unit,
+    onOpenInBrowser: () -> Unit,
+    onDownload: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    ChatLinkMediaFullscreen("chat_direct_video_fullscreen", onDismiss) {
+        ChatDirectVideoPlayer(url, state, fullscreen = true, onFullscreenChange = onFullscreenChange,
+            onOpenInBrowser = onOpenInBrowser, onDownload = onDownload, modifier = Modifier.fillMaxSize())
+    }
+}
+
+@Composable
+private fun ChatLinkCustomViewFullscreen(view: ChatSelectionWebView, customView: android.view.View) {
+    ChatLinkMediaFullscreen("chat_link_custom_view", { view.exitCustomView() }) {
+        key(customView) {
+            AndroidView(factory = { (customView.parent as? ViewGroup)?.removeView(customView); customView },
+                modifier = Modifier.fillMaxSize(), onRelease = { (it.parent as? ViewGroup)?.removeView(it) })
+        }
+    }
+}
+
+@Composable
+private fun ChatLinkUnsupportedDialog(onDismiss: () -> Unit) {
+    JDialog(onDismiss = onDismiss, title = stringResource(R.string.chat_link_unsupported_title),
+        text = stringResource(R.string.chat_link_unsupported_text),
+        confirm = stringResource(R.string.chat_link_ok) to onDismiss, dismiss = null)
+}
+
+@Composable
+private fun ChatLinkExternalDialog(link: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val feedback = LocalAppFeedback.current
+    val prompt = remember(link, resources) { ChatLinks.externalPrompt(link, resources) }
+    val noApp = stringResource(R.string.chat_link_no_app)
+    JDialog(onDismiss = onDismiss, title = prompt.title, text = prompt.text, confirm = stringResource(R.string.chat_link_open) to {
+        onDismiss()
+        if (!openExternal(context, link)) feedback?.notice(noApp)
+    })
 }
 
 /**

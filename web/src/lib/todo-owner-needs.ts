@@ -1,13 +1,11 @@
-// The sidebar's To-dos badge and the To-dos page's marks (#11085, #11838): one set of to-dos, each with why it counts
-// (todo-triage ownerNeeds), worked out from the same inputs for both, so the number and the marked rows cannot disagree:
-// the current assistant's to-dos, their Agents read as the page's sections read them (useTodoLookup), the shelved to-dos
-// brought back in this browser, and one minute clock that moves to-dos across the 24 h and 48 h lines for both at once.
+// The sidebar's To-dos badge and the To-dos page's marks (#11085, #11838). The v2 board supplies the hub's counts.
+// The fallback uses the current assistant's to-dos, linked Agents, local restores and a shared minute clock.
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { answeredLookup } from "./answered-lookup";
-import { useScopedTodos } from "./current-assistant";
+import { useScopedTodos, type Scope } from "./current-assistant";
 import { useAgentSessions } from "./sessions";
-import { useStore, withTaskRows } from "./store";
+import { refreshAssistant, refreshTodos, useStore, withTaskRows } from "./store";
 import { ownerNeeds, type OwnerNeed } from "./todo-triage";
 import { useRestoredTodos } from "./todo-restore";
 import { makeSessionLookup, type SessionLookup } from "./todos";
@@ -54,11 +52,40 @@ export function useTodoLookup(): SessionLookup {
 
 /** The to-dos the sidebar's badge counts, each with why (ownerNeeds): its size is the badge, and the To-dos page marks
  *  exactly these rows. The current assistant's to-dos only, as the badge has always counted. */
-export function useOwnerNeeds(): ReadonlyMap<string, OwnerNeed> {
+export function useOwnerNeeds(enabled = true): ReadonlyMap<string, OwnerNeed> {
   const todos = useScopedTodos();
   const lookup = useTodoLookup();
   const [restored] = useRestoredTodos();
   // placed again on each minute's tick as on each change, at the moment it is placed (as the page's sections are)
   const minute = useTodoMinute();
-  return useMemo(() => ownerNeeds(todos, lookup, Date.now(), restored), [todos, lookup, restored, minute]);
+  return useMemo(() => enabled ? ownerNeeds(todos, lookup, Date.now(), restored) : new Map(), [enabled, todos, lookup, restored, minute]);
+}
+
+/** The settings receipt chooses the layout. Its revision must agree with the list before either layout draws it. */
+export function useTodoRead({ id, several }: Scope, enabled = true) {
+  const { layout, board, foldChildren, scopedSource } = useStore((state) => {
+    const { assistant, todoBoard, boardsByManager, scopedTodoBoard, todoRead } = state;
+    const profile = assistant?.manager && assistant.manager !== id ? undefined : assistant;
+    const revisions = todoRead?.settings_revisions_by_manager;
+    const revision = revisions ? revisions[id] : several ? undefined : todoRead?.settings_revision;
+    const contract = revisions ? profile?.todo_contract : todoRead?.todo_contract ?? profile?.todo_contract;
+    const layout = revision && revision !== profile?.settings_revision ? null : profile?.todos_v2 === true;
+    const foldChildren = profile?.todos_v2_fold_children !== false;
+    if (!enabled || layout === null || (!contract?.canonical_states && !layout)) {
+      return { layout, foldChildren, board: null };
+    }
+    if (boardsByManager) return { layout, foldChildren, board: boardsByManager[id] ?? null };
+    if (!several) return { layout, foldChildren, board: todoBoard };
+    return { layout, foldChildren, board: scopedTodoBoard?.manager === id ? scopedTodoBoard.board : null, scopedSource: todoBoard };
+  });
+  useEffect(() => {
+    if (layout !== null) return;
+    // A settings write can land between the two reads, even before the socket is connected.
+    void refreshAssistant({ coalesce: true }).catch(() => {});
+    void refreshTodos({ coalesce: true });
+  }, [id, layout]);
+  useEffect(() => {
+    if (scopedSource) void import("../features/todos/board-reads").then((wire) => wire.refreshScopedTodoBoard(id, scopedSource), () => {});
+  }, [id, scopedSource]);
+  return { layout, board, foldChildren };
 }

@@ -268,19 +268,25 @@ func TestTransientErrorIsContinued(t *testing.T) {
 		t.Fatalf("sent %v", got)
 	}
 
-	for i := 1; i <= 10; i++ {
+	for i := 1; i <= 4; i++ {
 		s.workStarted(ctx, "box", "s1", time.Now())
 		c := apiErrorTurn("s1", errText)
 		c.UpdatedAt = turnEnd.Add(time.Duration(i) * time.Minute)
 		f.setSessions("box", c)
 		triage(t, s, "s1")
 		e = entryOf(t, s, "s1")
+		if i == 4 {
+			if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != e.Work.Max || e.Work.Max != 4 {
+				t.Fatalf("retry limit did not stop the session: %+v", e)
+			}
+			break
+		}
 		if e.WakeAt == nil || e.Work.On != proto.WaitTransient {
-			t.Fatalf("attempt %d stopped: %+v", i, e)
+			t.Fatalf("attempt %d stopped early: %+v", i, e)
 		}
 		s.workTick(ctx, *e.WakeAt)
 	}
-	if len(f.sentToAgents()) != 11 || len(s.workCards()) != 0 {
+	if len(f.sentToAgents()) != 4 || len(s.workCards()) != 0 {
 		t.Fatalf("sent %v, cards %+v", f.sentToAgents(), s.workCards())
 	}
 }
@@ -957,28 +963,24 @@ func TestAnswerAfterARestart(t *testing.T) {
 	}
 }
 
-// The agent cannot be sent the answer (its machine just went away): the card goes up again, under a new id.
+// A failed send returns its error and preserves the original card for an explicit retry.
 func TestAnswerThatDidNotGoPutsTheCardBack(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
-	f.setSessions("box", stopped("s1", "A 还是 B？"))
+	f.triage = `{"phase":"blocked","on":"user","line":"Choose a color","questions":[{"question":"Blue or green?","options":[{"label":"Blue"},{"label":"Green"}]}]}`
+	f.setSessions("box", stopped("s1", "Blue or green?"))
 	triage(t, s, "s1")
 	first := s.workCards()[0].ID
-	f.failSend = errors.New("box: offline")
-	answerCard(t, s, first, proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
-	cards := s.workCards()
-	if len(cards) != 1 || cards[0].ID == first || entryOf(t, s, "s1").InteractionID != cards[0].ID {
-		t.Fatalf("cards %+v entry %+v", cards, entryOf(t, s, "s1"))
+	failure := errors.New("box: offline")
+	f.failSend = failure
+	resolution := proto.Resolution{Answers: map[string]string{"Blue or green?": "Blue"}}
+	if _, err := s.workAnswer(context.Background(), first, resolution); !errors.Is(err, failure) {
+		t.Fatalf("failure swallowed: %v", err)
 	}
-	// The old card is gone while its replacement is up.
-	raw, _ := json.Marshal(proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: first, Answer: raw}); err == nil {
-		t.Fatal("the old card could still be answered")
-	} else if re := (*rpc.Error)(nil); !errors.As(err, &re) || re.Code != CodeGone {
-		t.Fatalf("the old card: %v", err)
+	if cards := s.workCards(); len(cards) != 1 || cards[0].ID != first {
+		t.Fatalf("card identity changed: %+v", cards)
 	}
 	f.failSend = nil
-	answerCard(t, s, cards[0].ID, proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
+	answerCard(t, s, first, resolution)
 	if got := f.sentToAgents(); len(got) != 1 || len(s.workCards()) != 0 {
 		t.Fatalf("sent %v, cards %+v", got, s.workCards())
 	}
@@ -1033,9 +1035,11 @@ func TestWorkCardContinueWaitsForManagedLauncherRefresh(t *testing.T) {
 	s.work.mu.Unlock()
 	defer s.waitWorkEvents()
 	resolution := proto.Resolution{Answers: map[string]string{question: answer}}
-	answerCard(t, s, id, resolution)
+	if _, err := s.workAnswer(context.Background(), id, resolution); err == nil {
+		t.Fatal("failed refresh was acknowledged")
+	}
 	cards := s.workCards()
-	if h.attempts != 1 || len(cards) != 1 || cards[0].ID == id {
+	if h.attempts != 1 || len(cards) != 1 || cards[0].ID != id {
 		t.Fatalf("pre-delivery failure did not restore the card, attempts=%d, cards=%+v", h.attempts, cards)
 	}
 	answerCard(t, s, cards[0].ID, resolution)

@@ -86,10 +86,6 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 		supervisor, _ = s.defaultPlanSupervisor(ctx, conversation, "")
 		if task.Supervisor != "" && s.isLeader(ctx, task.Supervisor) {
 			supervisor = task.Supervisor
-		} else if conversation != cfg.Main {
-			if c, ok := s.session(ctx, cfg.MachineID, conversation); ok && c.Assistant && runtimeSessionSupportsSupervisionPolicy(c) && !s.isBackground(ctx, conversation) {
-				supervisor = conversation
-			}
 		}
 	}
 	if supervisor == "" {
@@ -268,6 +264,9 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 // keep their special target; unmarked legacy tasks retain their compatibility policy. Task
 // leaders' Agent-supervised workers are handled by leaderRoute before this function.
 func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+		return cfg.Main
+	}
 	// Explicit escalations keep their destination; needs_user alone is not an escalation.
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() &&
 		g.Kind != sigAsk && g.Kind != sigEscalated &&
@@ -275,8 +274,8 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 		return s.effectiveSupervisor(ctx, cfg, t)
 	}
 	own := s.ownSupervisor(cfg)
-	if g.Kind == sigTodoReady || g.Kind == sigParentCloseout {
-		// Dependent readiness and parent closeout wakes go to the owning supervisor conversation (Leader or Main chat),
+	if g.Kind == sigTodoReady || g.Kind == sigParentCloseout || g.todoV2Wake() {
+		// These task wakes go to the owning supervisor conversation (Leader or Main chat),
 		// never to the background supervisor.
 		if g.To != "" && g.To != cfg.BackgroundSupervisor {
 			return g.To
@@ -333,8 +332,18 @@ func (s *Service) runtimeSupervisorFallback(ctx context.Context, cfg Settings) s
 // digestConversation resolves the notification recipient for immediate delivery and queue drains.
 // Outside directions have no conversation. Main receives their signals without taking ownership of the task.
 func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superviseSignal, to string) string {
+	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+		return cfg.Main
+	}
 	if to == "" || to == cfg.BackgroundSupervisor {
 		return to
+	}
+	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && !t.Supervision.assigned() &&
+		s.sideDigestWaits(ctx, cfg, t.Supervision.Supervisor) {
+		return "" // an unmarked legacy side ledger hands over before any of its signals wake main
+	}
+	if s.sideDigestWaits(ctx, cfg, to) {
+		return ""
 	}
 	if to != cfg.Main {
 		d, _, loaded := s.directionSnapshot(ctx, to)
@@ -358,8 +367,8 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 	if to != cfg.Main && !s.runtimeWithoutSupervisionPolicy(ctx, cfg.MachineID, to) {
 		return to
 	}
-	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigParentCloseout {
-		return cfg.Main // the background supervisor has no start remedies and never receives todo_ready or parent_closeout wakes
+	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigParentCloseout || g.todoV2Wake() {
+		return cfg.Main // the background supervisor has no start remedies and does not receive these task wakes
 	}
 	own := s.runtimeSupervisorFallback(ctx, cfg)
 	s.logf("supervise: %s runs on a runtime that cannot take supervision policy: its signal goes to %s", short(to), short(own))

@@ -100,24 +100,55 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.on(at(9, 12), entries, calendar: cal).map(\.title) == ["rent", "open", "done", "late"])
     }
 
-    @Test func overlappingBlocksSideBySide() {
-        // A block is 50 minutes: two at 18:00 and one at 18:30 share a cluster of three lanes; 20:00 is on its own.
+    @Test func overlappingLinesFold() {
+        // A to-do's line is half an hour (#18857): two at 18:00 overlap and fold into one; 18:30 starts where they end and
+        // has its own line, as 20:00 does.
         let a = entry("a", at(9, 18)), b = entry("b", at(9, 18)), c = entry("c", at(9, 18, 30)), d = entry("d", at(9, 20))
-        let placed = TodoCalendar.lanes([d, c, b, a], minutes: 50)
-        let byID = Dictionary(uniqueKeysWithValues: placed.map { ($0.entry.title, $0) })
-        #expect(byID["a"]?.lane == 0 && byID["b"]?.lane == 1 && byID["c"]?.lane == 2)
-        #expect(byID["a"]?.lanes == 3 && byID["c"]?.lanes == 3)
-        #expect(byID["d"]?.lane == 0 && byID["d"]?.lanes == 1)
-        // 18:50 starts where 18:00's block ends: a lane is free again.
-        let e = entry("e", at(9, 18, 50))
-        let again = Dictionary(uniqueKeysWithValues: TodoCalendar.lanes([a, e], minutes: 50).map { ($0.entry.title, $0) })
-        #expect(again["e"]?.lane == 0 && again["e"]?.lanes == 1)
-
-        #expect(TodoCalendar.clusters([a, b, c, d], minutes: 50).map { $0.map(\.title) } == [["a", "b", "c"], ["d"]])
+        let rows = Theme.CalendarGrid.rowMinutes
+        #expect(TodoCalendar.clusters([d, c, b, a], minutes: rows).map { $0.map(\.title) } == [["a", "b"], ["c"], ["d"]])
+        // 18:15 starts inside 18:00's line: the three fold together, in drawing order.
+        let e = entry("e", at(9, 18, 15))
+        #expect(TodoCalendar.clusters([e, b, a], minutes: rows).map { $0.map(\.title) } == [["a", "b", "e"]])
         // An entry with an end (a calendar event, later) is as long as it lasts.
         var long = entry("long", at(9, 9))
         long.end = at(9, 12)
-        #expect(TodoCalendar.clusters([long, entry("x", at(9, 11))], minutes: 50).count == 1)
+        #expect(TodoCalendar.clusters([long, entry("x", at(9, 11))], minutes: rows).count == 1)
+    }
+
+    @Test func theLevels() {
+        // A phone's week is a few days from the anchor, turned a day at a time; an iPad's the whole week (#18857).
+        #expect(TodoCalendar.days(.week, anchor: at(11, 15), calendar: cal, compact: true) == [at(11, 0), at(12, 0)])
+        #expect(TodoCalendar.step(at(11, 0), mode: .week, by: 1, calendar: cal, compact: true) == at(12, 0))
+        #expect(TodoCalendar.step(at(11, 0), mode: .week, by: 1, calendar: cal) == at(18, 0))
+        // The year: its months' first days, the year as its range, a year a step.
+        let months = TodoCalendar.days(.year, anchor: at(11, 0), calendar: cal)
+        #expect(months.count == 12 && months.first == cal.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        let year = TodoCalendar.range(.year, anchor: at(11, 0), calendar: cal)
+        #expect(year.start == months.first && year.end == cal.date(from: DateComponents(year: 2027, month: 1, day: 1)))
+        #expect(cal.component(.year, from: TodoCalendar.step(at(11, 0), mode: .year, by: 1, calendar: cal)) == 2027)
+        // Up: a day's and a week's month, a month's year, nothing above a year.
+        #expect(TodoCalendarMode.day.up == .month && TodoCalendarMode.week.up == .month)
+        #expect(TodoCalendarMode.month.up == .year && TodoCalendarMode.year.up == nil)
+        let en = Locale(identifier: "en_US")
+        #expect(TodoCalendar.upTitle(.day, anchor: at(11, 0), calendar: cal, locale: en) == "November")
+        #expect(TodoCalendar.upTitle(.month, anchor: at(11, 0), calendar: cal, locale: en) == "2026")
+        #expect(TodoCalendar.upTitle(.year, anchor: at(11, 0), calendar: cal, locale: en) == nil)
+        // A small month of the year: November 2026 starts on a Sunday, the seventh place of a Monday-first week.
+        let november = TodoCalendar.monthGrid(at(11, 0), calendar: cal)
+        #expect(november.lead == 6 && november.days.count == 30)
+    }
+
+    /// The Chinese calendar's day names come from the system (#18857): shown in Simplified Chinese, as the tests run.
+    @MainActor @Test func lunarDays() {
+        guard CalendarLunar.shown else { return }
+        var shanghai = Calendar(identifier: .gregorian)
+        shanghai.timeZone = TodoCalendar.userCalendar.timeZone
+        func noon(_ m: Int, _ d: Int) -> Date { shanghai.date(from: DateComponents(year: 2026, month: m, day: d, hour: 12))! }
+        #expect(CalendarLunar.day(noon(11, 30), calendar: shanghai) == "廿二") // i18n-ignore: the Chinese calendar's name
+        // the first day of a lunar month says the month's name
+        #expect(CalendarLunar.day(noon(12, 9), calendar: shanghai) == "冬月") // i18n-ignore: the Chinese calendar's name
+        #expect(CalendarLunar.date(noon(11, 30)) == "丙午年十月廿二") // i18n-ignore: the Chinese calendar's name
+        #expect(CalendarLunar.year(noon(11, 30)) == "丙午年") // i18n-ignore: the Chinese calendar's name
     }
 
     @Test func aMonthDayFits() {
@@ -134,10 +165,11 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.slot(day: at(9, 0), minutes: 24 * 60 + 10, snap: 30, calendar: cal) == at(9, 23, 30))
         #expect(TodoCalendar.minutes(at(9, 14, 20), in: at(9, 0), calendar: cal) == 14 * 60 + 20)
 
-        // The axis opens where the moment and the first to-do are in sight, else the morning.
+        // Today opens two hours before the moment, its line in the upper third (#18857), whatever is due earlier;
+        // another day an hour before its first to-do, else the morning.
         #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [], now: at(9, 14, 20), calendar: cal) == 12)
         #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [], now: at(9, 1), calendar: cal) == 0)
-        #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [entry("x", at(9, 10))], now: at(9, 14, 20), calendar: cal) == 9)
+        #expect(TodoCalendar.firstHour(days: [at(9, 0)], timed: [entry("x", at(9, 10))], now: at(9, 18, 50), calendar: cal) == 16)
         #expect(TodoCalendar.firstHour(days: [at(10, 0)], timed: [entry("x", at(10, 9, 30))], now: at(9, 14), calendar: cal) == 8)
         let week = TodoCalendar.days(.week, anchor: at(11, 0), calendar: cal)
         #expect(TodoCalendar.firstHour(days: week, timed: [entry("x", at(12, 7)), entry("y", at(20, 3))], now: at(1, 9), calendar: cal) == 6)

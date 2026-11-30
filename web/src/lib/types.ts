@@ -1,4 +1,6 @@
+import type { TodoReadMetadata } from "./todo-board-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
+import type { PromptCache } from "./prompt-cache-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
@@ -7,13 +9,16 @@ import type { RuleSuggestion } from "./rule-suggestion";
 export type AgentState = NonNullable<Session["state"]>;
 export type StatusMarkState = AgentPhase | AgentState;
 
-/** An engine as the machine's node found it (docs/integrations/engines.md): `note` says why one that is there cannot be used. */
+/** An engine as the machine's node found it (docs/integrations/engines.md): `note` says why one that is there cannot be used.
+ *  `state` (Orca's row only, #17037; proto.EngineState) tells installed-and-stopped from not there; read it through
+ *  engines.ts `engineState`, which turns a state this client does not know into "unknown". */
 export interface DetectedEngine {
   id: string;
   name: string;
   available: boolean;
   version?: string;
   note?: string;
+  state?: string;
 }
 
 export interface Machine {
@@ -32,7 +37,8 @@ export interface Machine {
   deploying?: boolean;
   can_deploy?: boolean;
   deploy_reason?: string;
-  deploy_phase?: "waiting_idle" | "transferring" | "draining" | "restarting" | "confirming";
+  legacy_runners?: number;
+  deploy_phase?: "switching" | "waiting_idle" | "transferring" | "draining" | "restarting" | "confirming";
   deploy_error?: string;
   /** Where the owning assistant obtained the program for this deployment, when known. */
   deploy_source?: "hub_package" | "local_build";
@@ -47,6 +53,10 @@ export interface Machine {
   engine_suggested?: { hosts: string[]; default: string };
   /** The node is too old for sets and runs `engine` alone until it is updated. */
   engine_sets_unsupported?: boolean;
+  /** "Start new Agents as Orca chats" (#17650): the switch, on or off, present only while Orca is in its engine set (where
+   *  it applies); absent elsewhere and from older hubs, which then offer no switch. A value this client does not know reads
+   *  as absent (lib/orca-chat.ts orcaChatSwitch). Changed with PUT …/orca-chat-starts {"on"}. */
+  orca_chat_starts?: OrcaChatStarts;
   kind?: string;
   arch?: string;
   home?: string;
@@ -73,6 +83,9 @@ export interface Machine {
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
 }
+
+/** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
+export type OrcaChatStarts = "on" | "off";
 
 /** Where switching an ssh computer to Persona Link stands (`proto.MachineLinkSwitch`): `available`, a switch can start
  *  now, else `reason` says why not; `phase`, the current or last switch's ("" none), and a failed one's `error`, with
@@ -137,6 +150,9 @@ export interface ModelPick {
   launcher: string;
   model?: string;
   effort?: string;
+  /** The four dimensions' runtime and channel (lib/execution.ts); the hub projects them from the launcher, and back. */
+  runtime?: string;
+  channel?: string;
 }
 
 /** Session.pending_switch (#5035). `agent` is set on a switch to the other engine (feature `engine_switch`, #5054):
@@ -320,7 +336,11 @@ export interface Session {
    *  with now). `launcher` above stays the one it runs on until then (docs/protocol/protocol.md "Switching a running Agent
    *  to another provider"). */
   pending_switch?: PendingSwitch;
+  /** The model its transcript says answered, which a gateway may name otherwise than the one asked for. */
   model?: string;
+  /** A Persona-managed session: the last model ID its process was started with, "" its launcher's default; absent from
+   *  an observed session or an older node (docs/protocol/protocol.md, "Summary rows"). */
+  requested_model?: string;
   permission_mode?: string;
   effort?: string;
   /** This Claude Code may switch to Allow All while it runs: it was started with a flag that allows it (#1379). */
@@ -329,15 +349,21 @@ export interface Session {
    *  once its turn is over, resuming the same conversation (#6476, node/mode_restart.go); `permission_mode` is the mode
    *  it still runs in until then. */
   bypass_pending?: boolean;
-  /** On a botmux session whose botmux instance does not advertise ownerActor, sends go through the untrusted
-   *  external-event trigger; the composer shows a one-line notice. */
+  /** On a botmux session whose sends go through the untrusted external-event trigger (botmux does not advertise
+   *  ownerActor, or no BotMux Owner Union ID is set), the composer shows a one-line notice. */
   botmux_external_trigger?: boolean;
+  /** Why, when `botmux_external_trigger` is set: `upgrade` (botmux before 3.59.23) or `owner_unset` (Settings › Agents
+   *  has no BotMux Owner Union ID). Absent from an older node: the upgrade notice. */
+  botmux_external_trigger_reason?: "upgrade" | "owner_unset";
   /** What the model saw in the latest reply and the model's window, in tokens (#2430); omitted while the node cannot tell. */
   context_tokens?: number;
   context_restart_recommended?: boolean;
   context_window?: number;
   /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542). */
   context_breakdown?: ContextBreakdown;
+  /** When a Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes to it
+   *  again; sent only for a large context (#18249, lib/prompt-cache.ts). */
+  prompt_cache?: PromptCache;
   /** The levels `effort` may be set to when they are not Claude Code's: a Codex thread driven through its app-server (only its effort changes; docs/protocol/protocol.md). */
   efforts?: string[];
   /** Native Codex speed. Absent while the current setting is unknown. */
@@ -841,15 +867,15 @@ export interface ModelRestore {
 
 /** Message provenance supplied by the assistant, not a group-chat member or a model role. */
 export interface MessageSource {
-  kind: "conversation" | "patrol" | "followup" | "supervision" | (string & {});
+  kind: "conversation" | "patrol" | "followup" | "supervision" | "extension" | (string & {});
   conversation_id?: string;
   title?: string;
 }
 
 /** What a message Persona wrote for the model is (docs/protocol/protocol.md "Messages injected by Persona"). */
 export interface Injected {
-  kind: "task_notice" | "followup" | "system" | (string & {});
-  /** task_notice: done | needs | interrupted | failed; followup: once | daily | interval | wake; system: lost_tasks | supervise */
+  kind: "task_notice" | "followup" | "system" | "extension_event" | (string & {});
+  /** task_notice: done | needs | interrupted | failed; followup: once | daily | interval | wake; system: lost_tasks | supervise; extension_event: info | warning | critical */
   state?: string;
   /** Supervision without a level is legacy triage; other injections remain informational. */
   level?: "info" | "triage" | "user";
@@ -870,6 +896,8 @@ export interface ItemsPage {
   history?: string;
   to_seq?: number;
   from_seq?: number;
+  /** Degraded durable-history fallback when the live source read failed or the machine is offline. */
+  partial?: boolean;
 }
 
 export interface Question {
@@ -951,8 +979,23 @@ export function isSessionReview(ix: Pick<Interaction, "kind" | "tool_name">): bo
   return ix.kind === "question" && ix.tool_name === SESSION_REVIEW_TOOL;
 }
 
+/** One manager-prepared sender choice on an outbound approval card (proto.SenderOption). */
+export interface SenderOption {
+  key: string;
+  label: string;
+  detail?: string;
+  connector: string;
+  identity: "bot" | "user";
+  chat_scope?: "group" | "owner_dm" | "bot_dm" | "unknown";
+  disabled?: boolean;
+  unavailable_reason?: string;
+  hint?: string;
+}
+
 export interface Interaction {
   id: string;
+  can_queue_answer?: boolean;
+  answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
   /** Authoritative interaction for a display-only copy; aggregates count only cards without this field. */
   mirror_of?: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */
@@ -976,8 +1019,13 @@ export interface Interaction {
   /** The permission mode a plan-mode session goes on in once this plan is approved (#3784). */
   plan_then?: string;
   tool_input?: Record<string, unknown>;
-  /** The outgoing text the server lets the user edit before Allow, only for a Claude Code Lark send/reply card. */
+  /** A trusted connector gate marked this as an outward write on behalf of the owner. */
+  outward_write?: boolean;
+  /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
+  /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
+  sender_options?: SenderOption[];
+  default_sender?: string;
   /** Script asks opt into Markdown for their summary or question; absent and unknown values stay plain (#10857). */
   format?: "markdown" | (string & {});
   summary?: string;
@@ -1120,7 +1168,9 @@ export interface TodosV2AttentionPrefs {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
 }
 
-export interface AssistantInfo {
+export interface AssistantInfo extends TodoReadMetadata {
+  /** The assistant can save and track an owner-confirmed move in its main chat. */
+  machine_handoffs?: boolean;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   machine_id: string;
@@ -1168,6 +1218,10 @@ export interface AssistantInfo {
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
   /** Unified experimental Integrations & Extensions Labs toggle (#14802, #14805); off by default and absent from older hubs. */
   integrations_v2?: boolean;
+  /** Experimental chat timeline highlights Labs toggle (#18813, #18863); off by default and absent from older hubs. */
+  timeline_highlights?: boolean;
+  /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
+  agents_highlights?: boolean;
   work_guide?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
@@ -1244,4 +1298,20 @@ export interface UndeliveredMessage {
   /** Held for an Agent while its computer was away (#10661): that computer's name. `error` is then the whole line to
    *  show under the bubble, and Retry / Delete go to the session's held routes (lib/undelivered-actions.ts). */
   computer?: string;
+  /** Set on an input of a logical conversation's delivery queue (docs/operations/logical-input-reconciliation.md
+   *  "Delivery deadline"): why it has not gone in yet. `error` is still the server's line for it. */
+  reason?: UndeliveredReason;
+  /** When the current wait began (the dispatch, the queueing, or the expiry). */
+  since?: string;
+  /** awaiting_receipt: when it stops waiting for its receipt and expires. Nothing is sent twice. */
+  deadline?: string;
+  /** How many inputs wait before this one / after the one awaiting its receipt. */
+  ahead?: number;
+  behind?: number;
+  /** The client_msg_id of the input a queued one waits behind. */
+  blocked_by?: string;
 }
+
+/** Why a logical conversation's input has not gone in (proto.UndeliveredReason). receipt_expired is `failed`: it may
+ *  have gone in, so the owner looks and picks Retry (sent once more, last in the queue) or Ignore; the rest wait. */
+export type UndeliveredReason = "awaiting_receipt" | "behind_unconfirmed" | "switch_pending" | "queued" | "receipt_expired";

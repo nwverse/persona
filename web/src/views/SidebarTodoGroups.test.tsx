@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { todoID } from "../lib/ids-wire";
 // "By to-do" (#6458): the to-dos and the group of agents on no to-do are one kind of row at the top level, each a sticky
 // group heading with its chevron, mark, title, count and state; the group's explanation is behind its ⓘ and is what it
 // says when open and empty; the rows that fold groups select no text. Agents opened by hand in a terminal are in the
@@ -11,7 +12,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { buildTodoTree } from "../lib/todo-tree";
-import { consumeBoardSidebarTree } from "../features/todos/board-consumer";
+import { buildV2SidebarTree, consumeBoardSidebarTree } from "../features/todos/board-sidebar-tree";
 import type { Todo, TodoBoardProjection } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
 import { GroupBranch, TodoTreeView } from "./SidebarTree";
@@ -170,10 +171,10 @@ describe("By to-do's rows (#6458)", () => {
       status_groups: [],
       direction_groups: [],
       sidebar_tree: [
-        { todo_id: "sub_urgent", section: "needs_you", item_type: "task", folded_count: 0, needs_you_count: 1, active_count: 0 },
-        { todo_id: "goal_a", section: "in_progress", item_type: "task", child_ids: ["sub_b"], surfaced_child_ids: ["sub_urgent"], folded_count: 1, needs_you_count: 0, active_count: 2 },
+        { todo_id: todoID("sub_urgent"), section: "needs_you", item_type: "task", folded_count: 0, needs_you_count: 1, active_count: 0 },
+        { todo_id: todoID("goal_a"), section: "in_progress", item_type: "task", child_ids: [todoID("sub_b")], surfaced_child_ids: [todoID("sub_urgent")], folded_count: 1, needs_you_count: 0, active_count: 2 },
       ],
-      counts: { needs_you: 1, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 3 },
     };
     const tree = consumeBoardSidebarTree(goalSessions, machines, goalTodos, board, { spaces: [], sessions: [] }, Date.now(), { keepEmpty: true });
     show(<TodoTreeView tree={tree} activeKey="" {...stable} />);
@@ -207,14 +208,14 @@ describe("By to-do under todos_v2 (#14831)", () => {
 
   it("folds non-urgent subtasks under their parent goal with compact progress and surfaces needs_you blockers at the top, reverting losslessly when off", () => {
     // todos_v2 = false (default): flat branches, no goal progress badge
-    const flatTree = buildTodoTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now(), { todosV2: false });
+    const flatTree = buildTodoTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now());
     show(<TodoTreeView tree={flatTree} activeKey="" {...stable} />);
     const flatKeys = [...host.querySelectorAll("[data-tree-branch]")].map((el) => el.getAttribute("data-tree-branch"));
     expect(flatKeys).toEqual(["todo:sub-block", "todo:sub-work"]);
     expect(host.querySelector("[data-goal-progress]")).toBeNull();
 
     // todos_v2 = true: needs_you child surfaces first, non-urgent child folds under parent goal with 1/3 progress
-    const v2Tree = buildTodoTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now(), { todosV2: true });
+    const v2Tree = buildV2SidebarTree(goalSessions, machines, goalTodos, { spaces: [], sessions: [] }, Date.now(), { board: null, foldChildren: true });
     show(<TodoTreeView tree={v2Tree} activeKey="" {...stable} />);
     const v2Keys = [...host.querySelectorAll("[data-tree-branch]")].map((el) => el.getAttribute("data-tree-branch"));
     expect(v2Keys).toEqual(["todo:sub-block", "todo:goal"]);

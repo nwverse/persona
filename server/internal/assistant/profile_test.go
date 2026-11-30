@@ -196,10 +196,11 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	}{
 		{http.MethodPut, "/api/v1/assistant", `{}`},
 		{http.MethodPut, "/api/v1/assistant/memory/note-1", `{"content":"x"}`},
+		{http.MethodPatch, "/api/v1/assistant/memory/note-1", `{"revision":"rev","title":"Travel"}`},
 		{http.MethodDelete, "/api/v1/assistant/memory/note-1", ``},
 	} {
 		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all
-		// three, so they answer 200 rather than failing somewhere past the gate).
+		// requests, so they answer 200 rather than failing somewhere past the gate).
 		for _, role := range []string{"answer", roleExtension} {
 			if code := do(tc.method, tc.path, role, tc.body); code != http.StatusForbidden {
 				t.Fatalf("%s %s as %s: %d, want 403", tc.method, tc.path, role, code)
@@ -453,7 +454,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"approval_mirror_main", true}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}} {
+	}{{"main_tasks_quiet", true}, {"approval_mirror_main", true}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {

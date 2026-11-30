@@ -1,14 +1,15 @@
 // Settings › hub (docs/operations/hub-update.md "In the app", the app's HubSettingsPage): the hub's version and channel, checking for
 // and installing a release (waiting for the assistant and the agents to be idle, or now after a confirmation), a Docker
 // hub's commands, auto-update, the personad on each computer, and the history. Follows the hub's `hub_update` pushes.
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
 import { ApiError, errorText } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { formatDate, formatNumber, t } from "../../i18n";
 import { hubUpdate, setHubUpdateSettings, startHubUpdate, type HubUpdateBackup, type HubUpdateRecord, type HubUpdateStatus } from "../../lib/hub-update";
 import {
-  applyHubUpdateBackup, cancelHubUpdate, channelTitle, checkHubUpdate, dockerSteps, hubUpdateBackups, hubUpdateHistory, latestWarning,
-  recordTitle, recordTone, startLatestHubUpdate, updateFinished, updateView, updateWorking,
+  applyHubUpdateBackup, canCheckHubUpdate, cancelHubUpdate, channelTitle, checkHubUpdate, dockerSteps, hubUpdateBackups, hubUpdateHistory,
+  latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, startLatestHubUpdate, updateFinished,
+  updateGuidance, updateView, updateWorking, type UpdateGuidance,
 } from "../../lib/hub-update-settings";
 import { machineDeployment } from "../../lib/machine-deploy";
 import { managerOf, multiManager, useRoster } from "../../lib/managers";
@@ -17,10 +18,16 @@ import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useStore } from "../../lib/store";
 import { Button, copyText, cx, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { scrollBehavior } from "../../ui/stream/motion";
+import { PageBoundary } from "../PageBoundary";
 import { Group, Pill, Row, Switch, SettingsHint, settingsInputClass } from "./SettingsParts";
+import { SettingsChapter } from "./SettingsToc";
 import { ExtensionDownloadMirrors } from "./ExtensionDownloadMirrors";
 import { RecoveryEntry } from "./RecoverySettings";
 import { HubUpdatePipeline, observeHubUpdate } from "./HubUpdatePipeline";
+import type { HubBackupExplorerRequest } from "./HubBackupExplorer";
+
+const HubBackupExplorer = lazy(() => import("./HubBackupExplorer"));
 
 const twoDigits = (value: number) => String(value).padStart(2, "0");
 const HISTORY_PAGE_SIZE = 5;
@@ -43,7 +50,15 @@ function datedCommit(commit?: string, date?: string): string {
 }
 
 export function HubSettings({ onOpenRecovery }: { onOpenRecovery?: () => void }) {
-  return <><HubUpdates /><RecoveryEntry onOpen={onOpenRecovery} /><ExtensionDownloadMirrors /></>;
+  return (
+    <>
+      <HubUpdates />
+      <SettingsChapter id="hub-recovery-mirrors" title={t("settings-toc.hub_recovery_mirrors")}>
+        <RecoveryEntry onOpen={onOpenRecovery} />
+        <ExtensionDownloadMirrors />
+      </SettingsChapter>
+    </>
+  );
 }
 
 function HubUpdates() {
@@ -62,12 +77,19 @@ function HubUpdates() {
   const [loadingBackups, setLoadingBackups] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState("");
   const [confirmBackup, setConfirmBackup] = useState(false);
+  const [explorerOpen, setExplorerOpen] = useState(false);
+  const [explorerRequest, setExplorerRequest] = useState<HubBackupExplorerRequest | null>(null);
+  const explorerNonce = useRef(0);
+  const explorerRef = useRef<HTMLDivElement>(null);
   const last = useRef<string | undefined>(undefined);
+  const activeSource = useRef<string>("release");
   const revision = useRef(0);
+  const checkSeq = useRef(0);
   const opened = useRef(false);
 
   const apply = useCallback((s: HubUpdateStatus) => {
     revision.current++;
+    activeSource.current = s.source ?? "release";
     const finished = updateFinished(last.current, s.state);
     last.current = s.state;
     const now = Date.now();
@@ -106,7 +128,7 @@ function HubUpdates() {
     if (status?.source === "web-dev") {
       if (!updateWorking(status)) void loadBackups();
     }
-    else { setBackups([]); setSelectedVersion(""); setConfirmBackup(false); }
+    else { setBackups([]); setSelectedVersion(""); setConfirmBackup(false); setExplorerOpen(false); }
     // The effective folder too: after a change the list must come from the new
     // one, or a selection would name a snapshot the hub cannot find there.
   }, [status?.source, status?.state, status?.backup?.id, status?.development?.backup_directory, loadBackups]);
@@ -118,23 +140,36 @@ function HubUpdates() {
     // meanwhile (confirming, updated, rolled back) are not replayed (#4954)
     const offHello = onHubEvent("hello", (m) => !isResumed(m) && void load());
     return () => {
+      checkSeq.current++;
       off();
       offHello();
     };
   }, [apply, load]);
 
+  const runCheck = useCallback(async (preview: boolean, expectedSource?: string) => {
+    const seq = ++checkSeq.current;
+    setChecking(true);
+    try {
+      const next = await checkHubUpdate(preview);
+      if (checkSeq.current !== seq) return;
+      if (expectedSource && (activeSource.current !== expectedSource || (next.source ?? "release") !== expectedSource)) return;
+      if (last.current && updateWorking({ state: last.current }) && !updateWorking(next)) return;
+      apply(next);
+    } catch (e) {
+      if (checkSeq.current === seq && (!expectedSource || activeSource.current === expectedSource)) {
+        toast(t("settings-hubsettings.check_failed", { error: errorText(e) }), "error");
+      }
+    } finally {
+      if (checkSeq.current === seq) setChecking(false);
+    }
+  }, [apply]);
+
   useEffect(() => {
     if (!status || opened.current) return;
     opened.current = true;
     if (status.source !== "web-dev" || !status.supports_preview || status.state === "checking" || updateWorking(status)) return;
-    const before = revision.current;
-    setChecking(true);
-    checkHubUpdate(true).then(next => {
-      if (revision.current === before) apply(next);
-    }, e => {
-      if (revision.current === before) toast(t("settings-hubsettings.check_failed", { error: errorText(e) }), "error");
-    }).finally(() => setChecking(false));
-  }, [apply, status]);
+    void runCheck(true, "web-dev");
+  }, [runCheck, status]);
 
   const phase = status?.state;
   const streaming = phase === "resolving" || phase === "building" || phase === "backing_up" || phase === "applying_backup";
@@ -162,17 +197,13 @@ function HubUpdates() {
   }, [apply, streaming]);
 
   const check = async () => {
-    setChecking(true);
-    try {
-      apply(await checkHubUpdate());
-    } catch (e) {
-      toast(t("settings-hubsettings.check_failed", { error: errorText(e) }), "error");
-    } finally {
-      setChecking(false);
-    }
+    if (!status || !canCheckHubUpdate(status)) return;
+    await runCheck(false, status.source ?? "release");
   };
 
   const update = async (now: boolean) => {
+    checkSeq.current++;
+    setChecking(false);
     setStarting(true);
     try {
       const before = revision.current;
@@ -199,6 +230,8 @@ function HubUpdates() {
   };
 
   const restore = async () => {
+    checkSeq.current++;
+    setChecking(false);
     setStarting(true);
     try {
       apply(await applyHubUpdateBackup(selectedVersion));
@@ -215,11 +248,30 @@ function HubUpdates() {
       toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setSavingAuto(false); }
   };
-  const setSource = async (source: "release" | "beta" | "web-dev") => {
+  const setSource = async (nextSource: "release" | "beta" | "web-dev") => {
+    const seq = ++checkSeq.current;
+    setChecking(false);
     setSavingSource(true);
-    try { apply(await setHubUpdateSettings({ source })); }
-    catch (e) { toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error"); }
-    finally { setSavingSource(false); }
+    let updated: HubUpdateStatus | undefined;
+    try {
+      updated = await setHubUpdateSettings({ source: nextSource });
+      if (checkSeq.current !== seq) return;
+      apply(updated);
+    } catch (e) {
+      if (checkSeq.current === seq) toast(t("settings-hubsettings.save_failed", { error: errorText(e) }), "error");
+      return;
+    } finally {
+      if (checkSeq.current === seq) setSavingSource(false);
+    }
+    if (updated && shouldAutoCheckAfterSourceSwitch(updated)) {
+      await runCheck(true, updated.source ?? "release");
+    }
+  };
+
+  const inspectBackup = (snapshotId: string) => {
+    setExplorerRequest({ mode: "snapshot", snapshotId, nonce: ++explorerNonce.current });
+    setExplorerOpen(true);
+    explorerRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
   };
 
   if (unsupported) {
@@ -242,8 +294,9 @@ function HubUpdates() {
 
   const working = updateWorking(status);
   const view = updateView(status);
+  const canCheck = canCheckHubUpdate(status);
   const source = status.source ?? "release";
-  const runningChannel = status.version.startsWith("web-dev-") ? "web-dev" : status.channel;
+  const runningChannel = runningChannelOf(status);
   const showChannel = !status.development || runningChannel !== source;
   const showUpdateVersion = source === "web-dev" && status.can_update;
   const run = snapshot?.pipeline;
@@ -255,10 +308,11 @@ function HubUpdates() {
   const releaseTime = released && released !== "0001-01-01T00:00:00Z" ? formatDate(released, { dateStyle: "medium", timeStyle: "short" }) : "";
   const candidate = (!selectedBackup || activeBackup) && (view.kind === "newer" || showUpdateVersion) ? status.latest : undefined;
   const warning = candidate && latestWarning(status);
-  const sourceWarning = view.kind === "source_behind" ? view.warning : view.kind === "ahead" ? t("settings-hubsettings.ahead_of_source") : null;
+  const guidance = updateGuidance(status, view);
 
   return (
     <>
+      <SettingsChapter id="hub-updates" title={t("settings-toc.hub_updates")}>
       {status.auto_notice && (
         <div className="mb-6 flex items-center gap-3 rounded-card bg-accent-tint px-4 py-2.5 text-[12.5px] text-accent-ink">
           <Icon name="info" size={14} className="shrink-0" />
@@ -278,7 +332,7 @@ function HubUpdates() {
         {status.development && <>
           <Row label={t("settings-hubsettings.source")} anchor={showChannel ? undefined : "hub-channel"} stackOnNarrow>
             <select aria-label={t("settings-hubsettings.source")} className={settingsInputClass}
-              value={source} disabled={working || checking || starting || savingSource || savingAuto}
+              value={source} disabled={working || starting || savingSource || savingAuto}
               onChange={(e) => void setSource(e.target.value as "release" | "beta" | "web-dev")}>
               <option value="release">{t("lib-hub-update.channel_release")}</option>
               <option value="beta">{t("settings-hubsettings.beta_channel")}</option>
@@ -299,8 +353,15 @@ function HubUpdates() {
           </Row>
         </>}
         {status.last_check && <Row label={t("settings-hubsettings.last_check")}>{ago(status.last_check)}</Row>}
-        <div className="flex justify-end px-4 py-2.5">
-          <Button icon="retry" busy={checking} disabled={checking || working || savingSource} onClick={() => void check()}>
+        <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
+          {!canCheck && (
+            <span className="mr-auto min-w-0 text-submeta leading-snug text-ink-3">
+              {t("settings-hubsettings.check_unavailable")}
+            </span>
+          )}
+          <Button icon="retry" busy={checking} disabled={!canCheck || checking || working || savingSource}
+            title={!canCheck ? t("settings-hubsettings.check_unavailable") : undefined}
+            onClick={() => void check()}>
             {checking ? t("settings-hubsettings.checking") : t("settings-hubsettings.check")}
           </Button>
         </div>
@@ -322,13 +383,15 @@ function HubUpdates() {
               <span className="break-normal tabular-nums">{updateDate(selectedBackup.created_at)}</span>
             </Row>
             <SettingsHint>{t("settings-hubsettings.program_backup_hint")}</SettingsHint>
-            {!working && <div className="flex justify-end px-4 py-2.5">
+            {!working && <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2.5">
+              <Button tone="quiet" disabled={loadingBackups} onClick={() => inspectBackup(selectedBackup.id)}>
+                {t("settings-hubsettings.inspect_backup_contents")}
+              </Button>
               <Button tone="accent" busy={starting} disabled={starting || checking || savingSource || loadingBackups} onClick={() => setConfirmBackup(true)}>{t("settings-hubsettings.apply_backup")}</Button>
             </div>}
           </>}
         </>}
         {view.kind === "docker" && <DockerRows s={status} />}
-        {view.kind === "cannot" && <p className="px-4 py-3 text-[12.5px] leading-relaxed text-ink-3">{view.why}</p>}
         {(release || candidate?.notes || warning) && (
           <div className="space-y-1 px-4 py-3">
             {release && (
@@ -359,14 +422,9 @@ function HubUpdates() {
         {run && view.kind !== "docker" && (
           <HubUpdatePipeline s={status} run={run} onCancel={cancel} onNow={() => setConfirmNow(true)} />
         )}
-        {sourceWarning && (
-          <p role="status" className="flex items-start gap-1.5 px-4 py-3 text-meta leading-snug break-words text-orange">
-            <Icon name="info" className="mt-0.5 shrink-0" />
-            <span className="min-w-0">{sourceWarning}</span>
-          </p>
-        )}
+        {guidance && <UpdateGuidanceCallout guidance={guidance} />}
         {view.kind === "unchecked" && source !== "web-dev" && !status.error && (
-          <SettingsHint>{t(checking || status.state === "checking" ? "settings-hubsettings.checking" : "settings-hubsettings.unchecked")}</SettingsHint>
+          <div role="status"><SettingsHint>{t(checking || status.state === "checking" ? "settings-hubsettings.checking" : "settings-hubsettings.unchecked")}</SettingsHint></div>
         )}
         {!selectedBackup && view.kind === "current" && (source !== "web-dev" || status.last_check) && !status.error && (
           <div role="status" className="flex items-center gap-2 px-4 py-3 text-meta text-green">
@@ -374,10 +432,8 @@ function HubUpdates() {
             {t("settings-hubsettings.up_to_date")}
           </div>
         )}
-        {status.error && !working && <p className={cx("px-4 py-2.5 text-[12px] break-words", status.state === "rolled_back" ? "text-orange" : "text-red")}>{status.error}</p>}
+        {status.error && !working && <p role={status.state === "rolled_back" ? "status" : "alert"} className={cx("px-4 py-2.5 text-label break-words", status.state === "rolled_back" ? "text-orange" : "text-red")}>{status.error}</p>}
       </Group>
-
-      {status.source === "web-dev" && status.development && <DevelopmentBackup s={status} onSaved={apply} />}
 
       {status.can_update && (
         <Group footer={t(status.source === "web-dev" ? "settings-hubsettings.dev_auto_footer" : "settings-hubsettings.auto_footer")} anchor="hub-auto-update">
@@ -392,6 +448,21 @@ function HubUpdates() {
             onChange={(on) => void setAuto(on, true)} />
         </Row>
       </Group>}
+      </SettingsChapter>
+
+      {status.source === "web-dev" && status.development && (
+        <SettingsChapter id="hub-dev-backup" title={t("settings-hubsettings.dev_backup")} showHeading={false}>
+          <DevelopmentBackup
+            s={status}
+            backups={backups}
+            explorerOpen={explorerOpen}
+            explorerRequest={explorerRequest}
+            explorerRef={explorerRef}
+            onToggleExplorer={() => setExplorerOpen((open) => !open)}
+            onSaved={apply}
+          />
+        </SettingsChapter>
+      )}
 
       <Nodes development={status.source === "web-dev"} />
 
@@ -425,6 +496,29 @@ function HubUpdates() {
   );
 }
 
+function UpdateGuidanceCallout({ guidance }: { guidance: UpdateGuidance }) {
+  const caution = guidance.tone === "caution";
+  return (
+    <div className="px-4 py-3">
+      <div
+        role="status"
+        data-update-guidance={guidance.tone}
+        className={cx(
+          "flex items-start gap-2.5 rounded-control px-3 py-2.5",
+          caution ? "bg-orange-tint text-ink" : "bg-inset text-ink shadow-hairline",
+        )}
+      >
+        <Icon name="info" size={14} className={cx("mt-0.5 shrink-0", caution ? "text-orange" : "text-ink-3")} />
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className={cx("text-meta font-medium leading-snug break-words", caution ? "text-orange" : "text-ink")}>{guidance.title}</p>
+          <p className="text-label leading-relaxed break-words text-ink-2">{guidance.body}</p>
+          {guidance.nextStep && <p className="text-label leading-relaxed break-words text-ink-3">{guidance.nextStep}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function UpdateHistory({ records }: { records: HubUpdateRecord[] }) {
   const [page, setPage] = useState(1);
   const pageCount = Math.max(1, Math.ceil(records.length / HISTORY_PAGE_SIZE));
@@ -435,6 +529,7 @@ function UpdateHistory({ records }: { records: HubUpdateRecord[] }) {
   const start = (currentPage - 1) * HISTORY_PAGE_SIZE;
   const title = t("settings-hubsettings.history");
   return (
+    <SettingsChapter id="hub-history" title={title} showHeading={false}>
     <Group title={title}>
       {records.slice(start, start + HISTORY_PAGE_SIZE).map((record, index) => {
         const time = record.ended || record.started;
@@ -480,6 +575,7 @@ function UpdateHistory({ records }: { records: HubUpdateRecord[] }) {
         </nav>
       )}
     </Group>
+    </SettingsChapter>
   );
 }
 
@@ -521,9 +617,26 @@ function UpdateVersionRow({ latest, backups, activeBackup, selectedID, disabled,
 
 /** Web development backups: where snapshots go and how many are kept. Only a
  *  folder and a count — the hub pauses its own writers; no command is accepted. */
-function DevelopmentBackup({ s, onSaved }: { s: HubUpdateStatus; onSaved: (s: HubUpdateStatus) => void }) {
+function DevelopmentBackup({
+  s,
+  backups,
+  explorerOpen,
+  explorerRequest,
+  explorerRef,
+  onToggleExplorer,
+  onSaved,
+}: {
+  s: HubUpdateStatus;
+  backups: HubUpdateBackup[];
+  explorerOpen: boolean;
+  explorerRequest: HubBackupExplorerRequest | null;
+  explorerRef: React.RefObject<HTMLDivElement | null>;
+  onToggleExplorer: () => void;
+  onSaved: (s: HubUpdateStatus) => void;
+}) {
   const d = s.development!;
   const fieldId = useId();
+  const explorerPanelId = `${fieldId}-backup-explorer`;
   const folderInput = useRef<HTMLInputElement>(null);
   const recommended = d.backup_default_directory ?? "";
   const savedDir = savedBackupFolder(d);
@@ -559,46 +672,82 @@ function DevelopmentBackup({ s, onSaved }: { s: HubUpdateStatus; onSaved: (s: Hu
     } finally { setSaving(false); }
   };
   return (
-    <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
-      <Group title={t("settings-hubsettings.dev_backup")} anchor="hub-dev-backup" footer={t("settings-hubsettings.dev_backup_footer")}>
-        <div className="space-y-2 px-4 py-2.5">
+    <>
+      <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
+        <Group title={t("settings-hubsettings.dev_backup")} anchor="hub-dev-backup" footer={t("settings-hubsettings.dev_backup_footer")}>
+          <div className="space-y-2 px-4 py-2.5">
+            <div>
+              <label htmlFor={fieldId} className="text-meta text-ink">{t("settings-hubsettings.backup_folder")}</label>
+              <p id={`${fieldId}-folder-hint`} className="mt-0.5 text-submeta leading-snug text-ink-3">
+                {t("settings-hubsettings.backup_folder_hint")}
+              </p>
+            </div>
+            <div className="relative grid min-h-8 pointer-coarse:min-h-11">
+              <input ref={folderInput} id={fieldId} aria-describedby={`${fieldId}-folder-hint`}
+                spellCheck={false} autoCapitalize="none" autoComplete="off" disabled={saving}
+                className={cx(settingsInputClass, "absolute inset-0 h-full! font-mono placeholder:text-transparent!")}
+                placeholder={recommended} value={dir} onChange={(e) => setDir(e.target.value)} />
+              {/* Give the empty field room to show the whole recommended path. */}
+              {dir === "" && (
+                <span aria-hidden="true" className="pointer-events-none relative self-center px-2.5 py-1.5 font-mono text-label leading-snug text-ink-3 wrap-anywhere">
+                  {recommended}
+                </span>
+              )}
+            </div>
+          </div>
           <div>
-            <label htmlFor={fieldId} className="text-meta text-ink">{t("settings-hubsettings.backup_folder")}</label>
-            <p id={`${fieldId}-folder-hint`} className="mt-0.5 text-submeta leading-snug text-ink-3">
-              {t("settings-hubsettings.backup_folder_hint")}
-            </p>
+            <Row label={t("settings-hubsettings.backup_retain")} wrapHint
+              hint={<span id={`${fieldId}-retain-hint`}>{t(d.builtin_quiesce ? "settings-hubsettings.backup_builtin" : "settings-hubsettings.backup_external")}</span>}>
+              <select aria-label={t("settings-hubsettings.backup_retain")} aria-describedby={`${fieldId}-retain-hint`}
+                className={cx(settingsInputClass, "min-w-11 pointer-coarse:min-h-11")} value={retain} disabled={saving}
+                onChange={(e) => setRetain(Number(e.target.value))}>
+                {[...new Set([1, 2, 3, 5, 10, 20, 50, savedRetain])].sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </Row>
+            <div className="flex flex-wrap justify-end gap-1.5 px-4 pb-2.5">
+              {customDir && <Button tone="quiet" size="sm" className="pointer-coarse:min-h-11" disabled={saving}
+                onClick={() => { setDir(""); folderInput.current?.focus(); }}>{t("settings-hubsettings.use_recommended")}</Button>}
+              <Button type="submit" tone="accent" size="sm" className="pointer-coarse:min-h-11"
+                busy={saving} disabled={!dirty || saving}>{t("settings-hubsettings.save_backup")}</Button>
+            </div>
           </div>
-          <div className="relative grid min-h-8 pointer-coarse:min-h-11">
-            <input ref={folderInput} id={fieldId} aria-describedby={`${fieldId}-folder-hint`}
-              spellCheck={false} autoCapitalize="none" autoComplete="off" disabled={saving}
-              className={cx(settingsInputClass, "absolute inset-0 h-full! font-mono placeholder:text-transparent!")}
-              placeholder={recommended} value={dir} onChange={(e) => setDir(e.target.value)} />
-            {/* Give the empty field room to show the whole recommended path. */}
-            {dir === "" && (
-              <span aria-hidden="true" className="pointer-events-none relative self-center px-2.5 py-1.5 font-mono text-label leading-snug text-ink-3 wrap-anywhere">
-                {recommended}
-              </span>
-            )}
-          </div>
-        </div>
-        <div>
-          <Row label={t("settings-hubsettings.backup_retain")} wrapHint
-            hint={<span id={`${fieldId}-retain-hint`}>{t(d.builtin_quiesce ? "settings-hubsettings.backup_builtin" : "settings-hubsettings.backup_external")}</span>}>
-            <select aria-label={t("settings-hubsettings.backup_retain")} aria-describedby={`${fieldId}-retain-hint`}
-              className={cx(settingsInputClass, "min-w-11 pointer-coarse:min-h-11")} value={retain} disabled={saving}
-              onChange={(e) => setRetain(Number(e.target.value))}>
-              {[...new Set([1, 2, 3, 5, 10, 20, 50, savedRetain])].sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n}</option>)}
-            </select>
+        </Group>
+      </form>
+      <div ref={explorerRef}>
+        <Group anchor="hub-dev-backup-contents">
+          <Row
+            label={t("settings-hubsettings.backup_contents")}
+            hint={t("settings-hubsettings.backup_contents_hint")}
+            wrapHint
+          >
+            <Button
+              tone="secondary"
+              size="sm"
+              className="pointer-coarse:min-h-11"
+              expanded={explorerOpen}
+              aria-controls={explorerPanelId}
+              onClick={onToggleExplorer}
+            >
+              {t(explorerOpen ? "settings-hubsettings.backup_contents_hide" : "settings-hubsettings.backup_contents_browse")}
+            </Button>
           </Row>
-          <div className="flex flex-wrap justify-end gap-1.5 px-4 pb-2.5">
-            {customDir && <Button tone="quiet" size="sm" className="pointer-coarse:min-h-11" disabled={saving}
-              onClick={() => { setDir(""); folderInput.current?.focus(); }}>{t("settings-hubsettings.use_recommended")}</Button>}
-            <Button type="submit" tone="accent" size="sm" className="pointer-coarse:min-h-11"
-              busy={saving} disabled={!dirty || saving}>{t("settings-hubsettings.save_backup")}</Button>
-          </div>
-        </div>
-      </Group>
-    </form>
+          {explorerOpen && (
+            <div id={explorerPanelId}>
+              <PageBoundary page="settings">
+                <Suspense fallback={<div className="px-4 py-6"><Loading /></div>}>
+                  <HubBackupExplorer
+                    backups={backups}
+                    request={explorerRequest}
+                    backupDirectory={d.backup_directory}
+                    latestBackupId={s.backup?.id}
+                  />
+                </Suspense>
+              </PageBoundary>
+            </div>
+          )}
+        </Group>
+      </div>
+    </>
   );
 }
 
@@ -633,6 +782,7 @@ function Nodes({ development }: { development: boolean }) {
   if (!machines.length) return null;
   const showOwners = multiManager(roster);
   return (
+    <SettingsChapter id="hub-nodes" title={t("settings-hubsettings.nodes")} showHeading={false}>
     <Group title={t("settings-hubsettings.nodes")} anchor="hub-nodes"
       footer={t(development ? "settings-hubsettings.dev_nodes_footer" : "settings-hubsettings.nodes_footer")}>
       {machines.map((m) => {
@@ -662,5 +812,6 @@ function Nodes({ development }: { development: boolean }) {
         );
       })}
     </Group>
+    </SettingsChapter>
   );
 }

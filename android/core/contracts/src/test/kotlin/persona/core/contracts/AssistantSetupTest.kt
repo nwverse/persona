@@ -16,9 +16,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.int
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.ConversationTagFilters
+import persona.core.contracts.api.StandingMemoryBytes
 
 class AssistantSetupTest {
     @Test fun recentTaskChatsIsOptionalAndWritesOnlyItself() {
@@ -85,5 +89,155 @@ class AssistantSetupTest {
         assertEquals("""{"conversation_tag_filters":["second","first"]}""", JsonCodec.encodeToString(
             AssistantConfigUpdate(conversationTagFilters = ConversationTagFilters(listOf("second", "first"))),
         ))
+    }
+
+    @Test fun autoSupervisionModeDecodesAllOutcomesOffUnknownLegacyAndAbsent() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.autoSupervisionMode)
+        assertNull(older.autoSupervisionMessages)
+        assertNull(older.effectiveSupervisionMode)
+        assertFalse(older.supportsSupervisionOutcomes)
+
+        val legacyOn = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("auto_supervision_messages", true)
+        })
+        assertNull(legacyOn.autoSupervisionMode)
+        assertEquals(true, legacyOn.autoSupervisionMessages)
+        assertEquals(AutoSupervisionMode.All, legacyOn.effectiveSupervisionMode)
+        assertFalse(legacyOn.supportsSupervisionOutcomes)
+        assertEquals(AutoSupervisionMode.LEGACY_MODES, legacyOn.supervisionModeChoices)
+
+        val legacyOff = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("auto_supervision_messages", false)
+        })
+        assertEquals(AutoSupervisionMode.Off, legacyOff.effectiveSupervisionMode)
+
+        for ((wire, expected) in listOf(
+            "all" to AutoSupervisionMode.All,
+            "outcomes" to AutoSupervisionMode.Outcomes,
+            "off" to AutoSupervisionMode.Off,
+            "digest_only" to AutoSupervisionMode.Unknown("digest_only"),
+        )) {
+            val read = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+                put("auto_supervision_mode", wire)
+                put("auto_supervision_messages", wire != "off")
+            })
+            assertEquals(expected, read.autoSupervisionMode)
+            assertEquals(expected, read.effectiveSupervisionMode)
+            assertTrue(read.supportsSupervisionOutcomes)
+            assertEquals(AutoSupervisionMode.ALL_MODES, read.supervisionModeChoices)
+        }
+
+        val blankFallsBack = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("auto_supervision_mode", "")
+            put("auto_supervision_messages", false)
+        })
+        assertEquals(AutoSupervisionMode.Off, blankFallsBack.effectiveSupervisionMode)
+        assertFalse(blankFallsBack.supportsSupervisionOutcomes)
+
+        val modeUpdate = JsonCodec.encodeToJsonElement(
+            AssistantConfigUpdate(autoSupervisionMode = AutoSupervisionMode.Outcomes),
+        ).jsonObject
+        assertEquals(setOf("auto_supervision_mode"), modeUpdate.keys)
+        assertEquals("outcomes", modeUpdate.getValue("auto_supervision_mode").jsonPrimitive.content)
+
+        val legacyUpdate = JsonCodec.encodeToJsonElement(
+            AssistantConfigUpdate(autoSupervisionMessages = false),
+        ).jsonObject
+        assertEquals(setOf("auto_supervision_messages"), legacyUpdate.keys)
+        assertEquals(false, legacyUpdate.getValue("auto_supervision_messages").jsonPrimitive.boolean)
+
+        val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("auto_supervision_mode" in emptyUpdate)
+        assertFalse("auto_supervision_messages" in emptyUpdate)
+    }
+
+    @Test fun standingMemoryBytesDecodesKnownUnknownAbsentAndWritesExactBytes() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.memoryExtensionStandingBytes)
+
+        for ((wire, expected) in listOf(
+            4096 to StandingMemoryBytes.Kb4,
+            8192 to StandingMemoryBytes.Kb8,
+            16384 to StandingMemoryBytes.Kb16,
+            32768 to StandingMemoryBytes.Unknown(32768),
+        )) {
+            val read = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+                put("memory_extension_standing_bytes", wire)
+            })
+            assertEquals(expected, read.memoryExtensionStandingBytes)
+            assertEquals(wire, read.memoryExtensionStandingBytes?.bytes)
+        }
+
+        val update = JsonCodec.encodeToJsonElement(
+            AssistantConfigUpdate(memoryExtensionStandingBytes = StandingMemoryBytes.Kb8),
+        ).jsonObject
+        assertEquals(setOf("memory_extension_standing_bytes"), update.keys)
+        assertEquals(8192, update.getValue("memory_extension_standing_bytes").jsonPrimitive.int)
+
+        val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("memory_extension_standing_bytes" in emptyUpdate)
+    }
+
+    @Test fun memoryDreamingDecodesBooleanOrAbsentAndWritesSparseUpdate() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.memoryDreaming)
+        val explicitNull = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("memory_dreaming", kotlinx.serialization.json.JsonNull)
+        })
+        assertNull(explicitNull.memoryDreaming)
+
+        for (value in listOf(false, true)) {
+            val read = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+                put("memory_dreaming", value)
+            })
+            assertEquals(value, read.memoryDreaming)
+
+            val update = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(memoryDreaming = value)).jsonObject
+            assertEquals(setOf("memory_dreaming"), update.keys)
+            assertEquals(value, update.getValue("memory_dreaming").jsonPrimitive.boolean)
+        }
+
+        val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("memory_dreaming" in emptyUpdate)
+    }
+
+    @Test fun orchestrationPolicyDecodesKnownUnknownAbsentAndWritesSparseUpdate() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.orchestrationPolicy)
+        assertNull(older.effectiveOrchestrationPolicy)
+
+        val blank = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "")
+        })
+        assertEquals(OrchestrationPolicy.Unknown(""), blank.orchestrationPolicy)
+        assertNull(blank.effectiveOrchestrationPolicy)
+
+        val guided = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "guided")
+        })
+        assertEquals(OrchestrationPolicy.Guided, guided.orchestrationPolicy)
+        assertEquals(OrchestrationPolicy.Guided, guided.effectiveOrchestrationPolicy)
+
+        val modelLed = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "model_led")
+        })
+        assertEquals(OrchestrationPolicy.ModelLed, modelLed.orchestrationPolicy)
+        assertEquals(OrchestrationPolicy.ModelLed, modelLed.effectiveOrchestrationPolicy)
+
+        val future = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "custom_future")
+        })
+        assertEquals(OrchestrationPolicy.Unknown("custom_future"), future.orchestrationPolicy)
+        assertEquals(OrchestrationPolicy.Unknown("custom_future"), future.effectiveOrchestrationPolicy)
+
+        for (policy in OrchestrationPolicy.OPTIONS) {
+            val update = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(orchestrationPolicy = policy)).jsonObject
+            assertEquals(setOf("orchestration_policy"), update.keys)
+            assertEquals(policy.wire, update.getValue("orchestration_policy").jsonPrimitive.content)
+        }
+
+        val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("orchestration_policy" in emptyUpdate)
     }
 }

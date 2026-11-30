@@ -118,7 +118,7 @@ func raiseDecision(t *testing.T, s *Service, f *fakeHub, todo Todo, allTodos []T
 	if _, err := reviewErr(s, todo.ID, decision); err != nil {
 		t.Fatalf("reviewErr(%s): %v", todo.ID, err)
 	}
-	a, err := s.askRound(todo.ID, "")
+	a, err := s.askRound(context.Background(), todo.ID, "")
 	if err != nil || a == nil {
 		t.Fatalf("expected pending decision on %s, got ask=%v err=%v", todo.ID, a, err)
 	}
@@ -183,7 +183,7 @@ func TestTodoDecisionsBatchDistinctOptions(t *testing.T) {
 		t.Fatalf("tdB decisions: %+v err=%v", decsB, err)
 	}
 	for _, id := range []string{tdA.ID, tdB.ID} {
-		if a, err := s.askRound(id, ""); err != nil || a != nil {
+		if a, err := s.askRound(context.Background(), id, ""); err != nil || a != nil {
 			t.Fatalf("todo %s still waiting after batch decision: ask=%v err=%v", id, a, err)
 		}
 	}
@@ -227,9 +227,69 @@ func TestTodoDecisionsBatchSharedCustomReply(t *testing.T) {
 		if err != nil || len(decs) != 1 || decs[0].Choice != sharedReply {
 			t.Fatalf("todo %s decisions: %+v err=%v", id, decs, err)
 		}
-		if a, err := s.askRound(id, ""); err != nil || a != nil {
+		if a, err := s.askRound(context.Background(), id, ""); err != nil || a != nil {
 			t.Fatalf("todo %s still waiting: ask=%v err=%v", id, a, err)
 		}
+	}
+}
+
+func TestTodoDecisionsBatchFencesAskRounds(t *testing.T) {
+	ctx := t.Context()
+	s, f, todos := newBatchDecisionEnv(t, 2)
+	replaced, current := todos[0], todos[1]
+	raiseDecision(t, s, f, replaced, todos, ryokanDecision())
+	raiseDecision(t, s, f, current, todos, releaseDecision())
+	oldRound := viewRound(t, s, replaced.ID, askDecisionPrefix)
+
+	// The second question has the same options. Validating the option alone cannot distinguish the rounds.
+	next := ryokanDecision()
+	next["reason"] = "Which ryokan should we book for the following weekend?"
+	if _, err := reviewErr(s, replaced.ID, next); err != nil {
+		t.Fatal(err)
+	}
+	newRound := viewRound(t, s, replaced.ID, askDecisionPrefix)
+	if newRound == oldRound {
+		t.Fatal("the supervisor did not replace the ask")
+	}
+	currentRound := viewRound(t, s, current.ID, askDecisionPrefix)
+	sentBefore := len(sentToAgent(f))
+
+	body := fmt.Sprintf(`{"items":[
+		{"todo_id":%q,"option":"Kaede","expected_ask_id":%q,"expected_asked_at":%q},
+		{"todo_id":%q,"option":"Wait for Monday","expected_ask_id":%q}
+	]}`, replaced.ID, askDecisionPrefix+oldRound, newRound, current.ID, askDecisionPrefix+currentRound)
+	w := batchDecisionsRequest(s, "full", body)
+	var mixed batchDecisionResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &mixed) != nil ||
+		mixed.Failed != 1 || mixed.Succeeded != 1 || len(mixed.Results) != 2 ||
+		mixed.Results[0].Status != http.StatusConflict || !mixed.Results[1].OK {
+		t.Fatalf("expected one stale conflict and one successful answer: %d %s", w.Code, w.Body)
+	}
+
+	for _, askID := range []string{"", askDecisionPrefix + newRound} {
+		body = fmt.Sprintf(`{"items":[{"todo_id":%q,"reply":"Book for the original weekend","expected_asked_at":%q,"expected_ask_id":%q}]}`,
+			replaced.ID, oldRound, askID)
+		w = batchDecisionsRequest(s, "full", body)
+		var stale batchDecisionResponse
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &stale) != nil ||
+			stale.Failed != 1 || len(stale.Results) != 1 || stale.Results[0].Status != http.StatusConflict {
+			t.Fatalf("expected stale reply conflict: %d %s", w.Code, w.Body)
+		}
+	}
+	if got := len(sentToAgent(f)) - sentBefore; got != 1 {
+		t.Fatalf("expected only the current answer to reach its Agent, got %d sends", got)
+	}
+	if rows, err := s.todoDB().ListTodoDecisions(ctx, replaced.ID, false); err != nil || len(rows) != 0 {
+		t.Fatalf("stale answers wrote decisions: %+v, %v", rows, err)
+	}
+	if got := viewRound(t, s, replaced.ID, askDecisionPrefix); got != newRound {
+		t.Fatalf("waiting round is %q, want %q", got, newRound)
+	}
+	body = fmt.Sprintf(`{"items":[{"todo_id":%q,"reply":"Book for the new weekend","expected_asked_at":%q}]}`, replaced.ID, newRound)
+	w = batchDecisionsRequest(s, "full", body)
+	var fresh batchDecisionResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &fresh) != nil || fresh.Succeeded != 1 {
+		t.Fatalf("expected a timestamp-only answer to the new round to succeed: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -297,10 +357,10 @@ func TestTodoDecisionsBatchPartialSuccess(t *testing.T) {
 	if gotSent := len(sentToAgent(f)) - sentBefore; gotSent != 1 {
 		t.Fatalf("expected 1 agent message for the valid item, got %d", gotSent)
 	}
-	if a, err := s.askRound(validTodo.ID, ""); err != nil || a != nil {
+	if a, err := s.askRound(context.Background(), validTodo.ID, ""); err != nil || a != nil {
 		t.Fatalf("validTodo still waiting: ask=%v err=%v", a, err)
 	}
-	if a, err := s.askRound(badOptionTodo.ID, ""); err != nil || a == nil {
+	if a, err := s.askRound(context.Background(), badOptionTodo.ID, ""); err != nil || a == nil {
 		t.Fatalf("badOptionTodo should still be waiting after invalid option: ask=%v err=%v", a, err)
 	}
 }
@@ -351,7 +411,7 @@ func TestTodoDecisionsBatchValidationAndPermissions(t *testing.T) {
 	}
 
 	// Pending decision must remain untouched after all rejected requests.
-	if a, err := s.askRound(td.ID, ""); err != nil || a == nil {
+	if a, err := s.askRound(context.Background(), td.ID, ""); err != nil || a == nil {
 		t.Fatalf("decision should still be pending after 400/403 rejections: ask=%v err=%v", a, err)
 	}
 }

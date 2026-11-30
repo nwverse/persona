@@ -76,6 +76,9 @@ type storedLauncher struct {
 	ViaMachine string    `json:"via_machine,omitempty"`
 	Created    time.Time `json:"created"`
 	Updated    time.Time `json:"updated"`
+	// channelAlias is the channel the launcher is an alias of (execution_channels.go): made on every read, never
+	// stored.
+	channelAlias string
 }
 
 // LauncherView is one launcher for the app: where it comes from, which machines have it; never the key.
@@ -122,7 +125,10 @@ type LauncherView struct {
 	TimeoutMS     int      `json:"timeout_ms,omitempty"`
 	CompactWindow int      `json:"compact_window,omitempty"`
 	MaxContext    int      `json:"max_context,omitempty"`
-	Effort        string   `json:"effort,omitempty"`
+	// DisableOneMillionSuffix is the provider's capability choice: its gateway catalog names bare model IDs and does
+	// not route the "[1m]" name marker, so the node must not append it (the window still goes as numeric env).
+	DisableOneMillionSuffix bool   `json:"disable_one_million_suffix,omitempty"`
+	Effort                  string `json:"effort,omitempty"`
 	// Origin is ManagedLauncher.Source ("" made by hand, "zshrc:<alias>@<machine>", "preset:<id>"); "source" is taken.
 	Origin string `json:"origin,omitempty"`
 	// Managed only: the device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"). LegacyScope:
@@ -147,11 +153,13 @@ type LauncherView struct {
 	Definitions map[string]string `json:"definitions,omitempty"`
 	// Details per machine (zshrc launchers, detail only): what the launcher really sets when run (node/launcherprobe.go).
 	Details map[string]proto.LauncherDetail `json:"details,omitempty"`
-	// Internal provenance for model.run admission (never serialized): whether this view came from a verified built-in
-	// Antigravity companion, and which machines in Machines have a model.run-compatible entry (non-nil when built from
-	// machine snapshots).
-	builtinCompanion bool
-	modelRunMachines []string
+	// Internal provenance for model.run and assistant compatibility checks (never serialized): whether this view came
+	// from a verified built-in Antigravity companion, which machines have a model.run-compatible entry, and which
+	// machines support assistant chats (non-nil when built from machine snapshots).
+	builtinCompanion         bool
+	modelRunMachines         []string
+	assistantMachines        []string
+	assistantCheckedMachines []string
 }
 
 // launcherView is a managed launcher for the app: never the key or the headers.
@@ -161,7 +169,7 @@ func launcherView(l storedLauncher) LauncherView {
 		CustomModelDescription: l.CustomModelDescription, Args: l.Args, HasKey: l.KeySealed != "", Auth: l.Auth,
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
 		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: l.Proxy, NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
-		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, Effort: l.Effort, Origin: l.Source,
+		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
 		Share: l.share(), ScopeMachines: l.ScopeMachines, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != shareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
 }
@@ -276,10 +284,17 @@ func (s *Service) storedLaunchersKnown(ctx context.Context) ([]storedLauncher, b
 	if _, err := memoSetting(ctx, st, launchersManagedKey, &list); err != nil {
 		return nil, false
 	}
-	return list, true
+	catalog, ok := s.channelCatalog(ctx)
+	if !ok {
+		return list, false
+	}
+	return withChannelAliases(list, catalog, s.runtimeCaps(ctx)), true
 }
 
 var errManagedLaunchersRead = errors.New("managed provider configuration unavailable")
+
+// errChannelsRead: the managed channels, whose aliases are managed launchers too, could not be read.
+var errChannelsRead = errors.New("managed channels unavailable")
 
 // readStoredLaunchers preserves every raw sealed record for mutation decisions. A missing setting is empty;
 // storage and JSON failures abort the operation. Decryption belongs to consumers that need credentials,
@@ -297,7 +312,11 @@ func (s *Service) readStoredLaunchers(ctx context.Context) (list []storedLaunche
 	if _, err := st.Setting(ctx, launchersManagedKey, &list); err != nil {
 		return nil, err
 	}
-	return list, nil
+	catalog, ok := s.channelCatalog(ctx) // what a channel change made is there at once (execChannelBook)
+	if !ok {
+		return nil, errChannelsRead
+	}
+	return withChannelAliases(list, catalog, s.runtimeCaps(ctx)), nil
 }
 
 // readHiddenLaunchers reads launchers.hidden from the store itself (never a request's memo) for a change to it, made

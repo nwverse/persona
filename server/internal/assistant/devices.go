@@ -38,6 +38,8 @@ type Devices interface {
 	// another one absorbed: that one), its sessions as its node listed them, when its node's connection began, the
 	// token usage.
 	List() []devices.Summary
+	// ConnectedNodeIDs excludes a warm or suspended connection that cannot receive a call now.
+	ConnectedNodeIDs() []string
 	// Summary is List's entry for the machine id names (Canonical(id)'s), false when List has none: one machine,
 	// without building the others.
 	Summary(id string) (devices.Summary, bool)
@@ -133,6 +135,7 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 	}
 	var p struct {
 		SessionID       string                           `json:"session_id"`
+		Cwd             string                           `json:"cwd"`
 		RecoveryID      string                           `json:"recovery_id"`
 		RecoveryOnly    bool                             `json:"recovery_only"`
 		PrepareRecovery bool                             `json:"prepare_recovery"`
@@ -206,7 +209,7 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		if !s.assistantCaller(ctx, machine, p.SessionID) {
 			return ContextResult{}, true, nil
 		}
-		return s.Context(ctx, ContextParams{SessionID: p.SessionID, MachineID: machine, Ack: p.Ack, RecoveryID: p.RecoveryID, RecoveryOnly: p.RecoveryOnly, PrepareRecovery: p.PrepareRecovery, Query: p.Query}), true, nil
+		return s.Context(ctx, ContextParams{SessionID: p.SessionID, MachineID: machine, Cwd: p.Cwd, Ack: p.Ack, RecoveryID: p.RecoveryID, RecoveryOnly: p.RecoveryOnly, PrepareRecovery: p.PrepareRecovery, Query: p.Query}), true, nil
 	}
 	return nil, false, nil
 }

@@ -207,8 +207,9 @@ func TestExtensionEventWithoutAMainConversationStartsNothing(t *testing.T) {
 	s, f := eventService(t)
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
 	_, err := event(s, "example-monitor", `{"key":"disk","title":"Disk almost full"}`)
-	if convCode(err) != assistantwire.CodeNoMainConversation {
-		t.Fatalf("%v", err)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != assistantwire.CodeNoMainConversation || re.Message != "assistant.event: there is no main conversation to tell" {
+		t.Fatalf("no main conversation: %v", err)
 	}
 	if f.sent() != 0 || f.startCount() != 0 || len(queueOf(s, "conv1")) != 0 {
 		t.Fatalf("something was started, sent or queued: sends %d, starts %d", f.sent(), f.startCount())
@@ -268,7 +269,10 @@ func TestExtensionEventQueueIsBounded(t *testing.T) {
 			t.Fatalf("event %d: %v", i, err)
 		}
 	}
-	if _, err := event(s, "example-monitor", `{"key":"one-more","title":"t"}`); convCode(err) != assistantwire.CodeQueueFull {
+	_, err := event(s, "example-monitor", `{"key":"one-more","title":"t"}`)
+	want := fmt.Sprintf("assistant.event: example-monitor already has %d events waiting for the main conversation", extEventQueueMost)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != assistantwire.CodeQueueFull || re.Message != want {
 		t.Fatalf("beyond the most: %v", err)
 	}
 	if _, err := event(s, "example-monitor", `{"key":"k3","title":"newer"}`); err != nil {
@@ -782,6 +786,9 @@ func TestExtensionEventOverTheBus(t *testing.T) {
 	if res, ok := out.(assistantwire.AssistantEventResult); err != nil || !ok || res.Delivery != assistantwire.EventDelivered {
 		t.Fatalf("%#v %v", out, err)
 	}
+	if raw, err := json.Marshal(out); err != nil || string(raw) != `{"delivery":"delivered"}` {
+		t.Fatalf("delivery wire reply: %s (%v)", raw, err)
+	}
 	if f.sent() != 1 {
 		t.Fatalf("%d sends", f.sent())
 	}
@@ -791,8 +798,18 @@ func TestExtensionEventOverTheBus(t *testing.T) {
 			t.Fatalf("extension id %q: %v", id, err)
 		}
 	}
-	if _, err := b.answer(context.Background(), assistantwire.MethodExtensionEvent, json.RawMessage(`{"extension":"x","name":"X","params":{},"as":"user"}`)); convCode(err) != bus.CodeInvalidParams {
-		t.Fatalf("an unknown field: %v", err)
+	for _, tc := range []struct {
+		raw     json.RawMessage
+		message string
+	}{
+		{json.RawMessage(`{"extension":"x","name":"X","params":{"key":"k","title":"t"},"future_field":true}`), `assistant.extension_event: json: unknown field "future_field"`},
+		{json.RawMessage(`{"extension":"x","name":"X","params":{"key":"k","title":"t","future_field":true}}`), `assistant.event: json: unknown field "future_field"`},
+	} {
+		_, err := b.answer(t.Context(), assistantwire.MethodExtensionEvent, tc.raw)
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != bus.CodeInvalidParams || re.Message != tc.message {
+			t.Errorf("invalid params: want %q, got %v", tc.message, err)
+		}
 	}
 }
 
@@ -846,5 +863,335 @@ func TestExtensionEventRefusedForGoodDoesNotClogTheQueue(t *testing.T) {
 	s.relays.mu.Unlock()
 	if hasTimer || hasFailedAt {
 		t.Fatalf("permanent refusal armed timer or failedAt (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
+	}
+}
+
+// Queued extension events still wait out the active owner turn (ownerTurns), then deliver without being held for the
+// post-turn ownerPresentFor window (#18288), while rate-limit Due and ordinary relays remain unchanged.
+func TestExtensionEventHoldLockedWaitsForOwnerTurnNotPresenceWindow(t *testing.T) {
+	presenceTimes(t, 2*time.Minute, 5*time.Minute)
+	b := &relayBook{st: relayState{Queue: map[string][]relayMsg{}}}
+	now := time.Now()
+	b.ownerSpokeLocked("conv1", now.Add(-30*time.Second))
+
+	extMsg := relayMsg{Tool: extensionEventTool, From: "example-monitor", Key: "status", At: now}
+	ordMsg := relayMsg{Tool: "conversation_send", At: now}
+	supMsg := relayMsg{Tool: superviseTool, At: now}
+
+	// While ownerTurns is armed (before working is seen), extension events wait for the turn gate.
+	if got, want := b.holdLocked("conv1", extMsg, now), ownerTurnStartWait-30*time.Second; got != want {
+		t.Fatalf("armed ownerTurns: holdLocked=%s, want %s", got, want)
+	}
+	// Once the owner turn is seen working, extension events wait for the round to finish.
+	b.ownerRoundsSeenLocked([]proto.Session{{SessionID: "conv1", Status: proto.StatusWorking}}, now)
+	if got, want := b.holdLocked("conv1", extMsg, now), ownerTurnMax-30*time.Second; got != want {
+		t.Fatalf("working ownerTurns: holdLocked=%s, want %s", got, want)
+	}
+	// When the round ends, ownerPresentFor still holds ordinary and supervision relays, but not extension events.
+	b.ownerRoundsSeenLocked([]proto.Session{{SessionID: "conv1", Status: proto.StatusDone}}, now)
+	if got := b.holdLocked("conv1", extMsg, now); got != 0 {
+		t.Fatalf("post-turn extension event held %s, want 0", got)
+	}
+	if got, want := b.holdLocked("conv1", ordMsg, now), 90*time.Second; got != want {
+		t.Fatalf("post-turn ordinary relay held %s, want %s", got, want)
+	}
+	if got, want := b.holdLocked("conv1", supMsg, now), 90*time.Second; got != want {
+		t.Fatalf("post-turn supervision relay held %s, want %s", got, want)
+	}
+	// Rate-limit Due still applies to extension events.
+	dueMsg := extMsg
+	dueMsg.Due = now.Add(20 * time.Second)
+	if got, want := b.holdLocked("conv1", dueMsg, now), 20*time.Second; got != want {
+		t.Fatalf("rate-limited extension event held %s, want %s", got, want)
+	}
+	// pickLocked skips ordinary relays held by ownerPresentFor and picks the queued extension event immediately.
+	b.st.Queue["conv1"] = []relayMsg{ordMsg, extMsg}
+	if i, wait := b.pickLocked("conv1", false, now); i != 1 || wait != 0 {
+		t.Fatalf("pickLocked=%d wait=%s, want index 1 wait 0", i, wait)
+	}
+}
+
+// End to end: an extension event arriving during an active owner turn queues without interrupting the turn, then
+// delivers immediately once the turn ends even while ownerPresentFor is still active; ordinary relays stay held.
+func TestExtensionEventDeliversWhenOwnerTurnEndsInsidePresenceWindow(t *testing.T) {
+	presenceTimes(t, time.Hour, time.Hour)
+	ownerTurnTimes(t, time.Hour, time.Hour)
+	s, f := eventService(t)
+	stopHolds(t, s)
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	ctx := context.Background()
+
+	// Owner sends a message and the main conversation enters StatusWorking.
+	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
+	working := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
+	f.setSessions("server", working)
+	s.setSessions("server", []proto.Session{working})
+	waitFor(t, "owner turn marked working", func() bool {
+		s.relays.mu.Lock()
+		defer s.relays.mu.Unlock()
+		return s.relays.ownerTurns["conv1"].working
+	})
+
+	// Queue an ordinary relay ahead of the extension event while the turn is running.
+	s.relayOrQueue(ctx, "conv1", relayMsg{From: "conv2", FromTitle: "Side", Tool: "conversation_send", Text: "ordinary waiting", At: time.Now().UTC()})
+	res, err := event(s, "example-monitor", `{"key":"task-1","title":"Interactive state resumed","state":"resumed"}`)
+	if err != nil || res.Delivery != assistantwire.EventQueued {
+		t.Fatalf("extension event while working: res=%+v err=%v, want queued", res, err)
+	}
+	if f.sent() != 0 {
+		t.Fatalf("delivered while owner turn still working: %d sends", f.sent())
+	}
+
+	// Another working update must not release either queued message.
+	s.setSessions("server", []proto.Session{working})
+	if f.sent() != 0 || len(queueOf(s, "conv1")) != 2 {
+		t.Fatalf("unexpected delivery during working turn: sent=%d queue=%d", f.sent(), len(queueOf(s, "conv1")))
+	}
+
+	// Owner turn finishes while ownerPresentFor (1h) is still active: extension event delivers immediately,
+	// while the ordinary relay remains queued behind ownerPresentFor.
+	done := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusDone}
+	f.setSessions("server", done)
+	s.setSessions("server", []proto.Session{done})
+
+	waitFor(t, "queued extension event delivered after owner turn ends", func() bool {
+		return f.sent() == 1 && !drainingNow(s, "conv1")
+	})
+	assertSentSource(t, f, &proto.MessageSource{Kind: proto.SourceExtension, Title: "Example Monitor"})
+	if text, _ := f.lastSend(t)["text"].(string); !strings.Contains(text, "Interactive state resumed") {
+		t.Fatalf("unexpected delivered text: %s", text)
+	}
+	q := queueOf(s, "conv1")
+	if len(q) != 1 || q[0].Tool != "conversation_send" {
+		t.Fatalf("ordinary relay should remain held by ownerPresentFor, got queue=%+v", q)
+	}
+}
+
+func TestExtensionEventTargetsSpecificConversationID(t *testing.T) {
+	s, f := eventService(t)
+	f.known["conv-side"] = true
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "conv-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+	)
+
+	// 1. Idle non-main assistant conversation receives direct delivery; main is untouched.
+	res, err := event(s, "example-monitor", `{"key":"job:t1:s3","title":"Job ready","body":"resumed","conversation_id":"conv-side"}`)
+	if err != nil || res.Delivery != assistantwire.EventDelivered {
+		t.Fatalf("targeted idle delivery: res=%+v err=%v", res, err)
+	}
+	if f.sent() != 1 {
+		t.Fatalf("expected 1 send, got %d", f.sent())
+	}
+	p := f.lastSend(t)
+	if p["session_id"] != "conv-side" {
+		t.Fatalf("sent to %v, want conv-side", p["session_id"])
+	}
+
+	// 2. Explicitly targeting the main conversation works seamlessly.
+	res, err = event(s, "example-monitor", `{"key":"job:main","title":"Main targeted","conversation_id":"conv1"}`)
+	if err != nil || res.Delivery != assistantwire.EventDelivered {
+		t.Fatalf("explicit main delivery: res=%+v err=%v", res, err)
+	}
+	if p := f.lastSend(t); p["session_id"] != "conv1" {
+		t.Fatalf("explicit main sent to %v, want conv1", p["session_id"])
+	}
+
+	// 3. Busy non-main conversation queues, replaces on same key, and enforces per-conversation queue cap without touching main.
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "conv-side", MachineID: "server", Assistant: true, Status: proto.StatusWorking},
+	)
+	res, err = event(s, "example-monitor", `{"key":"job:t1:s4","title":"First","conversation_id":"conv-side"}`)
+	if err != nil || res.Delivery != assistantwire.EventQueued {
+		t.Fatalf("targeted busy queue: res=%+v err=%v", res, err)
+	}
+	res, err = event(s, "example-monitor", `{"key":"job:t1:s4","title":"Updated","conversation_id":"conv-side"}`)
+	if err != nil || res.Delivery != assistantwire.EventReplaced {
+		t.Fatalf("targeted busy replace: res=%+v err=%v", res, err)
+	}
+	if q := queueOf(s, "conv-side"); len(q) != 1 || q[0].Title != "Updated" {
+		t.Fatalf("conv-side queue = %+v, want 1 item with title Updated", q)
+	}
+	if q := queueOf(s, "conv1"); len(q) != 0 {
+		t.Fatalf("main conversation queue polluted: %+v", q)
+	}
+	for i := 1; i < extEventQueueMost; i++ {
+		if _, err := event(s, "example-monitor", fmt.Sprintf(`{"key":"cap-%d","title":"t","conversation_id":"conv-side"}`, i)); err != nil {
+			t.Fatalf("queue fill %d: %v", i, err)
+		}
+	}
+	if _, err := event(s, "example-monitor", `{"key":"cap-overflow","title":"t","conversation_id":"conv-side"}`); convCode(err) != assistantwire.CodeQueueFull {
+		t.Fatalf("targeted queue overflow err = %v, want %s", err, assistantwire.CodeQueueFull)
+	}
+	// Main conversation remains completely unaffected by conv-side's full queue.
+	res, err = event(s, "example-monitor", `{"key":"main-still-ok","title":"Main ok"}`)
+	if err != nil || res.Delivery != assistantwire.EventDelivered {
+		t.Fatalf("main delivery after side queue full: res=%+v err=%v", res, err)
+	}
+}
+
+func TestExtensionEventTargetsConversationWithoutMainAndAcrossMachines(t *testing.T) {
+	s, f := eventService(t)
+	setSettings(t, s, func(v *Settings) { v.Main = "" })
+	f.known["conv-worker"] = true
+	f.setSessions("worker", proto.Session{SessionID: "conv-worker", MachineID: "worker", Assistant: true, Status: proto.StatusIdle})
+
+	res, err := event(s, "example-monitor", `{"key":"remote-job","title":"Worker finished","conversation_id":"conv-worker"}`)
+	if err != nil || res.Delivery != assistantwire.EventDelivered {
+		t.Fatalf("cross-machine targeted delivery without main: res=%+v err=%v", res, err)
+	}
+	if p := f.lastSend(t); p["session_id"] != "conv-worker" {
+		t.Fatalf("sent to %v, want conv-worker", p["session_id"])
+	}
+}
+
+func TestExtensionEventRejectsIneligibleAndInvalidConversationID(t *testing.T) {
+	s, f := eventService(t)
+	ctx := context.Background()
+	deletedSess := proto.Session{SessionID: "conv-deleted", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	deletedSess.SetDeleted(true)
+	f.known["conv-archived"] = true
+	f.known["conv-archived-store"] = true
+	f.known["conv-deleted"] = true
+	f.known["agent-1"] = true
+	f.known["guest-1"] = true
+	f.known["room-1"] = true
+	f.known["bg-sup-1"] = true
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "conv-archived", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Archived: true},
+		proto.Session{SessionID: "conv-archived-store", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		deletedSess,
+		proto.Session{SessionID: "agent-1", MachineID: "server", Assistant: false, Status: proto.StatusIdle},
+		proto.Session{SessionID: "guest-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "room-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "bg-sup-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+	)
+	if _, err := s.setArchived(ctx, "server", "conv-archived-store", true, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.guestSet(ctx, "server", "guest-1", []string{"example_tool"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.guestSetRoom(ctx, "server", "room-1", "rec-1"); err != nil {
+		t.Fatal(err)
+	}
+	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor = "bg-sup-1" })
+
+	// All ineligible targets must fail with not_found and never fall back to main.
+	for name, target := range map[string]string{
+		"missing":               "conv-does-not-exist",
+		"archived flag":         "conv-archived",
+		"archived store":        "conv-archived-store",
+		"deleted":               "conv-deleted",
+		"non-assistant agent":   "agent-1",
+		"guest conversation":    "guest-1",
+		"meeting room":          "room-1",
+		"background supervisor": "bg-sup-1",
+	} {
+		t.Run("reject_"+name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"key":"k","title":"t","conversation_id":%q}`, target)
+			if _, err := event(s, "example-monitor", payload); convCode(err) != assistantwire.CodeConversationNotFound {
+				t.Fatalf("%s (%s): err = %v, want %s", name, target, err, assistantwire.CodeConversationNotFound)
+			}
+		})
+	}
+
+	// Invalid conversation_id values fail with invalid_params and never fall back to main.
+	for name, badID := range map[string]string{
+		"blank whitespace":    "   ",
+		"spaces inside":       "bad id with spaces",
+		"leading punctuation": "-leading-dash",
+		"control char":        "conv\n1",
+		"too long":            strings.Repeat("a", extEventConversationMost+1),
+	} {
+		t.Run("invalid_"+name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"key":"k","title":"t","conversation_id":%q}`, badID)
+			if _, err := event(s, "example-monitor", payload); convCode(err) != "invalid_params" {
+				t.Fatalf("%s: err = %v, want invalid_params", name, err)
+			}
+		})
+	}
+
+	if f.sent() != 0 {
+		t.Fatalf("main conversation received %d stray sends", f.sent())
+	}
+
+	// Omitting conversation_id or passing empty string still delivers to main as before.
+	for _, payload := range []string{`{"key":"k-omit","title":"main-ok"}`, `{"key":"k-empty","title":"main-empty","conversation_id":""}`} {
+		res, err := event(s, "example-monitor", payload)
+		if err != nil || res.Delivery != assistantwire.EventDelivered {
+			t.Fatalf("default main delivery (%s): res=%+v err=%v", payload, res, err)
+		}
+		if p := f.lastSend(t); p["session_id"] != "conv1" {
+			t.Fatalf("default delivery went to %v, want conv1", p["session_id"])
+		}
+	}
+}
+
+func TestExtensionEventTargetedGoneReturnsConversationNotFound(t *testing.T) {
+	s, f := eventService(t)
+	t.Cleanup(func() { stopRelayTimer(s, "conv-side") })
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "conv-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+	)
+	// conv-side is listed as idle, but absent from f.known so direct send returns relayFailedGone.
+	res, err := event(s, "example-monitor", `{"key":"gone","title":"Target vanished","conversation_id":"conv-side"}`)
+	if convCode(err) != assistantwire.CodeConversationNotFound || res.Delivery != "" {
+		t.Fatalf("targeted gone: res=%+v err=%v, want %s", res, err, assistantwire.CodeConversationNotFound)
+	}
+	if len(queueOf(s, "conv-side")) != 0 || len(queueOf(s, "conv1")) != 0 {
+		t.Fatalf("gone targeted conversation left queued items: side=%+v main=%+v", queueOf(s, "conv-side"), queueOf(s, "conv1"))
+	}
+}
+
+func TestExtensionEventTargetedConcurrentRoutingRace(t *testing.T) {
+	s, f := eventService(t)
+	const convs = 6
+	sessions := []proto.Session{
+		{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+	}
+	for i := range convs {
+		id := fmt.Sprintf("conv-busy-%d", i)
+		f.known[id] = true
+		sessions = append(sessions, proto.Session{SessionID: id, MachineID: "server", Assistant: true, Status: proto.StatusWorking})
+	}
+	f.setSessions("server", sessions...)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, convs*4)
+	for i := range convs {
+		for j := range 4 {
+			wg.Add(1)
+			go func(ci, step int) {
+				defer wg.Done()
+				id := fmt.Sprintf("conv-busy-%d", ci)
+				payload := fmt.Sprintf(`{"key":"shared-key","title":"Update %d","conversation_id":%q}`, step, id)
+				res, err := event(s, "example-monitor", payload)
+				if err != nil {
+					errs <- fmt.Errorf("%s step %d: %w", id, step, err)
+					return
+				}
+				if res.Delivery != assistantwire.EventQueued && res.Delivery != assistantwire.EventReplaced {
+					errs <- fmt.Errorf("%s step %d: unexpected delivery %q", id, step, res.Delivery)
+				}
+			}(i, j)
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if q := queueOf(s, "conv1"); len(q) != 0 {
+		t.Fatalf("main conversation polluted during concurrent targeted routing: %+v", q)
+	}
+	for i := range convs {
+		id := fmt.Sprintf("conv-busy-%d", i)
+		if q := queueOf(s, id); len(q) != 1 {
+			t.Fatalf("%s queue len = %d, want 1 (deduped by shared-key): %+v", id, len(q), q)
+		}
 	}
 }

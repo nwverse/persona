@@ -1,6 +1,6 @@
 package conformance_test
 
-// The plugin protocol's schemas (schema/extension/connector.schema.json, channel.schema.json, kb.schema.json, todos.schema.json, leaders.schema.json, models.schema.json, repository.schema.json, offload.schema.json) describe what the server's
+// The plugin protocol's schemas (schema/extension/connector.schema.json, channel.schema.json, kb.schema.json, todos.schema.json, leaders.schema.json, models.schema.json, repository.schema.json, offload.schema.json, cloud.schema.json) describe what the server's
 // own code sends and reads: every call and event they list is held to the Go types the hub and connector/serve put on
 // the wire, field by field, and every connector method the server knows is in them. The schema is what an extension
 // is written from; this keeps it from drifting from the code.
@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -49,10 +50,14 @@ var goTypes = map[string]any{
 	"ConnectorDoParams":             serve.DoParams{},
 	"ConnectorRecallParams":         serve.RecallParams{},
 	"ConnectorRecallResult":         serve.RecallResult{},
-	"ConnectorRecallCanParams":      serve.RecallCanParams{},
-	"ConnectorRecallCanResult":      serve.RecallCanResult{},
-	"ConnectorRecallDoParams":       serve.RecallDoParams{},
-	"ConnectorRecallDoResult":       serve.RecallDoResult{},
+	"ConnectorRecallCanParams":       serve.RecallCanParams{},
+	"ConnectorRecallCanResult":       serve.RecallCanResult{},
+	"ConnectorRecallDoParams":        serve.RecallDoParams{},
+	"ConnectorRecallDoResult":        serve.RecallDoResult{},
+	"ConnectorOutboundPrepareParams": serve.OutboundPrepareParams{},
+	"ConnectorOutboundPrepareResult": serve.OutboundPrepareResult{},
+	"ConnectorOutboundSendParams":    serve.OutboundSendParams{},
+	"ConnectorOutboundSendResult":    serve.OutboundSendResult{},
 	"ConnectorThreadParams":         serve.ThreadParams{},
 	"ConnectorThreadPage":           connector.ThreadPage{},
 	"ConnectorMediaParams":          serve.MediaParams{},
@@ -146,6 +151,8 @@ var goTypes = map[string]any{
 	"AssistantMemoryResult":        assistantwire.AssistantMemoryResult{},
 	"AssistantDataStatusParams":    assistantwire.AssistantDataStatusParams{},
 	"AssistantDataStatusResult":    assistantwire.AssistantDataStatusResult{},
+	"AssistantGateRulesParams":     wire.AssistantGateRulesParams{},
+	"AssistantGateRulesResult":     wire.AssistantGateRulesResult{},
 
 	"ModelCompleteParams": assistantwire.ModelCompleteParams{},
 	"ModelCompleteResult": assistantwire.ModelCompleteResult{},
@@ -186,6 +193,17 @@ var goTypes = map[string]any{
 	"OffloadRunResult":       wire.OffloadRunResult{},
 	"OffloadJobParams":       wire.OffloadJobParams{},
 	"OffloadJob":             wire.OffloadJob{},
+
+	// The manager calls a cloud_hosts provider with the generated wire types and reads its answers into them
+	// (extmgr/extension_cloud.go), re-checking each answer before it is used.
+	"CloudInstancesParams": wire.CloudInstancesParams{},
+	"CloudInstanceList":    wire.CloudInstanceList{},
+	"CloudInstanceParams":  wire.CloudInstanceParams{},
+	"CloudInstance":        wire.CloudInstance{},
+	"CloudActionParams":    wire.CloudActionParams{},
+	"CloudActionResult":    wire.CloudActionResult{},
+	"CloudSnapshotsParams": wire.CloudSnapshotsParams{},
+	"CloudSnapshotList":    wire.CloudSnapshotList{},
 
 	// The manager asks a routine_facts contribution with the generated wire params and reads its answer into the
 	// generated result (extmgr/routine_contributions.go), re-checking it before the routine uses it.
@@ -240,7 +258,7 @@ var goTypes = map[string]any{
 var serverCalls = []string{
 	serve.MManifest, serve.MStatus, serve.MLoginStep, serve.MLogout, serve.MChanges, serve.MCollect, serve.MReply,
 	serve.MCatalog, serve.MCatalogCall, serve.MTools, serve.MCall, serve.MActions, serve.MDescribe, serve.MDo,
-	serve.MRecall, serve.MRecallCan, serve.MRecallDo, serve.MThread, serve.MMedia, serve.MItems,
+	serve.MRecall, serve.MRecallCan, serve.MRecallDo, serve.MOutboundPrepare, serve.MOutboundSend, serve.MThread, serve.MMedia, serve.MItems,
 	serve.MDocTitle, serve.MArchiveMedia, serve.MSnapshot, serve.MGroupTool, serve.MGroupAppend, serve.MGroupFallback,
 	serve.MOptionsGet, serve.MOptionsSet, serve.MSettle, serve.MMachineOnline, serve.MAuthGet, serve.MAuthSet,
 	serve.MSecretsLoad, serve.MSecretsSave, serve.MSecretsDelete, serve.MPostsPut, serve.MPostsComments,
@@ -273,7 +291,7 @@ var transcriptionCalls = []string{assistantwire.MethodTranscriptionStart, assist
 // (assistant_data.schema.json), and the events for those granted assistant.events (assistant.schema.json).
 var assistantCalls = []string{assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages,
 	assistantwire.MethodAssistantMemory, assistantwire.MethodAssistantDataStatus, assistantwire.MethodAssistantEntriesList, "event." + assistantwire.EventAssistantEntriesChanged,
-	assistantwire.MethodAssistantEvent}
+	assistantwire.MethodAssistantEvent, extwire.MethodAssistantGateRules}
 
 // The to-do events the hub tells the extensions granted todos.read (todos.schema.json).
 var todoCalls = []string{"event." + assistantwire.EventTodoChanged, "event." + assistantwire.EventTodoDecision}
@@ -292,6 +310,10 @@ var routineCalls = []string{"routine_facts.collect"}
 // The calls the manager makes to a disk_offload contribution's program (offload.schema.json).
 var offloadCalls = []string{ext.OffloadNamespace + ".inventory", ext.OffloadNamespace + ".run", ext.OffloadNamespace + ".job",
 	ext.OffloadNamespace + ".cancel"}
+
+// The calls the manager makes to a cloud_hosts contribution's program (cloud.schema.json).
+var cloudCalls = []string{ext.CloudNamespace + ".instances", ext.CloudNamespace + ".instance", ext.CloudNamespace + ".action",
+	ext.CloudNamespace + ".snapshots"}
 
 var storageCalls = []string{"storage.request", "storage.get", "storage.list", "storage.transaction",
 	"storage.queue.list", "storage.queue.enqueue", "storage.queue.claim", "storage.queue.renew", "storage.queue.ack", "storage.queue.forget", "storage.queue.retry",
@@ -315,6 +337,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	want = append(want, storageCalls...)
 	want = append(want, repoCalls...)
 	want = append(want, offloadCalls...)
+	want = append(want, cloudCalls...)
 	want = append(want, routineCalls...)
 	for _, name := range want {
 		if _, ok := wire.Calls[name]; !ok {
@@ -323,7 +346,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	}
 	for name := range wire.Calls {
 		if (strings.HasPrefix(name, serve.Namespace+".") || strings.HasPrefix(name, channel.Namespace+".") ||
-			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
+			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
 			!slices.Contains(want, name) {
 			t.Errorf("%s: schema/extension lists it, the server has no such call", name)
 		}
@@ -618,6 +641,9 @@ func (s schemas) compare(t *testing.T, at string, node map[string]any, g reflect
 	}
 	switch node["type"] {
 	case nil:
+		if asString(node["x-opaque"]) != "" && g.Implements(marshalerType) && reflect.PointerTo(g).Implements(unmarshalerType) {
+			return
+		}
 		if g != rawType && g.Kind() != reflect.Interface {
 			t.Errorf("%s: the schema says any JSON, Go has %s", at, g)
 		}
@@ -649,8 +675,11 @@ func (s schemas) compare(t *testing.T, at string, node map[string]any, g reflect
 		}
 		kind(reflect.Bool)
 	case "array":
-		kind(reflect.Slice)
-		if g.Kind() == reflect.Slice {
+		if g.Implements(marshalerType) && reflect.PointerTo(g).Implements(unmarshalerType) && node["items"] == nil {
+			return
+		}
+		kind(reflect.Slice, reflect.Array)
+		if g.Kind() == reflect.Slice || g.Kind() == reflect.Array {
 			items, _ := node["items"].(map[string]any)
 			s.compare(t, at+"[]", items, g.Elem(), seen)
 		}

@@ -53,6 +53,7 @@ private const val TODO_REVISION_FEATURE = "todo_revision"
 private const val TODO_REVISION_HEADER = "X-Persona-Todos-Revision"
 private const val TODO_PAGE_LIMIT = 200
 private const val MAX_TODO_PAGES = 256
+private val JsonMediaType = "application/json".toMediaType()
 
 internal data class TasksRequestOptions(
     val headers: Map<String, String> = emptyMap(),
@@ -79,7 +80,7 @@ class HttpTasksApi internal constructor(
         connection.request(
             path = path,
             method = method,
-            body = body?.toString()?.toRequestBody("application/json".toMediaType()),
+            body = body?.toString()?.toRequestBody(JsonMediaType),
             headers = options.headers,
             buffered = options.buffered,
             readTimeoutSeconds = if (options.slow) START_ANSWER_READ_TIMEOUT_SECONDS else null,
@@ -89,7 +90,9 @@ class HttpTasksApi internal constructor(
 
     private val todosFetchLock = Mutex()
     private var lastTodoRevision: String? = null
+    private var lastTodoEtag: String? = null
     private var lastTodos: List<Todo>? = null
+    private var preferUnpaginatedTodos: Boolean = false
 
     private sealed interface RevisionCheck {
         data object NotModified : RevisionCheck
@@ -121,23 +124,49 @@ class HttpTasksApi internal constructor(
         }
     }
 
+    private sealed interface StreamGetResult<out T> {
+        data class NotModified(val revision: String?, val etag: String?) : StreamGetResult<Nothing>
+        data class Ok<T>(val value: T, val revision: String?, val etag: String?) : StreamGetResult<T>
+    }
+
     /**
      * Stream a potentially large JSON response on [Dispatchers.IO] without buffering the full body or
      * materializing a whole-response `JsonObject` DOM, serialized behind the shared decode gate (#1446).
+     * When [ifNoneMatch] is provided, 304 Not Modified short-circuits without decoding a body.
      */
+    private suspend fun <T> streamGetConditional(
+        path: String,
+        deserializer: DeserializationStrategy<T>,
+        ifNoneMatch: String? = null,
+        empty: () -> T,
+    ): StreamGetResult<T> = withContext(Dispatchers.IO) {
+        HttpInboxAssistantTransport.jsonDecodeGate.withPermit {
+            currentCoroutineContext().ensureActive()
+            val headers = if (ifNoneMatch != null) mapOf("If-None-Match" to ifNoneMatch) else emptyMap()
+            val options = TasksRequestOptions(
+                headers = headers,
+                buffered = false,
+                allowNotModified = ifNoneMatch != null,
+            )
+            requestWithOptions(path, "GET", null, options).use { response ->
+                val revision = response.header(TODO_REVISION_HEADER)?.takeIf(String::isNotBlank)
+                val etag = response.header("ETag")?.takeIf(String::isNotBlank)
+                if (response.code == 304 && ifNoneMatch != null) {
+                    return@withPermit StreamGetResult.NotModified(revision, etag)
+                }
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                StreamGetResult.Ok(decodeStream(response, deserializer, empty), revision, etag)
+            }
+        }
+    }
+
     private suspend fun <T> streamGet(
         path: String,
         deserializer: DeserializationStrategy<T>,
         empty: () -> T,
-    ): Pair<T, String?> = withContext(Dispatchers.IO) {
-        HttpInboxAssistantTransport.jsonDecodeGate.withPermit {
-            currentCoroutineContext().ensureActive()
-            requestWithOptions(path, "GET", null, TasksRequestOptions(buffered = false)).use { response ->
-                if (!response.isSuccessful) throw HubFailure.from(response)
-                val revision = response.header(TODO_REVISION_HEADER)?.takeIf(String::isNotBlank)
-                decodeStream(response, deserializer, empty) to revision
-            }
-        }
+    ): Pair<T, String?> = when (val result = streamGetConditional(path, deserializer, null, empty)) {
+        is StreamGetResult.Ok -> result.value to result.revision
+        is StreamGetResult.NotModified -> error("Unexpected 304 without If-None-Match")
     }
 
     private suspend fun checkTodoRevision(ifNoneMatch: String?): RevisionCheck = withContext(Dispatchers.IO) {
@@ -205,30 +234,75 @@ class HttpTasksApi internal constructor(
     private data class TodosFetchResult(
         val todos: List<Todo>,
         val headerRevision: String?,
+        val etag: String?,
         val paginated: Boolean,
+        val notModified: Boolean = false,
     )
 
-    private suspend fun fetchTodosStreaming(): TodosFetchResult {
-        val (firstPage, firstHeaderRevision) = try {
-            streamGet(
+    private suspend fun fetchUnpaginatedTodosStreaming(
+        cachedTodos: List<Todo>?,
+        cachedEtag: String?,
+        ifNoneMatch: String?,
+    ): TodosFetchResult = when (val result = streamGetConditional(
+        path("todos"),
+        TodosPageResponse.serializer(),
+        ifNoneMatch = ifNoneMatch,
+    ) { TodosPageResponse() }) {
+        is StreamGetResult.NotModified -> TodosFetchResult(
+            todos = cachedTodos!!,
+            headerRevision = result.revision,
+            etag = result.etag ?: cachedEtag,
+            paginated = false,
+            notModified = true,
+        )
+        is StreamGetResult.Ok -> TodosFetchResult(
+            todos = result.value.todos,
+            headerRevision = result.revision,
+            etag = result.etag,
+            paginated = false,
+        )
+    }
+
+    private suspend fun fetchTodosStreaming(
+        cachedTodos: List<Todo>?,
+        cachedEtag: String?,
+    ): TodosFetchResult {
+        val ifNoneMatch = if (cachedTodos != null) cachedEtag else null
+        if (preferUnpaginatedTodos) {
+            return fetchUnpaginatedTodosStreaming(cachedTodos, cachedEtag, ifNoneMatch)
+        }
+        val firstResult = try {
+            streamGetConditional(
                 path("todos", query = mapOf("limit" to TODO_PAGE_LIMIT.toString())),
                 TodosPageResponse.serializer(),
+                ifNoneMatch = ifNoneMatch,
             ) { TodosPageResponse() }
         } catch (failure: HubFailure) {
             val fallbackUnpaginated = failure.status == 501 ||
                 (failure.status == 400 && failure.code == "todos_pagination_manager_required")
             if (!fallbackUnpaginated) throw failure
-            val (full, revision) = streamGet(path("todos"), TodosPageResponse.serializer()) { TodosPageResponse() }
-            return TodosFetchResult(full.todos, revision, paginated = false)
+            preferUnpaginatedTodos = true
+            return fetchUnpaginatedTodosStreaming(cachedTodos, cachedEtag, ifNoneMatch)
+        }
+
+        val (firstPage, firstHeaderRevision, firstEtag) = when (firstResult) {
+            is StreamGetResult.NotModified -> return TodosFetchResult(
+                todos = cachedTodos!!,
+                headerRevision = firstResult.revision,
+                etag = firstResult.etag ?: cachedEtag,
+                paginated = false,
+                notModified = true,
+            )
+            is StreamGetResult.Ok -> Triple(firstResult.value, firstResult.revision, firstResult.etag)
         }
 
         // Older hubs ignore ?limit and omit has_more while answering the complete list in one stream.
         val firstHasMore = firstPage.hasMore
         if (firstHasMore == null) {
-            return TodosFetchResult(firstPage.todos, firstHeaderRevision, paginated = false)
+            return TodosFetchResult(firstPage.todos, firstHeaderRevision, firstEtag, paginated = false)
         }
         if (!firstHasMore || firstPage.nextCursor.isNullOrEmpty()) {
-            return TodosFetchResult(firstPage.todos, firstHeaderRevision, paginated = true)
+            return TodosFetchResult(firstPage.todos, firstHeaderRevision, etag = null, paginated = true)
         }
 
         val collected = LinkedHashMap<String, Todo>(firstPage.todos.size)
@@ -247,7 +321,7 @@ class HttpTasksApi internal constructor(
             pages++
             nextCursor = if (page.hasMore == true) page.nextCursor?.takeIf(String::isNotEmpty) else null
         }
-        return TodosFetchResult(collected.values.toList(), headerRevision = null, paginated = true)
+        return TodosFetchResult(collected.values.toList(), headerRevision = null, etag = null, paginated = true)
     }
 
     // The list is every manager's, each to-do with its `manager` (docs/protocol/protocol.md "Per-manager routing"): noted, so the
@@ -257,7 +331,6 @@ class HttpTasksApi internal constructor(
         var revisionBefore: String? = null
         if (!supportsRevision) {
             lastTodoRevision = null
-            lastTodos = null
         } else {
             val cachedRevision = lastTodoRevision
             val cachedTodos = lastTodos
@@ -275,12 +348,23 @@ class HttpTasksApi internal constructor(
             }
         }
 
-        val fetched = fetchTodosStreaming()
+        val fetched = fetchTodosStreaming(cachedTodos = lastTodos, cachedEtag = lastTodoEtag)
+        if (fetched.notModified) {
+            lastTodoEtag = fetched.etag ?: lastTodoEtag
+            lastTodoRevision = if (supportsRevision) {
+                fetched.headerRevision ?: revisionBefore ?: lastTodoRevision
+            } else {
+                null
+            }
+            return@withLock fetched.todos
+        }
+
         fetched.todos.forEach { AssistantManagerChoice.noteItem(listOf("todos", it.id), it.manager) }
+        lastTodoEtag = fetched.etag
 
         if (!supportsRevision) {
             lastTodoRevision = null
-            lastTodos = null
+            lastTodos = if (fetched.etag != null) fetched.todos else null
         } else if (fetched.headerRevision != null) {
             lastTodoRevision = fetched.headerRevision
             lastTodos = fetched.todos
@@ -291,11 +375,11 @@ class HttpTasksApi internal constructor(
                 lastTodos = fetched.todos
             } else {
                 lastTodoRevision = null
-                lastTodos = null
+                lastTodos = if (fetched.etag != null) fetched.todos else null
             }
         } else {
             lastTodoRevision = null
-            lastTodos = null
+            lastTodos = if (fetched.etag != null) fetched.todos else null
         }
         fetched.todos
     }
@@ -394,15 +478,30 @@ class HttpTasksApi internal constructor(
 
     override fun feedPages(conversation: String): persona.core.contracts.api.FeedPageReader {
         val owner = feedOwner(conversation)
-        return persona.core.contracts.api.FeedPageReader { since, cursor -> readFeed(conversation, since, cursor, owner, paginated = true) }
+        var snapshotLoaded = false
+        return persona.core.contracts.api.FeedPageReader { since, cursor ->
+            val skipSnapshot = cursor != null && snapshotLoaded
+            readFeed(conversation, since, cursor, owner, paginated = true, skipSnapshot = skipSnapshot).also {
+                if (cursor == null) snapshotLoaded = true
+            }
+        }
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    private suspend fun readFeed(conversation: String, since: String?, cursor: String?, owner: String, paginated: Boolean): FeedResponse {
+    private suspend fun readFeed(
+        conversation: String,
+        since: String?,
+        cursor: String?,
+        owner: String,
+        paginated: Boolean,
+        skipSnapshot: Boolean = false,
+    ): FeedResponse {
         val query = buildMap {
             if (paginated) put(ManagerQuery, owner)
-            if (cursor != null) put("cursor", cursor)
-            else {
+            if (cursor != null) {
+                put("cursor", cursor)
+                if (skipSnapshot) put("snapshot", "0")
+            } else {
                 if (paginated) put("paginate", "1")
                 since?.let { put("since", it) }
             }

@@ -26,6 +26,7 @@
   "new_version": "New version {version}",
   "saved_restart": "Saved. The extension will restart.",
   "not_saved": "Not saved: {error}",
+  "config_conflict_review": "These settings changed elsewhere. Review the current settings and save again. Your edits are kept.",
   "auto_upgrade_on": "Auto-upgrade on",
   "auto_upgrade_off": "Auto-upgrade off",
   "auto_upgrade_on_failed": "Couldn't turn on auto-upgrade: {error}",
@@ -38,6 +39,8 @@
   "contribution_off": "Turned off",
   "change_failed": "Not changed: {error}",
   "unsaved": "Unsaved changes",
+  "fields_to_save_one": "{count} field to save",
+  "fields_to_save_other": "{count} fields to save",
   "reload": "Reload",
   "loading": "Loading…",
   "unavailable": "Unavailable",
@@ -176,5 +179,7 @@
   "entry_rebind_hint": "Saving a changed address clears that entry's secret.",
   "entry_remove_title": "Remove “{entry}”?",
   "entry_remove_body": "The entry and its saved secret are deleted when you save.",
-  "entry_remove_confirm": "Remove entry"
+  "entry_remove_confirm": "Remove entry",
+  "setup_guide_button": "Setup guide",
+  "setup_guide_open_link": "Open link"
 }

@@ -9,19 +9,46 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func buildTodoBoardProjection(items []listedTodo, directions map[string]string) *assistantwire.TodoBoardProjection {
+	items = slices.Clone(items)
+	(&Service{}).populateTodoEffectiveDirections(items, directions)
+	facts := make([]projection.Facts, len(items))
+	views := make([]assistantwire.TodoSummary, len(items))
+	for i, item := range items {
+		facts[i] = projection.Facts{ID: item.ID, PartOf: item.PartOf, Quiet: item.Quiet}
+		if item.View != nil {
+			views[i] = *item.View
+		}
+	}
+	return buildTodoBoardProjectionWithOptions(items, directions, true, projection.Counts(facts, views))
+}
+
+func requireBoardStatusGroup(t *testing.T, board *assistantwire.TodoBoardProjection, key assistantwire.TodoBoardSectionKey) assistantwire.TodoBoardStatusGroup {
+	t.Helper()
+	for _, group := range board.StatusGroups {
+		if group.Key == key {
+			return group
+		}
+	}
+	t.Fatalf("board is missing %s", key)
+	return assistantwire.TodoBoardStatusGroup{}
+}
 
 func TestTodosV2BoardProjectionEmpty(t *testing.T) {
 	got := buildTodoBoardProjection(nil, nil)
 	if got == nil {
 		t.Fatal("buildTodoBoardProjection(nil, nil) returned nil")
 	}
-	if len(got.StatusGroups) != len(boardSectionOrder) {
-		t.Fatalf("status_groups len = %d, want %d", len(got.StatusGroups), len(boardSectionOrder))
+	if len(got.StatusGroups) != len(assistantwire.TodoBoardSectionKeys) {
+		t.Fatalf("status_groups len = %d, want %d", len(got.StatusGroups), len(assistantwire.TodoBoardSectionKeys))
 	}
-	for i, wantKey := range boardSectionOrder {
+	for i, wantKey := range assistantwire.TodoBoardSectionKeys {
 		g := got.StatusGroups[i]
 		if g.Key != wantKey {
 			t.Fatalf("status_groups[%d].key = %q, want %q", i, g.Key, wantKey)
@@ -36,8 +63,43 @@ func TestTodosV2BoardProjectionEmpty(t *testing.T) {
 	if got.SidebarTree == nil || len(got.SidebarTree) != 0 {
 		t.Fatalf("sidebar_tree = %#v, want empty non-nil slice", got.SidebarTree)
 	}
-	if got.Counts != (todoBoardCounts{}) {
+	if got.Counts != (assistantwire.TodoBoardCounts{}) {
 		t.Fatalf("counts = %+v, want zero counts", got.Counts)
+	}
+}
+
+func TestTodosV2BoardProjectionSeparatesStatusFromAttention(t *testing.T) {
+	at := time.Now()
+	items := []listedTodo{
+		{Todo: Todo{ID: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: Todo{ID: "step", PartOf: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: Todo{ID: "todo_od_independent", PartOf: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: Todo{ID: "quiet", Quiet: true}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: Todo{ID: "deferred"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionCanWait, CanWait: true}},
+		{Todo: Todo{ID: "plain", PartOf: "cancelled"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo}},
+		{Todo: Todo{ID: "someday"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseSomeday, Section: assistantwire.TodoListSectionSomeday}},
+		{Todo: Todo{ID: "cancelled", DoneAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone, Reason: assistantwire.TodoReasonCanceled}},
+		{Todo: Todo{ID: "fresh-cancellation", DoneAt: &at, CancelledAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionJustFinished, Reason: assistantwire.TodoReasonClosedUnseen}},
+		{Todo: Todo{ID: "done", DoneAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone}},
+	}
+	board := buildTodoBoardProjection(items, nil)
+	wantCounts := assistantwire.TodoBoardCounts{NeedsYou: 2, CanWait: 1, Todo: 1, Someday: 1, Done: 1, Cancelled: 2, OpenTotal: 5}
+	if got := board.Counts; got != wantCounts {
+		t.Errorf("board.counts = %+v, want %+v", got, wantCounts)
+	}
+	sections := map[wireids.TodoID]assistantwire.TodoBoardSectionKey{}
+	for _, group := range board.StatusGroups {
+		for _, entry := range group.Entries {
+			sections[entry.TodoID] = group.Key
+		}
+	}
+	for id, want := range map[wireids.TodoID]assistantwire.TodoBoardSectionKey{
+		"step": "needs_you", "deferred": "can_wait", "plain": "todo",
+		"cancelled": "cancelled", "fresh-cancellation": "cancelled", "done": "done",
+	} {
+		if got := sections[id]; got != want {
+			t.Errorf("section of %s = %q, want %q", id, got, want)
+		}
 	}
 }
 
@@ -116,7 +178,7 @@ func TestTodosV2BoardProjectionStatusGroupsAndGoalFolding(t *testing.T) {
 				CreatedAt: base.Add(-7 * time.Minute),
 			},
 			ItemType: db.ItemTypeTask,
-			Ask:      &todoAsk{Outcome: outcomeDecide, Question: "Proceed?", AskedAt: base.Add(-5 * time.Minute)},
+			Ask:      &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Question: "Proceed?", AskedAt: base.Add(-5 * time.Minute)}},
 			View: &assistantwire.TodoSummary{
 				Phase:   assistantwire.TodoPhaseNeedsYou,
 				Section: assistantwire.TodoListSectionNeedsYou,
@@ -237,11 +299,11 @@ func TestTodosV2BoardProjectionStatusGroupsAndGoalFolding(t *testing.T) {
 		t.Fatalf("board projection not deterministic on reversed input:\ngot: %+v\nrev: %+v", got, gotRev)
 	}
 
-	byKey := map[string]todoBoardStatusGroup{}
+	byKey := map[assistantwire.TodoBoardSectionKey]assistantwire.TodoBoardStatusGroup{}
 	totalAcrossGroups := 0
 	for i, g := range got.StatusGroups {
-		if g.Key != boardSectionOrder[i] {
-			t.Fatalf("status_groups[%d].key = %q, want %q", i, g.Key, boardSectionOrder[i])
+		if g.Key != assistantwire.TodoBoardSectionKeys[i] {
+			t.Fatalf("status_groups[%d].key = %q, want %q", i, g.Key, assistantwire.TodoBoardSectionKeys[i])
 		}
 		byKey[g.Key] = g
 		totalAcrossGroups += g.TotalCount
@@ -268,12 +330,12 @@ func TestTodosV2BoardProjectionStatusGroupsAndGoalFolding(t *testing.T) {
 	if goalEntry.TodoID != "goal_1" {
 		t.Fatalf("goalEntry.TodoID = %q, want goal_1", goalEntry.TodoID)
 	}
-	wantFolded := []string{"child_work", "grandchild_wait", "child_done"}
-	if !reflect.DeepEqual(goalEntry.FoldedChildIDs, wantFolded) || goalEntry.FoldedCount != 3 {
-		t.Fatalf("goal_1 folded = (%v, %d), want (%v, 3)", goalEntry.FoldedChildIDs, goalEntry.FoldedCount, wantFolded)
+	wantFolded := []wireids.TodoID{"child_work", "grandchild_wait", "child_done"}
+	if !reflect.DeepEqual(goalEntry.FoldedChildIds, wantFolded) || goalEntry.FoldedCount != 3 {
+		t.Fatalf("goal_1 folded = (%v, %d), want (%v, 3)", goalEntry.FoldedChildIds, goalEntry.FoldedCount, wantFolded)
 	}
-	if !reflect.DeepEqual(goalEntry.SurfacedChildIDs, []string{"child_blocked"}) {
-		t.Fatalf("goal_1 surfaced = %v, want [child_blocked]", goalEntry.SurfacedChildIDs)
+	if !reflect.DeepEqual(goalEntry.SurfacedChildIds, []wireids.TodoID{"child_blocked"}) {
+		t.Fatalf("goal_1 surfaced = %v, want [child_blocked]", goalEntry.SurfacedChildIds)
 	}
 
 	// pending_review: review_1.
@@ -282,15 +344,18 @@ func TestTodosV2BoardProjectionStatusGroupsAndGoalFolding(t *testing.T) {
 		t.Fatalf("pending_review = %+v, want [review_1]", pr)
 	}
 
-	// waiting: raw total is 4 (grandchild_wait folded, cycle_a, cycle_b, open_child_of_done visible).
+	// Waiting has one folded grandchild and two visible rows. The ordinary follow-up is a To-do.
 	wt := byKey[boardSectionWaiting]
-	if wt.TotalCount != 4 || wt.VisibleCount != 3 {
-		t.Fatalf("waiting = %+v, want total=4 visible=3", wt)
+	if wt.TotalCount != 3 || wt.VisibleCount != 2 {
+		t.Fatalf("waiting = %+v, want total=3 visible=2", wt)
 	}
-	gotWaitIDs := []string{wt.Entries[0].TodoID, wt.Entries[1].TodoID, wt.Entries[2].TodoID}
-	wantWaitIDs := []string{"cycle_a", "cycle_b", "open_child_of_done"}
+	gotWaitIDs := []wireids.TodoID{wt.Entries[0].TodoID, wt.Entries[1].TodoID}
+	wantWaitIDs := []wireids.TodoID{"cycle_a", "cycle_b"}
 	if !reflect.DeepEqual(gotWaitIDs, wantWaitIDs) {
 		t.Fatalf("waiting visible IDs = %v, want %v", gotWaitIDs, wantWaitIDs)
+	}
+	if plain := byKey[boardSectionTodo]; plain.TotalCount != 1 || plain.VisibleCount != 1 || plain.Entries[0].TodoID != "open_child_of_done" {
+		t.Fatalf("todo = %+v, want open_child_of_done", plain)
 	}
 
 	// someday: someday_1.
@@ -305,15 +370,15 @@ func TestTodosV2BoardProjectionStatusGroupsAndGoalFolding(t *testing.T) {
 		t.Fatalf("done = %+v, want total=2 visible=1 [done_parent]", dn)
 	}
 
-	// Global counts match status_groups raw counts and open_total = needs_you + in_progress + pending_review + waiting.
-	wantCounts := todoBoardCounts{
-		NeedsYou:      2,
-		InProgress:    2,
+	// Summary counts carry direct steps with their parents independently of status group visibility.
+	wantCounts := assistantwire.TodoBoardCounts{
+		NeedsYou:      1,
+		InProgress:    1,
 		PendingReview: 1,
-		Waiting:       4,
+		Todo:          1,
 		Someday:       1,
-		Done:          2,
-		OpenTotal:     9,
+		Done:          1,
+		OpenTotal:     4,
 	}
 	if got.Counts != wantCounts {
 		t.Fatalf("counts = %+v, want %+v", got.Counts, wantCounts)
@@ -402,7 +467,7 @@ func TestTodosV2BoardProjectionDirectionGroupsAndOrdering(t *testing.T) {
 	}
 	for i, wantDir := range wantOrder {
 		g := got.DirectionGroups[i]
-		if g.DirectionID != wantDir {
+		if string(g.DirectionID) != wantDir {
 			t.Fatalf("direction_groups[%d].direction_id = %q, want %q", i, g.DirectionID, wantDir)
 		}
 	}
@@ -415,10 +480,10 @@ func TestTodosV2BoardProjectionDirectionGroupsAndOrdering(t *testing.T) {
 	if got.DirectionGroups[2].Label != "Gamma" || got.DirectionGroups[2].Counts.Waiting != 1 || got.DirectionGroups[2].Counts.Done != 1 || got.DirectionGroups[2].Counts.Total != 2 {
 		t.Fatalf("dir_gamma group = %+v", got.DirectionGroups[2])
 	}
-	if !reflect.DeepEqual(got.DirectionGroups[2].TodoIDs, []string{"t_gamma_1", "t_gamma_2"}) {
-		t.Fatalf("dir_gamma todo_ids = %v, want [t_gamma_1, t_gamma_2]", got.DirectionGroups[2].TodoIDs)
+	if !reflect.DeepEqual(got.DirectionGroups[2].TodoIds, []wireids.TodoID{"t_gamma_1", "t_gamma_2"}) {
+		t.Fatalf("dir_gamma todo_ids = %v, want [t_gamma_1, t_gamma_2]", got.DirectionGroups[2].TodoIds)
 	}
-	if got.DirectionGroups[4].Label != "" || got.DirectionGroups[4].Counts.NeedsYou != 1 || !reflect.DeepEqual(got.DirectionGroups[4].TodoIDs, []string{"t_ungrouped"}) {
+	if got.DirectionGroups[4].Label != "" || got.DirectionGroups[4].Counts.NeedsYou != 1 || !reflect.DeepEqual(got.DirectionGroups[4].TodoIds, []wireids.TodoID{"t_ungrouped"}) {
 		t.Fatalf("ungrouped = %+v", got.DirectionGroups[4])
 	}
 }
@@ -473,7 +538,7 @@ func TestTodosV2BoardProjectionSidebarTree(t *testing.T) {
 	wantIDs := []string{"goal_child_ny", "goal_ip", "review_1", "wait_1"}
 	gotIDs := make([]string, len(got.SidebarTree))
 	for i, n := range got.SidebarTree {
-		gotIDs[i] = n.TodoID
+		gotIDs[i] = string(n.TodoID)
 	}
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("sidebar_tree order = %v, want %v", gotIDs, wantIDs)
@@ -484,8 +549,8 @@ func TestTodosV2BoardProjectionSidebarTree(t *testing.T) {
 		goalNode.ItemType != db.ItemTypeTask ||
 		goalNode.DirectionID != "dir_1" ||
 		goalNode.FoldedCount != 1 ||
-		!reflect.DeepEqual(goalNode.ChildIDs, []string{"goal_child_ip"}) ||
-		!reflect.DeepEqual(goalNode.SurfacedChildIDs, []string{"goal_child_ny"}) ||
+		!reflect.DeepEqual(goalNode.ChildIds, []wireids.TodoID{"goal_child_ip"}) ||
+		!reflect.DeepEqual(goalNode.SurfacedChildIds, []wireids.TodoID{"goal_child_ny"}) ||
 		goalNode.NeedsYouCount != 1 ||
 		goalNode.ActiveCount != 2 {
 		t.Fatalf("goal_ip sidebar node = %+v", goalNode)
@@ -509,7 +574,7 @@ func TestTodosV2BoardProjectionHTTPGatingAndRollback(t *testing.T) {
 	}
 
 	// Create a goal with a folded child and a surfaced needs_you child.
-	if out, bad := tool(t, s, "todo_create", map[string]any{"title": "Goal Alpha"}); bad {
+	if out, bad := tool(t, s, "todo_create", map[string]any{"title": "Goal Alpha", "direction_id": "dir_alpha"}); bad {
 		t.Fatal(out)
 	}
 	goal, ok := todoByTitle(s, "Goal Alpha")
@@ -531,9 +596,8 @@ func TestTodosV2BoardProjectionHTTPGatingAndRollback(t *testing.T) {
 		t.Fatal("missing Child Blocked")
 	}
 
-	// Mark goal with explicit direction_id and childBlocked with a failed start so it surfaces to needs_you.
+	// Mark childBlocked with a failed start so it surfaces to Needs you.
 	s.todos.mu.Lock()
-	s.todos.todos[goal.ID].DirectionID = "dir_alpha"
 	s.todos.todos[childBlocked.ID].StartError = "agent failed to launch"
 	s.todos.mu.Unlock()
 
@@ -558,7 +622,8 @@ func TestTodosV2BoardProjectionHTTPGatingAndRollback(t *testing.T) {
 		t.Fatalf("GET /api/v1/todos on: %d %s", onResp.Code, onResp.Body.String())
 	}
 	var onPayload struct {
-		Board *todoBoardProjection `json:"board"`
+		Board  *assistantwire.TodoBoardProjection `json:"board"`
+		Counts assistantwire.TodoCounts           `json:"counts"`
 	}
 	if err := json.Unmarshal(onResp.Body.Bytes(), &onPayload); err != nil {
 		t.Fatalf("decode on payload: %v", err)
@@ -567,36 +632,36 @@ func TestTodosV2BoardProjectionHTTPGatingAndRollback(t *testing.T) {
 		t.Fatal("todos_v2=true expected non-nil board in GET /api/v1/todos")
 	}
 	b := onPayload.Board
-	// projection.Views rolls up childBlocked's failed_start onto goal, so both goal and childBlocked
-	// are in needs_you (with childQuiet folded under goal and waiting total=1, visible=0).
-	if b.Counts.OpenTotal != 3 || b.Counts.NeedsYou != 2 || b.Counts.Waiting != 1 {
-		t.Fatalf("todos_v2=true board.counts = %+v, want open=3 needs_you=2 waiting=1", b.Counts)
+	// Both the goal and its blocking child surface in Needs you. The list and board totals count their goal once.
+	if b.Counts.OpenTotal != 1 || b.Counts.NeedsYou != 1 ||
+		b.Counts.OpenTotal != onPayload.Counts.Open || b.Counts.NeedsYou != onPayload.Counts.NeedsYou {
+		t.Fatalf("board.counts = %+v, list counts = %+v, want open=1 needs_you=1", b.Counts, onPayload.Counts)
 	}
 	nyGroup := b.StatusGroups[0]
 	if nyGroup.Key != boardSectionNeedsYou || nyGroup.TotalCount != 2 || nyGroup.VisibleCount != 2 {
 		t.Fatalf("needs_you group = %+v, want total=2 visible=2", nyGroup)
 	}
-	var goalEntry *todoBoardEntry
+	var goalEntry *assistantwire.TodoBoardEntry
 	var sawSurfacedChild bool
 	for i := range nyGroup.Entries {
-		if nyGroup.Entries[i].TodoID == goal.ID {
+		if nyGroup.Entries[i].TodoID == wireids.TodoID(goal.ID) {
 			goalEntry = &nyGroup.Entries[i]
 		}
-		if nyGroup.Entries[i].TodoID == childBlocked.ID {
+		if nyGroup.Entries[i].TodoID == wireids.TodoID(childBlocked.ID) {
 			sawSurfacedChild = true
 		}
 	}
 	if !sawSurfacedChild || goalEntry == nil {
 		t.Fatalf("needs_you entries = %+v, want both %s and %s", nyGroup.Entries, goal.ID, childBlocked.ID)
 	}
-	if !reflect.DeepEqual(goalEntry.FoldedChildIDs, []string{childQuiet.ID}) ||
-		!reflect.DeepEqual(goalEntry.SurfacedChildIDs, []string{childBlocked.ID}) ||
+	if !reflect.DeepEqual(goalEntry.FoldedChildIds, []wireids.TodoID{wireids.TodoID(childQuiet.ID)}) ||
+		!reflect.DeepEqual(goalEntry.SurfacedChildIds, []wireids.TodoID{wireids.TodoID(childBlocked.ID)}) ||
 		goalEntry.FoldedCount != 1 {
 		t.Fatalf("goal entry = %+v", goalEntry)
 	}
-	waitGroup := b.StatusGroups[3]
-	if waitGroup.Key != boardSectionWaiting || waitGroup.TotalCount != 1 || waitGroup.VisibleCount != 0 {
-		t.Fatalf("waiting group = %+v, want total=1 visible=0", waitGroup)
+	todoGroup := requireBoardStatusGroup(t, b, boardSectionTodo)
+	if todoGroup.TotalCount != 1 || todoGroup.VisibleCount != 0 {
+		t.Fatalf("todo group = %+v, want total=1 visible=0", todoGroup)
 	}
 	if len(b.DirectionGroups) != 1 || b.DirectionGroups[0].DirectionID != "dir_alpha" || b.DirectionGroups[0].Counts.Total != 3 {
 		t.Fatalf("direction_groups = %+v, want [dir_alpha(total=3)]", b.DirectionGroups)
@@ -621,40 +686,43 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 	list := []listedTodo{
 		{
 			Todo: Todo{ID: "open_pr_repo", Title: "Bound open PR", CreatedAt: base},
-			RepoGate: &repoGate{
+			RepoGate: &assistantwire.RepoGate{
 				State:        repoGateBlockedConflict,
 				TargetCount:  1,
 				BlockingRepo: "org/app",
-				BlockingPR:   "https://github.com/org/app/pull/12",
+				BlockingPr:   "https://github.com/org/app/pull/12",
 				Reason:       "merge_conflicts",
 			},
 		},
 		{
 			Todo: Todo{ID: "draft_pr_repo", Title: "Bound draft PR", CreatedAt: base},
-			RepoGate: &repoGate{
+			RepoGate: &assistantwire.RepoGate{
 				State:        repoGateAwaitingReview,
 				TargetCount:  1,
 				BlockingRepo: "org/app",
-				BlockingPR:   "https://github.com/org/app/pull/13",
+				BlockingPr:   "https://github.com/org/app/pull/13",
 				Reason:       "draft_pr",
 			},
 		},
 		{
 			Todo: Todo{ID: "ref_only_repo", Title: "Reference repo", CreatedAt: base},
-			RepoGate: &repoGate{
+			RepoGate: &assistantwire.RepoGate{
 				State:          repoGateReferenceOnly,
 				ReferenceCount: 1,
 				Reason:         "reference_only",
 			},
 		},
+		{
+			Todo:     Todo{ID: "bound_placeholder", Title: "Future phase", CreatedAt: base},
+			RepoGate: &assistantwire.RepoGate{State: repoGateMissingPR, TargetCount: 1, Reason: "missing_pr"},
+		},
 	}
-	views := []assistantwire.TodoSummary{
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
+	facts := make([]projection.Facts, len(list))
+	for i, row := range list {
+		facts[i] = projectionFacts(row, nil, nil)
+		facts[i].TodosV2 = true
 	}
-	waits := make([]*assistantwire.TodoWait, len(list))
-	applyRepoGateToViews(list, views, waits)
+	views, waits := projection.ViewsAndWaits(facts, base)
 
 	if views[0].Section != assistantwire.TodoListSectionWaiting || views[0].Reason != assistantwire.TodoReasonPrOpen {
 		t.Fatalf("open_pr_repo view = %+v, want waiting/pr_open", views[0])
@@ -669,6 +737,9 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 	if views[2].Section != assistantwire.TodoListSectionTodo || waits[2] != nil {
 		t.Fatalf("ref_only_repo unexpectedly promoted: view=%+v wait=%+v", views[2], waits[2])
 	}
+	if views[3].Section != assistantwire.TodoListSectionTodo || waits[3] != nil {
+		t.Fatalf("bound placeholder unexpectedly promoted: view=%+v wait=%+v", views[3], waits[3])
+	}
 
 	// Fallback classifyBoardSection (View == nil) orders open-PR repo_gate items ahead of unstarted items.
 	secOpen, subOpen := classifyBoardSection(list[0])
@@ -676,7 +747,7 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 	if secOpen != boardSectionWaiting || subOpen != 0 {
 		t.Fatalf("classifyBoardSection(open_pr_repo) = (%q, %d), want (%q, 0)", secOpen, subOpen, boardSectionWaiting)
 	}
-	if secDraft != boardSectionWaiting || subDraft != 1 {
-		t.Fatalf("classifyBoardSection(draft_pr_repo) = (%q, %d), want (%q, 1)", secDraft, subDraft, boardSectionWaiting)
+	if secDraft != boardSectionTodo || subDraft != 0 {
+		t.Fatalf("classifyBoardSection(draft_pr_repo) = (%q, %d), want (%q, 0)", secDraft, subDraft, boardSectionTodo)
 	}
 }

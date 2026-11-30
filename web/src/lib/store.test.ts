@@ -1,6 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { managerHeaderFor } from "./manager-choice";
-import { applyMachine, dropAnswered, endInteraction, getState, hubHas, larkOn, loadAllOlderClosed, loadOlderClosed, putTodo, refresh, refreshAssistant, refreshTodos, reset, setSpacesSupported } from "./store";
+import { loadOlderClosed } from "../features/todos/closed-history";
+import { todoID } from "./ids-wire";
+import { applyMachine, dropAnswered, endInteraction, getState, hubHas, larkOn, putTodo, refresh, refreshAssistant, refreshTodos, reset, setSpacesSupported } from "./store";
+import type { TodoBoardProjection } from "./todo-board-wire";
+
+const boardTodo = { id: todoID("projected"), title: "Projected to-do", created_at: "", updated_at: "" };
+const emptyBoard: TodoBoardProjection = {
+  status_groups: [],
+  direction_groups: [],
+  sidebar_tree: [],
+  counts: {
+    needs_you: 0, can_wait: 0, in_progress: 0, pending_review: 0, waiting: 0,
+    todo: 0, someday: 0, done: 0, cancelled: 0, open_total: 0,
+  },
+};
+const boardWithTodo: TodoBoardProjection = {
+  ...emptyBoard,
+  status_groups: [{ key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: boardTodo.id }] }],
+  counts: { ...emptyBoard.counts, todo: 1, open_total: 1 },
+};
 
 describe("待办 store 与 404 兼容 (C2)", () => {
   beforeEach(() => {
@@ -127,6 +146,51 @@ describe("待办 store 与 404 兼容 (C2)", () => {
     expect(getState().todos.map((t) => t.id)).toContain("todo-older");
     expect(getState().todos.map((t) => t.id)).toContain("todo-cancelled");
     expect(getState().closedCursors.assistant).toEqual({ next_cursor: "", has_more: false });
+  });
+
+  it.each([
+    {
+      name: "current",
+      todos: [boardTodo],
+      board: {
+        ...boardWithTodo,
+        project_groups: [{ key: "project", todo_ids: [boardTodo.id], counts: { total: 1, open: 1, needs_you: 0 } }],
+        pending_decisions: [],
+      } satisfies TodoBoardProjection,
+    },
+    { name: "older", todos: [boardTodo], board: boardWithTodo },
+    { name: "empty", todos: [], board: emptyBoard },
+  ])("stores the $name board together with the to-do list", async ({ todos, board }) => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ todos, board })));
+
+    await refreshTodos();
+
+    expect(getState().todoBoard).toEqual(board);
+    expect(getState().todos).toEqual(todos);
+    expect(getState().todosError).toBeNull();
+  });
+
+  it.each([
+    { name: "null", fields: { board: null } },
+    { name: "omitted", fields: {} },
+  ])("clears stale boards and keeps the list when board is $name", async ({ fields }) => {
+    const todos = [{ ...boardTodo, title: "Updated to-do" }];
+    const fetch = vi.fn(async () => Response.json({ todos, ...fields }));
+    fetch.mockResolvedValueOnce(Response.json({
+      todos: [boardTodo], board: boardWithTodo, boards_by_manager: { assistant: boardWithTodo },
+    }));
+    vi.stubGlobal("fetch", fetch);
+
+    await refreshTodos();
+    expect(getState().todoBoard).toEqual(boardWithTodo);
+    expect(getState().boardsByManager).toEqual({ assistant: boardWithTodo });
+
+    await refreshTodos();
+
+    expect(getState().todoBoard).toBeNull();
+    expect(getState().boardsByManager).toBeUndefined();
+    expect(getState().todos).toEqual(todos);
+    expect(getState().todosError).toBeNull();
   });
 
   it("keeps loaded older closed history and its advanced cursor across a refresh, and drops a reopened row", async () => {
@@ -265,7 +329,7 @@ describe("待办 store 与 404 兼容 (C2)", () => {
     expect(getState().closedError).toBeNull();
   });
 
-  it("loads every remaining closed page for the calendar's explicit full-history path", async () => {
+  it("advances one closed history page at a time when each page contains rows", async () => {
     let cursorCalls = 0;
     const fetch = vi.fn().mockImplementation((url: string) => {
       const u = new URL(url, "http://hub");
@@ -286,7 +350,10 @@ describe("待办 store 与 404 兼容 (C2)", () => {
     vi.stubGlobal("fetch", fetch);
 
     await refreshTodos();
-    await loadAllOlderClosed();
+    await loadOlderClosed();
+    expect(cursorCalls).toBe(1);
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["older-1"]);
+    await loadOlderClosed();
     expect(cursorCalls).toBe(2);
     expect(getState().todos.map((todo) => todo.id)).toEqual(["older-1", "older-2"]);
     expect(getState().closedCursors.assistant).toEqual({ next_cursor: "", has_more: false });

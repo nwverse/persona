@@ -19,6 +19,16 @@ class ModelPanelTest {
     private fun sections(view: PanelView = PanelView.All, query: String = "", prefs: PanelPrefs = PanelPrefs(), s: PanelState = state) =
         ModelPanel.sections(listOf(claude, work, codex), s, view, query, prefs)
 
+    @Test fun desktopEffortHasNoEditDestination() {
+        val row = sections().first().rows.first()
+        assertEquals(PanelRow.EffortEdit.Live, row.effortEdit(live = true))
+        assertEquals(PanelRow.EffortEdit.Preference, row.effortEdit(live = false))
+
+        val desktop = row.copy(model = row.model.copy(sessionEffortOnly = true))
+        assertEquals(PanelRow.EffortEdit.ReadOnly, desktop.effortEdit(live = true))
+        assertEquals(PanelRow.EffortEdit.ReadOnly, desktop.effortEdit(live = false))
+    }
+
     @Test fun allStartsWithRecommendedThenEachProvider() {
         val all = sections()
         assertEquals(listOf("recommended", "provider:work", "provider:cx"), all.map { it.key })
@@ -150,5 +160,18 @@ class ModelPanelTest {
         val failed = ModelPanel.sections(listOf(claude, work.copy(models = null, error = "offline")), state, PanelView.All, "", PanelPrefs())
         assertEquals("provider:work", failed.last().key)
         assertFalse(failed.last().loading)
+    }
+
+    @Test fun speedSetupDefaultsToStandardAndMatchesLegacyFast() {
+        assertTrue(PanelConfig("cx", "gpt-5.5").same(PanelConfig("cx", "gpt-5.5", speed = "standard")))
+        assertTrue(PanelConfig("cx", "gpt-5.5", fast = true).same(PanelConfig("cx", "gpt-5.5", speed = "fast")))
+        assertFalse(PanelConfig("cx", "gpt-5.5", speed = "fast").same(PanelConfig("cx", "gpt-5.5", speed = "ultrafast")))
+
+        val withSpeeds = opus.copy(speeds = listOf(SpeedOption("standard"), SpeedOption("fast"), SpeedOption("ultrafast")))
+        val provider = claude.copy(models = listOf(withSpeeds))
+        val setup = ModelPanel.rowSetup(provider, withSpeeds, PanelState(current = PanelConfig("claude", "opus", "high")), null)
+        assertEquals("standard", setup.effectiveSpeed)
+        val fastSetup = ModelPanel.rowSetup(provider, withSpeeds, PanelState(current = PanelConfig("claude", "opus", "high", speed = "ultrafast")), null)
+        assertEquals("ultrafast", fastSetup.effectiveSpeed)
     }
 }

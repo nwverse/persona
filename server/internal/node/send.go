@@ -45,6 +45,9 @@ func (n *Node) a2aSendReady(ctx context.Context, id string) error {
 
 // paneFor returns the pane hosting a live session, refreshing herdr state once if needed.
 func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteTerminal {
+		return n.paneForRoute(id, route)
+	}
 	if a, ok := n.agent(id); ok {
 		return a.PaneID, nil
 	}
@@ -111,14 +114,19 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		opts.ApplySwitch = true
 	}
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
+		return n.sendCodex(ctx, id, text, images)
+	}
 	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images); handled {
 		return err
 	}
-	if n.externalCodex(id) {
-		if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
-			return n.stoppedRefusal(id)
+	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
+		if n.externalCodex(id) {
+			if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+				return n.stoppedRefusal(id)
+			}
+			return n.sendCodex(ctx, id, text, images)
 		}
-		return n.sendCodex(ctx, id, text, images)
 	}
 	selected, err := n.sessionSelectedSkills(ctx, id, text)
 	if err != nil {
@@ -166,7 +174,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return err
 			}
 		}
-		if kind == "codex" && n.codexJoined(id) {
+		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
 			return n.sendCodex(ctx, id, text, images)
 		}
@@ -301,7 +309,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	err = n.prompt(ctx, pane, text)
 	if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
 		// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
-		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || pastedRE.MatchString(draft) })
+		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || codexPasted(draft, text) })
 	}
 	if r := deliveryRefusal(err); r != nil { // the host refused it with nothing typed (herdr-core, Orca's front)
 		log.Printf("send %s: the host refused it, nothing typed: %v", id, err) // which check refused, in its words

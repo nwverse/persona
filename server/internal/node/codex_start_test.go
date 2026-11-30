@@ -215,6 +215,37 @@ func TestCodexStartUsesThePurposeModel(t *testing.T) {
 	}
 }
 
+func TestCodexStartKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
+	const pin = "gpt-6.2-sol"
+	for _, current := range []string{pin, "gpt-6.2-astra"} {
+		t.Run(current, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				model any
+				want  []string
+			}{
+				{"pinned", pin, []string{"codex", "--model", pin}},
+				{"follow with null", nil, []string{"codex", "-m", current}},
+				{"follow with empty ID", "", []string{"codex", "-m", current}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					withCodexLaunchers(t, map[string][]string{"cx": {"codex", "-m", current}})
+					n, _, _, _ := codexStartHerdr(t, 0)
+					_, err := request(t, n, "session.start", map[string]any{
+						"cwd": "~/proj", "launcher": "cx", "prompt": "hello", "model": tc.model,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(ran, tc.want) {
+						t.Fatalf("runs %q, want %q", ran, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestCodexExecutionArgsBeforePromptSeparator(t *testing.T) {
 	got := codexExecutionArgs([]string{"codex", "--"}, modelExecution{Model: "purpose", Effort: "high"})
 	want := []string{"codex", "--model", "purpose", "-c", "model_reasoning_effort=high", "--"}
@@ -1226,5 +1257,25 @@ for arg do printf 'arg=%s\n' "$arg"; done
 				}
 			})
 		}
+	}
+}
+
+func TestCodexExecutionDefaultPlaceholder(t *testing.T) {
+	for _, argv := range [][]string{{"codex", "exec"}, {"codex", "--model", "default", "exec"}, {"codex", "--model=default", "exec", "--"}} {
+		for _, model := range []string{"", "default"} {
+			got := codexExecutionArgs(argv, modelExecution{Model: model})
+			for _, arg := range got {
+				if arg == "default" || arg == "--model=default" {
+					t.Fatalf("placeholder reached Codex: %v", got)
+				}
+			}
+		}
+	}
+}
+
+func TestCodexPlaceholderKeepsLauncherDefault(t *testing.T) {
+	got := codexExecutionArgs([]string{"codex", "--model", "configured-model", "exec"}, modelExecution{Model: "default"})
+	if !slices.Contains(got, "configured-model") {
+		t.Fatalf("lost target launcher default: %v", got)
 	}
 }

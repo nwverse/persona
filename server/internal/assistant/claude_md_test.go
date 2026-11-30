@@ -46,7 +46,7 @@ func TestGoldenAssistantClaudeMD(t *testing.T) {
 	f.hello.OwnerNotes = "  我在示例公司做后端。\n常用 skills：demo-skill。  "
 	f.hello.KB = &KBSettings{ExtraDirs: []string{"/home/me/notes", "/home/me/facts"}} // manager.json's kb section
 	f.answerApp(assistantwire.AppPhone, assistantwire.PhoneTools, func(json.RawMessage) (any, error) {
-		return map[string]any{"tools": []map[string]string{{"name": "phone_calendar_events"}, {"name": "phone_reminders_create"}}}, nil
+		return map[string]any{"tools": []map[string]string{{"name": "phone_calendar_events"}, {"name": "phone_reminders_create"}, {"name": "phone_maps_route"}}}, nil
 	})
 	s := newTestService(t, f)
 	s.kb.dir = "<hub>/data"
@@ -59,7 +59,8 @@ func TestGoldenAssistantClaudeMD(t *testing.T) {
 	// lark-cli (docs/plans/plan-lark-cli.md).
 	golden(t, "assistant_claude_md.lark_cli", s.claudeMD(ctx, "server", true))
 
-	// prepare writes it with what the hub says of lark-cli, for the machine it prepares.
+	// With the work guide off, prepare writes the views-only guide with the machine's lark-cli setting.
+	setSettings(t, s, func(v *Settings) { v.WorkGuide = ptr(false) })
 	bare.larkCLI = true
 	if _, err := s.prepare(ctx, "server"); err != nil {
 		t.Fatal(err)

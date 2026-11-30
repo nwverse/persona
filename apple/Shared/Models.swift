@@ -311,6 +311,7 @@ nonisolated struct DetectedEngine: Codable, Hashable, Identifiable, Sendable {
     var available: Bool
     var version: String?
     var note: String?
+    var state: String? = nil
 }
 
 /// What a Mac can do for the live-screen hardware video channel (#3954, docs/extensions/computer-use.md "Live screen
@@ -776,9 +777,6 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     var runtimeAgent: String? { agentType?.isEmpty == false ? agentType : agent }
     /// Starting it needs a first message: a Codex on a computer that cannot open it without one.
     var needsFirstMessage: Bool { isCodex && promptOptional != true }
-    /// It runs omp (docs/integrations/omp.md): omp's own config.yml picks its model and thinking level, so a start on it
-    /// takes no permission mode, effort, ultracode or model, and its first message goes with the start.
-    var isOmp: Bool { runtimeAgent == "omp" }
 
     enum CodingKeys: String, CodingKey {
         case name, model, agent, assistant, health, source
@@ -1238,6 +1236,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
     var contextWindow: Int? = nil
+    /// When this Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes
+    /// to it again (#18249, `prompt_cache`, `PromptCacheText`); nil for a smaller context, other agents, an older node.
+    var promptCache: PromptCache? = nil
     /// Claude Code's session-only ultracode switch (#3427, docs/protocol/protocol.md "Claude Code ultracode"): what the
     /// node last saw, nil while unknown (no evidence yet, an older node, not Claude); never what was asked for.
     var ultracode: Bool? = nil
@@ -1281,7 +1282,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// project → branch → agents with them (`RepoPlace`).
     var worktree: String? = nil
     var branch: String? = nil
+    /// The legacy state the hub still sends (`state`, frozen): read only by `AgentViewFallback` and the screens not yet
+    /// moved to `agentView` (docs/plans/plan-typed-core.md, P5b).
     var state: AgentState
+    /// Its five-phase view as the hub's manager computed it (`view`, docs/protocol/agent-states.md "Five phases"): nil
+    /// from a hub without `agent_view`. Read through `agentView`, which falls back to `AgentViewFallback`.
+    var view: AgentView? = nil
     var seenAt: Date?
     /// When the hub saw it enter its current state (`state_since`).
     var stateSince: Date? = nil
@@ -1416,24 +1422,20 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Awaiting Reply (#5096): seen, stopped on a question to the user nobody answered yet, and not muted. The one rule
     /// for the lists' order and folds (`AgentListOrder.awaitsReply`) and for every word, color and question a row shows:
     /// a muted one is plain Seen everywhere, so callers say whether it is muted.
-    func awaitsYourReply(muted: Bool) -> Bool { state == .idle && awaitsReply && !muted }
-    func isJustFinished(muted: Bool) -> Bool { state == .idle && work?.justFinished == true && !muted }
+    func awaitsYourReply(muted: Bool) -> Bool { agentView.asksSeen && !muted }
+    func isJustFinished(muted: Bool) -> Bool { agentView.isJustFinished && !muted }
 
-    /// Group actions check mute preferences only for flagged idle rows.
+    /// Group actions check mute preferences only for flagged idle rows. Marking it seen changes nothing here: the hub's
+    /// next list says it is seen (an optimistic update never invents a state, docs/plans/plan-typed-core.md 2.4).
     func needsSeen(muted: @autoclosure () -> Bool = false) -> Bool {
-        state == .unread || (isJustFinished(muted: false) && !muted())
-    }
-
-    mutating func markLocallySeen() {
-        if state == .unread { state = .idle }
-        if work?.justFinished == true { work?.justFinished = nil }
+        agentView.isUnseen || (isJustFinished(muted: false) && !muted())
     }
 
     /// Waiting in the background (#6045): working, but all it runs is waiting. Shown apart from Working and lighter, and
     /// left out of Working's counts and filter; whatever acts on a working agent (stop, queue) still treats it as one.
     /// A list copy whose state was rewritten to working because a child is working is not waiting in the background.
     var waitsInBackground: Bool {
-        state == .working && backgroundWaiting && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
+        agentView.waitsInBackground && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
     }
     /// How many subagents the row says are running: its own reported count and its working folded children, once.
     var shownRunningChildren: Int { ChildSessions.shownRunning(self) }
@@ -1455,12 +1457,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
     /// The state counts and the quick filters go by: one that only waits in the background is counted with the quiet
     /// ones, not as Working (#6045).
-    var countedState: AgentState { waitsInBackground ? .idle : state }
+    /// Read off its view (`AgentView.legacyState`) for the screens that still take a legacy state.
+    var countedState: AgentState { waitsInBackground ? .idle : agentView.legacyState }
     /// Unique across groups; for the default group exactly what it always was.
     var id: String { (hubGroup.map { $0 + "|" } ?? "") + machineID + "/" + sessionID }
     /// What lists sort by, newest first: a working agent's updated_at moves on every step, so working ones keep
     /// the time they started working and stay put.
-    var sortDate: Date { (state == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
+    var sortDate: Date { (agentView.phase == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
     var key: SessionKey { SessionKey(group: group, machineID: machineID, sessionID: sessionID) }
     var machineRef: MachineRef { MachineRef(group: group, id: machineID) }
     /// The group it came from ("" = the default group).
@@ -1681,11 +1684,11 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
         case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
-        case contextTokens = "context_tokens", contextWindow = "context_window"
+        case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
-             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, state,
+             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, state, view,
              assistantSpace = "space",
              spaceKind = "space_kind", host, spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
@@ -1759,6 +1762,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         modelPick = (try? c.decodeIfPresent(ModelPick.self, forKey: .modelPick)).flatMap { $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
+        promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
         // An odd ultracode field never drops the session; omitted is unknown (an older hub or node), not off.
         ultracode = (try? c.decodeIfPresent(Bool.self, forKey: .ultracode)).flatMap { $0 }
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
@@ -1803,6 +1807,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         workflows = (try? c.decodeIfPresent([Lossy<WorkflowRun>].self, forKey: .workflows))?.compactMap(\.value)
         ports = try c.decodeIfPresent([ListeningPort].self, forKey: .ports)
         state = try c.decodeIfPresent(AgentState.self, forKey: .state) ?? AgentState(status: status)
+        // An odd view never drops the session: the row falls back to `AgentViewFallback`.
+        view = (try? c.decodeIfPresent(AgentView.self, forKey: .view)).flatMap { $0 }
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         lastText = try c.decodeIfPresent(String.self, forKey: .lastText)
         asks = (try? c.decodeIfPresent(String.self, forKey: .asks)).flatMap { $0 } // an odd one never drops the session
@@ -2415,7 +2421,7 @@ extension Session {
     }
 
     /// Idle or unclassified: folded away in busy spaces (an Awaiting Reply one stays out: `AgentListOrder.stays`).
-    nonisolated var isQuiet: Bool { state == .idle || state == .unknown }
+    nonisolated var isQuiet: Bool { agentView.isQuiet }
 }
 
 /// Unified agent state (docs/protocol/agent-states.md), computed by the hub from herdr status, pending interactions and
@@ -2650,9 +2656,11 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     var usage: [TokenUsage]? = nil
     /// Declarative UI views returned out-of-band by folded tool results (`Fold.toolViews`, UI version 12).
     var toolViews: [FoldToolView]? = nil
+    /// Successful BotMux replies retained while their sending calls are folded away.
+    var botmux: [BotmuxMessage]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case items, tools, thoughts, until, images, tasks, changes, usage
+        case items, tools, thoughts, until, images, tasks, changes, usage, botmux
         case toolViews = "tool_views"
         case supervisionUser = "supervision_user"
         case throughSeq = "through_seq", throughID = "through_id"
@@ -2908,9 +2916,11 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var model: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
+    /// Display-only BotMux metadata; text remains the original transcript.
+    var botmux: BotmuxMessage? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model
+        case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
         case sourceFingerprint = "source_fingerprint"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
@@ -2922,6 +2932,42 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var cutText: String {
         guard fullSize != nil, let text, let r = text.range(of: "\n…（已截断", options: .backwards) else { return text ?? "" } // i18n-ignore: matches the hub's text
         return String(text[..<r.lowerBound])
+    }
+}
+
+/// Safe display metadata from the node. Unknown kinds remain decodable and fall back to the original transcript.
+nonisolated struct BotmuxMessage: Codable, Hashable, Sendable {
+    var kind: String
+    var text: String
+    var sender: String?
+    var senderType: String?
+    var quoted: Bool?
+    var topicContext: Bool?
+    var thread: Bool?
+    var attachments: Int?
+    var attachmentMeta: [Attachment]?
+    var mentions: [String]?
+    var source: String?
+    var final: Bool?
+    var voice: Bool?
+    var truncated: Bool?
+
+    var isInbound: Bool { kind == "message" || kind == "trigger" }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, text, sender, quoted, thread, attachments, mentions, source, final, voice, truncated
+        case senderType = "sender_type", topicContext = "topic_context", attachmentMeta = "attachment_meta"
+    }
+
+    nonisolated struct Attachment: Codable, Hashable, Sendable {
+        var kind: String
+        var name: String?
+        var mimeType: String?
+
+        enum CodingKeys: String, CodingKey {
+            case kind, name
+            case mimeType = "mime_type"
+        }
     }
 }
 

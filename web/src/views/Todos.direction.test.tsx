@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../lib/ids-wire";
 // The To-dos page's third grouping, 常驻 (#4352): offered only with a leader in the hub's direction tree, one section per
 // direction in the tree's order (empty ones skipped, the secretary's titled 书记官), the page's own open rows, the to-dos
 // the tree does not list as open (closed in the last day, inactive) under their status sections after the directions, as
@@ -74,6 +75,7 @@ afterEach(async () => {
   seed(before);
   localStorage.clear();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("To-dos grouped by 常驻", () => {
@@ -148,7 +150,7 @@ describe("To-dos grouped by 常驻", () => {
   it("opens a row's menu on a right click, as the other groupings do", async () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     await render();
-    const row = [...sections()[1].querySelectorAll<HTMLElement>("[role=button]")].find((r) => r.textContent?.includes("Card"));
+    const row = [...sections()[1].querySelectorAll<HTMLElement>("[data-todo]")].find((r) => r.textContent?.includes("Card"));
     expect(row).toBeTruthy();
     const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 120 });
     await act(async () => void row!.dispatchEvent(ev));
@@ -415,15 +417,15 @@ describe("To-dos grouped by 常驻", () => {
     root = createRoot(host);
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "in_progress", total_count: 3, visible_count: 3, entries: [{ todo_id: "t-infra" }, { todo_id: "t-umbrella" }, { todo_id: "t-own" }] },
-        { key: "done", total_count: 2, visible_count: 2, entries: [{ todo_id: "t-done-prod" }, { todo_id: "t-done-loose" }] },
+        { key: "in_progress", total_count: 3, visible_count: 3, entries: [{ todo_id: todoID("t-infra") }, { todo_id: todoID("t-umbrella") }, { todo_id: todoID("t-own") }] },
+        { key: "done", total_count: 2, visible_count: 2, entries: [{ todo_id: todoID("t-done-prod") }, { todo_id: todoID("t-done-loose") }] },
       ],
       direction_groups: [
-        { direction_id: "lead-a", label: "Product", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: ["t-umbrella", "t-done-prod"] },
-        { direction_id: "", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: ["t-own", "t-done-loose"] },
+        { direction_id: conversationID("lead-a"), label: "Product", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: [todoID("t-umbrella"), todoID("t-done-prod")] },
+        { direction_id: conversationID(""), counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: [todoID("t-own"), todoID("t-done-loose")] },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 2, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 2, open_total: 3 },
     };
     seed({
       todos: items,
@@ -441,6 +443,7 @@ describe("To-dos grouped by 常驻", () => {
     const scrollIntoView = vi.fn();
     HTMLElement.prototype.scrollIntoView = scrollIntoView;
     const flush = async () => {
+      await act(async () => { await vi.dynamicImportSettled(); });
       for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
     };
 
@@ -458,26 +461,20 @@ describe("To-dos grouped by 常驻", () => {
       effective_direction_name: "Infrastructure",
     });
 
-    tree.current = {
-      directions: [
-        { id: "lead-b", name: "Infrastructure", counts: counts(1, 0), running: true, tasks: [{ id: "t-infra-open", title: "Infra Open", state: "working" }] },
-        { id: "lead-a", name: "Product", counts: counts(1, 0), running: false, tasks: [{ id: "t-prod-open", title: "Prod Open", state: "working" }] },
-        { id: "main", name: "", secretary: true, counts: counts(1, 0), running: false, tasks: [{ id: "t-loose-open", title: "Loose Open", state: "working" }] },
-      ],
-    };
+    tree.current = null;
 
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "in_progress", total_count: 3, visible_count: 3, entries: [{ todo_id: "t-infra-open" }, { todo_id: "t-prod-open" }, { todo_id: "t-loose-open" }] },
-        { key: "done", total_count: 3, visible_count: 3, entries: [{ todo_id: "t-prod-done-1" }, { todo_id: "t-prod-done-2" }, { todo_id: "t-loose-done" }] },
+        { key: "in_progress", total_count: 3, visible_count: 3, entries: [{ todo_id: todoID("t-infra-open") }, { todo_id: todoID("t-prod-open") }, { todo_id: todoID("t-loose-open") }] },
+        { key: "done", total_count: 4, visible_count: 4, entries: [{ todo_id: todoID("t-prod-done-1") }, { todo_id: todoID("t-prod-done-2") }, { todo_id: todoID("t-loose-done") }, { todo_id: todoID(olderDone.id) }] },
       ],
       direction_groups: [
-        { direction_id: "lead-b", label: "Infrastructure", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 1 }, todo_ids: ["t-infra-open"] },
-        { direction_id: "lead-a", label: "Product", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 2, total: 3 }, todo_ids: ["t-prod-open", "t-prod-done-1", "t-prod-done-2"] },
-        { direction_id: "", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: ["t-loose-open", "t-loose-done"] },
+        { direction_id: conversationID("lead-b"), label: "Infrastructure", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: [todoID("t-infra-open"), todoID(olderDone.id)] },
+        { direction_id: conversationID("lead-a"), label: "Product", counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 2, total: 3 }, todo_ids: [todoID("t-prod-open"), todoID("t-prod-done-1"), todoID("t-prod-done-2")] },
+        { direction_id: conversationID(""), counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: [todoID("t-loose-open"), todoID("t-loose-done")] },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 3, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 4, open_total: 3 },
     };
 
     apiMock.mockImplementation(async (path: string) => {
@@ -515,9 +512,10 @@ describe("To-dos grouped by 常驻", () => {
     expect(sections().some((s) => s.textContent?.includes("Prod Done 1"))).toBe(false);
     expect(sections().some((s) => s.textContent?.includes("Loose Done"))).toBe(false);
 
-    // Header review button appears only on directions that have completed items (Product=2, Uncategorized=1; Infrastructure=0 omitted).
+    // The hub count makes a direction reviewable before its first completed row has been loaded.
     const [infraSec, prodSec, uncatSec] = sections();
-    expect(infraSec.querySelector("[data-testid=todo-direction-review-done]")).toBeNull();
+    const infraJump = infraSec.querySelector<HTMLButtonElement>("[data-testid=todo-direction-review-done]")!;
+    expect(infraJump.textContent).toContain(t("todos.direction_done_count", { count: 1 }));
     const prodJump = prodSec.querySelector<HTMLButtonElement>("[data-testid=todo-direction-review-done]")!;
     const uncatJump = uncatSec.querySelector<HTMLButtonElement>("[data-testid=todo-direction-review-done]")!;
     expect(prodJump).toBeTruthy();
@@ -525,10 +523,10 @@ describe("To-dos grouped by 常驻", () => {
     expect(uncatJump).toBeTruthy();
     expect(uncatJump.textContent).toContain(t("todos.direction_done_count", { count: 1 }));
 
-    // Clicking Product header review jump expands Completed, filters to Product, loads older closed history, scrolls into view, and does NOT collapse Product!
+    // The review stays selected after the cursor page even without a legacy direction tree.
     const prodFoldToggle = prodSec.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
     expect(prodFoldToggle.getAttribute("aria-expanded")).toBe("true");
-    await act(async () => prodJump.click());
+    await act(async () => infraJump.click());
     await flush();
 
     expect(prodFoldToggle.getAttribute("aria-expanded")).toBe("true");
@@ -538,7 +536,12 @@ describe("To-dos grouped by 常驻", () => {
     // Filter chips include All + Infrastructure (merged from paginated older closed history!) + Product + trailing Uncategorized.
     const chips = () => [...host.querySelectorAll<HTMLButtonElement>("[data-testid=todos-done-direction-chip]")];
     expect(chips().map((c) => c.dataset.directionId)).toEqual(["all", "lead-b", "lead-a", "__uncategorized__"]);
-    expect(chips().find((c) => c.dataset.directionId === "lead-a")?.getAttribute("aria-pressed")).toBe("true");
+    expect(chips().find((c) => c.dataset.directionId === "lead-b")?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-testid="todos-done-direction-group"][data-direction-id="lead-b"]')?.textContent).toContain("Infra Done Older");
+    expect(getState().todoBoard).toEqual(board);
+    expect(sections().map((s) => s.dataset.group)).toEqual(["direction:lead-b", "direction:lead-a", "direction:secretary"]);
+
+    await act(async () => prodJump.click());
 
     // Only Product completed items are visible while filtered to Product.
     const filteredGroups = [...host.querySelectorAll<HTMLElement>("[data-testid=todos-done-direction-group]")];
@@ -560,10 +563,16 @@ describe("To-dos grouped by 常驻", () => {
     expect(allGroups[2].textContent).toContain(t("todos.direction_uncategorized"));
     expect(allGroups[2].textContent).toContain("Loose Done");
 
-    // Clicking Uncategorized header jump filters cleanly to "__uncategorized__".
+    // The Uncategorized jump still filters and scrolls straight there when motion is reduced.
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
     const uncatJumpAfter = sections().find((s) => s.dataset.group === "direction:secretary")!.querySelector<HTMLButtonElement>("[data-testid=todo-direction-review-done]")!;
     await act(async () => uncatJumpAfter.click());
     await flush();
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "auto", block: "nearest" });
     expect(chips().find((c) => c.dataset.directionId === "__uncategorized__")?.getAttribute("aria-pressed")).toBe("true");
     const uncatGroups = [...host.querySelectorAll<HTMLElement>("[data-testid=todos-done-direction-group]")];
     expect(uncatGroups).toHaveLength(1);
@@ -575,6 +584,7 @@ describe("To-dos grouped by 常驻", () => {
 
   it("orders open subtasks first and collapses completed subtasks cleanly in TodoDetail under todos_v2=true (#17181)", async () => {
     const flush = async () => {
+      await act(async () => { await vi.dynamicImportSettled(); });
       for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
     };
 
@@ -634,5 +644,53 @@ describe("To-dos grouped by 常驻", () => {
     await flush();
     expect(doneToggle()?.getAttribute("aria-expanded")).toBe("true");
     expect(visibleIds()).toEqual(["small-done-1", "small-done-2"]);
+  });
+
+  it("hides header Directions trigger & Board tab in todos_v2, puts external-sources entry on non-secretary direction headers, and preserves legacy header when off (#18716)", async () => {
+    localStorage.setItem("persona.todos.grouping", "direction");
+    seed({
+      todos: TODOS,
+      todoBoard: null,
+      assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: false },
+    });
+    await render();
+    // Legacy todos_v2=false keeps header target button, 3-option view switcher (List | Calendar | Board), and no header sources button on direction groups.
+    expect(host.querySelector("[data-testid=todos-direction-details-trigger]")).toBeNull();
+    expect(host.querySelector(`button[aria-label="${t("external-sources.direction_details")}"]`)).toBeTruthy();
+    expect(option(t("todos.view_list"))).toBeTruthy();
+    expect(option(t("todos.view_calendar"))).toBeTruthy();
+    expect(option(t("todos.view_board"))).toBeTruthy();
+    expect(host.querySelector("[data-testid=todo-direction-sources]")).toBeNull();
+
+    // todos_v2=true removes top-right Directions menu & Board tab, and places external-sources button on each non-secretary direction header.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    seed({
+      todos: TODOS,
+      todoBoard: null,
+      assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: true },
+    });
+    await render();
+    expect(host.querySelector("[data-testid=todos-direction-details-trigger]")).toBeNull();
+    expect(host.querySelector(`header button[aria-label="${t("external-sources.direction_details")}"]`)).toBeNull();
+    expect(option(t("todos.view_list"))).toBeTruthy();
+    expect(option(t("todos.view_calendar"))).toBeTruthy();
+    expect(option(t("todos.view_board"))).toBeUndefined();
+
+    const [infraSec, productSec, secretarySec] = sections();
+    const infraSources = infraSec.querySelector<HTMLButtonElement>("[data-testid=todo-direction-sources]")!;
+    const productSources = productSec.querySelector<HTMLButtonElement>("[data-testid=todo-direction-sources]")!;
+    expect(infraSources).toBeTruthy();
+    expect(productSources).toBeTruthy();
+    expect(secretarySec.querySelector("[data-testid=todo-direction-sources]")).toBeNull();
+    expect(infraSources.getAttribute("aria-label")).toBe(t("todos.direction_sources_label", { direction: "Infrastructure" }));
+    expect(infraSources.className).toContain("touch-hit");
+
+    const pushSpy = vi.spyOn(history, "pushState");
+    const infraFold = infraSec.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(infraFold.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => infraSources.click());
+    expect(infraFold.getAttribute("aria-expanded")).toBe("true");
+    expect(pushSpy).toHaveBeenCalledWith({ fromTodos: true }, "", expect.stringContaining("direction=lead-b"));
   });
 });

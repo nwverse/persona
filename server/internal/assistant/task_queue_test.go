@@ -19,15 +19,20 @@ import (
 // queuedStart builds a supervised todo and a started one-task plan on machine, then runs its start synchronously.
 func queuedStart(t *testing.T, s *Service, machine string) (*TaskPlan, Todo) {
 	t.Helper()
+	return queuedStartFor(t, s, machine, "conv1", "")
+}
+
+func queuedStartFor(t *testing.T, s *Service, machine, conversation, supervisorSource string) (*TaskPlan, Todo) {
+	t.Helper()
 	ctx := context.Background()
-	todo, err := s.createTodo(ctx, "排队活", "排队活", "conv1", "plan_q")
+	todo, err := s.createTodo(ctx, "排队活", "排队活", conversation, "plan_q")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0)
+	s.superviseTodo(ctx, todo.ID, conversation, nil, 0, supervisorSource)
 	task := admissionPlanTask(machine, machineFixed)
 	task.TodoID = todo.ID
-	p := &TaskPlan{ID: "plan_q", Conversation: "conv1", State: planStarted,
+	p := &TaskPlan{ID: "plan_q", Conversation: conversation, State: planStarted,
 		Tasks: []PlanTask{*task}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
 	if err := s.savePlan(ctx, p); err != nil {
 		t.Fatal(err)
@@ -200,6 +205,30 @@ func TestAdmissionQueueTimeoutFailsWithReceipt(t *testing.T) {
 	}
 	if !strings.Contains(feedKinds(s, "conv1"), "receipt") {
 		t.Fatalf("the timed-out task must get a failure receipt: %s", feedKinds(s, "conv1"))
+	}
+}
+
+func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
+	ctx := t.Context()
+	database := todoTestDB(t)
+	s, _, devices := admissionHubOn(t, database)
+	busyOverloaded(devices)
+	plan, todo := queuedStart(t, s, "busy")
+	if err := s.failTodo(ctx, todo.ID, "Launch failed", plan.Tasks[0].run); err != nil {
+		t.Fatal(err)
+	}
+	_, run, retried, err := s.reopenFailedTodo(ctx, todo.ID)
+	if err != nil || !retried || run == nil {
+		t.Fatalf("retry = %v, run = %+v, error = %v", retried, run, err)
+	}
+	timeOutQueue(t, s, plan.ID)
+	loaded, err := s.loadPlan(ctx, plan.ID)
+	if err != nil || loaded.Tasks[0].Queue != nil {
+		t.Fatalf("obsolete queue was kept: %+v, %v", loaded, err)
+	}
+	state, err := database.ReadTodoState(ctx, todo.ID)
+	if err != nil || state.State.RunEpoch != run.RunEpoch || state.State.ExecutionState != "queued" || state.Legacy.StartError != "" {
+		t.Fatalf("the saved queue failed the new attempt: %+v, %v", state, err)
 	}
 }
 

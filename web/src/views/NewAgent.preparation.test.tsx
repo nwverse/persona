@@ -512,7 +512,20 @@ describe("New Agent workspace list (#7259)", () => {
     expect(starts()[0].body).toMatchObject({ machine_id: "computer", cwd: "/paseo/demo/persona-submitted-task", workspace_id: "made-for-it", host: "paseo" });
   });
 
-  it("offers no worktree for a chosen Orca workspace, and a switch turned on does not carry to the next choice", async () => {
+  it("starts in a new worktree Orca makes under the Orca workspace chosen (#17050)", async () => {
+    await list([{ ...paseo("orca-row"), source: "orca" }]);
+    await act(async () => choices()[0].click());
+    const request = await prepare();
+    // Orca says where its worktree goes and makes it, as a child of the workspace chosen
+    expect(calls.filter((c) => c.url.endsWith("/worktree/status")).at(-1)?.body).toEqual({ cwd: "/projects/orca-row", kind: "orca" });
+    expect(request.body).toMatchObject({ cwd: "/projects/orca-row", kind: "orca" });
+    await answer(request, { path: "/orca/workspaces/demo/persona-submitted-task", branch: "persona/submitted-task", root: "/projects/orca-row", workspace_id: "made-for-it" });
+    expect(starts()).toHaveLength(1);
+    // into the worktree Orca made, not the one chosen
+    expect(starts()[0].body).toMatchObject({ machine_id: "computer", cwd: "/orca/workspaces/demo/persona-submitted-task", workspace_id: "made-for-it", host: "orca" });
+  });
+
+  it("offers a chosen Orca workspace's worktree off, and a switch turned on does not carry to the next choice", async () => {
     await list([paseo("fix-login"), { ...paseo("orca-row"), source: "orca" }]);
     await act(async () => choices().find((b) => b.textContent?.includes("fix-login"))!.click());
     await tick(401);
@@ -520,7 +533,7 @@ describe("New Agent workspace list (#7259)", () => {
     await click(t("newagent-workspace.choose_folder"));
     await act(async () => choices().find((b) => b.textContent?.includes("orca-row"))!.click());
     await tick(401);
-    expect(document.querySelector('[data-testid="new-agent-worktree"]')).toBeNull();
+    expect(document.querySelector('[data-testid="new-agent-worktree"] [role="switch"]')!.getAttribute("aria-checked")).toBe("false");
     await click(t("newagent.start")); await tick();
     expect(pending).toHaveLength(0);
     expect(starts()[0].body).toMatchObject({ cwd: "/projects/orca-row", workspace_id: "orca-row", host: "orca" });
@@ -641,12 +654,12 @@ describe("New Agent with an omp launcher (#11964)", () => {
   });
 
   it.each([
-    ["older node with an empty catalog", 200, { models: [] }],
-    ["unadvertised catalog entry", 200, { models: [{ id: model, name: "Listed" }] }],
-    ["locked launcher", 200, { models: [{ id: model, name: "Listed" }], supports_start_model: true, locked: "Fixed by launcher" }],
-    ["missing endpoint", 404, { models: [] }],
-    ["failed catalog read", 503, { models: [] }],
-  ] as const)("on %s offers its default and omits a preset's unsupported model", async (_node, status, catalog) => {
+    ["older node with an empty catalog", 200, { models: [] }, false],
+    ["unadvertised catalog entry", 200, { models: [{ id: model, name: "Listed" }] }, false],
+    ["locked launcher", 200, { models: [{ id: model, name: "Listed" }], supports_start_model: true, locked: "Fixed by launcher" }, false],
+    ["missing endpoint", 404, { models: [] }, true],
+    ["failed catalog read", 503, { models: [] }, true],
+  ] as const)("on %s with HTTP %s, a preset model falls back only when supported", async (_node, status, catalog, failClosed) => {
     await click("Close externally");
     launcherRows = [{ name: launcher, agent: "omp" }];
     launcherTiers = [{ name: "Research", launcher, model }];
@@ -663,9 +676,16 @@ describe("New Agent with an omp launcher (#11964)", () => {
     await input(search, "");
     await act(async () => row("preset:Research")!.click());
     expect(pill().title).not.toContain(model);
-    await click(t("newagent.start")); await tick();
-    expect(starts()[0].body).toMatchObject({ launcher });
-    expect(starts()[0].body).not.toHaveProperty("model");
+    if (failClosed) {
+      expect(document.body.querySelector('[data-testid="new-agent-preset-models-failed"]')).not.toBeNull();
+      expect(button(t("newagent.start")).disabled).toBe(true);
+      await click(t("newagent.start")); await tick();
+      expect(starts()).toHaveLength(0);
+    } else {
+      await click(t("newagent.start")); await tick();
+      expect(starts()[0].body).toMatchObject({ launcher });
+      expect(starts()[0].body).not.toHaveProperty("model");
+    }
   });
 
   it("retires previously advertised omp support after a failed refresh", async () => {

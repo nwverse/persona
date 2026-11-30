@@ -133,6 +133,7 @@ func (s *Service) nudgeLoop(ctx context.Context) {
 			cctx, cancel := context.WithTimeout(ctx, time.Minute)
 			s.larkModule().NudgeTick(cctx)
 			s.larkModule().HandoffTick(cctx)
+			s.larkModule().GuestTick(cctx)
 			cancel()
 		}
 	}
@@ -413,7 +414,7 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 			result, err = s.chooseOption(ctx, a.Str("id"), "", opt)
 		}
 		ask.Chosen = opt
-		ask.OptionTaken = result.taken && err == nil // this successful click, not an ambiguous legacy choice
+		ask.OptionTaken = result.taken && err == nil && !result.supervisorHandled // this successful click, not an ambiguous legacy choice
 		if opt == ask.Recommend {
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
@@ -434,6 +435,12 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if result.undelivered != nil {
 		why := clip(oneLine(i18n.Localize(result.undelivered, l)), 120)
 		return "success", i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why})
+	}
+	if result.supervisorHandled {
+		if cur, ok := s.askCopy(a.Str("id")); ok {
+			ask = cur
+		}
+		return "success", acceptedNote(l, &ask)
 	}
 	if result.taken {
 		return "success", acceptedNote(l, &ask) // "verified", "got it", or the recommendation taken (conclusion.go)
@@ -588,7 +595,7 @@ func (h larkHost) OpenTodo(ctx context.Context, o assistantwire.ChatOpenTodo) (s
 		}
 	}
 	if err == nil && o.Source != nil {
-		src := TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, Anchor: o.Source.Anchor,
+		src := TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, ThreadID: string(o.Source.ThreadID), Anchor: o.Source.Anchor,
 			Handoff: o.Source.Handoff}
 		if err = s.setTodoSource(ctx, todo.ID, src); err == nil {
 			s.todosChanged(ctx)
@@ -631,4 +638,14 @@ func (h larkHost) RaiseHandoffDecision(ctx context.Context, handoff string, req 
 // WithdrawHandoffDecision takes back a confirmation nobody answered.
 func (h larkHost) WithdrawHandoffDecision(ctx context.Context, id string) {
 	h.s.WithdrawHandoffDecision(ctx, id)
+}
+
+// StartGroupGuest starts the guest that answers one chat and thread (bot_guest.go).
+func (h larkHost) StartGroupGuest(ctx context.Context, group, text, launcher string, tools []string) (string, string, error) {
+	return h.s.StartGroupGuest(ctx, group, text, launcher, tools)
+}
+
+// SendGroupGuest sends a later question into the conversation that already answers the group.
+func (h larkHost) SendGroupGuest(ctx context.Context, machine, session, turn, text string) error {
+	return h.s.SendGroupGuest(ctx, machine, session, turn, text)
 }

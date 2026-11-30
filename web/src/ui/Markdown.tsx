@@ -1,4 +1,4 @@
-import { cloneElement, isValidElement, memo, startTransition, Suspense, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { cloneElement, createContext, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
@@ -343,14 +343,37 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
-// A link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
+export const MarkdownFileLinks = createContext<((ref: string) => void) | null>(null);
+
+// A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
 function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; readOnly?: boolean }) {
+  const openFile = useContext(MarkdownFileLinks);
+  const manager = useLinkManager();
+  if (!mid && openFile && href && isMachineRef(href)) {
+    // Machine paths have no browser destination. Keep the link focusable and activate it in the viewer.
+    return (
+      <a
+        role="link"
+        tabIndex={0}
+        className="cursor-pointer"
+        onClick={(e) => {
+          if (!e.defaultPrevented && e.button === 0) openFile(href);
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.currentTarget.click();
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   const title = textOf(children).trim();
   const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
   const targetLine = line ?? (path && href ? linkLine(href) : undefined);
-  const manager = useLinkManager();
   return (
     <a
       href={path && mid ? fileDownloadURL(mid, path, cwd, { inline: true }) : href ? linkHref(href) : undefined}
@@ -689,7 +712,7 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
-export const Markdown = memo(function Markdown({ text: raw, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean }) {
+export const Markdown = memo(function Markdown({ text: raw, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string }) {
   const inheritedReadOnly = useReadOnlyFile();
   const ro = Boolean(readOnly || inheritedReadOnly);
   const components = useMemo<Components>(() => (mid ? componentsFor(mid, cwd, ro) : markdownComponents), [mid, cwd, ro]);
@@ -714,7 +737,7 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
   // The step that lifts block pictures into runs, once the text names a web or (with `mid`) local picture (#9475, #12288).
   const wantsReplyImages = useMemo(() => (mid ? /!\[[^\]\n]*\]\(/.test(text) : /!\[[^\]\n]*\]\(\s*<?https?:/i.test(text)), [text, mid]);
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
-  const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd }), [text, askImages, mid, cwd]);
+  const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd, replyItem }), [text, askImages, mid, cwd, replyItem]);
   const rehypePlugins = useMemo<PluggableList>(
     () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode],
     // eslint-disable-next-line react-hooks/exhaustive-deps

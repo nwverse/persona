@@ -328,11 +328,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			share.Release()
 		}()
 	}
-	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet)
+	database, err := db.Open(ctx, o.DatabaseURL, db.ManagerSet, managerPools(logf)...)
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
 	defer database.Close()
+	checkPoolCapacity(ctx, database, logf)
 	// Its own secret.key (keyrotate.go), before anything of it reads a secret; the old key's watcher, if any, stops
 	// before the database closes.
 	keyDone := make(chan struct{})
@@ -394,6 +395,13 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		OnEvent: func(machine, event string, params json.RawMessage) bool { return ext.NodeEvent(machine, event, params) },
 		// The messages held for a machine's Agents changed (devices held.go): its rows again, nothing else of a list.
 		HeldChanged: func(machine string) { svc.publishSessions(machine) },
+		// Manager-side checks appended to node.doctor / node.doctor.fix (execution_doctor.go).
+		DoctorChecks: func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck {
+			if svc == nil {
+				return nil
+			}
+			return svc.machineDoctorChecks(ctx, machine, lang, fix)
+		},
 		// A node's new connection gets its own settings and the launchers added in Persona, with their keys
 		// (models_launchers_push.go). Not one waiting to be confirmed: it gets them when it is (trustChanged,
 		// machine_trust.go).
@@ -412,6 +420,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				return nil, errors.New("extensions are not running")
 			}
 			return ext.UsageQuery(ctx, id, launcher)
+		},
+		DirectUsageSources: func() []devices.DirectUsageSource { return ext.DirectUsageSources() },
+		DirectUsageQuery: func(ctx context.Context, source devices.DirectUsageSource) (json.RawMessage, error) {
+			return ext.DirectUsageQuery(ctx, source)
 		},
 		Hub: lazyHost{c: func() *bus.Client { return bh.Client() }}})
 	// The run-time module switch (the modules settings row), read once here, before the extensions: the kernel and every
@@ -482,8 +494,11 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	svc = New(Options{Hub: bh, Store: func() Store { return assistantStore }, Logf: logf, Devices: devs,
 		ModulesOff: modulesOff, // the built-in modules switched off (modules.go)
 		KB:         &KBOptions{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
-		Trust: devs, AgentDirs: devs, HerdrSessions: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
+		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
 		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
+	// A node can reconnect before the scheduler starts. Its restored approval
+	// timers and storage retries belong to this manager's lifetime too.
+	svc.running.Store(&ctx)
 	svc.SetExtensions(ext) // the connectors', Cua's and ego's tools, in this process (fleet_tools.go)
 	// When the north star's recording began (north_star.go).
 	go svc.northStarStarted(ctx)
@@ -583,6 +598,12 @@ func readHubConfig() (hubConfig, error) {
 	}
 	if v := identity.Getenv("PERSONA_LISTEN"); v != "" {
 		cfg.Listen = v
+	}
+	// How long a logical conversation's input may wait for its receipt before it expires (logical_undelivered.go).
+	if v := identity.Getenv("PERSONA_INPUT_DELIVERY_DEADLINE"); v != "" {
+		if d, ok := logicalInputDeadlineFrom(v); ok {
+			logicalInputDeliveryDeadline = d
+		}
 	}
 	return cfg, nil
 }

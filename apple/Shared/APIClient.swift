@@ -184,6 +184,8 @@ nonisolated struct APIClient: Sendable {
     /// The Feishu account (gateway account number) the `/api/v1/lark` requests are about, sent as `ol_account`
     /// (docs/extensions/feishu.md「Multiple accounts」). nil: the hub's own (lark.account).
     var larkAccount: Int?
+    /// Explicit `contributes.messaging` source id for `/api/v1/messaging/{source}/…` requests; nil falls back to the hub's default source.
+    var explicitMessagingSource: String?
     /// The manager every request names (`X-Persona-Manager`, docs/protocol/protocol.md "Per-manager routing"): another
     /// manager's extension or connector. nil: none named, so the hub asks the default manager, as before.
     var managerID: String?
@@ -268,6 +270,13 @@ nonisolated struct APIClient: Sendable {
     func lark(_ account: Int?) -> APIClient {
         var c = self
         c.larkAccount = account
+        return c
+    }
+
+    /// This client targeted at one `contributes.messaging` source id (`/api/v1/messaging/{source}/…`).
+    func messaging(_ source: String?) -> APIClient {
+        var c = self
+        c.explicitMessagingSource = source?.isEmpty == false ? source : nil
         return c
     }
 
@@ -1130,7 +1139,7 @@ nonisolated struct APIClient: Sendable {
 
     /// Genuine user-input identities and full-history ordinals, without loading transcript bodies.
     func userInputIndex(_ k: SessionKey) async throws -> ChatUserInputIndex {
-        let index = try await getDecodedOffMain(sp(k) + "/items", query: ["user_inputs": "1", "lazy_images": "1"], as: ChatUserInputIndex.self)
+        let index = try await getDecodedOffMain(sp(k) + "/items", query: ["user_inputs": "1", "meta_only": "1", "lazy_images": "1"], as: ChatUserInputIndex.self)
         guard index.isValid else { throw APIError(status: 0, message: "incomplete user input index") }
         return index
     }
@@ -1515,6 +1524,13 @@ nonisolated struct APIClient: Sendable {
     /// Closes a headless Persona conversation so its next start uses the configured model (#4489, docs/protocol/protocol.md
     /// 「Going back to the configured model」). Claims nothing: the session's `model_restore` says it is pending.
     func restoreModel(_ k: SessionKey) async throws { try await post(sp(k) + "/restore-model") }
+    /// Continue in a New Chat (docs/protocol/protocol.md, `POST …/continue-in-new-chat`): a fresh Agent in the same
+    /// computer, folder and launcher that carries this one's latest compact summary or its recent messages. `opID` makes a
+    /// retry of a lost answer the same start (a repeat still running throws `OpReceipt.pendingCode`).
+    func continueInNewChat(_ k: SessionKey, opID: UUID) async throws -> Session {
+        let data = try await request("POST", sp(k) + "/continue-in-new-chat", body: [String: String](), timeout: 150, opID: opID)
+        return stamp(try JSON.decoder.decode(SessionResponse.self, from: data).session)
+    }
     private struct ForkBody: Encodable { var at_item_id: String }
     private struct Forked: Decodable { var session_id: String }
     /// Branch to New Chat (#2137): a new session with the conversation up to the end of item's turn; its id.
@@ -1769,6 +1785,13 @@ nonisolated struct APIClient: Sendable {
         /// absent field (a hub without Dashboards, or one that never had it on) is off. The switch is shown by the hub's
         /// `assistant_pages` feature, not by this field.
         var dashboards: Bool?
+        /// Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472).
+        /// Off by default; nil from a hub without the setting, which hides the switch.
+        var memoryDreaming: Bool?
+        /// Task orchestration policy (`"guided"` default or `"model_led"`, #18766); nil from a hub without the setting.
+        var orchestrationPolicy: String?
+        /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
+        var agentsHighlights: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -1788,6 +1811,9 @@ nonisolated struct APIClient: Sendable {
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
+            case memoryDreaming = "memory_dreaming"
+            case orchestrationPolicy = "orchestration_policy"
+            case agentsHighlights = "agents_highlights"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -1944,6 +1970,13 @@ nonisolated struct APIClient: Sendable {
         var ownerReplyApprovalPhrases: [String]?
         /// Dashboards (#15017): `{"dashboards": true}` turns them on.
         var dashboards: Bool?
+        /// Consolidate durable preferences into memory (#18472).
+        var memoryDreaming: Bool?
+        /// Task orchestration policy (`"guided"` / `"model_led"`, #18766).
+        var orchestrationPolicy: String?
+        /// Experimental Agents Highlights Labs switch with optimistic lock (#18803, #18885).
+        var agentsHighlights: Bool?
+        var expectedAgentsHighlights: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -1961,7 +1994,16 @@ nonisolated struct APIClient: Sendable {
             case agentAutoNamingIntervalHours = "agent_auto_naming_interval_hours"
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
+            case memoryDreaming = "memory_dreaming"
+            case orchestrationPolicy = "orchestration_policy"
+            case agentsHighlights = "agents_highlights"
+            case expectedAgentsHighlights = "expected_agents_highlights"
         }
+    }
+    /// Server-ranked Agents Highlights projection (`GET /api/v1/agents/highlights`, #18803, #18885).
+    /// Decoded off the main actor; older hubs return 404.
+    func agentsHighlights() async throws -> AgentsHighlights {
+        try await getDecodedOffMain("/api/v1/agents/highlights", as: AgentsHighlights.self)
     }
     /// A sparse write of the assistant's settings: only the fields set are sent (Agent Follow-Up, #7005).
     func setAssistant(_ body: AssistantConfigBody) async throws -> AssistantState {
@@ -2266,8 +2308,27 @@ nonisolated struct APIClient: Sendable {
         var name: String
         var content: String
         var updatedAt: Date?
+        var card: MemoryCard?
         var id: String { name }
-        enum CodingKeys: String, CodingKey { case name, content; case updatedAt = "updated_at" }
+        enum CodingKeys: String, CodingKey { case name, content, card; case updatedAt = "updated_at" }
+    }
+    struct MemoryCard: Decodable, Hashable, Sendable {
+        var title: String
+        var category: String?
+        var description: String?
+        var body: String
+        var revision: String?
+        var editMetadata: Bool?
+        enum CodingKeys: String, CodingKey {
+            case title, category, description, body, revision
+            case editMetadata = "edit_metadata"
+        }
+    }
+    struct MemoryEdit: Encodable, Equatable, Sendable {
+        var revision: String
+        var title: String?
+        var category: String?
+        var body: String?
     }
     struct MemoryBody: Decodable { var files: [MemoryFile] }
     /// One report in the health space's reports/ (docs/assistant/health.md「Checkup reports」): an original, its record, or both.
@@ -2314,11 +2375,14 @@ nonisolated struct APIClient: Sendable {
         return try JSON.decoder.decode(AlwaysRevoked.self, from: data).restartRequired ?? false
     }
     /// `space`: nil for the assistant's own memory, `Session.healthSpace` for the health space's (docs/assistant/health.md).
-    func assistantMemory(space: String? = nil) async throws -> [MemoryFile] {
-        try await get("/api/v1/assistant/memory", query: ["space": space ?? ""], as: MemoryBody.self).files
+    func assistantMemory(space: String? = nil, cards: Bool = false) async throws -> [MemoryFile] {
+        var query = ["space": space ?? ""]
+        if cards { query["view"] = "cards" }
+        return try await get("/api/v1/assistant/memory", query: query, as: MemoryBody.self).files
     }
-    func saveMemory(name: String, content: String, space: String? = nil) async throws {
-        _ = try await request("PUT", "/api/v1/assistant/memory/\(name)", query: ["space": space ?? ""], body: ["content": content])
+    func editMemory(name: String, edit: MemoryEdit, space: String? = nil) async throws -> MemoryFile {
+        let data = try await request("PATCH", "/api/v1/assistant/memory/\(name)", query: ["space": space ?? ""], body: edit)
+        return try JSON.decoder.decode(MemoryFile.self, from: data)
     }
     func deleteMemory(name: String, space: String? = nil) async throws {
         _ = try await request("DELETE", "/api/v1/assistant/memory/\(name)", query: ["space": space ?? ""])
@@ -2783,6 +2847,14 @@ extension APIClient {
             AgentsDisplaySettings.self,
             from: await request("PUT", "/api/v1/agents/display-settings", body: Body(useHerdrTabName: enabled))
         )
+    }
+
+    static let agentAutonameFeature = "agent_autoname"
+
+    /// The manager publishes the new title before replying. Let the session feed apply it so
+    /// a delayed HTTP response can never overwrite a more recent manual rename.
+    func autoRenameSession(_ key: SessionKey) async throws {
+        _ = try await request("POST", "/api/v1/sessions/\(Self.enc(key.machineID))/\(Self.enc(key.sessionID))/autoname", timeout: 60)
     }
 
     /// Renames the session's herdr tab and / or the Claude session (`/rename`).

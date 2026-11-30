@@ -57,6 +57,16 @@ enum class SidebarLayout(val key: String) {
     }
 }
 
+/** Coding Agent avatar backdrop preference: bare colored mark (default) or inside a circular card well. */
+enum class AgentIconBackdrop(val key: String) {
+    None("none"),
+    Circle("circle");
+
+    companion object {
+        fun fromKey(key: String?): AgentIconBackdrop = entries.firstOrNull { it.key == key } ?: None
+    }
+}
+
 /** Device-wide appearance choices; not tied to a hub, so they survive re-pairing. */
 class AppStyleStore(context: Context) {
     private val app = context.applicationContext
@@ -77,6 +87,38 @@ class AppStyleStore(context: Context) {
     fun setLarkHomeMessages(enabled: Boolean) {
         preferences.edit().putBoolean(KEY_LARK_HOME_MESSAGES, enabled).apply()
         currentLarkHomeMessages.value = enabled
+    }
+
+    /** Settings › Appearance: auto-open the "Needs you" tray on entering Main chat (#17100); off by default. */
+    private val currentNeedsYouAutoOpen = MutableStateFlow(readNeedsYouAutoOpen())
+    val needsYouAutoOpen: StateFlow<Boolean> = currentNeedsYouAutoOpen.asStateFlow()
+    fun setNeedsYouAutoOpen(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_NEEDS_YOU_AUTO_OPEN, true) else remove(KEY_NEEDS_YOU_AUTO_OPEN)
+        }.apply()
+        currentNeedsYouAutoOpen.value = enabled
+    }
+
+    private fun readNeedsYouAutoOpen(): Boolean = try {
+        preferences.getBoolean(KEY_NEEDS_YOU_AUTO_OPEN, false)
+    } catch (_: ClassCastException) {
+        false
+    }
+
+    /** Settings › Appearance: Return Key Sends in the chat composer (#8178); off by default. */
+    private val currentReturnKeySends = MutableStateFlow(readReturnKeySends())
+    val returnKeySends: StateFlow<Boolean> = currentReturnKeySends.asStateFlow()
+    fun setReturnKeySends(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_RETURN_KEY_SENDS, true) else remove(KEY_RETURN_KEY_SENDS)
+        }.apply()
+        currentReturnKeySends.value = enabled
+    }
+
+    private fun readReturnKeySends(): Boolean = try {
+        preferences.getBoolean(KEY_RETURN_KEY_SENDS, false)
+    } catch (_: ClassCastException) {
+        false
     }
 
     private val currentSidebar = MutableStateFlow(SidebarLayout.fromKey(preferences.getString(KEY_SIDEBAR, null)))
@@ -109,6 +151,35 @@ class AppStyleStore(context: Context) {
     private val currentDensity = MutableStateFlow(LayoutDensity.fromKey(preferences.getString(KEY_DENSITY, null)))
     /** Settings › Appearance › Layout density: Standard (the default) or Compact, on this phone. */
     val density: StateFlow<LayoutDensity> = currentDensity.asStateFlow()
+
+    private val currentAgentIconBackdrop = MutableStateFlow(AgentIconBackdrop.fromKey(preferences.getString(KEY_AGENT_ICON_BACKDROP, null)))
+    /** Settings › Appearance › Agent icons: bare mark (None, default) or circular card well (Circle). */
+    val agentIconBackdrop: StateFlow<AgentIconBackdrop> = currentAgentIconBackdrop.asStateFlow()
+
+    fun setAgentIconBackdrop(choice: AgentIconBackdrop) {
+        preferences.edit().apply {
+            if (choice == AgentIconBackdrop.Circle) putString(KEY_AGENT_ICON_BACKDROP, choice.key)
+            else remove(KEY_AGENT_ICON_BACKDROP)
+        }.apply()
+        currentAgentIconBackdrop.value = choice
+    }
+
+    private val currentAgentEngineBadge = MutableStateFlow(readAgentEngineBadge())
+    /** Settings › Appearance › Hosting engine corner badge: shown by default. */
+    val agentEngineBadge: StateFlow<Boolean> = currentAgentEngineBadge.asStateFlow()
+
+    fun setAgentEngineBadge(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) remove(KEY_AGENT_ENGINE_BADGE) else putBoolean(KEY_AGENT_ENGINE_BADGE, false)
+        }.apply()
+        currentAgentEngineBadge.value = enabled
+    }
+
+    private fun readAgentEngineBadge(): Boolean = try {
+        preferences.getBoolean(KEY_AGENT_ENGINE_BADGE, true)
+    } catch (_: ClassCastException) {
+        true
+    }
 
     init {
         ActiveStyle.value = currentStyle.value
@@ -177,6 +248,10 @@ class AppStyleStore(context: Context) {
         const val KEY_DENSITY = "layout-density"
         const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
+        const val KEY_NEEDS_YOU_AUTO_OPEN = "needs_you_auto_open"
+        const val KEY_RETURN_KEY_SENDS = "return_key_sends"
+        const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
+        const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
     }
 }
 

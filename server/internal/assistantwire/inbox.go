@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The inbox (docs/assistant/inbox.md) is the manager's: the items and their state (admission, triage, events, mutes, done,
@@ -94,8 +95,8 @@ const (
 
 // The manager asks the extension manager about the inbox's sources (AppInbox).
 const (
-	// InboxCollect: {round} → {}: collect now (a pull to refresh): the extension manager reads the sources and hands
-	// them over (MethodInboxCollected) before it answers.
+	// InboxCollect: InboxCollectRequest → {}: collect now (a pull to refresh), or replay only explicit Lark messages.
+	// The extension manager hands the result over (MethodInboxCollected) before it answers.
 	InboxCollect = "inbox.collect"
 	// InboxKick: {} → {}: a round soon (the triage got through a round with more to sort).
 	InboxKick = "inbox.kick"
@@ -104,6 +105,15 @@ const (
 	// InboxMessagePolicy: {} → {sender_identity: true}. Preflight before using a
 	// sender override, so an older extension manager cannot silently ignore it.
 	InboxMessagePolicy = "inbox.message_policy"
+	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
+	// of a chat's display name for outbound approval cards.
+	InboxChatTitle = "inbox.chat_title"
+	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
+	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
+	InboxOutboundPrepare = "inbox.outbound_prepare"
+	// InboxOutboundSend: InboxOutboundSendParams → InboxOutboundSendResult:
+	// dispatch an approved outbound send to a single explicitly chosen connector and option.
+	InboxOutboundSend = "inbox.outbound_send"
 	// InboxMailBody: InboxMailRef → InboxMailMessage: a mail read in full (peeked: it stays unread).
 	InboxMailBody = "inbox.mail_body"
 	// InboxMailFlags: InboxMailFlagsAsk → InboxMailFlags: which of a mailbox's mails are still there, read or not (a mail
@@ -127,6 +137,28 @@ const (
 	InboxGroupAppend = "inbox.group_append"
 )
 
+// InboxCollectRequest keeps an explicit Lark recovery separate from a full
+// refresh: a malformed or failed replay must never fall back to reading history.
+type InboxCollectRequest struct {
+	Round      string           `json:"round,omitempty"`
+	LarkReplay *InboxLarkReplay `json:"lark_replay,omitempty"`
+}
+
+// InboxReplayChatID identifies the source chat selected for recovery.
+type InboxReplayChatID string
+
+// InboxReplayMessageIDs holds the exact source messages selected for recovery.
+type InboxReplayMessageIDs []string
+
+// InboxLarkReplay selects source records, not client-supplied message bodies.
+// Search is bounded to one chat, one hour and ten exact message IDs.
+type InboxLarkReplay struct {
+	ChatID     InboxReplayChatID     `json:"chat_id"`
+	Start      string                `json:"start"`
+	End        string                `json:"end"`
+	MessageIDs InboxReplayMessageIDs `json:"message_ids"`
+}
+
 // TranslateLanguages are the languages translated into (BCP 47, as the apps' language detection names them; a
 // device's translation targets are among them), with their names for the model.
 var TranslateLanguages = map[string]string{
@@ -138,7 +170,76 @@ var TranslateLanguages = map[string]string{
 // lost, the bus dropping or the manager restarting): nothing was sent again. The extension manager keeps the send ids
 // (sent_messages) for good.
 type InboxSent struct {
-	Already bool `json:"already,omitempty"`
+	Already    bool   `json:"already,omitempty"`
+	MessageRef string `json:"message_ref,omitempty"`
+}
+
+// InboxChatTitleParams requests a connector's read-only display name for Target.
+type InboxChatTitleParams struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+// InboxChatTitleResult carries the resolved display name, or empty when unknown.
+type InboxChatTitleResult struct {
+	Title string `json:"title,omitempty"`
+}
+
+// InboxOutboundPrepareParams asks the extension manager to prepare outbound
+// sender options across enabled CapOutboundSend connectors before showing a
+// manual message_send approval card.
+type InboxOutboundPrepareParams struct {
+	Channel         string                          `json:"channel"`
+	Target          string                          `json:"target"`
+	Text            string                          `json:"text"`
+	Mentions        []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	DefaultIdentity connectorwire.OutboundIdentity  `json:"default_identity,omitempty"`
+}
+
+// InboxOutboundOption is one connector-qualified, sanitized sender option
+// returned by InboxOutboundPrepare.
+type InboxOutboundOption struct {
+	Key               proto.SenderKey                 `json:"key"`
+	Connector         string                          `json:"connector"`
+	OptionKey         string                          `json:"option_key"`
+	Label             string                          `json:"label"`
+	Detail            string                          `json:"detail,omitempty"`
+	Identity          connectorwire.OutboundIdentity  `json:"identity"`
+	ChatScope         connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
+	ResolvedTarget    string                          `json:"resolved_target,omitempty"`
+	ResolvedName      string                          `json:"resolved_name,omitempty"`
+	Disabled          bool                            `json:"disabled,omitempty"`
+	UnavailableReason string                          `json:"unavailable_reason,omitempty"`
+	Hint              string                          `json:"hint,omitempty"`
+}
+
+// InboxOutboundPrepareResult is the deterministically ordered list of sender
+// options aggregated across enabled CapOutboundSend connectors.
+type InboxOutboundPrepareResult struct {
+	Options []InboxOutboundOption `json:"options,omitempty"`
+}
+
+// InboxOutboundSendParams dispatches an owner-approved outbound message to a
+// single connector and sender option.
+type InboxOutboundSendParams struct {
+	Connector      string                          `json:"connector"`
+	OptionKey      string                          `json:"option_key"`
+	RequestKey     string                          `json:"request_key"`
+	Channel        string                          `json:"channel"`
+	Target         string                          `json:"target"`
+	ResolvedTarget string                          `json:"resolved_target,omitempty"`
+	Text           string                          `json:"text"`
+	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
+}
+
+// InboxOutboundSendResult carries the single-channel delivery outcome and
+// recall settlement metadata returned by the chosen connector.
+type InboxOutboundSendResult struct {
+	Outcome      connectorwire.OutboundOutcome `json:"outcome"`
+	MessageRef   string                        `json:"message_ref,omitempty"`
+	RecallAction string                        `json:"recall_action,omitempty"`
+	Target       map[string]string             `json:"target,omitempty"`
+	Reason       string                        `json:"reason,omitempty"`
 }
 
 // Error codes of the inbox on the bus.
@@ -202,6 +303,9 @@ const (
 // comes with the next round that goes, merged in (a thread, an event, a mail as last read; what left a source's window
 // meanwhile stays, within bounds).
 type InboxRound struct {
+	// Replay is an exact-message recovery, not a full source inventory or a
+	// request to sweep unrelated Inbox state and background work.
+	Replay bool `json:"replay,omitempty"`
 	// Epoch names the extension manager's run and Seq orders its rounds in it: one older than a round applied is not
 	// applied.
 	Epoch   string        `json:"epoch,omitempty"`

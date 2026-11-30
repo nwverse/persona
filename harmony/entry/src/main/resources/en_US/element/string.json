@@ -4893,6 +4893,18 @@
       "value": "Seen"
     },
     {
+      "name": "agent_group_error",
+      "value": "Errors"
+    },
+    {
+      "name": "agent_group_done",
+      "value": "Done"
+    },
+    {
+      "name": "phone_session_error",
+      "value": "Error"
+    },
+    {
       "name": "agent_group_more_idle",
       "value": "more idle"
     },
@@ -9491,6 +9503,1358 @@
     {
       "name": "kb_chat_knowledge_page",
       "value": "Knowledge Page"
+    },
+    {
+      "name": "todo_stage_plan",
+      "value": "Plan"
+    },
+    {
+      "name": "todo_stage_develop",
+      "value": "Develop"
+    },
+    {
+      "name": "todo_stage_review",
+      "value": "Review"
+    },
+    {
+      "name": "todo_stage_merge",
+      "value": "Merge"
+    },
+    {
+      "name": "todo_stage_deploy",
+      "value": "Deploy"
+    },
+    {
+      "name": "todo_stage_verify",
+      "value": "Verified"
+    },
+    {
+      "name": "todo_stage_done",
+      "value": "Done"
+    },
+    {
+      "name": "todo_stage_state_done",
+      "value": "done"
+    },
+    {
+      "name": "todo_stage_state_current",
+      "value": "current step"
+    },
+    {
+      "name": "todo_stage_state_ahead",
+      "value": "still ahead"
+    },
+    {
+      "name": "todo_stage_step_of",
+      "value": "step {current} of {total}"
+    },
+    {
+      "name": "todo_stage_step_summary",
+      "value": "Step {current} of {total} · {stage}"
+    },
+    {
+      "name": "todo_decisions_title",
+      "value": "Decisions"
+    },
+    {
+      "name": "todo_decisions_loading",
+      "value": "Loading decisions…"
+    },
+    {
+      "name": "todo_decisions_load_failed",
+      "value": "Couldn't load decisions."
+    },
+    {
+      "name": "todo_decisions_empty",
+      "value": "Decisions made on this to-do go here. Your answers to an agent's questions and finished task outcomes are recorded automatically; you can also add your own."
+    },
+    {
+      "name": "todo_decisions_show_all",
+      "value": "Show All {count} Decisions"
+    },
+    {
+      "name": "todo_decisions_show_first",
+      "value": "Show First {count}"
+    },
+    {
+      "name": "todo_decisions_full_history",
+      "value": "Full History ({count} Revised)"
+    },
+    {
+      "name": "todo_decisions_current_only",
+      "value": "Current Only"
+    },
+    {
+      "name": "todo_decision_chose",
+      "value": "Chose:"
+    },
+    {
+      "name": "todo_decision_reason_prefix",
+      "value": "Reason:"
+    },
+    {
+      "name": "todo_decision_revise",
+      "value": "Revise"
+    },
+    {
+      "name": "todo_decision_revised_badge",
+      "value": "Revised"
+    },
+    {
+      "name": "todo_decision_revises",
+      "value": "Revises “{choice}”"
+    },
+    {
+      "name": "todo_decision_revises_item",
+      "value": "Revises “{question} → {choice}”"
+    },
+    {
+      "name": "todo_decision_undo_revision",
+      "value": "Undo Revision"
+    },
+    {
+      "name": "todo_decision_record_title",
+      "value": "Record a Decision"
+    },
+    {
+      "name": "todo_decision_save",
+      "value": "Record"
+    },
+    {
+      "name": "todo_decision_revise_note",
+      "value": "The earlier choice “{choice}” stays struck through in history; only the new choice goes to agents."
+    },
+    {
+      "name": "todo_decision_question_label",
+      "value": "Question"
+    },
+    {
+      "name": "todo_decision_question_placeholder",
+      "value": "What needs deciding…"
+    },
+    {
+      "name": "todo_decision_choice_label",
+      "value": "Choice"
+    },
+    {
+      "name": "todo_decision_choice_placeholder",
+      "value": "What was decided…"
+    },
+    {
+      "name": "todo_decision_reason_label",
+      "value": "Reason (Optional)"
+    },
+    {
+      "name": "todo_decision_reason_placeholder",
+      "value": "Why, and what was ruled out…"
+    },
+    {
+      "name": "todo_decision_source_manual",
+      "value": "Added by hand"
+    },
+    {
+      "name": "todo_decision_source_outcome",
+      "value": "Recorded when the agent finished"
+    },
+    {
+      "name": "todo_decision_source_agent",
+      "value": "Noted by an agent while working"
+    },
+    {
+      "name": "todo_decision_source_thread",
+      "value": "Said in the Lark topic"
+    },
+    {
+      "name": "todo_decision_source_card",
+      "value": "Answered in an agent's question"
+    },
+    {
+      "name": "todo_decision_recorded_toast",
+      "value": "Decision recorded"
+    },
+    {
+      "name": "todo_decision_revised_toast",
+      "value": "Decision revised"
+    },
+    {
+      "name": "todo_decision_marked_revised",
+      "value": "Marked as revised"
+    },
+    {
+      "name": "todo_decision_revision_undone",
+      "value": "Revision undone"
+    },
+    {
+      "name": "expand_all",
+      "value": "Expand All"
+    },
+    {
+      "name": "collapse_all",
+      "value": "Collapse All"
+    },
+    {
+      "name": "saving",
+      "value": "Saving…"
+    },
+    {
+      "name": "token_usage_recent_hourly",
+      "value": "Recent Hourly Activity"
+    },
+    {
+      "name": "token_usage_by_machine_7d",
+      "value": "By Computer · Last 7 Days"
+    },
+    {
+      "name": "token_usage_by_agent_7d",
+      "value": "By Agent · Last 7 Days"
+    },
+    {
+      "name": "token_usage_by_agent",
+      "value": "By Agent"
+    },
+    {
+      "name": "token_usage_by_launcher",
+      "value": "By Launcher"
+    },
+    {
+      "name": "token_usage_by_place",
+      "value": "Folders and Worktrees"
+    },
+    {
+      "name": "token_usage_requests",
+      "value": "Requests"
+    },
+    {
+      "name": "token_usage_worktree",
+      "value": "Linked Worktree"
+    },
+    {
+      "name": "token_usage_removed_computer",
+      "value": "Removed Computer"
+    },
+    {
+      "name": "token_usage_not_split",
+      "value": "Not Split (Before the Update)"
+    },
+    {
+      "name": "token_usage_launcher_terminal",
+      "value": "Opened in a Terminal"
+    },
+    {
+      "name": "token_usage_project_by_hour",
+      "value": "By Hour"
+    },
+    {
+      "name": "token_usage_project_each_day",
+      "value": "Each Day"
+    },
+    {
+      "name": "next_suggestions_title",
+      "value": "Suggest the Next Message"
+    },
+    {
+      "name": "next_suggestions_note",
+      "value": "After a reply in an open chat, suggest what you might send next above the empty message box."
+    },
+    {
+      "name": "suggestion_use",
+      "value": "Use"
+    },
+    {
+      "name": "suggestion_fill_in",
+      "value": "Fill In"
+    },
+    {
+      "name": "suggestion_send_now",
+      "value": "Send Now"
+    },
+    {
+      "name": "suggestion_hint_safe",
+      "value": "Tap to fill input. Touch and hold to send right away."
+    },
+    {
+      "name": "suggestion_hint_risky",
+      "value": "Tap to fill input for review."
+    },
+    {
+      "name": "rule_suggestion_always",
+      "value": "Always"
+    },
+    {
+      "name": "rule_suggestion_not_now",
+      "value": "Not Now"
+    },
+    {
+      "name": "rule_suggestion_creates_task_trust",
+      "value": "Always adds this kind of task to Auto-Start Tasks so it starts without asking first."
+    },
+    {
+      "name": "rule_suggestion_creates_task_trust_scoped",
+      "value": "Always adds a rule to Auto-Start Tasks: tasks changing files in {directory} on {machine} start without asking first."
+    },
+    {
+      "name": "rule_suggestion_creates_standing",
+      "value": "Always creates a standing authorization for “{action}” in {directory} on {machine}."
+    },
+    {
+      "name": "rule_suggestion_creates_setting",
+      "value": "Always puts this suggestion away for 30 days without storing a rule."
+    },
+    {
+      "name": "rule_suggestion_made_task_trust",
+      "value": "Rule added: these tasks start without asking first."
+    },
+    {
+      "name": "rule_suggestion_made_standing",
+      "value": "Standing authorization added."
+    },
+    {
+      "name": "rule_suggestion_made_setting",
+      "value": "This suggestion stays quiet for {setting}."
+    },
+    {
+      "name": "rule_suggestion_made_none",
+      "value": "Done. Nothing was stored."
+    },
+    {
+      "name": "rule_suggestion_conflict",
+      "value": "Standing authorizations changed meanwhile. Try again."
+    },
+    {
+      "name": "rule_suggestion_failed",
+      "value": "Couldn't save your answer."
+    },
+    {
+      "name": "recording_bookmark",
+      "value": "Bookmark"
+    },
+    {
+      "name": "recording_transcript_review",
+      "value": "Review Transcript"
+    },
+    {
+      "name": "recording_transcript_find",
+      "value": "Find in transcript…"
+    },
+    {
+      "name": "recording_transcript_previous",
+      "value": "Previous match"
+    },
+    {
+      "name": "recording_transcript_next",
+      "value": "Next match"
+    },
+    {
+      "name": "recording_transcript_bookmarks",
+      "value": "Bookmarks"
+    },
+    {
+      "name": "recording_transcript_copy",
+      "value": "Copy Text"
+    },
+    {
+      "name": "recording_transcript_copied",
+      "value": "Transcript copied"
+    },
+    {
+      "name": "recording_transcript_no_matches",
+      "value": "No matches"
+    },
+    {
+      "name": "recording_transcript_matches",
+      "value": "matches"
+    },
+    {
+      "name": "recording_transcript_expired",
+      "value": "Speech has expired and only retained bookmarks remain."
+    },
+    {
+      "name": "recording_transcript_empty",
+      "value": "No retained transcript passages."
+    },
+    {
+      "name": "standing_auth_title",
+      "value": "Standing Authorizations"
+    },
+    {
+      "name": "standing_tab_standing",
+      "value": "Standing"
+    },
+    {
+      "name": "standing_tab_session",
+      "value": "Session Grants"
+    },
+    {
+      "name": "standing_action_merge",
+      "value": "Merge changes"
+    },
+    {
+      "name": "standing_action_push",
+      "value": "Push changes"
+    },
+    {
+      "name": "standing_action_deploy_test",
+      "value": "Deploy to a test environment"
+    },
+    {
+      "name": "standing_action_deploy_production",
+      "value": "Deploy to production"
+    },
+    {
+      "name": "standing_action_send",
+      "value": "Send messages"
+    },
+    {
+      "name": "standing_action_delete",
+      "value": "Delete data"
+    },
+    {
+      "name": "standing_action_spend",
+      "value": "Spend money"
+    },
+    {
+      "name": "standing_no_actions",
+      "value": "No actions recorded"
+    },
+    {
+      "name": "standing_condition_ci_green",
+      "value": "All checks pass"
+    },
+    {
+      "name": "standing_condition_no_conflicts",
+      "value": "No merge conflicts"
+    },
+    {
+      "name": "standing_only_when",
+      "value": "Only when"
+    },
+    {
+      "name": "standing_place_format",
+      "value": "In {folder} on {machine}"
+    },
+    {
+      "name": "standing_reversible_yes",
+      "value": "Reversible"
+    },
+    {
+      "name": "standing_reversible_no",
+      "value": "Irreversible"
+    },
+    {
+      "name": "standing_since",
+      "value": "Since {date}"
+    },
+    {
+      "name": "standing_source_chat",
+      "value": "A chat"
+    },
+    {
+      "name": "standing_source_suggested_rule",
+      "value": "Suggested rule: the same answer {count} times in 14 days, confirmed with Always."
+    },
+    {
+      "name": "standing_show_details",
+      "value": "Details"
+    },
+    {
+      "name": "standing_hide_details",
+      "value": "Hide Details"
+    },
+    {
+      "name": "standing_revoke",
+      "value": "Revoke"
+    },
+    {
+      "name": "standing_revoke_action",
+      "value": "Revoke Authorization"
+    },
+    {
+      "name": "standing_revoke_confirm_title",
+      "value": "Revoke this authorization?"
+    },
+    {
+      "name": "standing_revoke_confirm_message",
+      "value": "Persona will ask you again before it does this in {folder} on {machine}: {actions}. Work already done isn't affected. To grant it again, ask Persona in the main chat."
+    },
+    {
+      "name": "standing_revoked_toast",
+      "value": "Authorization revoked"
+    },
+    {
+      "name": "standing_revoke_failed_toast",
+      "value": "Couldn't revoke this authorization. It's still in effect. Check the connection and try again."
+    },
+    {
+      "name": "standing_empty_title",
+      "value": "None yet"
+    },
+    {
+      "name": "standing_empty_message",
+      "value": "Persona asks you before it merges, pushes, deploys, sends messages, deletes data or spends money. When you tell it in a chat to always go ahead somewhere, that go-ahead is listed here."
+    },
+    {
+      "name": "standing_forbidden_title",
+      "value": "Needs full access"
+    },
+    {
+      "name": "standing_forbidden_message",
+      "value": "Only a device with full access can see and revoke standing authorizations."
+    },
+    {
+      "name": "standing_failed_title",
+      "value": "Couldn't load standing authorizations"
+    },
+    {
+      "name": "standing_footer_note",
+      "value": "Persona does these without asking you first, until you revoke them."
+    },
+    {
+      "name": "standing_select_conversation",
+      "value": "Conversation"
+    },
+    {
+      "name": "phone_search_alias_standing_authorizations",
+      "value": "standing authorizations always allow grants permissions revoke"
+    },
+    {
+      "name": "always_grants_heading",
+      "value": "Always allowed in this conversation"
+    },
+    {
+      "name": "always_grants_empty",
+      "value": "No saved permissions."
+    },
+    {
+      "name": "always_grants_restart_needed",
+      "value": "The saved permission was revoked, but the running conversation could not be reset. Restart this conversation before relying on the revocation."
+    },
+    {
+      "name": "always_grants_scope_footer",
+      "value": "These saved permissions apply only to this conversation. Records store the tool name, but not detailed directory or command scope."
+    },
+    {
+      "name": "always_grant_unnamed",
+      "value": "Unnamed permission"
+    },
+    {
+      "name": "always_grant_revoke_title",
+      "value": "Revoke this permission?"
+    },
+    {
+      "name": "always_grant_revoke_message",
+      "value": "Revoking stops the current response to clear its permissions. Send another message to continue."
+    },
+    {
+      "name": "always_grant_revoked_toast",
+      "value": "Permission revoked"
+    },
+    {
+      "name": "assistant_full_search_title",
+      "value": "Search Chats & Agents"
+    },
+    {
+      "name": "assistant_search_scope_chats",
+      "value": "Chats"
+    },
+    {
+      "name": "archived_agents_empty_title",
+      "value": "No archived agents"
+    },
+    {
+      "name": "archived_agents_empty_message",
+      "value": "Archived agent sessions appear here until you restore them."
+    },
+    {
+      "name": "agent_auto_rename",
+      "value": "Auto Rename"
+    },
+    {
+      "name": "agent_renaming",
+      "value": "Renaming…"
+    },
+    {
+      "name": "assistant_session",
+      "value": "Assistant chats cannot be auto-renamed here"
+    },
+    {
+      "name": "phone_todo_section_delivered",
+      "value": "Delivered · awaiting review"
+    },
+    {
+      "name": "composer_queue_edit",
+      "value": "Take Back to Edit"
+    },
+    {
+      "name": "composer_queue_move_up",
+      "value": "Move Up"
+    },
+    {
+      "name": "composer_queue_move_down",
+      "value": "Move Down"
+    },
+    {
+      "name": "composer_queue_taken_back",
+      "value": "Moved back to the input box"
+    },
+    {
+      "name": "composer_queue_deleted",
+      "value": "Removed from the queue"
+    },
+    {
+      "name": "composer_queue_arrives_turn_end",
+      "value": "Arrives when this turn ends"
+    },
+    {
+      "name": "composer_queue_arrives_next",
+      "value": "Arrives with next message"
+    },
+    {
+      "name": "starred_messages",
+      "value": "Starred Messages"
+    },
+    {
+      "name": "star_message",
+      "value": "Star"
+    },
+    {
+      "name": "unstar_message",
+      "value": "Unstar"
+    },
+    {
+      "name": "starred_badge",
+      "value": "Starred"
+    },
+    {
+      "name": "starred_saved_toast",
+      "value": "Message starred"
+    },
+    {
+      "name": "starred_removed_toast",
+      "value": "Message unstarred"
+    },
+    {
+      "name": "starred_search_placeholder",
+      "value": "Search Starred Messages"
+    },
+    {
+      "name": "starred_empty_title",
+      "value": "No Starred Messages"
+    },
+    {
+      "name": "starred_empty_message",
+      "value": "Touch and hold a message to star it."
+    },
+    {
+      "name": "starred_unavailable_title",
+      "value": "Starred Messages Are Unavailable"
+    },
+    {
+      "name": "starred_unavailable_message",
+      "value": "Update the hub to use starred messages with this assistant."
+    },
+    {
+      "name": "starred_load_failed",
+      "value": "Couldn't Load Starred Messages"
+    },
+    {
+      "name": "starred_search_empty",
+      "value": "No matching starred messages"
+    },
+    {
+      "name": "starred_open_original",
+      "value": "Open Original"
+    },
+    {
+      "name": "starred_original_unavailable",
+      "value": "The original message is unavailable."
+    },
+    {
+      "name": "starred_original_check_failed",
+      "value": "Couldn't check the original message. Try again."
+    },
+    {
+      "name": "starred_omitted_chars",
+      "value": "{count} additional characters"
+    },
+    {
+      "name": "export_chat",
+      "value": "Export Chat"
+    },
+    {
+      "name": "export_include_timestamps",
+      "value": "Include Timestamps"
+    },
+    {
+      "name": "export_include_work_steps",
+      "value": "Include Work Steps"
+    },
+    {
+      "name": "export_preview_count",
+      "value": "{count} messages"
+    },
+    {
+      "name": "export_truncated_badge",
+      "value": "{count} truncated"
+    },
+    {
+      "name": "export_truncated_notice",
+      "value": "{omitted} characters truncated"
+    },
+    {
+      "name": "export_copy_markdown",
+      "value": "Copy Markdown"
+    },
+    {
+      "name": "export_save_share",
+      "value": "Save / Share"
+    },
+    {
+      "name": "export_copied_toast",
+      "value": "Markdown copied"
+    },
+    {
+      "name": "archived_chats",
+      "value": "Archived"
+    },
+    {
+      "name": "unarchive",
+      "value": "Unarchive"
+    },
+    {
+      "name": "unarchived_toast",
+      "value": "Unarchived"
+    },
+    {
+      "name": "archived_search_placeholder",
+      "value": "Search Archived Chats"
+    },
+    {
+      "name": "archived_empty_title",
+      "value": "No Archived Chats"
+    },
+    {
+      "name": "archived_empty_message",
+      "value": "Archived conversations will appear here. Tap one to open or unarchive it."
+    },
+    {
+      "name": "archived_search_empty",
+      "value": "No matching archived chats"
+    },
+    {
+      "name": "fork_continue_new_chat",
+      "value": "Continue in New Chat"
+    },
+    {
+      "name": "fork_chat_done_toast",
+      "value": "Opened branch in new chat"
+    },
+    {
+      "name": "undo",
+      "value": "Undo"
+    },
+    {
+      "name": "assistant",
+      "value": "Assistant"
+    },
+    {
+      "name": "spaces_title",
+      "value": "Spaces"
+    },
+    {
+      "name": "spaces_unsupported_title",
+      "value": "Spaces not available"
+    },
+    {
+      "name": "spaces_unsupported_message",
+      "value": "Update the Hub to organize conversations and notes into dedicated Spaces."
+    },
+    {
+      "name": "spaces_failed_title",
+      "value": "Couldn’t load Spaces"
+    },
+    {
+      "name": "spaces_empty_title",
+      "value": "No Spaces yet"
+    },
+    {
+      "name": "spaces_empty_message",
+      "value": "Create a Space to keep one part of your life—conversations, notes, and privacy settings—together."
+    },
+    {
+      "name": "spaces_conversations_title",
+      "value": "Conversations"
+    },
+    {
+      "name": "spaces_conversations_empty",
+      "value": "No conversations in this Space yet."
+    },
+    {
+      "name": "space_new_title",
+      "value": "New Space"
+    },
+    {
+      "name": "space_new_action",
+      "value": "New"
+    },
+    {
+      "name": "space_new_intro",
+      "value": "A Space keeps one part of your life together: its own conversations, its own SPACE.md notes, and its own memory."
+    },
+    {
+      "name": "space_new_name_label",
+      "value": "Name"
+    },
+    {
+      "name": "space_new_name_placeholder",
+      "value": "For example: Family, Money, Home"
+    },
+    {
+      "name": "space_new_about_label",
+      "value": "One line about it"
+    },
+    {
+      "name": "space_new_about_placeholder",
+      "value": "Optional"
+    },
+    {
+      "name": "space_new_icon_label",
+      "value": "Icon"
+    },
+    {
+      "name": "space_new_kind_label",
+      "value": "Type"
+    },
+    {
+      "name": "space_create_action",
+      "value": "Create"
+    },
+    {
+      "name": "space_creating",
+      "value": "Creating…"
+    },
+    {
+      "name": "space_create_name_taken",
+      "value": "Another Space already uses this name. Try another one."
+    },
+    {
+      "name": "space_about_title",
+      "value": "About this Space"
+    },
+    {
+      "name": "space_md_unavailable",
+      "value": "Can’t read SPACE.md right now. The assistant’s computer may be offline."
+    },
+    {
+      "name": "space_md_empty",
+      "value": "Nothing written yet."
+    },
+    {
+      "name": "space_md_state_prefix",
+      "value": "Where things stand: {state}"
+    },
+    {
+      "name": "space_md_editor_hint",
+      "value": "Tell the assistant what this Space is for and how to help here. Managed blocks kept by Persona stay read-only."
+    },
+    {
+      "name": "space_md_editor_placeholder",
+      "value": "For example: who is involved, what to keep track of, how you like answers."
+    },
+    {
+      "name": "space_md_managed_header",
+      "value": "Kept up to date by Persona"
+    },
+    {
+      "name": "space_md_managed_empty",
+      "value": "Nothing yet"
+    },
+    {
+      "name": "space_md_load_latest",
+      "value": "Load latest"
+    },
+    {
+      "name": "space_md_saved_toast",
+      "value": "SPACE.md saved"
+    },
+    {
+      "name": "space_md_error_stale",
+      "value": "This was changed somewhere else while you were editing. Load the latest version and try again."
+    },
+    {
+      "name": "space_md_error_managed",
+      "value": "The part Persona keeps up to date can’t be changed here. Edit only your own text."
+    },
+    {
+      "name": "space_md_error_missing",
+      "value": "This Space has no SPACE.md page to edit yet."
+    },
+    {
+      "name": "space_md_error_offline",
+      "value": "The assistant’s computer is offline or needs an update. Try again later."
+    },
+    {
+      "name": "space_md_error_other",
+      "value": "Couldn’t save SPACE.md."
+    },
+    {
+      "name": "space_categories_title",
+      "value": "Personal information here"
+    },
+    {
+      "name": "space_categories_none",
+      "value": "None chosen"
+    },
+    {
+      "name": "space_archive_action",
+      "value": "Archive Space"
+    },
+    {
+      "name": "space_archive_confirm_title",
+      "value": "Archive {name}?"
+    },
+    {
+      "name": "space_archive_confirm_message",
+      "value": "The Space leaves the list. Its conversations and files stay on the assistant’s computer."
+    },
+    {
+      "name": "space_archived_toast",
+      "value": "{name} archived"
+    },
+    {
+      "name": "space_category_health",
+      "value": "Health"
+    },
+    {
+      "name": "space_category_finance",
+      "value": "Money"
+    },
+    {
+      "name": "space_category_relationships",
+      "value": "Relationships"
+    },
+    {
+      "name": "space_category_emotion",
+      "value": "Feelings"
+    },
+    {
+      "name": "space_category_legal_id",
+      "value": "IDs & legal"
+    },
+    {
+      "name": "space_icon_layers",
+      "value": "Layers"
+    },
+    {
+      "name": "space_icon_book",
+      "value": "Book"
+    },
+    {
+      "name": "space_icon_wallet",
+      "value": "Wallet"
+    },
+    {
+      "name": "space_icon_home",
+      "value": "Home"
+    },
+    {
+      "name": "space_icon_leaf",
+      "value": "Leaf"
+    },
+    {
+      "name": "space_icon_car",
+      "value": "Car"
+    },
+    {
+      "name": "space_icon_calendar",
+      "value": "Calendar"
+    },
+    {
+      "name": "space_icon_star",
+      "value": "Star"
+    },
+    {
+      "name": "space_icon_flag",
+      "value": "Flag"
+    },
+    {
+      "name": "space_icon_users",
+      "value": "People"
+    },
+    {
+      "name": "space_icon_music",
+      "value": "Music"
+    },
+    {
+      "name": "space_icon_camera",
+      "value": "Camera"
+    },
+    {
+      "name": "space_icon_chart",
+      "value": "Chart"
+    },
+    {
+      "name": "space_icon_target",
+      "value": "Target"
+    },
+    {
+      "name": "space_icon_smile",
+      "value": "Smile"
+    },
+    {
+      "name": "space_icon_sun",
+      "value": "Sun"
+    },
+    {
+      "name": "directions_title",
+      "value": "Directions"
+    },
+    {
+      "name": "directions_unsupported_title",
+      "value": "Directions not available"
+    },
+    {
+      "name": "directions_unsupported_message",
+      "value": "Directions appear on the default assistant when the Hub supports the direction tree."
+    },
+    {
+      "name": "directions_failed_title",
+      "value": "Couldn’t load Directions"
+    },
+    {
+      "name": "directions_empty_title",
+      "value": "No Directions yet"
+    },
+    {
+      "name": "directions_empty_message",
+      "value": "Pin a conversation as a direction to supervise its tasks and filed sessions here."
+    },
+    {
+      "name": "directions_secretary",
+      "value": "Secretary"
+    },
+    {
+      "name": "directions_count_needs_you",
+      "value": "{count} need you"
+    },
+    {
+      "name": "directions_count_active",
+      "value": "{count} active"
+    },
+    {
+      "name": "directions_count_done",
+      "value": "{count} done"
+    },
+    {
+      "name": "directions_gone_title",
+      "value": "Not Available"
+    },
+    {
+      "name": "directions_gone_message",
+      "value": "This direction is no longer available."
+    },
+    {
+      "name": "directions_ended_banner",
+      "value": "This direction has ended. You can inspect its history, but nothing can be moved."
+    },
+    {
+      "name": "directions_in_progress_title",
+      "value": "In Progress"
+    },
+    {
+      "name": "directions_untitled_todo",
+      "value": "Untitled To-do"
+    },
+    {
+      "name": "directions_added_here_title",
+      "value": "Added Here"
+    },
+    {
+      "name": "directions_collapse_all",
+      "value": "Collapse All"
+    },
+    {
+      "name": "directions_expand_all",
+      "value": "Expand All"
+    },
+    {
+      "name": "directions_sessions_unavailable",
+      "value": "Couldn’t read filed sessions right now."
+    },
+    {
+      "name": "directions_filed_empty",
+      "value": "No sessions filed under this direction yet."
+    },
+    {
+      "name": "directions_show_first",
+      "value": "Show First {count}"
+    },
+    {
+      "name": "directions_show_all",
+      "value": "Show All {count}"
+    },
+    {
+      "name": "directions_added_by_you",
+      "value": "Added by you"
+    },
+    {
+      "name": "directions_added_by_leader",
+      "value": "Opened from this chat"
+    },
+    {
+      "name": "directions_standing_not_known",
+      "value": "Not known yet"
+    },
+    {
+      "name": "directions_standing_added",
+      "value": "Added earlier"
+    },
+    {
+      "name": "directions_standing_computer_removed",
+      "value": "Computer removed"
+    },
+    {
+      "name": "directions_task_review",
+      "value": "To verify"
+    },
+    {
+      "name": "directions_task_stuck",
+      "value": "Stuck"
+    },
+    {
+      "name": "directions_task_planned",
+      "value": "Not started"
+    },
+    {
+      "name": "push_intercepts_title",
+      "value": "Push Intercepts"
+    },
+    {
+      "name": "push_intercepts_unsupported_title",
+      "value": "Push Intercepts unavailable"
+    },
+    {
+      "name": "push_intercepts_unsupported_message",
+      "value": "Update the Hub to use Low-Distraction Mode and inspect held notifications."
+    },
+    {
+      "name": "push_ln_mode_title",
+      "value": "Low-Distraction Mode"
+    },
+    {
+      "name": "push_ln_mode_subtitle",
+      "value": "Hold quiet updates and duplicate pushes for your briefing."
+    },
+    {
+      "name": "push_ln_mode_off_note",
+      "value": "Low-Distraction Mode is off. Notifications are delivered normally without holding."
+    },
+    {
+      "name": "push_intercepts_failed",
+      "value": "Couldn’t load held pushes. Check the connection and retry."
+    },
+    {
+      "name": "push_intercepts_empty",
+      "value": "No pushes were held today."
+    },
+    {
+      "name": "push_intercepts_no_summary",
+      "value": "No summary"
+    },
+    {
+      "name": "push_intercepts_p1_header",
+      "value": "P1 · Needs Your Review"
+    },
+    {
+      "name": "push_intercepts_p2_header",
+      "value": "P2 · Quiet"
+    },
+    {
+      "name": "push_intercept_reason_dedup",
+      "value": "A related push already alerted in the last 12 hours"
+    },
+    {
+      "name": "push_intercept_reason_silent",
+      "value": "Kept silent"
+    },
+    {
+      "name": "push_intercept_reason_briefing",
+      "value": "Held for the briefing"
+    },
+    {
+      "name": "owner_approval_title",
+      "value": "Exact Approval Replies"
+    },
+    {
+      "name": "owner_approval_unsupported_title",
+      "value": "Approval settings unavailable"
+    },
+    {
+      "name": "owner_approval_unsupported_message",
+      "value": "Update the Hub to configure exact-reply approvals and action card persistence."
+    },
+    {
+      "name": "owner_approval_reply_toggle",
+      "value": "Approve a Batch with an Exact Reply"
+    },
+    {
+      "name": "owner_approval_persistent_toggle",
+      "value": "Keep Unanswered Proposals Until Answered"
+    },
+    {
+      "name": "owner_approval_toggle_footer",
+      "value": "Off by default. An exact reply approves only the displayed original text, recipients, and actions once. Never creates an Always rule."
+    },
+    {
+      "name": "owner_approval_phrases_header",
+      "value": "Approval Phrases"
+    },
+    {
+      "name": "owner_approval_phrases_placeholder",
+      "value": "One exact phrase per line"
+    },
+    {
+      "name": "owner_approval_phrases_footer",
+      "value": "One trimmed phrase per line (up to 8 unique phrases, 1–32 chars each). An empty list disables reply approval."
+    },
+    {
+      "name": "owner_approval_save_phrases",
+      "value": "Save Phrases"
+    },
+    {
+      "name": "owner_approval_saved_toast",
+      "value": "Approval phrases saved"
+    },
+    {
+      "name": "owner_approval_error_too_many",
+      "value": "At most 8 approval phrases are allowed."
+    },
+    {
+      "name": "owner_approval_error_length",
+      "value": "Each phrase must be 1–32 non-empty characters."
+    },
+    {
+      "name": "owner_approval_error_duplicate",
+      "value": "Approval phrases must be unique."
+    },
+    {
+      "name": "owner_approval_not_confirmed",
+      "value": "The Hub did not confirm this approval setting."
+    },
+    {
+      "name": "owner_approval_phrases_not_confirmed",
+      "value": "The Hub did not confirm these approval phrases."
+    },
+    {
+      "name": "phone_search_alias_push_intercepts",
+      "value": "push intercepts ln-mode quiet notifications low distraction 推送拦截 低打扰 通知"
+    },
+    {
+      "name": "phone_search_alias_owner_approval",
+      "value": "owner approval exact reply phrases persistent action cards 精确回复 审批短语 确认"
+    },
+    {
+      "name": "storage_map_title",
+      "value": "Disk Storage Map"
+    },
+    {
+      "name": "storage_map_rescan",
+      "value": "Rescan"
+    },
+    {
+      "name": "storage_map_root",
+      "value": "Computer"
+    },
+    {
+      "name": "storage_map_no_machine",
+      "value": "No computer available to inspect storage."
+    },
+    {
+      "name": "storage_map_scanning",
+      "value": "Scanning folders on this computer…"
+    },
+    {
+      "name": "storage_map_volume_used",
+      "value": "{used} used of {total}"
+    },
+    {
+      "name": "storage_map_volume_free",
+      "value": "{free} free"
+    },
+    {
+      "name": "storage_map_empty_folder",
+      "value": "No subfolders or itemized entries here."
+    },
+    {
+      "name": "storage_map_box_apps",
+      "value": "Apps"
+    },
+    {
+      "name": "storage_map_box_personal",
+      "value": "Personal Files"
+    },
+    {
+      "name": "storage_map_box_appdata",
+      "value": "App Data"
+    },
+    {
+      "name": "storage_map_box_system",
+      "value": "System"
+    },
+    {
+      "name": "storage_map_box_free",
+      "value": "Free Space"
+    },
+    {
+      "name": "storage_map_box_other",
+      "value": "Other"
+    },
+    {
+      "name": "storage_map_box_unmeasured",
+      "value": "Not Itemized"
+    },
+    {
+      "name": "storage_map_box_bundle",
+      "value": "App Itself"
+    },
+    {
+      "name": "storage_map_box_cache",
+      "value": "Cache"
+    },
+    {
+      "name": "storage_map_box_data",
+      "value": "Data"
+    },
+    {
+      "name": "storage_map_cat_cache",
+      "value": "Caches"
+    },
+    {
+      "name": "storage_map_error_node_outdated",
+      "value": "Update Persona on this computer to view its disk storage map."
+    },
+    {
+      "name": "storage_map_error_offline",
+      "value": "This computer is offline. Reconnect it to inspect disk storage."
+    },
+    {
+      "name": "storage_map_error_read_only",
+      "value": "Only a fully trusted device can inspect this computer’s disk storage."
+    },
+    {
+      "name": "storage_map_error_unsupported",
+      "value": "Update the Hub to inspect machine disk storage."
+    },
+    {
+      "name": "storage_map_error_deadline",
+      "value": "The computer didn’t answer in time. Try again."
+    },
+    {
+      "name": "storage_map_error_failed",
+      "value": "Couldn’t load disk storage usage."
+    },
+    {
+      "name": "connector_status_starting",
+      "value": "Starting"
     }
   ]
 }

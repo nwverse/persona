@@ -113,6 +113,33 @@ func (d *DB) TaskPlansQueued(ctx context.Context, since time.Time) ([]TaskPlanRo
 	return scanTaskPlans(rows)
 }
 
+// TaskPlansQueuedForTodo reads the started plans with a queue for this exact execution binding.
+func (d *DB) TaskPlansQueuedForTodo(ctx context.Context, todoID string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE state = 'started' AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && exists(@.queue))',
+			jsonb_build_object('id', $1::text))`, todoID)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+// TaskPlansWithOpenWriteScopes reads started plans that declare a scope for an open to-do.
+func (d *DB) TaskPlansWithOpenWriteScopes(ctx context.Context) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans p
+		WHERE p.state = 'started' AND EXISTS (
+			SELECT 1 FROM jsonb_array_elements(
+				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
+			) task
+			JOIN todos t ON t.id = task->>'todo_id'
+			WHERE t.done_at IS NULL AND jsonb_typeof(task->'write_scope') = 'object'
+		)`)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 func scanTaskPlans(rows pgx.Rows) ([]TaskPlanRow, error) {
 	defer rows.Close()
 	var out []TaskPlanRow
@@ -171,9 +198,11 @@ const compareTaskQueueSQL = `UPDATE task_plans SET tasks = jsonb_set(tasks, ARRA
 	CASE WHEN $7::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('placement',$7::jsonb) END), updated_at = $6
 	WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $3 AND tasks->$2::integer->'queue' = $4::jsonb`
 
-// CompareTaskQueue changes one authorized start's queue only if it is still the entry the dispatcher read.
-func (d *DB) CompareTaskQueue(ctx context.Context, id string, index int, todoID string, before, after, placement json.RawMessage, at time.Time) (bool, error) {
-	tag, err := d.pool.Exec(ctx, compareTaskQueueSQL, id, index, todoID, []byte(before), []byte(after), at, []byte(placement))
+// CompareTaskQueue changes a queued start only if both its queue and run still match.
+func (d *DB) CompareTaskQueue(ctx context.Context, id string, index int, todoID string, before, after, placement json.RawMessage, run *TodoRun, at time.Time) (bool, error) {
+	observed, _ := json.Marshal(run)
+	tag, err := d.pool.Exec(ctx, compareTaskQueueSQL+` AND COALESCE(tasks->$2::integer->'todo_run', 'null'::jsonb) = $8::jsonb`,
+		id, index, todoID, []byte(before), []byte(after), at, []byte(placement), observed)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -227,11 +256,6 @@ func (d *DB) AppendDraftFeed(ctx context.Context, f FeedRow) (bool, error) {
 }
 
 func (d *DB) appendDraftFeed(ctx context.Context, f FeedRow, deduplicate bool) (bool, error) {
-	body := []byte(f.Body)
-	if len(body) == 0 {
-		body = []byte("{}")
-	}
-	// sent_at mirrors body.sent_at (0390) so that Feed finds the sent cards by index.
 	inserted := false
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := lockFeedRef(ctx, tx, f.Kind, f.Ref); err != nil {
@@ -244,25 +268,37 @@ func (d *DB) appendDraftFeed(ctx context.Context, f FeedRow, deduplicate bool) (
 				AND body->>'todo_id' = $2::jsonb->>'todo_id'
 				AND COALESCE(body->>'message_version', '') = COALESCE($2::jsonb->>'message_version', '')
 				AND (COALESCE($2::jsonb->>'progress_version', '') = ''
-					OR body->>'progress_version' = $2::jsonb->>'progress_version'))`, f.Ref, body).Scan(&ignored); err != nil {
+					OR body->>'progress_version' = $2::jsonb->>'progress_version'))`, f.Ref, feedBody(f)).Scan(&ignored); err != nil {
 				return err
 			}
 			if ignored {
 				return nil
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
-			VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz)`,
-			f.ID, f.Conversation, f.At, f.Kind, f.Ref, body)
+		err := insertFeed(ctx, tx, f)
 		inserted = err == nil
 		return err
 	})
 	return inserted && err == nil, err
 }
 
+func feedBody(f FeedRow) []byte {
+	if len(f.Body) == 0 {
+		return []byte("{}")
+	}
+	return f.Body
+}
+
+func insertFeed(ctx context.Context, tx pgx.Tx, f FeedRow) error {
+	// sent_at mirrors body.sent_at (0390) so that Feed finds the sent cards by index.
+	_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
+		VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz)`,
+		f.ID, f.Conversation, f.At, f.Kind, f.Ref, feedBody(f))
+	return err
+}
+
 // Feed lists a conversation's items after since (zero: from the start), oldest first, at most limit, and the
-// message cards put in before since but sent after it (their body changed, not their time). Each half reads its own
-// index (assistant_feed_conversation, assistant_feed_sent): one OR over both read every row of the conversation.
+// older message, plan, and machine handoff cards that changed after since, at their original positions.
 func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, limit int) ([]FeedRow, error) {
 	q := `SELECT id, conversation, at, kind, ref, body FROM assistant_feed
 		WHERE conversation = $1 AND at > $2 ORDER BY at, id LIMIT $3`
@@ -276,6 +312,13 @@ func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, lim
 		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
 			WHERE conversation = $1 AND kind = 'message' AND updated_at > $2 AND at <= $2
 			AND (sent_at IS NULL OR sent_at <= $2))
+		UNION ALL
+		(SELECT f.id, f.conversation, f.at, f.kind, f.ref, f.body FROM task_plans p
+			JOIN assistant_feed f ON f.ref = p.id AND f.conversation = p.conversation
+			WHERE p.conversation = $1 AND f.kind = 'plan' AND f.at <= $2 AND p.updated_at > $2)
+		UNION ALL
+		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+			WHERE conversation = $1 AND kind = 'machine_handoff' AND updated_at > $2 AND at <= $2)
 		ORDER BY at, id LIMIT $3`
 	}
 	rows, err := d.pool.Query(ctx, q, conversation, since, limit)

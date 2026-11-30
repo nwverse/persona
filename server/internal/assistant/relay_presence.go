@@ -144,7 +144,8 @@ func (msg relayMsg) queuedSince() time.Time {
 // While the conversation is on the owner's round (ownerTurns, #6394) every queued message waits whatever its rank,
 // even one that waits on a decision: the owner's own message always goes before the queue. The gate releases when a
 // session list shows the round ended (ownerRoundsSeen), or on its safety limits if the list never shows the round
-// working or never shows it stop.
+// working or never shows it stop. Once the owner's round ends, queued extension events (extensionEventTool) do not
+// wait out the post-turn ownerPresentFor window, matching direct delivery when the conversation is idle (#18288).
 func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Duration {
 	if wait := msg.Due.Sub(now); !msg.Due.IsZero() && wait > 0 {
 		return wait // past the relay rate: it waits for the window (#10400)
@@ -163,6 +164,9 @@ func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Dura
 		// The safety limit is authoritative: an expired gate releases at once and does not fall back onto the
 		// presence window, or the queue could wait longer than the cap.
 		delete(b.ownerTurns, to)
+		return 0
+	}
+	if msg.Tool == extensionEventTool {
 		return 0
 	}
 	spoke, ok := b.st.Spoke[to]
@@ -184,21 +188,72 @@ func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Dura
 	return max(until.Sub(now), 0)
 }
 
+// recordMsgFailedLocked records when msg in conversation to failed with a retryable error (b.mu held).
+func (b *relayBook) recordMsgFailedLocked(to string, msg relayMsg, at time.Time) {
+	if b.msgFailedAt == nil {
+		b.msgFailedAt = map[string]map[string]time.Time{}
+	}
+	per := b.msgFailedAt[to]
+	if per == nil {
+		per = map[string]time.Time{}
+		b.msgFailedAt[to] = per
+	}
+	per[relayMsgID(to, msg)] = at
+}
+
+// clearMsgFailedLocked removes msgID's per-message failure backoff from conversation to (b.mu held).
+func (b *relayBook) clearMsgFailedLocked(to, msgID string) {
+	if per := b.msgFailedAt[to]; per != nil {
+		delete(per, msgID)
+		if len(per) == 0 {
+			delete(b.msgFailedAt, to)
+		}
+	}
+}
+
+// msgBackoffLocked returns how long msg in conversation to still waits under relayRetryGap before it may be retried
+// (0: eligible now). For the last-failed message (b.stuck), b.failedAt takes precedence when set so clearing or
+// adjusting failedAt stays authoritative; other previously failed messages honor their own msgFailedAt timestamp so
+// multi-message queues cannot ping-pong past relayRetryGap (#17592). b.mu is held.
+func (b *relayBook) msgBackoffLocked(to string, msg relayMsg, now time.Time) time.Duration {
+	if relayRetryGap <= 0 {
+		return 0
+	}
+	if last, stuck := b.stuck[to]; stuck && msg == last {
+		if at, ok := b.failedAt[to]; ok && !at.IsZero() {
+			if gap := relayRetryGap - now.Sub(at); gap > 0 {
+				return gap
+			}
+			return 0
+		}
+	}
+	if at, ok := b.msgFailedAt[to][relayMsgID(to, msg)]; ok && !at.IsZero() {
+		if gap := relayRetryGap - now.Sub(at); gap > 0 {
+			return gap
+		}
+	}
+	return 0
+}
+
 // pickLocked is the index of the message of conversation to's queue that goes in next: the best rank among those not
 // held for the owner, the one that queued first within it (lead: to is a direction's lead, rankIn). The message that
 // could not go in last time (b.stuck: its agent's computer unreachable, a delivery that failed) is passed over while
-// another may go, so it holds up nothing but itself. None may go (-1): wait is how long until the first may. b.mu is
-// held.
+// another may go, so it holds up nothing but itself. Messages still inside their relayRetryGap backoff are held so
+// multi-message queues do not alternate past the gap (#17592); a withdrawn one is not, since it is never sent again.
+// None may go (-1): wait is how long until the first may.
+// b.mu is held.
 func (b *relayBook) pickLocked(to string, lead bool, now time.Time) (i int, wait time.Duration) {
 	i = -1
 	stuck := -1
 	q := b.st.Queue[to]
 	for j, m := range q {
-		lookAfter := m.LookAfter.Sub(now)
+		lookAfter, backoff := m.LookAfter.Sub(now), b.msgBackoffLocked(to, m, now)
 		if m.Withdrawn {
-			lookAfter = 0 // no retry is sent: only check whether the original in-flight text landed
+			// No retry is sent: only check whether the original in-flight text landed. Neither its retry time nor its
+			// failure backoff holds it.
+			lookAfter, backoff = 0, 0
 		}
-		if h := max(b.holdLocked(to, m, now), lookAfter); h > 0 {
+		if h := max(b.holdLocked(to, m, now), lookAfter, backoff); h > 0 {
 			if wait == 0 || h < wait {
 				wait = h
 			}
@@ -476,7 +531,7 @@ func (s *Service) drainHeldRelays(ctx context.Context, now time.Time) {
 		}
 	}
 	if pruned {
-		s.saveRelayLocked()
+		s.saveRelayBestEffortLocked()
 	}
 	b.mu.Unlock()
 	if pruned {

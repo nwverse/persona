@@ -25,6 +25,7 @@
   "new_version": "有新版本 {version}",
   "saved_restart": "已保存，扩展将重新启动。",
   "not_saved": "保存失败：{error}",
+  "config_conflict_review": "这些设置已在别处更改。请查看当前设置后重新保存。你编辑的内容已保留。",
   "auto_upgrade_on": "已开启自动升级",
   "auto_upgrade_off": "已关闭自动升级",
   "auto_upgrade_on_failed": "未能开启自动升级：{error}",
@@ -37,6 +38,7 @@
   "contribution_off": "已关闭",
   "change_failed": "修改失败：{error}",
   "unsaved": "有未保存的更改",
+  "fields_to_save_other": "还有 {count} 项待保存",
   "reload": "重新加载",
   "loading": "正在加载…",
   "unavailable": "暂不可用",
@@ -173,5 +175,7 @@
   "entry_rebind_hint": "保存更改后的地址会清除该条目的密钥。",
   "entry_remove_title": "移除「{entry}」？",
   "entry_remove_body": "保存时将删除此条目及其已保存的密钥。",
-  "entry_remove_confirm": "移除条目"
+  "entry_remove_confirm": "移除条目",
+  "setup_guide_button": "配置指引",
+  "setup_guide_open_link": "打开链接"
 }

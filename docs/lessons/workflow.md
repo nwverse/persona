@@ -6,6 +6,11 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   hooks return `setMode` directly with a recorded `plan_then` fallback. Preserve authenticated actor metadata outside
   client bodies, and distinguish a returned hook decision from runtime confirmation.
 
+- A clean ready task workspace can still hold a stopped launch receipt. Continuation recovery must release that
+  exact receipt through the Node before replacing the manager's workspace head; checkout drift is not required.
+  Preserve the old directory and choose a separate directory and generated branch for the replacement. A changed
+  branch alone does not avoid a collision with a to-do's stable directory name (#18771).
+
 - Disposable Postgres containers need `docker rm -fv`, not only `docker rm -f` (#8832): the image creates an anonymous
   data volume even without a mount argument. Remove only the current fixture's container; never prune historical
   volumes or change persistent database cleanup to repair a test fixture leak.
@@ -18,6 +23,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   processes in one clone: a watcher preparing a review worktree and `scripts/hooks/merge-pr.sh` read `FETCH_HEAD` after
   fetching, so whichever fetch runs second wins and the other reports a moved base or head for an unchanged PR
   (#16759). Fetch into a per-PR ref (`+pull/<n>/head:<ref>`) and compare that ref.
+
+- A pack writer can outlive a failed Git fetch even after closing its output pipes (#18269). It may still hold an
+  inherited workspace lock after its parent exits. Confirm the inherited descriptors have closed before
+  reaping temporary receive files. On restart, acquiring the workspace lock gives the same evidence.
 
 - Privacy hooks must resolve the tracked default branch, not assume `origin/master` (#733). A new remote branch has an all-zero old SHA, so falling back to that SHA and skipping an unavailable range silently lets its first push through. Test real first pushes to an isolated bare repository, retain existing-ref and deletion controls, and refuse a new branch when no scan base is available.
 

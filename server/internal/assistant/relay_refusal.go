@@ -38,7 +38,7 @@ const (
 	// relayFailedSetup: the owner must fix the setup first (relaySetupCodes). Queued until it goes in; conversation_send
 	// returns it.
 	relayFailedSetup
-	// relayFailedGone: the conversation is gone. Dropped; conversation_send returns it.
+	// relayFailedGone: the conversation is gone (or the runtime reports not_found). Dropped; conversation_send returns it.
 	relayFailedGone
 	// relayFailedLocal: the manager's own refusal, with no code (a pick, model or connection that is gone or cannot be
 	// read). Queued, as before; conversation_send returns it.
@@ -55,7 +55,7 @@ const (
 // (runtime_away, handover); its node is restarting (node_restarting); or the call ran out of time with the node on it
 // (deadline). Read from the node's and the manager's devices layer's refusals on assistant.send, not observed: a code
 // missing here and in relaySetupCodes reads as refused for good.
-var relayBusyCodes = []string{"busy", "adapter_busy", "compacting", "runtime_away", "assistant_control_failed",
+var relayBusyCodes = []string{assistantwire.CodeConversationBusy, "adapter_busy", assistantwire.CodeConversationCompacting, "runtime_away", "assistant_control_failed",
 	"adapter_timeout", "adapter_unavailable", "adapter_revision_mismatch", "handover", "node_restarting", devicewire.CodeDeadline}
 
 // relaySetupCodes are the refusals the owner ends by fixing the setup, after which the message goes in: Claude Code or
@@ -91,6 +91,8 @@ func relayFailureOf(err error) relayFailure {
 	switch {
 	case !coded:
 		return relayFailedLocal
+	case code == "not_found":
+		return relayFailedGone
 	case code == "" || code == "internal" || code == CodeMachineOffline || code == CodeNodeClosed:
 		return relayFailedNotNow
 	case slices.Contains(relayBusyCodes, code):
@@ -182,6 +184,7 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 	push := func(ctx context.Context) { s.reportRelayRefused(ctx, machine, to, msg.Tool, code) }
 	switch {
 	case msg.standalonePermission():
+		s.workEvent(machine, to, "ask_internal_delivery_failed", map[string]any{"id": msg.Card, "to": to, "code": code})
 		what = "the card can return to the app when its hold ends"
 		return false, nil
 	case msg.Tool == superviseTool:

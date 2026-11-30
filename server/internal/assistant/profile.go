@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -31,6 +32,8 @@ import (
 
 // settingsKey is the setting the assistant keeps them in (the hub wrote the same JSON until 2026-11-04).
 const settingsKey = "assistant"
+
+var errAssistantSettingsUnread = errors.New("the assistant's settings could not be read")
 
 // assistantRel is this manager's assistant directory on a machine, relative to its home (node assistant.prepare):
 // assistant for the built-in manager, assistant-<id> for another (identity.AssistantDirName), in the state directory. It
@@ -95,6 +98,12 @@ type Settings struct {
 	TaskWorkspacePreference string `json:"task_workspace_preference,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
+	// OrchestrationPolicy controls how strictly Persona prescribes task workflows
+	// in prompts and non-safety review/plan ceremony checks.
+	// Empty / "guided" (default) keeps current step-by-step SOPs and checks.
+	// "model_led" keeps all safety, ownership and anti-runaway guardrails while
+	// delegating workflow tactics to the assistant model and surfacing backlog hints.
+	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
 	// RecordingDays is the old single retention of recordings (#3235): read as RecordingAudioDays while that is unset,
 	// and a write of it sets RecordingAudioDays (#16412).
 	RecordingDays *int `json:"recording_days,omitempty"`
@@ -131,9 +140,13 @@ type Settings struct {
 	// ConversationTagFilters is the user's exact filter-entry order above the conversation list (#12018). Nil keeps
 	// the automatic all-in-use-tag row; a non-nil empty list is a deliberately customized empty row.
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
-	WorkGuide              *bool    `json:"work_guide,omitempty"`
+	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
+	WorkGuide *bool `json:"work_guide,omitempty"`
 	// TodosV2 enables the unified experimental New To-dos & Tasks experience (#14538, #14584). nil is off (the default).
 	TodosV2 *bool `json:"todos_v2,omitempty"`
+	// RestartAutoResume resumes only supervised sessions proven interrupted by a manager or node restart.
+	// nil is off (the default). It is independent of todos_v2; when both are on this stricter path is used.
+	RestartAutoResume *bool `json:"restart_auto_resume,omitempty"`
 	// TodosV2AutoSeen controls whether autonomously completed to-dos auto-clear unseen badges under todos_v2=true (#16098):
 	// "off", "subtasks" (part_of children only), or "all_autonomous" (default when empty).
 	TodosV2AutoSeen string `json:"todos_v2_auto_seen,omitempty"`
@@ -152,8 +165,18 @@ type Settings struct {
 	// TodosV2DigestWindowMinutes is an optional burst-coalescing window in minutes under todos_v2=true (#16433):
 	// 0 (default, disabled), 30, 60, or 120.
 	TodosV2DigestWindowMinutes *int `json:"todos_v2_digest_window_minutes,omitempty"`
-	// IntegrationsV2 enables the unified experimental Integrations & Extensions experience (#14802, #14805). nil is off (the default).
+	// IntegrationsV2 enables unified Integrations & Extensions (#14802). An unset preference defaults to on.
+	// An explicit false opts out.
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
+	// AgentsHighlights enables the experimental Agents Highlights tab (#18803). nil is off (the default).
+	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
+	// TimelineHighlights enables experimental important-turn markers on the chat timeline (#18813). nil is off (the default).
+	TimelineHighlights *bool `json:"timeline_highlights,omitempty"`
+	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
+	// standing channel carries when the extension states no budget, and the most it may state above 8192
+	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
+	// 8192 (8 KB) or 16384 (16 KB). Read on every assembly, so a change applies from the next message.
+	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
 	// MeetingAttendanceDefault: the role a meeting recording pre-selects on the phone (off, listener, participant;
@@ -167,7 +190,10 @@ type Settings struct {
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
 	// built-in contribution (or a choice stored before pins were kept).
-	MeetingTranscriptionInstall *string `json:"meeting_transcription_install,omitempty"`
+	MeetingTranscriptionInstall     *string `json:"meeting_transcription_install,omitempty"`
+	DictationTranscriptionMode      *string `json:"dictation_transcription_mode,omitempty"`
+	DictationTranscriptionExtension *string `json:"dictation_transcription_extension,omitempty"`
+	DictationTranscriptionInstall   *string `json:"dictation_transcription_install,omitempty"`
 	// DeliveryGate: three-tier closeout gate for PR/Issue tasks (off, merged, live; delivery.go). nil falls back to
 	// DoneNeedsDelivery (true -> live, explicit false -> off) and otherwise defaults to merged.
 	DeliveryGate *string `json:"delivery_gate,omitempty"`
@@ -180,6 +206,9 @@ type Settings struct {
 	// TaskLessons: a supervised task accepted after friction teaches its project's next Agents what it learned
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
+	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
+	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
+	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
 	// CloseEndedTerminals: when an Agent's session ends (its task is done or cancelled, it quit by itself or was told
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
@@ -278,6 +307,8 @@ type Settings struct {
 	// AutoSupervisionMessages. The task ledger, the owner's own questions and acceptance, permission cards and approval
 	// answers do not depend on it.
 	AutoSupervisionMode string `json:"auto_supervision_mode,omitempty"`
+	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
+	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
@@ -383,7 +414,7 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	b.mu.Unlock()
 	v, ok := s.savedSettings(ctx)
 	if !ok {
-		return Settings{}, errors.New("the assistant's settings could not be read")
+		return Settings{}, errAssistantSettingsUnread
 	}
 	if check != nil {
 		if err := check(v); err != nil {
@@ -433,11 +464,39 @@ var (
 	todosV2PendingReviewSLAOptions = []int{0, 12, 24, 48}
 	todosV2CanWaitSLAOptions       = []int{0, 24, 48, 72}
 	todosV2DigestWindowOptions     = []int{0, 30, 60, 120}
+	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default), 8 KB
+	// and 16 KB.
+	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, memoryExtensionStandingCeiling}
 )
 
-func (v Settings) workGuideOn() bool      { return v.WorkGuide != nil && *v.WorkGuide }
-func (v Settings) todosV2On() bool        { return v.TodosV2 != nil && *v.TodosV2 }
-func (v Settings) integrationsV2On() bool { return v.IntegrationsV2 != nil && *v.IntegrationsV2 }
+// memoryExtensionStandingBytes is the owner's choice of the memory extension's standing budget (Settings.
+// MemoryExtensionStandingBytes); an unset or unknown value is memoryExtensionStandingDefault.
+func (v Settings) memoryExtensionStandingBytes() int {
+	if v.MemoryExtensionStandingBytes != nil && slices.Contains(memoryExtensionStandingOptions, *v.MemoryExtensionStandingBytes) {
+		return *v.MemoryExtensionStandingBytes
+	}
+	return memoryExtensionStandingDefault
+}
+
+// memoryExtensionStandingBytes is the owner's choice as saved now (settingsLastGood: a failed read keeps the last one
+// read), for each assembly of a standing channel.
+func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
+	v, _ := s.settingsLastGood(ctx)
+	return v.memoryExtensionStandingBytes()
+}
+
+func (v Settings) workGuideOn() bool { return v.WorkGuide == nil || *v.WorkGuide }
+func (v Settings) todosV2On() bool   { return v.TodosV2 != nil && *v.TodosV2 }
+func (v Settings) restartAutoResumeOn() bool {
+	return v.RestartAutoResume != nil && *v.RestartAutoResume
+}
+func (v Settings) integrationsV2On() bool { return v.IntegrationsV2 == nil || *v.IntegrationsV2 }
+func (v Settings) agentsHighlightsOn() bool {
+	return v.AgentsHighlights != nil && *v.AgentsHighlights
+}
+func (v Settings) timelineHighlightsOn() bool {
+	return v.TimelineHighlights != nil && *v.TimelineHighlights
+}
 
 func (v Settings) todosV2AutoSeenMode() string {
 	if slices.Contains(todosV2AutoSeenModes, v.TodosV2AutoSeen) {
@@ -482,11 +541,14 @@ func (v Settings) todosV2DigestWindowMinutes() int {
 	return todosV2DefaultDigestWindowMinutes
 }
 
-// integrationsV2On reports whether assistant.integrations_v2 is enabled (off by default).
-// Uses settingsLastGood so hot receive/routing paths never trigger a hub hello RPC.
-func (s *Service) integrationsV2On(ctx context.Context) bool {
-	v, _ := s.settingsLastGood(ctx)
-	return v.integrationsV2On()
+// integrationsV2On applies the default only to a successfully read profile or its last good copy.
+// Receive and routing callers can retry a cold read failure without admitting the message.
+func (s *Service) integrationsV2On(ctx context.Context) (bool, error) {
+	v, ok := s.settingsLastGood(ctx)
+	if !ok {
+		return false, errAssistantSettingsUnread
+	}
+	return v.integrationsV2On(), nil
 }
 
 // prEventsRouteToAgentOn reports whether assistant.pr_events_route_to_agent is enabled (off by default).
@@ -509,12 +571,6 @@ func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	def := s.hello(ctx).Assistant
 	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
 		v.MachineID = def.MachineID
-	}
-	if s.isWorkMachine(v.MachineID) {
-		v.MachineID = def.MachineID
-		if s.isWorkMachine(v.MachineID) {
-			v.MachineID = ""
-		}
 	}
 	if v.Launcher == "" {
 		v.Launcher = def.Launcher
@@ -711,7 +767,8 @@ func meetingAttendanceOf(v Settings) string {
 }
 
 // settingsLastGood is savedSettings, except that a transient read failure serves the settings read last when there
-// are any. Callers whose default would be destructive use it: the recording retention falling back to 14 days for one
+// are any. A false result means neither a read nor a last good copy is available. Callers whose default would be
+// destructive use it: the recording retention falling back to 14 days for one
 // locked-database round would make the next KB prune delete recordings the user kept for longer (#4008). Callers for
 // which a stale value is risky (kbZone: moving the archive into a possibly old time zone) keep using savedSettings.
 func (s *Service) settingsLastGood(ctx context.Context) (Settings, bool) {
@@ -937,6 +994,8 @@ func stateDirOn(home, dataDir, name string) string {
 }
 
 type assistantView struct {
+	assistantwire.TodoReadMetadata
+	MachineHandoffs         bool                   `json:"machine_handoffs,omitempty"`
 	WorkspaceNamingVersion  string                 `json:"workspace_naming_version"`
 	EffectiveWorkspaceRules workspacenaming.Rules  `json:"effective_workspace_rules"`
 	SystemDefaults          *workspacenaming.Rules `json:"system_defaults,omitempty"`
@@ -963,6 +1022,7 @@ type assistantView struct {
 	StartRequestedTasks     bool   `json:"start_requested_tasks"`
 	TaskWorkspacePreference string `json:"task_workspace_preference"`
 	ReadonlyMode            string `json:"readonly_mode"`
+	OrchestrationPolicy     string `json:"orchestration_policy"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int    `json:"recording_days"`
@@ -990,13 +1050,20 @@ type assistantView struct {
 	TodosV2QuietHours            string   `json:"todos_v2_quiet_hours"`
 	TodosV2DigestWindowMinutes   int      `json:"todos_v2_digest_window_minutes"`
 	IntegrationsV2               bool     `json:"integrations_v2"`
+	AgentsHighlights             bool     `json:"agents_highlights"`
+	TimelineHighlights           bool     `json:"timeline_highlights"`
 	LabsSeen                     []string `json:"labs_seen"`
+	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
+	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MeetingAttendanceDefault is in effect (off until changed).
-	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
-	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
-	MeetingGlossary               []string `json:"meeting_glossary"`
-	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
-	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
+	MeetingAttendanceDefault        string   `json:"meeting_attendance_default"`
+	MeetingTranscriptionDefault     string   `json:"meeting_transcription_default"`
+	MeetingGlossary                 []string `json:"meeting_glossary"`
+	MeetingTranscriptionExtension   string   `json:"meeting_transcription_extension"`
+	MeetingTranscriptionReady       bool     `json:"meeting_transcription_ready"`
+	DictationTranscriptionMode      string   `json:"dictation_transcription_mode"`
+	DictationTranscriptionExtension string   `json:"dictation_transcription_extension"`
+	DictationTranscriptionReady     bool     `json:"dictation_transcription_ready"`
 	// IdleCloseHours is in effect (0: off).
 	IdleCloseHours int `json:"idle_close_hours"`
 	// ArchiveClosedDays is in effect (0: off).
@@ -1015,6 +1082,8 @@ type assistantView struct {
 	AgentTasks bool `json:"agent_tasks"`
 	// TaskLessons is in effect, like DoneNeedsDelivery.
 	TaskLessons bool `json:"task_lessons"`
+	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
+	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals          bool `json:"close_ended_terminals"`
 	AgentAutoNaming              bool `json:"agent_auto_naming"`
@@ -1036,24 +1105,32 @@ type assistantView struct {
 	AutoSupervisionMessages bool `json:"auto_supervision_messages"`
 	// AutoSupervisionMode is in effect: all, outcomes or off.
 	AutoSupervisionMode string `json:"auto_supervision_mode"`
+	SupervisionTriage   bool   `json:"supervision_triage"`
 }
 
 // view is GET /api/v1/assistant; withArchived lists archived conversations too (flagged `archived`). It lists the
 // assistant's own conversations; a space (space "health") lists that space's instead (docs/assistant/health.md), with
 // that space's directory as Cwd.
 func (s *Service) view(ctx context.Context, withArchived bool, space ...string) assistantView {
+	return s.viewWithSettings(ctx, s.settings(ctx), withArchived, space...)
+}
+
+func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived bool, space ...string) assistantView {
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]
 	}
-	v := s.settings(ctx)
+	dictationReady := s.dictationReadyNow(v)
 	v.MeetingTranscriptionInstall = nil // the hub's own, never shown
+	v.DictationTranscriptionInstall = nil
 	if sp == "" {
 		v.MainMachineID = s.confirmedMainMachine(ctx, v)
 	}
 	v.Launcher = s.launcherNow(ctx)
 	effectiveRules, _ := workspacenaming.Effective(v.WorkspaceRules, workspacenaming.Rules{})
-	out := assistantView{WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet),
+	_, machineHandoffs := s.store().(machineHandoffStore)
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet),
+		TodoReadMetadata:    todoReadMetadataOf(v),
 		ApprovalMirrorMain:  quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools: approvalMirrorToolNames(v),
 		StartRequestedTasks: quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
@@ -1064,9 +1141,11 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),
 		Dashboards:                  v.Dashboards != nil && *v.Dashboards,
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
-		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyNow(),
+		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
+		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:      s.taskWorkspacePreference(ctx),
 		ReadonlyMode:                 readonlyModeOf(v),
+		OrchestrationPolicy:          orchestrationPolicyOf(v),
 		MainBackgroundFolded:         quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:      v.foldRoutineRelayReplies(),
 		WorkGuide:                    v.workGuideOn(),
@@ -1078,6 +1157,9 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 		TodosV2QuietHours:            v.todosV2QuietHours(),
 		TodosV2DigestWindowMinutes:   v.todosV2DigestWindowMinutes(),
 		IntegrationsV2:               v.integrationsV2On(),
+		AgentsHighlights:             v.agentsHighlightsOn(),
+		TimelineHighlights:           v.timelineHighlightsOn(),
+		MemoryExtensionStandingBytes: v.memoryExtensionStandingBytes(),
 		LabsSeen:                     append([]string{}, v.LabsSeen...),
 		RecentTaskChats:              v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                 deliveryGateOf(v),
@@ -1091,6 +1173,7 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 		OwnerApprovalPhrases:         ownerApprovalPhrasesForView(v),
 		AgentTasks:                   v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                  v.TaskLessons != nil && *v.TaskLessons,
+		MemoryDreaming:               s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:          v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentAutoNaming:              quietOn(v.AgentAutoNaming),
 		AgentAutoNamingMax:           agentNamingLimit(v),
@@ -1102,6 +1185,7 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 		SupervisionBatchMinutes:      supervisionBatchMinutesOf(v),
 		AutoSupervisionMessages:      autoSupervisionOf(v),
 		AutoSupervisionMode:          supervisionModeOf(v),
+		SupervisionTriage:            v.supervisionTriageOn(),
 		NextSuggestions:              v.NextSuggestions != nil && *v.NextSuggestions}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
@@ -1150,7 +1234,12 @@ func (s *Service) profileRoutes() {
 			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("space %q: not a registered space", space))
 			return
 		}
-		out := s.view(r.Context(), archived == "1" || archived == "true", space)
+		cfg, ok := s.settingsLastGood(r.Context())
+		if !ok {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			return
+		}
+		out := s.viewWithSettings(r.Context(), s.effective(r.Context(), cfg), archived == "1" || archived == "true", space)
 		if tag := strings.TrimSpace(r.URL.Query().Get("tag")); tag != "" {
 			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !hasTag(c, tag) })
 		}
@@ -1179,7 +1268,11 @@ func (s *Service) profileRoutes() {
 	})
 	s.handle("GET /api/v1/assistant/memory", func(w http.ResponseWriter, r *http.Request) {
 		var res json.RawMessage
-		if err := s.memory(r.Context(), map[string]any{"op": "list", "space": r.URL.Query().Get("space")}, &res); err != nil {
+		op := map[string]any{"op": "list", "space": r.URL.Query().Get("space")}
+		if r.URL.Query().Get("view") == "cards" {
+			op["cards"] = true
+		}
+		if err := s.memory(r.Context(), op, &res); err != nil {
 			apierr.Call(w, err)
 			return
 		}
@@ -1204,6 +1297,7 @@ func (s *Service) profileRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
+	s.handle("PATCH /api/v1/assistant/memory/{name}", s.patchMemoryCard)
 	s.handle("DELETE /api/v1/assistant/memory/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change memory"))

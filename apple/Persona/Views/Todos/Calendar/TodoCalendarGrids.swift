@@ -17,7 +17,9 @@ struct CalendarEntryLook {
 
     var color: Color { entry.overdue ? Theme.danger : entry.state.todoTone.dot }
     var text: Color { entry.overdue ? Theme.danger : entry.state.todoTone.text }
-    var ground: Color { color.opacity(Theme.CalendarGrid.tint) }
+    /// A chip's ground: its state's color, faint; an overdue one keeps the neutral fill, its bar saying it is late
+    /// (#18857: a whole evening of red hid what each to-do waits on).
+    var ground: Color { entry.overdue ? Theme.Fill.chip : color.opacity(Theme.CalendarGrid.tint) }
     var fade: Double { entry.done ? Theme.CalendarGrid.doneFade : 1 }
 
     /// "18:00", or "Was due 11:30" once it has passed.
@@ -30,6 +32,17 @@ struct CalendarEntryLook {
     var spoken: String {
         let when = entry.allDay ? String(localized: "All Day") : time
         return [entry.title, entry.stateLabel, when].joined(separator: ", ")
+    }
+
+    /// The one thing a row says at its trailing end (#18857): overdue, else a state someone acts on in its color
+    /// (needs you, working, waiting, finished unread), else nothing.
+    var trailing: (text: String, color: Color)? {
+        if entry.done { return nil }
+        if entry.overdue { return (String(localized: "Overdue [To-dos Due]"), Theme.danger) }
+        switch entry.state {
+        case .needsYou, .working, .waiting, .unread: return (entry.stateLabel, entry.state.todoTone.text)
+        default: return nil
+        }
     }
 }
 
@@ -49,96 +62,155 @@ struct CalendarEntryMarks: View {
     }
 }
 
-/// A to-do on the time axis: its top edge is when it is due. `narrow` (a phone's week) keeps the title alone.
-struct CalendarEntryBlock: View {
+/// A to-do's tick on the calendar (#18857), the list's ring (`TodoTickGlyph`): a tap marks it done, or open again,
+/// with Undo; red while it is overdue. Hit well past its glyph, as the list's.
+struct CalendarTick: View {
     var entry: CalendarEntry
-    var narrow = false
+    var small = false
+    var action: () -> Void
 
     var body: some View {
-        let look = CalendarEntryLook(entry: entry)
-        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-            if narrow {
-                Text(entry.title)
-                    .font(Theme.Font.labelStrong)
-                    .lineLimit(2)
-                    .strikethrough(entry.done)
-                if entry.highPriority {
-                    ThemedIcon(Theme.Icon.highPriority)
-                        .font(Theme.Font.label)
-                        .foregroundStyle(Theme.caution)
-                }
-            } else {
-                HStack(spacing: Theme.Space.xs) {
-                    Text(entry.title)
-                        .font(Theme.Font.captionStrong)
-                        .lineLimit(1)
-                        .strikethrough(entry.done)
-                    CalendarEntryMarks(entry: entry)
-                        .font(Theme.Font.label)
-                }
-                // by the block's width: state and time, else the time alone, else nothing (never a cut-off state and time)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Theme.Space.xs) {
-                        Text(entry.stateLabel)
-                            .foregroundStyle(look.text)
-                        Text(verbatim: "· \(look.time)")
-                            .foregroundStyle(entry.overdue ? Theme.danger : Color.secondary)
-                    }
-                    Text(verbatim: look.time)
-                        .foregroundStyle(entry.overdue ? Theme.danger : Color.secondary)
-                    EmptyView()
-                }
-                .font(Theme.Font.label)
-                .lineLimit(1)
-            }
+        Button(action: action) {
+            ThemedIcon(entry.done ? Theme.Icon.successFilled : Theme.Icon.unchecked)
+                .font(small ? Theme.Font.label : Theme.Font.body)
+                .foregroundStyle(entry.done ? AnyShapeStyle(Theme.accent)
+                                 : entry.overdue ? AnyShapeStyle(Theme.danger) : AnyShapeStyle(.secondary))
+                .tapTargetOutset(.all)
         }
-        .padding(.leading, Theme.Space.s)
-        .padding(.trailing, Theme.Space.xxs)
-        .padding(.vertical, Theme.Space.xs)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(alignment: .leading) {
-            Rectangle().fill(look.color).frame(width: Theme.Size.bar)
-        }
-        .background(look.ground)
-        .clipShape(.rect(cornerRadius: Theme.Radius.badge))
-        .opacity(look.fade)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(look.spoken)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("todo.calendar.entry")
+        .buttonStyle(.plain)
+        .accessibilityLabel(entry.title)
+        .accessibilityValue(entry.done ? StateName.done.text : String(localized: "Not done [To-dos Actions]"))
+        .accessibilityAddTraits(entry.done ? .isSelected : [])
+        .accessibilityIdentifier("todo.calendar.tick")
     }
 }
 
-/// Several to-dos whose blocks would overlap in a phone's narrow week column: one block that says how many, in the
-/// colors of each; tapping it opens their day.
-struct CalendarGroupBlock: View {
-    var entries: [CalendarEntry]
+/// A to-do on the time axis as one line (#18857, the system Calendar's reminder): the title and its marks, and at the
+/// trailing end one thing (`CalendarEntryLook.trailing`), or how many more share its row. Its top edge is when it is
+/// due; the tick sits before it (`CalendarTodoLine`). `narrow` (a phone's week) keeps the title alone.
+struct CalendarEntryRow: View {
+    var entry: CalendarEntry
+    var narrow = false
+    /// Others whose rows would overlap this one's, folded into it.
+    var more = 0
+    /// The line's width: in a narrow column (an iPad's week, a phone's few days) the title takes it all.
+    @State private var width: CGFloat = .infinity
 
     var body: some View {
-        let first = CalendarEntryLook(entry: entries[0])
-        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-            HStack(spacing: Theme.Space.xxs) {
-                ForEach(entries.prefix(Theme.CalendarGrid.dots)) { e in
-                    Circle().fill(CalendarEntryLook(entry: e).color)
-                        .frame(width: Theme.Size.dotXS, height: Theme.Size.dotXS)
-                }
-            }
-            Text("\(entries.count) to-dos")
-                .font(Theme.Font.labelStrong)
+        let look = CalendarEntryLook(entry: entry)
+        let roomy = !narrow && width >= Theme.CalendarGrid.trailingRoom
+        HStack(spacing: Theme.Space.xs) {
+            Text(entry.title)
+                .font(narrow ? Theme.Font.labelStrong : Theme.Font.captionStrong)
+                .foregroundStyle(entry.done ? Color.secondary : Color.primary)
+                .strikethrough(entry.done)
                 .lineLimit(1)
+                .layoutPriority(1)
+            if !narrow {
+                CalendarEntryMarks(entry: entry)
+                    .font(Theme.Font.label)
+            }
+            Spacer(minLength: Theme.Space.flush)
+            if more > 0 {
+                // a phone's week column gives the title its first characters, the count what is left
+                Text(narrow ? "+\(more)" : String(localized: "and \(more) more"))
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: !narrow, vertical: false)
+            } else if roomy, let word = look.trailing {
+                Text(word.text)
+                    .font(Theme.Font.labelMedium)
+                    .foregroundStyle(word.color)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
-        .padding(.leading, Theme.Space.s)
-        .padding(.vertical, Theme.Space.xs)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(alignment: .leading) {
-            Rectangle().fill(first.color).frame(width: Theme.Size.bar)
-        }
-        .background(first.ground)
-        .clipShape(.rect(cornerRadius: Theme.Radius.badge))
+        .padding(.trailing, Theme.Space.xs)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .tapTargetOutset(.vertical)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(entries.map(\.title).joined(separator: ", "))
+        .accessibilityLabel(more > 0 ? [look.spoken, String(localized: "and \(more) more")].joined(separator: ", ") : look.spoken)
         .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("todo.calendar.group")
+        .accessibilityIdentifier(more > 0 ? "todo.calendar.stack" : "todo.calendar.entry")
+    }
+}
+
+/// A to-do's line on the calendar: its tick (when the page can tick) and its row on the neutral fill, faded once done.
+/// The row is given whole (`content`): on the axis it is the part that is picked up and carried.
+struct CalendarTodoLine<Content: View>: View {
+    var entry: CalendarEntry
+    var narrow = false
+    var tick: ((CalendarEntry) -> Void)? = nil
+    /// A folded line's to-dos: their number where a tick would be, so the titles line up.
+    var folded = 0
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(spacing: Theme.Space.xs) {
+            if folded > 1, !narrow {
+                Text(folded, format: .number)
+                    .font(Theme.Font.labelHeavy)
+                    .foregroundStyle(.secondary)
+                    .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
+                    .overlay { Circle().strokeBorder(.secondary, lineWidth: Theme.Size.lineMedium) }
+                    .accessibilityHidden(true)
+            } else if let tick, !narrow {
+                CalendarTick(entry: entry, small: narrow) { tick(entry) }
+            }
+            content
+        }
+        .padding(.leading, narrow ? Theme.Space.xs : Theme.Space.s)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(Theme.Fill.chip, in: .rect(cornerRadius: Theme.Radius.badge))
+        .opacity(CalendarEntryLook(entry: entry).fade)
+    }
+}
+
+/// What a folded row opens (#18857): each to-do that shares it on its own line, with its time, ticked or opened here.
+struct CalendarStackList: View {
+    var entries: [CalendarEntry]
+    var tick: ((CalendarEntry) -> Void)?
+    var open: (CalendarEntry) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            ForEach(entries) { e in
+                HStack(spacing: Theme.Space.s) {
+                    if let tick { CalendarTick(entry: e) { tick(e) } }
+                    Button { open(e) } label: {
+                        HStack(spacing: Theme.Space.xs) {
+                            Text(e.title)
+                                .font(Theme.Font.bodyStrong)
+                                .foregroundStyle(e.done ? Color.secondary : Color.primary)
+                                .strikethrough(e.done)
+                                .lineLimit(1)
+                            CalendarEntryMarks(entry: e)
+                                .font(Theme.Font.label)
+                            Spacer(minLength: Theme.Space.m)
+                            Text(e.start.formatted(date: .omitted, time: .shortened))
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(e.overdue ? Theme.danger : Color.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(CalendarEntryLook(entry: e).spoken)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("todo.calendar.stackEntry")
+                }
+                .scaledFrame(minHeight: Theme.Size.tapTarget)
+                .opacity(CalendarEntryLook(entry: e).fade)
+            }
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, Theme.Space.s)
+        .frame(minWidth: Theme.CalendarGrid.wide / 2, alignment: .leading)
     }
 }
 
@@ -192,34 +264,80 @@ struct CalendarEntryChip: View {
     }
 }
 
-/// The day view's week: tap a day to show it; under each date a dot for each of its open to-dos (a few), in their colors.
+/// A day's figure as the calendar marks it (#18857, as the system Calendar's): today in a red disc, or in red figures
+/// while another day is picked; the picked day in a disc of the text's color; the weekend's figures quieter. The Chinese
+/// calendar's day under it in Simplified Chinese (`CalendarLunar`), inside the disc.
+struct CalendarDayFigure: View {
+    var day: Date
+    var picked = false
+    var size: CGFloat = Theme.Size.well
+    private let calendar = TodoCalendar.userCalendar
+
+    var body: some View {
+        let today = calendar.isDateInToday(day)
+        let filled = picked
+        let ink: Color = filled ? (today ? Theme.onSolid : Theme.CalendarGrid.ground)
+            : today ? Theme.CalendarGrid.today
+            : calendar.isDateInWeekend(day) ? Color.secondary : Color.primary
+        VStack(spacing: Theme.Space.flush) {
+            Text(verbatim: String(calendar.component(.day, from: day)))
+                .font(filled || today ? Theme.Font.bodyStrong : Theme.Font.body)
+            if let lunar = CalendarLunar.day(day, calendar: calendar) {
+                Text(verbatim: lunar)
+                    .font(Theme.Font.label)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+        }
+        .foregroundStyle(ink)
+        .scaledFrame(width: size, height: size)
+        .background {
+            if filled { Circle().fill(today ? Theme.CalendarGrid.today : Theme.CalendarGrid.picked) }
+        }
+    }
+}
+
+/// The day view's week (#18857, as the system Calendar's): tap a day to show it, swipe it sideways for the week before
+/// or after; the days the page shows (a phone's few days) on one shade; under each date a dot for each of its open
+/// to-dos (a few), in their colors.
 struct TodoCalendarWeekStrip: View {
     var anchor: Date
     var entries: [CalendarEntry]
+    /// The days the page below shows: the picked day, or a phone's few days.
+    var shown: [Date]
     var pick: (Date) -> Void
+    /// Another week, swiped to: 1 the next, -1 the one before.
+    var turn: (Int) -> Void
 
     private let calendar = TodoCalendar.userCalendar
 
     var body: some View {
-        let days = TodoCalendar.days(.week, anchor: anchor, calendar: calendar)
+        // the week laid out once, unseen, sets the strip's height; the pages follow the finger over it
+        week(anchor)
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay {
+                CalendarPager(turn: turn) { i in
+                    week(TodoCalendar.step(anchor, mode: .week, by: i, calendar: calendar))
+                }
+            }
+            .accessibilityIdentifier("todo.calendar.strip")
+    }
+
+    private func week(_ around: Date) -> some View {
+        let days = TodoCalendar.days(.week, anchor: around, calendar: calendar)
         let names = TodoCalendar.weekdaySymbols(calendar: calendar, narrow: true)
-        HStack(spacing: Theme.Space.flush) {
+        let several = shown.count > 1
+        return HStack(spacing: Theme.Space.flush) {
             ForEach(Array(days.enumerated()), id: \.offset) { i, day in
-                let picked = calendar.isDate(day, inSameDayAs: anchor)
-                let today = calendar.isDateInToday(day)
+                let inShown = shown.contains { calendar.isDate($0, inSameDayAs: day) }
                 let open = TodoCalendar.on(day, entries, calendar: calendar).filter { !$0.done }
                 Button { pick(day) } label: {
                     VStack(spacing: Theme.Space.xxs) {
                         Text(names[i])
                             .font(Theme.Font.label)
                             .foregroundStyle(.secondary)
-                        Text(verbatim: String(calendar.component(.day, from: day)))
-                            .font(picked ? Theme.Font.bodyStrong : Theme.Font.body)
-                            .foregroundStyle(picked ? Theme.onSolid : today ? Theme.accent : Color.primary)
-                            .scaledFrame(width: Theme.Size.well, height: Theme.Size.well)
-                            .background {
-                                if picked { Circle().fill(Theme.accent) }
-                            }
+                        CalendarDayFigure(day: day, picked: inShown && !several)
                         HStack(spacing: Theme.Space.xxs) {
                             ForEach(open.prefix(Theme.CalendarGrid.dots)) { e in
                                 Circle().fill(CalendarEntryLook(entry: e).color)
@@ -228,23 +346,52 @@ struct TodoCalendarWeekStrip: View {
                         }
                         .frame(height: Theme.Size.dotXS)
                     }
+                    .padding(.vertical, Theme.Space.xxs)
                     .frame(maxWidth: .infinity)
+                    .background {
+                        if several && inShown { Theme.Fill.chip }
+                    }
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
                 .accessibilityValue(open.isEmpty ? "" : String(localized: "\(open.count) to-dos"))
-                .accessibilityAddTraits(picked ? .isSelected : [])
+                .accessibilityAddTraits(inShown ? .isSelected : [])
             }
         }
         .padding(.horizontal, Theme.Space.s)
         .padding(.bottom, Theme.Space.s)
-        .accessibilityIdentifier("todo.calendar.strip")
     }
 }
 
-/// A day or a week on a time axis: the all-day row on top, then the hours, each to-do at its due time, side by side
-/// where they overlap; a red line at the moment. Tapping the empty axis offers a new to-do due there.
+/// The day view's date under its week (#18857, as the system Calendar's): the whole date, and the Chinese calendar's in
+/// Simplified Chinese. The page's heading for VoiceOver.
+struct CalendarDateLine: View {
+    var day: Date
+
+    var body: some View {
+        VStack(spacing: Theme.Space.flush) {
+            Text(day.formatted(.dateTime.year().month().day().weekday(.abbreviated)))
+                .font(Theme.Font.captionStrong)
+            if let lunar = CalendarLunar.date(day) {
+                Text(verbatim: lunar)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, Theme.Space.xs)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("todo.calendar.dateLine")
+    }
+}
+
+/// A day or a week on a time axis: the all-day row on top, then the hours, each to-do a line at its due time, those
+/// whose lines would overlap folded into one (#18857); a red line at the moment, its time in a red capsule. Tapping
+/// the empty axis offers a new to-do due there.
 struct TodoCalendarTimeline: View {
     var days: [Date]
     var entries: [CalendarEntry]
@@ -257,6 +404,15 @@ struct TodoCalendarTimeline: View {
     var add: (TodoCalendarSlot) -> Void
     /// Moving a to-do to another time or day (#2045); nil: nothing is dragged (the Mac).
     var moves: CalendarMoves? = nil
+    /// Marking a to-do done or open again from its tick (#18857); nil: no ticks.
+    var tick: ((CalendarEntry) -> Void)? = nil
+    /// Changed by Today: the axis scrolls to the moment again, though the days shown stay the same.
+    var refocus = 0
+    /// Where the axis is scrolled, shared by the pages before and after this one (`CalendarPager`, #18857): the page
+    /// shown (`leads`) sets it, the others follow, so a page turned in keeps the hours in sight, as the system
+    /// Calendar's days do. Nil until the first page has scrolled; without it each axis is on its own.
+    var axisY: Binding<CGFloat?>? = nil
+    var leads = true
 
     @Environment(\.displayScale) private var displayScale
     private let calendar = TodoCalendar.userCalendar
@@ -268,14 +424,22 @@ struct TodoCalendarTimeline: View {
     @State private var axisFrame = CGRect.zero
     @State private var scrolled: CGFloat = 0
     @State private var scroll = ScrollPosition()
+    /// The folded line whose to-dos are listed (its first entry's id), and whether the All Day row shows all of its own.
+    @State private var stackShown: String?
+    @State private var stackOpens: CalendarEntry?
+    /// The to-dos have been read once since this axis appeared.
+    @State private var readOnce = false
+    /// This axis has opened where it should (`axisY`): from then on, the page shown says where the others are.
+    @State private var positioned = false
+    @State private var allDayOpen = false
     private static let space = "todo.calendar.timeline"
     /// One device pixel: the grid's lines (0.5 pt is nothing on a 1x screen).
     private var pixel: CGFloat { 1 / displayScale }
     private var gutter: CGFloat { narrow ? Theme.CalendarGrid.gutterNarrow : Theme.CalendarGrid.gutter }
     /// 1 at the default text size: the minutes an hour's label gives way around the now line grow with its height.
     @ScaledMetric(relativeTo: .caption) private var labelRoomScale = 1.0
-    /// How long a to-do's block is on the axis.
-    private var blockMinutes: Double { Double(Theme.Size.tapTarget / hour) * 60 }
+    /// How long a to-do's line is on the axis.
+    private let rowMinutes = Theme.CalendarGrid.rowMinutes
 
     var body: some View {
         VStack(spacing: Theme.Space.flush) {
@@ -293,16 +457,42 @@ struct TodoCalendarTimeline: View {
                 // a carried to-do moves, not the axis under it (near its edges it scrolls by itself)
                 .scrollDisabled(dragging != nil)
                 .scrollPosition($scroll)
-                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in scrolled = y }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in
+                    scrolled = y
+                    // once this axis has opened where it should: its first offset (the top) would move the others
+                    if leads, positioned { axisY?.wrappedValue = y }
+                }
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { axisFrame = $0 }
-                .onAppear { proxy.scrollTo(firstHour, anchor: .top) }
-                .onChange(of: days.first) { proxy.scrollTo(firstHour, anchor: .top) }
-                // the page may open before the to-dos are read: once they are, the morning's come into sight
-                .onChange(of: timed.isEmpty) { _, empty in if !empty { proxy.scrollTo(firstHour, anchor: .top) } }
+                // where the pages around are, else where this day opens; another day turned or picked keeps the hours
+                // in sight (the system Calendar's way), Today goes back to the moment
+                .onAppear {
+                    if let y = axisY?.wrappedValue { scroll.scrollTo(y: y) } else { proxy.scrollTo(firstHour, anchor: .top) }
+                    positioned = true
+                }
+                .onChange(of: axisY?.wrappedValue) { _, y in
+                    guard !leads, let y, abs(y - scrolled) > 1 else { return }
+                    scroll.scrollTo(y: y)
+                }
+                .onChange(of: refocus) {
+                    guard leads else { return }
+                    withAnimation(Theme.Motion.layout) { proxy.scrollTo(firstHour, anchor: .top) }
+                }
+                // the page may open before the to-dos are read: once they are, the morning's come into sight (once: a
+                // page turned in later keeps the hours where they were)
+                .onChange(of: timed.isEmpty) { _, empty in
+                    guard !empty, leads, !readOnce else { return }
+                    readOnce = true
+                    proxy.scrollTo(firstHour, anchor: .top)
+                }
             }
         }
         .coordinateSpace(.named(Self.space))
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        // another day: its All Day row folded again, no list left open
+        .onChange(of: days.first) {
+            allDayOpen = false
+            stackShown = nil
+        }
         // a tick at each new quarter hour or day it would land on
         .onChange(of: landing) { old, new in if old != nil, new != nil { Haptics.selection() } }
         .task(id: autoscroll) { await scrollWhileHeld(autoscroll) }
@@ -383,6 +573,8 @@ struct TodoCalendarTimeline: View {
 
     // MARK: Header and all-day row
 
+    /// The week's days over their columns (#18857): today in a red disc, the weekend's figures quieter, the Chinese
+    /// calendar's day beside them in Simplified Chinese; a tap opens the day.
     private var dayHeader: some View {
         let names = TodoCalendar.weekdaySymbols(calendar: calendar, narrow: narrow)
         return HStack(spacing: Theme.Space.flush) {
@@ -392,10 +584,10 @@ struct TodoCalendarTimeline: View {
                 Button { pickDay(day) } label: {
                     let number = Text(verbatim: String(calendar.component(.day, from: day)))
                         .font(today ? Theme.Font.bodyStrong : Theme.Font.body)
-                        .foregroundStyle(today ? Theme.onSolid : Color.primary)
+                        .foregroundStyle(today ? Theme.onSolid : calendar.isDateInWeekend(day) ? Color.secondary : Color.primary)
                         .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
                         .background {
-                            if today { Circle().fill(Theme.accent) }
+                            if today { Circle().fill(Theme.CalendarGrid.today) }
                         }
                     Group {
                         if narrow {
@@ -408,7 +600,14 @@ struct TodoCalendarTimeline: View {
                             HStack(spacing: Theme.Space.xs) {
                                 Text(names[i]).font(Theme.Font.caption).foregroundStyle(.secondary)
                                 number
+                                if let lunar = CalendarLunar.day(day, calendar: calendar) {
+                                    Text(verbatim: lunar)
+                                        .font(Theme.Font.label)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                             .padding(.leading, Theme.Space.s)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -437,20 +636,12 @@ struct TodoCalendarTimeline: View {
                 .padding(.top, Theme.Space.xs)
             ForEach(Array(days.enumerated()), id: \.offset) { _, day in
                 let all = TodoCalendar.on(day, entries, calendar: calendar).filter(\.allDay)
-                let fit: (shown: [CalendarEntry], more: Int) = narrow ? TodoCalendar.fit(all, lines: 2) : (all, 0)
                 let ghost = landed.flatMap { $0.allDay && calendar.isDate($0.start, inSameDayAs: day) ? $0 : nil }
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    if let ghost {
-                        CalendarEntryChip(entry: ghost, compact: narrow)
-                            .calendarLanding()
-                    }
-                    ForEach(fit.shown) { e in
-                        carried(CalendarEntryChip(entry: e, compact: narrow), e)
-                    }
-                    if fit.more > 0 {
-                        Text(verbatim: "+\(fit.more)")
-                            .font(Theme.Font.label)
-                            .foregroundStyle(.secondary)
+                Group {
+                    if days.count == 1 {
+                        allDayGrid(all, ghost: ghost)
+                    } else {
+                        allDayColumn(all, ghost: ghost)
                     }
                 }
                 .padding(.horizontal, Theme.Space.xxs)
@@ -459,6 +650,61 @@ struct TodoCalendarTimeline: View {
                 .background(ghost != nil ? Theme.accent.opacity(Theme.CalendarGrid.tint) : .clear)
                 .contentShape(.rect)
                 .onTapGesture { add(TodoCalendarSlot(day: day, time: nil)) }
+            }
+        }
+    }
+
+    /// A day's All Day row (#18857, as the system Calendar's): its to-dos in two columns, each with its tick, at most two
+    /// rows; more fold into "N more", which opens them all (and "Show Less" again).
+    private func allDayGrid(_ all: [CalendarEntry], ghost: CalendarEntry?) -> some View {
+        let cap = Theme.CalendarGrid.allDayColumns * Theme.CalendarGrid.allDayRows
+        let fit: (shown: [CalendarEntry], more: Int) = allDayOpen ? (all, 0) : TodoCalendar.fit(all, lines: cap)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: Theme.Space.xs), count: Theme.CalendarGrid.allDayColumns)
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: Theme.Space.xs) {
+            if let ghost {
+                CalendarEntryChip(entry: ghost)
+                    .calendarLanding()
+            }
+            ForEach(fit.shown) { e in
+                CalendarTodoLine(entry: e, tick: tick) {
+                    carried(CalendarEntryRow(entry: e), e)
+                }
+                .scaledFrame(height: Theme.Size.iconS)
+            }
+            if fit.more > 0 || (allDayOpen && all.count > cap) {
+                Button {
+                    withAnimation(Theme.Motion.layout) { allDayOpen.toggle() }
+                } label: {
+                    Text(allDayOpen ? String(localized: "Show Less") : String(localized: "\(fit.more) more"))
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, Theme.Space.s)
+                        .scaledFrame(height: Theme.Size.iconS)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("todo.calendar.allDayMore")
+            }
+        }
+    }
+
+    /// A week's day in the All Day row: its to-dos one under another, two at most and how many more.
+    private func allDayColumn(_ all: [CalendarEntry], ghost: CalendarEntry?) -> some View {
+        let fit = TodoCalendar.fit(all, lines: Theme.CalendarGrid.allDayRows)
+        return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            if let ghost {
+                CalendarEntryChip(entry: ghost, compact: narrow)
+                    .calendarLanding()
+            }
+            ForEach(fit.shown) { e in
+                carried(CalendarEntryChip(entry: e, compact: narrow), e)
+            }
+            if fit.more > 0 {
+                Text(verbatim: "+\(fit.more)")
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -490,11 +736,21 @@ struct TodoCalendarTimeline: View {
             }
         }
         .frame(height: hour * 24)
+        // the moment across the other days of a week, faint (#18857, as the system Calendar's)
+        .overlay(alignment: .topLeading) {
+            if todayShown && days.count > 1 {
+                Rectangle().fill(Theme.danger.opacity(Theme.CalendarGrid.nowElsewhere))
+                    .frame(height: Theme.Size.lineMedium)
+                    .padding(.leading, gutter)
+                    .offset(y: y(nowMinutes))
+                    .allowsHitTesting(false)
+            }
+        }
         // over the axis, so its height (half above the line) moves nothing under it
         .overlay(alignment: .topLeading) {
             // a dragged to-do's time near it takes its place
             if todayShown && !(dropMinutes.map { abs($0 - nowMinutes) < Double(TodoCalendar.nowLabelRoom) * labelRoomScale } ?? false) {
-                gutterLabel(now, color: Theme.danger)
+                nowPill(now)
                     .offset(y: y(nowMinutes))
             }
         }
@@ -516,6 +772,23 @@ struct TodoCalendarTimeline: View {
             .lineLimit(1)
             .minimumScaleFactor(0.6)
             .padding(.trailing, Theme.Space.xs)
+            .frame(width: gutter, alignment: .trailing)
+            .alignmentGuide(.top) { d in d[VerticalAlignment.center] }
+    }
+
+    /// The moment's time in the hours' column (#18857): white in a red capsule on the end of its line, as the system
+    /// Calendar marks it.
+    private func nowPill(_ date: Date) -> some View {
+        Text(narrow ? clock(date) : date.formatted(date: .omitted, time: .shortened))
+            .font(Theme.Font.labelHeavy)
+            .foregroundStyle(Theme.onSolid)
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+            .padding(.horizontal, Theme.Space.xs)
+            .padding(.vertical, Theme.Space.xxs)
+            .background(Theme.danger, in: .capsule)
+            .padding(.trailing, Theme.Space.xxs)
             .frame(width: gutter, alignment: .trailing)
             .alignmentGuide(.top) { d in d[VerticalAlignment.center] }
     }
@@ -558,28 +831,17 @@ struct TodoCalendarTimeline: View {
 
     private func y(_ minutes: Double) -> CGFloat { CGFloat(minutes / 60) * hour }
 
-    /// A block's place in its day's column: its top edge at the time it is due.
-    private func blockFrame(_ start: Date, in day: Date, x: CGFloat, width: CGFloat) -> CGRect {
-        CGRect(x: x, y: y(TodoCalendar.minutes(start, in: day, calendar: calendar)) + pixel,
-               width: width, height: Theme.Size.tapTarget - Theme.Space.xxs)
-    }
-
-    /// A phone's week: the ones that would overlap share one block, the column wide.
-    private func groupFrame(_ group: [CalendarEntry], in day: Date, width: CGFloat) -> CGRect {
-        blockFrame(group[0].start, in: day, x: Theme.Space.xxs, width: width - Theme.Space.xs)
-    }
-
-    /// A wider column: the ones that would overlap side by side.
-    private func laneFrame(_ placed: TodoCalendar.Placed, in day: Date, width: CGFloat) -> CGRect {
-        let lane = (width - Theme.Space.xs) / CGFloat(placed.lanes)
-        return blockFrame(placed.entry.start, in: day, x: Theme.Space.xxs + lane * CGFloat(placed.lane), width: lane - Theme.Space.xxs)
+    /// A to-do's line in its day's column (#18857): its top edge at the time it is due, half an hour high, the column wide.
+    private func rowFrame(_ start: Date, in day: Date, width: CGFloat) -> CGRect {
+        CGRect(x: Theme.Space.xxs, y: y(TodoCalendar.minutes(start, in: day, calendar: calendar)) + pixel,
+               width: width - Theme.Space.xs, height: hour * rowMinutes / 60 - Theme.Space.xxs)
     }
 
     @ViewBuilder private func dayColumn(_ day: Date, width: CGFloat, now: Date) -> some View {
         let mine = TodoCalendar.on(day, timed, calendar: calendar)
-        let groups = narrow ? TodoCalendar.clusters(mine, minutes: blockMinutes) : []
-        let lanes = narrow ? [] : TodoCalendar.lanes(mine, minutes: blockMinutes)
-        let blocks = groups.map { groupFrame($0, in: day, width: width) } + lanes.map { laneFrame($0, in: day, width: width) }
+        let groups = TodoCalendar.clusters(mine, minutes: rowMinutes)
+        // where each line is hit: past its edges as a finger's row (`tapTargetOutset`)
+        let rows = groups.map { rowFrame($0[0].start, in: day, width: width).insetBy(dx: .zero, dy: -Theme.Space.l) }
         ZStack(alignment: .topLeading) {
             Color.clear
                 .accessibilityIdentifier("todo.calendar.axis")
@@ -589,49 +851,68 @@ struct TodoCalendarTimeline: View {
             ForEach(groups, id: \.first?.id) { group in
                 Group {
                     if group.count == 1 {
-                        // one to-do can be moved; several sharing a block open their day
-                        carried(CalendarEntryBlock(entry: group[0], narrow: true), group[0])
+                        CalendarTodoLine(entry: group[0], narrow: narrow, tick: tick) {
+                            carried(CalendarEntryRow(entry: group[0], narrow: narrow), group[0])
+                        }
                     } else {
-                        Button { pickDay(day) } label: { CalendarGroupBlock(entries: group) }
-                            .buttonStyle(.plain)
+                        stack(group)
                     }
                 }
-                .calendarPlaced(groupFrame(group, in: day, width: width))
-            }
-            ForEach(lanes) { placed in
-                carried(CalendarEntryBlock(entry: placed.entry), placed.entry)
-                    .calendarPlaced(laneFrame(placed, in: day, width: width))
+                .calendarPlaced(rowFrame(group[0].start, in: day, width: width))
             }
             // where a dragged to-do would land, over what is there, the whole column wide
             if let landed, !landed.allDay, calendar.isDate(landed.start, inSameDayAs: day) {
-                CalendarEntryBlock(entry: landed, narrow: narrow)
-                    .calendarLanding()
-                    .calendarPlaced(blockFrame(landed.start, in: day, x: Theme.Space.xxs, width: width - Theme.Space.xs))
+                CalendarTodoLine(entry: landed, narrow: narrow) {
+                    CalendarEntryRow(entry: landed, narrow: narrow)
+                }
+                .calendarLanding()
+                .calendarPlaced(rowFrame(landed.start, in: day, width: width))
             }
             if calendar.isDate(now, inSameDayAs: day) {
-                let at = y(TodoCalendar.minutes(now, in: day, calendar: calendar))
                 Rectangle().fill(Theme.danger)
                     .frame(height: Theme.Size.lineMedium)
-                    .offset(y: at)
-                    .allowsHitTesting(false)
-                Circle().fill(Theme.danger)
-                    .frame(width: Theme.Size.dot, height: Theme.Size.dot)
-                    .offset(x: -Theme.Size.dot / 2, y: at - Theme.Size.dot / 2 + Theme.Size.lineMedium / 2)
+                    .offset(y: y(TodoCalendar.minutes(now, in: day, calendar: calendar)))
                     .allowsHitTesting(false)
             }
         }
-        // A tap where no to-do is adds one due then. The column's, around its blocks, as a month's day is around its
-        // chips: on a view beside the blocks it took an iPad's finger from them (#2045). Simultaneous, so a tap on a
-        // block is the block's whichever gesture ends first.
+        // A tap where no to-do is adds one due then. The column's, around its lines, as a month's day is around its
+        // chips: on a view beside the lines it took an iPad's finger from them (#2045). Simultaneous, so a tap on a
+        // line is the line's whichever gesture ends first.
         .contentShape(.rect)
         .simultaneousGesture(SpatialTapGesture().onEnded { tap in
             #if DEBUG
             CalendarDragTrace.shared.note("axis tap \(CalendarDragTrace.point(tap.location))") // i18n-ignore: DEBUG trace
             #endif
-            guard !blocks.contains(where: { $0.contains(tap.location) }) else { return }
+            guard !rows.contains(where: { $0.contains(tap.location) }) else { return }
             let minutes = Double(tap.location.y / hour) * 60
             add(TodoCalendarSlot(day: day, time: TodoCalendar.slot(day: day, minutes: minutes, snap: Theme.CalendarGrid.snapMinutes, calendar: calendar)))
         })
+    }
+
+    /// To-dos whose lines would overlap, folded into the first one's line, which says how many more (#18857, as the
+    /// system Calendar folds reminders due together): a tap lists them all, each with its tick, each opened from there.
+    private func stack(_ group: [CalendarEntry]) -> some View {
+        let first = group[0]
+        let shown = Binding(get: { stackShown == first.id }, set: { if !$0, stackShown == first.id { stackShown = nil } })
+        return Button { stackShown = first.id } label: {
+            CalendarTodoLine(entry: first, narrow: narrow, folded: group.count) {
+                CalendarEntryRow(entry: first, narrow: narrow, more: group.count - 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: shown) {
+            CalendarStackList(entries: group, tick: tick) { e in
+                // opened once the list is gone: a page pushed while it closes can be dropped
+                stackOpens = e
+                stackShown = nil
+            }
+            .presentationCompactAdaptation(.popover)
+            .onDisappear {
+                guard let e = stackOpens else { return }
+                stackOpens = nil
+                open(e)
+            }
+        }
     }
 }
 
@@ -778,7 +1059,7 @@ struct TodoCalendarMonth: View {
                 .foregroundStyle(today ? Theme.onSolid : inMonth ? Color.primary : Color.secondary)
                 .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
                 .background {
-                    if today { Circle().fill(Theme.accent) }
+                    if today { Circle().fill(Theme.CalendarGrid.today) }
                 }
                 .frame(maxWidth: .infinity, alignment: wide ? .leading : .center)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -804,8 +1085,30 @@ struct TodoCalendarMonth: View {
         .background(ghost != nil ? Theme.accent.opacity(Theme.CalendarGrid.tint) : .clear)
         .contentShape(.rect)
         .onTapGesture { pickDay(day) }
-        .accessibilityElement(children: wide ? .contain : .combine)
-        .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
+        .modifier(MonthDayAccess(wide: wide, label: day.formatted(date: .complete, time: .omitted),
+                                 count: fit.shown.count + fit.more))
         .accessibilityIdentifier("todo.calendar.monthDay")
+    }
+}
+
+/// A day of the month for VoiceOver (#18857): on a phone one button that says the date and how many to-dos it has and
+/// opens the day (its chips are a few characters each); wider, its chips are elements of their own, to open and move.
+private struct MonthDayAccess: ViewModifier {
+    var wide: Bool
+    var label: String
+    var count: Int
+
+    func body(content: Content) -> some View {
+        if wide {
+            content
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(label)
+        } else {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+                .accessibilityValue(count > 0 ? String(localized: "\(count) to-dos") : "")
+                .accessibilityAddTraits(.isButton)
+        }
     }
 }

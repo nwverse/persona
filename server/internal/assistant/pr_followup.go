@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -102,9 +101,9 @@ var followupRecheck = deployRecheck
 // followupStaleAfter is how long a non-terminal subscription stays silent before it surfaces in the daily briefing.
 const followupStaleAfter = 24 * time.Hour
 
-// deliveryPRsForFollowup returns the stage-tracked delivery PRs that may still change after closure.
-func deliveryPRsForFollowup(t Todo) []string {
-	out := make([]string, 0, 1+len(t.PRs))
+// deliveryPRsForFollowup returns the still-open delivery PRs that may change after closure.
+func deliveryPRsForFollowup(t Todo, delivery []string) []string {
+	out := make([]string, 0, len(delivery))
 	seen := map[string]bool{}
 	add := func(u string) {
 		u = strings.TrimSpace(u)
@@ -117,8 +116,7 @@ func deliveryPRsForFollowup(t Todo) []string {
 		seen[u] = true
 		out = append(out, u)
 	}
-	add(t.PRURL)
-	for _, u := range t.PRs {
+	for _, u := range delivery {
 		add(u)
 	}
 	return out
@@ -182,7 +180,12 @@ func (s *Service) createPRFollowups(ctx context.Context, t Todo) {
 	if st == nil || t.DoneAt == nil {
 		return
 	}
-	prs := deliveryPRsForFollowup(t)
+	delivery, err := s.todoDeliveryPRs(ctx, t)
+	if err != nil {
+		s.logf("task %s: PR follow-up delivery links not read: %v", t.ID, err)
+		return
+	}
+	prs := deliveryPRsForFollowup(t, delivery)
 	if len(prs) == 0 {
 		return
 	}
@@ -219,8 +222,44 @@ func (s *Service) createPRFollowups(ctx context.Context, t Todo) {
 	}
 }
 
+// prFollowupDeliveryFilter caches each to-do's current delivery membership for one reconciliation pass. Missing
+// to-dos keep their historical handling; a store error suppresses polling and deletion until a later pass.
+type prFollowupDeliveryFilter struct {
+	service  *Service
+	delivery map[string]map[string]bool
+	failures map[string]error
+}
+
+func newPRFollowupDeliveryFilter(s *Service) *prFollowupDeliveryFilter {
+	return &prFollowupDeliveryFilter{service: s, delivery: map[string]map[string]bool{}, failures: map[string]error{}}
+}
+
+func (f *prFollowupDeliveryFilter) allows(ctx context.Context, sub repository.PRFollowup) (bool, error) {
+	t, ok := f.service.todoNow(sub.TodoID)
+	if !ok {
+		return true, nil
+	}
+	if err, failed := f.failures[t.ID]; failed {
+		return false, err
+	}
+	allowed, loaded := f.delivery[t.ID]
+	if !loaded {
+		delivery, err := f.service.todoDeliveryPRs(ctx, t)
+		if err != nil {
+			f.failures[t.ID] = err
+			return false, err
+		}
+		allowed = map[string]bool{}
+		for _, u := range delivery {
+			allowed[normalizePRKey(u)] = true
+		}
+		f.delivery[t.ID] = allowed
+	}
+	return allowed[normalizePRKey(sub.PRURL)], nil
+}
+
 // sweepPRFollowups polls every active or unwatched post-closure subscription: terminal PRs clear the subscription and
-// notify on post-closure transitions; a new conflict or a current-head changes-requested review notifies the original
+// save quiet notices on post-closure transitions; a new conflict or a current-head changes-requested review is kept for the original
 // supervisor once per head. When GitHub is disconnected or the PR's host has no code host that can read review state,
 // the subscription persists watch_status = host_not_connected without updating last_observed_at or spamming notices,
 // and returns to active watching once a later sweep successfully polls the PR. The to-do is never reopened.
@@ -239,11 +278,23 @@ func (s *Service) sweepPRFollowups(ctx context.Context, now time.Time) {
 		return
 	}
 	now = now.UTC()
+	filter := newPRFollowupDeliveryFilter(s)
 	for i := range subs {
 		if ctx.Err() != nil {
 			return
 		}
 		sub := subs[i]
+		allowed, err := filter.allows(ctx, sub)
+		if err != nil {
+			s.logf("PR follow-up %s: delivery links not read: %v", sub.PRURL, err)
+			continue
+		}
+		if !allowed {
+			if err := st.DeletePRFollowup(ctx, sub.ID); err != nil {
+				s.logf("PR follow-up %s: stale subscription delete failed: %v", sub.PRURL, err)
+			}
+			continue
+		}
 		if followupRecheck > 0 {
 			lastCheck := sub.LastObservedAt
 			if sub.WatchUpdatedAt != nil && (lastCheck == nil || sub.WatchUpdatedAt.After(*lastCheck)) {
@@ -344,11 +395,11 @@ func (s *Service) observeFollowupPR(ctx context.Context, url string, f prStatusF
 	return followupObserveResult{outcome: followupObserved, status: status}
 }
 
-// applyFollowupObservation clears terminal subscriptions, notifies once per conflict or review head, and refreshes
+// applyFollowupObservation clears terminal subscriptions, records news for the next conversation turn, and refreshes
 // the stored facts and active watch status for PRs that remain open.
 func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupStore, sub repository.PRFollowup, status TodoPRStatus, observedAt time.Time) {
 	terminal := status.State == "merged" || status.State == "closed"
-	// Conflict and review only act on the current head, and each head wakes the supervisor once.
+	// Conflict and review only act on the current head, and each head is recorded once.
 	newConflict := status.State == "open" && status.Conflicts && status.HeadOID != "" &&
 		sub.NotifiedConflictHead != status.HeadOID
 	newReview := status.State == "open" && status.Review == "changes_requested" && status.HeadOID != "" &&
@@ -365,18 +416,23 @@ func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupSto
 	switch {
 	case terminal:
 		// An open observation proves a transition. Forge time can also prove one before the first poll.
-		if sub.State == repository.ReviewOpen || status.terminalAt.After(sub.CreatedAt) {
-			s.notifyFollowup(ctx, sub, title, supervisor, status.State, false)
+		if (sub.State == repository.ReviewOpen || status.terminalAt.After(sub.CreatedAt)) &&
+			!s.keepPRFollowup(ctx, sub, title, supervisor, status.State, status.HeadOID) {
+			return // retry the observation until the quiet record is safe
 		}
 		if err := st.DeletePRFollowup(ctx, sub.ID); err != nil {
 			s.logf("PR follow-up %s: delete failed: %v", sub.PRURL, err)
 		}
 		return
 	case newConflict:
-		s.notifyFollowup(ctx, sub, title, supervisor, "conflict", true)
+		if !s.keepPRFollowup(ctx, sub, title, supervisor, "conflict", status.HeadOID) {
+			return
+		}
 		sub.NotifiedConflictHead = status.HeadOID
 	case newReview:
-		s.notifyFollowup(ctx, sub, title, supervisor, "changes_requested", true)
+		if !s.keepPRFollowup(ctx, sub, title, supervisor, "changes_requested", status.HeadOID) {
+			return
+		}
 		sub.NotifiedReviewHead = status.HeadOID
 	}
 
@@ -393,19 +449,21 @@ func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupSto
 	}
 }
 
-// notifyFollowup sends one record to the closed to-do's original supervisor conversation. It is a relay record like
-// task_end, not a reopen and not an acceptance signal; only real-time conflict/review events ask for a push.
-func (s *Service) notifyFollowup(ctx context.Context, sub repository.PRFollowup, title, supervisor, event string, realtime bool) {
+// keepPRFollowup carries post-closure news into a later turn the supervisor
+// was already going to run.
+func (s *Service) keepPRFollowup(ctx context.Context, sub repository.PRFollowup, title, supervisor, event, head string) bool {
 	if supervisor == "" {
-		return
+		return true
 	}
 	text := prompts.RenderPRFollowupNotice(prompts.PRFollowupNotice{
-		ID: sub.TodoID, Title: title, PRURL: sub.PRURL, Event: event, Realtime: realtime,
+		ID: sub.TodoID, Title: title, PRURL: sub.PRURL, Event: event,
 		Language: answerLanguage(s.hello(ctx).Locale),
 	})
-	s.relayOrQueue(ctx, supervisor, relayMsg{
-		From: sub.TodoID, FromTitle: "任务「" + title + "」", Tool: prFollowupTool, Text: text, At: time.Now().UTC(), // i18n-ignore: queue label, as the task notices'
+	_, kept := s.keepRelayLater(supervisor, relayMsg{
+		From: sub.TodoID, FromTitle: title, Tool: prFollowupTool, Text: text, At: time.Now().UTC(),
+		OnceID: sub.ID + ":" + event + ":" + head,
 	})
+	return kept
 }
 
 // stalePRFollowups returns non-terminal subscriptions to surface in the daily briefing: unwatched subscriptions
@@ -415,12 +473,34 @@ func (s *Service) stalePRFollowups(ctx context.Context, now time.Time) []reposit
 	if st == nil {
 		return nil
 	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return nil
+	}
 	subs, err := st.StalePRFollowups(ctx, now.Add(-followupStaleAfter))
 	if err != nil {
 		s.logf("PR follow-ups: stale list failed: %v", err)
 		return nil
 	}
-	return slices.DeleteFunc(subs, func(f repository.PRFollowup) bool { return f.State == "merged" || f.State == "closed" })
+	filter := newPRFollowupDeliveryFilter(s)
+	out := make([]repository.PRFollowup, 0, len(subs))
+	for _, sub := range subs {
+		if sub.State == "merged" || sub.State == "closed" {
+			continue
+		}
+		allowed, err := filter.allows(ctx, sub)
+		if err != nil {
+			s.logf("PR follow-up %s: delivery links not read for briefing: %v", sub.PRURL, err)
+			continue
+		}
+		if !allowed {
+			if err := st.DeletePRFollowup(ctx, sub.ID); err != nil {
+				s.logf("PR follow-up %s: stale subscription delete failed: %v", sub.PRURL, err)
+			}
+			continue
+		}
+		out = append(out, sub)
+	}
+	return out
 }
 
 // prFollowupUnwatchedNote formats a localized explanation for a briefing row whose PR is not currently watched.

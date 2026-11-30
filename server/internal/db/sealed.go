@@ -52,6 +52,15 @@ var sealedSettings = []SealedSetting{
 	{Key: larksyncwire.SettingPrefs, Fields: larksyncwire.SealedPrefsFields},
 	{Key: larksyncwire.SettingBots, List: true, Fields: larksyncwire.SealedBotsFields},
 	{Key: larksyncwire.SettingBindings, List: true, Fields: larksyncwire.SealedBindingsFields},
+	// internal/assistant: the managed channels (storedChannel), the channel ledger's points (ledgerChannel) and the
+	// launchers a channel replaced, kept for a rollback (ledgerLauncher).
+	{Key: "execution.channels", List: true, Fields: []string{"key_sealed", "headers_sealed", "key_reference_sealed"}},
+	{Key: "execution.channels.ledger", List: true, Fields: []string{"key_sealed", "headers_sealed", "key_reference_sealed"}},
+	{Key: "execution.channels.ledger_launchers", List: true, Fields: []string{"key_sealed", "headers_sealed", "env_sealed"}},
+	// internal/extmgr storedKeptSecret: the launcher keys a provider extension gave, kept sealed (secret_kept.go).
+	{Key: "secrets.launcher_kept", List: true, Fields: []string{"value_sealed"}},
+	// internal/extmgr storedWords: references' words a provider extension gave, kept sealed (secret_words.go).
+	{Key: "secrets.described", List: true, Fields: []string{"words_sealed"}},
 }
 
 // SealedSettings are the settings values that hold sealed strings (the packages that write them check theirs is here).
@@ -471,10 +480,10 @@ var ErrKeyRotationBusy = errors.New("another process is rotating the manager's s
 // KeyRotationLock is the key rotation's lock, held on a connection of its own.
 type KeyRotationLock struct{ rel func() }
 
-// LockKeyRotation takes the key rotation's lock, waiting up to wait for another process to let it go
-// (ErrKeyRotationBusy).
+// LockKeyRotation takes the key rotation's lock on a dedicated non-pooled connection,
+// waiting up to wait for another process to let it go (ErrKeyRotationBusy).
 func (d *DB) LockKeyRotation(ctx context.Context, wait time.Duration) (*KeyRotationLock, error) {
-	c, err := d.pool.Acquire(ctx)
+	c, closeConn, err := d.dialDedicatedConn(ctx, "key-rotate")
 	if err != nil {
 		return nil, err
 	}
@@ -482,22 +491,24 @@ func (d *DB) LockKeyRotation(ctx context.Context, wait time.Duration) (*KeyRotat
 	for {
 		var got bool
 		if err := c.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, keyRotationLock).Scan(&got); err != nil {
-			c.Release()
+			closeConn()
 			return nil, err
 		}
 		if got {
 			return &KeyRotationLock{rel: func() {
-				_, _ = c.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, keyRotationLock)
-				c.Release()
+				uCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = c.Exec(uCtx, `SELECT pg_advisory_unlock($1)`, keyRotationLock)
+				closeConn()
 			}}, nil
 		}
 		if !time.Now().Before(deadline) {
-			c.Release()
+			closeConn()
 			return nil, fmt.Errorf("%w (waited %s)", ErrKeyRotationBusy, wait)
 		}
 		select {
 		case <-ctx.Done():
-			c.Release()
+			closeConn()
 			return nil, ctx.Err()
 		case <-time.After(200 * time.Millisecond):
 		}
@@ -514,7 +525,7 @@ func (l *KeyRotationLock) Release() { l.rel() }
 // first; docs/assistant/managers.md "Its own secret.key").
 func (d *DB) OtherManagers(ctx context.Context) (int, error) {
 	var n int
-	err := d.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+	err := d.pool.QueryRow(Control(ctx), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
 		AND coalesce(backend_type, 'client backend') = 'client backend' AND pid <> pg_backend_pid() AND NOT (pid = ANY($1::int4[]))
 		AND (application_name = $2 OR application_name LIKE $2 || '%')`, d.pids.list(), AppManager).Scan(&n)
 	return n, err

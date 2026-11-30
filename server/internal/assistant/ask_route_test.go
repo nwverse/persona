@@ -25,6 +25,13 @@ type routeEnv struct {
 
 func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
 	t.Helper()
+	return newRouteEnvWith(t, st, leaders, nil)
+}
+
+// newRouteEnvWith is newRouteEnv with server's first session list (conv1, lead1) changed by server before anything
+// reads it: a background sessions pass can read the list, then act on it after the test has moved on (#18868).
+func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []proto.Session)) *routeEnv {
+	t.Helper()
 	old := askHoldFor
 	t.Cleanup(func() { askHoldFor = old }) // after the fleet drains below (Cleanup is LIFO), never beside a late digest
 	var ft *fleetTest
@@ -43,6 +50,9 @@ func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
 	ft.d.add("server", "Server")
 	convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
 		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
+	if server != nil {
+		server(convs)
+	}
 	ft.sessions("server", convs...)
 	f.setSessions("server", convs...)
 	agents := []proto.Session{
@@ -975,7 +985,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			e.s.fleet.mu.Unlock()
 			confirmOut := proto.Interaction{
 				ID: "ix_confirm_outbound", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission,
-				ToolName: "agent_send", Summary: "Hand off sensitive details", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+				ToolName: "agent_send", OwnerProposal: true, Summary: "Hand off sensitive details", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 			}
 			e.s.cardAsks.Store(confirmOut.ID, cardConfirmOutbound)
 			t.Cleanup(func() { e.s.cardAsks.Delete(confirmOut.ID) })
@@ -1044,9 +1054,9 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 					res: proto.Resolution{Action: "decline"},
 				},
 				{
-					name: "main_own_permission",
+					name: "main_owner_only_permission",
 					ix: proto.Interaction{
-						ID: "ix_main_own", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission,
+						ID: "ix_main_own", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission, OwnerProposal: true,
 						ToolName: "Bash", Summary: "go test ./...", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 					},
 					res: proto.Resolution{Allow: &allow},
@@ -1058,9 +1068,9 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 					ix   proto.Interaction
 					res  proto.Resolution
 				}{
-					name: "bg_own_permission",
+					name: "background_owner_only_permission",
 					ix: proto.Interaction{
-						ID: "ix_bg_own", MachineID: "server", SessionID: "bg1", Kind: proto.IxPermission,
+						ID: "ix_bg_own", MachineID: "server", SessionID: "bg1", Kind: proto.IxPermission, OwnerProposal: true,
 						ToolName: "Bash", Summary: "go test ./...", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 					},
 					res: proto.Resolution{Allow: &allow},
@@ -1222,5 +1232,32 @@ func TestEscalateLeavesADelegatedCard(t *testing.T) {
 	e.settle()
 	if n := e.pushesOf("ix1"); n != 1 {
 		t.Fatalf("pushed %d times", n)
+	}
+}
+
+func TestAskEscalatePreservesLongMultiParagraphReason(t *testing.T) {
+	database := todoTestDB(t)
+	e := newRouteEnv(t, database, true)
+	ix := askPermission("ix_long", "worker-1")
+	ix.ToolInput = []byte(`{"command":"gh pr comment 12 --body done"}`)
+	_ = e.raise(ix)
+	_ = e.noticeWith("lead1", "interaction_id=ix_long")
+
+	para1 := "Context: " + strings.Repeat("a", 150)
+	para2 := "Decision needed: " + strings.Repeat("b", 150)
+	rawReason := "  " + para1 + "\r\n\r\n\r\n  " + para2 + "  \n"
+	wantReason := para1 + "\n\n" + para2
+
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{
+		"todo_id":   e.todo.ID,
+		"reason":    rawReason,
+		"recommend": "Allow",
+	}); err != nil {
+		t.Fatalf("ask_escalate failed: %v", err)
+	}
+	waitFor(t, "the push", func() bool { return e.pushesOf("ix_long") == 1 })
+	shown := e.lastShown("ix_long")
+	if shown.Delegate == nil || shown.Delegate.Reason != wantReason {
+		t.Fatalf("escalated reason = %q, want %q", shown.Delegate, wantReason)
 	}
 }

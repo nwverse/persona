@@ -7,9 +7,11 @@ import (
 )
 
 type Launcher struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	Model   string `json:"model"`
+	Name string `json:"name"`
+	// QuotaScope is the opaque execution account instance advertised by the node.
+	QuotaScope string `json:"quota_scope,omitempty"`
+	BaseURL    string `json:"base_url"`
+	Model      string `json:"model"`
 	// Source: "zshrc" (a function in the machine's ~/.zshrc), "path" (a wrapper script on its PATH, node/pathlaunchers.go), "persona" (managed in Settings › Models, the manager's assistant/models_launchers.go) "claude_desktop" (claude-desktop, a new session in Claude's desktop app, node/claudedesktop_new.go) or "codex_app" (codex-app, a new chat in the Codex App, node/codexapp_new.go). Empty
 	// from an older node: zshrc.
 	Source string `json:"source,omitempty"`
@@ -97,15 +99,28 @@ type LauncherDetail struct {
 
 // LauncherCheck is one "Test" run: a real one-word request through the launcher.
 type LauncherCheck struct {
-	OK     bool   `json:"ok"`
-	Agent  string `json:"agent,omitempty"`
-	Model  string `json:"model,omitempty"` // which model answered
-	Answer string `json:"answer,omitempty"`
-	Millis int    `json:"millis"`
-	Error  string `json:"error,omitempty"`
+	QuotaScope string `json:"quota_scope,omitempty"`
+	OK         bool   `json:"ok"`
+	Agent      string `json:"agent,omitempty"`
+	Model      string `json:"model,omitempty"` // which model answered
+	Answer     string `json:"answer,omitempty"`
+	Millis     int    `json:"millis"`
+	Error      string `json:"error,omitempty"`
 	// AssistantTurn: the check ran as the assistant runs a turn of conversation (launchers.check assistant_turn, a node
 	// with launcher_check_assistant_turn, Claude Code launchers only); absent, it was the plain check.
 	AssistantTurn bool `json:"assistant_turn,omitempty"`
+}
+
+// FailOnCLIError turns a passing check whose whole answer is the CLI's error line (CLIErrorKind: a used-up quota, a
+// signed-out account, the service's own error) into the failure it is: the line becomes Error, and nothing answered
+// (#18444). The test used to say such a launcher works while every request on it failed.
+func (c *LauncherCheck) FailOnCLIError() {
+	if !c.OK {
+		return
+	}
+	if kind, _ := CLIErrorKind(c.Answer); kind != "" {
+		c.OK, c.Error, c.Answer = false, strings.TrimSpace(c.Answer), ""
+	}
 }
 
 // ClaudeAuthStatus is what a node's claude.auth_status found: `claude auth status --json` run as the launcher runs
@@ -195,6 +210,11 @@ type AgentModel struct {
 	// context window on this launcher (Claude Code's tier aliases on a gateway whose tiers name one model, #10365,
 	// assistant/models_launchers_fold.go). Each still picks this row: a saved pick of one keeps working.
 	Aliases []string `json:"aliases,omitempty"`
+	// EffortModels: the upstream takes this model's effort as a model id suffix, and the manager folded those ids into
+	// this one row (docs/assistant/model-config.md "One row per model"): the id each effort runs as, by effort. They
+	// are in Aliases too. A pick is this row's id and an effort; the hub sends the suffixed id (the effort is not passed
+	// on its own), and a running session that names one of them runs this row at that effort.
+	EffortModels map[string]string `json:"effort_models,omitempty"`
 }
 
 type LauncherEnv struct {
@@ -229,8 +249,17 @@ type ManagedLauncher struct {
 	// Code tier, and the gateway's own needs. All optional; an older launcher reads as before.
 	//
 	// Models: the gateway's models with their context window and thinking levels (the first is not the default; Model
-	// is). A model whose window is over 200K runs as "<id>[1m]" (CLI and SDK), its compact window capped to it.
+	// is). A model whose window is over 200K runs as "<id>[1m]" (CLI and SDK), its compact window capped to it, unless
+	// DisableOneMillionSuffix turns the name marker off for a relay whose catalog names bare IDs.
 	Models []ProviderModel `json:"models,omitempty"`
+	// DisableOneMillionSuffix opts out of Persona's automatic "[1m]" model-name marker (node sdkModel/tierModel).
+	// False (the zero value, and every record saved before this field) keeps the historical behavior: the session model
+	// gets the marker when its declared window is over 200K, and an explicit tier/small/subagent model when its window is
+	// 1M or more. Set it for a gateway whose model catalog lists bare IDs with the window as a numeric field and does not
+	// route the marked spelling: the stored IDs pass through unchanged, while the context window is still sent
+	// numerically (CLAUDE_CODE_MAX_CONTEXT_TOKENS / CLAUDE_CODE_AUTO_COMPACT_WINDOW from MaxContext, CompactWindow and
+	// Models[].ContextWindow). An ID that already ends in "[1m]" is always kept as written.
+	DisableOneMillionSuffix bool `json:"disable_one_million_suffix,omitempty"`
 	// The model of each Claude Code tier (ANTHROPIC_DEFAULT_*_MODEL); "" is Model.
 	OpusModel   string `json:"opus_model,omitempty"`
 	SonnetModel string `json:"sonnet_model,omitempty"`
@@ -273,6 +302,14 @@ type ManagedLauncher struct {
 	Withheld bool `json:"withheld,omitempty"`
 	// Rev changes whenever the provider is saved: a node drops what it pulled of an older one.
 	Rev string `json:"rev,omitempty"`
+	// ProcRev (launchers.catalog only) changes when what a running process was started with does: everything Rev
+	// follows but the model list (docs/assistant/execution-spec.md, "Switch levels"). A node keys its processes by it,
+	// so a change of the models alone restarts none; "" (an older hub) keys them by the whole entry, as before.
+	ProcRev string `json:"proc_rev,omitempty"`
+	// Channel is the managed channel this launcher is a read-only alias of (docs/assistant/execution-spec.md): its key,
+	// Base URL, headers, proxy and scope are the channel's, shared by every runtime the channel runs. "" is a launcher
+	// of its own, as before channels.
+	Channel string `json:"channel,omitempty"`
 }
 
 // The values of ManagedLauncher.Delivery and OwnService.

@@ -15,6 +15,7 @@ import { stateName } from "../../lib/state-labels";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
+import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
 import { AssistantActionBar, DOCK_CAPSULE, FeedLineView, TaskDock } from "./Tasks";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -34,6 +35,9 @@ let moreTodos: Todo[];
 let moreSessions: Session[];
 let moreInteractions: Interaction[];
 let mainChat: string | undefined;
+/** The assistant's conversations and other fields of GET /assistant, answered once a test sets `mainChat`. */
+let moreConversations: Session[];
+let assistantExtra: Record<string, unknown>;
 const feed: FeedItem[] = [
   { id: "tray-plan-event", conversation, at, kind: "plan", ref: plan.id },
   { id: "tray-task-event", conversation, at, kind: "task", ref: "tray-task" },
@@ -49,11 +53,13 @@ beforeEach(async () => {
   moreSessions = [];
   moreInteractions = [];
   mainChat = undefined;
+  moreConversations = [];
+  assistantExtra = {};
   todo = { id: "tray-task", title: "Demo task", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, pr_url: "https://github.com/example/demo/pull/42", agents: [{ machine_id: "demo", session_id: "worker", linked_at: at }], supervision: { supervisor: conversation, progress: { kind: "progress", step: 2, steps: 5, text: "Run the checks", at } } };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
     if (init?.method && init.method !== "GET") writes.push(path);
-    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: [] } : {};
+    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
   await act(async () => {
@@ -534,9 +540,9 @@ describe("Assistant Needs you / In progress trays", () => {
   it("draws the dispatched Agent as a hand-off card that opens it in the side panel, or its page set to Full page, not the In progress tray (#3700, #5096, #5424)", () => {
     const card = host.querySelector<HTMLButtonElement>('[data-handoff-card="demo/worker"]')!;
     expect(card.tagName).toBe("BUTTON");
-    // the Agent's own title, New (the plan started it), and its state
+    // the Agent's own title, Started, and its state
     expect(card.textContent).toContain("Demo agent");
-    expect(card.querySelector('[data-handoff-wake="created"]')?.textContent).toBe(t("assistant-tasks.handoff_wake_created"));
+    expect(card.querySelector('[data-handoff-wake="started"]')?.textContent).toBe(t("assistant-tasks.handoff_wake_started"));
     expect(card.querySelector('[data-handoff-state="working"]')).not.toBeNull();
     act(() => card.click());
     expect(getPanel()).toEqual({ kind: "agent", mid: "demo", sid: "worker" });
@@ -569,9 +575,21 @@ describe("Assistant Needs you / In progress trays", () => {
     getFeedState().plans[many.id] = many;
     try {
       act(() => root.render(<StrictMode><AssistantActionBar conversation={conversation} /><FeedLineView item={{ id: "many-event", conversation, at, kind: "plan", ref: many.id }} simplified /></StrictMode>));
-      // one card per Agent in plan order, no heading over them (cindy stacks cards)
+      await act(async () => {
+        await vi.dynamicImportSettled();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      // 3+ cards default to a compact summary group (#17766) while surfacing up to 2 urgent attention cards (failed + needs_you)
       const group = host.querySelector("[data-handoff-cards]")!;
       expect(group.getAttribute("data-handoff-cards")).toBe("4");
+      expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+      const toggle = group.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      const surfaced = [...group.querySelectorAll<HTMLElement>("[data-handoff-card]")];
+      expect(surfaced.map((el) => el.getAttribute("data-handoff-card"))).toEqual(["tray-plan-many/2", "demo/second"]);
+      // expanding reveals all 4 cards in original plan order with no duplicates
+      act(() => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
       const cards = [...group.querySelectorAll<HTMLElement>("[data-handoff-card]")];
       expect(cards.map((el) => [el.tagName, el.getAttribute("data-handoff-card")])).toEqual([["BUTTON", "demo/worker"], ["BUTTON", "demo/second"], ["BUTTON", "demo/third"], ["DIV", "tray-plan-many/2"]]);
       // an Agent that needs you says so on its card; one without a title of its own takes its task's
@@ -1492,7 +1510,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("needs").textContent).toBe(label.needs);
 
     // Escalated via ask_escalate (`!delegating`, `delegate` set, hub view `needs_you` / `agent_asks`):
-    // visible, counted, renders CommandScreenCard, and Allow resolves the exact screen card.
+    // visible, counted, renders CommandScreenCard, and confirmation resolves the exact screen card.
     moreInteractions = [{ ...baseScreen, delegating: false, delegate: { reason: "Deleting build output needs owner approval", recommend: "Allow" } }];
     await act(async () => {
       await refresh();
@@ -1521,6 +1539,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(writes.slice(before)).toEqual([]);
+    const confirm = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("approval-impact.confirm"))!;
+    await act(async () => confirm.click());
     expect(writes.slice(before)).toEqual([`/api/v1/interactions/${screenID}/resolve`]);
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === `/api/v1/interactions/${screenID}/resolve` && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ option: "1" });
@@ -1582,6 +1603,9 @@ describe("Assistant Needs you / In progress trays", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(writes.slice(before)).toEqual([]);
+    const confirm = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("approval-impact.confirm"))!;
+    await act(async () => confirm.click());
     expect(writes.slice(before)).toEqual([`/api/v1/interactions/${permID}/resolve`]);
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === `/api/v1/interactions/${permID}/resolve` && init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ allow: true });
@@ -1637,5 +1661,107 @@ describe("Assistant Needs you / In progress trays", () => {
       dockHost.remove();
       act(() => resetManagerChoice());
     }
+  });
+});
+
+describe("Task rows opened by another conversation (#18618)", () => {
+  const side = { machine_id: "demo", session_id: "side-chat", title: "Quarterly pricing research", cwd: "/demo", state: "idle", status: "idle", updated_at: at, assistant: true } as Session;
+  const shortName = "Quarterly p…";
+  const sources = (row: Element) => [...row.querySelectorAll<HTMLElement>("[data-task-source]")];
+  const slot = (title: string) => [...host.querySelectorAll("[data-task-slot]")].find((r) => r.querySelector(".font-semibold")?.textContent === title)!;
+  const needsRow = (id: string) => host.querySelector(`[data-needs-row="task:${id}"]`)!;
+  const decision = (id: string, origin: string, supervisor = origin): Todo => ({
+    id, title: `Decide ${id}`, origin, quiet: true, created_at: at, updated_at: at,
+    supervision: { state: "needs_user", supervisor },
+    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A" }, { label: "B" }] },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  });
+
+  it("labels the main chat's In progress rows another conversation opened, before the To-do chip, and opens it there", async () => {
+    mainChat = conversation;
+    const trip = { ...side, session_id: "trip-chat", title: "Trip", space: "trips" } as Session;
+    moreConversations = [side, trip];
+    const agents = [{ machine_id: "demo", session_id: "quiet-worker", linked_at: at }];
+    moreTodos = [
+      { ...todo, id: "side-task", title: "Rank tuning", origin: "side-chat", plan_id: undefined, stage: "merge", agents, supervision: undefined },
+      // no origin: the supervising conversation is the source
+      { ...todo, id: "supervised-task", title: "Supervised elsewhere", origin: undefined, plan_id: undefined, agents, supervision: { supervisor: "side-chat" } },
+      { ...todo, id: "trip-task", title: "Book the trip", origin: "trip-chat", plan_id: undefined, agents, supervision: undefined },
+    ];
+    await act(async () => {
+      await refresh();
+      await refreshTodos();
+      upsertSession({ machine_id: "demo", session_id: "quiet-worker", title: "Quiet agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    act(() => entry("running").click());
+    const row = slot("Rank tuning");
+    // one beside the title, one leading the subtitle line; the row's width shows one of them
+    const [inline, narrow] = sources(row);
+    expect(sources(row)).toHaveLength(2);
+    expect(inline.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    expect(inline.title).toBe(t("assistant-tasks.source_from", { name: side.title }));
+    expect(inline.getAttribute("role")).toBe("link");
+    expect(narrow.textContent).toBe(inline.textContent);
+    const chip = row.querySelector("[data-task-todo-state]")!;
+    expect(chip.textContent).toBe(t("assistant-tasks.todo_chip", { state: t("assistant-tasks.todo_waiting_merge") }));
+    expect(inline.parentElement).toBe(chip.parentElement);
+    expect(inline.compareDocumentPosition(chip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(narrow.parentElement).not.toBe(chip.parentElement);
+    // the row's width shows one of the two (a container query jsdom does not evaluate)
+    expect(inline.className).toContain(SOURCE_INLINE);
+    expect(narrow.className).toContain(SOURCE_NARROW);
+    expect(sources(slot("Supervised elsewhere"))[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    // this conversation's own task says nothing
+    expect(sources(slot("Demo task"))).toHaveLength(0);
+    act(() => inline.click());
+    expect(opened()).toContain("/side-chat");
+    expect(getPanel()).toBeNull();
+    // a space's conversation opens on its track, where its tasks show
+    act(() => sources(slot("Book the trip"))[0].click());
+    expect(opened()).toContain("/tracks/trips/trip-chat");
+    expect(getPanel()).toBeNull();
+  });
+
+  it.each([true, false])("does not repeat the source inside a Needs you group headed by it (grouping on=%s)", async (folded) => {
+    mainChat = conversation;
+    moreConversations = [side];
+    assistantExtra = { main_background_folded: folded };
+    // the third is supervised by another conversation than the one that opened it: its heading names the supervisor
+    moreTodos = [decision("side-review", "side-chat"), decision("gone-review", "gone-chat"), decision("handed-review", "side-chat", "gone-chat")];
+    await act(async () => refresh());
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const row = needsRow("side-review");
+    expect(row).not.toBeNull();
+    const gone = needsRow("gone-review");
+    const handed = needsRow("handed-review");
+    expect(sources(handed)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    if (folded) {
+      expect(row.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("side-chat");
+      expect(sources(row)).toHaveLength(0);
+      expect(sources(gone)).toHaveLength(0);
+      expect(handed.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("gone-chat");
+    } else {
+      expect(row.closest("[data-needs-supervisor]")).toBeNull();
+      expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+      // a conversation the page knows nothing of: the groups' word, and nothing to open
+      const unknown = sources(gone)[0];
+      expect(unknown?.textContent).toBe(t("assistant-tasks.source_from", { name: t("assistant-tasks.needs_group_another") }));
+      expect(unknown?.getAttribute("role")).toBeNull();
+    }
+  });
+
+  it("labels a verification the main chat opened in the conversation supervising it", async () => {
+    mainChat = "main-chat";
+    moreTodos = [{
+      id: "verify-from-main", title: "Check the main chat's work", quiet: true, origin: "main-chat", created_at: at, updated_at: at,
+      supervision: { state: "user_check", supervisor: conversation },
+      ask: { verdict: "Please verify the result", asked_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 },
+    }];
+    await act(async () => refresh());
+    await act(async () => entry("needs").click());
+    const row = needsRow("verify-from-main");
+    expect(row.closest("[data-needs-supervisor]")).toBeNull();
+    expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: t("sidebar.main_chat") }));
   });
 });

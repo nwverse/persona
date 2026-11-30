@@ -75,7 +75,7 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	e.s.todos.todos[blockedID].UpdatedAt = idleSince
 	e.s.todos.todos[blockedID].Supervision.UpdatedAt = idleSince
 	e.s.todos.mu.Unlock()
-	if _, err := e.s.AddTodoBlocker(ctx, blockedID, todoBlockerKindExternalPR, "https://github.com/example/upstream/pull/42", ""); err != nil {
+	if _, err := e.s.AddTodoBlocker(ctx, blockedID, todoBlockerKindPRMerged, "https://github.com/example/upstream/pull/42", ""); err != nil {
 		t.Fatalf("AddTodoBlocker: %v", err)
 	}
 
@@ -123,7 +123,9 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 		t.Fatalf("listedTodos: %v", err)
 	}
 	p := e.s.viewed(ctx, listed, now)
-	board := buildTodoBoardProjection(listed, e.s.todoBoardDirectionLabels(ctx))
+	directions := e.s.todoDirectionLabels(ctx, e.s.settings(ctx))
+	e.s.populateTodoEffectiveDirections(listed, directions)
+	board := buildTodoBoardProjectionWithOptions(listed, directions, true, p.counts())
 	treeOpen := leadDir.Counts.NeedsYou + leadDir.Counts.Working + leadDir.Counts.Review + leadDir.Counts.Stuck + leadDir.Counts.Planned
 	if treeOpen != board.Counts.OpenTotal {
 		t.Fatalf("direction tree open count (%d) != board projection OpenTotal (%d)", treeOpen, board.Counts.OpenTotal)
@@ -202,7 +204,7 @@ func TestTodosV2ProjectionUnifyLeaderReports(t *testing.T) {
 	e.s.todos.todos[blockedID].UpdatedAt = idleAt
 	e.s.todos.todos[blockedID].Supervision.UpdatedAt = idleAt
 	e.s.todos.mu.Unlock()
-	if _, err := e.s.AddTodoBlocker(ctx, blockedID, todoBlockerKindExternalPR, "https://github.com/example/repo/pull/77", ""); err != nil {
+	if _, err := e.s.AddTodoBlocker(ctx, blockedID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/77", ""); err != nil {
 		t.Fatalf("AddTodoBlocker: %v", err)
 	}
 
@@ -237,7 +239,7 @@ func TestTodosV2ProjectionUnifyLeaderReports(t *testing.T) {
 	eLegacy.s.todos.todos[legacyBlockedID].UpdatedAt = idleAt
 	eLegacy.s.todos.todos[legacyBlockedID].Supervision.UpdatedAt = idleAt
 	eLegacy.s.todos.mu.Unlock()
-	if _, err := eLegacy.s.AddTodoBlocker(ctx, legacyBlockedID, todoBlockerKindExternalPR, "https://github.com/example/repo/pull/77", ""); err != nil {
+	if _, err := eLegacy.s.AddTodoBlocker(ctx, legacyBlockedID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/77", ""); err != nil {
 		t.Fatalf("AddTodoBlocker legacy: %v", err)
 	}
 	legacyGot := eLegacy.reports(now, true)
@@ -340,10 +342,10 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 			UpdatedAt:    agedPendingSince,
 		},
 	}
-	if rule := snapshotDoneRuleWithConfig(agedPending, nil, nil, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
+	if rule, _ := snapshotDoneRuleWithConfig(agedPending, nil, nil, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
 		t.Fatalf("todos_v2=true aged pending_review (>12h SLA): want %q, got %q", ruleOwnerDecides, rule)
 	}
-	if rule := snapshotDoneRuleWithConfig(agedPending, nil, nil, nil, nil, now, time.UTC, cfgLegacy); rule != ruleFinishedUnseen {
+	if rule, _ := snapshotDoneRuleWithConfig(agedPending, nil, nil, nil, nil, now, time.UTC, cfgLegacy); rule != ruleFinishedUnseen {
 		t.Fatalf("todos_v2=false aged pending_review: want legacy %q, got %q", ruleFinishedUnseen, rule)
 	}
 
@@ -360,23 +362,98 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 			UpdatedAt:    freshPendingSince,
 		},
 	}
-	if rule := snapshotDoneRuleWithConfig(freshPending, nil, nil, nil, nil, now, time.UTC, cfgV2); rule != ruleAgentRunning {
+	if rule, _ := snapshotDoneRuleWithConfig(freshPending, nil, nil, nil, nil, now, time.UTC, cfgV2); rule != ruleAgentRunning {
 		t.Fatalf("todos_v2=true fresh pending_review (<12h SLA): want %q, got %q", ruleAgentRunning, rule)
 	}
 
 	// Can-wait decision: within 24h SLA -> not owner_decides; past 24h SLA -> owner_decides.
-	canWaitFresh := &todoAsk{Outcome: outcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-6 * time.Hour), ForBriefing: true}
-	canWaitAged := &todoAsk{Outcome: outcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-30 * time.Hour), ForBriefing: true}
+	canWaitFresh := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-6 * time.Hour), ForBriefing: true}}
+	canWaitAged := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-30 * time.Hour), ForBriefing: true}}
 	plainTodo := Todo{ID: "todo_cw", Title: "Can wait task", CreatedAt: now.Add(-40 * time.Hour), UpdatedAt: now.Add(-6 * time.Hour)}
-	if rule := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgV2); rule == ruleOwnerDecides {
+	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgV2); rule == ruleOwnerDecides {
 		t.Fatalf("todos_v2=true can_wait within 24h SLA must not escalate to %q", ruleOwnerDecides)
 	}
-	if rule := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitAged, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
+	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitAged, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
 		t.Fatalf("todos_v2=true can_wait past 24h SLA: want %q, got %q", ruleOwnerDecides, rule)
 	}
 	// Legacy ignores ForBriefing and immediately treats outcomeDecide as ruleOwnerDecides.
-	if rule := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgLegacy); rule != ruleOwnerDecides {
+	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgLegacy); rule != ruleOwnerDecides {
 		t.Fatalf("todos_v2=false can_wait should preserve legacy %q, got %q", ruleOwnerDecides, rule)
+	}
+}
+
+func TestTodosV2TasksSnapshotUsesProjectedCanWait(t *testing.T) {
+	s := manyTodos(0)
+	now := time.Now().UTC()
+	for _, decision := range []struct {
+		id  string
+		age time.Duration
+	}{
+		{"todo_deferred", time.Hour},
+		{"todo_escalated", 25 * time.Hour},
+	} {
+		at := now.Add(-decision.age)
+		s.todos.mu.Lock()
+		s.todos.todos[decision.id] = &Todo{ID: decision.id, Title: "Review a change", Origin: "conv_main",
+			CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+			Supervision: &Supervision{State: reviewNeedsUser, Supervisor: "conv_main", UpdatedAt: at,
+				Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Reason: "Choose a rollout option"}}}}
+		s.todos.mu.Unlock()
+		s.accept.mu.Lock()
+		if s.accept.asks == nil {
+			s.accept.asks = map[string]*acceptAsk{}
+		}
+		s.accept.loaded = true
+		s.accept.asks[decision.id] = &acceptAsk{AskedAt: at, Conclusion: true, Outcome: outcomeDecide,
+			Reason: "Choose a rollout option", Recommend: "Start with a pilot", ForBriefing: true}
+		s.accept.mu.Unlock()
+	}
+	for _, v2 := range []bool{true, false} {
+		setSettings(t, s, func(v *Settings) {
+			v.TodosV2 = boolPtr(v2)
+			v.TodosV2CanWaitSLAHours = intPtr(24)
+		})
+		var order []string
+		for _, task := range s.snapshotTasks(t.Context(), "") {
+			order = append(order, task.ID)
+			want := taskStateLabel("owner_wait")
+			if v2 && task.ID == "todo_deferred" {
+				want = "可稍后处理" // i18n-ignore: expected model snapshot text
+				if task.Health == taskStateLabel("owner_wait") {
+					t.Errorf("deferred task still has an active owner wait in its health: %+v", task)
+				}
+			}
+			if task.State != want {
+				t.Errorf("snapshot v2=%v: %s state = %q, want %q", v2, task.ID, task.State, want)
+			}
+		}
+		if len(order) != 2 || v2 && order[0] != "todo_escalated" {
+			t.Errorf("snapshot v2=%v task order = %v", v2, order)
+		}
+	}
+}
+
+func TestTodosV2ChildSummaryExcludesSomedayAndDeferredAttention(t *testing.T) {
+	items := []listedTodo{
+		{Todo: Todo{ID: "parent"}},
+		{Todo: Todo{ID: "immediate", PartOf: "parent"}},
+		{Todo: Todo{ID: "quiet", PartOf: "parent", Quiet: true}},
+		{Todo: Todo{ID: "deferred", PartOf: "parent"}},
+		{Todo: Todo{ID: "someday", PartOf: "parent"}},
+		{Todo: Todo{ID: "closed", PartOf: "parent"}},
+	}
+	views := []assistantwire.TodoSummary{
+		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
+		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
+		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
+		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionCanWait, CanWait: true},
+		{Phase: assistantwire.TodoPhaseSomeday, Section: assistantwire.TodoListSectionSomeday},
+		{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionJustFinished},
+	}
+	populateTodoChildSummaries(items, views)
+	want := assistantwire.TodoChildSummary{Total: 5, Open: 3, NeedsYou: 1, Done: 1}
+	if got := items[0].ChildSummary; got == nil || *got != want {
+		t.Fatalf("child_summary = %+v, want %+v", got, want)
 	}
 }
 
@@ -472,14 +549,14 @@ func TestTodosV2ProjectionUnifyParentChildSummary(t *testing.T) {
 	if gotParent.ChildSummary == nil {
 		t.Fatalf("expected non-nil child_summary on parent goal under todos_v2=true")
 	}
-	wantParent := todoChildSummary{Total: 5, Open: 3, NeedsYou: 1, Working: 1, Done: 2}
+	wantParent := assistantwire.TodoChildSummary{Total: 5, Open: 3, NeedsYou: 1, Working: 1, Done: 2}
 	if *gotParent.ChildSummary != wantParent {
 		t.Fatalf("parent child_summary: want %+v, got %+v", wantParent, *gotParent.ChildSummary)
 	}
 
 	// childOpen has 1 direct grandchild -> gets its own child_summary (and grandchild is NOT double-counted on parent).
 	gotChildOpen := byID[childOpen.ID]
-	if gotChildOpen.ChildSummary == nil || *gotChildOpen.ChildSummary != (todoChildSummary{Total: 1, Open: 1}) {
+	if gotChildOpen.ChildSummary == nil || *gotChildOpen.ChildSummary != (assistantwire.TodoChildSummary{Total: 1, Open: 1}) {
 		t.Fatalf("childOpen child_summary: want {Total:1 Open:1}, got %+v", gotChildOpen.ChildSummary)
 	}
 
@@ -525,7 +602,7 @@ func TestTodosV2ProjectionUnifyParentChildSummary(t *testing.T) {
 			if item.DoneAt != nil {
 				t.Fatalf("parent with all children done must NOT be auto-closed")
 			}
-			if item.ChildSummary == nil || *item.ChildSummary != (todoChildSummary{Total: 1, Open: 0, Done: 1}) {
+			if item.ChildSummary == nil || *item.ChildSummary != (assistantwire.TodoChildSummary{Total: 1, Open: 0, Done: 1}) {
 				t.Fatalf("allDoneParent child_summary: want {Total:1 Done:1}, got %+v", item.ChildSummary)
 			}
 		}

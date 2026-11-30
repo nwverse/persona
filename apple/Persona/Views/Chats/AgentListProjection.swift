@@ -228,6 +228,8 @@ nonisolated struct AgentListProjection: Sendable {
         var grouping = "repo"
         var sort = "state"
         var filter = AgentFilter.all
+        /// The native Agent console's Running segment (#17129): terminal agents that still have a live pane, by machine.
+        var runningTerminalOnly = false
         var query = ""
         var searchScope = AgentSearchScope.all
         var searchAsCode = false
@@ -346,7 +348,13 @@ nonisolated struct AgentListProjection: Sendable {
     var hasSearchResults: Bool { !base.isEmpty || !tree.isEmpty }
 
     static func preparedSessions(_ input: Input) -> [Session] {
-        let visible = input.sessions.filter { input.settings.listQuery.includeHidden || $0.hiddenByDirectory != true }
+        let online = Set(input.machines.filter(\.online).map(\.ref))
+        let visible = input.sessions.filter { session in
+            guard input.settings.listQuery.includeHidden || session.hiddenByDirectory != true else { return false }
+            guard input.settings.runningTerminalOnly else { return true }
+            return session.source == .terminal && session.state != .offline && session.state != .unknown &&
+                session.status != .offline && online.contains(session.machineRef)
+        }
         return ChildSessions.fold(SideFold.fold(visible, groups: input.settings.sideFold).listed, asks: input.asks)
     }
 
@@ -451,9 +459,9 @@ nonisolated struct AgentListProjection: Sendable {
         result.pinnedAgents = result.filtered.filter { settings.pinned($0.key) }
             .map { (session: $0, rank: settings.preferences[$0.group]?.pins.sessions.firstIndex(of: "\($0.machineID)/\($0.sessionID)") ?? 0) }
             .sorted { $0.rank < $1.rank }.map(\.session)
-        result.unread = result.filtered.filter { $0.state == .unread }.map(\.key)
+        result.unread = result.filtered.filter { $0.agentView.isUnseen }.map(\.key)
         for session in result.base {
-            if session.state == .unread { result.needsSeen[session.key] = .unread }
+            if session.agentView.isUnseen { result.needsSeen[session.key] = .unread }
             else if session.showsJustFinished(muted: settings.muted(session)) { result.needsSeen[session.key] = .justFinished }
         }
         if !settings.heldSeen.isEmpty || settings.held != nil { result.heldSeen = result.filtered.filter(order.isHeldSeen).map(\.key) }

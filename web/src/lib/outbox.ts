@@ -10,11 +10,11 @@ import { api, ApiError, credentialOwner, errorText, getToken, sessionPath } from
 import { pickedLauncher, pickedModel, conversationKey } from "./assistant-chat";
 import { showLauncherNote, startConversation } from "./assistant-start";
 import { removeStoredValue, storedValue, storeValue } from "./compatibility";
-import { uuid } from "./format";
+import { isUUID, uuid } from "./format";
 import { conversationPage } from "./conversation-page";
 import { navigate } from "./router";
-import { getState, refreshAssistant, setOutbox } from "./store";
-import { chosenManager, noteConversation, otherManager, ownerHeaders } from "./manager-choice";
+import { getState, onHubEvent, refreshAssistant, setOutbox, subscribe } from "./store";
+import { chosenManager, noteConversation, otherManager, ownerHeaders, stampedHeaders } from "./manager-choice";
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
@@ -53,6 +53,8 @@ export interface OutboxEntry {
   /** Its send ended with delivered "unknown" (no answer in the hub's time, the link dropped while it went): Check reads
    *  the same operation and refreshes the transcript, never another message POST. A reliable copy shows it as sent. */
   inDoubt?: boolean;
+  /** The latest automatic check could not establish delivery. The manual Check can try the same read again. */
+  checkFailed?: true;
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
   relay?: string;
@@ -171,11 +173,18 @@ function dialogOpenText(dialog: unknown): string {
   return title ? t("lib-outbox.dialog_open_named", { dialog: title }) : t("lib-outbox.dialog_open");
 }
 
+/** A message refused (409, nothing delivered) because its conversation is moving to another launcher right now (the
+ *  manager's `reason: "switching"`, logical_calls.go logicalSwitchingRefusal): it stays a failed bubble with Retry, and
+ *  says so, never a bare "busy". */
+export const conversationSwitching = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 409 && e.body.reason === "switching" && e.body.delivered === "none";
+
 /** Why it didn't go, in words. */
 export function failureText(e: unknown): string {
   if (e instanceof ApiError && e.code === "input_draft") return t("lib-outbox.input_draft");
   if (e instanceof ApiError && e.code === "dialog_open") return dialogOpenText(e.body.dialog);
   if (e instanceof ApiError && e.body.delivered === "unknown") return inDoubtReason(e.code, e.body.relay_reason) ?? t("lib-outbox.delivery_unknown");
+  if (conversationSwitching(e)) return t("lib-outbox.conversation_switching");
   return errorText(e);
 }
 
@@ -256,7 +265,8 @@ function failureDetails(err: unknown): FailureDetails {
 
 /** A failed entry's fields for the error its send ended with. */
 function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | "clearable" | "newId" | "inDoubt" | "relay"> {
-  const inDoubt = err instanceof ApiError && err.body.delivered === "unknown";
+  // A retry whose ID is already reserved must check that operation before another send can use a fresh ID.
+  const inDoubt = err instanceof ApiError && (err.body.delivered === "unknown" || err.code === "op_id_reused");
   const relay = err instanceof ApiError && typeof err.body.relay_reason === "string" ? err.body.relay_reason : undefined;
   return {
     ...failureDetails(err),
@@ -428,7 +438,11 @@ export function restoreOutbox(mid: string, sid: string, inFlight: string[] = [])
     ...k, images, restored: true,
     ...(k.state === "sent"
       ? { ...clearFailure, state: "sent" }
-      : { state: "failed", lostImages, error: lostImages ? t("lib-outbox.not_confirmed_images") : k.error ?? t("lib-outbox.not_confirmed") }),
+      : {
+        state: "failed", lostImages,
+        error: lostImages ? t("lib-outbox.not_confirmed_images")
+          : k.error ?? t(k.inDoubt ? "lib-outbox.delivery_unknown" : "lib-outbox.not_confirmed"),
+      }),
   }));
   setOutbox(key, [...list(key), ...entries]);
 }
@@ -530,8 +544,10 @@ interface ClientOperation {
   result?: { status?: number; body?: string };
 }
 
-export type OutboxCheck = "applied" | "not_applied" | "unknown" | "stale";
-const checks = new Map<string, Promise<OutboxCheck>>();
+export type OutboxCheck = "applied" | "not_applied" | "unknown" | "unavailable" | "stale";
+// The hub retains client operations for 30 days. Give recent sends room for clock skew.
+const MISSING_OP_RETRY_MS = 24 * 60 * 60 * 1000;
+const checks = new WeakMap<OutboxEntry, Promise<OutboxCheck>>();
 const rechecks = new Map<string, Set<() => void>>();
 
 /** Every mounted view of a conversation receives late Check refreshes, including for a Check started before a leave
@@ -551,77 +567,142 @@ function messageOperation(op: ClientOperation, mid: string, sid: string, id: str
   // Go stores r.URL.Path, already decoded once. Compare the raw ids directly: decoding the receipt again would turn a
   // literal "%2F" in an id into a slash. Also accept the previously encoded form for compatibility.
   const decoded = `/api/v1/sessions/${mid}/${sid}/messages`, encoded = `/api/v1${sessionPath(mid, sid)}/messages`;
-  return op.id?.toLowerCase() === id.toLowerCase() && op.kind === "message" && (op.target?.path === decoded || op.target?.path === encoded);
+  return typeof op?.id === "string" && op.id.toLowerCase() === id.toLowerCase() && op.kind === "message" &&
+    (op.target?.path === decoded || op.target?.path === encoded);
 }
 
-/** The original HTTP reason on a definite receipt, without putting the operation's internals in the bubble. */
-function operationFailure(op: ClientOperation): FailureDetails {
+/** The saved HTTP outcome, when the hub recorded one. A recovered operation may have no result. */
+function operationOutcome(op: ClientOperation): ApiError | undefined {
   const saved = op.result;
-  if (saved?.body && typeof saved.status === "number") {
-    try {
-      const bytes = Uint8Array.from(atob(saved.body), (c) => c.charCodeAt(0));
-      const body = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
-      const message = typeof body.error === "string" && body.error ? body.error : `HTTP ${saved.status}`;
-      return failureDetails(new ApiError(saved.status, message, body));
-    } catch {
-      // A receipt without readable original JSON still has its authoritative state below.
+  if (!saved?.body || typeof saved.status !== "number") return;
+  try {
+    const bytes = Uint8Array.from(atob(saved.body), (c) => c.charCodeAt(0));
+    const body = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+    const message = typeof body.error === "string" && body.error ? body.error : `HTTP ${saved.status}`;
+    return new ApiError(saved.status, message, body);
+  } catch {
+    // Missing or unreadable results have only the operation's state.
+  }
+}
+
+function refreshOutboxTranscript(key: string) {
+  // Snapshot the registrations: a reload can mount or unmount a view.
+  for (const recheck of [...(rechecks.get(key) ?? [])]) {
+    try { recheck(); } catch {
+      // A view that closed cannot refresh; the other views still can.
     }
   }
-  return { ...clearFailure, error: t("lib-outbox.delivery_failed") };
 }
 
-/** Read-only reconciliation of an uncertain send: query its original operation, then let the open transcript's ordinary
- *  echo check run. Only a saved success or a reliable echo settles it; only a saved definite failure brings Retry back. */
+/** Read-only reconciliation of an uncertain send. A saved success or a reliable echo settles it.
+ *  A definite failure or a missing recent operation brings Retry back. */
 export function checkOutbox(mid: string, sid: string, id: string): Promise<OutboxCheck> {
-  const key = outboxKey(mid, sid), checkKey = `${key}/${id}`;
-  const existing = checks.get(checkKey);
+  return readDelivery(mid, sid, id, true);
+}
+
+function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean): Promise<OutboxCheck> {
+  const key = outboxKey(mid, sid);
+  const entry = list(key).find((x) => x.id === id);
+  if (!entry || entry.state !== "failed" || !entry.inDoubt) return Promise.resolve("stale");
+  const existing = checks.get(entry);
   if (existing) return existing;
-  const e = list(key).find((x) => x.id === id);
-  if (!e || e.state !== "failed" || !e.inDoubt) return Promise.resolve("stale");
   const token = getToken(), tokenOwner = credentialOwner();
-  const current = () => credentialOwner() === tokenOwner && getToken() === token && list(key).find((x) => x.id === id) === e;
-  const reread = () => {
-    if (!current()) return;
-    // Snapshot the registrations: views mounted or unmounted by a reload take part in the next Check, not this one.
-    for (const recheck of [...(rechecks.get(key) ?? [])]) {
-      try { recheck(); } catch {
-        // A view that closed cannot refresh; the other views still can, and the next visit reconciles the same entry.
-      }
-    }
-  };
+  const current = () => credentialOwner() === tokenOwner && getToken() === token && list(key).find((x) => x.id === id) === entry;
   const run = (async (): Promise<OutboxCheck> => {
-    let op: ClientOperation;
+    let op: ClientOperation | undefined;
+    let missing = false;
+    let unavailable = false;
     try {
       op = await api<ClientOperation>(`/ops/${encodeURIComponent(id)}`, { token, tokenOwner, isAuthContextCurrent: current });
-    } catch {
-      if (!current()) return "stale";
-      reread(); // A missing receipt (404 included) proves nothing; a transcript copy may still settle the message.
-      return "unknown";
+    } catch (err) {
+      // Only the hub's operation lookup can report a missing receipt. A gateway or an older hub may return its own 404.
+      missing = err instanceof ApiError && err.status === 404 && err.isJson && err.code === "not_found" && err.body.error === "no such operation";
+      unavailable = !missing;
     }
     if (!current()) return "stale";
-    if (!messageOperation(op, mid, sid, id)) {
-      reread();
-      return "unknown";
-    }
-    if (op.state === "done") {
-      reread();
-      if (!current()) return "stale";
-      update(key, id, { ...clearFailure, state: "sent", acceptedAt: Date.now(), clearable: undefined, newId: undefined, inDoubt: undefined });
+    if (refreshTranscript) refreshOutboxTranscript(key);
+    if (!current()) return "stale";
+    const receipt = op && messageOperation(op, mid, sid, id) ? op : undefined;
+    const outcome = receipt && (receipt.state === "failed" || receipt.state === "unknown") ? operationOutcome(receipt) : undefined;
+    if (receipt?.state === "done" || outcome?.body.delivered === "yes") {
+      update(key, id, { ...clearFailure, state: "sent", acceptedAt: Date.now(), clearable: undefined, newId: undefined, inDoubt: undefined, checkFailed: undefined });
       return "applied";
     }
-    if (op.state === "failed") {
-      reread();
-      if (!current()) return "stale";
-      update(key, id, { inDoubt: false, newId: true, ...operationFailure(op) });
+    if (receipt?.state === "failed" || outcome?.body.delivered === "none") {
+      const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
+      update(key, id, { ...failure, inDoubt: false, newId: true, checkFailed: undefined });
       return "not_applied";
     }
-    reread(); // pending and unknown stay uncertain: never a new message id, never an ordinary Retry.
-    return "unknown";
+    const age = Date.now() - entry.at;
+    if (missing && isUUID(id) && age >= 0 && age < MISSING_OP_RETRY_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)) {
+      // The hub claims UUID operations before sending. Reuse the ID so that a concurrent original send still wins once.
+      update(key, id, { ...clearFailure, error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined });
+      return "not_applied";
+    }
+    // Pending and unknown keep the original id and the read-only fallback. This hint belongs to this page.
+    if (!entry.checkFailed) setOutbox(key, list(key).map((e) => e === entry ? { ...e, checkFailed: true } : e));
+    return unavailable ? "unavailable" : "unknown";
   })();
-  checks.set(checkKey, run);
-  const forget = () => { if (checks.get(checkKey) === run) checks.delete(checkKey); };
+  checks.set(entry, run);
+  const forget = () => checks.delete(entry);
   void run.then(forget, forget);
   return run;
+}
+
+const RECHECK_DELAY_MS = 250;
+
+/** Coalesce recovery signals across conversations, including ones whose bubbles are off screen. */
+export function startOutboxRechecks(): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let scanAll = false;
+  let previous = getState().outbox;
+  const schedule = (all: boolean) => {
+    if (!Object.keys(previous).length) return;
+    scanAll ||= all;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const includeChecked = scanAll;
+      scanAll = false;
+      if (!getToken() || navigator.onLine === false) return;
+      const owner = credentialOwner();
+      for (const [key, entries] of Object.entries(getState().outbox)) {
+        const split = key.indexOf("/");
+        if (split <= 0) continue;
+        const mid = key.slice(0, split), sid = key.slice(split + 1);
+        const jobs = entries
+          .filter((entry) => entry.state === "failed" && entry.inDoubt && (includeChecked || !entry.checkFailed) && !checks.has(entry))
+          .map((entry) => readDelivery(mid, sid, entry.id, false));
+        // A burst can include several messages from the same chat. Read its open transcript once.
+        if (jobs.length) void Promise.all(jobs).then((results) => {
+          if (credentialOwner() === owner && results.some((result) => result !== "stale")) refreshOutboxTranscript(key);
+        });
+      }
+    }, RECHECK_DELAY_MS);
+  };
+  const recover = () => schedule(true);
+  const foreground = () => { if (document.visibilityState === "visible") recover(); };
+  const offHello = onHubEvent("hello", recover);
+  const offOutbox = subscribe(() => {
+    const next = getState().outbox;
+    if (next === previous) return;
+    const added = Object.entries(next).some(([key, entries]) =>
+      entries.some((entry) => entry.state === "failed" && entry.inDoubt && !entry.checkFailed && !previous[key]?.includes(entry)));
+    previous = next;
+    // A send can become uncertain without a disconnect. This also picks up messages restored when a chat opens.
+    if (added && document.visibilityState === "visible") schedule(false);
+  });
+  window.addEventListener("online", recover);
+  window.addEventListener("focus", foreground);
+  document.addEventListener("visibilitychange", foreground);
+  recover();
+  return () => {
+    clearTimeout(timer);
+    offHello();
+    offOutbox();
+    window.removeEventListener("online", recover);
+    window.removeEventListener("focus", foreground);
+    document.removeEventListener("visibilitychange", foreground);
+  };
 }
 
 /** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
@@ -698,8 +779,10 @@ export async function askPersona(text: string): Promise<void> {
  * page moves; `sent` then says whether the text got there (a failed bubble says why).
  */
 export async function askPersonaOf(owner: string | undefined, text: string): Promise<{ sent: Promise<boolean> }> {
-  const headers = ownerHeaders(owner);
+  const credential = credentialOwner();
+  const headers = stampedHeaders(owner) ?? ownerHeaders(owner);
   const a = await api<AssistantInfo>("/assistant", { headers });
+  if (credentialOwner() !== credential) throw new DOMException("aborted", "AbortError");
   if (a.machine_id && a.main) {
     adoptConversation(owner, a.main, a.machine_id);
     return { sent: sendToMain(a.machine_id, a.main, text, owner) };

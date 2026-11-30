@@ -226,7 +226,10 @@ func TestUndeliveredDecisionIdleIgnoresFutureWake(t *testing.T) {
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateNeedsYou, PendingInteractions: 1, LastText: "synthetic question", UpdatedAt: now.Add(-time.Minute),
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}})
-	res := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	res, err := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !res.taken || res.undelivered == nil {
 		t.Fatalf("decision failure was not handed off: %+v", res)
 	}
@@ -246,7 +249,10 @@ func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateUnread, TurnError: "synthetic turn failure", UpdatedAt: now.Add(-time.Minute),
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}})
-	res := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	res, err := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !res.taken || res.undelivered == nil {
 		t.Fatalf("decision failure was not handed off: %+v", res)
 	}
@@ -327,6 +333,9 @@ func TestUndeliveredDecisionIdleRestartIgnoresFutureWake(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	// The handoff skips the gather (#17099), so the hour above does not keep it until the simulated restart: hold the
+	// digest timer, as if the manager stopped before its digest ran. The explicit wakeRound below still delivers.
+	s.stopSuperviseTimers()
 	now := time.Now()
 	sid := todo.Agents[0].SessionID
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,

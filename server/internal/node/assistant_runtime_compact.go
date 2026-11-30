@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -73,6 +74,11 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if err != nil {
 		return nil, err
 	}
+	var agyCompaction *agyCompactionCursor
+	if isAssistant && localAgyCompactionRuntime(host) {
+		agyCompaction = n.observeAgyCompactionsLocked(id, false)
+		defer n.observeAgyCompactionsLocked(id, false)
+	}
 	n.publishSessionsSoon()
 	params := map[string]any{"session_id": id, "text": "/compact"}
 	if isAssistant {
@@ -100,7 +106,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		n.publishSessionsSoon()
 	}
 	if isAssistant {
-		n.contextCompacted(id)
+		n.explicitRuntimeContextCompacted(id, agyCompaction)
 	}
 	if reply.Queued {
 		const message = "Compaction was queued, so its completion could not be tracked."
@@ -136,7 +142,7 @@ func (b *runtimeRegistry) compactingLocked(id string) bool {
 }
 
 func runtimeCompactingRefusal(ctx context.Context) error {
-	return refusal("compacting", i18n.T(i18n.From(ctx), "assistant-start.compacting"), nil)
+	return refusal(assistantwire.CodeConversationCompacting, i18n.T(i18n.From(ctx), "assistant-start.compacting"), nil)
 }
 
 func (b *runtimeRegistry) beginCompaction(ctx context.Context, host *runtimeConn, id string, silent, onlyRunning bool) (*runtimeCompaction, error) {

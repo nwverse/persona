@@ -19,10 +19,13 @@ type logicalConversationStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error
-	WithConversationEpoch(context.Context, string, string, int64, func(*db.LogicalConversation) error) error
-	WithDrainedConversationEpoch(context.Context, string, string, int64, func(*db.LogicalConversation) error) error
+	// Execution authority (#18578): short transactions only, never a callback held open across I/O.
+	AcquireConversationLease(context.Context, db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error)
+	RenewConversationLease(context.Context, *db.ConversationLease, time.Duration) (time.Time, error)
+	ReleaseConversationLease(context.Context, *db.ConversationLease) error
+	CheckConversationEpoch(context.Context, string, string, int64) (*db.LogicalConversation, error)
 	BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error
-	PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, int) error
+	PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error
 	ActivateConversationSegment(context.Context, string, string, string, int64) error
 	ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error)
 	ObserveConversationSource(context.Context, string, string, string) error
@@ -73,7 +76,7 @@ type logicalDeviceState struct {
 }
 
 // Reads may use a short-lived projection index. Authority and execution never do:
-// logicalCall and logicalCaller always consult Postgres and its epoch locks.
+// logicalCall and logicalCaller always consult Postgres and its execution leases.
 func (s *Service) logicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
@@ -107,6 +110,87 @@ func (s *Service) logicalChanged() {
 	s.logical.mu.Lock()
 	s.logical.at = time.Time{}
 	s.logical.mu.Unlock()
+}
+
+// logicalIndexCached returns the in-memory logical conversation projection without touching
+// Postgres. Used by transaction-boundary guards (taskCloseWorkSnapshot, ownerResultDelivery)
+// that must never re-enter the DB pool (#18578).
+func (s *Service) logicalIndexCached() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation) {
+	b := &s.logical
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rows, b.index
+}
+
+// refreshLogicalIndex warms the in-memory logical conversation projection before entering a
+// DB transaction whose commit-boundary guard reads live device/session state.
+func (s *Service) refreshLogicalIndex() {
+	_, _, _ = s.logicalIndex()
+}
+
+// deviceSummaryNoDB reads a machine's live online summary strictly from memory, consulting the
+// cached logical index instead of querying Postgres when s.devs is a *logicalDevices wrapper.
+func (s *Service) deviceSummaryNoDB(machine string) (devices.Summary, bool) {
+	if s.devs == nil {
+		return devices.Summary{}, false
+	}
+	ld, ok := s.devs.(*logicalDevices)
+	if !ok {
+		return s.devs.Summary(machine)
+	}
+	if m, found := ld.Devices.Summary(machine); found {
+		m.ID = ld.Canonical(machine)
+		if !m.Online {
+			if _, live := ld.liveTarget(machine); live {
+				m.Online = true
+			}
+		}
+		return m, true
+	}
+	rows, _ := s.logicalIndexCached()
+	for _, c := range rows {
+		if c.MachineID == machine {
+			if a, active := c.Active(); active {
+				m, found := ld.Devices.Summary(a.MachineID)
+				m.ID = machine
+				return m, found
+			}
+		}
+	}
+	return devices.Summary{}, false
+}
+
+// nodeSessionNoDB reads a session's live state strictly from memory, consulting the cached
+// logical index instead of querying Postgres when s.devs is a *logicalDevices wrapper.
+func (s *Service) nodeSessionNoDB(machine, session string) (proto.Session, bool) {
+	if s.devs == nil {
+		return proto.Session{}, false
+	}
+	ld, ok := s.devs.(*logicalDevices)
+	if !ok {
+		return s.devs.Session(machine, session)
+	}
+	_, index := s.logicalIndexCached()
+	if index != nil {
+		if c, err := s.physicalLogicalIndex(index, machine, session); err == nil && c != nil {
+			if machine != c.MachineID || session != c.SessionID {
+				return proto.Session{}, false
+			}
+			if a, active := c.Active(); active {
+				row, found := ld.Devices.Session(a.MachineID, a.SessionID)
+				if !found {
+					row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
+				}
+				row.MachineID, row.SessionID = c.MachineID, c.SessionID
+				if c.Epoch > 1 {
+					row.Rev = c.Revision
+				}
+				return row, true
+			}
+			return proto.Session{}, false
+		}
+	}
+	return ld.Devices.Session(machine, session)
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
@@ -603,15 +687,10 @@ func isMissingTranscriptErr(err error) bool {
 	return coded && code == codeSessionNotFound
 }
 
-// isZeroTurnPreparedSegment reports whether seg is an active pre-created segment
-// (Ordinal > 1) with no observed generation, no file growth revision, no durable
-// history row, and no dispatched or accepted input since activation. Any segment
-// with real history evidence fails closed and keeps data-loss protection.
+// Empty runtime generations are not model turns. Recovery needs explicit
+// first-message/preparation evidence, zero durable coverage and no dispatch.
 func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
 	if c == nil || seg.Ordinal <= 1 || seg.State != "active" || seg.FrozenEnd != nil {
-		return false
-	}
-	if seg.SourceHistory != "" || seg.SourceRevision != 0 {
 		return false
 	}
 	hs, ok := s.store().(conversationHistoryStore)
@@ -619,9 +698,33 @@ func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalCo
 		return false
 	}
 	h, err := hs.ConversationHistory(ctx, seg.MachineID, seg.SessionID)
-	if err != nil || h != nil {
+	if err != nil {
 		return false
 	}
+	var state struct {
+		Awaiting *bool    `json:"awaiting_first_message"`
+		Inputs   []string `json:"segment_inputs"`
+	}
+	_, err = s.store().Setting(ctx, "node_model."+seg.MachineID+"."+seg.SessionID, &state)
+	if err != nil || len(state.Inputs) != 0 || state.Awaiting != nil && !*state.Awaiting {
+		return false
+	}
+	if h != nil {
+		// A read of agy items creates revision 1/history even before a turn.
+		// Revision alone is never sufficient evidence for rebuilding a segment.
+		if state.Awaiting == nil || !*state.Awaiting || h.TailSeq == nil || *h.TailSeq != 0 || h.Summary != "" || seg.SourceRevision > h.Revision || seg.SourceHistory != "" && seg.SourceHistory != h.History {
+			return false
+		}
+		for _, r := range h.Coverage {
+			if r.From != 0 || r.Through != 0 {
+				return false
+			}
+		}
+	} else if seg.SourceHistory != "" || seg.SourceRevision != 0 {
+		return false
+	}
+	// A pristine segment with no observed generation is also proven prepared
+	// by its durable activation switch (the DB predicate fails closed otherwise).
 	inputs, ok := s.store().(logicalSegmentInputStore)
 	if !ok {
 		return false

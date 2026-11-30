@@ -631,7 +631,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		Agent: s.Agent, AgentLabel: s.AgentLabel, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
 		SourceKind: s.SourceKind, SourceThreadID: s.SourceThreadID, SourceInstanceID: s.SourceInstanceID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID, IsSubagent: s.IsSubagent,
-		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending,
+		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending, AutoDegraded: s.AutoDegraded,
 		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex,
 		ParentSpaceID: s.ParentSpaceID, SlotID: s.SlotID, SlotName: s.SlotName, SlotIndex: s.SlotIndex, PaneIndex: s.PaneIndex,
 		WorkspaceID: s.WorkspaceID, TabID: s.TabID, PaneID: s.PaneID,
@@ -1172,7 +1172,7 @@ func (h *Hub) broadcastSessionListNotice() {
 	defer h.mu.Unlock()
 	for c := range h.clients {
 		if c.listMode {
-			c.sendJSON(map[string]any{"type": "sessions_list", "revision": revision})
+			c.sendJSON(proto.NewSessionsListEvent(revision))
 		}
 	}
 }
@@ -1192,5 +1192,5 @@ func sessionListErr(w http.ResponseWriter, err error) {
 // A paginated subscriber gets no whole list, including on reconnect. The HTTP
 // page/revision is authoritative; this event only wakes a delta/count request.
 func (h *Hub) sessionListNotice(c *client) {
-	c.sendJSON(map[string]any{"type": "sessions_list", "revision": h.sessionListIndex().Revision()})
+	c.sendJSON(proto.NewSessionsListEvent(h.sessionListIndex().Revision()))
 }

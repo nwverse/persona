@@ -58,9 +58,20 @@ func supervisionRoleWord(role supervisionrole.Role) string {
 	return supervisionroleadapt.Store(role).Role
 }
 
-// supervisionPolicy is the supervision policy for role: the common policy with only that role's own paragraphs.
+// supervisionPolicy is the guided supervision policy for role: the common policy with only that role's own paragraphs.
 func supervisionPolicy(role supervisionrole.Role) string {
-	return prompts.RenderSupervisionInstructionsFor(prompts.SupervisionParts{Leader: role.IsLeader(), Background: role.IsBackground()})
+	return supervisionPolicyFor(role, false)
+}
+
+// supervisionPolicyFor returns the supervision policy for role under either guided or model_led orchestration.
+func supervisionPolicyFor(role supervisionrole.Role, modelLed bool) string {
+	return prompts.RenderSupervisionInstructionsFor(prompts.SupervisionParts{
+		Main:          role.IsMain(),
+		Leader:        role.IsLeader(),
+		Background:    role.IsBackground(),
+		StartRemedies: !role.IsBackground(),
+		ModelLed:      modelLed,
+	})
 }
 
 // supRolesLocked loads the supplement once; b.mu is held. Unknown roles are ignored by its readers and fail closed to

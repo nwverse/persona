@@ -24,9 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// listenRuntimeSocket gives n a runtime socket of its own, at runtimePath, for the connection it serves itself
-// (`--stdio` with no resident node: runtimehost.go). A resident node's Nodes share one instead.
-func (n *Node) listenRuntimeSocket(ctx context.Context) (*RuntimeHost, error) {
+// newRuntimeHost creates a standalone RuntimeHost bound to n.runtimes without listening yet.
+func (n *Node) newRuntimeHost() *RuntimeHost {
 	rh := &RuntimeHost{reg: n.runtimes, path: n.runtimePath(), version: n.Version, logger: n.logger, autoCompanions: n.autoCompanions}
 	if rh.reg == nil {
 		rh.reg = newRuntimeRegistry()
@@ -34,9 +33,18 @@ func (n *Node) listenRuntimeSocket(ctx context.Context) (*RuntimeHost, error) {
 	if rh.reg.logf == nil && n.logger != nil {
 		rh.reg.logf = n.logger.Printf
 	}
+	return rh
+}
+
+// listenRuntimeSocket gives n a runtime socket of its own, at runtimePath, for the connection it serves itself
+// (`--stdio` with no resident node: runtimehost.go). A resident node's Nodes share one instead.
+func (n *Node) listenRuntimeSocket(ctx context.Context) (*RuntimeHost, error) {
+	rh := n.newRuntimeHost()
+	n.runtimes = rh.reg
 	if err := rh.Listen(ctx); err != nil {
 		return nil, err
 	}
+	n.runtimeHost = rh
 	rh.attach(n)
 	return rh, nil
 }
@@ -211,6 +219,11 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		// sending, interrupting, answering cards and every terminal control on capabilities, the hub guards sends.
 		// What a runtime declared, never more: no terminal, no attach, cards always answerable (they are its own asks).
 		s.SourceKind, s.SourceInstanceID, s.SourceThreadID, s.ParentThreadID = proto.SourceRuntime, rt, "", ""
+		s.SetQuotaScope("") // this node owns the scope it publishes
+		if s.TurnErrorKind == proto.TurnErrorUsageLimit && !daemon && s.Launcher != "" {
+			scope := runtimeQuotaScope(rt, s.Launcher)
+			s.SetQuotaScope(scope)
+		}
 		if rt == paseoRuntimeID || rt == cindyRuntimeID || rt == t3codeRuntimeID || rt == orcaRuntimeID && !daemon {
 			// An engine host, though no terminal (#2576). Orca's chats (orcabridge.go) are its engine's too: the apps ask
 			// that engine about the chat's worktree, not the computer's default one.
@@ -449,7 +462,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 		ix.Agent, ix.AgentLabel = agent, label
 	}
 	now := time.Now().UTC()
-	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.EditableText = "", "", nil, false, false, ""
+	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
 	if isAsstSession {
 		if sessionCwd != "" && execCwd != "" {
 			ix.Cwd = identity.CardCwd(sessionCwd, execCwd)

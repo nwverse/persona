@@ -35,9 +35,17 @@ func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, s
 			if known[todo.ID] {
 				continue
 			}
-			if startErr != nil && todo.StartError != "" && todo.DoneAt != nil || startErr == nil && len(todo.Agents) == 1 {
+			if startErr == nil && len(todo.Agents) == 1 {
 				found = todo
 				return true
+			}
+			// A failed start records the to-do's failure first and the plan task's error after it (#18538), so the
+			// start result is whole only once the plan shows the error too.
+			if startErr != nil && todo.StartError != "" && todo.DoneAt != nil {
+				if p, i, err := s.currentPlanAssignment(context.Background(), todo); err == nil && p.Tasks[i].Error != "" {
+					found = todo
+					return true
+				}
 			}
 		}
 		return false
@@ -96,6 +104,10 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 				if before.StartError == "" || before.DoneAt == nil || before.DoneBy != "" {
 					t.Fatalf("failed-start fixture = %+v", before)
 				}
+				p, i, err := s.currentPlanAssignment(t.Context(), before)
+				if err != nil || s.planWithSpace(t.Context(), p).Tasks[i].Error == "" {
+					t.Fatalf("open failure projection: plan=%+v error=%v", p, err)
+				}
 				tr := triageTodo(listedTodo{Todo: before}, noSessions, time.Now(), time.Time{}, time.UTC, false)
 				if tr.Section != triageWaiting || tr.Rule != ruleFailedStart {
 					t.Fatalf("unreviewed failed start is not actionable: %+v", tr)
@@ -118,6 +130,7 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 				postsBefore := len(f.appParams(AppFeishu, FeishuPost))
 				textsBefore := len(f.appParams(AppFeishu, FeishuText))
 				pushesBefore := len(f.pushed())
+				planEvents := strings.Count(f.eventTypes(), "task_plan")
 
 				args := map[string]any{"verdict": tc.verdict, "note": "review the failed start"}
 				if tc.verdict == reviewAccepted {
@@ -130,6 +143,15 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 				got := todoNow(s, todo.ID)
 				if got.StartError != "" || got.DoneBy != tc.doneBy || got.DoneAt == nil {
 					t.Fatalf("reviewed failed start = %+v, want start_error empty and done_by %q", got, tc.doneBy)
+				}
+				if wire := s.planWithSpace(t.Context(), p).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil || wire.RetryWith != nil {
+					t.Fatalf("closed task still advertises the previous failure: %+v", wire)
+				}
+				if strings.Count(f.eventTypes(), "task_plan") <= planEvents {
+					t.Fatal("connected clients were not told to replace the stale plan")
+				}
+				if p.Tasks[i].Error == "" {
+					t.Fatal("client projection erased the historical failed attempt")
 				}
 				if database, ok := st.(*db.DB); ok {
 					stored, err := database.GetTodo(context.Background(), todo.ID)

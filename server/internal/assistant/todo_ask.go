@@ -34,33 +34,7 @@ import (
 // deadline, "never" when it never is; responses, the fixed answers the accept route takes besides an option. A
 // decision from before #3804 has none of them.
 type todoAsk struct {
-	Outcome   string    `json:"outcome,omitempty"`
-	Verdict   string    `json:"verdict"`
-	Summary   string    `json:"summary,omitempty"`
-	Recommend string    `json:"recommend,omitempty"`
-	Link      string    `json:"link,omitempty"`
-	AskedAt   time.Time `json:"asked_at"`
-	Risk      string    `json:"risk,omitempty"`
-
-	Terminal       *SessionRef      `json:"resume_terminal,omitempty"`
-	TerminalOption string           `json:"terminal_option,omitempty"`
-	Question       string           `json:"question,omitempty"`
-	WhyOwner       string           `json:"why_owner,omitempty"`
-	Options        []DecisionOption `json:"options,omitempty"`
-	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
-	From           *askFrom         `json:"from,omitempty"`
-	Stands         string           `json:"stands,omitempty"`
-	Background     string           `json:"background,omitempty"`
-	Deadline       *time.Time       `json:"deadline,omitempty"`
-	Default        string           `json:"default,omitempty"`
-	Responses      []string         `json:"responses,omitempty"`
-	// Response: the fixed answer the owner already gave it while it still waits (explain_first).
-	Response string `json:"response,omitempty"`
-	// Suggestion: the owner gave this go-ahead for this directory three times; the decision offers a standing
-	// authorization for it (rule_suggest.go, #4929).
-	Suggestion *proto.RuleSuggestion `json:"suggestion,omitempty"`
-	// ForBriefing: it can wait and nothing was pushed for it yet: the next briefing lists it (decision_wait.go).
-	ForBriefing bool `json:"for_briefing,omitempty"`
+	assistantwire.TodoDecisionAsk
 	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
 	Questions []proto.Question `json:"questions,omitempty"`
 }
@@ -71,32 +45,28 @@ const (
 	defaultNever = "never"
 )
 
-// todoActiveBlockerView is a persistent active blocker edge attached to a listedTodo under todos_v2.
-type todoActiveBlockerView struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	TargetRef string `json:"target_ref"`
-	State     string `json:"state"`
-	Attempts  int    `json:"attempts,omitempty"`
-}
-
 // listedTodo is a to-do as GET /api/v1/todos lists it: with its ask while one waits (none: no `ask`, which a client that
 // does not know it never reads), and, while it is open and nobody works on it, why (`orphaned`, tasks_orphan.go); on
 // the routes, its view (todo_view_routes.go).
 type listedTodo struct {
 	Todo
-	PrerequisiteBlockers   []string                   `json:"prerequisite_blockers,omitzero"`
-	ActiveBlockers         []todoActiveBlockerView    `json:"active_blockers,omitempty"`
-	Ask                    *todoAsk                   `json:"ask,omitempty"`
-	DecisionReview         *decisionReview            `json:"decision_review,omitempty"`
-	Orphaned               *TodoOrphan                `json:"orphaned,omitempty"`
-	View                   *assistantwire.TodoSummary `json:"view,omitempty"`
-	Wait                   *assistantwire.TodoWait    `json:"wait,omitempty"`
-	RepoGate               *repoGate                  `json:"repo_gate,omitempty"`
-	ItemType               string                     `json:"item_type,omitempty"`
-	ChildSummary           *todoChildSummary          `json:"child_summary,omitempty"`
-	EffectiveDirectionID   string                     `json:"effective_direction_id,omitempty"`
-	EffectiveDirectionName string                     `json:"effective_direction_name,omitempty"`
+	stateSection           string
+	blockerReadFailed      bool
+	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
+	readinessWaits         []assistantwire.TodoWait
+	PrerequisiteBlockers   []string                          `json:"prerequisite_blockers,omitzero"`
+	ActiveBlockers         []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
+	Ask                    *todoAsk                          `json:"ask,omitempty"`
+	DecisionReview         *decisionReview                   `json:"decision_review,omitempty"`
+	Orphaned               *TodoOrphan                       `json:"orphaned,omitempty"`
+	View                   *assistantwire.TodoSummary        `json:"view,omitempty"`
+	Wait                   *assistantwire.TodoWait           `json:"wait,omitempty"`
+	RepoGate               *assistantwire.RepoGate           `json:"repo_gate,omitempty"`
+	ItemType               string                            `json:"item_type,omitempty"`
+	ChildSummary           *assistantwire.TodoChildSummary   `json:"child_summary,omitempty"`
+	ParentTitle            string                            `json:"parent_title,omitempty"`
+	EffectiveDirectionID   string                            `json:"effective_direction_id,omitempty"`
+	EffectiveDirectionName string                            `json:"effective_direction_name,omitempty"`
 }
 
 // askEvidenceLink returns raw when it is a valid http(s) URL and not merely the to-do's own /todos/<id> page.
@@ -162,10 +132,19 @@ func (w awaitingAccept) verificationDetails(web, verdict string) (summary, link 
 // todoAsks are the open asks by to-do id, in the request's language: the ones the briefing lists (not passed, not ended,
 // not from before the to-do's latest reopen).
 func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
-	l, loc, web := s.botLang(ctx), s.location(ctx), s.webBase(ctx)
+	return s.todoAsksInZone(ctx, s.location(ctx), nil)
+}
+
+func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
+	l, web := s.botLang(ctx), s.webBase(ctx)
 	out := map[string]todoAsk{}
-	for _, w := range s.awaitingAcceptance(ctx) {
-		a := todoAsk{Outcome: w.ask.Outcome, Verdict: verdictText(l, &w.ask, w.delivery), AskedAt: w.ask.AskedAt, Risk: askRisk(&w.ask)}
+	for _, w := range s.acceptanceRoundsOf(ctx, false, ids) {
+		a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+			Outcome: w.ask.Outcome,
+			Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
+			AskedAt: w.ask.AskedAt,
+		}}
+		var agents []TodoAgent
 		if !w.ask.Conclusion {
 			a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
 		} else {
@@ -175,16 +154,17 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 			a.Recommend = w.ask.Recommend
 			if w.ask.OutsideID == "" {
 				if task, ok := s.todoNow(w.todo); ok {
+					agents = task.Agents
 					for _, option := range w.ask.Options {
-						if target := decisionTerminal(task, option.Label); target != nil {
-							a.Terminal, a.TerminalOption = target, option.Label
+						if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
+							a.ResumeTerminal, a.TerminalOption = decisionAskTerminal(*target), option.Label
 							break
 						}
 					}
-					// A new card keeps the manual control out of its choices. The
-					// reason can still direct the owner to the one bound Agent.
-					if a.Terminal == nil && terminalResumeMention(w.ask.Reason) {
-						a.Terminal = soleDecisionAgent(task, w.ask.AskedAt)
+					if ref := w.ask.ResumeTerminal; a.ResumeTerminal == nil && ref != nil {
+						if ag, bound := findActiveLinkedAgent(task, ref.MachineID, ref.SessionID); bound && !ag.LinkedAt.After(w.ask.AskedAt) {
+							a.ResumeTerminal = decisionAskTerminal(*ref)
+						}
 					}
 				}
 			}
@@ -192,32 +172,33 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 			a.ForBriefing = w.ask.ForBriefing
 			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, w.ask.Options, w.ask.CostOfWaiting
 			a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
-			a.Suggestion = s.askSuggestion(ctx, w.todo, &w.ask, l)
+			if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
+				a.Suggestion = decisionAskSuggestion(*suggestion)
+			}
 			switch {
-			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "":
-				d := w.ask.Deadline
-				a.Deadline, a.Default = &d, defaultTaken
+			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents):
+				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
 			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
 				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, or its
 				// default did not reach the agent.
 				a.Default = defaultNever
 				if d := w.ask.Deadline; !d.IsZero() && w.ask.DueAt.IsZero() {
-					a.Deadline = &d
+					a.Deadline = d
 				}
 			}
 		}
+		a.Risk = askRisk(&w.ask, agents)
 		out[w.todo] = a
 	}
-	s.addExpiredQuestionAsks(ctx, out)
+	s.addExpiredQuestionAsks(ctx, ids, out)
 	return out
 }
 
-// askRisk is how risky answering ask a is (assistantwire.OwnerAskRisk): open when it cannot be undone or other people
-// will see it (cannotUndo, from its raw deadline, which the list stops showing once the deadline was handled), else
-// safe. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
+// askRisk is open when answering requires the owner's terminal, cannot be undone, or is visible to others.
+// cannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
-func askRisk(a *acceptAsk) string {
-	if a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) {
+func askRisk(a *acceptAsk, agents []TodoAgent) string {
+	if a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
@@ -245,18 +226,24 @@ func (s *Service) pushDecision(ctx context.Context, id string) bool {
 // pushDecisionErr is pushDecision that tells a push the hub did not take (the error: it may take it later) from one
 // that is not due (false, nil).
 func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) {
-	return s.pushDecisionAbout(ctx, id, assistantwire.TodoPushDecide)
+	return s.pushDecisionAbout(ctx, id, time.Time{})
 }
 
-// pushDecisionAbout is pushDecisionErr about reason (assistantwire.TodoPushDecide, or TodoPushDecideOverdue for the
-// reminder past its deadline): the hub rings one push per to-do and reason while the decision waits (TodoPushKey), and
-// takes it back once the decision is over (todoPushOver).
-func (s *Service) pushDecisionAbout(ctx context.Context, id, reason string) (bool, error) {
+// pushDecisionAbout sends the current decision, or an overdue reminder for the exact round asked at overdueRound.
+// A direct to-do edit can end the decision after the sweep claimed its deadline.
+func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound time.Time) (bool, error) {
 	a, ok := s.askCopy(id)
 	t, found := s.todoNow(id)
 	if !ok || !found || !decideAsk(&a) || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
 		a.OutsideID == "" && t.Origin == "" || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
 		return false, nil
+	}
+	reason := assistantwire.TodoPushDecide
+	if !overdueRound.IsZero() {
+		if !a.AskedAt.Equal(overdueRound) || a.DueAt.IsZero() || a.AgentReply != nil || acceptAskEnded(&a, t) || acceptAskStale(&a, t) {
+			return false, nil
+		}
+		reason = assistantwire.TodoPushDecideOverdue
 	}
 	here := s.settings(ctx).MachineID
 	sessionID := t.Origin
@@ -269,14 +256,14 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id, reason string) (boo
 	l := s.lang(ctx)
 	n := Notification{ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyDecide, Subtitle: "Persona", DeviceID: here, SessionID: sessionID,
 		Title: i18n.T(l, "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 30)}),
-		Body:  verdictText(l, &a, nil) + "\n" + recommendText(l, &a),
+		Body:  clip(oneLine(verdictText(l, &a, nil)), decisionSummaryMaxRunes) + "\n" + recommendText(l, &a),
 		// The level goes by why it is the owner's (decisionPushLevel): one that cannot wait interrupts even with the
 		// hub's push tiering on, every time it is pushed (its reminders too); the hub keys it by to-do and round.
 		Level: decisionPushLevel(a.WhyOwner),
 		// The ask and how its push may answer it: the view's (projection), so a notification never offers what the
 		// to-do's row would not answer in place.
 		Todo: &assistantwire.NotifyTodo{ID: id, AskedAt: a.AskedAt, Recommend: a.Recommend, Responses: ownerResponses,
-			Ask: projection.DecisionAskID(a.AskedAt), Lockscreen: projection.Lockscreen(askRisk(&a))},
+			Ask: projection.DecisionAskID(a.AskedAt), Lockscreen: projection.Lockscreen(askRisk(&a, t.Agents))},
 		// One push a to-do and reason while it waits, not one a round (todoPushOver lets the next one ring). The hub
 		// names its card (TodoAskCardID) as the push's card_id, never interaction_id: the iOS app clears a delivered
 		// push whose interaction_id is not in its card list as stale, and a decision is never in that list.
@@ -284,7 +271,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id, reason string) (boo
 	for _, o := range a.Options {
 		n.Todo.Options = append(n.Todo.Options, o.Label)
 	}
-	if d := deadlineText(l, s.location(ctx), a.Deadline, a.Reversible, time.Now()); d != "" && a.AgentReply == nil {
+	if d := a.deadlineText(l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 		n.Body += "\n" + d
 	}
 	// Self-contained (#3804): where it came from and stands, what each option leads to, what waiting costs.

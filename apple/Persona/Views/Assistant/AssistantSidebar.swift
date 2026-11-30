@@ -803,7 +803,7 @@ struct AssistantSidebar: View {
     /// The `health` module provides Health's page (#14278); while it is off the row is left out. Observed: a hello that
     /// turns it on or off draws the sidebar again.
     private var hasHealth: Bool { Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil }
-    /// A domain space (#13500, docs/apple/ios.md "Domain spaces"): its latest conversation, else its home; and New
+    /// A domain space (#13500, docs/apple/ios.md "Domain spaces"): its home and space-bound composer; and New
     /// space. nil leaves the Spaces section out.
     var openSpace: ((String) -> Void)? = nil
     var openNewSpace: (() -> Void)? = nil
@@ -1253,10 +1253,14 @@ extension AssistantSidebar {
             }
         } else {
             HStack {
-                if model.showsAssistantSwitcher, let current = model.currentAssistant {
-                    // One installed assistant uses the switcher too; only a missing roster or current assistant keeps the persona title.
-                    AssistantSwitcherHeader(manager: current, nameFont: Theme.Font.title,
-                                            faceGap: part == .header ? Self.headFaceGap : Theme.Space.m, openSettings: showSettings)
+                if model.showsAssistantHeader, let current = model.currentAssistant {
+                    if model.showsAssistantSwitcher {
+                        AssistantSwitcherHeader(manager: current, nameFont: Theme.Font.title,
+                                                faceGap: part == .header ? Self.headFaceGap : Theme.Space.m, openSettings: showSettings)
+                    } else {
+                        AssistantStaticHeader(manager: current, nameFont: Theme.Font.title,
+                                              faceGap: part == .header ? Self.headFaceGap : Theme.Space.m)
+                    }
                 } else {
                     // A hub without a roster has no switcher: with several hubs the title keeps a hub menu under it (#12594).
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -1345,7 +1349,7 @@ extension AssistantSidebar {
     // MARK: Spaces (#13500)
 
     /// The assistant has tracks and this sidebar opens spaces.
-    private var showsSpaces: Bool { openSpace != nil && ExtensionSlots.shared.spaceConversationsEnabled && SpaceStore.shared.supported == true }
+    private var showsSpaces: Bool { openSpace != nil && SpaceStore.shared.showsSidebar }
 
     /// The whole sidebar's Spaces: a heading over the spaces' rows and New space, under the places.
     @ViewBuilder private var spacesSection: some View {
@@ -1361,9 +1365,11 @@ extension AssistantSidebar {
         if let openSpace {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(SpaceStore.shared.sidebar) { track in
-                    action(track.name, SpaceIcon.symbol(of: track), id: "sidebar-space-\(track.slug)", place: .space(track.slug)) {
-                        openSpace(track.slug)
+                    AssistantSidebarSpace(track: track, hub: model.hub?.group ?? "", live: model.spaceConversations,
+                                          home: { openSpace(track.slug) }) { session in
+                        row(session)
                     }
+                    .id(SpaceSidebarDisclosure.key(track.slug, hub: model.hub?.group ?? ""))
                 }
                 if let openNewSpace {
                     action(String(localized: "New space"), Theme.Icon.add, id: "sidebar-new-space", place: .newSpace, run: openNewSpace)
@@ -1389,25 +1395,36 @@ extension AssistantSidebar {
         return TodoStore.shared.isSupported
     }
 
+    private var showsRoutines: Bool {
+        #if os(iOS)
+        !model.hiddenNavigationPages.contains(.routines)
+        #else
+        true
+        #endif
+    }
+
     @ViewBuilder private func actions(_ all: [Session]) -> some View {
         if let openInbox, let onMachines {
             // The shell's: the places to go (the main conversation is the row above them, `mainItem`).
             VStack(alignment: .leading, spacing: 0) {
                 meetingRow
                 if showsInbox {
-                    action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount, place: .inbox, run: openInbox)
+                    action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
+                           badgeLook: .needs, place: .inbox, run: openInbox)
+                }
+                if let openMessages {
+                    action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.messages, id: "sidebar-messages", place: .messages, run: openMessages)
                 }
                 starredRow
                 if showsTodos {
                     todosRow { (openTodos ?? openInbox)() }
                 }
-                action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, place: .routines, run: openRoutines)
+                if showsRoutines {
+                    action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, place: .routines, run: openRoutines)
+                }
                 action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
                 action(String(localized: "Machines"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
-                if let openMessages {
-                    action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.feishuChats, id: "sidebar-messages", place: .messages, run: openMessages)
-                }
                 extensionRows
             }
         } else {
@@ -1420,7 +1437,9 @@ extension AssistantSidebar {
             action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
             meetingRow
             starredRow
-            action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, run: openRoutines)
+            if showsRoutines {
+                action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, run: openRoutines)
+            }
             action(String(localized: "Knowledge"), Theme.Icon.knowledge, run: openKnowledge)
             if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", run: openHealth) }
             extensionRows
@@ -1430,7 +1449,8 @@ extension AssistantSidebar {
     @ViewBuilder private var starredRow: some View {
         #if os(iOS)
         if let openStarred, let count = StarredStore.shared.count {
-            action(String(localized: "Starred"), Theme.Icon.starredMessage, id: "sidebar-starred", count: count, place: .starred, run: openStarred)
+            action(String(localized: "Starred"), Theme.Icon.starredMessage, id: "sidebar-starred", count: count,
+                   badgeLook: .neutral, place: .starred, run: openStarred)
         }
         #endif
     }
@@ -1565,10 +1585,12 @@ extension AssistantSidebar {
                 todoPlaceRow(item)
             }
         } else {
-            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount, place: .todos, run: run)
+            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount,
+                   badgeLook: .needs, place: .todos, run: run)
         }
         #else
-        action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount, place: .todos, run: run)
+        action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: TodoStore.shared.sidebarCount,
+               badgeLook: .needs, place: .todos, run: run)
         #endif
     }
 
@@ -1588,7 +1610,7 @@ extension AssistantSidebar {
                 .accessibilityIdentifier("sidebar-todos")
                 .overlay(alignment: .trailing) { fold.overRow() }
             } else {
-                plainAction(title, Theme.Icon.todo, id: "sidebar-todos", count: count, run: run)
+                plainAction(title, Theme.Icon.todo, id: "sidebar-todos", count: count, badgeLook: .needs, run: run)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .safeAreaInset(edge: .trailing, spacing: Theme.Space.flush) { fold }
                     .background {
@@ -1596,7 +1618,7 @@ extension AssistantSidebar {
                     }
             }
         } else {
-            action(title, Theme.Icon.todo, id: "sidebar-todos", count: count, place: .todos, run: run)
+            action(title, Theme.Icon.todo, id: "sidebar-todos", count: count, badgeLook: .needs, place: .todos, run: run)
         }
     }
 
@@ -1616,7 +1638,8 @@ extension AssistantSidebar {
             } else {
                 HStack(spacing: Theme.Sidebar.gap) {
                     Color.clear.scaledFrame(width: Theme.Sidebar.glyphColumn)
-                    plainAction(item.title, item.symbol, id: item.identifier, count: item.count, selected: item.selected, run: item.run)
+                    plainAction(item.title, item.symbol, id: item.identifier, count: item.count,
+                                badgeLook: .needs, selected: item.selected, run: item.run)
                         .accessibilityLabel(item.title)
                         .accessibilityValue(count)
                 }
@@ -1627,21 +1650,23 @@ extension AssistantSidebar {
     #endif
 
     /// A place to go; `place`: what it shows beside the Sidebar layout's sidebar, its row shaded while it does.
-    @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0, place: ShellPage? = nil,
+    @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
+                                     badgeLook: CountBadge.Look = .neutral, place: ShellPage? = nil,
                                      run: @escaping () -> Void) -> some View {
         let selected = place != nil && place == shownPlace
         if AppStyle.current.usesBeautifulUI {
             // SidebarNav's primary items.
             BUISidebarRow(title, symbol: Theme.Icon.styled(symbol), isActive: selected, action: run) {
-                if count > 0 { CountBadge(count: count, look: .needs) }
+                if count > 0 { CountBadge(count: count, look: badgeLook) }
             }
             .accessibilityIdentifier(id ?? "sidebar-" + title)
         } else {
-            plainAction(title, symbol, id: id, count: count, selected: selected, run: run)
+            plainAction(title, symbol, id: id, count: count, badgeLook: badgeLook, selected: selected, run: run)
         }
     }
 
-    private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0, selected: Bool = false,
+    private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int = 0,
+                             badgeLook: CountBadge.Look, selected: Bool = false,
                              run: @escaping () -> Void) -> some View {
         Button(action: run) {
             HStack(spacing: Theme.Sidebar.gap) {
@@ -1651,7 +1676,7 @@ extension AssistantSidebar {
                     .scaledFrame(width: Theme.Sidebar.glyphColumn)
                 Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
                 Spacer(minLength: 0)
-                if count > 0 { CountBadge(count: count, look: .needs) }
+                if count > 0 { CountBadge(count: count, look: badgeLook) }
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)
@@ -2376,3 +2401,83 @@ nonisolated enum HeadingMenu {
     }
 }
 
+
+/// Uses the ordinary conversation row, including its unread and needs-you state and chat opener.
+/// Kept in this file so every Apple sidebar host uses the same disclosure interaction.
+private struct AssistantSidebarSpace<Conversation: View>: View {
+    let track: AssistantTrack
+    let live: [Session]
+    let home: () -> Void
+    let conversation: (Session) -> Conversation
+    @StoredValue private var folded: Bool
+    @State private var page: SpaceHomeModel
+    @State private var conversations: [Session] = []
+    @State private var waiting: [Session] = []
+
+    init(track: AssistantTrack, hub: String, live: [Session], home: @escaping () -> Void,
+         @ViewBuilder conversation: @escaping (Session) -> Conversation) {
+        self.track = track
+        self.live = live
+        self.home = home
+        self.conversation = conversation
+        _folded = StoredValue(wrappedValue: false, SpaceSidebarDisclosure.key(track.slug, hub: hub))
+        _page = State(initialValue: SpaceHomeModel(slug: track.slug))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.flush) {
+            Button {
+                withAnimation(Theme.Motion.state) { folded.toggle() }
+            } label: {
+                HStack(spacing: Theme.Sidebar.gap) {
+                    ThemedIcon(SpaceIcon.symbol(of: track))
+                        .scaledFrame(width: Theme.Sidebar.glyphColumn)
+                    Text(track.name).font(Theme.Font.labelStrong).lineLimit(1)
+                    Spacer(minLength: Theme.Space.xs)
+                    ThemedIcon(Theme.Icon.disclosure)
+                        .rotationEffect(.degrees(folded ? 0 : 90))
+                }
+                .padding(Theme.Space.m)
+                .tapTargetHeight()
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(folded ? String(localized: "Collapsed") : String(localized: "Expanded"))
+            .accessibilityIdentifier("sidebar-space-\(track.slug)")
+            if folded {
+                ForEach(waiting, id: \.key) { session in
+                    conversation(session)
+                }
+            }
+            if !folded {
+                VStack(alignment: .leading, spacing: Theme.Space.flush) {
+                    Button(action: home) {
+                        Label { Text("About this space").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.home) }
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("sidebar-space-home-\(track.slug)")
+                    Button(action: home) {
+                        Label { Text("New Chat [Quick Actions ea4b29]").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.add) }
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("sidebar-space-new-\(track.slug)")
+                    if page.error != nil {
+                        Button("Retry") { Task { await page.loadConversations() } }.themedButton()
+                    }
+                    ForEach(conversations, id: \.key) { session in
+                        conversation(session)
+                    }
+                }
+                .padding(.leading, Theme.Space.m)
+                .task { await page.loadConversations() }
+            }
+        }
+        .onChange(of: live, initial: true) { _, _ in reconcile() }
+        .onChange(of: page.fetched) { _, _ in reconcile() }
+    }
+
+    private func reconcile() {
+        conversations = SpaceHomeModel.merge(page.fetched, live: live, slug: track.slug)
+        waiting = conversations.filter { $0.state == .needsYou }
+    }
+}

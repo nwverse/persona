@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The To-dos view (#10226, docs/assistant/todo-status-sop.md "The hub's view") is the managers': each works out its own
@@ -120,48 +121,197 @@ func (h *Hub) todoImageFeatures() []string {
 }
 
 // todoListSums are the members of a merged to-dos list the hub adds up over its answers (mergeList, before the list's
-// validator is taken): counts, those of every answer the merge takes that has them (sumTodoCounts), and optional
-// todos_v2 shared_blockers merged deterministically across managers when present.
+// validator is taken): counts, closed cursors and the optional todos_v2 boards and shared blockers.
 func todoListSums(answers []listAnswer) map[string]json.RawMessage {
-	var all []json.RawMessage
-	var blockers []json.RawMessage
+	var counts, blockers []json.RawMessage
+	var boards []*assistantwire.TodoBoardProjection
+	boardsByManager := make(map[string]*assistantwire.TodoBoardProjection)
 	for i := range answers {
-		if raw, ok := mergedMember(&answers[i], "todos", "counts"); ok {
-			all = append(all, raw)
+		answer := &answers[i]
+		if raw, ok := mergedMember(answer, "todos", "counts"); ok {
+			counts = append(counts, raw)
 		}
-		if raw, ok := mergedMember(&answers[i], "todos", "shared_blockers"); ok {
+		if raw, ok := mergedMember(answer, "todos", "shared_blockers"); ok {
 			blockers = append(blockers, raw)
 		}
+		if raw, ok := mergedMember(answer, "todos", "board"); ok {
+			var board *assistantwire.TodoBoardProjection
+			if json.Unmarshal(raw, &board) == nil && board != nil {
+				boards = append(boards, board)
+				boardsByManager[answer.id] = board
+			}
+		}
 	}
-	var out map[string]json.RawMessage
-	if sum, ok := sumTodoCounts(all); ok {
-		out = map[string]json.RawMessage{"counts": sum}
+	out := make(map[string]json.RawMessage)
+	if sum, ok := sumTodoCounts(counts); ok {
+		out["counts"] = sum
 	}
 	if merged, ok := mergeSharedBlockers(blockers); ok {
-		if out == nil {
-			out = map[string]json.RawMessage{}
-		}
 		out["shared_blockers"] = merged
 	}
-	if cursors := todoClosedCursors(answers); len(cursors) > 0 {
-		if out == nil {
-			out = map[string]json.RawMessage{}
+	if len(boards) > 0 {
+		out["board"], _ = json.Marshal(mergeTodoBoards(boards))
+		if len(answers) > 1 {
+			out["boards_by_manager"], _ = json.Marshal(boardsByManager)
 		}
-		raw, _ := json.Marshal(cursors)
-		out["closed_cursors"] = raw
+	}
+	if cursors := todoClosedCursors(answers); len(cursors) > 0 {
+		out["closed_cursors"], _ = json.Marshal(cursors)
+	}
+	return mergeTodoReadMetadata(out, answers)
+}
+
+func mergeTodoReadMetadata(out map[string]json.RawMessage, answers []listAnswer) map[string]json.RawMessage {
+	var contract *assistantwire.TodoReadCapabilities
+	complete := len(answers) > 0
+	revisions := make(map[assistantwire.ManagerID]string)
+	countRevisions := make(map[assistantwire.ManagerID]string)
+	for i := range answers {
+		answer := &answers[i]
+		if len(answers) > 1 {
+			if raw, ok := mergedMember(answer, "todos", "count_revision"); ok {
+				var revision string
+				if json.Unmarshal(raw, &revision) == nil && revision != "" {
+					countRevisions[assistantwire.ManagerID(answer.id)] = revision
+				}
+			}
+		}
+		if raw, ok := mergedMember(answer, "todos", "settings_revision"); ok {
+			var revision string
+			if json.Unmarshal(raw, &revision) == nil && revision != "" {
+				revisions[assistantwire.ManagerID(answer.id)] = revision
+				if i == 0 {
+					out["settings_revision"] = raw
+				}
+			}
+		}
+		var peer assistantwire.TodoReadCapabilities
+		raw, _ := mergedMember(answer, "todos", "todo_contract")
+		if json.Unmarshal(raw, &peer) != nil || peer.Version == 0 {
+			complete = false
+			continue
+		}
+		if contract == nil {
+			contract = &peer
+			continue
+		}
+		contract.Version = min(contract.Version, peer.Version)
+		contract.CanonicalStates = contract.CanonicalStates && peer.CanonicalStates
+		contract.ProjectGroups = contract.ProjectGroups && peer.ProjectGroups
+		contract.PrimaryWait = contract.PrimaryWait && peer.PrimaryWait
+		contract.PendingDecisions = contract.PendingDecisions && peer.PendingDecisions
+		contract.WriteCounts = contract.WriteCounts && peer.WriteCounts
+	}
+	if len(answers) > 1 && len(revisions) > 0 || len(countRevisions) > 0 || contract != nil {
+		if len(answers) > 1 && len(revisions) > 0 {
+			out["settings_revisions_by_manager"], _ = json.Marshal(revisions)
+		}
+		if complete {
+			out["todo_contract"], _ = json.Marshal(contract)
+		} else if contract != nil {
+			out["todo_contract"] = json.RawMessage("null")
+		}
+		if len(countRevisions) > 0 {
+			out["count_revision"] = json.RawMessage("null")
+			out["count_revisions_by_manager"], _ = json.Marshal(countRevisions)
+		}
 	}
 	return out
 }
 
-type todoClosedCursor struct {
-	NextCursor string `json:"next_cursor"`
-	HasMore    bool   `json:"has_more"`
+// mergeTodoBoards joins boards in manager order. The managers supply membership, counts and member order.
+func mergeTodoBoards(boards []*assistantwire.TodoBoardProjection) *assistantwire.TodoBoardProjection {
+	if len(boards) == 1 {
+		return boards[0]
+	}
+	out := &assistantwire.TodoBoardProjection{
+		SidebarTree:      []assistantwire.TodoBoardSidebarNode{},
+		PendingDecisions: []assistantwire.TodoPendingDecision{},
+	}
+	projectGroupsComplete, pendingComplete := true, true
+	for _, board := range boards {
+		out.Counts.Add(board.Counts)
+		out.SidebarTree = append(out.SidebarTree, board.SidebarTree...)
+		projectGroupsComplete = projectGroupsComplete && board.ProjectGroups != nil
+		pendingComplete = pendingComplete && board.PendingDecisions != nil
+		out.PendingDecisions = append(out.PendingDecisions, board.PendingDecisions...)
+	}
+	if !pendingComplete {
+		out.PendingDecisions = nil
+	}
+	out.StatusGroups = mergeTodoBoardGroups(boards,
+		func(b *assistantwire.TodoBoardProjection) []assistantwire.TodoBoardStatusGroup { return b.StatusGroups },
+		func(g assistantwire.TodoBoardStatusGroup) assistantwire.TodoBoardSectionKey { return g.Key },
+		func(g *assistantwire.TodoBoardStatusGroup, next assistantwire.TodoBoardStatusGroup) {
+			g.Entries = append(slices.Clone(g.Entries), next.Entries...)
+			g.TotalCount += next.TotalCount
+			g.VisibleCount += next.VisibleCount
+		})
+	out.DirectionGroups = mergeTodoBoardGroups(boards,
+		func(b *assistantwire.TodoBoardProjection) []assistantwire.TodoBoardDirectionGroup {
+			return b.DirectionGroups
+		},
+		func(g assistantwire.TodoBoardDirectionGroup) wireids.ConversationID { return g.DirectionID },
+		func(g *assistantwire.TodoBoardDirectionGroup, next assistantwire.TodoBoardDirectionGroup) {
+			g.TodoIds = slices.Concat(g.TodoIds, next.TodoIds)
+			g.Label = cmp.Or(g.Label, next.Label)
+			g.Counts.NeedsYou += next.Counts.NeedsYou
+			g.Counts.InProgress += next.Counts.InProgress
+			g.Counts.PendingReview += next.Counts.PendingReview
+			g.Counts.Waiting += next.Counts.Waiting
+			g.Counts.Done += next.Counts.Done
+			g.Counts.Total += next.Counts.Total
+		})
+	// Keep the ungrouped direction last, independent of which manager contributed it first.
+	if i := slices.IndexFunc(out.DirectionGroups, func(g assistantwire.TodoBoardDirectionGroup) bool { return g.DirectionID == "" }); i >= 0 {
+		group := out.DirectionGroups[i]
+		copy(out.DirectionGroups[i:], out.DirectionGroups[i+1:])
+		out.DirectionGroups[len(out.DirectionGroups)-1] = group
+	}
+	if projectGroupsComplete {
+		out.ProjectGroups = mergeTodoBoardGroups(boards,
+			func(b *assistantwire.TodoBoardProjection) []assistantwire.TodoBoardProjectGroup {
+				return b.ProjectGroups
+			},
+			func(g assistantwire.TodoBoardProjectGroup) string { return g.Key },
+			func(g *assistantwire.TodoBoardProjectGroup, next assistantwire.TodoBoardProjectGroup) {
+				g.TodoIds = slices.Concat(g.TodoIds, next.TodoIds)
+				g.DirectionID = cmp.Or(g.DirectionID, next.DirectionID)
+				g.Project = cmp.Or(g.Project, next.Project)
+				g.Label = cmp.Or(g.Label, next.Label)
+				if len(g.Repositories) == 0 {
+					g.Repositories = next.Repositories
+				}
+				g.Counts.Total += next.Counts.Total
+				g.Counts.Open += next.Counts.Open
+				g.Counts.NeedsYou += next.Counts.NeedsYou
+			})
+	}
+	return out
+}
+
+// A group's first appearance sets its order. The reducer keeps members in manager order.
+func mergeTodoBoardGroups[G any, K comparable](boards []*assistantwire.TodoBoardProjection, groups func(*assistantwire.TodoBoardProjection) []G, key func(G) K, merge func(*G, G)) []G {
+	out := []G{}
+	index := make(map[K]int)
+	for _, board := range boards {
+		for _, group := range groups(board) {
+			k := key(group)
+			if i, ok := index[k]; ok {
+				merge(&out[i], group)
+			} else {
+				index[k] = len(out)
+				out = append(out, group)
+			}
+		}
+	}
+	return out
 }
 
 // todoClosedCursors are the older-closed cursors each manager's default answer carries, keyed by the manager a
 // paginated read must name. A manager from before #15683 has none.
-func todoClosedCursors(answers []listAnswer) map[string]todoClosedCursor {
-	out := map[string]todoClosedCursor{}
+func todoClosedCursors(answers []listAnswer) map[string]assistantwire.TodoClosedCursor {
+	out := map[string]assistantwire.TodoClosedCursor{}
 	for i := range answers {
 		rawHasMore, ok := mergedMember(&answers[i], "todos", "closed_has_more")
 		if !ok {
@@ -179,28 +329,19 @@ func todoClosedCursors(answers []listAnswer) map[string]todoClosedCursor {
 		if json.Unmarshal(rawCursor, &cursor) != nil || cursor == "" {
 			continue
 		}
-		out[answers[i].id] = todoClosedCursor{NextCursor: cursor, HasMore: true}
+		out[answers[i].id] = assistantwire.TodoClosedCursor{NextCursor: cursor, HasMore: true}
 	}
 	return out
-}
-
-type mergedSharedBlocker struct {
-	Key     string   `json:"key"`
-	Kind    string   `json:"kind"`
-	Label   string   `json:"label"`
-	URL     string   `json:"url,omitempty"`
-	TodoIDs []string `json:"todo_ids"`
-	Count   int      `json:"count"`
 }
 
 func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 	if len(all) == 0 {
 		return nil, false
 	}
-	var valid [][]mergedSharedBlocker
+	var valid [][]assistantwire.TodoSharedBlocker
 	var first json.RawMessage
 	for _, raw := range all {
-		var list []mergedSharedBlocker
+		var list []assistantwire.TodoSharedBlocker
 		if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
 			continue
 		}
@@ -216,8 +357,8 @@ func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 		return first, true
 	}
 	type group struct {
-		entry mergedSharedBlocker
-		todos map[string]bool
+		entry assistantwire.TodoSharedBlocker
+		todos map[wireids.TodoID]bool
 	}
 	groups := map[string]*group{}
 	for _, list := range valid {
@@ -227,36 +368,39 @@ func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
 			}
 			g := groups[item.Key]
 			if g == nil {
-				g = &group{entry: item, todos: map[string]bool{}}
+				g = &group{entry: item, todos: map[wireids.TodoID]bool{}}
 				groups[item.Key] = g
-			} else if item.Label != "" && (g.entry.Label == "" || item.Label < g.entry.Label) {
-				g.entry.Label = item.Label
+			} else if item.TargetTodoID != "" && g.entry.TargetTodoID == "" {
+				g.entry = item
+			} else if (item.TargetTodoID != "") == (g.entry.TargetTodoID != "") &&
+				item.Label != "" && (g.entry.Label == "" || item.Label < g.entry.Label) {
+				g.entry.Label, g.entry.TargetStatus = item.Label, item.TargetStatus
 			}
-			for _, id := range item.TodoIDs {
+			for _, id := range item.TodoIds {
 				if id != "" {
 					g.todos[id] = true
 				}
 			}
 		}
 	}
-	var merged []mergedSharedBlocker
+	var merged []assistantwire.TodoSharedBlocker
 	for _, g := range groups {
 		if len(g.todos) < 2 {
 			continue
 		}
-		ids := make([]string, 0, len(g.todos))
+		ids := make([]wireids.TodoID, 0, len(g.todos))
 		for id := range g.todos {
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
-		g.entry.TodoIDs = ids
+		g.entry.TodoIds = ids
 		g.entry.Count = len(ids)
 		merged = append(merged, g.entry)
 	}
 	if len(merged) == 0 {
 		return nil, false
 	}
-	slices.SortFunc(merged, func(a, b mergedSharedBlocker) int {
+	slices.SortFunc(merged, func(a, b assistantwire.TodoSharedBlocker) int {
 		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Key, b.Key))
 	})
 	b, err := json.Marshal(merged)

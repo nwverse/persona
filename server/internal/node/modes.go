@@ -100,6 +100,8 @@ func argsPermissionMode(args []string) string {
 type sessionModes struct {
 	Mode, Effort     string
 	ModeAt, EffortAt time.Time
+	AutoDegraded     bool
+	AutoDegradedSet  bool
 	// Codex: an effort waiting for the phone's next turn/start on a Codex thread whose app-server has no
 	// thread/settings/update (codex_effort.go); nil none. Apart from Mode / Effort, which are Claude's.
 	Codex *codexPending
@@ -175,6 +177,50 @@ func modeFlags(mode, effort string) string {
 	return b.String()
 }
 
+// setAutoDegraded records whether session id degraded from an explicit "auto" request into bypassPermissions.
+// Persists to an existing sessionState record (without fabricating one for external sessions) and updates n.modes.
+func (n *Node) setAutoDegraded(id string, degraded bool) {
+	if id == "" {
+		return
+	}
+	n.mu.Lock()
+	if n.modes == nil {
+		n.modes = map[string]sessionModes{}
+	}
+	m := n.modes[id]
+	m.AutoDegraded, m.AutoDegradedSet = degraded, true
+	n.modes[id] = m
+	n.mu.Unlock()
+	if n.state != nil {
+		n.state.update(id, func(st *sessionState) bool {
+			if st.AutoDegraded == degraded {
+				return false
+			}
+			st.AutoDegraded = degraded
+			return true
+		})
+	}
+}
+
+// autoDegradedOf reports whether session id is currently marked as degraded from "auto" to bypassPermissions.
+func (n *Node) autoDegradedOf(id string) bool {
+	if id == "" {
+		return false
+	}
+	n.mu.Lock()
+	m, ok := n.modes[id]
+	n.mu.Unlock()
+	if ok && m.AutoDegradedSet {
+		return m.AutoDegraded
+	}
+	if n.state != nil {
+		if st, found := n.state.get(id); found {
+			return st.AutoDegraded
+		}
+	}
+	return false
+}
+
 func (n *Node) noteModes(id, mode, effort string) {
 	now := time.Now()
 	n.mu.Lock()
@@ -212,12 +258,18 @@ func (n *Node) persistModes(id, mode, effort string, explicit ...bool) {
 	n.state.put(id, st)
 }
 
-// currentModes is the session's mode and effort: from its transcript, or what the app set since.
-func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
-	return n.currentModesWithEffort(id, m, terminalEffort{})
+// claudeResumeRecord: st is a terminal Claude Agent's record whose AppMode is the explicit mode it resumes in
+// (backfillMode, #18250).
+func claudeResumeRecord(st sessionState) bool {
+	return st.AppModeExplicit && st.Pane != "" && st.Launcher != "" && launcherAgentType(st.Launcher) == "claude"
 }
 
-func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed terminalEffort) (mode, effort string) {
+// currentModes is the session's mode and effort: from its transcript, or what the app set since.
+func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
+	return n.currentModesWithEffort(id, m, "", time.Time{})
+}
+
+func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, observedAt time.Time) (mode, effort string) {
 	mode, effort = m.mode, m.effort
 	if mode != "" && !slices.Contains(permissionModes, mode) && n.isAssistantSession(id) {
 		mode = modeFromCodex(mode, m.sandbox) // a Codex rollout records its approval policy and sandbox
@@ -226,7 +278,9 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed terminal
 	// only the node changes them, and a transcript keeps recording the mode it was started in until the next prompt.
 	if n.state != nil {
 		if st, ok := n.state.get(id); ok {
-			if st.AppMode != "" {
+			// A terminal Claude Agent's AppMode is only its resume mode (backfillMode, #18250): what its transcript
+			// records since is newer.
+			if st.AppMode != "" && (mode == "" || !claudeResumeRecord(st) || n.isAssistantSession(id)) {
 				mode = st.AppMode
 			}
 			if st.AppEffort != "" {
@@ -245,8 +299,8 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed terminal
 			effort, m.effortAt = set.Effort, set.EffortAt
 		}
 	}
-	if confirmed.at.After(m.effortAt) {
-		effort = confirmed.value
+	if observedAt.After(m.effortAt) {
+		effort = confirmed
 	}
 	return mode, effort
 }
@@ -280,7 +334,13 @@ func (n *Node) modesOf(id string) (mode, effort string) {
 	if a.Agent == "claude" && a.PaneID != "" {
 		_, confirmed := n.switches().terminalEfforts(id)
 		if confirmed.pane == a.PaneID {
-			return n.currentModesWithEffort(id, m, confirmed)
+			return n.currentModesWithEffort(id, m, confirmed.value, confirmed.at)
+		}
+		return n.currentModes(id, m)
+	}
+	if observed, pid := n.ccPlugins.observedEffort(id); pid != 0 {
+		if c, ok := n.outsideClaude(id); ok && c.pid == pid && n.outsideSource(c) == proto.SourceClaudeDesktop {
+			return n.currentModesWithEffort(id, m, observed.Level, time.UnixMilli(observed.AtMS))
 		}
 	}
 	return n.currentModes(id, m)
@@ -380,6 +440,8 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			markChanged()
 			return nil
 		}
+		requestedMode := mode
+		autoDegraded := false
 		n.noteModes(id, mode, effort)
 		n.persistModes(id, mode, effort, true)
 		if n.runtimeAssistant(id) {
@@ -404,11 +466,19 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 					rcancel()
 				}
 				if res.PermissionMode != "" && res.PermissionMode != mode && slices.Contains(permissionModes, res.PermissionMode) {
+					if requestedMode == "auto" && res.PermissionMode == proto.ModeBypass {
+						autoDegraded = true
+					}
 					mode = res.PermissionMode
 					n.noteModes(id, mode, effort)
 					n.persistModes(id, mode, effort, true)
 				}
 			}
+		}
+		if autoDegraded {
+			n.setAutoDegraded(id, true)
+		} else if requestedMode != "" {
+			n.setAutoDegraded(id, false)
 		}
 		if p != nil && p.alive() {
 			if effort != "" {
@@ -491,6 +561,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			return err
 		}
 		n.noteModes(id, mode, "")
+		n.followClaudeResumeMode(id, mode, true) // a herdr restore resumes it in the owner's pick (#18250)
 		if modeChanged {
 			applied = true
 		}

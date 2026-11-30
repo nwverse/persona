@@ -3,25 +3,24 @@
 // into one deduplicated list with capability filter chips, subscription health alerts, Extension Market access,
 // inline IntegrationDetail (#14868) mounting, and a lazy-loaded Data Flow view (#15423).
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { loadMailAccounts, useMailboxEnabled } from "../../lib/mail";
+import { hubServes, moduleFeature } from "../../core/module-host";
+import { useMailboxEnabled } from "../../lib/mail";
 import { t } from "../../i18n";
-import { ExternalSourceSettingsEntry } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import type { MailAccount } from "../../lib/agent-settings";
-import { api, enc, errorText } from "../../lib/api";
+import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { listChannels, type Channel } from "../../lib/channels";
 import { connectorBrand, listConnectors, type HubConnector } from "../../lib/connectors";
-import { stripBase } from "../../lib/base";
-import { navigate, subscribeRoute } from "../../lib/router";
 import { scoped, useScope } from "../../lib/current-assistant";
 import { hubHasExt } from "../../lib/extension-api";
 import { onAuthChange, withAuth } from "../../lib/extension-auth";
 import { watchOperations } from "../../lib/extension-operations";
 import { EXTENSIONS_CHANGED } from "../../lib/extension-prompts";
-import { extensionDetail, extensionTone, listExtensionsInfo, type HubExtension, type HubExtensionDetail } from "../../lib/extensions";
+import { extensionDetail, listExtensionsInfo, type HubExtension, type HubExtensionDetail, type JsonObject } from "../../lib/extensions";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { botStatus, type FeishuBotStatus } from "../../lib/feishu-bot";
 import { lazyPage } from "../../lib/lazy-page";
-import { chooseManager, defaultManager, otherManager, pinManagerAt, useChosenManager } from "../../lib/manager-choice";
+import { chooseManager, defaultManager, otherManager, sameManager, useShownManager } from "../../lib/manager-choice";
+import { managerOf, useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useLarkOn, useStore } from "../../lib/store";
 import {
@@ -37,29 +36,46 @@ import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
 import { Segmented } from "../assistant/parts";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { OwnerMark } from "./OwnerMark";
 import { SentSettings } from "./SentSettings";
-import { Group, Pill, Row, SettingsHint } from "./SettingsParts";
+import { Group, Row, SettingsHint } from "./SettingsParts";
 import {
-  formatIntegrationsSub,
+  integrationManager,
+  integrationScope,
   isIntegrationDetailRoute,
-  normalizeIntegrationFilter,
-  parseIntegrationsSub,
+  type DataFlowTab,
   type IntegrationFilter,
   type IntegrationsRoute,
+  type IntegrationView,
 } from "./integrations-route";
 import {
   buildIntegrationCatalog,
+  classifyIntegrationAttention,
+  countIntegrationItems,
+  effectiveAlertTone,
   filterIntegrationItems,
+  groupIntegrationItemsByCapability,
   isIntegrationRowSelected,
+  isIntegrationUnconfigured,
+  orderFlatIntegrationItems,
   resolveIntegrationTarget,
   resolveSourceItem,
   type IntegrationCapability,
   type IntegrationItem,
-  type IntegrationSubscriptionAlert,
+  type IntegrationListFilter,
+  type IntegrationListLayout,
   type IntegrationTone,
   type LarkGatewaySummary,
+  type SubscriptionAlertSummary,
 } from "./integrations/catalog";
+import { ownedAssistant } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "./integrations/useScopedAssistant";
+import { useExtensionBinding } from "./integrations/extensionDrafts";
+import { projectedCatalogItem, projectedResource, projectionSourceErrors } from "./integrations/projectedCatalog";
+import { editableSection, IntegrationReadProblem, projectedIntegrationTarget, projectedSections, type ProjectedDetail } from "./integrations/projectedDetail";
+import { IntegrationDetailCloseProvider, IntegrationDetailShell, originBadgeLabel } from "./integrations/DetailShell";
+import { CrossAssistantBanner } from "./integrations/primitives";
+import { integrationResourceKey } from "./integrations/model";
+import { useIntegrationCatalogProjection, useIntegrationDetailProjection, useIntegrationProjectionMode, useProjectedMarkets } from "./integrations/useIntegrationProjection";
 
 const IntegrationDetail = lazyPage(() => import("./IntegrationDetail").then((m) => m.IntegrationDetail));
 const MarketCatalog = lazyPage(() => import("./ExtensionMarket").then((m) => m.MarketCatalog));
@@ -67,18 +83,22 @@ const MarketItem = lazyPage(() => import("./ExtensionMarket").then((m) => m.Mark
 const Markets = lazyPage(() => import("./ExtensionMarket").then((m) => m.Markets));
 const ExtensionUI = lazyPage(() => import("./ExtensionView").then((m) => m.ExtensionUI));
 
-// Lazily load SourcesUI (and its SourcesGraph chunk) only when opening the Data Flow view or a push source detail.
+// Lazily load SourcesUI (for single push-source details) and IntegrationsFlow (dedicated v2 Data Flow view).
 const LazySourcesUI = lazyPage(() => import("../subscriptions/SourcesUI").then((m) => m.SourcesUI));
+const LazyIntegrationsFlow = lazyPage(() => import("./integrations/IntegrationsFlow").then((m) => m.IntegrationsFlow));
 
 export interface IntegrationsProps {
-  open: string | null;
-  onOpen: (sub: string | null, drillDown?: boolean) => void;
+  route: IntegrationsRoute;
+  prefill?: JsonObject;
+  onOpen: (route: IntegrationsRoute, action?: "push" | "replace" | "root") => void;
+  onBack: () => void;
   /** Desktop split-pane layout (when the Settings host has room): list stays beside the open integration detail. */
   twoCol?: boolean;
   /** The page's top bar already provides Back (phone), so subviews omit their own Back button. */
   headerBack?: boolean;
+  parentView?: IntegrationView;
   /** Navigate to a Settings URL linked from a channel override notice. */
-  onSettings?: (url: string) => void;
+  onSettings?: (url: string, manager?: string) => void;
   /** Report whether an open extension plugin_page needs the wide page container. */
   onPageWide?: (wide: boolean) => void;
 }
@@ -90,11 +110,56 @@ const DOT_CLASS: Record<IntegrationTone, string> = {
   idle: "bg-line-strong",
 };
 
-const EXT_TILE: Record<ReturnType<typeof extensionTone>, string> = {
+const EXT_TILE: Record<IntegrationTone, string> = {
   red: "bg-red-tint text-red",
   orange: "bg-orange-tint text-orange",
   green: "bg-accent-tint text-accent-ink",
   idle: "bg-inset text-ink-3 shadow-hairline",
+};
+
+const HIDE_UNCONFIGURED_KEY = "persona.integrations.hideUnconfigured";
+const LIST_LAYOUT_KEY = "persona.integrations.layout";
+
+function readHideUnconfigured(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(HIDE_UNCONFIGURED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeHideUnconfigured(hide: boolean) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (hide) localStorage.setItem(HIDE_UNCONFIGURED_KEY, "1");
+    else localStorage.removeItem(HIDE_UNCONFIGURED_KEY);
+  } catch {
+    // Ignore storage errors (e.g. private browsing).
+  }
+}
+
+function readListLayout(): IntegrationListLayout {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(LIST_LAYOUT_KEY) === "grouped" ? "grouped" : "flat";
+  } catch {
+    return "flat";
+  }
+}
+
+function writeListLayout(layout: IntegrationListLayout) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (layout === "grouped") localStorage.setItem(LIST_LAYOUT_KEY, "grouped");
+    else localStorage.removeItem(LIST_LAYOUT_KEY);
+  } catch {
+    // Ignore storage errors (e.g. private browsing).
+  }
+}
+
+const CAPABILITY_LABEL_KEY: Record<IntegrationCapability, string> = {
+  channels: "settings-integrations.filter_channels",
+  data: "settings-integrations.filter_data",
+  tools: "settings-integrations.filter_tools",
 };
 
 const FILTER_CHIPS: readonly { id: IntegrationFilter; labelKey: string }[] = [
@@ -104,20 +169,14 @@ const FILTER_CHIPS: readonly { id: IntegrationFilter; labelKey: string }[] = [
   { id: "tools", labelKey: "settings-integrations.filter_tools" },
 ];
 
-const CAP_LABEL_KEY: Record<IntegrationCapability, string> = {
-  channels: "settings-integrations.cap_channels",
-  data: "settings-integrations.cap_data",
-  tools: "settings-integrations.cap_tools",
-};
-
 function ItemMark({ item }: { item: IntegrationItem }) {
-  if (item.kind === "extension" && item.extension) {
+  if (item.kind === "extension") {
     return (
       <ExtensionLogo
-        url={item.extension.icon_url}
-        manager={item.extension.manager ?? ""}
+        url={item.extension?.icon_url}
+        manager={item.extension?.manager ?? item.manager ?? ""}
         iconSize={15}
-        className={cx("flex size-8 shrink-0 items-center justify-center rounded-control", EXT_TILE[extensionTone(item.extension)])}
+        className={cx("flex size-8 shrink-0 items-center justify-center rounded-control", EXT_TILE[item.tone])}
       />
     );
   }
@@ -153,109 +212,139 @@ function ItemMark({ item }: { item: IntegrationItem }) {
   );
 }
 
-function SubscriptionAlertBadge({ alert }: { alert: IntegrationSubscriptionAlert }) {
+function SubscriptionAlertBadge({ alert, compact = false }: { alert: SubscriptionAlertSummary; compact?: boolean }) {
   return (
     <span
       data-subscription-alert-badge={alert.state}
       className={cx(
-        "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-submeta font-medium whitespace-nowrap",
+        "inline-flex max-w-full shrink-0 items-center gap-1 rounded-full py-0.5 text-submeta font-medium whitespace-nowrap",
+        compact ? "px-1.5" : "px-2",
         alert.tone === "red" ? "bg-red-tint text-red" : "bg-orange-tint text-orange",
       )}
     >
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT_CLASS[alert.tone])} />
-      {alert.badgeText}
+      <span className="truncate">{alert.badgeText}</span>
     </span>
   );
 }
 
-/** Detail pane for a standalone push source (or single source deep link), backed by lazy SourcesUI. */
+/** Detail pane for a standalone push source (or single source deep link), composed through IntegrationDetailShell. */
 function PushSourceDetailPane({
   state,
   item,
   manager,
   onBack,
+  backLabel,
+  onClose,
+  onSwitchAssistant,
+  onOpenDataFlow,
   reloadKey,
   onReload,
+  projection,
+  resourceId,
 }: {
   state: string;
   item: IntegrationItem | null;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
+  backLabel?: string;
+  onClose?: () => void;
+  onSwitchAssistant?: () => void;
+  onOpenDataFlow?: () => void;
   reloadKey: number;
   onReload: () => void;
+  projection?: ProjectedDetail;
+  resourceId?: string;
 }) {
   const title = item?.name ?? t("subscriptions.title_sources");
-  return (
-    <div data-integration-detail={item?.id ?? "source"} data-integration-kind="source">
-      <div className="mb-3 flex items-center gap-2">
-        {onBack && (
-          <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="-ml-2">
-            {t("settings-integrations.back")}
-          </Button>
-        )}
-        <OwnerMark manager={manager} />
-        <span className="flex-1" />
-        <IconButton icon="retry" label={t("settings-integrations.refresh")} onClick={onReload} />
-      </div>
+  const source = projectedSections(projection, "inbox_and_sync").find(({ ref }) =>
+    (ref.kind === "push_source" || ref.kind === "subscription") && ref.id === resourceId);
+  const readOnly = source && !editableSection(source);
+  const resourceKind = projection?.detail.item.ref.kind === "subscription" || item?.ref?.kind === "subscription"
+    ? "subscription"
+    : "push_source";
+  const resolvedId = projection?.detail.item.ref.id ?? item?.id ?? resourceId ?? state;
+  const resourceKey = integrationResourceKey(manager, resourceKind, resolvedId);
 
-      {item && (
-        <section className="mb-6 overflow-hidden rounded-card bg-surface shadow-card">
-          <div className="flex items-center gap-3 px-4 py-3.5">
-            <ItemMark item={item} />
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                <h1 className="truncate text-card-title font-semibold text-ink">{item.name}</h1>
-                <Pill>{t("settings-integrations.push_source_badge")}</Pill>
-              </div>
-              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-label text-ink-3">
-                <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT_CLASS[item.tone])} />
-                <span className="truncate">{item.statusText}</span>
-              </div>
-            </div>
-          </div>
-          {item.description && (
-            <div className="border-t border-line px-4 py-3">
-              <p className="text-meta leading-relaxed text-ink-2">{item.description}</p>
-            </div>
-          )}
-        </section>
+  const sourceContent = (
+    <>
+      {readOnly && <Group><SettingsHint>{t("settings-integrations.projection_read_only")}</SettingsHint></Group>}
+      {(!projection || (source && editableSection(source))) && (
+        <Suspense fallback={<Loading />}>
+          <LazySourcesUI key={`${manager ?? ""}:${state}:${reloadKey}`} title={title} state={state} manager={manager} />
+        </Suspense>
       )}
+      {onOpenDataFlow && (
+        <Group anchor="source-data-flow">
+          <Row
+            anchor="source-data-flow-entry"
+            icon="loop"
+            label={t("settings-integrations.view_sources")}
+            hint={t("settings-integrations.source_data_flow_hint")}
+            wrapHint
+            onClick={onOpenDataFlow}
+          />
+        </Group>
+      )}
+    </>
+  );
 
-      <Suspense fallback={<Loading />}>
-        <LazySourcesUI key={`${manager ?? ""}:${state}:${reloadKey}`} title={title} state={state} manager={manager} />
-      </Suspense>
-      {item?.kind === "source" && <ExternalSourceSettingsEntry provider="subscription" channel="" manager={manager} />}
-    </div>
+  return (
+    <IntegrationDetailShell
+      id={item?.id ?? "source"}
+      kind="source"
+      resourceKey={resourceKey}
+      manager={manager}
+      onBack={onBack}
+      backLabel={backLabel}
+      onClose={onClose}
+      onSwitchAssistant={onSwitchAssistant}
+      onRefresh={onReload}
+      hideHeaderCard={!item}
+      mark={item ? <ItemMark item={item} /> : undefined}
+      title={item?.name}
+      badge={item ? originBadgeLabel(item.origin, "source", { subscription: item.ref?.kind === "subscription" }) : undefined}
+      status={item ? (
+        <>
+          <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT_CLASS[item.tone])} />
+          <span className="truncate">{item.statusText}</span>
+        </>
+      ) : undefined}
+      headerBody={item?.description ? <p className="text-meta leading-relaxed text-ink-2">{item.description}</p> : undefined}
+      projection={projection}
+      slots={{ inbox: sourceContent }}
+    />
   );
 }
 
-/** Full-width Data Flow pane (`-sources` / `-sources@<manager>`), pinning `/subscriptions` when a manager is named. */
+/** Full-width v2 Data Flow pane for the route's assistant. */
 function SourcesFlowPane({
   onOpenSource,
+  onOpenSent,
   manager,
   reloadKey,
+  tab,
+  onTabChange,
 }: {
-  manager?: string;
+  manager: string;
   reloadKey: number;
+  tab?: DataFlowTab;
+  onTabChange?: (tab: DataFlowTab) => void;
   onOpenSource?: (page: string) => void;
+  onOpenSent?: () => void;
 }) {
   return (
-    <>
-      {manager && (
-        <div className="mb-3 flex items-center gap-2">
-          <OwnerMark manager={manager} />
-        </div>
-      )}
-      <Suspense fallback={<Loading />}>
-        <LazySourcesUI
-          key={`${manager ?? ""}:${reloadKey}`}
-          title={t("subscriptions.title_sources")}
-          initialView="graph"
-          onOpenSource={onOpenSource}
-          manager={manager}
-        />
-      </Suspense>
-    </>
+    <Suspense fallback={<Loading />}>
+      <LazyIntegrationsFlow
+        key={manager ?? ""}
+        manager={manager}
+        reloadKey={reloadKey}
+        tab={tab}
+        onTabChange={onTabChange}
+        onOpenSource={onOpenSource}
+        onOpenSent={onOpenSent}
+      />
+    </Suspense>
   );
 }
 
@@ -269,16 +358,16 @@ function IntegrationExtensionPage({
 }: {
   id: string;
   ui: string;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   onWide?: (wide: boolean) => void;
 }) {
-  useLayoutEffect(() => pinManagerAt([`/extensions/${enc(id)}`, `/plugins/${enc(id)}`], manager), [id, manager]);
+  const { client } = useExtensionBinding(id, ownedAssistant(manager));
   const [detail, setDetail] = useState<HubExtensionDetail | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
   useEffect(() => {
-    extensionDetail(id).then(setDetail, () => {});
-  }, [id]);
+    extensionDetail(id, undefined, client).then(setDetail, () => {});
+  }, [id, client]);
   useEffect(() => () => onWide?.(false), [onWide]);
   const title = detail?.ui?.find((u) => u.id === ui)?.title;
   return (
@@ -294,7 +383,7 @@ function IntegrationExtensionPage({
       </div>
       <ExtensionOwnerScope owner={id}>
         <Suspense fallback={<Loading />}>
-          <ExtensionUI key={reloadCount} extension={id} ui={ui} title={title} manager={manager} onWide={onWide} />
+          <ExtensionUI key={reloadCount} extension={id} ui={ui} title={title} client={client} onWide={onWide} />
         </Suspense>
       </ExtensionOwnerScope>
     </>
@@ -302,67 +391,129 @@ function IntegrationExtensionPage({
 }
 
 export function Integrations(props: IntegrationsProps) {
-  const picked = useChosenManager();
-  return <IntegrationsForManager key={picked ?? ""} {...props} picked={picked} />;
+  const current = useShownManager();
+  const owner = integrationManager(props.route.scope) ?? otherManager(current);
+  const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  return <IntegrationsForManager key={JSON.stringify([credential, owner ?? current])} {...props} owner={owner} current={current} />;
 }
 
 function IntegrationsForManager({
-  picked,
-  open,
+  current,
+  owner,
+  route,
+  prefill,
   onOpen,
+  onBack,
   twoCol = false,
   headerBack = false,
+  parentView,
   onSettings,
   onPageWide,
-}: IntegrationsProps & { picked: string | null }) {
-  const route = useMemo(() => parseIntegrationsSub(open), [open]);
-  const go = (next: IntegrationsRoute) => onOpen(formatIntegrationsSub(next));
-  const drillDown = (next: IntegrationsRoute) => onOpen(formatIntegrationsSub(next), true);
-
-  const owner = otherManager(picked ?? undefined);
-  const effectiveManager = ("manager" in route ? route.manager : undefined) ?? owner;
+}: IntegrationsProps & { owner?: string; current: string }) {
+  const { view, filter } = route;
+  const roster = useRoster();
   const scope = useScope();
-  const offline = useShownOffline();
+  const shownOffline = useShownOffline();
+  const offline = shownOffline?.manager.id === (owner ?? current) ? shownOffline : null;
+  const named = integrationManager(route.scope);
+  const isCrossAssistant = named !== undefined && named !== current;
+  const navigationOwner = named === current ? undefined : named;
+  const go = useCallback((view: IntegrationView, action?: "push" | "replace" | "root") => {
+    onOpen({ scope: integrationScope(navigationOwner), view, filter }, action);
+  }, [navigationOwner, onOpen, filter]);
 
   const hasExtensions = useStore((s) => hubHasExt(s.features, "manager"));
   const hasChannels = useStore((s) => s.features.includes("channels"));
   const hasConnectors = useStore((s) => s.features.includes("connectors"));
   const hasMail = useMailboxEnabled();
   const hasLark = useLarkOn();
+  const larkModule = useStore((s) => hubServes(moduleFeature("lark"), s));
+  const announcesLarkModule = useStore((s) => s.features.includes(moduleFeature("lark")));
   const hasSubscriptions = useSubscriptionsShown();
   const hasInboxSources = useInboxSourcesShown();
+  const mode = useIntegrationProjectionMode(owner ?? current);
+  const legacy = mode.mode === "legacy";
+  const showDetail = isIntegrationDetailRoute(view);
+  const compactList = showDetail && twoCol && !isCrossAssistant;
+  const isProjection = mode.mode === "projection";
+  const projectCatalog = isProjection && (
+    view.kind === "list" ||
+    compactList ||
+    view.kind === "source" ||
+    view.kind === "builtin"
+  );
+  const projectDetail = isProjection && showDetail;
+  const managerId = owner ?? current;
+  const { client } = useScopedAssistant(ownedAssistant(managerId), "integrations", "catalog");
+  const catalog = useIntegrationCatalogProjection(managerId, projectCatalog);
+  const { value: projectedMarkets, refresh: refreshMarkets } = useProjectedMarkets(
+    managerId,
+    projectCatalog && hasExtensions && !isCrossAssistant,
+  );
+  const requested = projectedResource(view, catalog.value?.items);
+  const detail = useIntegrationDetailProjection(
+    managerId,
+    projectDetail && (view.kind !== "source" || catalog.value) ? requested : null,
+  );
+  const refreshCatalog = catalog.refresh;
+  const refreshDetail = detail.refresh;
+  const reloadDetail = useCallback(() => {
+    refreshDetail();
+    if (projectCatalog) refreshCatalog();
+  }, [projectCatalog, refreshDetail, refreshCatalog]);
+  const projection = useMemo(() => detail.value && { detail: detail.value, refresh: reloadDetail, loading: detail.loading },
+    [detail.value, reloadDetail, detail.loading]);
 
-  const filter = useSyncExternalStore(subscribeRoute, () => normalizeIntegrationFilter(new URLSearchParams(location.search).get("filter")));
-  const setFilter = (next: IntegrationFilter) => {
-    const url = new URL(location.href);
-    if (next === "all") url.searchParams.delete("filter");
-    else url.searchParams.set("filter", next);
-    navigate(stripBase(url.pathname) + url.search + url.hash, true);
+  const [attentionFilter, setAttentionFilter] = useState(false);
+  const prevRouteFilter = useRef(filter);
+  useEffect(() => {
+    if (prevRouteFilter.current !== filter) {
+      prevRouteFilter.current = filter;
+      setAttentionFilter(false);
+    }
+  }, [filter]);
+  const activeFilter: IntegrationListFilter = attentionFilter ? "attention" : filter;
+  const setFilter = (next: IntegrationListFilter) => {
+    if (next === "attention") {
+      setAttentionFilter(true);
+      return;
+    }
+    setAttentionFilter(false);
+    onOpen({ scope: integrationScope(navigationOwner), view, filter: next }, "replace");
   };
 
   const [extensions, setExtensions] = useState<HubExtension[]>([]);
-  const [markets, setMarkets] = useState(false);
+  const [legacyMarkets, setMarkets] = useState(false);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [connectors, setConnectors] = useState<HubConnector[]>([]);
   const [subscriptions, setSubscriptions] = useState<HubSubscription[]>([]);
   const [mailAccounts, setMailAccounts] = useState<MailAccount[] | null>();
   const [larkStatus, setLarkStatus] = useState<LarkGatewaySummary | null>();
   const [feishuBotStatus, setFeishuBotStatus] = useState<FeishuBotStatus | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [legacyLoaded, setLoaded] = useState(false);
+  const [legacyLoading, setLoading] = useState(false);
   const [partialErrors, setPartialErrors] = useState<string[]>([]);
+  const [subscriptionError, setSubscriptionError] = useState("");
   const [sourcesReload, setSourcesReload] = useState(0);
 
   const seq = useRef(0);
+  const subscriptionSeq = useRef(0);
   const loadSubscriptionsOnly = useCallback(async () => {
+    const mine = ++subscriptionSeq.current;
     if (!hasSubscriptions && !hasInboxSources) {
       setSubscriptions([]);
+      setSubscriptionError("");
       return;
     }
-    const mine = seq.current;
-    const list = await listSubscriptions(owner).catch(() => null);
-    if (mine === seq.current && list) setSubscriptions(list);
-  }, [hasSubscriptions, hasInboxSources, owner]);
+    try {
+      const list = await listSubscriptions(owner, client);
+      if (mine !== subscriptionSeq.current) return;
+      setSubscriptions(list);
+      setSubscriptionError("");
+    } catch (error) {
+      if (mine === subscriptionSeq.current) setSubscriptionError(errorText(error));
+    }
+  }, [client, hasSubscriptions, hasInboxSources, owner]);
 
   const loadAll = useCallback(async () => {
     const mine = ++seq.current;
@@ -380,175 +531,271 @@ function IntegrationsForManager({
     };
     await Promise.all([
       hasExtensions
-        ? listExtensionsInfo().then(publish((result) => applyExtensions(result.extensions, result.markets)), report)
+        ? listExtensionsInfo(undefined, client).then(publish((result) => applyExtensions(result.extensions, result.markets)), report)
         : applyExtensions([], false),
       hasChannels ? listChannels(owner).then(publish(setChannels), report) : setChannels([]),
-      hasConnectors ? listConnectors().then(publish(setConnectors), report) : setConnectors([]),
-      hasMail ? loadMailAccounts(owner).catch(() => null).then(publish(setMailAccounts)) : setMailAccounts(null),
-      hasLark ? api<LarkGatewaySummary>("/lark/status").catch(() => null).then(publish(setLarkStatus)) : setLarkStatus(null),
-      botStatus().catch(() => null).then(publish(setFeishuBotStatus)),
+      hasConnectors ? listConnectors(false, client).then(publish(setConnectors), report) : setConnectors([]),
+      hasMail ? client.request<{ accounts?: MailAccount[] }>("/mail/accounts").then(publish((result) => setMailAccounts(result.accounts ?? [])), (error) => {
+        report(error);
+        publish(setMailAccounts)(null);
+      }) : setMailAccounts(undefined),
+      hasLark ? client.request<LarkGatewaySummary>("/lark/status").then(publish(setLarkStatus), (error) => {
+        report(error);
+        publish(setLarkStatus)(null);
+      }) : setLarkStatus(undefined),
+      larkModule ? botStatus(client).then(publish(setFeishuBotStatus), report) : setFeishuBotStatus(null),
       loadSubscriptionsOnly(),
     ]);
 
     if (mine !== seq.current) return;
     setLoaded(true);
     setLoading(false);
-  }, [hasExtensions, hasChannels, hasConnectors, hasMail, hasLark, loadSubscriptionsOnly, owner]);
+  }, [client, hasExtensions, hasChannels, hasConnectors, hasMail, hasLark, larkModule, loadSubscriptionsOnly, owner]);
 
   useEffect(() => {
+    if (!legacy) return;
     void loadAll();
-    return () => { seq.current++; };
-  }, [loadAll]);
+    return () => {
+      seq.current++;
+      subscriptionSeq.current++;
+    };
+  }, [legacy, loadAll]);
 
   // Refresh subscriptions when a subscription state changes on the hub (at most once per second).
   useEffect(() => {
+    if (!legacy && !projectCatalog) return;
     if (!hasSubscriptions && !hasInboxSources) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const off = onHubEvent("subscription", () => {
       clearTimeout(timer);
-      timer = setTimeout(() => void loadSubscriptionsOnly(), 1000);
+      timer = setTimeout(() => projectCatalog ? refreshCatalog() : void loadSubscriptionsOnly(), 1000);
     });
     return () => {
       clearTimeout(timer);
       off();
     };
-  }, [hasSubscriptions, hasInboxSources, loadSubscriptionsOnly]);
+  }, [hasSubscriptions, hasInboxSources, legacy, projectCatalog, loadSubscriptionsOnly, refreshCatalog]);
+
+  const reloadList = useCallback(() => {
+    if (legacy) void loadAll();
+    if (projectCatalog) {
+      refreshCatalog();
+      refreshMarkets();
+    }
+    if (projectDetail) {
+      refreshDetail();
+    }
+  }, [legacy, projectCatalog, projectDetail, loadAll, refreshCatalog, refreshDetail, refreshMarkets]);
 
   // Reload list when an extension is installed, upgraded, or uninstalled.
   useEffect(() => {
+    let active = true;
     let queued = false;
     const again = () => {
       if (queued) return;
       queued = true;
       queueMicrotask(() => {
         queued = false;
-        void loadAll();
+        if (active) reloadList();
       });
     };
     window.addEventListener(EXTENSIONS_CHANGED, again);
     const stop = watchOperations(() => {});
     return () => {
+      active = false;
       window.removeEventListener(EXTENSIONS_CHANGED, again);
       stop();
     };
-  }, [loadAll]);
+  }, [reloadList]);
 
   // Keep extension auth updates reflected immediately on list rows.
-  useEffect(
-    () =>
-      onAuthChange((id, auth, from) =>
-        setExtensions((cur) => cur.map((x) => ((x.manager || defaultManager()) === from ? withAuth(x, id, auth) : x))),
-      ),
-    [],
-  );
+  useEffect(() => onAuthChange((id, auth, from) => {
+    if (legacy) setExtensions((cur) => cur.map((x) => ((x.manager || defaultManager()) === from ? withAuth(x, id, auth) : x)));
+    if ((projectCatalog || projectDetail) && from === managerId) reloadDetail();
+  }), [legacy, projectCatalog, projectDetail, managerId, reloadDetail]);
 
-  useEffect(() => onHubEvent("hello", (m) => !isResumed(m) && void loadAll()), [loadAll]);
+  useEffect(() => onHubEvent("hello", (m) => !isResumed(m) && reloadList()), [reloadList]);
 
-  const ownExtensions = useMemo(() => scoped(extensions, scope), [extensions, scope]);
-  const ownConnectors = useMemo(() => scoped(connectors, scope), [connectors, scope]);
+  const assistantDefault = defaultManager();
+  const ownExtensions = useMemo(() => named
+    ? extensions.filter((item) => (item.manager || assistantDefault) === named)
+    : scoped(extensions, scope), [extensions, scope, named, assistantDefault]);
+  const ownConnectors = useMemo(() => named
+    ? connectors.filter((item) => (item.manager || assistantDefault) === named)
+    : scoped(connectors, scope), [connectors, scope, named, assistantDefault]);
 
-  const items = useMemo(
-    () =>
+  const items = useMemo(() => {
+    if (!legacy) return catalog.value?.items.filter((item) => item.availability.state !== "module_off").map(projectedCatalogItem) ?? [];
+    return (
       buildIntegrationCatalog({
         extensions: ownExtensions,
-        channels,
-        connectors: ownConnectors,
+        channels: larkModule ? channels : channels.filter((c) => c.id !== "feishu"),
+        connectors: larkModule ? ownConnectors : ownConnectors.filter((c) => c.id !== "larkcli"),
         subscriptions,
         hasMail: hasMail && mailAccounts !== undefined,
         hasLark: hasLark && larkStatus !== undefined,
-        hasFeishuBot: feishuBotStatus !== null,
+        hasFeishuBot: larkModule && (announcesLarkModule || feishuBotStatus !== null),
         mailAccounts,
         larkStatus,
         feishuBotStatus,
         ownerManager: owner,
-      }),
-    [ownExtensions, channels, ownConnectors, subscriptions, hasMail, hasLark, mailAccounts, larkStatus, feishuBotStatus, owner],
-  );
+      })
+    );
+  }, [legacy, catalog.value, ownExtensions, channels, ownConnectors, subscriptions, hasMail, hasLark, larkModule, announcesLarkModule, mailAccounts, larkStatus, feishuBotStatus, owner]);
 
+  const [hideUnconfigured, setHideUnconfiguredState] = useState<boolean>(readHideUnconfigured);
+  const setHideUnconfigured = useCallback((next: boolean) => {
+    setHideUnconfiguredState(next);
+    writeHideUnconfigured(next);
+  }, []);
+  const [listLayout, setListLayoutState] = useState<IntegrationListLayout>(readListLayout);
+  const setListLayout = useCallback((next: IntegrationListLayout) => {
+    setListLayoutState(next);
+    writeListLayout(next);
+  }, []);
+
+  const visibleItems = useMemo(
+    () => (hideUnconfigured ? items.filter((it) => !isIntegrationUnconfigured(it)) : items),
+    [items, hideUnconfigured],
+  );
   const counts = useMemo(
-    () => ({
-      all: items.length,
-      channels: items.filter((it) => it.capabilities.includes("channels")).length,
-      data: items.filter((it) => it.capabilities.includes("data")).length,
-      tools: items.filter((it) => it.capabilities.includes("tools")).length,
-    }),
-    [items],
+    () => (!legacy && !hideUnconfigured && catalog.value?.counts ? catalog.value.counts : countIntegrationItems(visibleItems)),
+    [legacy, hideUnconfigured, catalog.value, visibleItems],
+  );
+  const loaded = legacy ? legacyLoaded : !!catalog.value;
+  const loading = legacy ? legacyLoading : catalog.loading || mode.mode === "pending";
+  const markets = legacy ? legacyMarkets : projectedMarkets;
+
+  const attentionItems = useMemo(() => visibleItems.filter((it) => effectiveAlertTone(it) !== undefined), [visibleItems]);
+  const attentionCount = attentionItems.length;
+  const hasRedAttention = useMemo(() => attentionItems.some((it) => effectiveAlertTone(it) === "red"), [attentionItems]);
+
+  const filtered = useMemo(() => filterIntegrationItems(visibleItems, activeFilter), [visibleItems, activeFilter]);
+  const unconfiguredHiddenCount = useMemo(
+    () => (hideUnconfigured ? filterIntegrationItems(items, activeFilter).length - filtered.length : 0),
+    [hideUnconfigured, items, activeFilter, filtered.length],
+  );
+  const flatOrdered = useMemo(() => orderFlatIntegrationItems(filtered), [filtered]);
+  const capabilityGrouped = useMemo(
+    () => groupIntegrationItemsByCapability(filtered, activeFilter),
+    [filtered, activeFilter],
   );
 
-  const filtered = useMemo(() => filterIntegrationItems(items, filter), [items, filter]);
-  const builtins = useMemo(() => filtered.filter((it) => it.kind === "builtin"), [filtered]);
-  const pushSources = useMemo(() => filtered.filter((it) => it.kind === "source"), [filtered]);
-  const installedExtensions = useMemo(() => filtered.filter((it) => it.kind === "extension"), [filtered]);
-
-  const isSourcesView = route.kind === "sources" && !route.state;
-  const sourceDetailState = route.kind === "sources" && route.state ? route.state : null;
-  const showDetail = isIntegrationDetailRoute(route);
-  const compactList = showDetail && twoCol;
+  const isSourcesView = view.kind === "data-flow";
+  const sourceDetailState = view.kind === "source" ? view.state : null;
+  const stackedRow = compactList || headerBack;
   const listScrollRef = useRef<HTMLDivElement>(null);
   const detailScrollRef = useRef<HTMLDivElement>(null);
+  const viewKey = view.kind === "source" ? view.state : "id" in view ? `${view.kind}:${view.id}` : view.kind;
+
+  const closeDetail = useCallback(() => {
+    go({ kind: "list" }, "replace");
+  }, [go]);
+
+  const returnToCurrentList = useCallback(() => {
+    onOpen({ scope: integrationScope(), view: { kind: "list" }, filter: "all" }, "root");
+  }, [onOpen]);
+
+  const crossAssistantBack = useCallback(() => {
+    if (parentView && parentView.kind !== "list") onBack();
+    else returnToCurrentList();
+  }, [parentView, onBack, returnToCurrentList]);
 
   useLayoutEffect(() => {
     if (compactList && detailScrollRef.current) {
       detailScrollRef.current.scrollTop = 0;
     }
-  }, [compactList, open]);
+  }, [compactList, view.kind, viewKey]);
+
+  const canEscapeDetail = compactList || (!headerBack && showDetail && isCrossAssistant);
+  const escapeDetail = compactList ? closeDetail : crossAssistantBack;
+
+  // Allow closing desktop split-pane detail or returning from a cross-assistant deep link with Escape
+  // when no modal dialog or editable field owns focus.
+  useEffect(() => {
+    if (!canEscapeDetail) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement) {
+        const tag = active.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) return;
+        if (active.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [contenteditable="true"]')) return;
+      }
+      event.preventDefault();
+      escapeDetail();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canEscapeDetail, escapeDetail]);
 
   // Full-width subviews (Market catalog, Market item, Manage markets, Extension UI page, Sent records).
-  if (route.kind === "catalog") {
+  if (view.kind === "catalog") {
     return (
       <Suspense fallback={<Loading />}>
         <MarketCatalog
+          manager={owner}
           backLabel={t("settings-integrations.back")}
-          onBack={headerBack ? undefined : () => onOpen(null)}
+          onBack={headerBack ? undefined : onBack}
           onOpen={(it) => go({ kind: "item", market: it.market, id: it.id })}
           onManageMarkets={() => go({ kind: "markets" })}
         />
       </Suspense>
     );
   }
-  if (route.kind === "item") {
+  if (view.kind === "item") {
     return (
       <Suspense fallback={<Loading />}>
         <MarketItem
-          key={open ?? ""}
-          market={route.market}
-          id={route.id}
-          manager={effectiveManager}
-          onBack={
-            headerBack
-              ? undefined
-              : () => go(route.manager ? { kind: "extension", id: route.id, manager: route.manager } : { kind: "catalog" })
-          }
-          onInstalled={(id) => go({ kind: "extension", id, manager: effectiveManager })}
+          key={`${view.market}/${view.id}`}
+          market={view.market}
+          id={view.id}
+          manager={owner}
+          onBack={headerBack ? undefined : onBack}
+          onOpenSettings={(id) => {
+            if (parentView?.kind === "extension" && parentView.id === id) onBack();
+            else go({ kind: "extension", id });
+          }}
+          onInstalled={(id) => {
+            if (parentView?.kind === "extension" && parentView.id === id) onBack();
+            else go({ kind: "extension", id }, "replace");
+          }}
         />
       </Suspense>
     );
   }
-  if (route.kind === "markets") {
+  if (view.kind === "markets") {
     return (
       <Suspense fallback={<Loading />}>
-        <Markets onBack={headerBack ? undefined : () => go({ kind: "catalog" })} />
+        <Markets manager={owner} onBack={headerBack ? undefined : onBack} />
       </Suspense>
     );
   }
-  if (route.kind === "page") {
+  if (view.kind === "page") {
     return (
       <IntegrationExtensionPage
-        key={`${open ?? ""}@${route.manager ?? ""}`}
-        id={route.id}
-        ui={route.ui}
-        manager={effectiveManager}
-        onBack={headerBack ? undefined : () => go({ kind: "extension", id: route.id, manager: route.manager })}
+        key={`${view.id}/${view.ui}`}
+        id={view.id}
+        ui={view.ui}
+        manager={managerId}
+        onBack={headerBack ? undefined : onBack}
         onWide={onPageWide}
       />
     );
   }
-  if (route.kind === "sent") {
+  if (view.kind === "sent") {
+    const sentBackLabel = parentView?.kind === "data-flow"
+      ? parentView.tab === "rules"
+        ? t("subscriptions.flow_tab_rules")
+        : t("settings-integrations.view_sources")
+      : t("settings-integrations.back");
     return (
       <>
         {!headerBack && (
-          <Button tone="quiet" icon="chevronLeft" onClick={() => onOpen(null)} className="-ml-2 mb-3">
-            {t("settings-integrations.back")}
+          <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="-ml-2 mb-3">
+            {sentBackLabel}
           </Button>
         )}
         <h2 className="mb-2 px-1 text-card-title font-semibold text-ink">{t("settings-sent.entry_label")}</h2>
@@ -557,21 +804,39 @@ function IntegrationsForManager({
     );
   }
 
-  const resolvedTarget = showDetail && !sourceDetailState ? resolveIntegrationTarget(route, items, picked) : null;
-  const resolvedSourceItem = sourceDetailState ? resolveSourceItem(route, items, picked) : null;
+  const projectedTarget = projection ? projectedIntegrationTarget(projection) : null;
+  const resolvedTarget = projectedTarget && view.kind === "channel" ? { ...projectedTarget, channelId: view.id }
+    : projection ? projectedTarget
+    : legacy && showDetail && !sourceDetailState ? resolveIntegrationTarget(route, items, current) : null;
+  const projectedSource = sourceDetailState && projection && projection.detail.item.ref.id === requested?.id &&
+    projection.detail.item.ref.kind === requested.kind ? projectedCatalogItem(projection.detail.item) : null;
+  const resolvedSourceItem = legacy ? resolveSourceItem(route, items, current) : projectedSource;
 
   const renderRow = (item: IntegrationItem) => {
-    const selected = isIntegrationRowSelected(open, item, picked);
+    const selected = item.ref && projection ? item.ref.manager === projection.detail.item.ref.manager &&
+      item.ref.kind === projection.detail.item.ref.kind && item.ref.id === projection.detail.item.ref.id
+      : item.ref && "id" in view ? view.kind === item.view.kind && view.id === item.id
+      : isIntegrationRowSelected(route, item, current);
+    const alertTone = effectiveAlertTone(item);
+    const dotTone: IntegrationTone = alertTone === "red"
+      ? "red"
+      : item.tone === "red"
+        ? "red"
+        : alertTone === "orange" || item.tone === "orange"
+          ? "orange"
+          : item.tone;
+    const rowSubtitle = item.subtitle || item.subscriptionAlert?.detailText;
+    const attentionGroup = classifyIntegrationAttention(item);
     const status = (
       <span
         className={cx(
           "flex items-center gap-1.5 whitespace-nowrap",
-          compactList ? "mt-0.5 min-w-0 text-submeta" : "shrink-0 text-label",
-          item.alertTone === "red" ? "text-red" : item.alertTone === "orange" ? "text-orange" : "text-ink-2",
+          stackedRow ? "min-w-0 text-submeta" : "shrink-0 text-label",
+          alertTone === "red" ? "text-red" : alertTone === "orange" ? "text-orange" : "text-ink-2",
         )}
       >
-        <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT_CLASS[item.tone])} />
-        <span className={cx(compactList && "truncate")}>{item.statusText}</span>
+        <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT_CLASS[dotTone])} />
+        <span className={cx(stackedRow && "truncate")}>{item.statusText}</span>
       </span>
     );
     return (
@@ -580,123 +845,196 @@ function IntegrationsForManager({
         type="button"
         data-integration-row={item.key}
         data-integration-kind={item.kind}
+        data-integration-source={item.origin ?? item.extension?.source}
         data-integration-id={item.id}
+        data-integration-capabilities={item.capabilities.join(",")}
+        data-integration-group-key={attentionGroup}
         data-integration-sub-alert={item.subscriptionAlert?.state}
+        data-integration-stacked={stackedRow ? "" : undefined}
         aria-current={selected || undefined}
-        onClick={() => onOpen(item.sub)}
+        onClick={() => go(item.view, compactList ? "replace" : "push")}
         className={cx(
-          "flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors",
-          selected ? "bg-accent-tint" : "hover:bg-hover",
+          "relative flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors",
+          selected ? "bg-hover ring-1 ring-inset ring-line-strong" : "hover:bg-hover",
         )}
       >
+        {selected && (
+          <span
+            aria-hidden
+            data-integration-selected-indicator
+            className="absolute inset-y-0 left-0 w-[3px] rounded-r-full bg-accent"
+          />
+        )}
         <ItemMark item={item} />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
             <span className="max-w-full truncate text-meta font-medium text-ink">{item.name}</span>
-            {!compactList &&
-              item.capabilities.map((cap) => (
-                <Pill key={cap}>{t(CAP_LABEL_KEY[cap])}</Pill>
-              ))}
-            {!compactList && item.subscriptionAlert && item.kind !== "source" && (
+            {!stackedRow && item.subscriptionAlert && item.kind !== "source" && (
               <SubscriptionAlertBadge alert={item.subscriptionAlert} />
             )}
           </div>
-          {compactList && status}
-          {item.subtitle && (!compactList || item.alertTone) && (
+          {stackedRow && (
+            <div data-integration-row-status className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+              {status}
+              {item.subscriptionAlert && item.kind !== "source" && (
+                <SubscriptionAlertBadge alert={item.subscriptionAlert} compact />
+              )}
+            </div>
+          )}
+          {rowSubtitle && (!compactList || alertTone) && (
             <div
               className={cx(
                 "mt-0.5 truncate text-submeta",
-                item.alertTone === "red" ? "text-red" : item.alertTone === "orange" ? "text-orange" : "text-ink-3",
+                alertTone === "red" ? "text-red" : alertTone === "orange" ? "text-orange" : "text-ink-3",
               )}
             >
-              {item.subtitle}
+              {rowSubtitle}
             </div>
           )}
         </div>
-        {!compactList && status}
+        {!stackedRow && status}
         <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
       </button>
     );
   };
 
-  const listHeader = (
-    <div className={cx(compactList ? "mb-2 flex items-center gap-1.5" : "mb-3 flex flex-wrap items-center gap-2")}>
+  const targetAssistantName = named ? managerOf(roster, named)?.name ?? named : "";
+  const currentAssistantName = managerOf(roster, current)?.name ?? "";
+  const returnToCurrentLabel = currentAssistantName
+    ? t("settings-integrations.back_to_assistant", { name: currentAssistantName })
+    : t("settings-integrations.back");
+  const crossAssistantReturnLabel = parentView && parentView.kind !== "list"
+    ? (parentView.kind === "data-flow" ? t("subscriptions.view_graph") : t("settings-extensionview.back"))
+    : returnToCurrentLabel;
+  const switchDetailAssistant = managerId !== current
+    ? () => chooseManager(otherManager(managerId) ?? null)
+    : undefined;
+
+  const crossAssistantNav = isCrossAssistant ? (
+    <div className="mb-3" data-integrations-cross-assistant-nav>
       {!headerBack && (
-        <div className="min-w-0 flex-1">
-          <h1 className="truncate text-card-title font-semibold text-ink">{t("settings-integrations.list_title")}</h1>
+        <div className="mb-2 flex items-center">
+          <Button
+            tone="quiet"
+            icon="chevronLeft"
+            testId="integrations-cross-assistant-back"
+            onClick={crossAssistantBack}
+            className="touch-hit -ml-2 whitespace-nowrap"
+          >
+            {crossAssistantReturnLabel}
+          </Button>
         </div>
       )}
-      {headerBack && <span className="flex-1" />}
-      {markets && (
-        <Button
-          tone="secondary"
-          size={compactList ? "sm" : undefined}
-          icon="search"
-          title={compactList ? t("settings-integrations.browse_market_action") : undefined}
-          testId="integrations-market-entry"
-          onClick={() => go({ kind: "catalog" })}
-        >
-          {t(compactList ? "settings-integrations.browse_market_compact" : "settings-integrations.browse_market_action")}
-        </Button>
-      )}
-      <IconButton
-        icon="retry"
-        label={t("settings-integrations.refresh")}
-        onClick={() => (isSourcesView ? setSourcesReload((n) => n + 1) : void loadAll())}
-        disabled={!isSourcesView && loading}
+      <CrossAssistantBanner
+        manager={managerId}
+        ownerName={targetAssistantName}
+        onSwitchAssistant={switchDetailAssistant}
+        switchTestId="integrations-switch-assistant"
       />
     </div>
-  );
+  ) : null;
 
   const viewSwitch = hasInboxSources ? (
-    <div className={cx(compactList ? "mb-2" : "mb-3 flex")} data-integrations-view-switch>
+    <div className="shrink-0" data-integrations-view-switch>
       <Segmented
         label={t("settings-integrations.view_label")}
         value={isSourcesView ? "sources" : "list"}
-        compact={compactList}
+        compact
         options={[
           { v: "list", label: t("settings-integrations.view_list") },
           { v: "sources", label: t("settings-integrations.view_sources") },
         ]}
         onChange={(v) => {
-          if (v === "sources") go({ kind: "sources", manager: otherManager(effectiveManager) });
-          else {
-            chooseManager(effectiveManager ?? null);
-            go({ kind: "list" });
-          }
+          if (v === "sources") go({ kind: "data-flow" });
+          else if (parentView?.kind === "list") onBack();
+          else go({ kind: "list" }, "root");
         }}
       />
     </div>
   ) : null;
 
-  // Full-width global Data Flow view (`route.kind === "sources"` without `state`):
+  const compactMarket = headerBack;
+  const marketButton = markets ? (
+    <Button
+      tone="secondary"
+      size={compactMarket ? "sm" : undefined}
+      icon="search"
+      title={compactMarket ? t("settings-integrations.browse_market_action") : undefined}
+      testId="integrations-market-entry"
+      onClick={() => go({ kind: "catalog" })}
+      className={cx("shrink-0 whitespace-nowrap", compactMarket && "px-2")}
+    >
+      {t(compactMarket ? "settings-integrations.browse_market_compact" : "settings-integrations.browse_market_action")}
+    </Button>
+  ) : null;
+
+  const showTopBarSwitch = Boolean(viewSwitch && !isCrossAssistant);
+  const showMarketButton = Boolean(marketButton && !isCrossAssistant);
+  const topBarTitle = isSourcesView && isCrossAssistant
+    ? t("settings-integrations.view_sources")
+    : t("settings-integrations.list_title");
+  const topBar = (
+    <div data-integrations-topbar className="mb-3 flex flex-wrap items-center gap-2">
+      {!headerBack && (
+        <h1 className="truncate text-card-title font-semibold text-ink">{topBarTitle}</h1>
+      )}
+      {showTopBarSwitch && viewSwitch}
+      <span className="flex-1" />
+      {showMarketButton && marketButton}
+      <IconButton
+        icon="retry"
+        label={t("settings-integrations.refresh")}
+        onClick={() => isSourcesView ? setSourcesReload((n) => n + 1) : mode.mode === "error" ? mode.retry() : reloadList()}
+        disabled={!isSourcesView && loading}
+      />
+    </div>
+  );
+
+  // Full-width Data Flow view:
   // natural single-scroll container so SourcesGraph can use the full wide canvas, with the forwarding setting.
   if (isSourcesView) {
     return (
       <div data-integrations-sources-view>
-        {listHeader}
-        {!headerBack && viewSwitch}
-        <SourcesFlowPane manager={effectiveManager} reloadKey={sourcesReload}
-          onOpenSource={headerBack ? (page) => drillDown({ kind: "sources", state: page, manager: effectiveManager }) : undefined}
+        {crossAssistantNav}
+        {topBar}
+        <SourcesFlowPane
+          manager={managerId}
+          reloadKey={sourcesReload}
+          tab={view.tab}
+          onTabChange={(tab) => go({ kind: "data-flow", tab }, "replace")}
+          onOpenSource={(state) => go({ kind: "source", state })}
+          onOpenSent={() => go({ kind: "sent" })}
         />
       </div>
     );
   }
+
+  const filterChips: { id: IntegrationListFilter; labelKey: string; count?: number; dot?: "red" | "orange" }[] = [
+    { id: "all", labelKey: "settings-integrations.filter_all", count: counts?.all },
+    ...(attentionCount > 0 || activeFilter === "attention"
+      ? [{
+          id: "attention" as const,
+          labelKey: "settings-integrations.filter_attention",
+          count: attentionCount,
+          dot: (hasRedAttention ? "red" : "orange") as "red" | "orange",
+        }]
+      : []),
+    ...FILTER_CHIPS.slice(1).map((chip) => ({
+      id: chip.id,
+      labelKey: chip.labelKey,
+      count: counts?.[chip.id],
+    })),
+  ];
 
   const filterBar = (
     <div
       role="group"
       aria-label={t("settings-integrations.filter_label")}
       data-integrations-filters
-      className={cx(
-        compactList
-          ? "-mx-1 -my-0.5 flex flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain px-1 py-0.5 integrations-chip-scroll"
-          : "mb-4 flex flex-wrap items-center gap-1.5",
-      )}
+      className="flex flex-wrap items-center gap-1.5"
     >
-      {FILTER_CHIPS.map((chip) => {
-        const active = filter === chip.id;
-        const count = counts[chip.id];
+      {filterChips.map((chip) => {
+        const active = activeFilter === chip.id;
         return (
           <button
             key={chip.id}
@@ -705,32 +1043,105 @@ function IntegrationsForManager({
             aria-pressed={active}
             onClick={() => setFilter(chip.id)}
             className={cx(
-              "inline-flex shrink-0 items-center rounded-full whitespace-nowrap transition-colors",
-              compactList ? "h-6 gap-1 px-1.5 text-submeta" : "h-7 gap-1.5 px-3 text-label",
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-label whitespace-nowrap transition-colors",
               active
                 ? "bg-ink font-medium text-surface"
                 : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
             )}
           >
+            {chip.dot && (
+              <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", DOT_CLASS[chip.dot])} />
+            )}
             <span>{t(chip.labelKey)}</span>
-            {loaded && <span className={cx("tabular-nums", active ? "opacity-80" : "text-ink-3")}>{count}</span>}
+            {loaded && chip.count !== undefined && <span className={cx("tabular-nums", active ? "opacity-80" : "text-ink-3")}>{chip.count}</span>}
           </button>
         );
       })}
     </div>
   );
 
+  const controlsBar = (
+    <div data-integrations-controls className="flex flex-wrap items-center justify-between gap-2">
+      {filterBar}
+      <div data-integrations-view-prefs className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={hideUnconfigured}
+          data-integrations-hide-unconfigured
+          onClick={() => setHideUnconfigured(!hideUnconfigured)}
+          className={cx(
+            "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-label whitespace-nowrap transition-colors",
+            hideUnconfigured
+              ? "bg-accent-tint font-medium text-accent-ink ring-1 ring-inset ring-accent/40"
+              : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
+          )}
+        >
+          <Icon name={hideUnconfigured ? "eyeOff" : "eye"} size={13} className="shrink-0" />
+          <span>{t("settings-integrations.hide_unconfigured")}</span>
+        </button>
+        <div
+          role="radiogroup"
+          aria-label={t("settings-integrations.layout_label")}
+          data-integrations-layout-switch
+          className="inline-flex h-7 shrink-0 items-center rounded-full bg-inset p-0.5 shadow-hairline"
+        >
+          {(
+            [
+              { id: "flat", icon: "list", labelKey: "settings-integrations.layout_flat" },
+              { id: "grouped", icon: "layers", labelKey: "settings-integrations.layout_grouped" },
+            ] as const
+          ).map((option) => {
+            const active = listLayout === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                data-integration-layout={option.id}
+                onClick={() => setListLayout(option.id)}
+                className={cx(
+                  "inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2.5 text-label whitespace-nowrap transition-colors",
+                  active
+                    ? "bg-surface font-medium text-ink shadow-hairline"
+                    : "text-ink-3 hover:text-ink-2",
+                )}
+              >
+                <Icon name={option.icon} size={12} className="shrink-0" />
+                <span>{t(option.labelKey)}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+
+  const loadErrors = legacy ? (subscriptionError ? [...partialErrors, subscriptionError] : partialErrors)
+    : projectionSourceErrors(catalog.value?.availability ?? []);
+  const catalogError = mode.mode === "error" ? mode.error : catalog.error;
+  const retryCatalog = mode.mode === "error" ? mode.retry : reloadList;
+  const hiddenByToggle = hideUnconfigured && unconfiguredHiddenCount > 0;
+  const attentionRows = listLayout === "grouped" ? capabilityGrouped.attention : flatOrdered.attention;
+  const flatOtherLabelKey =
+    activeFilter === "channels" || activeFilter === "data" || activeFilter === "tools"
+      ? CAPABILITY_LABEL_KEY[activeFilter]
+      : "settings-integrations.group_other";
+
   const listBody = (
     <>
-      {partialErrors.length > 0 && (
+      {catalogError && (
+        <IntegrationReadProblem text={t("settings-integrations.projection_load_error", { error: catalogError })} retry={retryCatalog} />
+      )}
+      {loadErrors.length > 0 && (
         <div className="mb-4">
-          <Group>
-            <SettingsHint alert>{t("settings-integrations.list_partial_error", { error: partialErrors.join(" · ") })}</SettingsHint>
-          </Group>
+          {legacy ? <Group><SettingsHint alert>{t("settings-integrations.list_partial_error", { error: loadErrors.join(" · ") })}</SettingsHint></Group>
+            : <IntegrationReadProblem text={t("settings-integrations.list_partial_error", { error: loadErrors.join(" · ") })} retry={retryCatalog} busy={catalog.loading} />}
         </div>
       )}
 
-      {!loaded && filtered.length === 0 && (
+      {!loaded && !catalogError && filtered.length === 0 && (
         <Group anchor="integrations">
           <div className="px-4 py-3">
             <Loading />
@@ -738,28 +1149,45 @@ function IntegrationsForManager({
         </Group>
       )}
 
-      {loaded && filtered.length === 0 && (
+      {loaded && filtered.length === 0 && !catalogError && (legacy || loadErrors.length === 0) && (
         <Group anchor="integrations">
           {offline && items.length === 0 ? (
             <OfflineState offline={offline} ring="ring-surface" className="py-8" />
           ) : (
             <div className="flex flex-col items-center gap-2 px-6 py-8 text-center" data-integrations-empty>
               <span className="flex size-10 items-center justify-center rounded-card bg-inset text-ink-3 shadow-hairline">
-                <Icon name="plug" size={18} />
+                <Icon name={hiddenByToggle ? "eyeOff" : "plug"} size={18} />
               </span>
               <p className="text-meta font-medium text-ink">
-                {t(filter === "all" ? "settings-integrations.empty_all_title" : "settings-integrations.empty_filtered_title")}
+                {t(
+                  hiddenByToggle
+                    ? "settings-integrations.empty_hidden_title"
+                    : activeFilter === "all"
+                      ? "settings-integrations.empty_all_title"
+                      : "settings-integrations.empty_filtered_title",
+                )}
               </p>
               <p className="max-w-[420px] text-label leading-relaxed text-ink-3">
-                {t(filter === "all" ? "settings-integrations.empty_all_detail" : "settings-integrations.empty_filtered_detail")}
+                {t(
+                  hiddenByToggle
+                    ? "settings-integrations.empty_hidden_detail"
+                    : activeFilter === "all"
+                      ? "settings-integrations.empty_all_detail"
+                      : "settings-integrations.empty_filtered_detail",
+                )}
               </p>
               <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                {filter !== "all" && (
-                  <Button tone="secondary" onClick={() => setFilter("all")}>
+                {hiddenByToggle && (
+                  <Button tone="secondary" onClick={() => setHideUnconfigured(false)}>
+                    {t("settings-integrations.show_unconfigured")}
+                  </Button>
+                )}
+                {activeFilter !== "all" && (
+                  <Button tone={hiddenByToggle ? "quiet" : "secondary"} onClick={() => setFilter("all")}>
                     {t("settings-integrations.show_all")}
                   </Button>
                 )}
-                {markets && (
+                {!hiddenByToggle && markets && (
                   <Button tone="accent" icon="search" onClick={() => go({ kind: "catalog" })}>
                     {t("settings-integrations.browse_market_action")}
                   </Button>
@@ -770,116 +1198,219 @@ function IntegrationsForManager({
         </Group>
       )}
 
-      {builtins.length > 0 && (
-        <Group
-          anchor="integrations"
-          title={
-            <span className="flex items-center gap-2">
-              {t("settings-integrations.group_builtin")}
-              <span className="font-normal">{t("settings-integrations.count", { count: builtins.length })}</span>
-            </span>
-          }
-        >
-          {builtins.map((item) => renderRow(item))}
-        </Group>
+      {attentionRows.length > 0 && (
+        <div data-integration-group="attention">
+          <Group
+            anchor="integrations"
+            title={
+              <span className="flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className={cx(
+                    "size-1.5 shrink-0 rounded-full",
+                    attentionRows.some((it) => effectiveAlertTone(it) === "red") ? "bg-red" : "bg-orange",
+                  )}
+                />
+                <span
+                  className={cx(
+                    "font-semibold",
+                    attentionRows.some((it) => effectiveAlertTone(it) === "red") ? "text-red" : "text-orange",
+                  )}
+                >
+                  {t("settings-integrations.group_attention")}
+                </span>
+                <span className="font-normal text-ink-3">{t("settings-integrations.count", { count: attentionRows.length })}</span>
+              </span>
+            }
+          >
+            {attentionRows.map((item) => renderRow(item))}
+          </Group>
+        </div>
       )}
 
-      {pushSources.length > 0 && (
-        <Group
-          anchor="push-sources"
-          title={
-            <span className="flex items-center gap-2">
-              {t("settings-integrations.group_push_sources")}
-              <span className="font-normal">{t("settings-integrations.count", { count: pushSources.length })}</span>
-            </span>
-          }
-        >
-          {pushSources.map((item) => renderRow(item))}
-        </Group>
+      {listLayout === "flat" && flatOrdered.items.length > 0 && (
+        <div data-integration-group="flat">
+          <Group
+            anchor={attentionRows.length === 0 ? "integrations" : "flat-items"}
+            title={
+              attentionRows.length > 0 ? (
+                <span className="flex items-center gap-2">
+                  {t(flatOtherLabelKey)}
+                  <span className="font-normal">{t("settings-integrations.count", { count: flatOrdered.items.length })}</span>
+                </span>
+              ) : undefined
+            }
+          >
+            {flatOrdered.items.map((item) => renderRow(item))}
+          </Group>
+        </div>
       )}
 
-      {installedExtensions.length > 0 && (
-        <Group
-          anchor={builtins.length === 0 && pushSources.length === 0 ? "integrations" : "extensions"}
-          title={
-            <span className="flex items-center gap-2">
-              {t("settings-integrations.group_extensions")}
-              <span className="font-normal">{t("settings-integrations.count", { count: installedExtensions.length })}</span>
-            </span>
-          }
-        >
-          {installedExtensions.map((item) => renderRow(item))}
+      {listLayout === "grouped" && capabilityGrouped.groups.map((section, idx) => (
+        <div key={section.capability} data-integration-group={section.capability}>
+          <Group
+            anchor={attentionRows.length === 0 && idx === 0 ? "integrations" : section.capability}
+            title={
+              <span className="flex items-center gap-2">
+                {t(CAPABILITY_LABEL_KEY[section.capability])}
+                <span className="font-normal">{t("settings-integrations.count", { count: section.items.length })}</span>
+              </span>
+            }
+          >
+            {section.items.map((item) => renderRow(item))}
+          </Group>
+        </div>
+      ))}
+
+      {!hasInboxSources && (
+        <Group anchor="sent">
+          <Row icon="send" label={t("settings-sent.entry_label")} hint={t("settings-sent.hint")} onClick={() => go({ kind: "sent" })} />
         </Group>
       )}
-
-      <Group anchor="sent">
-        <Row icon="send" label={t("settings-sent.entry_label")} hint={t("settings-sent.hint")} onClick={() => go({ kind: "sent" })} />
-      </Group>
     </>
   );
 
-  const detailPane = sourceDetailState ? (
-    <PushSourceDetailPane
-      state={sourceDetailState}
-      item={resolvedSourceItem}
-      manager={effectiveManager}
-      onBack={headerBack || twoCol ? undefined : () => onOpen(null)}
-      reloadKey={sourcesReload}
-      onReload={() => setSourcesReload((n) => n + 1)}
-    />
+  const detailBackAction = isCrossAssistant ? crossAssistantBack : onBack;
+  const detailBack = !headerBack && (!compactList || parentView?.kind !== "list") ? detailBackAction : undefined;
+  const detailBackLabel = isCrossAssistant ? crossAssistantReturnLabel : undefined;
+  const pushSourceBackLabel = isCrossAssistant
+    ? crossAssistantReturnLabel
+    : parentView?.kind === "data-flow" ? t("subscriptions.view_graph")
+    : parentView && parentView.kind !== "list" ? t("settings-extensionview.back")
+    : t("settings-integrations.back");
+
+  const detailError = mode.mode === "error" ? mode.error : detail.error ?? (sourceDetailState && !catalog.value ? catalog.error : undefined);
+  const detailRetry = mode.mode === "error" ? mode.retry : reloadDetail;
+  const detailProblem = detailError && (
+    <IntegrationReadProblem text={t("settings-integrations.projection_detail_error", { error: detailError })} retry={detailRetry} />
+  );
+  const waitForProjection = showDetail && !legacy && !projection && (mode.mode !== "projection" || !!requested);
+  const pendingBack = detailBack ?? (detailError && !headerBack ? detailBackAction : undefined);
+
+  const detailOwner = managerId;
+
+  const openSourceDataFlow = !compactList && hasInboxSources && parentView?.kind !== "data-flow"
+    ? () => go({ kind: "data-flow" })
+    : undefined;
+  const detailClose = compactList ? closeDetail : undefined;
+
+  const detailPane = waitForProjection ? (
+    <>
+      {(pendingBack || detailClose) && (
+        <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
+          {pendingBack && (
+            <Button tone="quiet" icon="chevronLeft" onClick={pendingBack} className="touch-hit -ml-2 whitespace-nowrap">
+              {detailBackLabel ?? t("settings-integrations.back")}
+            </Button>
+          )}
+          <span className="flex-1" />
+          {detailClose && (
+            <span data-integration-detail-close className="inline-flex">
+              <IconButton icon="x" label={t("settings-integrations.close_detail")} onClick={detailClose} />
+            </span>
+          )}
+        </div>
+      )}
+      {isCrossAssistant && (
+        <CrossAssistantBanner
+          manager={detailOwner}
+          ownerName={targetAssistantName}
+          onSwitchAssistant={switchDetailAssistant}
+        />
+      )}
+      {detailProblem || <Loading />}
+    </>
+  ) : sourceDetailState ? (
+    <>
+      {detailProblem}
+      <PushSourceDetailPane
+        state={sourceDetailState}
+        item={resolvedSourceItem}
+        manager={detailOwner}
+        onBack={detailBack}
+        backLabel={pushSourceBackLabel}
+        onClose={detailClose}
+        onSwitchAssistant={switchDetailAssistant}
+        onOpenDataFlow={openSourceDataFlow}
+        reloadKey={sourcesReload}
+        onReload={() => {
+          if (projection) reloadDetail();
+          setSourcesReload((n) => n + 1);
+        }}
+        projection={projection}
+        resourceId={requested?.id}
+      />
+    </>
   ) : showDetail && resolvedTarget ? (
     <Suspense fallback={<Loading />}>
+      {detailProblem}
       <IntegrationDetail
-        target={resolvedTarget}
+        target={{ ...resolvedTarget, manager: detailOwner }}
+        projection={projection}
+        prefill={prefill}
         integrationsV2={true}
-        onBack={headerBack || twoCol ? undefined : () => onOpen(null)}
-        onUninstalled={() => onOpen(null)}
-        onPage={(extId, uiId, manager) => go({ kind: "page", id: extId, ui: uiId, manager })}
-        onUpgrade={(market, extId, manager) => go({ kind: "item", market, id: extId, manager })}
-        onSettings={onSettings}
-        onOpenConnector={(id, manager) => drillDown({ kind: "connector", id, manager })}
-        onOpenSources={(sourceState, manager) => drillDown({ kind: "sources", ...(sourceState ? { state: sourceState } : {}), ...(manager ? { manager } : {}) })}
+        onBack={detailBack}
+        onClose={detailClose}
+        onUnavailableBack={headerBack ? undefined : detailBackAction}
+        onSwitchAssistant={switchDetailAssistant}
+        onUninstalled={detailBackAction}
+        onPage={(id, ui) => go({ kind: "page", id, ui })}
+        onUpgrade={(market, id) => go({ kind: "item", market, id })}
+        onSettings={onSettings && ((url) => onSettings(url, detailOwner))}
+        onOpenConnector={(id) => go({ kind: "connector", id })}
+        onOpenBuiltin={(id) => go({ kind: "builtin", id })}
+        hasFeishuBot={
+          loaded
+            ? items.some((it) => it.kind === "builtin" && it.id === "feishu-bot" && sameManager(it.manager, detailOwner))
+            : undefined
+        }
+        onOpenChannel={(id) => go({ kind: "channel", id })}
+        onOpenSources={(state) => go(state ? { kind: "source", state } : { kind: "data-flow" })}
       />
     </Suspense>
   ) : null;
 
-  if (detailPane && !twoCol) {
-    return detailPane;
-  }
-
-  if (compactList && detailPane) {
+  if (detailPane) {
     return (
       <div
-        className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
-        data-integrations-split=""
+        className={compactList ? "flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : undefined}
+        data-integrations-split={compactList ? "" : undefined}
+        data-integrations-cross-assistant-detail={isCrossAssistant ? detailOwner : undefined}
       >
-        <div
-          data-integrations-list
-          className="flex h-full min-h-0 w-[300px] shrink-0 flex-col border-r border-line"
-        >
+        {compactList && (
           <div
-            data-integrations-list-header
-            className="shrink-0 border-b border-line px-3 pt-4 pb-3"
+            data-integrations-toolbar
+            className="shrink-0 border-b border-line px-5 pt-4 pb-3 sm:px-6"
           >
-            {listHeader}
-            {viewSwitch}
-            {filterBar}
+            {topBar}
+            {controlsBar}
           </div>
+        )}
+        <div className={compactList ? "flex min-h-0 min-w-0 flex-1 overflow-hidden" : undefined}>
+          {compactList && (
+            <div
+              data-integrations-list
+              className="flex h-full min-h-0 w-[300px] shrink-0 flex-col border-r border-line"
+            >
+              <div
+                ref={listScrollRef}
+                data-integrations-list-scroll
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-3 pb-8"
+              >
+                {listBody}
+              </div>
+            </div>
+          )}
           <div
-            ref={listScrollRef}
-            data-integrations-list-scroll
-            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-3 pb-8"
+            ref={detailScrollRef}
+            data-integrations-detail-scroll={compactList ? "" : undefined}
+            className={compactList ? "min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain" : undefined}
           >
-            {listBody}
-          </div>
-        </div>
-        <div
-          ref={detailScrollRef}
-          data-integrations-detail-scroll
-          className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain"
-        >
-          <div className="mx-auto max-w-[820px] px-6 pt-4 pb-12 sm:px-8">
-            {detailPane}
+            <div className={compactList ? "mx-auto max-w-[820px] px-6 pt-4 pb-12 sm:px-8" : isCrossAssistant ? "mx-auto max-w-[820px]" : undefined}>
+              <IntegrationDetailCloseProvider onClose={detailClose} backLabel={detailBackLabel}>
+                {detailPane}
+              </IntegrationDetailCloseProvider>
+            </div>
           </div>
         </div>
       </div>
@@ -888,12 +1419,11 @@ function IntegrationsForManager({
 
   return (
     <div data-integrations-list>
-      {listHeader}
-      {viewSwitch}
-      <p className="mb-4 px-1 text-meta leading-relaxed text-ink-3">
-        {t("settings-integrations.list_intro")}
-      </p>
-      {filterBar}
+      {crossAssistantNav}
+      <div data-integrations-toolbar className="mb-4">
+        {topBar}
+        {controlsBar}
+      </div>
       {listBody}
     </div>
   );

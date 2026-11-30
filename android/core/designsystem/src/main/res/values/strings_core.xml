@@ -113,6 +113,15 @@
     <string name="designsystem_core_state_idle">Seen</string>
     <string name="designsystem_core_state_not_running">Not running</string>
     <string name="designsystem_core_state_unknown">Unknown</string>
+    <string name="designsystem_core_state_error">Error</string>
+    <string name="designsystem_core_state_done">Done</string>
+    <string name="designsystem_core_phase_idle">Idle</string>
+    <string name="designsystem_core_reason_restarted">Computer restarted</string>
+    <string name="designsystem_core_reason_restarted_resumable">Computer restarted · Continue to resume</string>
+    <string name="designsystem_core_reason_model_error">The model returned an error</string>
+    <string name="designsystem_core_reason_usage_limit">Usage limit reached</string>
+    <string name="designsystem_core_reason_cards_held">Waiting for review</string>
+    <string name="designsystem_core_reason_terminal_dialog">Waiting for a terminal response</string>
     <string name="designsystem_core_agents_no_todo">No to-do</string>
     <string name="designsystem_core_agents_manual">Opened by hand</string>
     <string name="designsystem_core_agents_quiet_spaces">Idle spaces</string>
@@ -253,7 +262,7 @@
     <string name="designsystem_core_session_read_only">This session is view only</string>
     <string name="designsystem_core_engine_herdr">herdr in a terminal</string>
     <string name="designsystem_core_engine_herdr_app">Terminals opened in the desktop app</string>
-    <string name="designsystem_core_engine_orca">Terminals in Orca</string>
+    <string name="designsystem_core_engine_orca">Terminals and chats in Orca</string>
     <string name="designsystem_core_engine_tern">Terminals in Tern</string>
     <string name="designsystem_core_engine_rex">Terminals in Rex</string>
     <string name="designsystem_core_engine_paseo">Agents in Paseo</string>
@@ -266,6 +275,9 @@
     <string name="designsystem_core_engine_found">Detected and available</string>
     <string name="designsystem_core_engine_found_version">Detected and available, version %1$s</string>
     <string name="designsystem_core_engine_missing">Not detected</string>
+    <string name="designsystem_core_engine_stopped">Installed, not running</string>
+    <string name="designsystem_core_engine_stopped_version">Installed, not running, version %1$s</string>
+    <string name="designsystem_core_engine_incompatible_version">Not compatible, version %1$s</string>
     <string name="designsystem_core_engine_footer">Only sessions in the chosen engine show. You can change it anytime in machine monitoring in Agents.</string>
     <string name="designsystem_core_engine_footer_offline">The machine is offline; the choice applies once it connects. Only sessions in the chosen engine show.</string>
     <string name="designsystem_core_engine_footer_none">Shows the desktop apps\' sessions. Starting or continuing a session from your phone is off. You can change it anytime in machine monitoring in Agents.</string>

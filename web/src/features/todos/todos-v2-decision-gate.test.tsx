@@ -6,6 +6,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { todoID } from "../../lib/ids-wire";
+import { todoAskID, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import type { Todo } from "../../lib/todos";
 import type { TodoSummary } from "../../lib/todo-view-wire";
 
@@ -31,6 +33,8 @@ vi.mock("../../lib/api", async (orig) => ({
 const { initI18n } = await import("../../i18n");
 const { getState, reset } = await import("../../lib/store");
 const { TodosView } = await import("../../views/Todos");
+const { DecisionQueuePanel } = await import("./dialogs/lazy-dialogs");
+await DecisionQueuePanel.preload();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -128,8 +132,23 @@ const seedAndRender = async ({
   todosV2?: boolean;
   selectedId?: string;
 }) => {
+  const answerable = todos.filter((todo) => todo.ask && todo.id !== refOnlyTodo.id);
+  const todoBoard: TodoBoardProjection = {
+    status_groups: [
+      { key: "needs_you", entries: answerable.map(({ id }) => ({ todo_id: todoID(id) })), total_count: answerable.length, visible_count: answerable.length },
+      { key: "in_progress", entries: [{ todo_id: todoID(refOnlyTodo.id) }], total_count: 1, visible_count: 1 },
+    ],
+    counts: { needs_you: answerable.length, in_progress: 1, open_total: todos.length, todo: 0, pending_review: 0, waiting: 0, can_wait: 0, someday: 0, done: 0, cancelled: 0 },
+    direction_groups: [], sidebar_tree: [],
+    pending_decisions: answerable.map(({ id, ask }) => ({
+      todo_id: todoID(id), ask_id: todoAskID("answerable-" + id), asked_at: iso(HOUR - 60_000),
+      ask: { outcome: "decide", verdict: ask!.verdict, question: ask!.question, asked_at: iso(HOUR - 60_000),
+        recommend: ask!.recommend, options: ask!.options?.map(({ label }) => ({ label, leads_to: "" })) },
+    })),
+  };
   Object.assign(getState() as unknown as Record<string, unknown>, {
     todos,
+    todoBoard,
     todosLoaded: true,
     sessions: {},
     interactions: [],
@@ -240,8 +259,8 @@ describe("TodosView Decision Queue & repo_gate under todos_v2 (#15757)", () => {
         method: "POST",
         json: {
           items: [
-            { todo_id: "todo_blocked", option: "Together" },
-            { todo_id: "todo_ready", option: "Publish now" },
+            { todo_id: "todo_blocked", option: "Together", expected_ask_id: "answerable-todo_blocked", expected_asked_at: iso(HOUR - 60_000) },
+            { todo_id: "todo_ready", option: "Publish now", expected_ask_id: "answerable-todo_ready", expected_asked_at: iso(HOUR - 60_000) },
           ],
         },
       }),
@@ -262,7 +281,8 @@ describe("TodosView Decision Queue & repo_gate under todos_v2 (#15757)", () => {
     expect(blockedGate).toBeTruthy();
     expect(blockedGate.getAttribute("data-gate-state")).toBe("blocked_ci");
     expect(blockedGate.textContent).toContain("2/3");
-    expect(blockedGate.textContent).toContain("acme/api");
+    expect(blockedGate.textContent).toContain("api");
+    expect(blockedGate.getAttribute("title")).toContain("acme/api");
 
     // Ready row: compact green ready badge inside line 2.
     const readyGate = host.querySelector('[data-todo="todo_ready"] [data-testid="todo-slim-line2"] [data-testid="todo-row-repo-gate"]')!;
@@ -283,5 +303,31 @@ describe("TodosView Decision Queue & repo_gate under todos_v2 (#15757)", () => {
     const prLink = detailGate.querySelector<HTMLAnchorElement>('[data-testid="todo-detail-repo-gate-pr"]')!;
     expect(prLink.href).toBe("https://github.com/acme/api/pull/88");
     expect(prLink.textContent).toContain("PR #88");
+  });
+
+  it("drills down from DecisionQueuePanel title into TodoDetail showing unified DecisionRow (#18345)", async () => {
+    await seedAndRender({
+      todos: [blockedTodo, readyDecisionTodo, refOnlyTodo],
+      todosV2: true,
+    });
+
+    const entryBtn = host.querySelector<HTMLButtonElement>('[data-testid="todos-decision-queue-open"]')!;
+    await act(async () => entryBtn.click());
+    await flush();
+
+    const drillBtn = document.querySelector<HTMLButtonElement>('[data-testid="decision-queue-open-todo"][data-todo-id="todo_ready"]')!;
+    expect(drillBtn).toBeTruthy();
+    await act(async () => drillBtn.click());
+    await flush();
+
+    // Queue dialog closes and detail workspace opens todo_ready with DecisionRow
+    expect(document.querySelector('[data-testid="decision-queue-panel"]')).toBeNull();
+    const askPanel = host.querySelector<HTMLElement>('[data-testid="todo-ask-panel"]')!;
+    expect(askPanel).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(askPanel.querySelector('[data-decision-row]')).toBeTruthy();
+    });
+    const row = askPanel.querySelector<HTMLElement>('[data-decision-row]')!;
+    expect(row.querySelector('[data-decision-question]')?.textContent).toBe("Publish now or wait?");
   });
 });

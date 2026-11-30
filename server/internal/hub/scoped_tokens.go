@@ -39,6 +39,10 @@ func (h *Hub) scopedDeviceRoute(r *http.Request) string {
 	case "GET /api/v1/interactions/history", "POST /api/v1/interactions/{id}/reanswer":
 		// Stored answers have no pending card to prove their visibility or kind here.
 		return ""
+	case "GET /api/v1/agents/triage":
+		// An extension's agents.read reads the triage's switches (extwire/agents_scopes.go, #17851); a scoped device
+		// follows chats and has no use for the owner's settings.
+		return ""
 	case "GET /api/v1/ws",
 		"GET /api/v1/machines/{mid}/launchers",
 		"GET /api/v1/machines/{mid}/launchers/{name}/models":
@@ -47,9 +51,14 @@ func (h *Hub) scopedDeviceRoute(r *http.Request) string {
 	return extwire.RouteScopes[pattern]
 }
 
+// deviceAgentScope: a scope a scoped device token may hold. Besides the Agent integration's, health.archive.read lets
+// a consumer read the Health archive and nothing else (docs/assistant/health-archive.md "Credentials for a consumer").
+// Each token is its own row: a new one leaves the old working until the owner revokes it, so a consumer rotates
+// without a gap.
 func deviceAgentScope(scope string) bool {
 	switch scope {
-	case extwire.ScopeAgentsRead, extwire.ScopeAgentsControl, extwire.ScopeAgentsPermissionMode, assistantwire.ScopeA2A:
+	case extwire.ScopeAgentsRead, extwire.ScopeAgentsControl, extwire.ScopeAgentsPermissionMode, assistantwire.ScopeA2A,
+		extwire.ScopeHealthArchiveRead:
 		return true
 	default:
 		return false

@@ -36,6 +36,7 @@ func (s Session) IsSubtask() bool {
 // member is empty): these sparse fields inline would take every row past its size class (TestSessionFitsItsSizeClass).
 // The Deleted flag describes no ancestry; it shares this storage to preserve the allocation budget for ordinary rows.
 type SessionHierarchy struct {
+	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
 	// CompletedTodo is display-only task ownership. Keep this sparse reference out of every Session's hot row.
@@ -121,6 +122,27 @@ type SessionHierarchy struct {
 	// external-event trigger; clients show a one-line notice in the composer. Stored here so ordinary Session rows
 	// stay inside their 1,536-byte allocation size class; encoded as top-level "botmux_external_trigger".
 	BotmuxExternalTrigger bool `json:"botmux_external_trigger,omitempty"`
+	// BotmuxExternalTriggerReason says why, when BotmuxExternalTrigger is set: botmux needs an upgrade, or no BotMux
+	// Owner Union ID is set (proto.BotmuxTriggerOwnerUnset). Empty from an older node; encoded as top-level
+	// "botmux_external_trigger_reason".
+	BotmuxExternalTriggerReason BotmuxExternalTriggerReason `json:"botmux_external_trigger_reason,omitempty"`
+	// PromptCache is when the agent's prompt cache most likely expires and how much the next message writes to it
+	// again (#18249, NewPromptCache): set by the node on a Claude Code session whose context is at least
+	// PromptCacheMinTokens. Here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "prompt_cache". Use Session.PromptCache / SetPromptCache.
+	PromptCache *PromptCache `json:"prompt_cache,omitempty"`
+	// Routes lists the Persona-side routes reaching this session when more than one exists on its computer (#12604).
+	// Stored here so ordinary single-route rows stay inside Session's 1,536-byte allocation size class; encoded as
+	// the top-level "routes" key. Use Session.Routes / SetRoutes.
+	Routes []SessionRoute `json:"routes,omitempty"`
+	// RouteLease is the devices manager's current write lease for this session when more than one route exists
+	// or when an owner pin is unavailable (#12604). Stored here so ordinary single-route rows stay inside Session's
+	// 1,536-byte allocation size class; encoded as the top-level "route_lease" key. Use Session.RouteLease / SetRouteLease.
+	RouteLease *SessionRouteLease `json:"route_lease,omitempty"`
+	// ExternalTurn reports that the session's active turn was started outside Persona (e.g. a desktop app or direct
+	// terminal input, #12604). Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class;
+	// encoded as the top-level "external_turn" key only when true. Use Session.ExternalTurn / SetExternalTurn.
+	ExternalTurn bool `json:"external_turn,omitempty"`
 }
 
 // View is the session's five-phase view, nil from a hub that does not send one (FeatureAgentView) and on a row the
@@ -231,11 +253,12 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -261,13 +284,23 @@ func (s *Session) BotmuxExternalTrigger() bool {
 	return s.Hierarchy != nil && s.Hierarchy.BotmuxExternalTrigger
 }
 
-// SetBotmuxExternalTrigger updates the sparse external-trigger flag without mutating shared copies of the row.
-func (s *Session) SetBotmuxExternalTrigger(v bool) {
-	if s.BotmuxExternalTrigger() == v {
+// BotmuxExternalTriggerReason says why this botmux session's sends fall back to the external-event trigger, "" when
+// they do not or the node did not say.
+func (s *Session) BotmuxExternalTriggerReason() BotmuxExternalTriggerReason {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.BotmuxExternalTriggerReason
+}
+
+// SetBotmuxExternalTrigger updates the sparse external-trigger flag without mutating shared copies of the row. A
+// reason other than "" sets the flag and says why; "" clears both.
+func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
+	if s.BotmuxExternalTrigger() == (reason != "") && s.BotmuxExternalTriggerReason() == reason {
 		return
 	}
 	h := s.hierarchy()
-	h.BotmuxExternalTrigger = v
+	h.BotmuxExternalTrigger, h.BotmuxExternalTriggerReason = reason != "", reason
 	s.setHierarchy(h)
 }
 
@@ -318,6 +351,8 @@ func (s *Session) hierarchy() SessionHierarchy {
 	h.Aliases = slices.Clone(h.Aliases)
 	h.BackgroundEnded = slices.Clone(h.BackgroundEnded)
 	h.ContextBreakdown = h.ContextBreakdown.Clone()
+	h.Routes = slices.Clone(h.Routes)
+	h.RouteLease = h.RouteLease.Clone()
 	return h
 }
 
@@ -369,6 +404,22 @@ func (s *Session) StartedAt() time.Time {
 		return time.Time{}
 	}
 	return s.Hierarchy.StartedAt
+}
+
+// QuotaScope identifies the node's execution account instance for a limited turn.
+func (s *Session) QuotaScope() string {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.QuotaScope
+}
+
+func (s *Session) SetQuotaScope(scope string) {
+	if s.QuotaScope() != scope {
+		h := s.hierarchy()
+		h.QuotaScope = scope
+		s.setHierarchy(h)
+	}
 }
 
 // CreationID is the identity the node recorded for an assistant-dispatched start; "" for any other session.

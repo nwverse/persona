@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,7 +38,7 @@ const launcherModelsTTL = 10 * time.Minute
 // launcherModelsStale: a list older than launcherModelsTTL but younger than this is still answered at once, while the CLI
 // is asked again in the background for the next ask (#1501): asking takes seconds (the login shell, the CLI's start,
 // the gateway's /models) and the picker would wait for it every ten minutes. A changed launcher has a new key
-// (executionFingerprint), so it is never answered with its old list.
+// (catalogFingerprint), so it is never answered with its old list.
 const launcherModelsStale = 24 * time.Hour
 
 // launcherModelsTimeout covers a slow ~/.zshrc, the CLI's start and the gateway's /models.
@@ -100,7 +101,13 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		// The companion is unavailable on this path. Its catalog must stay separate from the pane's cached list.
 		return proto.LauncherModels{Agent: agyAgent, Models: []proto.AgentModel{}}, nil
 	}
-	key := n.home + "\x00" + name + "\x00" + agent + "\x00" + n.executionFingerprint(name, modelExecution{})
+	key := n.home + "\x00" + name + "\x00" + agent + "\x00" + n.catalogFingerprint(name)
+	var codexHome, codexModel, codexEffort string
+	if agent == "codex" {
+		var stamp string
+		codexHome, codexModel, codexEffort, stamp = n.launcherCodexModelConfig(ctx, name)
+		key += "\x00" + codexHome + "\x00" + codexModel + "\x00" + stamp
+	}
 	launcherModelsCache.Lock()
 	at, ok := launcherModelsCache.at[key]
 	cached := launcherModelsCache.got[key]
@@ -141,7 +148,10 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 			return nil, listErr
 		}
 		if agent == "codex" && name == "codex" && len(models) == 0 {
-			models = readCodexHomeModels(n.codexHome())
+			models = readCodexHomeModels(cmp.Or(codexHome, n.codexHome()))
+		}
+		if agent == "codex" {
+			models = configuredCodexModelDefault(codexModel, codexEffort, models)
 		}
 		res.Models = withGatewayModels(models, gateway)
 		launcherModelsCache.Lock()
@@ -253,10 +263,10 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 	return "claude" // a probe that failed: as claude, like every other start
 }
 
-// agentModelsCommand asks the launcher for its agent's models in dir. Managed Claude launchers skip the shell when
-// the executable and its interpreter are already available. Custom Claude launchers use the shell for aliases.
+// agentModelsCommand asks the launcher for its agent's models in dir. Managed Claude and Codex launchers skip the
+// shell when the executable and its interpreter are already available.
 func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, traexArgs ...string) (*exec.Cmd, error) {
-	_, managed := n.managedLauncher(name)
+	m, managed := n.managedLauncher(name)
 	var args []string
 	if agent == "claude" {
 		// No hooks: this claude is no session of the user's (Persona's own, or a hook of theirs, would see one start).
@@ -267,10 +277,20 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 		args = []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 			"--settings", n.claudeSettings(ctx, name, ours, dir)}
 	}
-	if managed && agent == "claude" && canProbeManagedClaudeDirectly() {
+	if managed && (agent == "claude" && canProbeManagedClaudeDirectly() || agent == "codex" && canProbeManagedCodexDirectly()) {
+		if agent == "codex" {
+			args = []string{"app-server"}
+		}
 		cmd := exec.CommandContext(ctx, n.bin, append([]string{"launch", name}, args...)...)
 		cmd.Dir = dir
 		cmd.Env = append(cmd.Environ(), managedModelProbeEnv+"=1")
+		if agent == "codex" && m.BaseURL != "" && !slices.Contains(envNames(managedEnv(m)), "CODEX_HOME") {
+			codexHome := filepath.Join(dir, "codex-home")
+			if err := os.Mkdir(codexHome, 0o700); err != nil {
+				return nil, fmt.Errorf("create temporary Codex home: %w", err)
+			}
+			cmd.Env = append(withoutEnv(cmd.Env, []string{"CODEX_HOME"}), "CODEX_HOME="+codexHome)
+		}
 		return cmd, nil
 	}
 	shell, err := interactiveShell()

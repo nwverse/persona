@@ -2,6 +2,8 @@
 import { t } from "../../i18n";
 import { untilStill } from "../../lib/chat-search";
 import { ApiError, fullItem } from "../../lib/api";
+import { rangeInMessage } from "../../lib/comment-marks";
+import type { TextAnchor } from "../../lib/comments";
 import type { Item } from "../../lib/types";
 import { insideFold } from "../../lib/turns";
 import { toast } from "../../ui/atoms";
@@ -87,6 +89,31 @@ interface Landing {
   loadEarlier: (stop: () => boolean) => Promise<unknown>;
 }
 
+export function landCommentPassage(message: HTMLElement, scroller: HTMLElement, anchor: TextAnchor,
+  land: (row: HTMLElement | Range, offset: number) => void, light: (message: HTMLElement) => void, flash: () => void) {
+  const viewport = scroller.getBoundingClientRect();
+  const row = message.getBoundingClientRect();
+  const offset = -scroller.clientHeight / 3;
+  if (row.top >= viewport.bottom || row.bottom <= viewport.top) {
+    scroller.scrollTop += row.top - viewport.top + offset;
+  }
+  const words = message.dataset.items?.split(/\s+/).includes(anchor.item) ? rangeInMessage(message, anchor) : null;
+  if (words?.getClientRects().length) {
+    land(words, offset);
+    flash();
+  } else {
+    light(message);
+    land(message, offset);
+  }
+}
+
+export function landComment(options: Landing, anchor: TextAnchor,
+  land: (row: HTMLElement | Range, offset: number) => void, light: (message: HTMLElement) => void, flash: () => void) {
+  return landMessage({ ...options, view: { ...options.view, land: (message, scroller) => {
+    landCommentPassage(message, scroller, anchor, land, light, flash);
+  } } });
+}
+
 export async function landMessage({ target, mid, sid, view, fromLink, current, loadEarlier }: Landing) {
   const { transcript, scope } = view;
   if (!current()) return;
@@ -120,7 +147,7 @@ export async function landMessage({ target, mid, sid, view, fromLink, current, l
       if (!current()) return;
       const fold = transcript().items.find((f) => insideFold(whole, f));
       if (!fold) {
-        if (fromLink) toast(t("chat-chatview.message_further_up"));
+        if (fromLink) toast(t("chat-land-message.message_further_up"));
         return;
       }
       openFoldRange(scope, fold.seq, fold.fold!.through_seq);
@@ -142,7 +169,7 @@ export async function landMessage({ target, mid, sid, view, fromLink, current, l
     }
     if (!current()) return;
     if (holds()) open();
-    else toast(t("chat-chatview.message_further_up"));
+    else toast(t("chat-land-message.message_further_up"));
   } catch {
     if (saved && current()) toast(t("starred.source_failed"));
   }

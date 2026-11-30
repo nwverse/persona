@@ -9,6 +9,7 @@
     <string name="designsystem_status_unknown">不明</string>
     <string name="designsystem_status_waiting">待機中</string>
     <string name="designsystem_status_muted">ミュート中</string>
+    <string name="designsystem_status_error">エラー</string>
     <string name="designsystem_density_standard">標準</string>
     <string name="designsystem_density_compact">コンパクト</string>
     <string name="designsystem_style_glass">ガラス</string>
@@ -395,4 +396,6 @@
     <string name="designsystem_shortcuts_terminal">ターミナルが優先するキー</string>
     <string name="designsystem_shortcuts_terminal_keys">Esc、Tab、Shift + Tab、Ctrl + C、矢印キー</string>
     <string name="designsystem_load_image">画像を読み込む</string>
+    <string name="designsystem_show_full_text">全文を表示</string>
+    <string name="designsystem_show_less">折りたたむ</string>
 </resources>

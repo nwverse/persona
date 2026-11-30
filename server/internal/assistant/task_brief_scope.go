@@ -156,6 +156,9 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 		return TaskBrief{}, fmt.Errorf("task %s has no brief", t.ID)
 	}
 	contract := c.taskContract.changesFrom(brief)
+	if c.WorkMode.Valid() && !brief.workModeDeclared() {
+		contract.WorkMode = c.WorkMode // a declaration also makes an already-effective default explicit
+	}
 	next := brief.Criteria
 	if c.DoneWhen != nil {
 		next = cleanDoneWhen(c.DoneWhen)
@@ -202,7 +205,11 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			scopes++
 		}
 	}
-	if scopes >= briefLogMax {
+	scopeLimit := briefLogMax
+	if s.modelLedOrchestration(ctx) {
+		scopeLimit = briefLogMaxModelLed
+	}
+	if scopes >= scopeLimit {
 		return TaskBrief{}, fmt.Errorf("task %s's scope changed %d times already: this is other work by now; close it (task_review) and hand out a new task", t.ID, scopes)
 	}
 	estimateSource := ""
@@ -226,6 +233,12 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	})
 	if err != nil {
 		return TaskBrief{}, err
+	}
+	// Invalidate the previous personal-verification round and its stale Pass card.
+	if criteriaChanged || contractChanged || c.DoneWhen != nil && t.Supervision.state(t) == reviewUserCheck {
+		if err := s.reopenTodo(ctx, t.ID); err != nil {
+			return TaskBrief{}, fmt.Errorf("scope saved, but restarting personal verification failed: %w; retry task_scope", err)
+		}
 	}
 	if c.afterCommit != nil {
 		c.afterCommit()
@@ -350,10 +363,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		return "", err
 	}
 	source := PlanTask{InboxItem: a.InboxItem}
-	if err := s.planInboxSource(ctx, machine, self, &source); err != nil {
-		return "", err
-	}
-	if err := s.checkExistingTaskInbox(self, source, t); err != nil {
+	if err := s.planExistingTaskInbox(ctx, machine, self, &source, t); err != nil {
 		return "", err
 	}
 	c := scopeChange{taskContract: contract, By: self, Change: a.Change, Why: a.Why, Expect: a.ExpectMinutes}
@@ -373,14 +383,16 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if err != nil {
 		return "", err
 	}
-	var agents []SessionRef
-	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil {
-			agents = append(agents, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
+	if source.InboxItem != "" {
+		var agents []SessionRef
+		for _, a := range t.Agents {
+			if a.ReleasedAt == nil && a.DismissedAt == nil {
+				agents = append(agents, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
+			}
 		}
-	}
-	if err := s.linkExistingTaskInbox(ctx, self, source, t.ID, t.ID, agents); err != nil {
-		return "", fmt.Errorf("scope updated on task %s, but its Inbox link was not saved: %w", t.ID, err)
+		if err := s.linkExistingTaskInbox(ctx, self, source, t.ID, t.ID, agents); err != nil {
+			return "", fmt.Errorf("scope updated on task %s, but its Inbox link was not saved: %w", t.ID, err)
+		}
 	}
 	s.clearOverdue(t.ID)
 	var b strings.Builder
@@ -401,6 +413,17 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		brief.DueAt.In(s.location(ctx)).Format("2006-01-02 15:04"))
 	if contract.WorkMode != "" {
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
+	}
+	if s.modelLedOrchestration(ctx) {
+		scopes := 0
+		for _, e := range brief.Log {
+			if e.Kind == briefEventScope || e.Kind == briefEventEstimate {
+				scopes++
+			}
+		}
+		if scopes > briefLogMax {
+			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefLogMaxModelLed)
+		}
 	}
 	if contract.CompletionMode != "" {
 		fmt.Fprintf(&b, " Effective completion_mode is %s.", brief.CompletionModeNow)
@@ -496,6 +519,9 @@ func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) 
 	if t.Supervision == nil || t.DoneAt != nil {
 		return
 	}
+	if st := t.Supervision.state(t); st == reviewUserCheck {
+		return // accepted by the supervisor and with the owner for their own check: no estimate review cue
+	}
 	brief, ok := s.briefOfTodo(t.ID)
 	if !ok || now.Before(brief.EstimateDueAt) {
 		return
@@ -569,7 +595,7 @@ func (s *Service) briefClock(ctx context.Context, t Todo, now time.Time) {
 	if v == nil || t.DoneAt != nil {
 		return
 	}
-	if st := v.state(t); st == reviewNeedsUser || st == reviewPending || st == reviewParked || st == reviewTimedOut || st == reviewClosing {
+	if st := v.state(t); st == reviewNeedsUser || st == reviewPending || st == reviewParked || st == reviewTimedOut || st == reviewClosing || st == reviewUserCheck {
 		return
 	}
 	brief, ok := s.briefOfTodo(t.ID)

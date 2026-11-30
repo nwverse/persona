@@ -47,11 +47,14 @@
   "model_count": "{count} モデル",
   "current_launcher": "現在",
   "default_launcher": "デフォルト",
+  "current_default": "現在のデフォルト",
   "quick_picks": "最近とお気に入り",
   "recommended": "おすすめ",
   "launchers": "ランチャー",
   "speed": "速度",
   "speed_standard": "標準",
   "speed_ultrafast": "超高速",
-  "no_levels": "このモデルには選べる思考の強さがありません"
+  "no_levels": "このモデルには選べる思考の強さがありません",
+  "choose_route": "エンジンとチャネル",
+  "back_to_models": "モデル別に選ぶ"
 }

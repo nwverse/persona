@@ -414,6 +414,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					n.mergeAgyTranscript(&s, conversation)
 				}
 				n.agyPaneControls(&s, id)
+				s.AutoDegraded = s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID)
 				n.agyPaneTitle(&s, agyConversations[id]) // its conversation's title, not the terminal's (agytitle.go)
 				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 					liveBusyAgy[a.PaneID] = true
@@ -468,12 +469,22 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			continue
 		}
 		n.decorateState(s, false)
-		if n.runtimeAssistant(s.SessionID) { // the assistant keeps its mode (assistant_runtime.go)
+		isAssistant := n.runtimeAssistant(s.SessionID)
+		if isAssistant { // the assistant keeps its mode (assistant_runtime.go)
 			if m := n.assistantModeOf(s.SessionID); m != "" {
 				s.PermissionMode = m
 			}
 		} else if s.Agent == agyAgent {
-			s.PermissionMode = agyShownMode(s.PermissionMode, n.agyRuntimeMode(s.SessionID))
+			savedMode := n.agyRuntimeMode(s.SessionID)
+			if agyLiveAutoFallback(s.PermissionMode, savedMode) {
+				s.AutoDegraded = true
+			}
+			s.PermissionMode = agyShownMode(s.PermissionMode, savedMode)
+		}
+		if s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID) {
+			s.AutoDegraded = true
+		} else if s.PermissionMode != "" && s.PermissionMode != proto.ModeBypass {
+			s.AutoDegraded = false
 		}
 		// A conversation in a Claude transcript here (runtimetranscript.go): what it says, and its own row goes. Under
 		// an id of its own, the ids it went by go too, named on the row for the manager's archive (runtimealiases.go).
@@ -493,6 +504,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				s.SetAliases(aliases)
 			}
 		} else if s.Agent == agyAgent {
+			if !s.IsSubagent {
+				n.refreshAgyCompactions(s.SessionID, isAssistant)
+			}
 			n.resolveAgyContextWindow(s)
 			if s.SourceInstanceID == agyRuntimeID {
 				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
@@ -608,11 +622,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	parents, origins := n.offlineDesktop()
 	linkSideSessions(out, parents)           // the desktop app's side sessions under the sessions that started them (#5935)
 	linkHerdrChildren(out, agents)           // herdr's sub-agent terminals under the session of the terminal that started them
+	linkOrcaBotRuns(out, n.orcaBotHomes())   // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
 	placeClaudeDesktop(out, origins, n.home) // and in their projects (#8521)
 	n.joinFolderSpaces(out)                  // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
 	}
+	n.attachSessionRoutes(out, agents)
 	sortNewestFirst(out)
 	return out
 }
@@ -654,12 +670,17 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if s.PaneID != "" && s.Host == "" {
 		s.Host = host.ParsePane(s.PaneID).Kind // the host it runs in (#2576)
 	}
-	if st, ok := n.decorateState(s, true); ok {
+	st, hasState := n.decorateState(s, true)
+	if hasState {
 		s.Compaction = st.Compaction
 		s.PendingSwitch = st.PendingSwitch   // launcher_switch.go
 		s.SetEngineHistory(st.EngineHistory) // engine_switch.go
 	}
 	n.decorateModelRecovery(s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
+	n.decorateAssistantExitError(s)
+	if hasState && st.TaskExecution {
+		classifyTaskTurnFailure(s)
+	}
 	if s.PendingSwitch == nil {
 		s.PendingSwitch = n.unrecordedSwitch(s.SessionID)
 	}
@@ -669,6 +690,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if s.Launcher == "" {
 		s.Launcher = n.inferLauncher(s.SessionID)
 	}
+	n.setTerminalQuotaScope(s)
 	n.normalizeSessionRowModel(s) // keep the echoed model for display, clearing stand-in markers ("<synthetic>")
 	n.applyLauncherContextWindow(s)
 	if s.Title == "" && s.HerdrTabName() == "" {
@@ -682,10 +704,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 
 // decorateState restores metadata recorded when Persona started the session.
 func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState, bool) {
-	st, ok := n.state.get(s.SessionID)
-	if ok && isCodexWaitID(s.SessionID) && st.Launcher == "" {
-		return sessionState{}, false // a manually discovered waiting row's pane binding is not an app start
-	}
+	st, ok := n.state.personaStart(s.SessionID)
 	if ok {
 		s.StartedByPersona = true
 		s.Launcher = st.Launcher
@@ -855,12 +874,13 @@ func (n *Node) publishGen(list []proto.Session, gen uint64) map[string]int64 {
 }
 
 func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) map[string]int64 {
-	if n.botmuxPending() {
+	if n.botmuxPending() || !n.canPublishSessionList() {
 		return nil
 	}
 	if checkGen && n.outsideListGen.Load() != gen {
 		return nil
 	}
+	list = n.visibleSessions(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -883,6 +903,42 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		n.sendRevs(revs)
 	}
 	return revs
+}
+
+func (n *Node) canPublishSessionList() bool {
+	return !n.sessionListingPending.Load() && (!n.personaStartedSessionsOnly.Load() || !n.state.isLoading())
+}
+
+func (n *Node) sessionConfigReceived() {
+	if n.sessionListingPending.Swap(false) && n.sessionConfigReady != nil {
+		close(n.sessionConfigReady)
+	}
+}
+
+// visibleSessions is the list sent to the manager. Keep the full inventory for node operations such as update safety.
+func (n *Node) visibleSessions(list []proto.Session) []proto.Session {
+	if !n.personaStartedSessionsOnly.Load() {
+		return list
+	}
+	visible := []proto.Session{}
+	for i := range list {
+		if row := &list[i]; n.startedByPersona(row) {
+			visible = append(visible, *row)
+			visible[len(visible)-1].StartedByPersona = true
+		}
+	}
+	return visible
+}
+
+func (n *Node) startedByPersona(row *proto.Session) bool {
+	if owned, known := n.state.launchOrigin(row.SessionID); known {
+		return owned
+	}
+	if row.StartedByPersona {
+		return true
+	}
+	transcript := n.runtimes.transcriptOf(row.SessionID)
+	return transcript != "" && n.state.ownsLaunch(transcript)
 }
 
 // revsChanged records the list's revs and returns those that differ from the last pushed. Callers hold n.mu.

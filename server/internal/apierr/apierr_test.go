@@ -56,10 +56,11 @@ func TestCallNotFoundIs404(t *testing.T) {
 func TestCallNotFoundReason(t *testing.T) {
 	const words = "transcript for session 11111111-2222-3333-4444-555555555555 not found"
 	for reason, key := range map[string]string{
-		proto.NotFoundNoTranscript:   "apierr-apierr.session_no_transcript",
-		proto.NotFoundUnknownSession: "apierr-apierr.session_unknown",
-		"":                           "http-status.not_found",
-		"gone_elsewhere":             "http-status.not_found",
+		proto.NotFoundNoTranscript:      "apierr-apierr.session_no_transcript",
+		proto.NotFoundUnknownSession:    "apierr-apierr.session_unknown",
+		proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
+		"":                              "http-status.not_found",
+		"gone_elsewhere":                "http-status.not_found",
 	} {
 		var data json.RawMessage
 		if reason != "" {
@@ -201,6 +202,15 @@ func TestCallTerminalNotReadyIsRetryable(t *testing.T) {
 		Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
 	if rec.Code != http.StatusServiceUnavailable || body["code"] != "terminal_not_ready" || body["retryable"] != true || body["delivered"] != "none" {
 		t.Errorf("%d %v", rec.Code, body)
+	}
+}
+
+func TestBodySessionLaneRefusals(t *testing.T) {
+	for _, code := range []string{proto.CodeDuplicateOp, proto.CodeStaleInteraction} {
+		body := Body(http.StatusConflict, code, errors.New("refused"))
+		if body["code"] != code || body["retryable"] != false || body["delivered"] != "none" {
+			t.Errorf("%s: got %v, want retryable=false delivered=none", code, body)
+		}
 	}
 }
 

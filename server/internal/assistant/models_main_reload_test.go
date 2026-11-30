@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -28,7 +29,7 @@ func newMemLogicalFixture(t *testing.T, active conversationlog.Segment) (*Servic
 				SessionID: "main",
 				Epoch:     2,
 				Segments: []conversationlog.Segment{
-					{ID: "one", Ordinal: 1, MachineID: "server", SessionID: "main", Engine: "claude", Launcher: "claude", State: "retired"},
+					reloadSegment("one", 1, "main", "claude", "claude", "retired"),
 					active,
 				},
 			},
@@ -40,6 +41,14 @@ func newMemLogicalFixture(t *testing.T, active conversationlog.Segment) (*Servic
 	f.known[active.SessionID] = true
 	f.mu.Unlock()
 	return svc, f, st
+}
+
+// reloadSegment is one segment of a conversation on the machine "server", built from the documented zero (archguard's
+// out-literal rule, as placeholderSegment is); a case that needs a model or an effort sets it on the result.
+func reloadSegment(id string, ordinal int, session, engine, launcher, state string) conversationlog.Segment {
+	var s conversationlog.Segment
+	s.ID, s.Ordinal, s.MachineID, s.SessionID, s.Engine, s.Launcher, s.State = id, ordinal, "server", session, engine, launcher, state
+	return s
 }
 
 func (m *memLogicalStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
@@ -69,20 +78,33 @@ func (m *memLogicalStore) LogicalConversations(_ context.Context) ([]db.LogicalC
 func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
 	return nil
 }
-func (m *memLogicalStore) WithConversationEpoch(ctx context.Context, machine, session string, _ int64, fn func(*db.LogicalConversation) error) error {
+func (m *memLogicalStore) CheckConversationEpoch(ctx context.Context, machine, session string, _ int64) (*db.LogicalConversation, error) {
 	c, err := m.LogicalConversation(ctx, machine, session)
-	if err != nil || c == nil {
-		return err
+	if err == nil && c == nil {
+		err = db.ErrConversationEpoch
 	}
-	return fn(c)
+	return c, err
 }
-func (m *memLogicalStore) WithDrainedConversationEpoch(context.Context, string, string, int64, func(*db.LogicalConversation) error) error {
+func (m *memLogicalStore) AcquireConversationLease(ctx context.Context, req db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
+	if req.RequireDrained {
+		return nil, nil, db.ErrConversationSwitchBusy
+	}
+	c, err := m.CheckConversationEpoch(ctx, req.Machine, req.Session, req.Epoch)
+	if err != nil {
+		return nil, nil, err
+	}
+	return memConversationLease(req), c, nil
+}
+func (m *memLogicalStore) RenewConversationLease(_ context.Context, l *db.ConversationLease, ttl time.Duration) (time.Time, error) {
+	return time.Now().Add(ttl), nil
+}
+func (m *memLogicalStore) ReleaseConversationLease(context.Context, *db.ConversationLease) error {
 	return nil
 }
 func (m *memLogicalStore) BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error {
 	return nil
 }
-func (m *memLogicalStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, int) error {
+func (m *memLogicalStore) PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error {
 	return nil
 }
 func (m *memLogicalStore) ActivateConversationSegment(context.Context, string, string, string, int64) error {
@@ -107,6 +129,7 @@ func (m *memLogicalStore) ConversationInputReceipt(context.Context, string, stri
 func (m *memLogicalStore) ClaimConversationInput(context.Context, string, string, int64) (*db.ConversationInput, error) {
 	return nil, nil
 }
+
 var (
 	_ logicalConversationStore = (*memLogicalStore)(nil)
 	_ logicalPickStore         = (*memLogicalStore)(nil)
@@ -122,15 +145,19 @@ func (m *memLogicalStore) ConversationSegmentDispatched(context.Context, string,
 func (m *memLogicalStore) MarkConversationSegmentDispatched(context.Context, string, string, string) error {
 	return nil
 }
-func (m *memLogicalStore) SetConversationPick(_ context.Context, machine, session string, _ int64, launcher, model, effort string) error {
+func (m *memLogicalStore) SetConversationPick(_ context.Context, machine, session string, _ int64, pick db.ConversationPick) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c := m.convs[[2]string{machine, session}]; c != nil {
 		for i := range c.Segments {
 			if c.Segments[i].State == "active" {
-				c.Segments[i].Launcher = launcher
-				c.Segments[i].Model = model
-				c.Segments[i].Effort = effort
+				c.Segments[i].Launcher = pick.Launcher
+				if c.Routes == nil {
+					c.Routes = map[string]db.SegmentRoute{}
+				}
+				c.Routes[c.Segments[i].ID] = db.SegmentRoute{Runtime: pick.Runtime, Channel: pick.Channel}
+				c.Segments[i].Model = pick.Model
+				c.Segments[i].Effort = pick.Effort
 			}
 		}
 	}
@@ -139,10 +166,7 @@ func (m *memLogicalStore) SetConversationPick(_ context.Context, machine, sessio
 
 func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T) {
 	t.Run("same launcher inherits shared and main-override models consistently across send and relay", func(t *testing.T) {
-		s, f, _ := newMemLogicalFixture(t, conversationlog.Segment{
-			ID: "two", Ordinal: 2, MachineID: "server", SessionID: "target-agy",
-			Engine: "agy|runtime:runtime-agy", Launcher: "agy", State: "active",
-		})
+		s, f, _ := newMemLogicalFixture(t, reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active"))
 		f.mu.Lock()
 		f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Source: "runtime-agy", Agent: "agy", Assistant: true})
 		f.mu.Unlock()
@@ -180,10 +204,9 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 	})
 
 	t.Run("segment explicit effort is preserved while inheriting global model", func(t *testing.T) {
-		s, f, _ := newMemLogicalFixture(t, conversationlog.Segment{
-			ID: "two", Ordinal: 2, MachineID: "server", SessionID: "target-agy",
-			Engine: "agy|runtime:runtime-agy", Launcher: "agy", Effort: "low", State: "active",
-		})
+		seg := reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active")
+		seg.Effort = "low"
+		s, f, _ := newMemLogicalFixture(t, seg)
 		f.mu.Lock()
 		f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Source: "runtime-agy", Agent: "agy", Assistant: true})
 		f.mu.Unlock()
@@ -198,11 +221,9 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 	})
 
 	t.Run("segment explicit model stays pinned over global model", func(t *testing.T) {
-		s, _, _ := newMemLogicalFixture(t, conversationlog.Segment{
-			ID: "two", Ordinal: 2, MachineID: "server", SessionID: "target-agy",
-			Engine: "agy|runtime:runtime-agy", Launcher: "agy", Model: "gemini-4-neon-pinned", Effort: "medium",
-			State: "active",
-		})
+		seg := reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active")
+		seg.Model, seg.Effort = "gemini-4-neon-pinned", "medium"
+		s, _, _ := newMemLogicalFixture(t, seg)
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy", Model: "gemini-4-neon-xhigh", Effort: "xhigh"})
 		p := map[string]any{}
 		if err := s.sendModel(t.Context(), "server", "main", p, s.lang(t.Context())); err != nil {
@@ -214,10 +235,7 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 	})
 
 	t.Run("different configured launcher never rebinds or injects foreign model into active segment", func(t *testing.T) {
-		s, _, _ := newMemLogicalFixture(t, conversationlog.Segment{
-			ID: "two", Ordinal: 2, MachineID: "server", SessionID: "target-codex",
-			Engine: "codex", Launcher: "codex", State: "active",
-		})
+		s, _, _ := newMemLogicalFixture(t, reloadSegment("two", 2, "target-codex", "codex", "codex", "active"))
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "claude-opus", Effort: "high"})
 		p := map[string]any{}
 		if err := s.sendModel(t.Context(), "server", "main", p, s.lang(t.Context())); err != nil {

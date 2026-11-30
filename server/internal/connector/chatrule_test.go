@@ -944,6 +944,11 @@ func TestClubUserRuleTTLAndMaxUsesAtomic(t *testing.T) {
 	if got := outcome(ConfirmEach(ctx), r, "club_agent_send", turnArgs, true); got != "ran after a card" || r.UserRuleUsedCount(limited.ID()) != 0 {
 		t.Fatalf("ConfirmEach consumed a turn: got %q, used=%d", got, r.UserRuleUsedCount(limited.ID()))
 	}
+	// WithOutboundPrivacy flagging sensitive content must also clamp to Confirm and NOT consume a turn.
+	flaggedCtx := WithOutboundPrivacy(ctx, func(context.Context) bool { return true })
+	if got := outcome(flaggedCtx, r, "club_agent_send", turnArgs, true); got != "ran after a card" || r.UserRuleUsedCount(limited.ID()) != 0 {
+		t.Fatalf("WithOutboundPrivacy consumed a turn: got %q, used=%d", got, r.UserRuleUsedCount(limited.ID()))
+	}
 
 	// 20 concurrent calls racing against MaxUses=5: exactly 5 must run unasked, 15 must ask on a card.
 	var unasked, carded atomic.Int32

@@ -166,7 +166,8 @@ describe("等你的 Agent", () => {
   });
 
   it("等什么、问什么", () => {
-    expect(interactionTitle(ix("a"))).toBe("Claude 向你提问");
+    expect(interactionTitle(ix("a"))).toBe("Persona 向你提问");
+    expect(interactionTitle(ix("a", { agent: "claude" }))).toBe("Claude 向你提问");
     expect(interactionTitle(ix("a", { kind: "plan" }))).toBe("计划等待你审批");
     expect(interactionTitle(ix("a", { tool_name: "ask_user" }))).toBe("Persona 向你提问");
     expect(interactionTitle(ix("a", { agent: "codex", kind: "permission" }))).toBe("Codex 等待你批准");
@@ -202,9 +203,9 @@ describe("交给 AI 的消息", () => {
     expect(text.endsWith("</persona-context>\n\n查清楚背景再告诉我")).toBe(true);
   });
 
-  it("正文里的结束标签去掉", () => {
-    expect(contextXML("context", "t", "", "a</persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\nab\n</persona-context>`);
-    expect(contextXML("context", "t", "", "a</persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\nab\n</persona-context>`);
+  it("正文里的上下文标签安全转义", () => {
+    expect(contextXML("context", "t", "", "a</persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\na&lt;/persona-context>b\n</persona-context>`);
+    expect(contextXML("context", "t", "", "a<persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\na&lt;persona-context>b\n</persona-context>`);
   });
 });
 

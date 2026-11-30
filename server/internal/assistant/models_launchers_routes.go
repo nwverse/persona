@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -175,7 +176,7 @@ func (s *Service) launcherRoutes() {
 			apierr.Write(w, http.StatusConflict, i18n.Err("assistant-models_launchers.err_name_taken", i18n.Args{"name": in.Name}))
 			return
 		}
-		if err := s.sealKeyReferences(ctx, &in, false); err != nil {
+		if err := s.sealKeyReferences(ctx, &in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -226,6 +227,10 @@ func (s *Service) launcherRoutes() {
 			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_not_managed"))
 			return
 		}
+		if old.channelAlias != "" {
+			apierr.Write(w, http.StatusBadRequest, errChannelAlias(*old))
+			return
+		}
 		if err := s.checkScope(r.Context(), in.scopeInput); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -234,7 +239,7 @@ func (s *Service) launcherRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := s.sealKeyReferences(r.Context(), &in, true); err != nil {
+		if err := s.sealKeyReferences(r.Context(), &in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -262,6 +267,11 @@ func (s *Service) launcherRoutes() {
 			return
 		}
 		if i := slices.IndexFunc(list, func(l storedLauncher) bool { return l.Name == name }); i >= 0 {
+			if list[i].channelAlias != "" {
+				s.models.mu.Unlock()
+				apierr.Write(w, http.StatusBadRequest, errChannelAlias(list[i]))
+				return
+			}
 			// Check dependencies, delete and publish the confirmed snapshot under the configuration lock.
 			uses, err := s.providerModelUses(withManagedSnapshot(ctx, list), launcherProvider(name))
 			if err == nil && len(uses) == 0 {
@@ -325,6 +335,9 @@ func (s *Service) launcherRoutes() {
 		}
 		apierr.WriteJSON(w, out)
 	})
+	// "Refresh key": the provider extension is asked again for the launcher's keys that are references (the secret was
+	// rotated in it); until then what is kept answers every use (launcher_secrets.go). Never a value in the answer.
+	s.handle("POST /api/v1/launchers/{name}/refresh-key", s.refreshLauncherKey)
 	// What still names a launcher as its own (Model configuration's purposes, extensions' too, scheduled tasks, model
 	// profiles and their tiers), in words, for the hide confirmation (#4661): hiding an rc-file launcher only takes it
 	// out of the pickers, and these keep running on it.
@@ -413,28 +426,65 @@ type pickerTier struct {
 }
 
 // pickerTiers are the presets the New Agent form offers on a machine with these launchers: the tiers of the profile
-// in use, by name, each on its first candidate the machine has, but those with no candidate the machine has (a direct
-// API provider is in no machine's list) or the list leaves out because its latest check failed. None when no profile is in use or it cannot be read: the
-// form then has no preset row.
+// in use, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
+// machine has; under the default pace policy multi-candidate tiers align with pickTierCandidate's default priority
+// (agy > Claude family > other non-Codex > Codex fallback). Tiers with no candidate the machine has (a direct API
+// provider is in no machine's list) or whose latest check failed are omitted. None when no profile is in use or it
+// cannot be read: the form then has no preset row.
 func (s *Service) pickerTiers(ctx context.Context, machine string, launchers []ConfiguredLauncher) (*ModelProfile, []pickerTier) {
 	p, _, err := s.activeModelProfile(ctx)
 	if err != nil || p == nil {
 		return nil, nil
 	}
 	hidden := s.hiddenLaunchers(ctx)
+	agentByLauncher := make(map[string]string, len(launchers))
+	for _, l := range launchers {
+		if l.Name != "" && agentByLauncher[l.Name] == "" {
+			agentByLauncher[l.Name] = cmp.Or(l.AgentType, l.Agent)
+		}
+	}
+	type matchedCandidate struct {
+		index int
+		cand  TierCandidate
+		agent string
+	}
 	var out []pickerTier
 	for _, name := range slices.Sorted(maps.Keys(p.Tiers)) {
 		t := p.Tiers[name]
-		for i, c := range t.list() {
+		list := t.list()
+		var matched []matchedCandidate
+		for i, c := range list {
 			if proto.IsExternalLauncher(c.Launcher) {
 				continue
 			}
-			if slices.ContainsFunc(launchers, func(l ConfiguredLauncher) bool { return l.Name == c.Launcher }) ||
-				slices.Contains(hidden, c.Launcher) && s.hiddenUsable(ctx, machine, c.Launcher) { // hidden still runs (#4661)
-				out = append(out, pickerTier{ModelTier: t.on(c), Name: name, Candidate: i})
-				break
+			if agent, ok := agentByLauncher[c.Launcher]; ok {
+				matched = append(matched, matchedCandidate{index: i, cand: c, agent: agent})
+				if t.policy() == candidatePolicyOrdered || len(list) <= 1 {
+					break
+				}
+				continue
+			}
+			if slices.Contains(hidden, c.Launcher) {
+				if hiddenList, known, usable := s.hiddenLauncherInventory(ctx, machine, c.Launcher); usable { // hidden still runs (#4661)
+					agent := s.candidateAgentLookup(ctx, machine, hiddenList, known)(c.Launcher)
+					matched = append(matched, matchedCandidate{index: i, cand: c, agent: agent})
+					if t.policy() == candidatePolicyOrdered || len(list) <= 1 {
+						break
+					}
+				}
 			}
 		}
+		if len(matched) == 0 {
+			continue
+		}
+		chosen := matched[0]
+		if t.policy() != candidatePolicyOrdered && len(matched) > 1 {
+			ordered := selectReplacementCandidates(matched, func(m matchedCandidate) (string, string) {
+				return m.cand.Launcher, m.agent
+			}, isRunbookOpsTier(name, t.Description))
+			chosen = ordered[0]
+		}
+		out = append(out, pickerTier{ModelTier: t.on(chosen.cand), Name: name, Candidate: chosen.index})
 	}
 	return p, out
 }
@@ -556,6 +606,10 @@ func (s *Service) machineLauncherRoutes() {
 			out["unavailable"] = unavailable
 		}
 		if purpose == "" || purpose == "agent.new" {
+			// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
+			if opens := s.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
+				out["default_opens"] = opens
+			}
 			usable := make([]ConfiguredLauncher, 0, len(shown))
 			for _, l := range shown {
 				usable = append(usable, l.ConfiguredLauncher)

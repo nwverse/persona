@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,6 +41,7 @@ type delegateFleet struct {
 func newDelegateFleet(t *testing.T, decide func(DelegateParams) (DelegateResult, error)) *delegateFleet {
 	t.Helper()
 	ft := newFleetTest(t)
+	setSettings(t, ft.s, func(v *Settings) { v.Main = "" }) // exercise the manual node-question fallback
 	on := true
 	ft.f.setHello(func(h *Hello) { h.Agents.Delegate.Enabled = &on }) // off by default
 	list := []proto.Session{{SessionID: "s1", Title: "修登录", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}}
@@ -75,6 +77,17 @@ func (df *delegateFleet) ask(ix proto.Interaction) <-chan proto.Resolution {
 		out <- res
 	}()
 	return out
+}
+
+// askWorkCard raises ix, one of the manager's own cards about an agent's turn, as ask does, with the card in the
+// manager's card table where openCard puts every such card: since #18157 an answer to it that sends the agent text is
+// delivered from there, inside the resolve.
+func (df *delegateFleet) askWorkCard(ix proto.Interaction) <-chan proto.Resolution {
+	df.s.work.mu.Lock()
+	df.s.work.init()
+	df.s.work.cards[ix.ID] = ix
+	df.s.work.mu.Unlock()
+	return df.ask(ix)
 }
 
 func answerOf(t *testing.T, ch <-chan proto.Resolution) proto.Resolution {
@@ -241,12 +254,13 @@ func TestDelegateUserAnswersFirst(t *testing.T) {
 // assistant not asked. With agents.delegate off, or unset (the default), a question is pushed at once too.
 func TestDelegateOnlyQuestions(t *testing.T) {
 	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) { return DelegateResult{Answer: true}, nil })
-	perm := proto.Interaction{ID: "ix_p", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash",
+	perm := proto.Interaction{ID: "ix_p", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash",
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
 	plan := proto.Interaction{ID: "ix_plan", MachineID: "mac", SessionID: "s1", Kind: proto.IxPlan, Plan: "1. 改",
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
 	own := delegateQuestion("ix_own")
 	own.ToolName = "ask_user"
+	own.ToolInput = json.RawMessage(`{"why_owner":"priority"}`)
 	form := delegateQuestion("ix_form")
 	form.Fields = []proto.Field{{Key: "pw", Label: "密码", Secret: true}}
 	for _, ix := range []proto.Interaction{perm, plan, own, form} {
@@ -309,6 +323,91 @@ func TestReanswer(t *testing.T) {
 	}
 }
 
+// #12216 item 3: an extension token calling POST /api/v1/interactions/{id}/reanswer on a private card,
+// a health-space card (by cwd, listed session, or noted space), or an empty-cwd card whose session is not
+// listed must be refused identically to an unknown/non-delegated card without sending anything to the agent.
+func TestReanswerRefusesExtensionOnHiddenAndPrivateCards(t *testing.T) {
+	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
+		return DelegateResult{Answer: true, Answers: map[string]string{"用哪个分支？": "feat/x"}, Reason: "任务在 feat/x"}, nil
+	})
+	healthDir := identity.HealthDir("/home/owner")
+	list := []proto.Session{
+		{SessionID: "s1", Title: "修登录", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()},
+		{SessionID: "sh", Title: "Health chat", Cwd: healthDir, Space: SpaceHealth, Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()},
+	}
+	df.d.setSessions("mac", list)
+	df.f.setSessions("mac", list...)
+	df.s.noteConversationSpaces(context.Background(), []db.ConversationSpace{{MachineID: "mac", SessionID: "sh_quiet", Space: SpaceHealth}})
+
+	makeCard := func(id, sid, cwd string, private bool) proto.Interaction {
+		ix := delegateQuestion(id)
+		ix.SessionID = sid
+		ix.Cwd = cwd
+		ix.Private = private
+		return ix
+	}
+	seedAssistantResolved := func(ix proto.Interaction) {
+		res := &proto.Resolution{Answers: map[string]string{"用哪个分支？": "feat/x"}, AnsweredBy: proto.AnsweredByAssistant}
+		df.st.fmu.Lock()
+		df.st.recs = append(df.st.recs, db.InteractionRecord{Interaction: ix, Status: "resolved", Resolution: res})
+		df.st.status[ix.ID] = "resolved"
+		df.st.res[ix.ID] = res
+		df.st.fmu.Unlock()
+	}
+	for _, ix := range []proto.Interaction{
+		makeCard("ix_ok", "s1", "/code/app", false),
+		makeCard("ix_private", "s1", "/code/app", true),
+		makeCard("ix_health_cwd", "s1", healthDir, false),
+		makeCard("ix_health_session", "sh", "", false),
+		makeCard("ix_health_noted", "sh_quiet", "/code/app", false),
+		makeCard("ix_unlisted_empty", "s_gone", "", false),
+	} {
+		seedAssistantResolved(ix)
+	}
+
+	h := df.s.fleetHandler(http.NotFoundHandler())
+	postAs := func(role, id, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/reanswer", strings.NewReader(body))
+		if role != "" {
+			req.Header.Set(RoleHeader, role)
+			req.Header.Set(ExtensionHeader, "example-ext")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	unknown := postAs(roleExtension, "ix_does_not_exist", `{"answers":{"用哪个分支？":"main"}}`)
+	if unknown.Code != http.StatusConflict {
+		t.Fatalf("unknown id: %d %s", unknown.Code, unknown.Body)
+	}
+	for _, id := range []string{"ix_private", "ix_health_cwd", "ix_health_session", "ix_health_noted", "ix_unlisted_empty"} {
+		for _, body := range []string{`{"answers":{"用哪个分支？":"main"}}`, `{"answers":{}}`} {
+			w := postAs(roleExtension, id, body)
+			if w.Code != unknown.Code || w.Body.String() != unknown.Body.String() {
+				t.Fatalf("extension reanswer %s (%s): got %d %q, want %d %q", id, body, w.Code, w.Body.String(), unknown.Code, unknown.Body.String())
+			}
+		}
+	}
+	if sent := df.f.sentToAgents(); len(sent) != 0 {
+		t.Fatalf("refused extension reanswers sent messages to agents: %q", sent)
+	}
+	if strings.Contains(df.f.eventTypes(), "interaction_reanswered") {
+		t.Fatalf("refused extension reanswers broadcast event: %s", df.f.eventTypes())
+	}
+
+	// Normal visible delegated card still works for an extension caller.
+	if w := postAs(roleExtension, "ix_ok", `{"answers":{"用哪个分支？":"main"}}`); w.Code != http.StatusOK {
+		t.Fatalf("extension reanswer visible card: %d %s", w.Code, w.Body)
+	}
+	// Full device can still reanswer private and health cards.
+	for _, id := range []string{"ix_private", "ix_health_cwd"} {
+		if w := postAs("", id, `{"answers":{"用哪个分支？":"main"}}`); w.Code != http.StatusOK {
+			t.Fatalf("full device reanswer %s: %d %s", id, w.Code, w.Body)
+		}
+	}
+}
+
 // A card the manager made from a turn that ended on a statement asks nothing: it goes to the user, not the assistant.
 // One whose question has a question mark, or options of its own, is a question and is delegated as before.
 func TestDelegateLeavesAStatementToTheUser(t *testing.T) {
@@ -320,7 +419,7 @@ func TestDelegateLeavesAStatementToTheUser(t *testing.T) {
 	statement.ToolName = workCardTool
 	statement.Questions = []proto.Question{{Question: "等 runner 恢复和 0.14.0 发版",
 		Options: []proto.QuestionOption{{Label: answerOK}, {Label: answerSkip}}}}
-	df.ask(statement)
+	df.askWorkCard(statement)
 	waitDelegate(t, "the push", func() bool { return df.pushedFor(statement.ID) != nil })
 	if got := df.delegateCalls(); got != 0 {
 		t.Fatalf("a statement was delegated %d times", got)
@@ -330,14 +429,14 @@ func TestDelegateLeavesAStatementToTheUser(t *testing.T) {
 	asked.ToolName = workCardTool
 	asked.Questions = []proto.Question{{Question: "PR 还是 Draft，下一步？",
 		Options: []proto.QuestionOption{{Label: answerOK}, {Label: answerSkip}}}}
-	if res := answerOf(t, df.ask(asked)); res.AnsweredBy != proto.AnsweredByAssistant {
+	if res := answerOf(t, df.askWorkCard(asked)); res.AnsweredBy != proto.AnsweredByAssistant {
 		t.Fatalf("a question with a question mark: %+v", res)
 	}
 	options := delegateQuestion("work_opts")
 	options.ToolName = workCardTool
 	options.Questions = []proto.Question{{Question: "下一步走哪条路",
 		Options: []proto.QuestionOption{{Label: "先做 A"}, {Label: "先做 B"}, {Label: answerSkip}}}}
-	if res := answerOf(t, df.ask(options)); res.AnsweredBy != proto.AnsweredByAssistant {
+	if res := answerOf(t, df.askWorkCard(options)); res.AnsweredBy != proto.AnsweredByAssistant {
 		t.Fatalf("a question with options of its own: %+v", res)
 	}
 }
@@ -353,14 +452,14 @@ func TestDelegateDoesNotAnswerTheSameQuestionTwice(t *testing.T) {
 	first.ToolName = workCardTool
 	first.Questions = []proto.Question{{Question: "等 runner 恢复 + 0.14.0 发版，可以吗？",
 		Options: []proto.QuestionOption{{Label: answerOK}, {Label: answerSkip}}}}
-	if res := answerOf(t, df.ask(first)); res.AnsweredBy != proto.AnsweredByAssistant {
+	if res := answerOf(t, df.askWorkCard(first)); res.AnsweredBy != proto.AnsweredByAssistant {
 		t.Fatalf("first: %+v", res)
 	}
 	again := first
 	again.ID = "work_r2"
 	again.Questions = []proto.Question{{Question: "等 runner 恢复和 0.14.0 发版，可以吗？",
 		Options: []proto.QuestionOption{{Label: answerOK}, {Label: answerSkip}}}}
-	answered := df.ask(again)
+	answered := df.askWorkCard(again)
 	waitDelegate(t, "the push", func() bool { return df.pushedFor(again.ID) != nil })
 	if got := df.delegateCalls(); got != 1 {
 		t.Fatalf("asked the assistant %d times", got)

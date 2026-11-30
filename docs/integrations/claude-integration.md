@@ -91,6 +91,18 @@ set to a model of its own is marked only when that model's window is 1M or more 
 hold a smaller one to its size. An ID already ending in `[1m]` is left alone, and one with no known window is passed as
 it is. The reply limit and thinking levels a gateway reports are in "What a gateway reports about a model" below.
 
+**Gateways whose catalog uses bare IDs.** The marker is a Claude Code convention, not a universal gateway contract: a
+relay may list `vendor/model` with `context_window: 1000000` and have no `vendor/model[1m]` entry, so Persona's
+automatic append makes every model variable name an ID the relay does not serve (the health check then ends on
+Claude Code's `[claude-code:unrecognized_model]` signal). Such a provider sets `disable_one_million_suffix: true`
+on the managed launcher: `sdkModel` and `tierModel` pass the stored IDs through unchanged for the session, every
+tier, the small model and the sub-Agent model, while `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` are still set from `max_context`, `compact_window` and the models'
+`context_window`, so the 1M window is expressed numerically rather than by the name suffix. An ID that already
+ends in `[1m]` is preserved. The default (false) is unchanged for gateways that rely on the marker, including
+providers whose profiles explicitly pick `…[1m]` model IDs; the capability is per launcher, so one relay can use
+bare IDs while another gateway on the same machine keeps the marker.
+
 A tier alias in one of these variables is not resolved again: Claude Code 2.1.291 sends `ANTHROPIC_DEFAULT_OPUS_MODEL`'s
 value as the model's name, so a provider whose default model or Opus field was `opus` asked its gateway for "opus" and got
 404 ("There's an issue with the selected model (opus)"). Behind a Base URL that is not Anthropic's own API, `providerEnv`
@@ -756,6 +768,15 @@ installs and updates it.
   Polls from a claude the node does not deliver to this way (an engine pane's, the assistant's own, an SDK's) are told
   to come back in 5 minutes. `{"kind":"claude-plugin.status"}` on the same socket lists the sessions whose plugin polls
   (for Persona Link's installer and diagnostics).
+- **Compaction progress**: the plugin wraps Claude Code's main-loop `session.compact` function hook and posts
+  `/claude-plugin/v1/compact` with `phase: "start"` and `trigger`, then with `phase: "end"` from `finally`. It queues the
+  short-timeout reports without awaiting them, so compaction itself is never changed, delayed or failed; a missing or
+  older node is quiet. The endpoint has the same peer-pid session check as `/poll`. For a watched pane-less Claude
+  outside Persona's terminals, the node turns this into the second source of `session.live`: the first push says
+  `verb: "Compacting conversation"` with `elapsed_s` and `at`, a refresh follows every few seconds, and `live: null`
+  ends it. An end on turn completion, process exit or the 15-minute defensive timeout also clears it. The web and Apple
+  work lines say "Compacting context…"; subagent compactions and sessions whose screen the node can read are not
+  reported this way.
 - **Which messages**: only the owner's own. The hub marks a message typed in the owner's app (`captureHumanSubmission`:
   a full-role device token, not a link or answer-only token, not the master token, not a member hub), and the devices
   manager turns that mark into `owner_input: true` on `session.send` (`ownerInputParams`), dropping any `owner_input`
@@ -836,6 +857,35 @@ installs and updates it.
   [anthropics/claude-code#111404](https://github.com/anthropics/claude-code/issues/111404) and
   [anthropics/claude-code#109411](https://github.com/anthropics/claude-code/issues/109411). This deliberately does not
   use `tool.check` to lift permission prompts.
+- **Optional administrator-managed installation** (verified with synthetic plugins and policies on Claude Code 2.1.318 and
+  2.1.332): an administrator who deliberately chooses to trust Persona as an organization plugin can deliver the existing
+  marketplace folder at a stable local path and merge, not replace, the relevant managed settings. The folder contains
+  `.claude-plugin/marketplace.json`; the minimal entries for a new installation are:
+
+  ```json
+  {
+    "extraKnownMarketplaces": {
+      "persona": { "source": { "source": "directory", "path": "<stable marketplace directory>" } }
+    },
+    "enabledPlugins": { "persona@persona": true },
+    "prependPlugins": ["cc-plugin-sec-default@builtin"],
+    "appendPlugins": ["persona@persona"]
+  }
+  ```
+
+  Keep every existing managed hook, rule, marketplace and ordering entry. In particular, `prependPlugins` must continue to
+  name the security guard. Persona belongs in `appendPlugins`, not `prependPlugins`, because the guard forwards `classic.*`
+  events to the append tier. Managed `enabledPlugins` alone force-enables the plugin but does not move it out of the user
+  tier. Reopen the session after changing its installation or policy so it cannot keep an old hook chain or a latched
+  `classic_passed_over` observation. See Claude Code's [organization mod documentation](https://code.claude.com/docs/en/plugins/mods/admin).
+
+  This is an administrator's delegation of permission decisions to Persona as an organization plugin, not a user-scope
+  workaround or a way to hide a notice. Do not use it where policy intends computer-only approval. Poll registration,
+  owner input, owner interrupts and session settings keep their existing paths; permission and plan cards still require
+  the node's process/session binding, owner authorization and `/poll` authorization, and keep their existing local-hook
+  passthrough and card-withdrawal behavior.
+  Persona never writes or relaxes managed settings. Without this explicit delegation, or if classic hooks still do not
+  arrive, the `classic_passed_over` withdrawal and computer-approval fallback above remain unchanged.
 - **Not covered**: a desktop session the node opens to send to (`sendThroughDesktopApp`) has usually not polled yet, so
   its first message goes through the inbox. A claude with no inbox does not use the plugin either: there would be no
   fallback. Public sharing omits the plugin's lines, as any line without the human origin (`transcript.shareHuman`).
@@ -981,6 +1031,7 @@ Some computers run automation scripts launching Claude with a separate `CLAUDE_C
 - Rules in hub settings: `claude_dirs_blocked/<machine id>`, a string array. Each is a path or `filepath.Match` glob (`~/.automation/*`), starting with `/` or `~/` (`~` is that computer's home). Match directory itself or its ancestor; blocking `~/.automation` also blocks descendants. Shared hub / node function: `proto.ClaudeDirBlocked`.
 - Node (`node/claudedirs.go`): `node.configure` includes `claude_dirs_blocked`. `claudeConfigDirs()` skips matching directories, comparing original and resolved paths. It resolves each distinct expanded path spelling once per pass, even when many retained sessions share it. When a path contains a symlink followed by `..`, session and transcript discovery follows the link before looking up the parent. Live session readers reuse a quiet session file’s parsed contents while its identity, size and modification time match, and recheck the process on every pass. Every directory lookup (offline sessions, transcript by ID, usage, memory, settings page) uses it, so blocked directories are not read. Scanned directories remain in memory for immediate unblocking, but **are not reported**; unblocking reports previously withheld directories once. Node's default directory (`$CLAUDE_CONFIG_DIR` or `~/.claude`) is never blocked; Persona-started sessions live there.
 - Hub (`devices/claudedirs.go`): remove blocked directories from `claude_dirs` sent to node (hub.json + remembered); do not store blocked `claude.dirs` reports (old nodes still report them). Rule changes remove blocked stored records, reconfigure online nodes, and fetch `sessions.list`; broadcasts update the app. Offline nodes receive configure on next connection.
+- Expired temporary roots (#17288): `node.configure` adds `claude_config_dirs`, the configured subset of the mixed `claude_dirs` list (always an array, including `[]`); older hubs omit it. Node hides an automatically found or remembered root below the system's temporary storage only after a fresh process scan — not a normal 30-second scan reusing the shared Linux process snapshot; the fresh result is reused within the normal scan window, while a normal scan never authorizes expiry. The forced refresh bypasses the shared Linux process-snapshot cache, and concurrent refreshes are coalesced by scan generation. Only a scan that completely read this user's process table, every command line, and every Claude environment, and found no live Claude using that root, permits hiding. Explicitly configured roots, roots named by another source (default, profile, start directory, retained session), live roots, non-temporary roots, an older hub's ambiguous mixed list, and every root when any part of the scan is unreadable stay. A Windows PEB/`UNICODE_STRING` short read or a command line that cannot be decomposed makes the scan incomplete. The same filter drives session, usage, and memory discovery and `claude.dirs.list`; health isolation deliberately uses the unfiltered roots, so a root hidden from discovery still contributes its `projects/<health-dir>` `Read` and `Edit` denies. Matching uses both the written and resolved path. This hides root discovery only and **does not delete or change any directory**.
 - Hides only; **does not delete files**. Unblocking returns sessions under the original rules (last 7 days, at most 80 offline sessions).
 - Limits: running Claude in herdr remains listed even with its config directory blocked—that is a terminal in use. Old nodes do not understand `claude_dirs_blocked`; hub can only avoid storing / sending directories, while scans still list sessions. Full effect needs updated node. Existing knowledge archives are unchanged.
 - APIs: `GET /api/v1/machines/{mid}/claude-dirs` (node `claude.dirs.list`: each directory, source, session count, running count, blocking rule; offline / old node falls back to hub records, `live: false`); `PUT /api/v1/machines/{mid}/claude-dirs/blocked {"blocked": [...]}` replaces all rules and returns new state.
@@ -1012,7 +1063,7 @@ Tested 2026-11-04 with Claude Code 2.1.318: plugin hooks behave like settings ho
 Test results:
 
 - **`AskUserQuestion` on both ends** (#2382, measured on 2.1.319 in an isolated pty with logging hooks): PreToolUse gives no decision and Claude draws its dialog. About 60 ms later PermissionRequest arrives for the same call **without `tool_use_id`**; its hook can keep waiting for the phone without hiding that dialog. A phone answer returns `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{...original input, "answers":{"<original question>":"<label>"}}}}}` → model receives `Your questions have been answered: "Which color?"="Blue"`. Join multiple labels with `", "`; custom text is a direct string.
-- **Editable Lark send/reply text**: an eligible assistant Bash PreToolUse card carries `editable_text`. A plain Allow with `edited_text` returns `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"…","updatedInput":{...original input,"command":"<rebuilt command>"}}}`. The rebuilt command changes only the top-level JSON `text`; when the text changes, no grant is minted for the original call before the same gate reclassifies against current rules and grants the edited call once. Quotes, shell substitutions, newlines, Unicode and large JSON numbers stay data. Local `assistant_environment` runtimes (e.g. Antigravity) support the same editing flow through `gateProxy` body rewriting, while Codex and other runtimes never receive this editing capability, and Deny notes continue through the ordinary `permissionDecision: "deny"` reason.
+- **Editable Lark send/reply text**: an eligible assistant Bash PreToolUse card carries `editable_text`. A plain Allow with `edited_text` returns `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"…","updatedInput":{...original input,"command":"<rebuilt command>"}}}`. The rebuilt command changes only the top-level JSON `text`; when the text changes, no grant is minted for the original call before the same gate reclassifies against current rules and grants the edited call once. Quotes, shell substitutions, newlines, Unicode and large JSON numbers stay data. Local `assistant_environment` runtimes (e.g. Antigravity) and the node's MCP command-gate tool (`assistantGateTool`) support the same editing flow through `gateProxy` body rewriting, while Codex and other Bash runtimes never receive this editing capability, and Deny notes continue through the ordinary `permissionDecision: "deny"` reason (or MCP tool error result).
 - **Terminal answer cleanup**: answering in the terminal while PermissionRequest still waits completes the turn but does not end that hook. PostToolUse then carries the original `tool_use_id`, the original input plus `answers`, and the result. Node carries PreToolUse's id into PermissionRequest, removes `answers` to match the original session / Agent / tool / input, and completes every overlapping waiter of that id. A completion that arrives first is kept for that id through the hook / reconnect lifetime; a late receipt for an older identical question cannot cancel a newer one. The hook attempt remembers this pairing across reconnects: a resumed PermissionRequest reuses its own id and never consumes the next question's pending id, even when the two requests overlap or identical PermissionRequests arrive out of order. If the Node that saw PreToolUse was replaced, an unambiguous recent transcript tool_use / tool_result restores the pairing; multiple possible calls hand that ambiguous generation to the terminal and withdraw its restored cards until each PostToolUse arrives, instead of borrowing an id or waiting for a completion that may never come. Standby replay applies the same PreToolUse / PermissionRequest / PostToolUse lifecycle at the spool timestamps, including events whose stale hook.event is dropped, so a terminal answer taken while the manager was away stays answered. A PostToolUse after a phone answer does not suppress the next question, whose id differs. Real Claude probe: the terminal showed the question during the PermissionRequest wait, accepted the hook's answer, then emitted PostToolUse with the same PreToolUse `tool_use_id`.
 - **Queued messages** (#6088, measured on 2.1.319 in an isolated session; the send-now hint measured again on 2.1.311 for #2467, on 2.1.321 for #4537 and on 2.1.326 for #9628): a message typed while Claude works waits in its queue (`queue-operation enqueue`) and goes into the running turn at the next tool boundary ("The user sent a new message while you were working"), so Persona's queue already steers at a safe point. Under the prompt Claude shows it with a send-now hint naming the key: 2.1.319 put "ctrl+x ctrl+s to send now" after the message on its line. That key, during a command, moves the command to the background (it keeps running and reports back as a background task) and delivers the message at once; while a reply is being written, the request is asked again with the message added. Esc instead interrupts the command ("The user doesn't want to proceed with this tool use"), then sends the queue. Persona's "Send now" presses the key the hint names (`sendNowOffer` in `server/internal/node/sendnow_hint.go`; `session.queue.send_now`, `docs/protocol/protocol.md`).
   Headless (`claude -p --input-format stream-json`, a Persona chat; measured on 2.1.322 for #4342): the transcript's `queue-operation enqueue` carries no content, so the queue can't be read from it. A user line with a `uuid` gets `command_lifecycle` lines on stdout with that `command_uuid` (`queued`, `started`, `cancelled`, `completed`; one absorbed mid-turn is `started`). The control request `cancel_async_message {message_uuid}` answers `{cancelled}` (false once it went in), and `interrupt {send_now: true}` answers `{send_now: "stopped", still_queued: [...]}` and starts the waiting messages at once (`server/internal/node/assistant_queue.go`).
@@ -1333,6 +1384,31 @@ After a turn, Claude Code may draw a dim (SGR 2) next-message suggestion in an e
 - Parser: `ClaudeInput(...).Suggestion` in `server/internal/screen`, multiline joined with spaces; fixture claude-2.1.312-suggestion-171.*.
 - Node (`node/suggestion.go`): on Claude working / blocked → idle / done, read visible screen at 0 / 2 / 5 / 10 seconds (2.1.312 suggestions usually appear within seconds). Stop once found, store `proto.Session.Suggestion`; stop if draft exists. Clear on working again or Persona send / key input. No extra high-frequency screen reads.
 - Short replies such as “ok” may lack suggestions; replies outlining next steps usually have one (tested “add all three to the README”).
+
+## Expired prompt cache (#18249)
+
+Claude Code's prompt cache lasts five minutes or an hour after the request that last read or wrote it. An Agent idle
+longer than that writes its whole context to the cache again with the next message: at the built-in catalog's prices
+a cache write is 1.25 times (five minutes) or twice (an hour) the input price, a cache hit a twentieth to a tenth of
+it, so a one-line follow-up into a large idle session costs many times a normal turn.
+
+- Node (`transcript.Meta.ContextAt` / `CacheTTL`, `node/contextwindow.go`): the latest main-thread reply's time and the
+  lifetime the latest reply that wrote to the cache reports in `message.usage.cache_creation` (any
+  `ephemeral_1h_input_tokens`: an hour; a split with none: five minutes; no split, as through some gateways:
+  `unreported`, taken as an hour). With a context of at least 100,000 tokens the session carries `prompt_cache`
+  (`docs/protocol/protocol.md`, `schema/wire/prompt-cache.schema.json`). Claude Code writes the hour only for
+  subscribers or with `ENABLE_PROMPT_CACHING_1H` (#13879); an API key or a gateway gets five minutes.
+- Clients (`web/src/views/chat/PromptCacheNotice.tsx`, `apple/Persona/Views/Chat/PromptCacheNote.swift`): in an Agent's
+  chat, never the assistant's conversations (their cache keepalive refreshes the main and lead conversations, #12786),
+  once `expires_at` has passed and the Agent is not working: one line over the composer that says how long it idled,
+  about how many tokens the next message rewrites and, when the catalog prices the model, about how much more it costs
+  (the rewrite at the lifetime's write price minus the same tokens read; an unreported lifetime at the cheaper
+  five-minute price). Nothing blocks sending. Continue in a new chat (`POST …/continue-in-new-chat`, no model call) is
+  the cheapest way on; Compact first sends `/compact`, which reads the whole context once too and pays off over a long
+  continuation; × hides the line on that device until a later reply's cache expires. `spec/fixtures/prompt-cache` pins
+  the expiry and the estimate for both clients. It replaces the context restart notice while it shows.
+- Later runtimes: a node that reads another agent's cache lifetime (Codex's `cached_input_tokens` and its own expiry)
+  fills the same `prompt_cache`; the clients need no change.
 
 ## Refusal fallback notices and unavailable models (#2203)
 

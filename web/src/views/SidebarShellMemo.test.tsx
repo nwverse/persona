@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // Exercise the real store and sidebar: a telemetry push must skip tree construction, while the fields the sidebar
 // draws and each memoized component's own subscriptions still reach the screen.
+import { openAgentMore } from "../test/agent-menu";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,13 +38,6 @@ vi.mock("./AgentMenus", async (load) => {
   return { ...real, MarkSeenDialog: (props: Parameters<typeof real.MarkSeenDialog>[0]) => {
     renders.set("seen", (renders.get("seen") ?? 0) + 1);
     return <real.MarkSeenDialog {...props} />;
-  } };
-});
-vi.mock("./NodePrompt", async (load) => {
-  const real = await load<typeof import("./NodePrompt")>();
-  return { ...real, NodePrompt: () => {
-    renders.set("node", (renders.get("node") ?? 0) + 1);
-    return <real.NodePrompt />;
   } };
 });
 vi.mock("../lib/usage-windows", async (load) => {
@@ -101,7 +95,7 @@ const clearCounts = () => {
   vi.mocked(buildTodoTree).mockClear();
   vi.mocked(buildTodoAgentGroups).mockClear();
 };
-const shellReads = () => ["sidebar.grouping_header", "sidebar.quick_filters", "sidebar.theme_system", "link", "seen", "node", "usage"].map((key) => [key, renders.get(key) ?? 0]);
+const shellReads = () => ["sidebar.grouping_header", "sidebar.quick_filters", "sidebar.theme_system", "link", "seen", "usage"].map((key) => [key, renders.get(key) ?? 0]);
 const row = () => host.querySelector<HTMLAnchorElement>('a[href="/s/laptop/build"]');
 const filterBar = () => host.querySelector('[role="radiogroup"][aria-label="' + t("sidebar.quick_filters") + '"]')!;
 
@@ -110,7 +104,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date(at));
   localStorage.clear();
   reset();
-  usage = [account(20)];
+  usage = [account(85)];
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal("fetch", vi.fn((url: string) => {
@@ -153,8 +147,8 @@ async function mount() {
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   await flush();
   expect(host.textContent).toContain("Build app");
-  // the strip reads what is left (#14690): 20% used is 80% remaining
-  expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("80");
+  // the attention-only strip reads what is left (#14690): 85% used is 15% remaining
+  expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("15");
   expect(buildTodoTree).toHaveBeenCalled();
   expect(buildTodoAgentGroups).toHaveBeenCalled();
   for (const [name, count] of shellReads()) {
@@ -216,6 +210,7 @@ describe("the sidebar shell across store pushes", () => {
     const openLink = async () => {
       act(() => row()!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
       await flush();
+      openAgentMore();
       const link = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((b) => b.textContent?.includes(t("agentmenus.link_to_todo")))!;
       expect(link).toBeTruthy();
       await act(async () => {
@@ -299,11 +294,11 @@ describe("the sidebar shell across store pushes", () => {
 
   it("keeps the usage meter's own refresh live behind its memo boundary", async () => {
     await mount();
-    usage = [account(65)];
+    usage = [account(90)];
     act(() => document.dispatchEvent(new Event("visibilitychange")));
     await flush();
     expect(renders.get("usage")).toBeGreaterThan(0);
-    expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("35"); // 65% used, 35% left
+    expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("10"); // 90% used, 10% left
     expect(buildTodoTree).not.toHaveBeenCalled();
   });
 });

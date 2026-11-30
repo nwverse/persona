@@ -788,6 +788,28 @@ nonisolated enum Theme {
         static let monthLines = 3
         /// Where a new to-do's time snaps to when the empty axis is tapped, in minutes.
         static let snapMinutes = 30
+        /// A to-do's row on the axis (#18857): half an hour high, as the system Calendar draws a reminder, so two half an
+        /// hour apart sit one above the other; those whose rows would overlap fold into one. Hit as a finger's row
+        /// (`tapTargetOutset`), not drawn as one.
+        static let rowMinutes: Double = 30
+        /// The All Day row of a day: its entries in this many columns, at most `allDayRows` rows before "N more".
+        static let allDayColumns = 2
+        static let allDayRows = 2
+        /// The moment's line across a week's other days: faint, the full line on today's.
+        static let nowElsewhere: Double = 0.3
+        /// How far a finger moves sideways before the pages follow it (an up-and-down move is the axis's scroll).
+        static let pageSlop = Space.xl
+        /// The strip at the screen's leading edge where a swipe is the system's Back, never a page turn (#18857).
+        static let backEdge = Space.xl
+        /// Today's mark (a red disc, as the moment's line) and the picked day's (a disc in the text's color).
+        static var today: Color { Theme.danger }
+        static let picked = Color.primary
+        /// A to-do's line narrower than this keeps its room for the title: no "Overdue" or state at its end (the red tick
+        /// still says overdue; VoiceOver reads it all).
+        static let trailingRoom: CGFloat = 200
+        /// A day of the year view's small months, and the dot under one with an open to-do.
+        static let yearDay: CGFloat = 16
+        static let yearDot: CGFloat = 3
         /// The calendar's ground under the page's controls: white on the grouped gray in the glass styles, as the list's
         /// rows are; the style's card otherwise.
         static var ground: Color { StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card }
@@ -840,13 +862,15 @@ nonisolated enum Theme {
         /// Opening and closing things (a work card, a menu, a section): a state change, 0.25 s (it was the system's
         /// default snappy, 0.5 s, which trailed behind the finger).
         static let standard = state
-        /// Task-draft dismissal uses the same six-second Undo window as the web.
-        static let draftUndo: Duration = .seconds(6)
+        /// The least a toast with a button (Undo) stays, on every client (HIG-005, #18014): long enough to read it and
+        /// reach the button. `ToastCapsule.shown` never gives such a toast less, and holds it while VoiceOver is on it.
+        static let undoToast: Duration = .seconds(8)
+        /// Task-draft dismissal uses the same Undo window as the web: the shared one (`undoToast`).
+        static let draftUndo: Duration = undoToast
         /// A to-do ticked, put in Someday or deleted from the list (#10465): its "Done · Undo" toast stays this long, and
         /// the write waits as long on the device before it goes, so Undo sends nothing (`TodoOutbox`).
-        static let todoUndo: Duration = .seconds(4)
-        /// `todoUndo` while VoiceOver or Switch Control runs: the toast's Undo is out of their reach, so the rows offer it
-        /// and the write waits this long (HIG-005).
+        static let todoUndo: Duration = undoToast
+        /// Gives VoiceOver and Switch Control extra time to reach Undo in a to-do row while its write waits (HIG-005).
         static let todoUndoAssistive: Duration = .seconds(20)
         /// How long an alert that follows another waits before asking: UIKit drops a presentation made while another is
         /// still going away, and SwiftUI took up to about 0.8 s to close one answered elsewhere (queued "already exists"

@@ -3,6 +3,7 @@ import CoreLocation
 import EventKit
 import Foundation
 import HealthKit
+import os
 import Photos
 import UserNotifications
 
@@ -36,6 +37,8 @@ enum ContactsAccess {
         case .notDetermined:
             throw ToolFailure(.denied, "通讯录尚未授权 / Contacts access has not been requested yet") // i18n-ignore
         case .notNeeded: return
+        case .unavailable:
+            throw ToolFailure(.unavailable, "此设备不支持通讯录 / Contacts is not available on this device") // i18n-ignore
         }
     }
 }
@@ -82,6 +85,7 @@ enum CalendarAccess {
         case .denied: throw ToolFailure(.denied, "日历 / Calendar") // i18n-ignore
         case .notDetermined: throw ToolFailure(.denied, "日历尚未授权 / Calendar access has not been requested yet") // i18n-ignore
         case .notNeeded: return
+        case .unavailable: throw ToolFailure(.unavailable, "此设备不支持日历 / Calendar is not available on this device") // i18n-ignore
         }
     }
 
@@ -91,6 +95,7 @@ enum CalendarAccess {
         case .denied: throw ToolFailure(.denied, "提醒事项 / Reminders") // i18n-ignore
         case .notDetermined: throw ToolFailure(.denied, "提醒事项尚未授权 / Reminders access has not been requested yet") // i18n-ignore
         case .notNeeded: return
+        case .unavailable: throw ToolFailure(.unavailable, "此设备不支持提醒事项 / Reminders is not available on this device") // i18n-ignore
         }
     }
 
@@ -171,19 +176,93 @@ final class LocationAuthorizationWaiter: NSObject, CLLocationManagerDelegate {
 enum HealthAccess {
     private static let askedKey = "phoneAuth.health.asked"
     private static let store = HKHealthStore()
+    private static let recoveryLock = OSAllocatedUnfairLock(initialState: false)
+    private static var recoveryTask: Task<Void, Never>?
 
+    /// Synchronous cached check: reads only the local UserDefaults flag so `@MainActor` callers (app launch,
+    /// `PhoneToolRegistry`, Settings) never block on a synchronous `HKHealthStore.authorizationStatus(for:)` XPC
+    /// if `healthd` stalls (notably on iOS 27.2 Simulator). When the flag is absent, recovery runs once off the main
+    /// actor via `startLostFlagRecoveryIfNeeded()`.
     static func cachedStatus() -> PhoneAuthStatus {
-        guard HKHealthStore.isHealthDataAvailable() else { return .notNeeded }
-        return UserDefaults.standard.bool(forKey: askedKey) ? .granted : .notDetermined
+        guard healthDataAvailable() else { return .unavailable }
+        if UserDefaults.standard.bool(forKey: askedKey) { return .granted }
+        startLostFlagRecoveryIfNeeded()
+        return .notDetermined
+    }
+
+    /// Test hook replacing `HKHealthStore.isHealthDataAvailable()`. Nil reads HealthKit directly.
+    nonisolated(unsafe) static var isHealthDataAvailable: (@Sendable () -> Bool)? = nil
+
+    /// Test hook replacing the off-main-actor HealthKit write-status check used by `recoverLostFlag()`.
+    /// When nil, `recoverLostFlag()` queries `HKHealthStore.authorizationStatus(for:)` on a utility queue.
+    nonisolated(unsafe) static var askedByHealthKit: (@Sendable () -> Bool)? = nil
+
+    private static func healthDataAvailable() -> Bool {
+        isHealthDataAvailable?() ?? HKHealthStore.isHealthDataAvailable()
+    }
+
+    /// Kicks off one background check per process to restore `askedKey` if a reinstall/restore cleared UserDefaults
+    /// while HealthKit still remembers Persona's write authorization prompts.
+    static func startLostFlagRecoveryIfNeeded() {
+        guard healthDataAvailable(),
+              !UserDefaults.standard.bool(forKey: askedKey)
+        else { return }
+        let shouldStart = recoveryLock.withLock { started in
+            if started { return false }
+            started = true
+            return true
+        }
+        guard shouldStart else { return }
+        recoveryTask = Task {
+            defer { recoveryTask = nil }
+            guard await recoverLostFlag() else { return }
+            NotificationCenter.default.post(name: .phoneAccessAnswered, object: nil)
+            await HealthTool.refreshSnapshot()
+        }
+    }
+
+    /// Runs the HealthKit write-status check off `@MainActor` via GCD (`DispatchQueue.global(qos: .utility)`) so
+    /// even a permanently stalled `healthd` XPC cannot pin the main thread or Swift Concurrency's worker pool.
+    @discardableResult
+    static func recoverLostFlag() async -> Bool {
+        guard healthDataAvailable(),
+              !UserDefaults.standard.bool(forKey: askedKey)
+        else { return false }
+        let probe = askedByHealthKit
+        let writeTypes = HealthTool.writeTypes
+        let asked = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                if let probe {
+                    continuation.resume(returning: probe())
+                } else {
+                    let healthStore = HKHealthStore()
+                    continuation.resume(
+                        returning: writeTypes.contains { healthStore.authorizationStatus(for: $0) != .notDetermined }
+                    )
+                }
+            }
+        }
+        guard !Task.isCancelled, asked else { return false }
+        UserDefaults.standard.set(true, forKey: askedKey)
+        return true
+    }
+
+    /// Clears the in-process recovery latch for unit tests (`HealthAccessTests`).
+    static func resetRecoveryForTesting() {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryLock.withLock { $0 = false }
     }
 
     static func request() async -> PhoneAuthStatus {
-        guard HKHealthStore.isHealthDataAvailable() else { return .notNeeded }
+        guard healthDataAvailable() else { return .unavailable }
         let read = HealthTool.readTypes
         do {
             // The AI write tool only: intake sync requests its own two write types when explicitly enabled.
             _ = try await store.requestAuthorization(toShare: HealthTool.writeTypes, read: read)
             UserDefaults.standard.set(true, forKey: askedKey)
+            recoveryTask?.cancel()
+            recoveryTask = nil
         } catch {
             // Leave the flag alone so the settings screen can offer to try again.
         }
@@ -191,7 +270,7 @@ enum HealthAccess {
     }
 
     static func requireAccess() throws {
-        guard HKHealthStore.isHealthDataAvailable() else {
+        guard healthDataAvailable() else {
             throw ToolFailure(.unavailable, "此设备不支持健康数据 / Health data is not available on this device") // i18n-ignore
         }
         guard cachedStatus() != .notDetermined else {
@@ -224,6 +303,7 @@ enum PhotosAccess {
         case .denied: throw ToolFailure(.denied, "照片 / Photos") // i18n-ignore
         case .notDetermined: throw ToolFailure(.denied, "照片尚未授权 / Photos access has not been requested yet") // i18n-ignore
         case .notNeeded: return
+        case .unavailable: throw ToolFailure(.unavailable, "此设备不支持照片 / Photos is not available on this device") // i18n-ignore
         }
     }
 }

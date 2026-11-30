@@ -1,9 +1,8 @@
-// "herdr is not running on <computer>" with "Start", at the top of the Agents list (#1916, lib/herdr-notice.ts): one row per online
-// machine on classic herdr whose server does not answer. Asked while the page is visible; a failed start says why in
-// words, and the hub's own text with its request id is behind "Copy details" (right click / the copy button), not in the row.
+// Recovery rows for the agent service and the agent app on an online computer. Persona can restart only the service.
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { HERDR_POLL_MS, HerdrWatch, herdrWatched, type HerdrFailure } from "../../lib/herdr-notice";
+import { orcaStopped } from "../../lib/engines";
 import { useStore } from "../../lib/store";
 import type { Machine } from "../../lib/types";
 import { contextMenuProps } from "../../ui/context-menu";
@@ -14,7 +13,7 @@ import { t } from "../../i18n";
 
 /** The machines the rows can be about, as a key: their ids and engines, not each heartbeat of theirs. */
 function watchKey(machines: Machine[]): string {
-  return machines.filter(herdrWatched).map((m) => `${m.id} ${m.engine ?? ""}`).sort().join("|");
+  return machines.filter(herdrWatched).map((m) => `${m.id} ${m.engine ?? ""} ${(m.engine_hosts ?? []).join(",")}`).sort().join("|");
 }
 
 export function HerdrNotices({ watch: given }: { watch?: HerdrWatch } = {}) {
@@ -44,12 +43,32 @@ export function HerdrNotices({ watch: given }: { watch?: HerdrWatch } = {}) {
 
   // Polling depends on ids and engines; labels must follow a rename even when that polling set stays the same.
   const rows = machines.filter((m) => herdrWatched(m) && snap.stopped.has(m.id));
-  if (!rows.length) return null;
+  const orca = machines.filter(orcaStopped);
+  if (!rows.length && !orca.length) return null;
   return (
     <div className="mt-1.5 flex flex-col gap-0.5">
       {rows.map((m) => (
         <HerdrNoticeRow key={m.id} machine={m} starting={snap.starting.has(m.id)} failure={snap.failures.get(m.id)} onStart={() => void watch.start(m.id)} />
       ))}
+      {orca.map((m) => (
+        <OrcaNoticeRow key={`app-${m.id}`} machine={m} />
+      ))}
+    </div>
+  );
+}
+
+/** The herdr row's layout, without its button: Orca is opened on the computer, not from here. */
+function OrcaNoticeRow({ machine }: { machine: Machine }) {
+  const name = machine.name || machine.id;
+  return (
+    <div data-testid="orca-notice" className="relative z-10 flex items-start gap-2 rounded-[7px] px-2 py-1.5 [@media(pointer:coarse)]:min-h-11">
+      <span className="mt-[3px] flex size-3.5 shrink-0 items-center justify-center text-orange">
+        <Icon name="warning" size={13} stroke={2.2} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="text-meta leading-[1.45] text-ink-2">{t("herdr-notice.orca_not_running", { machine: name })}</div>
+        <div className="mt-0.5 text-label leading-[1.45] text-ink-3">{t("herdr-notice.orca_hint")}</div>
+      </div>
     </div>
   );
 }
@@ -63,11 +82,11 @@ function HerdrNoticeRow({ machine, starting, failure, onStart }: { machine: Mach
         {starting ? <Spinner size={11} /> : <Icon name="warning" size={13} stroke={2.2} />}
       </span>
       <div className="min-w-0 flex-1" aria-live="polite">
-        <div className="text-[13px] leading-[1.45] text-ink-2">{starting ? t("herdr-notice.starting", { machine: name }) : t("herdr-notice.not_running", { machine: name })}</div>
+        <div className="text-meta leading-[1.45] text-ink-2">{starting ? t("herdr-notice.starting", { machine: name }) : t("herdr-notice.not_running", { machine: name })}</div>
         {!starting && failure && (
           <div className="mt-0.5 flex items-start gap-1">
-            <span data-testid="herdr-notice-failure" tabIndex={0} {...contextMenuProps((at) => setMenu(at))} className="line-clamp-3 min-w-0 flex-1 text-[12px] leading-[1.45] text-red">
-              {t("herdr-notice.failed", { reason: failure.text })}
+            <span data-testid="herdr-notice-failure" tabIndex={0} {...contextMenuProps((at) => setMenu(at))} className="line-clamp-3 min-w-0 flex-1 text-label leading-[1.45] text-red">
+              {failure.text}
             </span>
             <button type="button" aria-label={t("herdr-notice.copy_detail")} title={t("herdr-notice.copy_detail")} onClick={() => void copyText(failure.detail)} className="touch-hit -mt-0.5 shrink-0 rounded-control p-1 text-ink-3 hover:bg-hover hover:text-ink-2">
               <Icon name="copy" size={12} stroke={2} />
@@ -82,7 +101,7 @@ function HerdrNoticeRow({ machine, starting, failure, onStart }: { machine: Mach
         disabled={starting}
         aria-hidden={starting || undefined}
         tabIndex={starting ? -1 : undefined}
-        className={`touch-hit shrink-0 whitespace-nowrap rounded-control px-2 py-0.5 text-[12px] font-medium text-accent-ink hover:bg-hover ${starting ? "invisible" : ""}`}
+        className={`touch-hit shrink-0 whitespace-nowrap rounded-control px-2 py-0.5 text-label font-medium text-accent-ink hover:bg-hover ${starting ? "invisible" : ""}`}
       >
         {t("herdr-notice.start")}
       </button>

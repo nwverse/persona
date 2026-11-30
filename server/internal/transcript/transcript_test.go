@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -668,6 +669,33 @@ func TestQueueOperations(t *testing.T) {
 	}
 }
 
+func TestQueueOperationPopOne(t *testing.T) {
+	var m Meta
+	for i, l := range []string{
+		`{"type":"queue-operation","operation":"enqueue","content":"first"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"second"}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"third"}`,
+		`{"type":"queue-operation","operation":"popOne","content":"second"}`,
+	} {
+		ParseLine(i+1, []byte(l), &m)
+	}
+	if len(m.Queue) != 2 || m.Queue[0] != "first" || m.Queue[1] != "third" {
+		t.Fatalf("queue after matching popOne = %v", m.Queue)
+	}
+	ParseLine(5, []byte(`{"type":"queue-operation","operation":"popOne"}`), &m)
+	if len(m.Queue) != 1 || m.Queue[0] != "third" {
+		t.Fatalf("queue after empty-content popOne = %v", m.Queue)
+	}
+	ParseLine(6, []byte(`{"type":"queue-operation","operation":"popOne","content":"third"}`), &m)
+	if len(m.Queue) != 0 {
+		t.Fatalf("queue after last popOne = %v", m.Queue)
+	}
+	ParseLine(7, []byte(`{"type":"queue-operation","operation":"popOne","content":"missing"}`), &m)
+	if len(m.Queue) != 0 {
+		t.Fatalf("queue after popOne on empty queue = %v", m.Queue)
+	}
+}
+
 func TestDeveloperInfoAndQueueTags(t *testing.T) {
 	var m Meta
 	lines := []string{
@@ -762,19 +790,19 @@ func TestBackgroundTaskOutcomeRetention(t *testing.T) {
 
 	// Reusing an id clears its old outcome instead of showing it for the new run.
 	meta.pend("tu2", proto.BackgroundTask{Kind: "shell", Command: "make test again", StartedAt: end.Add(time.Second)})
-	meta.backgroundStarted("tu2", "Command running in background with ID: shell. Output is being written to: /tmp/new.out", false, end.Add(time.Second))
+	meta.backgroundStarted("tu2", "Command running in background with ID: shell. Output is being written to: /tmp/new.out", false, end.Add(time.Second), nil)
 	if len(meta.BackgroundEnded) != 0 || len(meta.Background) != 1 || meta.Background[0].Command != "make test again" {
 		t.Fatalf("id reuse: running %+v ended %+v", meta.Background, meta.BackgroundEnded)
 	}
 
 	// A denied stop leaves the command running. Only a successful result records the stop.
 	meta.trackBackground("stop", "TaskStop", json.RawMessage(`{"task_id":"shell"}`), end.Add(2*time.Second))
-	meta.backgroundStarted("stop", "Permission denied", true, end.Add(2*time.Second))
+	meta.backgroundStarted("stop", "Permission denied", true, end.Add(2*time.Second), nil)
 	if len(meta.Background) != 1 || len(meta.BackgroundEnded) != 0 {
 		t.Fatalf("denied stop: running %+v ended %+v", meta.Background, meta.BackgroundEnded)
 	}
 	meta.trackBackground("stop2", "TaskStop", json.RawMessage(`{"task_id":"shell"}`), end.Add(3*time.Second))
-	meta.backgroundStarted("stop2", "Stopped background task shell", false, end.Add(3*time.Second))
+	meta.backgroundStarted("stop2", "Stopped background task shell", false, end.Add(3*time.Second), nil)
 	if len(meta.Background) != 0 || len(meta.BackgroundEnded) != 1 {
 		t.Fatalf("stop: running %+v ended %+v", meta.Background, meta.BackgroundEnded)
 	}
@@ -1335,5 +1363,38 @@ func TestQueuedSystemNoticeIsNotAUserMessage(t *testing.T) {
 	parse(queue("popAll", "A"))
 	if len(m.Queue) != 0 {
 		t.Fatalf("queue = %q, want it empty", m.Queue)
+	}
+}
+
+func TestSnapshotStripPreservesQuotedLiteralContextTags(t *testing.T) {
+	legacy := compat.ContextNames()[0]
+	snapshot := "<persona-context>\n- 现在：2026-11-27 12:29\n</persona-context>\n\n"
+	cases := []struct {
+		name  string
+		quote string
+	}{
+		{"unclosed legacy tag in legacy quote", "<" + legacy + ` kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 <" + legacy + "> 标签\n</" + legacy + ">\n\n修"},
+		{"unclosed canonical tag in canonical quote", `<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 <persona-context> 标签\n</persona-context>\n\n修"},
+		{"paired tags in quote", `<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n前 <persona-context>中</persona-context> 后\n</persona-context>\n\n修"},
+		{"mixed prefixes in quote", "<" + legacy + ` kind="quote" title="Persona" url="" msg="m1">` + "\n前 <persona-context> 和 </persona-context> 后\n</" + legacy + ">\n\n修"},
+		{"escaped tags in quote", `<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n前 &lt;persona-context> 和 &lt;/persona-context> 后\n</persona-context>\n\n修"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := snapshot + tc.quote
+			quoted, err := json.Marshal(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			it := only(t, ParseLine(1, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":`+string(quoted)+`}}`), &Meta{}))
+			if it.Text != tc.quote {
+				t.Fatalf("claude text = %q, want %q", it.Text, tc.quote)
+			}
+			codex := `{"timestamp":"2026-11-27T04:29:00Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":` + string(quoted) + `}]}}}`
+			cit := only(t, ParseLine(1, []byte(codex), &Meta{Codex: true}))
+			if cit.Text != tc.quote {
+				t.Fatalf("codex text = %q, want %q", cit.Text, tc.quote)
+			}
+		})
 	}
 }

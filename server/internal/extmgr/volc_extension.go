@@ -197,52 +197,40 @@ func (h *Manager) volcMeetings(ctx context.Context) (on, known bool) {
 	return res.Extension == volcRef(h.modules()), true
 }
 
-// volcConfigWrite takes the switch out of the settings about to be saved and, when it differs from the assistant's
-// choice, makes the choice: on, meetings transcribe with the extension and new meetings on the hub; off, the choice
-// goes back to the built-in one and new meetings to the phone. The settings come back without it, and whether
-// anything else in them changed.
-func (h *Manager) volcConfigWrite(ctx context.Context, p *extension.Extension, raw json.RawMessage) (json.RawMessage, bool, error) {
+// volcConfigDraft separates the Assistant-owned meetings switch from the extension's configuration.
+func volcConfigDraft(raw json.RawMessage) (json.RawMessage, *bool) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return raw, true, nil // the schema check says what is wrong with it
+		return raw, nil // the schema check says what is wrong with it
 	}
 	sw, has := fields[volcMeetingsField]
-	delete(fields, volcMeetingsField)
-	rest, _ := json.Marshal(fields)
-	saved := map[string]json.RawMessage{}
-	_ = json.Unmarshal(h.extensions.reg.SavedConfig(p), &saved)
-	delete(saved, volcMeetingsField)
-	changed := !sameSettings(fields, saved)
 	if !has {
-		return rest, changed, nil
+		return raw, nil
 	}
 	var want bool
 	if err := json.Unmarshal(sw, &want); err != nil {
-		return raw, true, nil // not a boolean: the schema check refuses it
+		return raw, nil // not a boolean: the schema check refuses it
 	}
-	if on, known := h.volcMeetings(ctx); known && on == want {
-		return rest, changed, nil
-	}
-	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.MeetingTranscriptionChoiceMethod,
-		assistantwire.MeetingTranscriptionChoose{Set: true, Use: want, Extension: volcRef(h.modules())})
-	if err != nil {
-		return nil, false, err
-	}
-	h.logf("plugin %s: meetings transcribe with it: %v (meeting transcription %q, new meetings %s)", p.Record.ID, want, res.Extension, res.Default)
-	return rest, changed, nil
+	delete(fields, volcMeetingsField)
+	rest, _ := json.Marshal(fields)
+	return rest, &want
 }
 
-// sameSettings says whether two settings objects hold the same values.
-func sameSettings(a, b map[string]json.RawMessage) bool {
-	if len(a) != len(b) {
-		return false
+// setVolcMeetings saves the Assistant-owned choice separately from the extension settings.
+func (h *Manager) setVolcMeetings(ctx context.Context, p *extension.Extension, want *bool) error {
+	if want == nil {
+		return nil
 	}
-	for k, v := range a {
-		if !sameValue(v, b[k]) {
-			return false
-		}
+	if on, known := h.volcMeetings(ctx); known && on == *want {
+		return nil
 	}
-	return true
+	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.MeetingTranscriptionChoiceMethod,
+		assistantwire.MeetingTranscriptionChoose{Set: true, Use: *want, Extension: volcRef(h.modules())})
+	if err != nil {
+		return err
+	}
+	h.logf("plugin %s: meetings transcribe with it: %v (meeting transcription %q, new meetings %s)", p.Record.ID, *want, res.Extension, res.Default)
+	return nil
 }
 
 // volcDetail shows the switch as the assistant's choice is.

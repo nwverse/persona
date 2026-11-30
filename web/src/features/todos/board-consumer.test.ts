@@ -1,11 +1,12 @@
+import { conversationID, todoID } from "../../lib/ids-wire";
 import { describe, expect, it } from "vitest";
 import {
   boardSectionMap,
   boardSectionToTriageSection,
   consumeBoardDirectionGroups,
-  consumeBoardSidebarTree,
   consumeBoardStatusGroups,
 } from "./board-consumer";
+import { consumeBoardSidebarTree } from "./board-sidebar-tree";
 import type { Todo, TodoBoardProjection } from "../../lib/todos";
 import type { Machine, Session } from "../../lib/types";
 
@@ -36,12 +37,97 @@ const machines: Machine[] = [{ id: "m1", name: "Mac", online: true }];
 describe("board-consumer", () => {
   it("maps server status group keys to web triage sections", () => {
     expect(boardSectionToTriageSection("needs_you")).toBe("waiting");
+    expect(boardSectionToTriageSection("can_wait")).toBe("can_wait");
     expect(boardSectionToTriageSection("in_progress")).toBe("working");
     expect(boardSectionToTriageSection("pending_review")).toBe("just_done");
     expect(boardSectionToTriageSection("waiting")).toBe("parked");
+    expect(boardSectionToTriageSection("todo")).toBe("todo");
     expect(boardSectionToTriageSection("someday")).toBe("shelved");
     expect(boardSectionToTriageSection("done")).toBe("done");
+    expect(boardSectionToTriageSection("cancelled")).toBe("cancelled");
     expect(boardSectionToTriageSection("custom_future")).toBe("other");
+  });
+
+  it("keeps current and older closed outcomes separate, including a folded cancellation", () => {
+    const cancelled = { done_at: iso(1), cancelled_at: iso(1) };
+    const todos = [
+      makeTodo("todo", "Ordinary to-do"),
+      makeTodo("later", "Deferred decision"),
+      makeTodo("done", "Finished"),
+      makeTodo("cancelled", "Cancelled", cancelled),
+      makeTodo("folded-cancelled", "Folded cancelled", { ...cancelled, part_of: "todo" }),
+    ];
+    const olderClosed = [
+      makeTodo("old-done", "Older done", { done_at: iso(24) }),
+      makeTodo("old-cancelled", "Older cancelled", { done_at: iso(24), done_by: "cancelled" }),
+      todos[3],
+    ];
+    const board: TodoBoardProjection = {
+      status_groups: [
+        { key: "can_wait", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("later") }] },
+        { key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("todo"), folded_child_ids: [todoID("folded-cancelled")] }] },
+        { key: "done", total_count: 2, visible_count: 2, entries: [{ todo_id: todoID("done") }, { todo_id: todoID("old-done") }] },
+        { key: "cancelled", total_count: 3, visible_count: 2, entries: [{ todo_id: todoID("cancelled") }, { todo_id: todoID("old-cancelled") }] },
+      ],
+      direction_groups: [],
+      sidebar_tree: [],
+      counts: { needs_you: 0, can_wait: 1, in_progress: 0, pending_review: 0, waiting: 0, todo: 1, someday: 0, done: 2, cancelled: 2, open_total: 2 },
+    };
+    const result = consumeBoardStatusGroups(todos, board, undefined, olderClosed);
+    const ids = (section: ReturnType<typeof boardSectionToTriageSection>) => result.goalFold.triaged.sections[section].map(({ key }) => key);
+    expect(result.sectionOrder.slice(0, 4)).toEqual(["can_wait", "todo", "done", "cancelled"]);
+    expect(ids("done")).toEqual(["done", "old-done"]);
+    expect(ids("cancelled")).toEqual(["cancelled", "old-cancelled"]);
+    expect(ids("waiting")).toEqual([]);
+    expect(result.sectionCounts.cancelled).toBe(2);
+    expect(result.goalFold.goals.get("todo")?.children[0].section).toBe("cancelled");
+  });
+
+  it("uses full goal progress in both consumers and recomputes only filtered progress", () => {
+    const summary = { done: 60, total: 61, open: 1, needs_you: 0, working: 1 };
+    const goal = makeTodo("goal", "Goal");
+    const child = makeTodo("child", "Visible child", { part_of: goal.id });
+    const entry = { todo_id: todoID(goal.id), folded_child_ids: [todoID(child.id)], folded_count: 61, child_summary: summary };
+    const board: TodoBoardProjection = {
+      status_groups: [{ key: "in_progress", total_count: 2, visible_count: 1, entries: [entry] }],
+      direction_groups: [],
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 1 },
+      sidebar_tree: [{
+        todo_id: todoID(goal.id), item_type: "task", section: "in_progress", child_ids: [todoID(child.id)],
+        folded_count: 61, active_count: 1, needs_you_count: 0, child_summary: summary,
+      }],
+    };
+    const todos = [goal, child];
+    expect(consumeBoardStatusGroups(todos, board).goalFold.goals.get(goal.id)).toMatchObject({ done: 60, total: 61 });
+    expect(consumeBoardStatusGroups(todos, board, () => true).goalFold.goals.get(goal.id)).toMatchObject({ done: 0, total: 1 });
+    const session = makeSession("worker", "working", { todo: { id: child.id, title: child.title } });
+    expect(consumeBoardSidebarTree([session], machines, todos, board).todos[0].goalProgress).toEqual({ done: 60, total: 61 });
+  });
+
+  it("keeps projected children separate when the server leaves them unfolded", () => {
+    const summary = { done: 60, total: 61, open: 1, needs_you: 0, working: 1 };
+    const parent = makeTodo("parent", "Goal", { child_summary: summary });
+    const child = makeTodo("child", "Subtask", { part_of: parent.id });
+    const board: TodoBoardProjection = {
+      status_groups: [{
+        key: "in_progress", total_count: 2, visible_count: 2,
+        entries: [{ todo_id: todoID(parent.id), child_summary: summary }, { todo_id: todoID(child.id) }],
+      }],
+      direction_groups: [],
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 2 },
+      sidebar_tree: [parent, child].map((todo) => ({
+        todo_id: todoID(todo.id), item_type: "task", section: "in_progress", folded_count: 0,
+        active_count: 1, needs_you_count: 0, child_summary: todo.child_summary,
+      })),
+    };
+    const todos = [parent, child];
+    const { goalFold } = consumeBoardStatusGroups(todos, board);
+    expect(goalFold.triaged.sections.working.map((row) => row.key)).toEqual([parent.id, child.id]);
+    const sessions = todos.map((todo) => makeSession(todo.id, "working", { todo: { id: todo.id, title: todo.title } }));
+    const tree = consumeBoardSidebarTree(sessions, machines, todos, board);
+    expect(tree.todos.map((node) => node.todoId)).toEqual([parent.id, child.id]);
+    expect(goalFold.goals.size).toBe(0);
+    expect(tree.todos[0].goalProgress).toBeUndefined();
   });
 
   it("strictly preserves server status_groups order, entry order, folding, surfacing, and counts without re-triaging", () => {
@@ -64,9 +150,9 @@ describe("board-consumer", () => {
           total_count: 3,
           visible_count: 3,
           entries: [
-            { todo_id: "item_b" },
-            { todo_id: "child_blocked" },
-            { todo_id: "item_a" },
+            { todo_id: todoID("item_b") },
+            { todo_id: todoID("child_blocked") },
+            { todo_id: todoID("item_a") },
           ],
         },
         {
@@ -75,9 +161,9 @@ describe("board-consumer", () => {
           visible_count: 1,
           entries: [
             {
-              todo_id: "goal_1",
-              folded_child_ids: ["child_ok", "child_done"],
-              surfaced_child_ids: ["child_blocked"],
+              todo_id: todoID("goal_1"),
+              folded_child_ids: [todoID("child_ok"), todoID("child_done")],
+              surfaced_child_ids: [todoID("child_blocked")],
               folded_count: 2,
             },
           ],
@@ -86,12 +172,12 @@ describe("board-consumer", () => {
           key: "pending_review",
           total_count: 1,
           visible_count: 1,
-          entries: [{ todo_id: "review_1" }],
+          entries: [{ todo_id: todoID("review_1") }],
         },
       ],
       direction_groups: [],
       sidebar_tree: [],
-      counts: {
+      counts: { can_wait: 0, todo: 0, cancelled: 0,
         needs_you: 7, // Deliberately distinct from entries.length to verify header count reads board.counts directly
         in_progress: 2,
         pending_review: 1,
@@ -129,7 +215,6 @@ describe("board-consumer", () => {
     // Server counts preserved
     expect(res.sectionCounts.waiting).toBe(3);
     expect(res.sectionCounts.working).toBe(1);
-    expect(res.needsYouCount).toBe(7);
     expect(res.goalFold.triaged.open).toBe(10);
 
     // boardSectionMap maps both top-level entries and folded children
@@ -147,11 +232,11 @@ describe("board-consumer", () => {
         key: "done",
         total_count: 55,
         visible_count: 55,
-        entries: [{ todo_id: "recent" }, ...Array.from({ length: 54 }, (_, i) => ({ todo_id: `older-${i}` }))],
+        entries: [{ todo_id: todoID("recent") }, ...Array.from({ length: 54 }, (_, i) => ({ todo_id: todoID(`older-${i}`) }))],
       }],
       direction_groups: [],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, someday: 0, done: 55, open_total: 0 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, someday: 0, done: 55, open_total: 0 },
     };
 
     const res = consumeBoardStatusGroups([recent], board);
@@ -172,14 +257,14 @@ describe("board-consumer", () => {
           total_count: 3,
           visible_count: 2,
           entries: [
-            { todo_id: "goal_1", folded_child_ids: ["child_match"], folded_count: 1 },
-            { todo_id: "other_1" },
+            { todo_id: todoID("goal_1"), folded_child_ids: [todoID("child_match")], folded_count: 1 },
+            { todo_id: todoID("other_1") },
           ],
         },
       ],
       direction_groups: [],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 3 },
     };
 
     const filtered = consumeBoardStatusGroups(todos, board, (td) => td.title.includes("keyword"));
@@ -196,25 +281,25 @@ describe("board-consumer", () => {
     ];
     const board: TodoBoardProjection = {
       status_groups: [
-        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: "t2" }] },
-        { key: "in_progress", total_count: 2, visible_count: 2, entries: [{ todo_id: "t1" }, { todo_id: "t3" }] },
-        { key: "done", total_count: 1, visible_count: 1, entries: [{ todo_id: "t4" }] },
+        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t2") }] },
+        { key: "in_progress", total_count: 2, visible_count: 2, entries: [{ todo_id: todoID("t1") }, { todo_id: todoID("t3") }] },
+        { key: "done", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t4") }] },
       ],
       direction_groups: [
         {
-          direction_id: "dir-b",
+          direction_id: conversationID("dir-b"),
           label: "Growth",
           counts: { needs_you: 1, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 3 },
-          todo_ids: ["t2", "t1", "t4"],
+          todo_ids: [todoID("t2"), todoID("t1"), todoID("t4")],
         },
         {
-          direction_id: "",
+          direction_id: conversationID(""),
           counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 1 },
-          todo_ids: ["t3"],
+          todo_ids: [todoID("t3")],
         },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 1, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 1, open_total: 3 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 1, open_total: 3 },
     };
 
     const sections = consumeBoardDirectionGroups({
@@ -267,7 +352,7 @@ describe("board-consumer", () => {
       makeSession("s_alpha", "working"),
       makeSession("s_child", "working"),
       makeSession("s_urgent", "needs_you"),
-      makeSession("s_solo", "working"),
+      makeSession("s_solo", "needs_you"),
       makeSession("s_loose", "idle"),
     ];
 
@@ -277,7 +362,7 @@ describe("board-consumer", () => {
       direction_groups: [],
       sidebar_tree: [
         {
-          todo_id: "child_urgent",
+          todo_id: todoID("child_urgent"),
           section: "needs_you",
           item_type: "task",
           folded_count: 0,
@@ -285,7 +370,7 @@ describe("board-consumer", () => {
           active_count: 0,
         },
         {
-          todo_id: "solo_z",
+          todo_id: todoID("solo_z"),
           section: "in_progress",
           item_type: "task",
           folded_count: 0,
@@ -293,17 +378,17 @@ describe("board-consumer", () => {
           active_count: 1,
         },
         {
-          todo_id: "goal_alpha",
+          todo_id: todoID("goal_alpha"),
           section: "in_progress",
           item_type: "task",
-          child_ids: ["child_quiet", "child_done"],
-          surfaced_child_ids: ["child_urgent"],
+          child_ids: [todoID("child_quiet"), todoID("child_done")],
+          surfaced_child_ids: [todoID("child_urgent")],
           folded_count: 2,
           needs_you_count: 0,
           active_count: 2,
         },
       ],
-      counts: { needs_you: 1, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 1, open_total: 4 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 3, pending_review: 0, waiting: 0, someday: 0, done: 1, open_total: 4 },
     };
 
     const tree = consumeBoardSidebarTree(sessions, machines, todos, board, { spaces: [], sessions: [] }, NOW, { keepEmpty: true });
@@ -313,6 +398,7 @@ describe("board-consumer", () => {
     expect(tree.todos[0]!.state).toBe("needs_you");
     expect(tree.todos[0]!.folded).toBe(false);
     expect(tree.todos[0]!.sessions.map((s) => s.session_id)).toEqual(["s_urgent"]);
+    expect(tree.todos[1]).toMatchObject({ state: "working", status: "working" });
 
     // goal_alpha aggregates its own agent + folded child_quiet's agent (excluding surfaced child_urgent)
     const goalNode = tree.todos[2]!;
@@ -322,5 +408,49 @@ describe("board-consumer", () => {
     // Unassigned session lands in loose group
     expect(tree.loose).toHaveLength(1);
     expect(tree.loose[0]!.sessions.map((s) => s.session_id)).toEqual(["s_loose"]);
+  });
+
+  it("excludes shelved todos from active direction groups and recomputes counts.needs_you under active filters (#18345)", () => {
+    const tNeeds = makeTodo("t_needs", "Needs decision", { direction_id: "dir_a", item_type: "task" });
+    const tWorking = makeTodo("t_working", "Active work", { direction_id: "dir_a", item_type: "personal" });
+    const tShelved = makeTodo("t_shelved", "Someday idea", { direction_id: "dir_a", someday_until: "2099-01-01T00:00:00Z" });
+    const board: TodoBoardProjection = {
+      status_groups: [
+        { key: "needs_you", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_needs") }] },
+        { key: "in_progress", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_working") }] },
+        { key: "someday", total_count: 1, visible_count: 1, entries: [{ todo_id: todoID("t_shelved") }] },
+      ],
+      direction_groups: [
+        {
+          direction_id: conversationID("dir_a"),
+          label: "Core",
+          counts: { needs_you: 1, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 3 },
+          todo_ids: [todoID("t_needs"), todoID("t_working"), todoID("t_shelved")],
+        },
+      ],
+      sidebar_tree: [],
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 1, in_progress: 1, pending_review: 0, waiting: 0, someday: 1, done: 0, open_total: 2 },
+    };
+
+    const unfiltered = consumeBoardDirectionGroups({
+      todos: [tNeeds, tWorking, tShelved],
+      board,
+      ungroupedLabel: "Uncategorized",
+    });
+    expect(unfiltered).toHaveLength(1);
+    expect(unfiltered[0].todos.map((td) => td.id)).toEqual(["t_needs", "t_working"]);
+    expect(unfiltered[0].d.counts.needs_you).toBe(1);
+
+    // Filtering to personal-only excludes t_needs and must recompute counts.needs_you to 0
+    const filtered = consumeBoardDirectionGroups({
+      todos: [tNeeds, tWorking, tShelved],
+      board,
+      matchesFilter: (td) => td.item_type === "personal",
+      ungroupedLabel: "Uncategorized",
+    });
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].todos.map((td) => td.id)).toEqual(["t_working"]);
+    expect(filtered[0].d.counts.needs_you).toBe(0);
+    expect(filtered[0].d.counts.working).toBe(1);
   });
 });

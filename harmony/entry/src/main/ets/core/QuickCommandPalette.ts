@@ -61,6 +61,14 @@ export interface QuickCommandLabels {
   readonly starredMessages?: string;
   readonly archivedChats?: string;
   readonly exportChat?: string;
+  readonly standingAuth?: string;
+  readonly fullSearch?: string;
+  readonly allChats?: string;
+  readonly openSpaces?: string;
+  readonly openDirections?: string;
+  readonly openPushIntercepts?: string;
+  readonly openOwnerApproval?: string;
+  readonly openStorageMap?: string;
   readonly needsYou?: string;
   readonly working?: string;
   readonly unread?: string;
@@ -78,6 +86,14 @@ export interface QuickCommandBuildOptions {
   readonly showStarred?: boolean;
   readonly showArchived?: boolean;
   readonly showExportChat?: boolean;
+  readonly showStandingAuth?: boolean;
+  readonly showFullSearch?: boolean;
+  readonly showAllChats?: boolean;
+  readonly showSpaces?: boolean;
+  readonly showDirections?: boolean;
+  readonly showPushIntercepts?: boolean;
+  readonly showOwnerApproval?: boolean;
+  readonly showStorageMap?: boolean;
   readonly isDark?: boolean;
   readonly labels?: QuickCommandLabels;
 }
@@ -466,6 +482,118 @@ function buildActionEntries(
       iconKey: 'export',
       actionId: 'export_chat',
       keywords: ['export', 'markdown', 'share', 'copy', 'transcript', '导出', 'エクスポート']
+    });
+  }
+
+  if (options.showStandingAuth === true) {
+    candidates.push({
+      id: 'action:open_standing_auth',
+      category: 'actions',
+      title: labels?.standingAuth || 'Standing Authorizations',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'standing_auth',
+      actionId: 'open_standing_auth',
+      keywords: ['standing', 'authorization', 'authorizations', 'grants', 'always', 'permissions', '授权', '权限', '常時許可']
+    });
+  }
+
+  if (options.showFullSearch === true) {
+    candidates.push({
+      id: 'action:open_full_search',
+      category: 'actions',
+      title: labels?.fullSearch || 'Search Chats & Agents',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'search',
+      actionId: 'open_full_search',
+      keywords: ['search', 'find', 'chats', 'agents', 'full', '搜索', '检索', '検索']
+    });
+  }
+
+  if (options.showAllChats === true) {
+    candidates.push({
+      id: 'action:open_all_chats',
+      category: 'actions',
+      title: labels?.allChats || 'All Chats & Auto',
+      subtitle: '',
+      badge: '',
+      tone: 'neutral',
+      iconKey: 'all_chats',
+      actionId: 'open_all_chats',
+      keywords: ['all', 'chats', 'auto', 'automatic', 'inbox', 'tasks', '全部对话', '自动对话', 'すべてのチャット']
+    });
+  }
+
+  if (options.showSpaces === true) {
+    candidates.push({
+      id: 'action:open_spaces',
+      category: 'actions',
+      title: labels?.openSpaces || 'Spaces',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'spaces',
+      actionId: 'open_spaces',
+      keywords: ['spaces', 'tracks', 'space.md', 'domain', '空间', 'スペース']
+    });
+  }
+
+  if (options.showDirections === true) {
+    candidates.push({
+      id: 'action:open_directions',
+      category: 'actions',
+      title: labels?.openDirections || 'Directions',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'directions',
+      actionId: 'open_directions',
+      keywords: ['directions', 'pinned', 'tree', 'filed', '方向', '常驻', 'ディレクション']
+    });
+  }
+
+  if (options.showPushIntercepts === true) {
+    candidates.push({
+      id: 'action:open_push_intercepts',
+      category: 'actions',
+      title: labels?.openPushIntercepts || 'Push Intercepts',
+      subtitle: '',
+      badge: '',
+      tone: 'neutral',
+      iconKey: 'push_intercepts',
+      actionId: 'open_push_intercepts',
+      keywords: ['push', 'intercepts', 'ln-mode', 'quiet', 'low distraction', '推送拦截', '低打扰', '通知制御']
+    });
+  }
+
+  if (options.showOwnerApproval === true) {
+    candidates.push({
+      id: 'action:open_owner_approval',
+      category: 'actions',
+      title: labels?.openOwnerApproval || 'Exact Approval Replies',
+      subtitle: '',
+      badge: '',
+      tone: 'neutral',
+      iconKey: 'owner_approval',
+      actionId: 'open_owner_approval',
+      keywords: ['approval', 'phrases', 'reply', 'owner', 'exact', '确认短语', '审批回复', '承認フレーズ']
+    });
+  }
+
+  if (options.showStorageMap === true) {
+    candidates.push({
+      id: 'action:open_storage_map',
+      category: 'actions',
+      title: labels?.openStorageMap || 'Disk Storage Map',
+      subtitle: '',
+      badge: '',
+      tone: 'accent',
+      iconKey: 'storage_map',
+      actionId: 'open_storage_map',
+      keywords: ['storage', 'disk', 'usage', 'map', 'space', 'cleanup', '磁盘', '存储', 'ストレージ']
     });
   }
 

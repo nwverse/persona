@@ -221,6 +221,9 @@ type QuestionReply struct {
 	Answer   string `json:"answer,omitempty"`
 }
 
+// NativeLoopID identifies a schedule within a runtime session.
+type NativeLoopID string
+
 // Item is one content block of a Claude Code transcript.
 type Item struct {
 	// Stored identifies an incomplete durable copy. Its source can be requested from
@@ -257,6 +260,8 @@ type Item struct {
 	// Wake marks a background task's notice that started new work after the agent had finished its turn
 	// (not one absorbed mid-turn): the exchange before it is over and its last words are an answer.
 	Wake bool `json:"wake,omitempty"`
+	// NativeLoopID identifies the runtime schedule that fired on a wake item.
+	NativeLoopID NativeLoopID `json:"native_loop_id,omitempty"`
 	// Narration marks public progress text (Claude narration or Codex commentary), including on unfolded pages.
 	Narration bool `json:"narration,omitempty"`
 	// From names the Claude session that sent this message (cross-session messaging), not the user.
@@ -506,6 +511,9 @@ const (
 	ModelRecoveryReasonUnavailable = "model_unavailable"
 )
 
+// TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
+type TaskResultTurnID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
@@ -517,6 +525,8 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
+	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 }
 
 const (
@@ -562,20 +572,21 @@ func SourceFromInjected(in *Injected) *MessageSource {
 type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
-	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed
-	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, what a woken agent waits for, or a question's answers
+	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed; extension_event: info|warning|critical
+	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell
 	Line    string `json:"line"`              // the one line to show
-	Detail  string `json:"detail,omitempty"`  // followup once|daily|interval: what the task asks, as the user wrote it
+	Detail  string `json:"detail,omitempty"`  // followup once|daily|interval: what the task asks; extension_event: event body/action hint
 }
 
 // Injected kinds.
 const (
-	InjectedTaskNotice = "task_notice"
-	InjectedFollowup   = "followup"
-	InjectedSystem     = "system"
+	InjectedTaskNotice     = "task_notice"
+	InjectedFollowup       = "followup"
+	InjectedSystem         = "system"
+	InjectedExtensionEvent = "extension_event"
 )
 
 // Compact says how a compaction came about: Trigger "manual" (/compact) or "auto", and the context's size before it.

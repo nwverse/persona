@@ -39,6 +39,21 @@ func queuedDigestFixture(t *testing.T, titles ...string) (*Service, *fakeHub, []
 	return s, f, tasks
 }
 
+func TestQueuedRoutineSignalsStayQuietWhenTaskWaitsForUser(t *testing.T) {
+	s, f, tasks := queuedDigestFixture(t, "Waiting for owner", "Still active")
+	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *Supervision) bool {
+		v.State = reviewNeedsUser
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drainQueuedDigest(t, s, f)
+	got := strings.Join(f.noticesTo("conv1"), "\n")
+	if strings.Contains(got, "Waiting for owner") || !strings.Contains(got, "Still active") {
+		t.Fatalf("queued digest did not follow the current task states: %s", got)
+	}
+}
+
 func drainQueuedDigest(t *testing.T, s *Service, f *fakeHub) {
 	t.Helper()
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
@@ -114,7 +129,8 @@ func TestQueuedDigestUsesCurrentSupervisor(t *testing.T) {
 	}
 }
 
-// A failing read is unknown, not evidence that the pending tasks disappeared.
+// A failing read is unknown, not evidence that the pending tasks disappeared. Its other store calls go to an in-memory
+// Store, never a nil one: the service's background work keeps calling the store it is given.
 type unreadableDigestTasks struct {
 	Store
 	todoStore
@@ -133,7 +149,8 @@ func (unreadableDigestTasks) Setting(context.Context, string, any) (bool, error)
 func TestQueuedDigestKeepsUnreadableTasks(t *testing.T) {
 	s, f, _ := queuedDigestFixture(t, "Recoverable example")
 	oldStore := s.storeAccessor()
-	s.setStore(func() Store { return unreadableDigestTasks{} })
+	mem := &memStore{}
+	s.setStore(func() Store { return unreadableDigestTasks{Store: mem} })
 	s.todos.mu.Lock()
 	s.todos.loaded = false
 	s.todos.mu.Unlock()

@@ -10,22 +10,23 @@ const (
 	ExternalBindingsPath = "/api/v1/assistant/external-source-bindings"
 	ExternalPoliciesPath = "/api/v1/assistant/external-source-policies"
 
-	ExternalBindingsListRoute    = "GET " + ExternalBindingsPath
-	ExternalBindingsCreateRoute  = "POST " + ExternalBindingsPath
-	ExternalBindingsUpdateRoute  = "PUT " + ExternalBindingsPath + "/{id}"
-	ExternalBindingsDeleteRoute  = "DELETE " + ExternalBindingsPath + "/{id}"
-	ExternalBindingsLookupRoute  = "GET " + ExternalBindingsPath + "/lookup"
-	ExternalBindingsSummaryRoute = "GET " + ExternalBindingsPath + "/summary"
-	ExternalPoliciesReadRoute    = "GET " + ExternalPoliciesPath
-	ExternalPoliciesWriteRoute   = "PUT " + ExternalPoliciesPath
-	ExternalPolicyEffectiveRoute = "GET " + ExternalPoliciesPath + "/effective"
+	ExternalBindingsListRoute      = "GET " + ExternalBindingsPath
+	ExternalBindingsCreateRoute    = "POST " + ExternalBindingsPath
+	ExternalBindingsUpdateRoute    = "PUT " + ExternalBindingsPath + "/{id}"
+	ExternalBindingsDeleteRoute    = "DELETE " + ExternalBindingsPath + "/{id}"
+	ExternalBindingsLookupRoute    = "GET " + ExternalBindingsPath + "/lookup"
+	ExternalBindingsSummaryRoute   = "GET " + ExternalBindingsPath + "/summary"
+	ExternalPoliciesReadRoute      = "GET " + ExternalPoliciesPath
+	ExternalPoliciesBatchReadRoute = "POST " + ExternalPoliciesPath + "/batch"
+	ExternalPoliciesWriteRoute     = "PUT " + ExternalPoliciesPath
+	ExternalPolicyEffectiveRoute   = "GET " + ExternalPoliciesPath + "/effective"
 )
 
 func init() {
 	Routes = append(Routes,
 		ExternalBindingsListRoute, ExternalBindingsCreateRoute, ExternalBindingsUpdateRoute, ExternalBindingsDeleteRoute,
 		ExternalBindingsLookupRoute, ExternalBindingsSummaryRoute,
-		ExternalPoliciesReadRoute, ExternalPoliciesWriteRoute, ExternalPolicyEffectiveRoute)
+		ExternalPoliciesReadRoute, ExternalPoliciesBatchReadRoute, ExternalPoliciesWriteRoute, ExternalPolicyEffectiveRoute)
 }
 
 // ExternalRef identifies a node in an external source. A channel is the provider's
@@ -102,6 +103,16 @@ type ExternalScopedPolicy struct {
 	Policy      ExternalPolicy `json:"policy"`
 }
 
+type ExternalPolicyBatchReadRequest struct {
+	ExternalRefs []ExternalRef `json:"external_refs"`
+}
+
+// ExternalPolicyBatchReadResponse gives the sparse policy for each distinct canonical ref in first-requested order.
+// Refs without a saved override have an empty policy.
+type ExternalPolicyBatchReadResponse struct {
+	Policies []ExternalScopedPolicy `json:"policies"`
+}
+
 type ExternalPolicySource string
 
 const (
@@ -157,6 +168,15 @@ const (
 	ExternalBindingLarkTopic      ExternalBindingSource = "lark_topic"
 )
 
+// ExternalTargetStatus is the live to-do status in an external source summary. An empty value has no status.
+type ExternalTargetStatus string
+
+const (
+	ExternalTargetOpen      ExternalTargetStatus = "open"
+	ExternalTargetCompleted ExternalTargetStatus = "completed"
+	ExternalTargetCancelled ExternalTargetStatus = "cancelled"
+)
+
 type ExternalBindingMatch struct {
 	ExternalRef    ExternalRef            `json:"external_ref"`
 	TargetKind     ExternalTargetKind     `json:"target_kind"`
@@ -164,6 +184,9 @@ type ExternalBindingMatch struct {
 	Source         ExternalBindingSource  `json:"source"`
 	BindingID      ExternalBindingID      `json:"binding_id,omitempty"`
 	RepositoryRole ExternalRepositoryRole `json:"repository_role,omitempty"`
+	TargetTitle    string                 `json:"target_title,omitempty"`
+	TargetDone     bool                   `json:"target_done,omitempty"`
+	TargetStatus   ExternalTargetStatus   `json:"target_status,omitempty"`
 }
 
 type ExternalBindingLookup struct {
@@ -172,8 +195,35 @@ type ExternalBindingLookup struct {
 }
 
 type ExternalSourceSummary struct {
-	Bindings []ExternalBindingMatch `json:"bindings"`
+	Bindings          []ExternalBindingMatch `json:"bindings"`
+	OmittedDoneCount  int                    `json:"omitted_done_count,omitempty"`
+	TotalCount        int                    `json:"total_count,omitempty"`
+	DoneOnlySupported bool                   `json:"done_only_supported,omitempty"`
+	Page              *ExternalSummaryPage   `json:"page,omitempty"`
 }
+
+// ExternalSummaryPage describes an explicit window. Total counts matching rows before applying the window.
+type ExternalSummaryPage struct {
+	Limit   int  `json:"limit"`
+	Offset  int  `json:"offset"`
+	Total   int  `json:"total"`
+	HasMore bool `json:"has_more"`
+}
+
+// ExternalSummaryWindow selects a page from the ordered summary.
+type ExternalSummaryWindow struct {
+	Limit  int
+	Offset int
+}
+
+// ExternalSummaryFilter selects the rows returned by a summary request.
+type ExternalSummaryFilter uint8
+
+const (
+	ExternalSummaryOpen ExternalSummaryFilter = iota
+	ExternalSummaryAll
+	ExternalSummaryDoneOnly
+)
 
 type ExternalEventID string
 type ExternalInboxItemID string

@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Claude Code's effort levels and permission modes (node/modes.go sets them; the hub checks a scheduled task's).
@@ -267,6 +269,11 @@ type Session struct {
 	// physical segment is not listed. Its Assistant identity comes from the logical root, not from a physical Cwd.
 	// Kept with NativeTurnVerified beside BackgroundStalledSince so Session stays in its allocation size class.
 	LogicalPlaceholder bool `json:"-"`
+	// AutoDegraded: this session explicitly requested "auto" permission mode, and the node or runtime degraded it to
+	// bypassPermissions because Auto mode is unavailable on this agent/machine (#17279). Cleared when the session leaves
+	// bypassPermissions or explicitly chooses bypassPermissions; never set for native/default bypassPermissions.
+	// Kept here, in the flags' padding, so Session keeps its 1,528-byte size class.
+	AutoDegraded bool `json:"auto_degraded,omitempty"`
 	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
 	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
 	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
@@ -570,6 +577,12 @@ const (
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
+	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
+	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
+	// and the error follows the turn's last input, with TurnErrorKind transient: the cancelled steps never ran, so the
+	// manager continues the conversation once per input (docs/assistant/agent-work.md "Runtime step desync").
+	TurnErrorRuntimeStepDesync = "runtime_step_desync"
 )
 
 // Codes a call refuses with when the assistant's conversation cannot start on a machine (docs/assistant/onboarding.md 4.6, 5.2):
@@ -635,14 +648,16 @@ const (
 // language (apierr.Call). 409.
 const CodeNotLoaded = "not_loaded"
 
-// NotFoundNoTranscript and NotFoundUnknownSession are why a node's read of a session's history (session.items,
-// session.item, session.image, session.visualization) is not_found, its data.reason (node/transcript_files.go
-// readErr): a session the node knows with no transcript to read (its file gone, or none ever written), or an id it
-// has no record of. The hub words each in the request's language (apierr.Call); a not_found without one (an older
-// node, a runtime's own answer, a missing file) keeps the plain summary (#11388).
+// NotFoundNoTranscript, NotFoundUnknownSession and NotFoundSessionUnreadable are why a node or runtime answers
+// not_found for a session, its data.reason (node/transcript_files.go readErr, antigravity runtime): a session the
+// node knows with no transcript to read (its file gone, or none ever written), an id it has no record of, or a
+// session whose runtime can no longer read its data even after reloading. The hub words each in the request's
+// language (apierr.Call); a not_found without one (an older node, a runtime's own answer, a missing file) keeps the
+// plain summary (#11388, #17176).
 const (
-	NotFoundNoTranscript   = "no_transcript"
-	NotFoundUnknownSession = "unknown_session"
+	NotFoundNoTranscript      = "no_transcript"
+	NotFoundUnknownSession    = "unknown_session"
+	NotFoundSessionUnreadable = "session_unreadable"
 )
 
 // NotRunningEngine is the data.reason of a node's not_running refusal of a message to a session that is not live in an
@@ -752,9 +767,9 @@ type NativeArchive struct {
 	// Archived is what the tool was asked for: archived (true) or restored.
 	Archived bool `json:"archived"`
 	// State: done (the tool has it so), pending (not yet: the machine offline, the agent working, an error; tried
-	// again), unsupported (the tool has no archive Persona can drive: the archive is Persona's alone).
+	// again), unsupported (the archive is Persona's alone because of a missing capability or a permanent refusal).
 	State string `json:"state"`
-	// Error is why the last try did not finish, while pending.
+	// Error is the reason for a failed attempt or an unavailable native archive.
 	Error string `json:"error,omitempty"`
 }
 
@@ -774,6 +789,11 @@ type ModelPick struct {
 	Launcher string `json:"launcher"`
 	Model    string `json:"model,omitempty"`
 	Effort   string `json:"effort,omitempty"`
+	// Runtime and Channel are the pick's two other dimensions (docs/assistant/execution-spec.md): the engine and the
+	// connection the launcher alias stands for. A newer client may send them without a launcher; the hub then finds
+	// the alias, and an older client keeps reading the launcher.
+	Runtime string `json:"runtime,omitempty"`
+	Channel string `json:"channel,omitempty"`
 }
 
 // UndeliveredMessage is one of Session.Undelivered: an owner's message its manager keeps after it could not go in.
@@ -793,6 +813,20 @@ type UndeliveredMessage struct {
 	// that computer's name. Error is then the whole line to show under the bubble ("Will send when … is back"), and
 	// Retry / Delete go to the session's held routes (POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry, DELETE …).
 	Computer string `json:"computer,omitempty"`
+	// Reason is set on an input of a logical conversation's delivery queue (assistant/logical_undelivered.go,
+	// docs/operations/logical-input-reconciliation.md "Delivery deadline"): why it has not gone in yet. Empty on the
+	// kept and held messages above, which say it in Error alone. Error is still the line in the owner's language.
+	Reason UndeliveredReason `json:"reason,omitempty"`
+	// Since is when the current wait began: the attempt's dispatch for awaiting_receipt, the queueing otherwise, the
+	// expiry for receipt_expired.
+	Since time.Time `json:"since,omitzero"`
+	// Deadline is when an awaiting_receipt attempt stops waiting for its receipt and expires (nothing is sent twice).
+	Deadline time.Time `json:"deadline,omitzero"`
+	// Ahead is how many inputs wait before this one; Behind how many wait after the one awaiting its receipt.
+	Ahead  int `json:"ahead,omitempty"`
+	Behind int `json:"behind,omitempty"`
+	// BlockedBy is the client_msg_id of the input a queued one waits behind (the one awaiting its receipt).
+	BlockedBy wireids.ClientMsgID `json:"blocked_by,omitempty"`
 }
 
 // UndeliveredMessage states.
@@ -800,6 +834,31 @@ const (
 	UndeliveredWaiting = "waiting"
 	UndeliveredFailed  = "failed"
 )
+
+// UndeliveredReason is UndeliveredMessage.Reason: a closed set.
+type UndeliveredReason string
+
+const (
+	// UndeliveredAwaitingReceipt: it was dispatched and its receipt is not in yet. Waiting, until Deadline.
+	UndeliveredAwaitingReceipt UndeliveredReason = "awaiting_receipt"
+	// UndeliveredBehindUnconfirmed: queued behind an input awaiting its receipt (BlockedBy). Waiting.
+	UndeliveredBehindUnconfirmed UndeliveredReason = "behind_unconfirmed"
+	// UndeliveredSwitchPending: queued while the conversation moves to another engine. Waiting.
+	UndeliveredSwitchPending UndeliveredReason = "switch_pending"
+	// UndeliveredQueued: queued and about to go in. Waiting.
+	UndeliveredQueued UndeliveredReason = "queued"
+	// UndeliveredReceiptExpired: no receipt came by its deadline; it left the queue and later input went on. Failed:
+	// it may have gone in, so the owner looks and picks Retry (sent once more, last in the queue) or Delete.
+	UndeliveredReceiptExpired UndeliveredReason = "receipt_expired"
+)
+
+func (r UndeliveredReason) Valid() bool {
+	switch r {
+	case UndeliveredAwaitingReceipt, UndeliveredBehindUnconfirmed, UndeliveredSwitchPending, UndeliveredQueued, UndeliveredReceiptExpired:
+		return true
+	}
+	return false
+}
 
 // QueueEdit is the answer to POST /api/v1/sessions/{mid}/{sid}/queue in a Persona conversation (node session.queue.edit,
 // docs/protocol/protocol.md): the messages that were queued before the edit, in order, and their photos for the composer

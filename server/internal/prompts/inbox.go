@@ -27,6 +27,11 @@ func RenderLarkCLIInboxContext(c LarkCLIInboxContext) string {
 	return render("inbox/larkcli_context", c)
 }
 
+// RenderOwnerPromise asks whether the owner's observed reply implies future work.
+func RenderOwnerPromise(language string) string {
+	return render("inbox/owner_promise", struct{ Language string }{language})
+}
+
 // InboxTriage is the system prompt that sorts an item into "Needs You" / "FYI" / "Noise" (inbox/triage).
 type InboxTriage struct {
 	Owner string // "" is the Chinese "you"
@@ -137,6 +142,7 @@ func RenderInboxDraftInput(in InboxDraftInput) string { return render("inbox/dra
 // InboxJudge is the system prompt that links an item to one of the user's tasks (inbox/judge): since phase 1 every
 // Needs you item goes to the manager, so only its task_id is used.
 type InboxJudge struct {
+	Routing  bool
 	Language string // Native language name; empty preserves the legacy Chinese output.
 	Owner    string
 	Rules    string // manager.json inbox.agent.rules, trimmed
@@ -282,6 +288,8 @@ type InboxHandoff struct {
 }
 
 func RenderInboxHandoff(h InboxHandoff) string { return render("inbox/handoff", h) }
+
+func RenderLarkBotHandoff(context string) string { return render("inbox/lark_bot_handoff", context) }
 
 // InboxHandoffNote wraps a handling note (Note) for a conversation the event was handed to (inbox/handoff_note).
 type InboxHandoffNote struct {

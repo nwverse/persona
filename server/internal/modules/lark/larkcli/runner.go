@@ -4,19 +4,18 @@
 package larkcli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -26,6 +25,14 @@ import (
 const defaultTimeout = 15 * time.Second
 
 const loginTimeout = 10 * time.Minute
+
+var (
+	// maxCommandStdout and maxCommandStderr bound buffered output from a single lark-cli run
+	// so a runaway subprocess cannot exhaust hub memory.
+	maxCommandStdout  = 16 << 20
+	maxCommandStderr  = 1 << 20
+	loginReadyTimeout = 10 * time.Second
+)
 
 // Runner executes lark-cli with a bounded context and decodes only JSON output.
 // It never logs stdout or stderr. The latter is captured solely to classify a
@@ -107,6 +114,79 @@ func (r *Runner) CheckVersion(ctx context.Context) error {
 	return nil
 }
 
+var botOpenIDPattern = lazyre.New(`^ou_[A-Za-z0-9_-]+$`)
+
+// BotOpenID resolves the bound bot's stable identity. Search mentions use its
+// app ID, but thread-history and raw message reads can use this open ID instead.
+func (r *Runner) BotOpenID(ctx context.Context) (string, error) {
+	out, err := r.RunAs(ctx, "bot", "api", "GET", "/open-apis/bot/v3/info")
+	if err != nil {
+		return "", err
+	}
+	var info struct {
+		OpenID string `json:"open_id"`
+		Bot    *struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
+	}
+	err = decodeData(out, &info)
+	// The CLI can flatten the bot object into data. A nested bot, when present, owns the identity.
+	id := info.OpenID
+	if info.Bot != nil {
+		id = info.Bot.OpenID
+	}
+	if err != nil || !botOpenIDPattern.MatchString(id) {
+		return "", cliError(KindOther, errors.New("invalid bot info JSON"))
+	}
+	return id, nil
+}
+
+// ThreadRoot reads the root which the thread-list shortcut omits. The raw
+// message read supplies its ID; mget keeps the CLI's readable card projection.
+func (r *Runner) ThreadRoot(ctx context.Context, message Message) (Message, error) {
+	rootID := message.RootID
+	if rootID == "" {
+		out, err := r.Run(ctx, "api", "GET", "/open-apis/im/v1/messages/"+url.PathEscape(message.MessageID))
+		if err != nil {
+			return Message{}, err
+		}
+		var page struct {
+			Items []struct {
+				MessageID string `json:"message_id"`
+				ChatID    string `json:"chat_id"`
+				RootID    string `json:"root_id"`
+			} `json:"items"`
+		}
+		if err := decodeData(out, &page); err != nil {
+			return Message{}, cliError(KindOther, errors.New("invalid root message JSON"))
+		}
+		for _, item := range page.Items {
+			if item.MessageID == message.MessageID && item.ChatID == message.ChatID {
+				rootID = item.RootID
+				break
+			}
+		}
+	}
+	if rootID == "" || rootID == message.MessageID {
+		return Message{}, nil
+	}
+	out, err := r.Run(ctx, "im", "+messages-mget", "--message-ids", rootID, "--no-reactions")
+	if err != nil {
+		return Message{}, err
+	}
+	var page MessagePage
+	if err := decodeData(out, &page); err != nil {
+		return Message{}, cliError(KindOther, errors.New("invalid root message JSON"))
+	}
+	for _, root := range page.Messages {
+		if root.MessageID == rootID && root.ChatID == message.ChatID &&
+			(root.ThreadID == "" || root.ThreadID == message.ThreadID) && !root.Deleted {
+			return root, nil
+		}
+	}
+	return Message{}, nil
+}
+
 // ConfigShow reads the selected profile's app binding. It never returns the
 // app secret or any other credential material.
 func (r *Runner) ConfigShow(ctx context.Context) (ConfigInfo, error) {
@@ -161,6 +241,9 @@ type LoginProcess struct {
 // has its own ten-minute lifetime so the HTTP request that began the login may
 // finish while the process continues in the background.
 func (r *Runner) StartLogin(ctx context.Context) (*LoginProcess, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, cliError(KindTimeout, err)
+	}
 	profile, err := r.resolveProfile(ctx)
 	if err != nil {
 		return nil, err
@@ -176,53 +259,33 @@ func (r *Runner) StartLogin(ctx context.Context) (*LoginProcess, error) {
 	cmd := exec.CommandContext(loginCtx, bin, argv...)
 	cmd.Env = cliEnv(bin)
 	// lark-cli may launch a child process of its own. Killing only the shell
-	// wrapper leaves that child holding stdout open, so terminate the whole
-	// process group on cancellation or timeout.
-	cmd.SysProcAttr = osproc.GroupAttr()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, cliError(KindOther, err)
+	// wrapper leaves that child holding stdout open, so start it in its own
+	// session/process group (avoiding SIGTTOU/SIGTTIN) and terminate the group
+	// on cancellation or timeout via cmd.Cancel.
+	cmd.SysProcAttr = osproc.SessionGroupAttr()
+	var procID atomic.Pointer[osproc.ProcIdentity]
+	cmd.Cancel = func() error {
+		return stopProcessGroup(cmd.Process, &procID)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		return nil, cliError(KindOther, err)
-	}
+	cmd.WaitDelay = time.Second
+	stdoutW := &loginLineWriter{p: p}
+	stderrW := &loginLineWriter{p: p}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, cliError(KindOther, err)
 	}
-	finished := make(chan struct{})
-	go func(pid int) {
-		select {
-		case <-loginCtx.Done():
-			select {
-			case <-finished:
-				return
-			default:
-				_ = osproc.StopGroup(pid, true)
-				// A child forked while that signal goes out can miss it (macOS) and live on, adopted by launchd, holding
-				// stdout open so the login reports done only once it exits: sweep until the group is empty (#4004).
-				osproc.SweepGroup(pid, time.Second)
-			}
-		case <-finished:
-		}
-	}(cmd.Process.Pid)
-	var readers sync.WaitGroup
-	read := func(in io.Reader) {
-		defer readers.Done()
-		s := bufio.NewScanner(io.LimitReader(in, 1<<20))
-		for s.Scan() {
-			p.line(s.Text())
-		}
-	}
-	readers.Add(2)
-	go read(stdout)
-	go read(stderr)
+	id := osproc.Identify(cmd.Process.Pid)
+	procID.Store(&id)
 	go func() {
-		readers.Wait()
 		err := cmd.Wait()
+		stdoutW.Flush()
+		stderrW.Flush()
+		if errors.Is(err, exec.ErrWaitDelay) && loginCtx.Err() == nil {
+			cleanupWaitDelayGroup(cmd.Process, &procID)
+			err = nil
+		}
 		p.mu.Lock()
 		if loginCtx.Err() == context.DeadlineExceeded {
 			p.err = &Error{Kind: KindTimeout}
@@ -230,22 +293,31 @@ func (r *Runner) StartLogin(ctx context.Context) (*LoginProcess, error) {
 			p.err = cliError(KindOther, err)
 		}
 		p.mu.Unlock()
-		close(finished)
 		cancel()
 		r.invalidateAuth()
 		close(p.done)
 	}()
 	// The URL is normally printed immediately. A short independent wait keeps
 	// a malformed or very old CLI from making the request hang forever.
-	timer := time.NewTimer(10 * time.Second)
+	timer := time.NewTimer(loginReadyTimeout)
 	defer timer.Stop()
 	select {
 	case <-p.ready:
 		return p, nil
 	case <-p.done:
-		return p, p.startError()
+		select {
+		case <-p.ready:
+			return p, nil
+		default:
+			return p, p.startError()
+		}
+	case <-ctx.Done():
+		p.Cancel()
+		<-p.done
+		return nil, cliError(KindTimeout, ctx.Err())
 	case <-timer.C:
 		p.Cancel()
+		<-p.done
 		return nil, &Error{Kind: KindTimeout}
 	}
 }
@@ -472,6 +544,69 @@ func (r *Runner) GetChat(ctx context.Context, chatID string) (Chat, error) {
 		return Chat{}, cliError(KindOther, errors.New("invalid chat JSON"))
 	}
 	chat.ChatID = chatID
+	return chat, nil
+}
+
+// GetChatAs reads one chat's metadata (`im chats get`) under an explicit
+// identity ("bot" or "user") with a short bounded cache for definitive outcomes
+// (success and KindBotNotInChat) so repeated outbound prepares do not hammer
+// lark-cli.
+func (r *Runner) GetChatAs(ctx context.Context, identity, chatID string) (Chat, error) {
+	if r == nil {
+		return Chat{}, &Error{Kind: KindNotInstalled}
+	}
+	if identity != "bot" && identity != "user" {
+		return Chat{}, ErrInvalidIdentity
+	}
+	if !ValidChatID(chatID) {
+		return Chat{}, ErrInvalidChatID
+	}
+	profile, err := r.resolveProfile(ctx)
+	if err != nil {
+		return Chat{}, err
+	}
+	cacheKey := profile + "\x00" + identity + "\x00" + chatID
+	now := r.cacheNow()
+	if chat, cachedErr, ok := r.cachedChatAs(cacheKey, now); ok {
+		return chat, cachedErr
+	}
+	r.cache.mu.Lock()
+	gen := r.cache.authGen
+	r.cache.mu.Unlock()
+	out, err := r.executeAs(ctx, []string{"im", "chats", "get", "--chat-id=" + chatID}, outputJSON, identity)
+	if err != nil {
+		if identity == "bot" && KindOf(err) == KindBotNotInChat && ctx.Err() == nil {
+			r.storeChatAs(cacheKey, gen, Chat{}, err, r.cacheNow())
+		}
+		return Chat{}, err
+	}
+	var env struct {
+		OK    *bool           `json:"ok"`
+		Code  json.RawMessage `json:"code"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return Chat{}, cliError(KindOther, errors.New("invalid chat JSON"))
+	}
+	code := parseErrorCode(env.Code)
+	if (env.OK != nil && !*env.OK) || (code != "" && code != "0") || hasJSONError(env.Error) {
+		classified := classifyFailure(commandResult{stdout: out})
+		if classified == nil {
+			classified = cliError(KindOther, errors.New("chat query failed"))
+		}
+		if identity == "bot" && KindOf(classified) == KindBotNotInChat && ctx.Err() == nil {
+			r.storeChatAs(cacheKey, gen, Chat{}, classified, r.cacheNow())
+		}
+		return Chat{}, classified
+	}
+	var chat Chat
+	if err := decodeData(out, &chat); err != nil {
+		return Chat{}, cliError(KindOther, errors.New("invalid chat JSON"))
+	}
+	chat.ChatID = chatID
+	if ctx.Err() == nil {
+		r.storeChatAs(cacheKey, gen, chat, nil, r.cacheNow())
+	}
 	return chat, nil
 }
 
@@ -963,6 +1098,187 @@ func (r *Runner) ReplyTextAs(ctx context.Context, identity, messageID, text, ide
 	return r.RunAs(ctx, identity, args...)
 }
 
+const (
+	maxMessageIDLen = 200
+	maxChatIDLen    = 200
+)
+
+// Safe, secret-free errors returned by DeleteMessageAs and GetChatAs.
+var (
+	ErrInvalidMessageID     = errors.New("invalid lark message id")
+	ErrInvalidChatID        = errors.New("invalid lark chat id")
+	ErrInvalidIdentity      = errors.New("unsupported message sender identity")
+	ErrDeleteNotRecallable  = errors.New("message cannot be recalled")
+	ErrDeleteRefused        = errors.New("lark-cli refused to recall message")
+	ErrDeleteStartFailed    = errors.New("could not start lark-cli")
+	ErrDeleteOutcomeUnknown = errors.New("could not confirm whether the message was recalled")
+)
+
+// ValidChatID reports whether id is a safe, non-empty Lark chat id matching
+// [A-Za-z0-9][A-Za-z0-9_-]* within maxChatIDLen bytes, rejecting flag,
+// whitespace, path, or control-character injection.
+func ValidChatID(id string) bool {
+	if id == "" || len(id) > maxChatIDLen {
+		return false
+	}
+	first := id[0]
+	if !(first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first >= '0' && first <= '9') {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		ch := id[i]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidMessageID reports whether id is a safe, non-empty Lark message id
+// suitable for passing to lark-cli without flag, path, or control-character
+// injection.
+func ValidMessageID(id string) bool {
+	if id == "" || len(id) > maxMessageIDLen || id[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// SentMessageID extracts a validated message_id from lark-cli's JSON response
+// for +messages-send or +messages-reply (either top-level or nested under data
+// or data.message). Returns "" when absent, invalid, or an error envelope.
+func SentMessageID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var env struct {
+		OK    *bool           `json:"ok"`
+		Code  json.RawMessage `json:"code"`
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return ""
+	}
+	if env.OK != nil && !*env.OK {
+		return ""
+	}
+	if c := parseErrorCode(env.Code); c != "" && c != "0" {
+		return ""
+	}
+	if hasJSONError(env.Error) {
+		return ""
+	}
+	var res struct {
+		MessageID string          `json:"message_id"`
+		Message   json.RawMessage `json:"message"`
+	}
+	if err := decodeData(raw, &res); err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(res.MessageID)
+	if id == "" {
+		trimmedMsg := bytes.TrimSpace(res.Message)
+		if len(trimmedMsg) > 0 && trimmedMsg[0] == '{' {
+			var nested struct {
+				MessageID string `json:"message_id"`
+			}
+			if json.Unmarshal(trimmedMsg, &nested) == nil {
+				id = strings.TrimSpace(nested.MessageID)
+			}
+		}
+	}
+	if !ValidMessageID(id) {
+		return ""
+	}
+	return id
+}
+
+// DeleteMessageAs recalls a sent message through `lark-cli im messages delete`
+// using the explicit identity ("bot" or "user").
+// Callers must only invoke this after explicit user confirmation.
+func (r *Runner) DeleteMessageAs(ctx context.Context, identity, messageID string) error {
+	if r == nil {
+		return &Error{Kind: KindNotInstalled}
+	}
+	if identity != "bot" && identity != "user" {
+		return ErrInvalidIdentity
+	}
+	if !ValidMessageID(messageID) {
+		return ErrInvalidMessageID
+	}
+	args := []string{"im", "messages", "delete", "--message-id=" + messageID, "--yes"}
+	res, started, stdoutTruncated, err := r.runCommand(ctx, args, outputJSON, identity, nil, true)
+	if err != nil {
+		if !started {
+			var cliErr *Error
+			if errors.As(err, &cliErr) && cliErr.Kind != KindOther {
+				return err
+			}
+			return ErrDeleteStartFailed
+		}
+		if KindOf(err) == KindTimeout {
+			return err
+		}
+		alreadyGone, cerr := classifyDeleteFailure(res)
+		if alreadyGone {
+			return nil
+		}
+		if cerr != nil {
+			if signedOut(KindOf(cerr)) {
+				r.invalidateAuth()
+			}
+			return cerr
+		}
+		return ErrDeleteOutcomeUnknown
+	}
+	if stdoutTruncated {
+		return ErrDeleteOutcomeUnknown
+	}
+	trimmed := bytes.TrimSpace(res.stdout)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ErrDeleteOutcomeUnknown
+	}
+	var env struct {
+		OK     *bool           `json:"ok"`
+		Code   json.RawMessage `json:"code"`
+		Error  json.RawMessage `json:"error"`
+		DryRun bool            `json:"dry_run"`
+	}
+	if json.Unmarshal(trimmed, &env) != nil {
+		return ErrDeleteOutcomeUnknown
+	}
+	code := parseErrorCode(env.Code)
+	failed := (env.OK != nil && !*env.OK) || hasJSONError(env.Error) || (code != "" && code != "0")
+	if !failed {
+		emptyObj := false
+		if env.OK == nil && code == "" {
+			var obj map[string]json.RawMessage
+			emptyObj = json.Unmarshal(trimmed, &obj) == nil && len(obj) == 0
+		}
+		if !env.DryRun && ((env.OK != nil && *env.OK) || code == "0" || emptyObj) {
+			return nil
+		}
+		return ErrDeleteOutcomeUnknown
+	}
+	alreadyGone, cerr := classifyDeleteFailure(commandResult{stdout: trimmed, stderr: res.stderr})
+	if alreadyGone {
+		return nil
+	}
+	if cerr != nil {
+		if signedOut(KindOf(cerr)) {
+			r.invalidateAuth()
+		}
+		return cerr
+	}
+	return ErrDeleteOutcomeUnknown
+}
+
 func (r *Runner) rawSearch(ctx context.Context, args []string) (json.RawMessage, error) {
 	out, err := r.execute(ctx, args, outputJSON)
 	if err != nil {
@@ -1009,14 +1325,146 @@ func (r *Runner) executeInput(ctx context.Context, args []string, mode outputMod
 	return r.executeInputProfile(ctx, args, mode, identity, input, true)
 }
 
+const (
+	loginLineLimit = 64 << 10
+	loginScanLimit = 1 << 20
+)
+
+// loginLineWriter scans stdout/stderr lines for the device-flow login URL with bounded memory
+// while always draining excess bytes so the child process never blocks on a full pipe.
+type loginLineWriter struct {
+	mu      sync.Mutex
+	p       *LoginProcess
+	buf     []byte
+	scanned int
+	skip    bool
+}
+
+func (w *loginLineWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := len(b)
+	if w.scanned >= loginScanLimit {
+		return n, nil
+	}
+	rem := loginScanLimit - w.scanned
+	truncated := len(b) > rem
+	if truncated {
+		b = b[:rem]
+	}
+	w.scanned += len(b)
+	for len(b) > 0 {
+		nl := bytes.IndexByte(b, '\n')
+		var chunk []byte
+		if nl >= 0 {
+			chunk = b[:nl]
+			b = b[nl+1:]
+		} else {
+			chunk = b
+			b = nil
+		}
+		if !w.skip {
+			if len(w.buf)+len(chunk) > loginLineLimit {
+				w.buf = nil
+				w.skip = true
+			} else {
+				w.buf = append(w.buf, chunk...)
+			}
+		}
+		if nl >= 0 {
+			if !w.skip && len(w.buf) > 0 {
+				w.p.line(strings.TrimRight(string(w.buf), "\r"))
+			}
+			w.buf = w.buf[:0]
+			w.skip = false
+		}
+	}
+	if truncated || w.scanned >= loginScanLimit {
+		// Discard any unterminated partial line at the scan cap so Flush cannot parse
+		// a half-written URL or user_code, and release the line buffer.
+		w.buf = nil
+		w.skip = true
+	}
+	return n, nil
+}
+
+func (w *loginLineWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.skip && len(w.buf) > 0 {
+		w.p.line(strings.TrimRight(string(w.buf), "\r"))
+	}
+	w.buf = nil
+	w.skip = false
+}
+
+type cappedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	room := b.limit - b.buf.Len()
+	if room > 0 {
+		if len(p) <= room {
+			_, _ = b.buf.Write(p)
+			return len(p), nil
+		}
+		_, _ = b.buf.Write(p[:room])
+	}
+	if len(p) > room {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) bytes() ([]byte, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...), b.truncated
+}
+
 func (r *Runner) executeInputProfile(ctx context.Context, args []string, mode outputMode, identity string, input []byte, includeProfile bool) ([]byte, error) {
+	result, started, stdoutTruncated, err := r.runCommand(ctx, args, mode, identity, input, includeProfile)
+	if err != nil {
+		if !started || KindOf(err) == KindTimeout {
+			return nil, err
+		}
+		if classified := classifyFailure(result); classified != nil {
+			if mode != outputAuth && signedOut(classified.Kind) {
+				r.invalidateAuth()
+			}
+			return nil, classified
+		}
+		return nil, cliError(KindOther, err)
+	}
+	if stdoutTruncated {
+		return nil, cliError(KindOther, errors.New("lark-cli output exceeded limit"))
+	}
+	return result.stdout, nil
+}
+
+func (r *Runner) runCommand(ctx context.Context, args []string, mode outputMode, identity string, input []byte, includeProfile bool) (commandResult, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return commandResult{}, false, false, cliError(KindTimeout, err)
+	}
 	profile, err := r.resolveProfile(ctx)
 	if err != nil {
-		return nil, err
+		return commandResult{}, false, false, err
 	}
 	bin, err := r.binary(ctx)
 	if err != nil {
-		return nil, err
+		return commandResult{}, false, false, err
 	}
 	argv := args
 	if includeProfile {
@@ -1040,27 +1488,39 @@ func (r *Runner) executeInputProfile(ctx context.Context, args []string, mode ou
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, argv...)
 	cmd.Env = cliEnv(bin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.SysProcAttr = osproc.SessionGroupAttr()
+	var procID atomic.Pointer[osproc.ProcIdentity]
+	cmd.Cancel = func() error {
+		return stopProcessGroup(cmd.Process, &procID)
+	}
+	cmd.WaitDelay = time.Second
+	stdout := &cappedBuffer{limit: maxCommandStdout}
+	stderr := &cappedBuffer{limit: maxCommandStderr}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
-	err = cmd.Run()
-	result := commandResult{stdout: stdout.Bytes(), stderr: stderr.Bytes()}
-	if cctx.Err() != nil {
-		return nil, cliError(KindTimeout, cctx.Err())
-	}
-	if err != nil {
-		if classified := classifyFailure(result); classified != nil {
-			if mode != outputAuth && signedOut(classified.Kind) {
-				r.invalidateAuth()
-			}
-			return nil, classified
+	if err = cmd.Start(); err != nil {
+		if cctx.Err() != nil {
+			return commandResult{}, false, false, cliError(KindTimeout, cctx.Err())
 		}
-		return nil, cliError(KindOther, err)
+		return commandResult{}, false, false, cliError(KindOther, err)
 	}
-	return result.stdout, nil
+	id := osproc.Identify(cmd.Process.Pid)
+	procID.Store(&id)
+	err = cmd.Wait()
+	if errors.Is(err, exec.ErrWaitDelay) && cctx.Err() == nil {
+		cleanupWaitDelayGroup(cmd.Process, &procID)
+		err = nil
+	}
+	stdoutBytes, stdoutTruncated := stdout.bytes()
+	stderrBytes, _ := stderr.bytes()
+	result := commandResult{stdout: stdoutBytes, stderr: stderrBytes}
+	if cctx.Err() != nil {
+		return result, true, stdoutTruncated, cliError(KindTimeout, cctx.Err())
+	}
+	return result, true, stdoutTruncated, err
 }
 
 func parseConfigInfo(raw []byte) ConfigInfo {
@@ -1112,11 +1572,23 @@ func firstRegex(raw []byte, re *lazyre.Regexp) string {
 	return ""
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func parseLoginInfo(line string) (LoginInfo, bool) {
 	for _, candidate := range loginURLPattern.FindAllString(line, -1) {
 		candidate = strings.TrimRight(candidate, ".,;)")
+		if hasControlChar(candidate) {
+			continue
+		}
 		u, err := url.Parse(candidate)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.Contains(u.Host, "\\") || u.User != nil {
 			continue
 		}
 		code := u.Query().Get("user_code")
@@ -1140,8 +1612,11 @@ func (r *Runner) binary(ctx context.Context) (string, error) {
 	if bin == "" {
 		bin = "lark-cli"
 	}
+	if hasControlChar(bin) {
+		return "", cliError(KindNotInstalled, errors.New("invalid lark-cli binary path"))
+	}
 	if filepath.IsAbs(bin) {
-		if _, err := os.Stat(bin); err != nil {
+		if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
 			return "", cliError(KindNotInstalled, err)
 		}
 		r.mu.Lock()
@@ -1154,11 +1629,37 @@ func (r *Runner) binary(ctx context.Context) (string, error) {
 		// npm global installs are often visible only in an interactive login shell.
 		lookupCtx, cancel := context.WithTimeout(ctx, minDuration(r.cfg.Timeout, 5*time.Second))
 		defer cancel()
-		cmd := exec.CommandContext(lookupCtx, loginShell(), "-lc", "command -v "+shellQuote(bin))
-		out, _ := cmd.Output()
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(lines) > 0 && filepath.IsAbs(strings.TrimSpace(lines[len(lines)-1])) {
-			path = strings.TrimSpace(lines[len(lines)-1])
+		cmd := exec.CommandContext(lookupCtx, loginShell(), "-lc", "command -v -- "+shellQuote(bin))
+		cmd.SysProcAttr = osproc.SessionGroupAttr()
+		var procID atomic.Pointer[osproc.ProcIdentity]
+		cmd.Cancel = func() error {
+			return stopProcessGroup(cmd.Process, &procID)
+		}
+		cmd.WaitDelay = time.Second
+		outBuf := &cappedBuffer{limit: 64 << 10}
+		cmd.Stdout = outBuf
+		if startErr := cmd.Start(); startErr == nil {
+			id := osproc.Identify(cmd.Process.Pid)
+			procID.Store(&id)
+			waitErr := cmd.Wait()
+			if errors.Is(waitErr, exec.ErrWaitDelay) && lookupCtx.Err() == nil {
+				cleanupWaitDelayGroup(cmd.Process, &procID)
+				waitErr = nil
+			}
+			if waitErr == nil {
+				outBytes, truncated := outBuf.bytes()
+				if !truncated {
+					lines := strings.Split(strings.TrimSpace(string(outBytes)), "\n")
+					if len(lines) > 0 {
+						cand := strings.TrimSpace(lines[len(lines)-1])
+						if cand != "" && !hasControlChar(cand) && filepath.IsAbs(cand) {
+							if fi, statErr := os.Stat(cand); statErr == nil && !fi.IsDir() {
+								path = cand
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	if path == "" {
@@ -1171,7 +1672,18 @@ func (r *Runner) binary(ctx context.Context) (string, error) {
 }
 
 func cliEnv(bin string) []string {
-	return append(os.Environ(), "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	pathVal := filepath.Dir(bin)
+	if cur := os.Getenv("PATH"); cur != "" {
+		pathVal += string(os.PathListSeparator) + cur
+	}
+	return append(env, "PATH="+pathVal)
 }
 
 func loginShell() string {
@@ -1181,7 +1693,10 @@ func loginShell() string {
 	return "/bin/sh"
 }
 
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+// shellQuote quotes s safely across POSIX shells (sh/bash/zsh), fish, and csh/tcsh.
+func shellQuote(s string) string {
+	return "'" + strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`, `!`, `'\!'`).Replace(s) + "'"
+}
 
 func minDuration(a, b time.Duration) time.Duration {
 	if a <= 0 || a > b {
@@ -1324,4 +1839,140 @@ func scopesFromMessage(message string) []string {
 	}
 	parts := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
 	return uniqueStrings(parts)
+}
+
+func parseErrorCode(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.TrimSpace(str)
+	}
+	var num int64
+	if json.Unmarshal(raw, &num) == nil {
+		return fmt.Sprint(num)
+	}
+	return strings.Trim(s, `"`)
+}
+
+func hasJSONError(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != `""` && s != "false" && s != "{}"
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyDeleteFailure interprets a failed `im messages delete` response without
+// retaining any raw command output. alreadyGone is true only when Feishu
+// explicitly confirms the message is already recalled or deleted (idempotent).
+func classifyDeleteFailure(result commandResult) (alreadyGone bool, err error) {
+	for _, raw := range [][]byte{result.stdout, result.stderr} {
+		if len(raw) == 0 {
+			continue
+		}
+		var env struct {
+			Code  json.RawMessage `json:"code"`
+			Msg   string          `json:"msg"`
+			Error struct {
+				Code           json.RawMessage `json:"code"`
+				Type           string          `json:"type"`
+				Subtype        string          `json:"subtype"`
+				Message        string          `json:"message"`
+				MissingScopes  []string        `json:"missing_scopes"`
+				MissingScopes2 []string        `json:"missingScopes"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &env) != nil {
+			continue
+		}
+		errCode := parseErrorCode(env.Error.Code)
+		if errCode == "0" {
+			errCode = ""
+		}
+		topCode := parseErrorCode(env.Code)
+		if topCode == "0" {
+			topCode = ""
+		}
+		code := firstNonEmpty(errCode, topCode)
+		sub := strings.ToLower(strings.TrimSpace(env.Error.Subtype))
+		typ := strings.ToLower(strings.TrimSpace(env.Error.Type))
+		words := strings.ToLower(env.Msg + " " + env.Error.Message + " " + env.Error.Subtype)
+
+		// Explicit Feishu confirmation that the message is already recalled/deleted.
+		// Never allow a phrase match to override a conflicting structured error code.
+		if code == "230011" || code == "231003" ||
+			(code == "" && containsAny(words, "message is recalled", "message was withdrawn", "message has been withdrawn",
+				"message has been recalled", "already recalled", "already withdrawn")) {
+			return true, nil
+		}
+		// Invalid message_id parameter or past Feishu's recall time window.
+		// Checked before generic token-expiry matching so "recall time expired"
+		// never invalidates user auth.
+		if code == "230001" || code == "230014" || code == "230040" ||
+			containsAny(words, "recall time", "withdrawal time", "withdraw time",
+				"exceed recall", "exceeded recall", "exceed the recall", "exceeded the recall",
+				"cannot recall", "cannot be recalled", "can not recall", "not recallable") {
+			return false, ErrDeleteNotRecallable
+		}
+		if code == "230002" || containsAny(words, "bot not in the chat", "bot is not in the group", "bot_not_in_chat") {
+			return false, &Error{Kind: KindBotNotInChat}
+		}
+		scopes := append(env.Error.MissingScopes, env.Error.MissingScopes2...)
+		if len(scopes) == 0 {
+			scopes = scopesFromMessage(env.Error.Message)
+		}
+		switch {
+		case sub == "rate_limited" || sub == "too_many_requests" || typ == "rate_limit":
+			return false, &Error{Kind: KindRateLimited}
+		case sub == "token_expired" || sub == "expired":
+			return false, cliError(KindExpired, nil)
+		case sub == "not_logged_in" || sub == "unauthorized" || typ == "authentication":
+			return false, cliError(KindNotLoggedIn, nil)
+		case sub == "missing_scope" || sub == "permission_denied" || sub == "forbidden" || typ == "permission":
+			return false, &Error{Kind: KindMissingPermission, MissingScopes: scopes}
+		}
+		switch code {
+		case "230012":
+			return false, fmt.Errorf("%w: the sender cannot recall a message it did not send", ErrDeleteRefused)
+		case "230027":
+			return false, fmt.Errorf("%w: missing permission to recall this message", ErrDeleteRefused)
+		case "230013":
+			return false, fmt.Errorf("%w: the bot is not available to this user", ErrDeleteRefused)
+		case "230006":
+			return false, fmt.Errorf("%w: bot capability is not enabled", ErrDeleteRefused)
+		case "99991672", "99991679", "99991676":
+			return false, &Error{Kind: KindMissingPermission, MissingScopes: scopes}
+		}
+		switch {
+		case typ == "validation" || typ == "invalid_request" || typ == "confirmation_required" || typ == "bad_request" || typ == "client":
+			return false, fmt.Errorf("%w: request rejected", ErrDeleteRefused)
+		case sub == "validation" || sub == "invalid_params" || sub == "invalid_parameter" || sub == "confirmation_required":
+			return false, fmt.Errorf("%w: request rejected", ErrDeleteRefused)
+		}
+	}
+	rawText := string(result.stdout) + "\n" + string(result.stderr)
+	text := strings.ToLower(rawText)
+	switch {
+	case containsAny(text, "recall time", "withdrawal time", "withdraw time",
+		"exceed recall", "exceeded recall", "cannot be recalled", "not recallable"):
+		return false, ErrDeleteNotRecallable
+	case strings.Contains(text, "missing scope") || strings.Contains(text, "missing_scope"):
+		return false, &Error{Kind: KindMissingPermission, MissingScopes: scopesFromMessage(rawText)}
+	case strings.Contains(text, "rate limit") || strings.Contains(text, "too many requests"):
+		return false, &Error{Kind: KindRateLimited}
+	case strings.Contains(text, "token expired") || strings.Contains(text, "token has expired"):
+		return false, &Error{Kind: KindExpired}
+	case strings.Contains(text, "not logged in") || strings.Contains(text, "not signed in"):
+		return false, &Error{Kind: KindNotLoggedIn}
+	}
+	return false, ErrDeleteOutcomeUnknown
 }

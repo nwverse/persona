@@ -106,7 +106,7 @@ func (n *Node) agyCatalogFor(launcher, model string) (agyCatalogEntry, bool) {
 	}
 	if n != nil {
 		name := cmp.Or(strings.TrimSpace(launcher), agyAgent)
-		key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.executionFingerprint(name, modelExecution{})
+		key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.catalogFingerprint(name)
 		launcherModelsCache.Lock()
 		cached, ok := launcherModelsCache.got[key]
 		launcherModelsCache.Unlock()
@@ -503,7 +503,7 @@ func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, mod
 	}
 	before, err := n.readPane(ctx, live.PaneID, "visible", 60)
 	if err != nil {
-		return refusal(notDelivered, unreadBoxMessage, nil)
+		return unreadBoxRefusal()
 	}
 	if agyHasDraft(before) {
 		return refusal(screen.InputDraft, "Terminal input box has an unsent draft; clear it before switching model or effort", nil)

@@ -18,10 +18,85 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The To-dos view across managers (todo_view.go, #10226): the hub adds the managers' counts up and joins their places,
 // lists the features only while every manager whose to-dos it merges names them, and never computes a view itself.
+
+func TestTodoReadContractAcrossManagers(t *testing.T) {
+	const group = `"project_groups":[{"key":"release","todo_ids":[%q],"counts":{"total":1,"open":1,"needs_you":0}}]`
+	answer := func(manager, todo, settings, count string) listAnswer {
+		body := fmt.Sprintf(`{"todos":[{"id":%q}],"settings_revision":%q,"count_revision":%q,
+			"todo_contract":{"version":1,"project_groups":true,"pending_decisions":true},
+			"board":{"status_groups":[],"direction_groups":[],"sidebar_tree":[],%s,"pending_decisions":[{"todo_id":%q}]}}`,
+			todo, settings, count, fmt.Sprintf(group, todo), todo)
+		return listOf(manager, http.StatusOK, body)
+	}
+	first := answer("assistant", "todo_first", "first-settings", "first-counts")
+	second := answer("m-example", "todo_second", "second-settings", "second-counts")
+	type result struct {
+		assistantwire.TodoReadMetadata
+		CountRevision              string            `json:"count_revision"`
+		CountRevisionsByManager    map[string]string `json:"count_revisions_by_manager"`
+		SettingsRevisionsByManager map[string]string `json:"settings_revisions_by_manager"`
+		Board                      struct {
+			ProjectGroups []struct {
+				TodoIds []wireids.TodoID    `json:"todo_ids"`
+				Counts  struct{ Total int } `json:"counts"`
+			} `json:"project_groups"`
+			PendingDecisions []struct {
+				TodoID wireids.TodoID `json:"todo_id"`
+			} `json:"pending_decisions"`
+		}
+	}
+	read := func(answers []listAnswer) result {
+		t.Helper()
+		w := httptest.NewRecorder()
+		writeMergedSet(w, "todos", answers, todoListSums(answers))
+		var out result
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	got := read([]listAnswer{first, second})
+	if got.TodoContract == nil || !got.TodoContract.ProjectGroups || got.SettingsRevision != "first-settings" ||
+		got.SettingsRevisionsByManager["m-example"] != "second-settings" || got.CountRevision != "" ||
+		got.CountRevisionsByManager["m-example"] != "second-counts" {
+		t.Fatalf("incorrect metadata: %+v", got)
+	}
+	if len(got.Board.ProjectGroups) != 1 || got.Board.ProjectGroups[0].Counts.Total != 2 ||
+		!slices.Equal(got.Board.ProjectGroups[0].TodoIds, []wireids.TodoID{"todo_first", "todo_second"}) ||
+		len(got.Board.PendingDecisions) != 2 {
+		t.Fatalf("incorrect board merge: %+v", got.Board)
+	}
+	older := listOf("m-older", http.StatusOK, `{"todos":[],"board":{"status_groups":[],"direction_groups":[],"sidebar_tree":[]}}`)
+	mixed := read([]listAnswer{first, older})
+	if mixed.TodoContract != nil || mixed.Board.ProjectGroups != nil || mixed.Board.PendingDecisions != nil {
+		t.Fatalf("mixed fleet advertised a partial contract: %+v", mixed)
+	}
+}
+
+func TestMergeSharedTodoBlockersKeepsResolvedTarget(t *testing.T) {
+	available := json.RawMessage(`[{"key":"todo:todo_release","kind":"todo","label":"Write release notes",
+		"target_todo_id":"todo_release","target_status":"done","todo_ids":["todo_a","todo_b"],"count":2}]`)
+	unavailable := json.RawMessage(`[{"key":"todo:todo_release","kind":"todo","label":"Related to-do",
+		"todo_ids":["todo_c","todo_d"],"count":2}]`)
+	for _, input := range [][]json.RawMessage{{available, unavailable}, {unavailable, available}} {
+		raw, ok := mergeSharedBlockers(input)
+		var groups []assistantwire.TodoSharedBlocker
+		if !ok || json.Unmarshal(raw, &groups) != nil || len(groups) != 1 {
+			t.Fatalf("expected one merged blocker: %s", raw)
+		}
+		group := groups[0]
+		if group.Kind != assistantwire.TodoSharedBlockerKindTodo || group.Label != "Write release notes" || group.TargetTodoID != "todo_release" ||
+			group.TargetStatus != assistantwire.TodoBlockerTargetStatusDone ||
+			group.Count != 4 || !slices.Equal(group.TodoIds, []wireids.TodoID{"todo_a", "todo_b", "todo_c", "todo_d"}) {
+			t.Fatalf("resolved prerequisite metadata was lost: %+v", group)
+		}
+	}
+}
 
 // todoReplies is what a test manager answers GET /api/v1/todos and GET /api/v1/todos/places with, and any other path
 // it is given a body for (items).
@@ -633,6 +708,61 @@ func TestTodoRevisionMergedWithoutFullReads(t *testing.T) {
 	mixed, _ := todoViewGet(t, h, srv, "/api/v1/todos", nil)
 	if got := mixed.Header.Get("X-Persona-Todos-Revision"); got != "" {
 		t.Fatalf("mixed full list passed off the base manager's token as hub-wide: %q", got)
+	}
+}
+
+// Unchanged merged /api/v1/todos answers 304 with no body and the refreshed hub revision even after an unrelated
+// manager write bumps X-Persona-Todos-Revision, while multi-manager ?limit=200 still fails closed with
+// todos_pagination_manager_required so clients fall back to the hub-tagged conditional list (#9590).
+func TestTodosMergedETag304RefreshesRevisionAfterUnrelatedWrite(t *testing.T) {
+	h, srv, _, _, ra, rb := todoViewHub(t)
+	ra.set(`{"todos":[{"id":"todo_a1","title":"Alpha"}]}`, "", 0)
+	rb.set(`{"todos":[{"id":"todo_b1","title":"Beta"}]}`, "", 0)
+	ra.setRevision(`W/"manager-a1"`)
+	rb.setRevision(`W/"manager-b1"`)
+
+	// Multi-manager paginated read fails closed so Android falls back to unpaginated /api/v1/todos.
+	paged, pagedBody := todoViewGet(t, h, srv, "/api/v1/todos?limit=200", nil)
+	if paged.StatusCode != http.StatusBadRequest || !strings.Contains(string(pagedBody), "todos_pagination_manager_required") {
+		t.Fatalf("multi-manager paged read: %d %s", paged.StatusCode, pagedBody)
+	}
+
+	first, body := todoViewGet(t, h, srv, "/api/v1/todos", nil)
+	etag := first.Header.Get("ETag")
+	rev1 := first.Header.Get(assistantwire.TodoRevisionHeader)
+	if first.StatusCode != http.StatusOK || !strings.HasPrefix(etag, `W/"t1-`) || rev1 == "" {
+		t.Fatalf("first unpaginated read: %d etag=%q rev=%q body=%s", first.StatusCode, etag, rev1, body)
+	}
+
+	// An unrelated write bumps manager B's revision token without changing the merged JSON payload.
+	rb.setRevision(`W/"manager-b2"`)
+	revResp, _ := todoViewGet(t, h, srv, "/api/v1/todos/revision", map[string]string{"If-None-Match": rev1})
+	rev2 := revResp.Header.Get(assistantwire.TodoRevisionHeader)
+	if revResp.StatusCode != http.StatusOK || rev2 == "" || rev2 == rev1 {
+		t.Fatalf("revision after unrelated write: %d rev=%q prev=%q", revResp.StatusCode, rev2, rev1)
+	}
+
+	// Conditional GET /api/v1/todos with the cached hub ETag returns 304 (0 bytes) plus the refreshed revision header.
+	notMod, notModBody := todoViewGet(t, h, srv, "/api/v1/todos", map[string]string{"If-None-Match": etag})
+	if notMod.StatusCode != http.StatusNotModified || len(notModBody) != 0 ||
+		notMod.Header.Get("ETag") != etag || notMod.Header.Get(assistantwire.TodoRevisionHeader) != rev2 {
+		t.Fatalf("conditional unchanged read: %d len=%d etag=%q rev=%q wantRev=%q",
+			notMod.StatusCode, len(notModBody), notMod.Header.Get("ETag"), notMod.Header.Get(assistantwire.TodoRevisionHeader), rev2)
+	}
+
+	// Client caches rev2 from the 304 header, so the next lightweight /todos/revision check short-circuits with 304.
+	recheck, recheckBody := todoViewGet(t, h, srv, "/api/v1/todos/revision", map[string]string{"If-None-Match": rev2})
+	if recheck.StatusCode != http.StatusNotModified || len(recheckBody) != 0 {
+		t.Fatalf("recheck with refreshed revision: %d len=%d", recheck.StatusCode, len(recheckBody))
+	}
+
+	// Once a visible row changes, the stale ETag gets 200 with a new ETag and updated payload.
+	rb.set(`{"todos":[{"id":"todo_b1","title":"Beta updated"}]}`, "", 0)
+	rb.setRevision(`W/"manager-b3"`)
+	updated, updatedBody := todoViewGet(t, h, srv, "/api/v1/todos", map[string]string{"If-None-Match": etag})
+	if updated.StatusCode != http.StatusOK || updated.Header.Get("ETag") == "" || updated.Header.Get("ETag") == etag ||
+		!strings.Contains(string(updatedBody), "Beta updated") {
+		t.Fatalf("changed payload: %d etag=%q body=%s", updated.StatusCode, updated.Header.Get("ETag"), updatedBody)
 	}
 }
 

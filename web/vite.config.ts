@@ -279,6 +279,12 @@ export default defineConfig({
   css: { postcss: { plugins: [textScale()] } },
   server: {
     host: "127.0.0.1",
+    // web/ is a sub-package of the Go monorepo (its own package-lock makes Vite's workspace-root
+    // search stop at web/), but production code and tests import JSON schemas from the repository-root
+    // schema/ directory via ?raw (e.g. src/lib/extension-ui-stream.ts). Vite 7.3's transform-time
+    // fs access check denies those ids under the default allow root; allow the repository root, which
+    // also covers web/. The default fs.deny list (.env, .git, ...) still applies.
+    fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] },
     proxy: { "/api": { target: hub, changeOrigin: true, ws: true } },
   },
   // The bundle's files are relative to the page's <base>, which the hub points at the sub-path a reverse proxy serves
@@ -295,7 +301,7 @@ export default defineConfig({
     globalSetup: ["scripts/installed-deps.mjs"],
     setupFiles: ["src/i18n/test-setup.ts"],
     execArgv: ["--no-experimental-webstorage"],
-    ...(CORE_ONLY ? { exclude: [...configDefaults.exclude, "src/modules/**"] } : {}),
+    exclude: [...configDefaults.exclude, "e2e/ui/**", ...(CORE_ONLY ? ["src/modules/**"] : [])],
   },
   build: {
     target: "es2022",

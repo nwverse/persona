@@ -4893,6 +4893,18 @@
       "value": "確認済み"
     },
     {
+      "name": "agent_group_error",
+      "value": "エラー"
+    },
+    {
+      "name": "agent_group_done",
+      "value": "完了"
+    },
+    {
+      "name": "phone_session_error",
+      "value": "エラー"
+    },
+    {
       "name": "agent_group_more_idle",
       "value": "件の待機"
     },
@@ -9671,6 +9683,1178 @@
     {
       "name": "kb_chat_knowledge_page",
       "value": "ナレッジページ"
+    },
+    {
+      "name": "todo_stage_plan",
+      "value": "計画"
+    },
+    {
+      "name": "todo_stage_develop",
+      "value": "開発"
+    },
+    {
+      "name": "todo_stage_review",
+      "value": "レビュー"
+    },
+    {
+      "name": "todo_stage_merge",
+      "value": "マージ"
+    },
+    {
+      "name": "todo_stage_deploy",
+      "value": "デプロイ"
+    },
+    {
+      "name": "todo_stage_verify",
+      "value": "検証済み"
+    },
+    {
+      "name": "todo_stage_done",
+      "value": "完了"
+    },
+    {
+      "name": "todo_stage_state_done",
+      "value": "完了"
+    },
+    {
+      "name": "todo_stage_state_current",
+      "value": "現在のステップ"
+    },
+    {
+      "name": "todo_stage_state_ahead",
+      "value": "未着手"
+    },
+    {
+      "name": "todo_stage_step_of",
+      "value": "{total} ステップ中 {current} 番目"
+    },
+    {
+      "name": "todo_stage_step_summary",
+      "value": "ステップ {current}/{total} · {stage}"
+    },
+    {
+      "name": "todo_decisions_title",
+      "value": "決定事項"
+    },
+    {
+      "name": "todo_decisions_loading",
+      "value": "決定事項を読み込み中…"
+    },
+    {
+      "name": "todo_decisions_load_failed",
+      "value": "決定事項を読み込めませんでした。"
+    },
+    {
+      "name": "todo_decisions_empty",
+      "value": "このTo-Doでの決定がここに記録されます。エージェントへの回答や完了結果が自動で記録されるほか、手動でも追加できます。"
+    },
+    {
+      "name": "todo_decisions_show_all",
+      "value": "全 {count} 件を表示"
+    },
+    {
+      "name": "todo_decisions_show_first",
+      "value": "最初の {count} 件を表示"
+    },
+    {
+      "name": "todo_decisions_full_history",
+      "value": "すべての履歴（改訂 {count} 件）"
+    },
+    {
+      "name": "todo_decisions_current_only",
+      "value": "現在の有効分のみ"
+    },
+    {
+      "name": "todo_decision_chose",
+      "value": "決定："
+    },
+    {
+      "name": "todo_decision_reason_prefix",
+      "value": "理由："
+    },
+    {
+      "name": "todo_decision_revise",
+      "value": "改訂"
+    },
+    {
+      "name": "todo_decision_revised_badge",
+      "value": "改訂済み"
+    },
+    {
+      "name": "todo_decision_revises",
+      "value": "「{choice}」を改訂"
+    },
+    {
+      "name": "todo_decision_revises_item",
+      "value": "「{question} → {choice}」の改訂にする"
+    },
+    {
+      "name": "todo_decision_undo_revision",
+      "value": "改訂の関連付けを解除"
+    },
+    {
+      "name": "todo_decision_record_title",
+      "value": "決定を記録"
+    },
+    {
+      "name": "todo_decision_save",
+      "value": "記録"
+    },
+    {
+      "name": "todo_decision_revise_note",
+      "value": "以前の選択「{choice}」は取り消し線付きで履歴に残り、新しい選択のみがエージェントに渡されます。"
+    },
+    {
+      "name": "todo_decision_question_label",
+      "value": "質問"
+    },
+    {
+      "name": "todo_decision_question_placeholder",
+      "value": "何を決める必要がありますか…"
+    },
+    {
+      "name": "todo_decision_choice_label",
+      "value": "選択"
+    },
+    {
+      "name": "todo_decision_choice_placeholder",
+      "value": "決まった内容…"
+    },
+    {
+      "name": "todo_decision_reason_label",
+      "value": "理由（任意）"
+    },
+    {
+      "name": "todo_decision_reason_placeholder",
+      "value": "その理由や除外した選択肢…"
+    },
+    {
+      "name": "todo_decision_source_manual",
+      "value": "手動で追加"
+    },
+    {
+      "name": "todo_decision_source_outcome",
+      "value": "エージェント完了時に記録"
+    },
+    {
+      "name": "todo_decision_source_agent",
+      "value": "エージェント作業中に記録"
+    },
+    {
+      "name": "todo_decision_source_thread",
+      "value": "Lark トピックで発言"
+    },
+    {
+      "name": "todo_decision_source_card",
+      "value": "エージェントの質問に回答"
+    },
+    {
+      "name": "todo_decision_recorded_toast",
+      "value": "決定を記録しました"
+    },
+    {
+      "name": "todo_decision_revised_toast",
+      "value": "決定を改訂しました"
+    },
+    {
+      "name": "todo_decision_marked_revised",
+      "value": "改訂としてマークしました"
+    },
+    {
+      "name": "todo_decision_revision_undone",
+      "value": "改訂マークを解除しました"
+    },
+    {
+      "name": "expand_all",
+      "value": "すべて展開"
+    },
+    {
+      "name": "collapse_all",
+      "value": "すべて折りたたむ"
+    },
+    {
+      "name": "saving",
+      "value": "保存中…"
+    },
+    {
+      "name": "token_usage_recent_hourly",
+      "value": "最近の時間別利用量"
+    },
+    {
+      "name": "token_usage_by_machine_7d",
+      "value": "コンピュータ別 · 過去7日間"
+    },
+    {
+      "name": "token_usage_by_agent_7d",
+      "value": "エージェント別 · 過去7日間"
+    },
+    {
+      "name": "token_usage_by_agent",
+      "value": "エージェント別"
+    },
+    {
+      "name": "token_usage_by_launcher",
+      "value": "ランチャー別"
+    },
+    {
+      "name": "token_usage_by_place",
+      "value": "フォルダとワークツリー"
+    },
+    {
+      "name": "token_usage_requests",
+      "value": "リクエスト"
+    },
+    {
+      "name": "token_usage_worktree",
+      "value": "リンクされたワークツリー"
+    },
+    {
+      "name": "token_usage_removed_computer",
+      "value": "削除されたコンピュータ"
+    },
+    {
+      "name": "token_usage_not_split",
+      "value": "未分類（更新前）"
+    },
+    {
+      "name": "token_usage_launcher_terminal",
+      "value": "ターミナルで開始"
+    },
+    {
+      "name": "token_usage_project_by_hour",
+      "value": "時間別"
+    },
+    {
+      "name": "token_usage_project_each_day",
+      "value": "日別"
+    },
+    {
+      "name": "next_suggestions_title",
+      "value": "次のメッセージを提案"
+    },
+    {
+      "name": "next_suggestions_note",
+      "value": "開いているチャットで返信があった後、空の入力欄の上に次のメッセージ候補を提案します。"
+    },
+    {
+      "name": "suggestion_use",
+      "value": "使う"
+    },
+    {
+      "name": "suggestion_fill_in",
+      "value": "入力欄に入れる"
+    },
+    {
+      "name": "suggestion_send_now",
+      "value": "今すぐ送信"
+    },
+    {
+      "name": "suggestion_hint_safe",
+      "value": "タップで入力、長押しですぐに送信できます。"
+    },
+    {
+      "name": "suggestion_hint_risky",
+      "value": "タップして入力欄で確認してください。"
+    },
+    {
+      "name": "rule_suggestion_always",
+      "value": "常に実行"
+    },
+    {
+      "name": "rule_suggestion_not_now",
+      "value": "今はしない"
+    },
+    {
+      "name": "rule_suggestion_creates_task_trust",
+      "value": "「常に実行」はこの種類のタスクを自動開始に追加し、次回から確認なしで開始します。"
+    },
+    {
+      "name": "rule_suggestion_creates_task_trust_scoped",
+      "value": "「常に実行」はルールを追加します：{machine} の {directory} でファイルを変更するタスクを確認なしで開始します。"
+    },
+    {
+      "name": "rule_suggestion_creates_standing",
+      "value": "「常に実行」は {machine} の {directory} での「{action}」に常時許可を作成します。"
+    },
+    {
+      "name": "rule_suggestion_creates_setting",
+      "value": "「常に実行」はルールを保存せず、この提案を30日間非表示にします。"
+    },
+    {
+      "name": "rule_suggestion_made_task_trust",
+      "value": "ルールを追加しました：次回から確認なしで開始します。"
+    },
+    {
+      "name": "rule_suggestion_made_standing",
+      "value": "常時許可を追加しました。"
+    },
+    {
+      "name": "rule_suggestion_made_setting",
+      "value": "この提案（{setting}）を非表示にしました。"
+    },
+    {
+      "name": "rule_suggestion_made_none",
+      "value": "完了しました。ルールは保存されませんでした。"
+    },
+    {
+      "name": "rule_suggestion_conflict",
+      "value": "常時許可が変更されました。もう一度お試しください。"
+    },
+    {
+      "name": "rule_suggestion_failed",
+      "value": "回答を保存できませんでした。"
+    },
+    {
+      "name": "recording_bookmark",
+      "value": "ブックマーク"
+    },
+    {
+      "name": "recording_transcript_review",
+      "value": "文字起こしを検索"
+    },
+    {
+      "name": "recording_transcript_find",
+      "value": "文字起こし内を検索…"
+    },
+    {
+      "name": "recording_transcript_previous",
+      "value": "前の一致"
+    },
+    {
+      "name": "recording_transcript_next",
+      "value": "次の一致"
+    },
+    {
+      "name": "recording_transcript_bookmarks",
+      "value": "ブックマーク"
+    },
+    {
+      "name": "recording_transcript_copy",
+      "value": "テキストをコピー"
+    },
+    {
+      "name": "recording_transcript_copied",
+      "value": "文字起こしをコピーしました"
+    },
+    {
+      "name": "recording_transcript_no_matches",
+      "value": "一致なし"
+    },
+    {
+      "name": "recording_transcript_matches",
+      "value": "件一致"
+    },
+    {
+      "name": "recording_transcript_expired",
+      "value": "音声の文字起こしは期限切れとなり、ブックマークのみ保持されています。"
+    },
+    {
+      "name": "recording_transcript_empty",
+      "value": "保持されている文字起こしはありません。"
+    },
+    {
+      "name": "standing_auth_title",
+      "value": "常時許可"
+    },
+    {
+      "name": "standing_tab_standing",
+      "value": "常時許可"
+    },
+    {
+      "name": "standing_tab_session",
+      "value": "セッション許可"
+    },
+    {
+      "name": "standing_action_merge",
+      "value": "変更をマージ"
+    },
+    {
+      "name": "standing_action_push",
+      "value": "変更をプッシュ"
+    },
+    {
+      "name": "standing_action_deploy_test",
+      "value": "テスト環境へデプロイ"
+    },
+    {
+      "name": "standing_action_deploy_production",
+      "value": "本番環境へデプロイ"
+    },
+    {
+      "name": "standing_action_send",
+      "value": "メッセージを送信"
+    },
+    {
+      "name": "standing_action_delete",
+      "value": "データを削除"
+    },
+    {
+      "name": "standing_action_spend",
+      "value": "費用を支出"
+    },
+    {
+      "name": "standing_no_actions",
+      "value": "記録された操作はありません"
+    },
+    {
+      "name": "standing_condition_ci_green",
+      "value": "すべてのチェックが通過"
+    },
+    {
+      "name": "standing_condition_no_conflicts",
+      "value": "マージ競合なし"
+    },
+    {
+      "name": "standing_only_when",
+      "value": "条件"
+    },
+    {
+      "name": "standing_place_format",
+      "value": "{machine} の {folder}"
+    },
+    {
+      "name": "standing_reversible_yes",
+      "value": "取り消し可能"
+    },
+    {
+      "name": "standing_reversible_no",
+      "value": "取り消し不可"
+    },
+    {
+      "name": "standing_since",
+      "value": "{date} から"
+    },
+    {
+      "name": "standing_source_chat",
+      "value": "チャット"
+    },
+    {
+      "name": "standing_source_suggested_rule",
+      "value": "提案されたルール：14 日間に同じ回答が {count} 回あり、「常に」で確認されました。"
+    },
+    {
+      "name": "standing_show_details",
+      "value": "詳細"
+    },
+    {
+      "name": "standing_hide_details",
+      "value": "詳細を隠す"
+    },
+    {
+      "name": "standing_revoke",
+      "value": "取り消す"
+    },
+    {
+      "name": "standing_revoke_action",
+      "value": "許可を取り消す"
+    },
+    {
+      "name": "standing_revoke_confirm_title",
+      "value": "この許可を取り消しますか？"
+    },
+    {
+      "name": "standing_revoke_confirm_message",
+      "value": "取り消すと、{machine} の {folder} で {actions} を実行する前に Persona が再度確認します。完了済みの作業には影響しません。再び許可するにはメインチャットで指示してください。"
+    },
+    {
+      "name": "standing_revoked_toast",
+      "value": "許可を取り消しました"
+    },
+    {
+      "name": "standing_revoke_failed_toast",
+      "value": "この許可を取り消せませんでした。現在も有効です。接続を確認して再試行してください。"
+    },
+    {
+      "name": "standing_empty_title",
+      "value": "許可はまだありません"
+    },
+    {
+      "name": "standing_empty_message",
+      "value": "マージ、プッシュ、デプロイ、メッセージ送信、データ削除、支出の前に Persona が確認します。チャットで常に許可するとここに表示されます。"
+    },
+    {
+      "name": "standing_forbidden_title",
+      "value": "フルアクセスが必要です"
+    },
+    {
+      "name": "standing_forbidden_message",
+      "value": "常時許可の表示と取り消しができるのは、フルアクセス権のあるデバイスのみです。"
+    },
+    {
+      "name": "standing_failed_title",
+      "value": "常時許可を読み込めませんでした"
+    },
+    {
+      "name": "standing_footer_note",
+      "value": "取り消されるまで、Persona は確認なしでこれらを実行します。"
+    },
+    {
+      "name": "standing_select_conversation",
+      "value": "会話"
+    },
+    {
+      "name": "phone_search_alias_standing_authorizations",
+      "value": "常時許可 セッション許可 権限 取り消し standing authorizations always allow"
+    },
+    {
+      "name": "always_grants_heading",
+      "value": "この会話で常に許可"
+    },
+    {
+      "name": "always_grants_empty",
+      "value": "保存された許可はありません。"
+    },
+    {
+      "name": "always_grants_restart_needed",
+      "value": "保存された許可は取り消されましたが、実行中の会話をリセットできませんでした。取り消しを有効にするにはこの会話を再開してください。"
+    },
+    {
+      "name": "always_grants_scope_footer",
+      "value": "これらの保存された許可はこの会話のみに適用されます。記録にはツール名のみが保存され、詳細なディレクトリやコマンド範囲は保存されません。"
+    },
+    {
+      "name": "always_grant_unnamed",
+      "value": "名前のない許可"
+    },
+    {
+      "name": "always_grant_revoke_title",
+      "value": "この許可を取り消しますか？"
+    },
+    {
+      "name": "always_grant_revoke_message",
+      "value": "取り消すと許可をクリアするため現在の応答を停止します。次のメッセージを送信すると続行できます。"
+    },
+    {
+      "name": "always_grant_revoked_toast",
+      "value": "許可を取り消しました"
+    },
+    {
+      "name": "assistant_full_search_title",
+      "value": "チャットとエージェントを検索"
+    },
+    {
+      "name": "assistant_search_scope_chats",
+      "value": "チャット"
+    },
+    {
+      "name": "archived_agents_empty_title",
+      "value": "アーカイブ済みのエージェントはありません"
+    },
+    {
+      "name": "archived_agents_empty_message",
+      "value": "アーカイブされたエージェントセッションは復元するまでここに表示されます。"
+    },
+    {
+      "name": "agent_auto_rename",
+      "value": "自動名前変更"
+    },
+    {
+      "name": "agent_renaming",
+      "value": "名前を変更中…"
+    },
+    {
+      "name": "assistant_session",
+      "value": "アシスタントチャットはここで自動名前変更できません"
+    },
+    {
+      "name": "spaces_title",
+      "value": "スペース"
+    },
+    {
+      "name": "spaces_unsupported_title",
+      "value": "スペースは利用できません"
+    },
+    {
+      "name": "spaces_unsupported_message",
+      "value": "Hub をアップデートするとスペースを利用できます。"
+    },
+    {
+      "name": "spaces_failed_title",
+      "value": "スペースを読み込めませんでした"
+    },
+    {
+      "name": "spaces_empty_title",
+      "value": "スペースがありません"
+    },
+    {
+      "name": "spaces_empty_message",
+      "value": "会話・メモ・プライバシー設定をまとめたスペースを作成できます。"
+    },
+    {
+      "name": "spaces_conversations_title",
+      "value": "会話"
+    },
+    {
+      "name": "spaces_conversations_empty",
+      "value": "このスペースにはまだ会話がありません。"
+    },
+    {
+      "name": "space_new_title",
+      "value": "新規スペース"
+    },
+    {
+      "name": "space_new_action",
+      "value": "新規"
+    },
+    {
+      "name": "space_new_intro",
+      "value": "スペースは、会話や SPACE.md メモ、メモリをひとつにまとめます。"
+    },
+    {
+      "name": "space_new_name_label",
+      "value": "名前"
+    },
+    {
+      "name": "space_new_name_placeholder",
+      "value": "例：家族、家計、住まい"
+    },
+    {
+      "name": "space_new_about_label",
+      "value": "ひとこと説明"
+    },
+    {
+      "name": "space_new_about_placeholder",
+      "value": "任意"
+    },
+    {
+      "name": "space_new_icon_label",
+      "value": "アイコン"
+    },
+    {
+      "name": "space_new_kind_label",
+      "value": "種類"
+    },
+    {
+      "name": "space_create_action",
+      "value": "作成"
+    },
+    {
+      "name": "space_creating",
+      "value": "作成中…"
+    },
+    {
+      "name": "space_create_name_taken",
+      "value": "この名前は別のスペースで使用中です。"
+    },
+    {
+      "name": "space_about_title",
+      "value": "このスペースについて"
+    },
+    {
+      "name": "space_md_unavailable",
+      "value": "SPACE.md を読み込めません。アシスタントのコンピュータがオフラインの可能性があります。"
+    },
+    {
+      "name": "space_md_empty",
+      "value": "まだ何も書かれていません。"
+    },
+    {
+      "name": "space_md_state_prefix",
+      "value": "現在の状況：{state}"
+    },
+    {
+      "name": "space_md_editor_hint",
+      "value": "このスペースの目的や進め方をアシスタントに伝えます。Persona が管理するブロックは読み取り専用です。"
+    },
+    {
+      "name": "space_md_editor_placeholder",
+      "value": "例：関係者、追跡したい項目、希望する回答スタイルなど。"
+    },
+    {
+      "name": "space_md_managed_header",
+      "value": "Persona によって自動更新"
+    },
+    {
+      "name": "space_md_managed_empty",
+      "value": "まだありません"
+    },
+    {
+      "name": "space_md_load_latest",
+      "value": "最新版を読み込む"
+    },
+    {
+      "name": "space_md_saved_toast",
+      "value": "SPACE.md を保存しました"
+    },
+    {
+      "name": "space_md_error_stale",
+      "value": "編集中に別の場所で更新されました。最新版を読み込んでやり直してください。"
+    },
+    {
+      "name": "space_md_error_managed",
+      "value": "Persona が管理するブロックは変更できません。自分のテキストのみ編集してください。"
+    },
+    {
+      "name": "space_md_error_missing",
+      "value": "このスペースには編集できる SPACE.md がまだありません。"
+    },
+    {
+      "name": "space_md_error_offline",
+      "value": "アシスタントのコンピュータがオフラインか更新が必要です。"
+    },
+    {
+      "name": "space_md_error_other",
+      "value": "SPACE.md を保存できませんでした。"
+    },
+    {
+      "name": "space_categories_title",
+      "value": "含まれる個人情報"
+    },
+    {
+      "name": "space_categories_none",
+      "value": "未選択"
+    },
+    {
+      "name": "space_archive_action",
+      "value": "スペースをアーカイブ"
+    },
+    {
+      "name": "space_archive_confirm_title",
+      "value": "「{name}」をアーカイブしますか？"
+    },
+    {
+      "name": "space_archive_confirm_message",
+      "value": "一覧から非表示になりますが、会話とファイルは保持されます。"
+    },
+    {
+      "name": "space_archived_toast",
+      "value": "{name} をアーカイブしました"
+    },
+    {
+      "name": "space_category_health",
+      "value": "健康"
+    },
+    {
+      "name": "space_category_finance",
+      "value": "お金"
+    },
+    {
+      "name": "space_category_relationships",
+      "value": "人間関係"
+    },
+    {
+      "name": "space_category_emotion",
+      "value": "感情"
+    },
+    {
+      "name": "space_category_legal_id",
+      "value": "身分証・法務"
+    },
+    {
+      "name": "space_icon_layers",
+      "value": "レイヤー"
+    },
+    {
+      "name": "space_icon_book",
+      "value": "本"
+    },
+    {
+      "name": "space_icon_wallet",
+      "value": "ウォレット"
+    },
+    {
+      "name": "space_icon_home",
+      "value": "ホーム"
+    },
+    {
+      "name": "space_icon_leaf",
+      "value": "リーフ"
+    },
+    {
+      "name": "space_icon_car",
+      "value": "車"
+    },
+    {
+      "name": "space_icon_calendar",
+      "value": "カレンダー"
+    },
+    {
+      "name": "space_icon_star",
+      "value": "スター"
+    },
+    {
+      "name": "space_icon_flag",
+      "value": "フラッグ"
+    },
+    {
+      "name": "space_icon_users",
+      "value": "人々"
+    },
+    {
+      "name": "space_icon_music",
+      "value": "音楽"
+    },
+    {
+      "name": "space_icon_camera",
+      "value": "カメラ"
+    },
+    {
+      "name": "space_icon_chart",
+      "value": "チャート"
+    },
+    {
+      "name": "space_icon_target",
+      "value": "ターゲット"
+    },
+    {
+      "name": "space_icon_smile",
+      "value": "スマイル"
+    },
+    {
+      "name": "space_icon_sun",
+      "value": "太陽"
+    },
+    {
+      "name": "directions_title",
+      "value": "ディレクション"
+    },
+    {
+      "name": "directions_unsupported_title",
+      "value": "ディレクションは利用できません"
+    },
+    {
+      "name": "directions_unsupported_message",
+      "value": "Hub がディレクションツリーに対応している場合に利用できます。"
+    },
+    {
+      "name": "directions_failed_title",
+      "value": "ディレクションを読み込めませんでした"
+    },
+    {
+      "name": "directions_empty_title",
+      "value": "ディレクションがありません"
+    },
+    {
+      "name": "directions_empty_message",
+      "value": "会話をピン留めすると、タスクと関連セッションをここで確認できます。"
+    },
+    {
+      "name": "directions_secretary",
+      "value": "秘書グループ"
+    },
+    {
+      "name": "directions_count_needs_you",
+      "value": "要対応 {count}"
+    },
+    {
+      "name": "directions_count_active",
+      "value": "進行中 {count}"
+    },
+    {
+      "name": "directions_count_done",
+      "value": "完了 {count}"
+    },
+    {
+      "name": "directions_gone_title",
+      "value": "利用できません"
+    },
+    {
+      "name": "directions_gone_message",
+      "value": "このディレクションは利用できなくなりました。"
+    },
+    {
+      "name": "directions_ended_banner",
+      "value": "このディレクションは終了しました。履歴のみ閲覧できます。"
+    },
+    {
+      "name": "directions_in_progress_title",
+      "value": "進行中"
+    },
+    {
+      "name": "directions_untitled_todo",
+      "value": "無題のタスク"
+    },
+    {
+      "name": "directions_added_here_title",
+      "value": "追加されたセッション"
+    },
+    {
+      "name": "directions_collapse_all",
+      "value": "すべて折りたたむ"
+    },
+    {
+      "name": "directions_expand_all",
+      "value": "すべて展開"
+    },
+    {
+      "name": "directions_sessions_unavailable",
+      "value": "関連セッションを読み込めませんでした。"
+    },
+    {
+      "name": "directions_filed_empty",
+      "value": "このディレクションに追加されたセッションはまだありません。"
+    },
+    {
+      "name": "directions_show_first",
+      "value": "最初の {count} 件を表示"
+    },
+    {
+      "name": "directions_show_all",
+      "value": "すべて表示 ({count})"
+    },
+    {
+      "name": "directions_added_by_you",
+      "value": "あなたが追加"
+    },
+    {
+      "name": "directions_added_by_leader",
+      "value": "このチャットから開始"
+    },
+    {
+      "name": "directions_standing_not_known",
+      "value": "状態不明"
+    },
+    {
+      "name": "directions_standing_added",
+      "value": "以前に追加"
+    },
+    {
+      "name": "directions_standing_computer_removed",
+      "value": "コンピュータが削除済み"
+    },
+    {
+      "name": "directions_task_review",
+      "value": "確認待ち"
+    },
+    {
+      "name": "directions_task_stuck",
+      "value": "停滞"
+    },
+    {
+      "name": "directions_task_planned",
+      "value": "未開始"
+    },
+    {
+      "name": "push_intercepts_title",
+      "value": "通知インターセプト (/ln-mode)"
+    },
+    {
+      "name": "push_intercepts_unsupported_title",
+      "value": "通知インターセプトは利用できません"
+    },
+    {
+      "name": "push_intercepts_unsupported_message",
+      "value": "Hub をアップデートすると低ノイズモードと保留通知を確認できます。"
+    },
+    {
+      "name": "push_ln_mode_title",
+      "value": "低ノイズモード (/ln-mode)"
+    },
+    {
+      "name": "push_ln_mode_subtitle",
+      "value": "重要度の低い通知や重複通知を保留し、必要な通知だけを届けます。"
+    },
+    {
+      "name": "push_ln_mode_off_note",
+      "value": "低ノイズモードはオフです。通知は通常通り配信されます。"
+    },
+    {
+      "name": "push_intercepts_failed",
+      "value": "保留中の通知を読み込めませんでした。接続を確認して再試行してください。"
+    },
+    {
+      "name": "push_intercepts_empty",
+      "value": "本日保留された通知はありません。"
+    },
+    {
+      "name": "push_intercepts_no_summary",
+      "value": "概要なし"
+    },
+    {
+      "name": "push_intercepts_p1_header",
+      "value": "P1 · 要確認"
+    },
+    {
+      "name": "push_intercepts_p2_header",
+      "value": "P2 · サイレント"
+    },
+    {
+      "name": "push_intercept_reason_dedup",
+      "value": "過去 12 時間以内に関連通知が送信済み"
+    },
+    {
+      "name": "push_intercept_reason_silent",
+      "value": "サイレント保持"
+    },
+    {
+      "name": "push_intercept_reason_briefing",
+      "value": "ブリーフィング用に保留"
+    },
+    {
+      "name": "owner_approval_title",
+      "value": "完全一致返信での承認"
+    },
+    {
+      "name": "owner_approval_unsupported_title",
+      "value": "承認設定は利用できません"
+    },
+    {
+      "name": "owner_approval_unsupported_message",
+      "value": "Hub をアップデートすると完全一致承認設定を利用できます。"
+    },
+    {
+      "name": "owner_approval_reply_toggle",
+      "value": "完全一致の返信でバッチ操作を承認"
+    },
+    {
+      "name": "owner_approval_persistent_toggle",
+      "value": "未回答の提案カードを回答まで保持"
+    },
+    {
+      "name": "owner_approval_toggle_footer",
+      "value": "デフォルトではオフです。完全一致の返信は表示された内容のみを1回承認し、常時ルールは作成しません。"
+    },
+    {
+      "name": "owner_approval_phrases_header",
+      "value": "承認フレーズ"
+    },
+    {
+      "name": "owner_approval_phrases_placeholder",
+      "value": "1行に1つの完全一致フレーズ"
+    },
+    {
+      "name": "owner_approval_phrases_footer",
+      "value": "1行に1フレーズ（最大8個・各1〜32文字・重複不可）。空にすると返信承認は無効になります。"
+    },
+    {
+      "name": "owner_approval_save_phrases",
+      "value": "フレーズを保存"
+    },
+    {
+      "name": "owner_approval_saved_toast",
+      "value": "承認フレーズを保存しました"
+    },
+    {
+      "name": "owner_approval_error_too_many",
+      "value": "承認フレーズは最大 8 個までです。"
+    },
+    {
+      "name": "owner_approval_error_length",
+      "value": "各フレーズは 1〜32 文字で入力してください。"
+    },
+    {
+      "name": "owner_approval_error_duplicate",
+      "value": "承認フレーズは重複できません。"
+    },
+    {
+      "name": "owner_approval_not_confirmed",
+      "value": "Hub が承認設定の変更を確認できませんでした。"
+    },
+    {
+      "name": "owner_approval_phrases_not_confirmed",
+      "value": "Hub が承認フレーズを確認できませんでした。"
+    },
+    {
+      "name": "phone_search_alias_push_intercepts",
+      "value": "push intercepts ln-mode 通知 低ノイズ"
+    },
+    {
+      "name": "phone_search_alias_owner_approval",
+      "value": "owner approval exact reply phrases 承認フレーズ"
+    },
+    {
+      "name": "storage_map_title",
+      "value": "ディスク使用マップ"
+    },
+    {
+      "name": "storage_map_rescan",
+      "value": "再スキャン"
+    },
+    {
+      "name": "storage_map_root",
+      "value": "コンピュータ"
+    },
+    {
+      "name": "storage_map_no_machine",
+      "value": "ストレージを確認できるコンピュータがありません。"
+    },
+    {
+      "name": "storage_map_scanning",
+      "value": "フォルダサイズをスキャンしています…"
+    },
+    {
+      "name": "storage_map_volume_used",
+      "value": "{used} / {total} 使用中"
+    },
+    {
+      "name": "storage_map_volume_free",
+      "value": "空き {free}"
+    },
+    {
+      "name": "storage_map_empty_folder",
+      "value": "このフォルダには表示できる項目がありません。"
+    },
+    {
+      "name": "storage_map_box_apps",
+      "value": "アプリ"
+    },
+    {
+      "name": "storage_map_box_personal",
+      "value": "個人ファイル"
+    },
+    {
+      "name": "storage_map_box_appdata",
+      "value": "アプリデータ"
+    },
+    {
+      "name": "storage_map_box_system",
+      "value": "システム"
+    },
+    {
+      "name": "storage_map_box_free",
+      "value": "空き領域"
+    },
+    {
+      "name": "storage_map_box_other",
+      "value": "その他"
+    },
+    {
+      "name": "storage_map_box_unmeasured",
+      "value": "未計測"
+    },
+    {
+      "name": "storage_map_box_bundle",
+      "value": "アプリ本体"
+    },
+    {
+      "name": "storage_map_box_cache",
+      "value": "キャッシュ"
+    },
+    {
+      "name": "storage_map_box_data",
+      "value": "データ"
+    },
+    {
+      "name": "storage_map_cat_cache",
+      "value": "キャッシュ"
+    },
+    {
+      "name": "storage_map_error_node_outdated",
+      "value": "ストレージマップを表示するには、このコンピュータ上の Persona を更新してください。"
+    },
+    {
+      "name": "storage_map_error_offline",
+      "value": "このコンピュータはオフラインです。再接続後に確認できます。"
+    },
+    {
+      "name": "storage_map_error_read_only",
+      "value": "このコンピュータのストレージは完全信頼されたデバイスからのみ閲覧できます。"
+    },
+    {
+      "name": "storage_map_error_unsupported",
+      "value": "ストレージマップを表示するには Hub を更新してください。"
+    },
+    {
+      "name": "storage_map_error_deadline",
+      "value": "コンピュータが時間内に応答しませんでした。再試行してください。"
+    },
+    {
+      "name": "storage_map_error_failed",
+      "value": "ディスク使用状況を読み込めませんでした。"
+    },
+    {
+      "name": "connector_status_starting",
+      "value": "起動中"
     }
   ]
 }

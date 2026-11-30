@@ -40,8 +40,17 @@ func (n *Node) launcherCheck(ctx context.Context, name string, models ...string)
 }
 
 // launcherCheckWith is launcherCheck with what launchers.check asked for: with assistantTurn, a claude launcher's
-// check runs as the assistant runs a turn of conversation (launchercheck_assistant.go).
+// check runs as the assistant runs a turn of conversation (launchercheck_assistant.go). A check that ended normally
+// with the CLI's error line as its answer (agy with its quota used up, from the shell or from its runtime) fails with
+// that line (#18444): "an answer came back" is not "the launcher works".
 func (n *Node) launcherCheckWith(ctx context.Context, name string, o launcherCheckOpts) proto.LauncherCheck {
+	res := n.launcherCheckRun(ctx, name, o)
+	res.FailOnCLIError()
+	return res
+}
+
+// launcherCheckRun runs the check and reads what the CLI or its runtime said.
+func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherCheckOpts) proto.LauncherCheck {
 	if proto.IsExternalLauncher(name) {
 		return proto.LauncherCheck{Agent: "claude", Error: externalRefusal(ctx, "adapter_probe_unsupported").Error()}
 	}
@@ -85,6 +94,10 @@ func (n *Node) launcherCheckWith(ctx context.Context, name string, o launcherChe
 	}
 	if h != nil {
 		if result, handled := n.runtimeLauncherCheck(ctx, h, name, dir, prompt, model); handled {
+			h.mu.Lock()
+			runtime := h.hello.Runtime
+			h.mu.Unlock()
+			result.QuotaScope = runtimeQuotaScope(runtime, name)
 			return result
 		}
 	}
@@ -162,6 +175,14 @@ func (n *Node) launcherCheckWith(ctx context.Context, name string, o launcherChe
 		text, err = run("")
 	}
 	res := proto.LauncherCheck{Agent: agent, Millis: int(time.Since(start).Milliseconds()), AssistantTurn: turn.on}
+	if _, managed := n.managedLauncher(name); !managed && !turn.on {
+		for _, l := range launcherQuotaScopes(n.cachedLaunchers()) {
+			if l.Name == name {
+				res.QuotaScope = l.QuotaScope
+				break
+			}
+		}
+	}
 	if ctx.Err() != nil {
 		// What it printed before the time ran out usually names the cause (an upstream 401 or 402, a proxy that
 		// refuses, a host that does not resolve); with nothing printed, how the command ended (#5951).

@@ -97,6 +97,14 @@ export struct QuickCommandSheet {
       starredMessages: tr('starred_messages'),
       archivedChats: tr('archived_chats'),
       exportChat: tr('export_chat'),
+      standingAuth: tr('standing_auth_title'),
+      fullSearch: tr('assistant_full_search_title'),
+      allChats: tr('flow_all_chats'),
+      openSpaces: tr('spaces_title'),
+      openDirections: tr('directions_title'),
+      openPushIntercepts: tr('push_intercepts_title'),
+      openOwnerApproval: tr('owner_approval_title'),
+      openStorageMap: tr('storage_map_title'),
       needsYou: tr('needs_you'),
       working: tr('working'),
       unread: tr('agent_group_unread'),
@@ -116,6 +124,14 @@ export struct QuickCommandSheet {
       showStarred: starredStore.isOffered(this.model),
       showArchived: this.model.connected,
       showExportChat: this.showExportChat,
+      showStandingAuth: this.model.connected,
+      showFullSearch: this.model.connected,
+      showAllChats: this.model.connected,
+      showSpaces: this.model.connected,
+      showDirections: this.model.connected,
+      showPushIntercepts: this.model.connected,
+      showOwnerApproval: this.model.connected,
+      showStorageMap: this.model.connected || this.model.machines.length > 0,
       isDark: this.env.dark,
       labels: this.paletteLabels()
     });
@@ -169,6 +185,14 @@ export struct QuickCommandSheet {
     if (entry.iconKey === 'star') return $r('sys.symbol.star_fill');
     if (entry.iconKey === 'archive') return $r('sys.symbol.archivebox');
     if (entry.iconKey === 'export') return $r('sys.symbol.share');
+    if (entry.iconKey === 'standing_auth') return $r('sys.symbol.checkmark_shield');
+    if (entry.iconKey === 'search') return Symbols.search;
+    if (entry.iconKey === 'all_chats') return Symbols.persona;
+    if (entry.iconKey === 'spaces') return Symbols.spaces;
+    if (entry.iconKey === 'directions') return $r('sys.symbol.pin');
+    if (entry.iconKey === 'push_intercepts') return $r('sys.symbol.bell_slash');
+    if (entry.iconKey === 'owner_approval') return $r('sys.symbol.checkmark_shield');
+    if (entry.iconKey === 'storage_map') return $r('sys.symbol.externaldrive');
     return Symbols.agent;
   }
 

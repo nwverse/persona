@@ -125,6 +125,15 @@ of a lazy list's scroll without an app frame, and the SwiftUI instrument does no
 with a switch per suspect part, measured alternately, attributes the cost instead. Builds or CI on the same Mac during a
 run move the numbers more than most fixes; log the load average with each run.
 
+## A lazy chat list needs geometry-driven XCUITest scrolling (#17853)
+
+At accessibility text sizes, `exists` can be true while the plan is still outside the lazy list's rendered viewport, and
+`isHittable` can become true during a scroll animation whose captured frame is already different. Full swipes in one
+direction can also skip the card completely. Bring the title into view, then use bounded short drags in the direction
+given by the control's actual `frame` until it sits in a safe part of the viewport; wait for the scroll to settle and
+check the title, every required control and the action again before capture. An XCUITest exit of zero is not a substitute
+for looking at the resulting light/dark and default/largest-text images.
+
 ## A reversed range traps on the audio tap's thread (#7740)
 
 A TestFlight iPhone crashed with `EXC_BREAKPOINT` (`brk 1`) on the recorder's input-tap queue, an `NSLock` and a
@@ -754,6 +763,24 @@ page and the newest message stays over the composer. A fade drawn by the footer 
 - **Whatever is drawn after the fade covers what is drawn before it.** The footer's gradient also dimmed Jump to Latest, which is
   an overlay of the list. The fog is now the list's first overlay; the navigator and the arrow come after it.
 
+## One piece too wide widens the whole stack (2026-11-29, #18438)
+
+- **A stack lays every flexible child out at its widest child's width.** `VStack` sizes itself to its widest child, then places
+  each child with that width, so the children that fill what they are offered take it too (the trick behind equal-width
+  buttons). The chat's pane is the transcript over the footer in one `VStack` (`ChatView.chatPane`): one footer piece wider than
+  the page made the transcript, the composer and, over the page, the top bar all that wide, and the page centred it.
+- **Where the page sits beside a column it then runs under the column.** On the open iPhone Duo on its side the In Progress
+  tray's waiting row, its whole wait line in its fixed-size status words, laid the conversation out about 700 pt wide in the
+  about 546 pt between the 320 pt sidebar column and the side bars: about 77 pt of it lay under the opaque column and as much
+  under the side bars, and nothing was dimmed, so it read as the column covering the page. On an iPhone the same fault ran the
+  page off both edges (#5702, the action bar's chips at the accessibility sizes; #13656, that status line).
+- **Fix the piece, then bound the container.** Shorten or truncate the piece (#13680 caps the status words). A container whose
+  width must never follow its content takes both bounds, `frame(minWidth: .zero, maxWidth: .infinity)`: it is then exactly as
+  wide as it is offered, and a piece too wide overflows only itself. `frame(maxWidth: .infinity)` alone still grows with a
+  wider child.
+- **Read the geometry off the screenshot.** An over-wide page is centred on its room: both edges overflow by the same amount and
+  the page is not dimmed. A column laid over the page instead leaves the page in place and dims it (`Theme.Split.overDim`).
+
 ## A blurred footer over a list beside the iPad's sidebar (2026-11-16, #9008)
 
 - `safeAreaBar(edge: .bottom)` gives a bar the system's scroll-edge blur, but beside the iPad's floating sidebar it took
@@ -1285,6 +1312,11 @@ Use an invalidation revision as the task key and handle the flag after completio
   `.contentShape(.rect)` on its square (`AttachPhotoCell`). Squares alone never show it: test with wide screenshots, panoramas and tall
   phone screenshots, all over each cell, not only its middle (`AttachGridTests`, `AttachGridTapTests`). The simulator has no camera, so
   its grid starts without the camera cell; on a phone the two-by-two beside it is built from the same stacks and overlaps the same way.
+- `.contentShape(.rect)` bounds the taps only: the button's accessibility frame (VoiceOver's cursor, an XCUITest element's `frame`)
+  stays the whole filled picture, 140 × 672 pt for a 1000 × 4800 photo in a 140 pt square. Write
+  `.contentShape([.interaction, .accessibility], .rect)` and both match the square. A chat thumbnail (`ChatThumbnail`) is laid out
+  the same way, and the photos you sent took taps over the messages next to them: the tall one's over the message under it, the
+  wide one's over the empty side of its row, and one sitting under another's reach opened nothing (#18234, `SentPhotoHitAreaTests`).
 - Under iPhone Duo's vertical bars the system draws the navigation bar's title as a row over the content, not in the side column with the buttons: a page that draws its own title shows the name twice. Remove the system's with `.toolbar(removing: .title)` while yours is on screen (`ChatView`, 2026-11-08).
 - A `GeometryReader` that ignores the safe area on an edge reports no inset of its own there (`safeAreaInsets.trailing` was 0 on iPhone Duo's outer display, where the system's bars take the right-hand column): a rail meant for that column came out 59 pt wide against the screen edge, half off it. Measure the column as a reader inside the safe area less one that ignores it (`ShellSideRail`, 2026-11-07).
 - Every page on the shell's strip draws its own bar, so each one has to switch to `ShellSideRail` on `\.shellRailEdge`; the moving bar only stands in while the strip slides. The optional Messages page was missed and put its bar back across the top whenever it was in front (#2318); `ShellSideRailTests` checks the pages' rails on an iPhone Duo.
@@ -3354,3 +3386,63 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
 - Members a deletion leaves constant (a `Bool { false }`, a modifier that returns `self`, a parameter only ever passed
   its default) go with it, or the next reader keeps working around a Mac that is not there (#13399's last PR removed
   `MacHover`, `MacSelectingList`, `DeferredDefaults`, `StyleSpec.MacChrome` and `kbOpenEntry`, which nothing set).
+
+## An App Shortcut inside `#if` is never registered (#17789, 2026-11-28)
+
+The App Intents metadata extractor reads `AppShortcutsProvider.appShortcuts` from the compiler's constant values and
+drops every `AppShortcut` wrapped in `#if` inside the builder, whichever branch is active, with no warning. The Swift
+list still had ten entries (`appShortcuts.count == 10` passed), but `Persona.app/Metadata.appintents/extract.actionsdata`
+held seven: Call Persona and Start Meeting had never reached the iPhone's Spotlight, Siri or Settings › Action Button.
+Put the `#if` around the whole provider (one list per platform) and check the built metadata, not the Swift list:
+`MessagePersonaIntentTests.theBuiltMetadataListsEveryAppShortcut` reads the hosting app's own `extract.actionsdata`.
+
+## A page's `.statusBarHidden` goes nowhere under an always-shown window (#18225, 2026-11-29)
+
+The image viewer hid its bars and said `.statusBarHidden(true)`, its cover's controller answered
+`prefersStatusBarHidden == true`, and the status bar stayed. The status bar belongs to the topmost shown window's
+controller: the toasts' window (`ToastWindow`, level normal + 1) is always shown, and its plain hosting controller said
+no. A cover presented over full screen also leaves the status bar to the page under it unless it captures it
+(`modalPresentationCapturesStatusBarAppearance`). The toasts' controller now decides as UIKit would in the shell's
+window alone (`ToastWindowHost`: the root, presented controllers that are full screen or capture it, their
+`childForStatusBar…`), and the page asks every window of its scene again once its cover's answer has changed: SwiftUI
+gives the cover its new answer a moment late, and windows asked before that kept the old one
+(`PagerScrollView.followStatusBar`). To see who decides, list the scene's windows with
+their level, `isHidden` and root controller's answer (the runtime CLI's `viewerStatusBar`): a hand-made UIKit cover with the
+zoom transition hid the status bar fine, which pointed away from SwiftUI.
+
+## A frame read after `ignoresSafeArea` is the safe part (#18225, 2026-11-29)
+
+`onGeometryChange` put after `.ignoresSafeArea()` on the image viewer's pager reported the frame inside the safe area
+(778 pt of an 874 pt screen), not the full screen it draws on, with the safe area in its proxy's `safeAreaInsets`;
+the bars' cover computed from it came out short by the status bar. Add the insets back (`ImageViewer.obscured`), and
+read the measured numbers through a debug probe before guessing (a named coordinate space changed nothing).
+
+## Extension refreshes must not undo navigation
+
+A background extension-page read can finish after a user selects a different space. Fence page reads, action answers,
+and their fallback reads with the foreground generation before replacing the view or presenting a link. An older
+completion must neither clear a newer action's busy state nor roll back its tab highlight. Restore authoritative tab
+selection after failure, cancellation or an answer that did not switch tabs, so the same choice remains retryable.
+Native space navigation follows track data; an optional extension navigation contribution is not a data capability.
+
+Tab highlighting needs its own monotonically increasing selection identity, captured synchronously on tap. Equality of
+values does not establish ownership when a user chooses B, A, then B again. Use the same model-owned preparation path
+for HTTP and displayed stream tabs so obsolete completions cannot restore a newer highlight or present their effects.
+
+## `JSONSerialization` overflows a 512 KB worker stack on deep MetricKit call stacks (#18817, 2026-11-30)
+
+`DevMetrics.scrubbed(_:)` previously parsed MetricKit diagnostic JSON with `JSONSerialization.jsonObject(with:)`, walked
+it recursively in Swift, and re-serialized it with `JSONSerialization.data(withJSONObject:options: [.sortedKeys,
+.prettyPrinted, .withoutEscapingSlashes])` on MetricKit's 512 KB background delivery queue. Each frame in a MetricKit
+`callStackTree` adds two JSON containers (the frame object and its `subFrames` array):
+
+- With `.sortedKeys`, Foundation's `_writeJSONObject` / `_writeJSONArray` sorts keys at every level through
+  `CFSortIndexes` → `CFStringCompareWithOptionsAndLocale` → `ucol_strcoll`, using ~4.3 KB of stack per call-stack frame
+  and hitting the stack guard (`SIGBUS`) around **118 call-stack frames** — routine for SwiftUI stacks.
+- Even without `.sortedKeys`, recursive `JSONSerialization.data` still overflows a 512 KB stack around 250–600 frames,
+  and `JSONSerialization.jsonObject` throws at Foundation's 512-container limit (~253 frames), silently discarding valid
+  deep crash stacks to `{}`.
+- Never round-trip arbitrary nested system trees (like `MXDiagnosticPayload`) through recursive `JSONSerialization` on a
+  512 KB worker thread. Scrub them with an iterative heap-backed JSON scanner (`DevMetrics.scrubbed(_:)`), skip payloads
+  already on disk before scrubbing, and run `jsonRepresentation()` on a larger-stack worker thread (`DevModeTests` tests
+  a 600-frame `callStackTree` on a 512 KB `pthread`).

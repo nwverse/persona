@@ -33,6 +33,9 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	if !editedAnswerAllowed(p.ix, r) {
 		return errInvalidEditedAnswer
 	}
+	if err := validateSenderSelection(p.ix, r); err != nil {
+		return err
+	}
 	for _, f := range p.ix.Fields {
 		if r.Allow != nil && *r.Allow && !f.Optional && strings.TrimSpace(r.Values[f.Key]) == "" {
 			return i18n.Err("hub-hub.fill_in", i18n.Args{"field": f.Label})
@@ -61,6 +64,14 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		<-a.done
 		return s.resolvePreparedAnswerAt(ctx, p, r, remember, authorization, expected)
 	}
+	if detachedWaitElapsedLocked(p) {
+		// The original deadline can elapse while a stored row is being read.
+		// A delayed timer must not extend the owner's execution authority.
+		gen := p.prepared.decisionGen
+		s.fleet.mu.Unlock()
+		s.expirePreparedGen(p, gen)
+		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
+	}
 	p.claimed = true
 	p.resolution = &r
 	p.endedBy = cmpOr(endedByOf("", &r), db.EndedBy(ctx)) // for the history: who answered (recordEndBy)
@@ -87,7 +98,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	case r.UserDenied():
 		a.reportStatus = "denied"
 		text = cmpOr(a.op.Denied, "The user declined the change: nothing changed.")
-		if note := strings.TrimSpace(r.Message); note != "" {
+		if note := sanitizeOwnerDenyNote(r.Message); note != "" {
 			text += " Owner note: " + note
 		}
 	case r.UserAllowed():

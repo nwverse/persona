@@ -1,4 +1,4 @@
-Answer another agent's card for the user when they said what to answer or told you to decide: each question by its own wording with an option label it offers (multi-select: an array); no free text (use agent_send). A card a 督办 message handed you is yours: answer a question or terminal dialog (an option's label or number), or allow/deny a permission, plan or dialog's Yes/No with allow, giving reason; kept as the task's decision, not the user's. You may always deny permissions/plans. Forms, secrets, allowing a message/reply as the user, spending or deletion, and folder-trust/Bypass Permissions dialogs are the user's: ask_escalate. Never other approvals or assistant questions.{{template "shared/mcp_language" .}}
+Answer a routed card as supervisor/internal reviewer, including routed internal assistant cards; never your own or a non-routed assistant card. Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items; never send legacy answers too. Each item's exact question takes options: one offered label for single-choice, several for multi-select, or one terminal label/number. Permissions/plans use allow and reason. Your answer becomes a task decision. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for task cards).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -7,33 +7,43 @@ Answer another agent's card for the user when they said what to answer or told y
   "properties": {
     "machine": {
       "type": "string",
-      "description": "the machine's id or name, as agents_list shows it"
+      "description": "id/name from agents_list"
     },
     "session_id": {
       "type": "string",
-      "description": "the agent's session id, or its first 8 characters"
+      "description": "session id or first 8 characters"
     },
     "interaction_id": {
       "type": "string",
-      "description": "the waiting interaction's id, from agents_list"
+      "description": "waiting interaction id from agents_list"
+    },
+    "answer_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["question", "options"],
+        "additionalProperties": false,
+        "properties": {
+          "question": { "type": "string" },
+          "options": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          }
+        }
+      }
     },
     "answers": {
       "type": "object",
-      "description": "each question's own wording → the option label to pick; a multi-select gives an array of labels",
-      "additionalProperties": {
-        "oneOf": [
-          { "type": "string" },
-          { "type": "array", "items": { "type": "string" } }
-        ]
-      }
+      "description": "legacy question→label(s); never with answer_items"
     },
     "allow": {
       "type": "boolean",
-      "description": "a permission or plan card: true allows (approves), false denies"
+      "description": "permission/plan: true allows/approves, false denies"
     },
     "reason": {
       "type": "string",
-      "description": "in a sentence, why this answer (kept with the task's decision)"
+      "description": "why; kept with the task decision"
     }
   }
 }

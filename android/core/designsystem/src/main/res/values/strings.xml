@@ -11,6 +11,7 @@
     <string name="designsystem_status_unknown">Unknown</string>
     <string name="designsystem_status_waiting">Waiting</string>
     <string name="designsystem_status_muted">Muted</string>
+    <string name="designsystem_status_error">Error</string>
     <!-- Layout density (Settings › Appearance › Layout density) -->
     <string name="designsystem_density_standard">Standard</string>
     <string name="designsystem_density_compact">Compact</string>
@@ -448,4 +449,6 @@
     <string name="designsystem_shortcuts_terminal">Terminal has priority</string>
     <string name="designsystem_shortcuts_terminal_keys">Esc, Tab, Shift + Tab, Ctrl + C, arrow keys</string>
     <string name="designsystem_load_image">Load image</string>
+    <string name="designsystem_show_full_text">Show full text</string>
+    <string name="designsystem_show_less">Show less</string>
 </resources>

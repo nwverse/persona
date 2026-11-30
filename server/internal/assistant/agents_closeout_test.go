@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -96,6 +97,31 @@ func TestCloseoutCheck(t *testing.T) {
 	}
 }
 
+func TestCloseoutNodeRequestDecode(t *testing.T) {
+	ft := newFleetTest(t)
+	ft.d.setSessions("mac", []proto.Session{stopped("s1", "x")})
+	s := ft.s
+	closeoutOn(t, s)
+
+	ctx := t.Context()
+	params := json.RawMessage(`{"session_id":"s1","cwd":"/code/app","future_field":true}`)
+	out, handled, err := s.NodeRequest(ctx, "mac", assistantwire.MethodCloseoutBrief, params)
+	if brief, ok := out.(assistantwire.CloseoutBriefResponse); !handled || err != nil || !ok || brief.Context == "" {
+		t.Fatalf("closeout brief: reply %#v, handled %v, err %v", out, handled, err)
+	}
+	out, handled, err = s.NodeRequest(ctx, "mac", assistantwire.MethodCloseoutCheck, params)
+	if check, ok := out.(assistantwire.CloseoutCheckResponse); !handled || err != nil || !ok || check.Reason == "" {
+		t.Fatalf("closeout check: reply %#v, handled %v, err %v", out, handled, err)
+	}
+
+	for _, method := range []string{assistantwire.MethodCloseoutBrief, assistantwire.MethodCloseoutCheck} {
+		out, handled, err := s.NodeRequest(ctx, "mac", method, json.RawMessage(`{"session_id":42}`))
+		if _, ok := err.(*json.UnmarshalTypeError); !handled || !ok || out != nil {
+			t.Errorf("%s: reply %#v, handled %v, want the JSON type error, got %v", method, out, handled, err)
+		}
+	}
+}
+
 // An app that does not know the switch leaves it as it was.
 func TestCloseoutSwitchSurvivesOlderApps(t *testing.T) {
 	s, _ := workService(t)
@@ -148,24 +174,5 @@ func TestCloseoutIsChecked(t *testing.T) {
 	}
 	if len(f.triageAsked) != 0 {
 		t.Fatalf("the model was asked %d times", len(f.triageAsked))
-	}
-}
-
-func TestCloseoutDelivery(t *testing.T) {
-	for name, tc := range map[string]struct {
-		reply string
-		state string
-		ok    bool
-	}{
-		"live":          {"<closeout status=\"done\" merged=\"yes\" deployed=\"yes\">\n</closeout>", deliveryLive, true},
-		"merged":        {"<closeout status=\"done\" merged=\"yes\" deployed=\"no\">\n</closeout>", deliveryMerged, true},
-		"at a pr":       {"<closeout status=\"blocked\" merged=\"no\">\nartifact: pr #12\nwaiting: review\n</closeout>", deliveryPR, true},
-		"nothing ships": {"<closeout status=\"done\" merged=\"n/a\" deployed=\"n/a\">\n</closeout>", deliveryNone, true},
-		"not done":      {"<closeout status=\"not_done\">\n</closeout>", "", false},
-		"its own line":  {"<closeout status=\"done\" merged=\"yes\" deployed=\"yes\">\n</closeout>\n交付：停在 PR；卡点：等 review；谁来解：用户", deliveryPR, true},
-	} {
-		if d, ok := deliveryMark(tc.reply); ok != tc.ok || d.State != tc.state {
-			t.Errorf("%s: delivery %+v ok=%v, want %q %v", name, d, ok, tc.state, tc.ok)
-		}
 	}
 }

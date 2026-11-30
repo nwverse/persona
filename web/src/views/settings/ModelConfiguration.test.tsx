@@ -241,10 +241,22 @@ describe.each([
   it("edits the child record's launcher, model and effort without redirecting to its category", async () => {
     await render();
     await open();
+    const trigger = () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(trigger().textContent).toContain(t("settings-modelconfiguration.follow_inherited_default"));
+    expect(dialog().textContent).toContain(t("settings-modelconfiguration.picker_hint_inherit"));
     await choose("launcher.custom");
-    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(trigger().textContent).toContain(t("settings-modelconfiguration.follow_launcher_default"));
+    expect(dialog().textContent).toContain(t("settings-modelconfiguration.picker_hint_provider"));
+    await act(async () => trigger().click());
     await flush();
-    await act(async () => [...dialog().querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent?.includes("Custom model"))!.click());
+    const options = [...dialog().querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    expect(options[0].textContent).toContain(t("settings-modelconfiguration.follow_launcher_default"));
+    expect(options[0].querySelector("[data-current-default-badge]")).toBeNull();
+    const defaultConcrete = options.find((b) => b.textContent?.includes("Default model"))!;
+    expect(defaultConcrete.querySelector("[data-current-default-badge]")?.textContent).toBe(t("ui-modelpicker.current_default"));
+    const customOption = options.find((b) => b.textContent?.includes("Custom model"))!;
+    expect(customOption.querySelector("[data-current-default-badge]")).toBeNull();
+    await act(async () => customOption.click());
     changeEffort("high");
     await act(async () => button(t("common.save"), dialog()).click());
     await flush();

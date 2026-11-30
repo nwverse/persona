@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type assistantProfileSaveState struct {
@@ -162,7 +163,7 @@ func (h *Hub) isMainOn(machine, session string) bool { return h.mainOf(machine, 
 // defaultAssistantMachine is where the hub would run the assistant: the hub's own machine, else the first one; never a
 // computer waiting to be confirmed (machine_trust.go). The manager's manager.json assistant.machine goes over it.
 func (h *Hub) defaultAssistantMachine() string {
-	machines := slices.DeleteFunc(h.machinesNow(), func(m *Machine) bool { return h.machineUntrusted(m.cfg.ID) || h.machineIsWork(m.cfg.ID) })
+	machines := slices.DeleteFunc(h.machinesNow(), func(m *Machine) bool { return h.machineUntrusted(m.cfg.ID) })
 	for _, m := range machines {
 		if m.cfg.Kind == "local" {
 			return m.cfg.ID
@@ -193,7 +194,7 @@ func (a assistantRemote) SendParams(ctx context.Context, machine, session string
 		LauncherNote string         `json:"launcher_note"` // the main chat ran on another launcher, and why (#4659)
 	}
 	err := a.call(ctx, assistantwire.MethodSendParams, assistantwire.SendParams{MachineID: machine, SessionID: session, Params: params,
-		Lang: string(a.h.contextLang(ctx)), Human: personSent(ctx), ReplyInput: legacyAppOwner(ctx)}, &res)
+		Lang: string(a.h.contextLang(ctx)), Human: personSent(ctx), ReplyInput: legacyAppOwner(ctx), OriginDeviceID: wireids.DeviceID(originDeviceID(ctx))}, &res)
 	if err != nil {
 		return nil, err
 	}

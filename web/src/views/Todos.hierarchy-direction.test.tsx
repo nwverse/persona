@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../lib/ids-wire";
 // Integration tests for #16939 (Sub-PR 2): effective direction resolution across list rows & TodoDetail,
 // unified TodoDetail ownership strip & subtasks on all templates, parent/child hierarchy in Status/Direction/Project
 // groupings, discoverable labeled grouping switcher, and strict todos_v2=false zero-regression guard.
@@ -63,6 +64,7 @@ const render = async ({
     { machine_id: "m1", session_id: "dir-growth", title: "Growth Direction" },
   ],
   grouping = "status",
+  foldChildren,
   selectedId,
 }: {
   todos: Todo[];
@@ -71,6 +73,7 @@ const render = async ({
   leaders?: string[];
   conversations?: unknown[];
   grouping?: "status" | "folder" | "direction";
+  foldChildren?: boolean;
   selectedId?: string;
 }) => {
   localStorage.setItem("persona.todos.grouping", grouping);
@@ -91,6 +94,7 @@ const render = async ({
       conversations,
       leaders,
       todos_v2: todosV2,
+      todos_v2_fold_children: foldChildren,
     },
   });
   await act(async () => root.render(<TodosView selectedId={selectedId} />));
@@ -107,8 +111,8 @@ beforeEach(async () => {
     if (path.includes("/kb")) {
       return {
         items: [
-          { slug: "core", name: "Core Project" },
-          { slug: "web", name: "Web Project" },
+          { id: "core", slug: "core", name: "Core Project" },
+          { id: "web", slug: "web", name: "Web Project" },
         ],
       };
     }
@@ -193,38 +197,38 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
         visible_count: 3,
         entries: [
           {
-            todo_id: "goal_parent",
-            folded_child_ids: ["personal_child"],
+            todo_id: todoID("goal_parent"),
+            folded_child_ids: [todoID("personal_child")],
             folded_count: 1,
           },
           // Intentionally unnested child in status view (simulates fold_children=false or surfaced item)
-          { todo_id: "cross_child" },
-          { todo_id: "leader_legacy" },
+          { todo_id: todoID("cross_child") },
+          { todo_id: todoID("leader_legacy") },
         ],
       },
       {
-        key: "other",
+        key: "other" as TodoBoardProjection["status_groups"][number]["key"],
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "personal_dir" }],
+        entries: [{ todo_id: todoID("personal_dir") }],
       },
     ],
     direction_groups: [
       {
-        direction_id: "dir-platform",
+        direction_id: conversationID("dir-platform"),
         label: "Platform Stream",
         counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, done: 0, total: 4 },
-        todo_ids: ["personal_child", "goal_parent", "leader_legacy", "personal_dir"],
+        todo_ids: [todoID("personal_child"), todoID("goal_parent"), todoID("leader_legacy"), todoID("personal_dir")],
       },
       {
-        direction_id: "dir-growth",
+        direction_id: conversationID("dir-growth"),
         label: "Growth Stream",
         counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 1 },
-        todo_ids: ["cross_child"],
+        todo_ids: [todoID("cross_child")],
       },
     ],
     sidebar_tree: [],
-    counts: {
+    counts: { can_wait: 0, todo: 0, cancelled: 0,
       needs_you: 0,
       in_progress: 4,
       pending_review: 0,
@@ -250,8 +254,14 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
     expect(detailDir.textContent).toContain("Platform Stream");
     expect(detailDir.dataset.directionInherited).toBe("true");
 
-    // Opening TodoDirectionPicker shows inherited hint and pre-selects dir-platform
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-change-direction]")!.click());
+    // Opening TodoDirectionPicker via sticky bar ⋯ menu shows inherited hint and pre-selects dir-platform
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const changeDirItem = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+      el.textContent?.includes(t("todos.detail_change_direction")),
+    )!;
+    expect(changeDirItem).toBeTruthy();
+    await act(async () => changeDirItem.click());
     await flush();
     expect(host.querySelector("[data-testid=todo-detail-direction-inherited]")?.textContent).toContain("Platform Stream");
     expect(host.querySelector<HTMLSelectElement>("[data-testid=todo-detail-direction-select]")?.value).toBe("dir-platform");
@@ -260,7 +270,7 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
   it("renders unified ownership strip on personal template without duplicate buttons, and renders clickable subtasks with status & direction mismatch", async () => {
     await render({ todos, todoBoard: board, todosV2: true, selectedId: "personal_child" });
 
-    // Personal template: ownership strip renders WITHOUT work_goal template badge or status summary
+    // Personal template: ownership breadcrumbs render inside sticky bar WITHOUT work_goal template badge or status summary
     const ownership = host.querySelector("[data-testid=todo-detail-ownership]")!;
     expect(ownership).toBeTruthy();
     expect(host.querySelector("[data-testid=todo-detail-template-badge]")).toBeNull();
@@ -271,9 +281,16 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
     const parentLink = ownership.querySelector<HTMLButtonElement>("[data-testid=todo-detail-parent-link]")!;
     expect(parentLink.textContent).toContain("Unify hierarchy UX");
 
-    // Action buttons rendered exactly once inside the strip (no duplicate title-row buttons)
-    expect(host.querySelectorAll("[data-testid=todo-detail-change-parent]")).toHaveLength(1);
-    expect(host.querySelectorAll("[data-testid=todo-detail-change-direction]")).toHaveLength(1);
+    // Direction & Parent goal actions live cleanly inside the sticky bar ⋯ menu (no duplicate top-row pill buttons)
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-detail-more-menu] button")!.click());
+    await flush();
+    const moreItems = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].map((el) => el.textContent ?? "");
+    expect(moreItems.filter((txt) => txt.includes(t("todos.detail_change_parent")))).toHaveLength(1);
+    expect(moreItems.filter((txt) => txt.includes(t("todos.detail_change_direction")))).toHaveLength(1);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
 
     // Clicking parent link opens goal_parent, which shows clickable subtasks with status & direction mismatch hint
     await act(async () => parentLink.click());
@@ -293,7 +310,7 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
     // Clicking a subtask navigates to that child
     await act(async () => items[1].click());
     await flush();
-    expect(host.querySelector<HTMLInputElement>("[data-testid=todos-detail-column] input[type=text]")?.value).toBe("Audit growth metrics");
+    expect(host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-title]")?.value).toBe("Audit growth metrics");
   });
 
   it("shows labeled grouping switcher and nests parent/child rows (expanded by default with collapse toggle + cross-section parent hints) in Direction and Project views", async () => {
@@ -382,5 +399,14 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
     await flush();
     expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-goal-children]")).toBeNull();
+  });
+
+  it.each(["status", "folder", "direction"] as const)("keeps children as separate rows in %s when folding is off", async (grouping) => {
+    await render({ todos, todoBoard: grouping === "direction" ? board : null, grouping, foldChildren: false });
+    const children = host.querySelector('[data-todo="personal_child"]');
+    expect(children).not.toBeNull();
+    expect(children?.closest("[data-testid=todo-goal-children]")).toBeNull();
+    expect(host.querySelector('[data-todo="goal_parent"] [data-testid=todo-goal-toggle]')).toBeNull();
+    expect(children?.querySelector("[data-testid=todo-parent-goal]")?.textContent).toContain("Unify hierarchy UX");
   });
 });

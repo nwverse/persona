@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { BrowserWindow, Menu, app, dialog, nativeTheme, protocol, screen, shell, powerMonitor, Notification } from "electron";
-import { parseDeepLink, parseHubAddress, inHub } from "./urls.js";
+import { parseDeepLink, parseHubAddress, inHub, hubMediaPermission } from "./urls.js";
 import { AdminWindow, keepNavigation, openNewWindowLink } from "./hub-links.js";
 import type { HubAddress } from "./urls.js";
 import { appPairingURL } from "./pairing.js";
@@ -8,6 +8,7 @@ import { parseConnectInput } from "./connect-input.js";
 import { classifyConnectError } from "./connect-errors.js";
 import { allowPinnedSessionRequest, isValidPin, verifyPinnedCertificate } from "./tls-pin.js";
 import type { HubPin } from "./tls-pin.js";
+import { setBadge } from "./badge.js";
 import { installDesktopIPC, DesktopNotifications } from "./ipc.js";
 import { applyDesktopThemeSource, parseDesktopThemeSource } from "./theme-source.js";
 import { applyMacSurfaceStyle, liquidGlassVibrancy, seedMacSurfaceState } from "./surface-style.js";
@@ -26,7 +27,7 @@ import type { UpdateMenuItem } from "./update-state.js";
 import { hubPartition } from "./sessions.js";
 import { installSmokeCapture } from "./smoke.js";
 import { installAutoUpdate } from "./updater.js";
-import { HubWindowLifecycle } from "./hub-window-lifecycle.js";
+import { HubWindowLifecycle, installHubBadgeReset } from "./hub-window-lifecycle.js";
 import { desktopPresence } from "./presence.js";
 import { NotchIsland, installIslandProtocol } from "./island.js";
 import { ISLAND_SCHEME } from "./island-page.js";
@@ -141,11 +142,12 @@ function secureHubWindow(window: BrowserWindow, openAdmin?: (url: string) => voi
     if (!keepNavigation(hub, url, targets)) event.preventDefault();
   });
   contents.on("will-attach-webview", event => event.preventDefault());
-  contents.session.setPermissionRequestHandler((_contents, permission, callback) => {
+  contents.session.setPermissionRequestHandler((_contents, permission, callback, details) => {
     // The web notification preference still resolves; the OS notification itself comes from Electron.
-    callback(permission === "notifications");
+    callback(permission === "notifications" || (permission === "media" && hubMediaPermission(hub, details.isMainFrame, details.requestingUrl)));
   });
-  contents.session.setPermissionCheckHandler((_contents, permission) => permission === "notifications");
+  contents.session.setPermissionCheckHandler((_contents, permission, _origin, details) =>
+    permission === "notifications" || (permission === "media" && hubMediaPermission(hub, details.isMainFrame, details.requestingUrl)));
 }
 
 /** Hub Admin's window (#16992): the Assistant window's hub session (its sign-in cookies, TLS pin and permission
@@ -238,10 +240,9 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     autoHideMenuBar: true,
     backgroundColor: initialBackground,
     ...(process.platform === "darwin" ? {
-      transparent: true,
       titleBarStyle: "hiddenInset" as const,
       trafficLightPosition: { x: 14, y: 19 },
-      vibrancy: initialVibrancy,
+      ...(initialStyle === "liquid-glass" ? { vibrancy: initialVibrancy } : {}),
       visualEffectState: "active" as const,
     } : {}),
     webPreferences: {
@@ -261,10 +262,13 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     },
   });
   mainWindow = current;
+  installHubBadgeReset(current, () => mainWindow, setBadge);
   let surfaceStyle: DesktopSurfaceStyle = initialStyle;
   if (process.platform === "darwin") {
-    seedMacSurfaceState(current, { vibrancy: initialVibrancy, background: initialBackground });
-    if (initialStyle !== "liquid-glass") applySurfaceStyle(current, "default");
+    seedMacSurfaceState(current, {
+      vibrancy: initialStyle === "liquid-glass" ? initialVibrancy : null,
+      background: initialBackground,
+    });
   }
   const readWindowChrome = (): DesktopWindowChrome => ({
     unifiedTitlebar: process.platform === "darwin",
@@ -392,8 +396,9 @@ async function showMain(): Promise<BrowserWindow | undefined> {
 
 async function showSetup(): Promise<void> {
   if (quitting) return;
-  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
   const isSettings = Boolean(mainWindow && !mainWindow.isDestroyed());
+  if (!isSettings) setBadge(undefined, 0);
+  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
   const isRecovery = !isSettings && connectionFailed && Boolean(hub);
   const bounds = isSettings
     ? { width: 760, height: 560, minWidth: 640, minHeight: 480 }

@@ -24,9 +24,24 @@ import (
 // TestMain runs the tests on a database of their own (dbtest, #583): other runs on the same machine do not touch it.
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
+// The external test fixture binds the same machine as the assistant without adding a DB import cycle.
+var testTodoState TodoStateMachine
+
+func SetTestTodoStateMachine(machine TodoStateMachine) { testTodoState = machine }
+
 // open connects to PERSONA_TEST_DATABASE_URL (a throwaway database; scripts/test/test-server.sh creates it on the hub machine)
 // and wipes every table so each test starts clean.
 func open(t testing.TB) *DB {
+	t.Helper()
+	d := connectTestDB(t)
+	if err := d.TruncateForTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// connectTestDB opens another pool on the fixture and preserves its rows.
+func connectTestDB(t testing.TB) *DB {
 	t.Helper()
 	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
 	if url == "" {
@@ -36,76 +51,9 @@ func open(t testing.TB) *DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.UseTodoState(testTodoState)
 	t.Cleanup(d.Close)
-	openCascade.once.Do(func() { openCascade.tables, openCascade.err = cascadeOfOpenTables(d) })
-	if openCascade.err != nil {
-		t.Fatal(openCascade.err)
-	}
-	if err := d.truncateNonEmpty(context.Background(), openCascade.tables); err != nil {
-		t.Fatal(err)
-	}
 	return d
-}
-
-// openTables are what open clears (with what refers to them): the union of the integration branch's list and master's
-// TruncateForTest. TruncateForTest alone does not clear lock_tests, client_ops, pair_tokens or device_sessions.
-var openTables = []string{"health_tells", "health_strength_sets", "health_strength_drafts", "health_strength_workouts", "health_strength_exercises", "health_intake", "push_device_retirements", "lock_tests", "client_ops", "devices", "device_tokens", "pair_tokens",
-	"device_sessions", "live_activities", "phone_tools", "node_sessions", "mail_accounts", "interactions", "settings",
-	"inbox_items", "kb_entities", "connector_secrets", "machine_systems", "machine_metrics", "machine_usage", "usage_dirs",
-	"sent_messages", "todos", "todo_agents", "assistant_always", "sent_as_user", "hub_push_sent", "urgent_calls", "model_usage",
-	"conversation_histories", "assistant_conversation_spaces", "logical_conversations", "conversation_segment_closures", "conversation_prepared_candidates", "assistant_entries", "assistant_captures"}
-
-// open empties what TRUNCATE openTables CASCADE did, a table only the cascade reaches included, and leaves a table
-// that had no row in that cascade its files: it truncates only what has a row.
-func TestOpenTruncatesOnlyTablesWithRows(t *testing.T) {
-	d, ctx := open(t), context.Background()
-	if !slices.Contains(openCascade.tables, "todo_decisions") || slices.Contains(openTables, "todo_decisions") {
-		t.Fatalf("todo_decisions is not a table only the cascade reaches: %v", openCascade.tables)
-	}
-	if _, err := d.pool.Exec(ctx, `INSERT INTO todos (id, title) VALUES ('t1', 'x');
-		INSERT INTO todo_decisions (id, todo_id, question, choice, created_at) VALUES ('d1', 't1', 'q', 'c', now())`); err != nil {
-		t.Fatal(err)
-	}
-	file := func(table string) uint32 {
-		t.Helper()
-		var n uint32
-		if err := d.pool.QueryRow(ctx, `SELECT relfilenode FROM pg_class WHERE oid = to_regclass($1)`, table).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	devices := file("devices")
-	d = open(t)
-	var rows int
-	if err := d.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM todos) + (SELECT count(*) FROM todo_decisions)`).Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("%d rows left, %v", rows, err)
-	}
-	if file("devices") != devices {
-		t.Fatal("an empty table was truncated")
-	}
-}
-
-// openCascade is what TRUNCATE openTables CASCADE empties, worked out by the first open: each open migrates the same
-// database to the same tables.
-var openCascade struct {
-	once   sync.Once
-	tables []string
-	err    error
-}
-
-// cascadeOfOpenTables is openCascade's tables. Each of openTables must be there: TRUNCATE naming a table the database
-// lacks fails, and truncateCascade alone would leave a renamed or dropped one out without a word.
-func cascadeOfOpenTables(d *DB) ([]string, error) {
-	tables, err := d.truncateCascade(context.Background(), openTables)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range openTables {
-		if !slices.Contains(tables, name) {
-			return nil, fmt.Errorf("open clears %s, which the migrated database does not have", name)
-		}
-	}
-	return tables, nil
 }
 
 // templates are the databases migratedDatabase copies: one per sets, migrated once per test binary.
@@ -839,6 +787,39 @@ func TestPhoneToolsRevokedCredentialKeepsPreviousTools(t *testing.T) {
 	}
 }
 
+// A reinstall keeps the credential but starts a new push id: the new registration replaces the old id's rows, and
+// leaves other credentials' and credential-less rows alone.
+func TestPhoneToolsNewDeviceIDReplacesTheSameCredentialsOlderRegistration(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	for _, id := range []string{"credential-phone", "credential-pad"} {
+		if err := d.CreateDeviceToken(ctx, DeviceToken{ID: id, Name: "Device", Kind: "phone", Role: "full"}, "hash-"+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	health := []proto.Tool{{Name: "phone_device_info"}, {Name: "phone_health_summary"}}
+	for _, r := range []PhoneToolRegistration{
+		{DeviceID: "old-push-id", Platform: "ios", CredentialID: "credential-phone", Tools: health},
+		{DeviceID: "pad-push-id", Platform: "ios", CredentialID: "credential-pad", Tools: health},
+		{DeviceID: "legacy", Tools: health},
+		{DeviceID: "new-push-id", Platform: "ios", CredentialID: "credential-phone", Tools: []proto.Tool{{Name: "phone_device_info"}}},
+	} {
+		if err := d.ReplacePhoneTools(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := d.PhoneTools(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := map[string]int{}
+	for _, r := range got {
+		devices[r.DeviceID] = len(r.Tools)
+	}
+	if want := map[string]int{"new-push-id": 1, "pad-push-id": 2, "legacy": 2}; fmt.Sprint(devices) != fmt.Sprint(want) {
+		t.Fatalf("registrations = %v, want %v", devices, want)
+	}
+}
+
 func jsonEqual(t *testing.T, a, b string) bool {
 	t.Helper()
 	var x, y any
@@ -879,6 +860,36 @@ func TestNodeSessions(t *testing.T) {
 	_ = d.PutNodeSession(ctx, "server", "s1", NodeSession{Launcher: "cc_ds", Cwd: "/x", StartedAt: start, Tasks: []string{"tail log", "sleep"}})
 	if got, _ = d.NodeSessions(ctx, "server"); len(got["s1"].Tasks) != 2 || got["s1"].Tasks[0] != "tail log" {
 		t.Fatalf("tasks = %v", got["s1"].Tasks)
+	}
+}
+
+func TestNodeSessionLaunchProvenance(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine = "server"
+	old := time.Now().Add(-61 * 24 * time.Hour)
+	resumed := NodeSession{Launcher: "claude", ExternalResume: true}
+	put := func(machine, id string, s NodeSession) {
+		t.Helper()
+		if err := d.PutNodeSession(ctx, machine, id, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(machine, "external", resumed)
+	resumed.ExternalResume = false // a later writer that omits the origin
+	put(machine, "external", resumed)
+	got, err := d.NodeSessions(ctx, machine)
+	if err != nil || !got["external"].ExternalResume {
+		t.Fatalf("reloaded external resume = %+v, %v", got["external"], err)
+	}
+	put(machine, "external", NodeSession{Launcher: "claude", StartedAt: old})
+	put(machine, "runtime", NodeSession{Launcher: "claude", StartedAt: old, LaunchTranscript: "transcript"})
+	put(machine, "runtime", NodeSession{Launcher: "claude", StartedAt: old})
+	put(machine, "creation", NodeSession{Launcher: "claude", StartedAt: old, CreationID: "creation"})
+	put("another-machine", "other", NodeSession{Launcher: "claude", StartedAt: old})
+	ids, err := d.OlderPersonaStarts(ctx, machine)
+	slices.Sort(ids)
+	if err != nil || !slices.Equal(ids, []string{"runtime", "transcript"}) {
+		t.Fatalf("older starts = %v, %v", ids, err)
 	}
 }
 
@@ -1808,7 +1819,7 @@ func TestInteractionsNotCached(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer one.Close()
-	d = &DB{pool: one}
+	d = &DB{pool: wrapPool(one)}
 	for range 7 {
 		if _, err := d.Interactions(ctx, "m1", "", 10); err != nil {
 			t.Fatal(err)

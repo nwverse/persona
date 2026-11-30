@@ -547,6 +547,70 @@ func TestDurableHistoryBacksOffUnsupportedSourcesUntilNewActivity(t *testing.T) 
 	}
 }
 
+type contendedLogicalHistoryStore struct {
+	*logicalHistoryMemStore
+	revisionErr  error
+	observations int
+}
+
+func (st *contendedLogicalHistoryStore) ObserveConversationRevision(context.Context, string, string, int64) error {
+	st.observations++
+	return st.revisionErr
+}
+
+func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
+	active := placeholderSegment("main-segment", 0, "server", "main-chat", "", "active")
+	active.SourceHistory = "h1"
+	st := &contendedLogicalHistoryStore{
+		logicalHistoryMemStore: newLogicalHistoryMemStore(db.LogicalConversation{
+			MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
+			Segments: []conversationlog.Segment{active},
+		}),
+		revisionErr: db.ErrConversationSwitchBusy,
+	}
+	logs := 0
+	f := newFakeHub().withMachine()
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, _ ...any) {
+		if format == "assistant: synchronize durable conversation: %v" {
+			logs++
+		}
+	}}))
+	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
+	f.known["main-chat"] = true
+	rt := &historyRuntime{history: "h1", items: []proto.Item{{ID: "a1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "answer"}}}
+	f.answerNode(DeviceSessionItems, rt.page)
+	f.answerNode(DeviceAssistantHandoff, func(_ string, _ json.RawMessage) (any, error) {
+		return map[string]any{"summary": "summary"}, nil
+	})
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	s.history.mu.Lock()
+	s.history.now = func() time.Time { return now }
+	s.history.mu.Unlock()
+
+	s.historySweep(t.Context(), st)
+	if st.observations != 1 {
+		t.Fatalf("fixture did not reach revision observation: %d calls", st.observations)
+	}
+	if logs != 0 {
+		t.Fatalf("transient observation lock contention logged %d synchronization errors", logs)
+	}
+	key := searchKey{"server", "main-chat"}
+	s.history.mu.Lock()
+	_, backedOff := s.history.retry[key]
+	s.history.mu.Unlock()
+	if backedOff {
+		t.Fatal("transient observation lock contention installed a retry backoff")
+	}
+
+	// Once contention clears, the ordinary next sweep retries the observation.
+	st.revisionErr = nil
+	s.historySweep(t.Context(), st)
+	if st.observations != 2 {
+		t.Fatalf("contention suppressed the next normal observation: %d calls", st.observations)
+	}
+}
+
 func TestDurableHistoryMissingGenerationKeepsLegacyRuntimeFallback(t *testing.T) {
 	s, _, database, rt := historyFixture(t)
 	rt.mu.Lock()
@@ -931,5 +995,219 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 	partialAfter, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
 	if err != nil || partialAfter == nil || partialAfter.TailSeq == nil || !conversationlog.Covers(partialAfter.Coverage, 0, *partialAfter.TailSeq) {
 		t.Fatalf("uncovered offline session was not fully backfilled: %+v %v", partialAfter, err)
+	}
+}
+
+type deadlineCheckingHub struct {
+	Hub
+	delayMethod string
+	delay       time.Duration
+}
+
+func (h *deadlineCheckingHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method == h.delayMethod && h.delay > 0 {
+		select {
+		case <-time.After(h.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return h.Hub.DeviceCall(ctx, p)
+}
+
+type deadlineHistoryStore struct {
+	mu    sync.Mutex
+	pages []db.ConversationPage
+}
+
+func (m *deadlineHistoryStore) ConversationHistory(ctx context.Context, _, _ string) (*db.ConversationHistory, error) {
+	return nil, ctx.Err()
+}
+
+func (m *deadlineHistoryStore) PutConversationPage(ctx context.Context, page db.ConversationPage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pages = append(m.pages, page)
+	return nil
+}
+
+func (m *deadlineHistoryStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+	return nil, ctx.Err()
+}
+
+func (m *deadlineHistoryStore) ConversationItem(ctx context.Context, _, _, _, _ string) (*conversationlog.Item, error) {
+	return nil, ctx.Err()
+}
+
+func (m *deadlineHistoryStore) PutConversationSummary(ctx context.Context, _, _, _ string, _ int64, _ string) error {
+	return ctx.Err()
+}
+
+func (m *deadlineHistoryStore) ConversationHistoryStats(ctx context.Context) (db.ConversationHistoryStats, error) {
+	return db.ConversationHistoryStats{}, ctx.Err()
+}
+
+func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
+	var logs []string
+	var logMu sync.Mutex
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	s := New(Options{
+		Hub: &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
+	})
+	st := &deadlineHistoryStore{}
+
+	fullText := strings.Repeat("recovered-full-item-", 20)
+	var itemCalls int
+	var verifyCalls int
+	var callMu sync.Mutex
+
+	f.answerNode("session.item", func(_ string, _ json.RawMessage) (any, error) {
+		callMu.Lock()
+		itemCalls++
+		callMu.Unlock()
+		return proto.Item{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: fullText}, nil
+	})
+	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		callMu.Lock()
+		verifyCalls++
+		callMu.Unlock()
+		return map[string]any{"items": []proto.Item{}, "history": "h1", "from_seq": 1, "to_seq": 1}, nil
+	})
+
+	fromSeq, toSeq := 0, 1
+	page := historyPage{
+		Items: []proto.Item{
+			{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "truncated", FullSize: len(fullText)},
+		},
+		History: "h1",
+		FromSeq: &fromSeq,
+		ToSeq:   &toSeq,
+	}
+
+	// Simulate an HTTP request context with only 10ms left after a slow session.items call.
+	callerCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+
+	if err := s.historyRemember(callerCtx, st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 7); err != nil {
+		t.Fatalf("historyRemember failed under short caller deadline: %v", err)
+	}
+	if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("expected caller context to have expired during the 40ms upgrade, got %v", callerCtx.Err())
+	}
+
+	callMu.Lock()
+	gotItemCalls, gotVerifyCalls := itemCalls, verifyCalls
+	callMu.Unlock()
+	if gotItemCalls != 1 || gotVerifyCalls != 1 {
+		t.Fatalf("expected 1 session.item upgrade and 1 history verification, got item=%d verify=%d", gotItemCalls, gotVerifyCalls)
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.pages) != 1 || len(st.pages[0].Items) != 1 {
+		t.Fatalf("expected 1 persisted page with 1 item, got %+v", st.pages)
+	}
+	if got := st.pages[0].Items[0]; got.ID != "i1" || got.Text != fullText {
+		t.Fatalf("expected upgraded full item to be persisted, got %+v", got)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	for _, line := range logs {
+		if strings.Contains(line, "persist history page") {
+			t.Fatalf("unexpected persist error log: %s", line)
+		}
+	}
+}
+
+func TestHistoryRememberHonorsServiceShutdown(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := New(Options{Hub: f, Logf: testLogf(t)})
+	st := &deadlineHistoryStore{}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	cancelRun()
+	s.running.Store(&runCtx)
+
+	fromSeq, toSeq := 0, 1
+	page := historyPage{
+		Items:   []proto.Item{{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "ok"}},
+		History: "h1",
+		FromSeq: &fromSeq,
+		ToSeq:   &toSeq,
+	}
+	err := s.historyRemember(t.Context(), st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 1)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when service runCtx is canceled, got %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.pages) != 0 {
+		t.Fatalf("expected no page persisted after service shutdown, got %d", len(st.pages))
+	}
+}
+
+func TestHistoryPageOmitsFromSeqOnNewestAndBeforePages(t *testing.T) {
+	st := newMemHistoryStore()
+	f := newFakeHub().withMachine()
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
+	f.known["main-chat"] = true
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+		return nil, fmt.Errorf("unexpected live fallback read: %s", raw)
+	})
+
+	err := st.PutConversationPage(t.Context(), db.ConversationPage{
+		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+		FromSeq: 0, ThroughSeq: 6, Tail: true,
+		Items: []proto.Item{
+			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q1"},
+			{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "a1"},
+			{ID: "u2", Seq: 3, Role: "user", Kind: proto.KindText, Text: "q2"},
+			{ID: "a2", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "a2"},
+			{ID: "u3", Seq: 5, Role: "user", Kind: proto.KindText, Text: "q3"},
+			{ID: "a3", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "a3"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newest := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+	if newest.FromSeq != nil {
+		t.Fatalf("newest page must omit from_seq, got %d", *newest.FromSeq)
+	}
+	if newest.ToSeq == nil || *newest.ToSeq != 6 || newest.HasMore == nil || !*newest.HasMore || len(newest.Items) != 4 {
+		t.Fatalf("unexpected newest page: %+v", newest)
+	}
+
+	older := readHistory(t, s, "main-chat", map[string]any{"before_seq": 3, "limit": 80, "lazy_images": true})
+	if older.FromSeq != nil {
+		t.Fatalf("before_seq page must omit from_seq, got %d", *older.FromSeq)
+	}
+	if older.ToSeq == nil || *older.ToSeq != 2 || older.HasMore == nil || *older.HasMore || len(older.Items) != 2 {
+		t.Fatalf("unexpected older page: %+v", older)
+	}
+
+	catchUp := readHistory(t, s, "main-chat", map[string]any{"after_seq": 2, "lazy_images": true})
+	if catchUp.FromSeq == nil || *catchUp.FromSeq != 2 || catchUp.ToSeq == nil || *catchUp.ToSeq != 6 || catchUp.HasMore != nil || len(catchUp.Items) != 4 {
+		t.Fatalf("unexpected after_seq page: %+v", catchUp)
+	}
+
+	foldRange := readHistory(t, s, "main-chat", map[string]any{"from_seq": 2, "through_seq": 4, "lazy_images": true})
+	if foldRange.FromSeq == nil || *foldRange.FromSeq != 1 || foldRange.ToSeq == nil || *foldRange.ToSeq != 4 || foldRange.HasMore != nil {
+		t.Fatalf("unexpected through_seq page: %+v", foldRange)
 	}
 }
