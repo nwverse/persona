@@ -88,9 +88,13 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     if (!body) return;
     void go(body, "allow");
   };
+  // An outward card under confirmation offers no Always, except a routine's own send grant (#18642: routine_sends with
+  // the manager keeping it), whose confirmation step then sends that Always, not a plain Allow.
+  const routineGrant = ix.always_honored === true && (ix.routine_sends?.length ?? 0) > 0;
+  const alwaysOffered = offersAlways(ix) && !editable.changed && (!review.impact || routineGrant);
   const allowAlways = () => {
     if (anyBusy || sending.current || !editable.canAllow || editable.changed) return;
-    if (review.request("allow")) return;
+    if (review.request("always")) return;
     void go({ allow: true, always: true }, "always");
   };
   const confirm = () => {
@@ -99,6 +103,10 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     review.cancel();
     if (choice === "reply") {
       void reply();
+      return;
+    }
+    if (choice === "always") {
+      if (!editable.changed) void go({ allow: true, always: true }, "always");
       return;
     }
     const body = editable.allow();
@@ -143,7 +151,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
           <RowConfirm open={confirming && editable.canAllow} onCancel={review.cancel} onConfirm={confirm}
             confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap gap-1.5">
             {/* Only where an Always is kept (offersAlways): never on the manager's own cards. */}
-            {!review.impact && offersAlways(ix) && !editable.changed && (
+            {alwaysOffered && (
               <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !editable.canAllow} onClick={allowAlways}>
                 {t("chat-interactions.always_allow")}
               </Button>
@@ -165,7 +173,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       {editable.editor}
       {questionOpen && <Suspense fallback={null}><ApprovalQuestion ix={ix} busy={anyBusy} onClose={() => setQuestionOpen(false)} /></Suspense>}
       <ApprovalImpactLine impact={review.impact} />
-      {!review.impact && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
+      {(!review.impact || alwaysOffered) && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
     </Card>
   );
 }

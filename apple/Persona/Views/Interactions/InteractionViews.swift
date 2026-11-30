@@ -65,6 +65,12 @@ extension Interaction {
         return sessionID != ""
     }
 
+    /// The manager names what Always keeps (`alwaysLabel`) on a card of Claude Code's or its own: that is not the
+    /// conversation's session rule (a routine's send grant, #18642; a computer's apps), so the choice is not "in Session".
+    var alwaysNamesItsScope: Bool {
+        agentName == nil && !(alwaysLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// The card's symbol: its kind's, a link for an MCP link.
     var symbol: String { kind == .elicitation && elicitation?.isURL == true ? Theme.Icon.link : kind.symbol }
 
@@ -1337,7 +1343,9 @@ struct PermissionForm: View {
             .accessibilityIdentifier("owner-approval-exact-reply")
         }
         if interaction.offersAlways {
-            Button("Always Allow in Session") {
+            // A card whose Always is not the conversation's (its manager names what it keeps: a routine's send grant,
+            // #18642, a computer's apps) is not "in Session".
+            Button(interaction.alwaysNamesItsScope ? String(localized: "Always Allow") : String(localized: "Always Allow in Session")) {
                 Task { await model.resolve(interaction, Resolution(allow: true, always: true)) }
             }
             // One line on every platform (button labels never wrap): large text or a narrow card shrinks it.
@@ -2439,24 +2447,33 @@ struct BUIPermissionForm: View {
 
     private var choices: [ApprovalQuestion.Choice] { Self.choices(interaction) }
 
-    /// Allow (or Approve), Always only where the card offers it (`offersAlways`), Deny.
-    static func choices(_ interaction: Interaction) -> [ApprovalQuestion.Choice] {
+    /// What a choice does. Each choice is built with its action (`options`), so an answer goes by the choice picked,
+    /// never by its localized words (#18642 review: "Always Allow" for a card that names its scope was read as a Deny).
+    enum Action: Equatable, Sendable { case allow, ownerReply(String), always, deny }
+
+    /// Allow (or Approve), Always only where the card offers it (`offersAlways`), Deny, each with its action.
+    static func options(_ interaction: Interaction) -> [(choice: ApprovalQuestion.Choice, action: Action)] {
         if interaction.agentName != nil {
-            var c = [ApprovalQuestion.Choice(String(localized: "Approve [Interaction Views 905819]"))]
+            var c: [(choice: ApprovalQuestion.Choice, action: Action)] = [(ApprovalQuestion.Choice(String(localized: "Approve [Interaction Views 905819]")), .allow)]
             if interaction.offersAlways {
-                c.append(ApprovalQuestion.Choice(String(localized: "Always Approve"), detail: interaction.alwaysScopeDetail))
+                c.append((ApprovalQuestion.Choice(String(localized: "Always Approve"), detail: interaction.alwaysScopeDetail), .always))
             }
-            c.append(ApprovalQuestion.Choice(String(localized: "Deny")))
+            c.append((ApprovalQuestion.Choice(String(localized: "Deny")), .deny))
             return c
         }
-        var c = [ApprovalQuestion.Choice(String(localized: "Allow [Notification Actions ce7ef2]"))]
+        var c: [(choice: ApprovalQuestion.Choice, action: Action)] = [(ApprovalQuestion.Choice(String(localized: "Allow [Notification Actions ce7ef2]")), .allow)]
         if let phrase = interaction.ownerApprovalPhrase {
-            c.append(ApprovalQuestion.Choice(ownerApprovalReplyLabel(phrase)))
+            c.append((ApprovalQuestion.Choice(ownerApprovalReplyLabel(phrase)), .ownerReply(phrase)))
         }
-        if interaction.offersAlways { c.append(ApprovalQuestion.Choice(String(localized: "Always Allow in Session"), detail: interaction.alwaysScopeDetail)) }
-        c.append(ApprovalQuestion.Choice(String(localized: "Deny")))
+        if interaction.offersAlways {
+            let label = interaction.alwaysNamesItsScope ? String(localized: "Always Allow") : String(localized: "Always Allow in Session")
+            c.append((ApprovalQuestion.Choice(label, detail: interaction.alwaysScopeDetail), .always))
+        }
+        c.append((ApprovalQuestion.Choice(String(localized: "Deny")), .deny))
         return c
     }
+
+    static func choices(_ interaction: Interaction) -> [ApprovalQuestion.Choice] { options(interaction).map { $0.choice } }
 
     var body: some View {
         let choices = choices
@@ -2468,7 +2485,7 @@ struct BUIPermissionForm: View {
                      // Capped, the card scrolls what it asks over Send, which stays in view (#6605).
                      options: .panel(maxHeight: formCap.isFinite && formCap > 0 ? formCap : nil)) { answers in
             Haptics.tap()
-            Task { await model.resolve(interaction, Self.resolution(answers, choices: choices, interaction: interaction)) }
+            Task { await model.resolve(interaction, Self.resolution(answers, interaction: interaction)) }
         } context: { _ in
             if interaction.agentName != nil, let reason = interaction.reason, !reason.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -2507,18 +2524,18 @@ struct BUIPermissionForm: View {
     /// The command's lines before Show All: a few, over the card's choices and its field (Send stays in view under them).
     private static let commandLines = 4
 
-    static func resolution(_ a: ApprovalAnswers, choices: [ApprovalQuestion.Choice], interaction: Interaction? = nil) -> Resolution {
+    /// The answer for the choice picked (by its position among `options`, built the same way the card was), or a Deny
+    /// with the reason typed.
+    static func resolution(_ a: ApprovalAnswers, interaction: Interaction) -> Resolution {
         let reason = (a.custom[0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !reason.isEmpty { return Resolution(allow: false, message: reason) }
-        if let phrase = interaction?.ownerApprovalPhrase,
-           a.picks[0]?.first.map({ choices[$0].label }) == ownerApprovalReplyLabel(phrase) {
-            return Resolution(allow: true, ownerApprovalPhrase: phrase)
-        }
-        // The labels are localized: compare with the same localized words the choices were built from.
-        switch a.picks[0]?.first.map({ choices[$0].label }) {
-        case String(localized: "Allow [Notification Actions ce7ef2]"), String(localized: "Approve [Interaction Views 905819]"): return Resolution(allow: true)
-        case String(localized: "Always Allow in Session"), String(localized: "Always Approve"): return Resolution(allow: true, always: true)
-        default: return Resolution(allow: false)
+        let built = options(interaction)
+        guard let picked = a.picks[0]?.first, built.indices.contains(picked) else { return Resolution(allow: false) }
+        switch built[picked].action {
+        case .allow: return Resolution(allow: true)
+        case .ownerReply(let phrase): return Resolution(allow: true, ownerApprovalPhrase: phrase)
+        case .always: return Resolution(allow: true, always: true)
+        case .deny: return Resolution(allow: false)
         }
     }
 }

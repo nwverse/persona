@@ -9,7 +9,7 @@
   "mode_auto_detail": "リスクを自分で判断し、安全なものはそのまま実行します",
   "mode_bypass_permissions": "フルアクセス",
   "mode_bypass_permissions_detail": "何も確認しません。新規開始時のみ選択できます",
-  "mode_bypass_permissions_assistant_detail": "確認なしでファイルを編集し、コマンドを実行します。リスクがあります",
+  "mode_bypass_permissions_assistant_detail": "確認なしでファイルを編集し、コマンドを実行します。あなたとして送るメッセージは確認します。リスクがあります",
   "bypass_warning": "フルアクセス：確認なしでファイルを編集し、コマンドを実行します",
   "mode_launcher_default": "ランチャーに従う",
   "mode_launcher_default_detail": "何を確認するかは自身の承認設定で決まります。すでにすべて許可している場合もあります",

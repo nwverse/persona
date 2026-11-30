@@ -6,7 +6,7 @@ import { t } from "../i18n";
 import { ApiError, enc, errorText } from "./api";
 import { answerLines, endedText, type Resolution, type ResolveResult } from "./answered";
 import { fields } from "./elicitation";
-import { interactionCanAnswer } from "./format";
+import { interactionCanAnswer, uuid } from "./format";
 import { apiOp } from "./ops";
 import { endInteraction, markCardAnswerQueued, getSession, keepDelegated, useStore } from "./store";
 import { isSecretHandoff, isSecretRun, secretRunInput } from "./tool-detail";
@@ -179,20 +179,35 @@ export function usePendingLine(ix: Interaction): { pending: boolean; line: strin
   return { pending: true, line: t(offline ? "chat-interactions.pending_offline" : "chat-interactions.pending_sending", { answer: words }) };
 }
 
+/** How many times an answer asks the hub again while its op is still running (about 10 s each) before it gives up
+ *  saying how it went. */
+const PENDING_ASKS = 6;
+
 async function send(ix: Interaction, body: Resolution, headers?: Record<string, string>): Promise<CardAnswer> {
   try {
     // one op id for this answer: sent again through a gap (a hub restart), it is taken once
     const occurrence = ix.created_at ? { "X-Persona-Interaction-Created-At": ix.created_at } : undefined;
     const delivery = ix.can_queue_answer ? { Prefer: "respond-async" } : undefined;
-    const res = await apiOp<ResolveResult>(`/interactions/${enc(ix.id)}/resolve`, { method: "POST", json: body,
-      headers: delivery || occurrence || headers ? { ...delivery, ...occurrence, ...headers } : undefined });
+    const init = { method: "POST", json: body, opId: uuid(),
+      headers: delivery || occurrence || headers ? { ...delivery, ...occurrence, ...headers } : undefined };
+    let res = await apiOp<ResolveResult & { state?: string }>(`/interactions/${enc(ix.id)}/resolve`, init);
+    // A retry of this op while the first is still running comes back 202 {state:"pending"} (the hub waits about 10 s
+    // each time): no receipt, so the answer stays on its way and the same op is asked again until it says how it went
+    // (#18642: a routine's Always may still end as an allow once). {state:"unknown"}: the hub lost it; nothing to show.
+    for (let n = 1; res?.state === "pending" && n < PENDING_ASKS; n++) {
+      res = await apiOp<ResolveResult & { state?: string }>(`/interactions/${enc(ix.id)}/resolve`, init);
+    }
+    if (res?.state === "pending" || res?.state === "unknown") return { ok: false, error: t("chat-interactions.answer_outcome_unknown") };
     if (res?.status === "queued") {
       markCardAnswerQueued(ix);
       return { ok: true, already: false };
     }
-    // Answered already (here, its event missed; or elsewhere): the hub says with what, and the card shows that.
+    // Answered already (here, its event missed; or elsewhere): the hub says with what, and the card shows that. A fresh
+    // answer the hub says took effect otherwise (a routine's Always whose standing permission was not saved, #18642:
+    // an allow once) shows as what took effect too, never as what was sent.
     const already = res?.already === true;
-    const r: Resolution = already ? (res.resolution ?? {}) : redacted(ix, body);
+    const effective = res?.resolution && typeof res.resolution === "object" ? res.resolution : undefined;
+    const r: Resolution = already ? (res.resolution ?? {}) : effective ?? redacted(ix, body);
     // The assistant answered this question first (#544): it shows as its answer, which the user may change.
     if (already && r.answered_by === "assistant" && ix.kind === "question") {
       keepDelegated(ix, r);

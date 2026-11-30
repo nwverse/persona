@@ -4064,6 +4064,11 @@ final class AppModel {
                 toast = Toast(text, style: .success)
             }
             guard over() else { return }
+            if let effective = res.resolution, effective.standingPermissionNotSaved {
+                // The routine's Always took effect as an allow once (#18642): say so, never as the Always that was sent.
+                // It was allowed: nothing is sent again.
+                toast = Toast(String(localized: "Approved once; this routine’s standing permission could not be saved"), style: .info)
+            }
             if r.cancel == true, res.already != true || res.resolution?.cancel == true, let closed = Answered.answerLines(ix, r).first {
                 // Match Android's receipt for closing a question without an answer; keep another answer's "already" receipt.
                 toast = Toast(closed.answer, style: .success)

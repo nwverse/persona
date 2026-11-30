@@ -152,6 +152,12 @@ type Interaction struct {
 	// the owner (node/larkgate.go). Runtimes cannot declare it (node/runtimes_events.go clears it), and the
 	// manager honors it only on permission cards.
 	OutwardWrite bool `json:"outward_write,omitempty"`
+	// RoutineSends names, on a gated-command card of an assistant conversation in bypassPermissions, the sends it asks
+	// about when every one of them creates one plain text message in one exact chat (POST /conversations/<chat>/messages
+	// with a text body only: no reply, mention, file, image or mail): what a scheduled task's own send grant may cover
+	// (docs/assistant/unified-entry.md "A scheduled task's own send grant", #18642). Only the node's command gate sets it;
+	// the manager offers and uses such a grant only in a clean round of that task (assistant/schedule_send_grant.go).
+	RoutineSends []RoutineSend `json:"routine_sends,omitempty"`
 	// DecisionClass identifies which of the owner's six decision classes this trusted server-produced card
 	// belongs to. Runtimes and nodes cannot declare it (node/runtimes_events.go and assistant/fleet_ix.go clear it).
 	DecisionClass DecisionClass `json:"decision_class,omitempty"`
@@ -383,6 +389,15 @@ type Resolution struct {
 	// as conversation_always, not as a card (docs/extensions/connectors.md "Sent as the user"). Only the manager sets it; an
 	// answer from an app or a channel never carries it. An older manager does not send it.
 	Remembered bool `json:"remembered,omitempty"`
+	// RoutineGranted rides with Remembered when what the manager kept is a scheduled task's own send grant
+	// (Interaction.RoutineSends), not a conversation's "Always allow": the node's sent-as-user ledger records such a write
+	// as routine_grant (LarkThroughRoutine). Only the manager sets it.
+	RoutineGranted bool `json:"routine_granted,omitempty"`
+	// StandingPermission says, on the owner's Always answered on a card that offers a scheduled task's own send grant
+	// (#18642), whether that standing permission was saved: StandingPermissionSaved, or StandingPermissionNotSaved when
+	// the send was allowed once and the permission could not be saved (the answer then has no Always). Only the manager
+	// sets it; it comes back to the device that answered and stays in the history, so a replay says it too.
+	StandingPermission string `json:"standing_permission,omitempty"`
 	// PreKeys go in before Text (Keys after it): pick "Type something." by its number, type the answer, enter.
 	PreKeys []string `json:"pre_keys,omitempty"`
 	Dismiss bool     `json:"dismiss,omitempty"`

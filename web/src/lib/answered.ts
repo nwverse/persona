@@ -9,7 +9,8 @@ import type { Interaction, Question } from "./types";
 export type Resolution = Record<string, unknown>;
 
 /** The hub's answer to POST /interactions/{id}/resolve: {ok}, or {ok, already, status, resolution} for a card that
- *  was over already (answered elsewhere, or by this page when its event was missed). */
+ *  was over already (answered elsewhere, or by this page when its event was missed), or {ok, resolution} where what
+ *  took effect differs from what was sent (a routine's Always with standing_permission "not_saved", #18642). */
 export interface ResolveResult {
   ok?: boolean;
   already?: boolean;
@@ -53,6 +54,7 @@ export function answerLines(ix: Interaction, r: Resolution): AnswerLine[] {
       if (r.approve === true) return [{ label: "", answer: MODE_LABEL[str(r.mode)] ? t("lib-answered.approved_mode", { mode: MODE_LABEL[str(r.mode)] }) : t("lib-answered.approved") }];
       return [{ label: "", answer: str(r.feedback) ? t("lib-answered.rejected_feedback", { feedback: str(r.feedback) }) : t("lib-answered.rejected") }];
     case "permission":
+      if (r.allow === true && r.standing_permission === "not_saved") return [{ label: "", answer: t("lib-answered.allowed_once_not_saved") }];
       if (r.allow === true) return [{ label: "", answer: r.always === true ? t("lib-answered.always_allowed") : str(r.edited_text) ? t("lib-answered.allowed_edited") : t("lib-answered.allowed") }];
       if (r.allow === false) return [{ label: "", answer: str(r.message) && str(r.message) !== t("chat-interactions.denied_message") ? t("lib-answered.denied_reason", { reason: str(r.message) }) : t("lib-answered.denied") }];
       return [{ label: "", answer: t("lib-answered.handled") }];

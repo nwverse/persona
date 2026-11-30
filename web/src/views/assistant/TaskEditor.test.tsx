@@ -233,3 +233,80 @@ describe("the scheduled task editor's start grant", () => {
     expect(rows().map((r) => r.textContent)).toEqual(["old|id|/srv/app可编辑文件移除"]);
   });
 });
+
+// A scheduled task's own send grant (#18642): the editor lists the chats its runs send text messages into without
+// asking, each removable (DELETE …/send-grant with that key), shows nothing while there are none, and the full-access
+// hint says that messages sent as the owner still ask.
+describe("the scheduled task editor's send grant", () => {
+  const send = (chat: string, name?: string) => ({ key: `ex||POST /conversations/${chat}/messages`, gate: "ex", chat,
+    route: `POST /conversations/${chat}/messages`, chat_name: name, title: "飞书" }); // i18n-ignore
+  const granted = (sends: ReturnType<typeof send>[]): Task => ({
+    ...withRepeat(blankTask(), "daily", new Date(2026, 0, 2, 8)),
+    id: "t1",
+    title: "周会提醒",
+    prompt: "往团队群里发周会提醒",
+    time: "09:00",
+    permission_mode: "bypassPermissions",
+    send_grant: { sends, granted_at: "2026-11-01T09:00:00Z" },
+  });
+  const rows = () => [...dialog().querySelectorAll<HTMLElement>("[data-send-grant-chat]")];
+  const featuresBefore = getState().features;
+  const machinesBefore = getState().machines;
+  beforeEach(() => Object.assign(getState(), { features: ["task_send_grant"] }));
+  afterEach(() => Object.assign(getState(), { features: featuresBefore, machines: machinesBefore }));
+
+  it("shows nothing for a task without one, and says sends as you still ask in full access", async () => {
+    await open(granted([]));
+    expect(dialog().querySelector("[data-send-grant]")).toBeNull();
+    expect(dialog().textContent).toContain("以你的身份发出的消息");
+  });
+
+  it("lists each chat by its name and Remove takes out only that one", async () => {
+    const deletes: { url: string; body: unknown }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        deletes.push({ url: String(input), body: JSON.parse(String(init.body)) });
+        return json({ task: granted([send("oc_b")]) });
+      }
+      return json({ error: "not found" }, 404);
+    }));
+    await open(granted([send("oc_a", "团队群"), send("oc_b")]));
+    expect(dialog().textContent).toContain("无需确认即可发送");
+    expect(rows().map((r) => r.textContent)).toEqual(["团队群通过飞书发送文字消息移除", "oc_b通过飞书发送文字消息移除"]);
+    const remove = rows()[0].querySelector("button")!;
+    expect(remove.getAttribute("aria-label")).toBe("移除 团队群");
+    await act(async () => remove.click());
+    for (let i = 0; i < 4; i++) await act(async () => { await Promise.resolve(); });
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].url).toContain("/assistant/tasks/t1/send-grant");
+    expect(deletes[0].body).toEqual({ key: "ex||POST /conversations/oc_a/messages" });
+    expect(rows().map((r) => r.textContent)).toEqual(["oc_b通过飞书发送文字消息移除"]);
+  });
+});
+
+// Review findings 9 and 10 (#18642): the computer and a non-primary account are shown, and a hub that does not relay
+// DELETE …/send-grant (no task_send_grant) gets the list without Remove, saying why.
+describe("the send grant on an older hub, with an account and a computer", () => {
+  const featuresBefore = getState().features;
+  const machinesBefore = getState().machines;
+  afterEach(() => Object.assign(getState(), { features: featuresBefore, machines: machinesBefore }));
+  const task: Task = {
+    ...withRepeat(blankTask(), "daily", new Date(2026, 0, 2, 8)),
+    id: "t1", title: "周会提醒", prompt: "往团队群里发周会提醒", time: "09:00", permission_mode: "bypassPermissions",
+    send_grant: { sends: [{ key: "m1|ext|ex|2|POST /conversations/oc_a/messages", machine: "m1", plugin: "ext", gate: "ex", account: "2",
+      chat: "oc_a", route: "POST /conversations/oc_a/messages", chat_name: "团队群", title: "飞书" }, // i18n-ignore
+    // written for a card whose answer has not ended: not in force, never listed (#18642 review 3)
+    { key: "m1|ext|ex||POST /conversations/oc_p/messages", machine: "m1", gate: "ex", chat: "oc_p",
+      route: "POST /conversations/oc_p/messages", pending: "m1|s|ix|1|toolu" }] },
+  };
+
+  it("names the account and the computer, and offers no Remove the hub cannot relay", async () => {
+    Object.assign(getState(), { features: ["task_cron"], machines: [{ id: "m1", name: "工作机" }] });
+    await open(task);
+    expect(dialog().querySelectorAll("[data-send-grant-chat]")).toHaveLength(1);
+    const row = dialog().querySelector<HTMLElement>("[data-send-grant-chat]")!;
+    expect(row.textContent).toBe("团队群通过飞书发送文字消息 · 账号 2 · 工作机");
+    expect(row.querySelector("button")).toBeNull();
+    expect(dialog().textContent).toContain("更新 hub 后才能在这里移除");
+  });
+});

@@ -51,14 +51,52 @@ describe("answerCard", () => {
   it("答上：发到卡片的 resolve，卡片记下答了什么", async () => {
     apiOp.mockResolvedValue({});
     expect(await answerCard(ix, denyBody())).toEqual({ ok: true, already: false });
-    expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: { allow: false, message: "用户已拒绝" }, headers: { "X-Persona-Interaction-Created-At": ix.created_at } });
+    expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: { allow: false, message: "用户已拒绝" }, opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": ix.created_at } });
     expect(ended).toEqual([["p1", { ix, resolution: { allow: false, message: "用户已拒绝" }, already: false, handedBack: false }]]);
+  });
+
+  // #18642 review 5: a routine's Always whose standing permission was not saved took effect as an allow once; the
+  // receipt shows that, from the hub's effective resolution, not the Always that was sent.
+  it("records what took effect when the hub says it differs from what was sent", async () => {
+    const { answerLines } = await import("./answered");
+    apiOp.mockResolvedValue({ ok: true, resolution: { allow: true, standing_permission: "not_saved" } });
+    expect(await answerCard(ix, { allow: true, always: true })).toEqual({ ok: true, already: false });
+    expect(apiOp).toHaveBeenCalledTimes(1); // allowed once: never sent again
+    const [, end] = ended[0] as [string, { resolution: Record<string, unknown> }];
+    expect(end.resolution).toEqual({ allow: true, standing_permission: "not_saved" });
+    expect(answerLines(ix, end.resolution).map((l) => l.answer)).toEqual(["已批准一次；这个定时任务的长期授权未能保存"]); // i18n-ignore
+  });
+
+  // #18642 review 7: a retry of the same op while the first is still running comes back 202 {state:"pending"}. That is
+  // no receipt: the card stays on its way, the same op is asked again, and the receipt is the final resolution.
+  it("waits out the hub's pending receipt and records the final resolution, never what was sent", async () => {
+    let finish!: (v: unknown) => void;
+    apiOp.mockResolvedValueOnce({ state: "pending" })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const done = answerCard(ix, { allow: true, always: true });
+    await vi.waitFor(() => expect(apiOp).toHaveBeenCalledTimes(2));
+    expect(ended).toEqual([]); // still processing: no receipt yet
+    finish({ ok: true, resolution: { allow: true, standing_permission: "not_saved" } });
+    expect(await done).toEqual({ ok: true, already: false });
+    const ids = apiOp.mock.calls.map((c) => (c[1] as { opId?: string }).opId);
+    expect(ids[0]).toBeTruthy();
+    expect(ids[1]).toBe(ids[0]); // the same operation, never a new one
+    const [, end] = ended[0] as [string, { resolution: Record<string, unknown> }];
+    expect(end.resolution).toEqual({ allow: true, standing_permission: "not_saved" });
+  });
+
+  it("leaves no receipt when the hub cannot say how the answer went", async () => {
+    apiOp.mockResolvedValue({ state: "unknown" });
+    const out = await answerCard(ix, { allow: true, always: true });
+    expect(out.ok).toBe(false);
+    expect(ended).toEqual([]);
+    expect(apiOp).toHaveBeenCalledTimes(1);
   });
 
   it("leaves a handed-back receipt for a fresh hand back, as for an answer", async () => {
     apiOp.mockResolvedValue({ ok: true });
     expect(await answerCard(ix, { dismiss: true })).toEqual({ ok: true, already: false });
-    expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: { dismiss: true }, headers: { "X-Persona-Interaction-Created-At": ix.created_at } });
+    expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: { dismiss: true }, opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": ix.created_at } });
     expect(ended).toEqual([["p1", { ix, resolution: { dismiss: true }, already: false, handedBack: true }]]);
   });
 
@@ -114,10 +152,10 @@ it("keeps same-ID occurrences separate and sends the displayed occurrence", asyn
   expect(replacementResult).not.toBe(firstResult);
   expect(calls).toHaveLength(2);
   expect(calls[0]).toEqual(["/interactions/p1/resolve", {
-    method: "POST", json: allowBody(), headers: { "X-Persona-Interaction-Created-At": ix.created_at },
+    method: "POST", json: allowBody(), opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": ix.created_at },
   }]);
   expect(calls[1]).toEqual(["/interactions/p1/resolve", {
-    method: "POST", json: denyBody(), headers: { "X-Persona-Interaction-Created-At": replacement.created_at },
+    method: "POST", json: denyBody(), opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": replacement.created_at },
   }]);
   expect(firstResult.ok).toBe(true);
   expect(replacementResult.ok).toBe(true);
@@ -128,7 +166,7 @@ it("sends secret text unchanged and stores only a redacted receipt", async () =>
   const body = Object.freeze({ text: "synthetic-secret" });
   apiOp.mockResolvedValue({});
   expect(await answerCard(card, body)).toEqual({ ok: true, already: false });
-  expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: body, headers: { "X-Persona-Interaction-Created-At": card.created_at } });
+  expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: body, opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": card.created_at } });
   expect(ended[0]?.[1]).toMatchObject({ resolution: { text: "<redacted>" } });
   expect(body.text).toBe("synthetic-secret");
 });
@@ -145,7 +183,7 @@ it("redacts field and elicitation secrets by schema and name without mutating th
   const body = Object.freeze({ action: "accept", values, content });
   apiOp.mockResolvedValue({});
   expect(await answerCard(card, body)).toEqual({ ok: true, already: false });
-  expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: body, headers: { "X-Persona-Interaction-Created-At": card.created_at } });
+  expect(apiOp).toHaveBeenCalledWith("/interactions/p1/resolve", { method: "POST", json: body, opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": card.created_at } });
   expect(ended[0]?.[1]).toMatchObject({ resolution: {
     action: "accept", values: { hidden: "<redacted>", api_key: "<redacted>", visible: "<redacted>" },
     content: { hidden: "<redacted>", write: "<redacted>", TOKEN: "<redacted>", visible: "keep", count: 3, enabled: false },
@@ -169,5 +207,5 @@ it("answers an explicitly sessionless script card without a session lookup resul
   apiOp.mockResolvedValue({});
   const script = { ...ix, id: "script-request", session_id: "", tool_name: "personad_ask", agent: "script" };
   expect(await answerCard(script, allowBody())).toEqual({ ok: true, already: false });
-  expect(apiOp).toHaveBeenCalledWith("/interactions/script-request/resolve", { method: "POST", json: { allow: true }, headers: { "X-Persona-Interaction-Created-At": script.created_at } });
+  expect(apiOp).toHaveBeenCalledWith("/interactions/script-request/resolve", { method: "POST", json: { allow: true }, opId: expect.any(String), headers: { "X-Persona-Interaction-Created-At": script.created_at } });
 });

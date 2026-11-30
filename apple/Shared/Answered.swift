@@ -44,6 +44,9 @@ nonisolated enum Answered {
             }
             return [AnswerLine(label: "", answer: String(localized: "Send Back [Notification Actions a20f13]"))]
         case .permission:
+            if r.allow == true, r.standingPermissionNotSaved {
+                return [AnswerLine(label: "", answer: String(localized: "Approved once; this routine’s standing permission could not be saved"))]
+            }
             if r.allow == true {
                 return [AnswerLine(label: "", answer: r.always == true ? String(localized: "Always Allow") : String(localized: "Allow [Notification Actions ce7ef2]"))]
             }

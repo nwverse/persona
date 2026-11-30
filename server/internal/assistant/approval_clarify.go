@@ -56,15 +56,18 @@ type preparedApproval struct {
 }
 
 type clarifyAttempt struct {
-	done        chan struct{}
-	err         error
-	first       bool
-	clientMsgID string
-	text        string
-	originKey   string
-	sending     bool
-	turnStarted bool
-	turnEnded   bool
+	done chan struct{}
+	// routineGrant: the reservation an owner's Always holds while its send grant is staged (approval_resolve.go); a
+	// waiter whose caller leaves meanwhile waits for it, since the claim follows at once.
+	routineGrant bool
+	err          error
+	first        bool
+	clientMsgID  string
+	text         string
+	originKey    string
+	sending      bool
+	turnStarted  bool
+	turnEnded    bool
 }
 
 type clarifyDelivery struct {
@@ -185,6 +188,12 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending, auxiliary bool)
 		return proto.Resolution{}, errApprovalClarifying
 	case <-ctx.Done():
 		s.fleet.mu.Lock()
+		for a := p.prepared.attempt; a != nil && a.routineGrant; a = p.prepared.attempt {
+			// An owner's Always is being staged and claims the card next: its outcome, not an orphaned card, answers.
+			s.fleet.mu.Unlock()
+			<-a.done
+			s.fleet.mu.Lock()
+		}
 		settled := p.claimed || p.prepared.terminal
 		orphaned := false
 		if !settled && !auxiliary && p.ix.Resumable && s.fleet.interactions[p.ix.ID] == p {

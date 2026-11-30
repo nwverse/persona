@@ -111,6 +111,7 @@ describe("how the gate let it through", () => {
 
   it("always allowed in this chat", () => {
     expect(allowedBy({ kind: "conversation_always" })).toMatchObject({ label: "本对话始终允许", tone: "neutral" });
+    expect(allowedBy({ kind: "routine_grant" })).toMatchObject({ label: "此定时任务已获允许", tone: "neutral" });
   });
 
   it("shows an automatic send's exact authorization and does not call pending or failed delivery sent", () => {

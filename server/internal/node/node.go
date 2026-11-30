@@ -2927,7 +2927,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if p.Turns > 0 { // the phone pages by exchanges (user prompt + answer), not by rows
 			page, more, span := f.PageTurns(p.BeforeSeq, min(p.Turns, 10), 2000)
-			return withSpan(map[string]any{"items": items(fold(page)), "has_more": more}, span, false), nil
+			result := withSpan(map[string]any{"items": items(fold(page)), "has_more": more}, span, false)
+			if p.StrictRead { // read afresh from the transcript (exportFile): the manager's send grant needs to know (#18642)
+				result["strict_read"] = true
+			}
+			return result, nil
 		}
 		page, more, span := f.Page(p.BeforeSeq, limit)
 		result := withSpan(map[string]any{"items": items(fold(page)), "has_more": more}, span, p.StrictRead)

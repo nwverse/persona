@@ -33,7 +33,7 @@ nonisolated struct SentRule: Decodable, Hashable, Sendable {
     }
 }
 
-/// How the gate let a send through: a rule, "conversation_always", a card or "auto" (a kind the page does not know is
+/// How the gate let a send through: a rule, "conversation_always", "routine_grant" (a scheduled task's send grant), a card or "auto" (a kind the page does not know is
 /// shown as it is).
 nonisolated struct SentLetThrough: Decodable, Hashable, Sendable {
     var kind = ""
@@ -451,6 +451,9 @@ enum SentText {
         case "conversation_always":
             return SentAllowed(label: String(localized: "Always allowed in this chat"), tone: .neutral,
                                detail: String(localized: "You chose “Always allow” for this in the chat, so no card was shown."))
+        case "routine_grant":
+            return SentAllowed(label: String(localized: "Allowed for this scheduled task"), tone: .neutral,
+                               detail: String(localized: "You chose “Always allow” for this chat on one of the scheduled task’s runs, so no card was shown."))
         case "card":
             // `answeredBy` is empty when the user answered (in the app, on the phone, the Mac, the web or a chat channel, which
             // the ledger does not say), "assistant" when the assistant did, and anyone else is named: not the user's own word.

@@ -614,8 +614,11 @@ func (s *Service) waitDetachedCard(ctx context.Context, ix proto.Interaction) (p
 	if err != nil {
 		return proto.Resolution{}, err
 	}
-	if state.err != nil {
-		return proto.Resolution{}, state.err
+	s.fleet.mu.Lock()
+	stateErr := state.err // written under fleet.mu by the resolver (approval_resolve.go)
+	s.fleet.mu.Unlock()
+	if stateErr != nil {
+		return proto.Resolution{}, stateErr
 	}
 	if res.ApprovalID != "" && res.Allow != nil && *res.Allow {
 		// A detached Allow is a continuation fact, never an execution permit. The

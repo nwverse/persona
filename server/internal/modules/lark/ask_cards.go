@@ -174,8 +174,10 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 		if label == "" && (ix.Agent == "" || ix.Agent == "claude") && ix.SessionID != "" {
 			label = i18n.T(l, "assistant-feishu_cards.always_allow")
 		}
-		// The manager's word wins where it gave one (#3590): no button that would only allow once.
-		if kept := ix.AlwaysHonored; kept != nil && !*kept {
+		// The manager's word wins where it gave one (#3590): no button that would only allow once. A scheduled task's
+		// send grant is kept only from the owner's own full-access device in the app, which a chat's button is not
+		// (assistant/schedule_send_grant.go): the chat offers Allow and Deny there.
+		if kept := ix.AlwaysHonored; kept != nil && !*kept || len(ix.RoutineSends) > 0 {
 			label = ""
 		} else if kept != nil && label == "" {
 			label = i18n.T(l, "assistant-feishu_cards.always_allow")

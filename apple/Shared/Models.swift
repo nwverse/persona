@@ -3467,12 +3467,26 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
     /// An MCP form or link (`Elicitation.resolution`): accept, decline or cancel, and with a form's accept what was filled in.
     var action: String?
     var content: [String: JSONValue]?
+    /// Set by the hub only, on the owner's Always answered on a routine's send card (#18642): "saved", or "not_saved" when
+    /// the send was allowed once and the routine's standing permission could not be saved (the answer then has no Always).
+    var standingPermission: String?
     /// Runtime-only exact proposal reply. Excluded from CodingKeys so it can never become an ordinary resolution field.
     var ownerApprovalPhrase: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case answers, approve, mode, feedback, allow, always, message, keys, text, dismiss, cancel, option, options, values, reason, action, content
-        case preKeys = "pre_keys", answeredBy = "answered_by"
+        case preKeys = "pre_keys", answeredBy = "answered_by", standingPermission = "standing_permission"
+    }
+
+    /// The routine's standing permission asked for with Always was not saved: the send was allowed once (#18642).
+    var standingPermissionNotSaved: Bool { standingPermission == "not_saved" }
+
+    /// What an answer sends to the hub: never the hub's own word on a standing permission, even when it is built from a
+    /// receipt the hub sent back (`APIClient.resolve` posts this). Local copies keep the field.
+    var outbound: Resolution {
+        var r = self
+        r.standingPermission = nil
+        return r
     }
 
     static let dismissed = Resolution(dismiss: true)

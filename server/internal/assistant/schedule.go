@@ -137,6 +137,10 @@ type Task struct {
 	// schedule_grant.go). The hub's: only the owner's Start on the card of one of its rounds adds to it; no app body and
 	// no tool sets or widens it, and a change of the prompt or of where it runs drops it.
 	StartGrant *StartGrant `json:"start_grant,omitempty"`
+	// SendGrant: the owner let this schedule's own clean rounds send plain text messages into some exact chats without
+	// the card (#18642, schedule_send_grant.go). The hub's, as StartGrant: only the owner's Always allow on a send card of
+	// one of its rounds adds to it, and a change of the prompt or of where it runs drops it.
+	SendGrant *proto.RoutineSendGrant `json:"send_grant,omitempty"`
 	// CreatedBy is "assistant" for tasks Persona set up from a conversation.
 	CreatedBy string    `json:"created_by,omitempty"`
 	CreatedAt time.Time `json:"created_at,omitempty"`
@@ -404,6 +408,11 @@ type schedule struct {
 	rounds map[string][]schedRound
 	// clean: by conversation, the scheduled task whose clean round it is (schedule_grant.go noteCleanRound).
 	clean map[string]string
+	// sendOffers: by card, the scheduled task whose round raised a send card that offers its send grant
+	// (schedule_send_grant.go noteSendOffer); in memory only: after a hub restart such a card's Always allows once.
+	sendOffers map[string]sendOffer
+	// offersMu guards sendOffers alone: a leaf lock, taken also under fleet.mu when a card is admitted.
+	offersMu sync.Mutex
 	// deletedBy: by deleted task, the conversation whose cancel_followup / delete_routine deleted it, and when
 	// (deleteTaskFrom). That conversation's run asking for the task again is its own call, not the run bringing back
 	// what the user or another conversation deleted (scheduleOwn, #9090). Kept for runWatchTimeout, in memory only:
@@ -543,7 +552,15 @@ func (s *Service) loadSchedule(ctx context.Context) *schedule {
 		s.logf("load schedule failure notices: %v", err)
 	}
 	failureNotices.init()
+	// A send grant's pending entries were written for card occurrences of an earlier process: none can be answered now,
+	// so none ever comes into force (schedule_send_grant.go). Dropped here; saved with the next write if not now.
+	pendingDropped := dropPendingSendGrants(tasks)
 	sc.tasks, sc.runs, sc.briefFallbacks, sc.failureNotices, sc.loaded = tasks, runs, briefFallbacks, failureNotices, true
+	if pendingDropped {
+		if err := s.saveLocked(sc, slices.Clone(sc.tasks)); err != nil {
+			s.logf("schedule: drop pending send grants: %v", err)
+		}
+	}
 	upgraded := slices.Clone(sc.tasks)
 	if upgradeDefaultRoutines(upgraded) {
 		if err := s.saveLocked(sc, upgraded); err == nil {
@@ -2265,7 +2282,7 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 		}
 		t.pageHeader = header
 	}
-	legacyExecution := policy.legacyFallback && t.SessionID == "" && t.Space == "" && t.StartGrant == nil &&
+	legacyExecution := policy.legacyFallback && t.SessionID == "" && t.Space == "" && t.StartGrant == nil && t.SendGrant == nil &&
 		t.ExecutionMachineID == "" && t.Cwd == "" && model.override == (ModelBinding{})
 	fresh := t.startsFresh()
 	if fresh {
@@ -2336,10 +2353,11 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 	}
 	isolateScheduledConversation(&t, s.mayBeMainNow(ctx))
 	s.retargetFormerMainTask(ctx, &t, &run)
-	// A schedule the owner let start some kinds by itself runs each round in a new conversation of its own whose
+	// A schedule the owner let start some kinds by itself (or send into some chats, schedule_send_grant.go) runs each round in a new conversation of its own whose
 	// context leaves out the live snapshot (schedule_grant.go cleanRound): only such a round may use the grant. Not a
 	// retry: it goes on in the round's conversation, which has its earlier work, and its plans ask.
-	clean := t.SessionID == "" && !retried && t.grantEligible() && t.liveGrant(t.runGrantBasis) != nil
+	clean := t.SessionID == "" && !retried && t.grantEligible() &&
+		(t.liveGrant(t.runGrantBasis) != nil || t.liveSendGrant(t.runGrantBasis) != nil)
 	if t.SessionID != "" {
 		sourceCwd, sourceOK := s.taskSourceCwd(ctx, t)
 		if m, ok := s.device(ctx, t.MachineID); ok && m.Online && sourceOK {

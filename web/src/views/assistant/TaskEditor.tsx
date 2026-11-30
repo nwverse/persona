@@ -9,9 +9,9 @@ import { conversationPage } from "../../lib/conversation-page";
 import { shownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import {
-  BYPASS, CRON_EXAMPLES, DAY_NAMES, everyLabel, fromLocalInput, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
+  BYPASS, CRON_EXAMPLES, DAY_NAMES, everyLabel, fromLocalInput, grantedSends, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
   parseTime, PERMISSION_MODES, repeatsLabel, sameTask, taskBody, taskStartsFresh, taskTitle, toLocalInput, untilLabel, validateTask,
-  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type CronPreview, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
+  TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_SEND_GRANT_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type CronPreview, type GrantedSend, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task,
 } from "../../lib/routines";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Spinner, toast, useNow } from "../../ui/atoms";
@@ -182,6 +182,22 @@ export function TaskEditor({
       toast(errorText(e), "error");
     } finally {
       setUngranting("");
+    }
+  };
+
+  /** Stops one chat from receiving this task's messages without asking (#18642): its next send there asks again. */
+  const [unsending, setUnsending] = useState("");
+  const removeSendGrant = async (key: string) => {
+    if (!saved || unsending) return;
+    setUnsending(key);
+    try {
+      const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/send-grant`, { method: "DELETE", json: { key } });
+      setSaved((s) => (s ? { ...s, send_grant: r.task.send_grant ?? null } : s));
+      onSaved(r.task);
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setUnsending("");
     }
   };
 
@@ -364,7 +380,7 @@ export function TaskEditor({
               <div ref={reveal} role="alertdialog" aria-label={t("assistant-taskeditor.bypass_title")} className="mt-3 rounded-card bg-red-tint p-3">
                 <p className="text-[13px] font-medium text-red">{t("assistant-taskeditor.bypass_title")}</p>
                 <p className="mt-1 text-[12px] leading-relaxed text-ink-2">
-                  {t("assistant-taskeditor.bypass_body")}
+                  {t("assistant-taskeditor.bypass_body")} {t("assistant-taskeditor.bypass_sends_ask")}
                 </p>
                 <div className="mt-2.5 flex justify-end gap-2">
                   <Button tone="quiet" onClick={() => setAskBypass(false)}>{t("common.cancel")}</Button>
@@ -382,7 +398,7 @@ export function TaskEditor({
             ) : draft.permission_mode === BYPASS ? (
               <p className="mt-1.5 flex items-center gap-1.5 px-1 text-[11.5px] font-medium text-red">
                 <Icon name="info" size={13} />
-                {t("assistant-taskeditor.bypass_on")}
+                {t("assistant-taskeditor.bypass_on")} {t("assistant-taskeditor.bypass_sends_ask")}
               </p>
             ) : (
               <p className={HINT}>
@@ -393,6 +409,7 @@ export function TaskEditor({
           </section>
 
           {saved && <StartGrantSection task={saved} removing={ungranting} onRemove={(kind) => void removeGrant(kind)} />}
+          {saved && <SendGrantSection task={saved} removing={unsending} onRemove={(key) => void removeSendGrant(key)} />}
 
           {hasPush && (
             <section>
@@ -537,6 +554,53 @@ function StartGrantSection({ task, removing, onRemove }: { task: Task; removing:
         ))}
       </div>
       <p className={HINT}>{t("assistant-taskeditor.start_grant_note")}</p>
+    </section>
+  );
+}
+
+/** "Sends without asking" (#18642): the chats this task's own runs send text messages into without the card, each
+ *  with the service, the account when it is not the primary one and the computer its runs went to, and Remove where the
+ *  hub relays it (task_send_grant; an older hub has no route for it). Nothing when there are none: only Always allow on
+ *  one of its runs' send cards adds one. */
+function SendGrantSection({ task, removing, onRemove }: { task: Task; removing: string; onRemove: (key: string) => void }) {
+  const machines = useStore((s) => s.machines);
+  const canRemove = useStore((s) => hubHas(s.features, TASK_SEND_GRANT_FEATURE));
+  const sends = grantedSends(task);
+  if (!sends.length) return null;
+  const chat = (s: GrantedSend) => s.chat_name || s.chat;
+  const detail = (s: GrantedSend) => [
+    t("assistant-taskeditor.send_grant_detail", { service: s.title || s.gate }),
+    s.account && t("assistant-taskeditor.send_grant_account", { account: s.account }),
+    s.machine && (machines.find((m) => m.id === s.machine)?.name ?? s.machine),
+  ].filter(Boolean).join(" · ");
+  return (
+    <section data-send-grant>
+      <SectionTitle>{t("assistant-taskeditor.section_send_grant")}</SectionTitle>
+      <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+        {sends.map((s) => (
+          <div key={s.key} data-send-grant-chat className="flex items-center gap-3 px-3.5 py-2.5">
+            <Icon name="chat" size={14} className="shrink-0 text-ink-3" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-meta text-ink" title={chat(s)}>{chat(s)}</div>
+              <div className="text-submeta text-ink-3">{detail(s)}</div>
+            </div>
+            {canRemove && (
+              <Button
+                tone="quiet"
+                size="sm"
+                className="text-red enabled:hover:text-red pointer-coarse:min-h-11"
+                busy={removing === s.key}
+                disabled={!!removing}
+                aria-label={t("assistant-taskeditor.start_grant_remove_label", { place: chat(s) })}
+                onClick={() => onRemove(s.key)}
+              >
+                {t("assistant-taskeditor.start_grant_remove")}
+              </Button>
+            )}
+          </div>
+        ))}
+      </div>
+      <p className={HINT}>{t("assistant-taskeditor.send_grant_note")}{canRemove ? "" : ` ${t("assistant-taskeditor.send_grant_update_hub")}`}</p>
     </section>
   );
 }

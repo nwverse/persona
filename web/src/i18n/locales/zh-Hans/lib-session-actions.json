@@ -9,7 +9,7 @@
   "mode_auto_detail": "自动评估操作风险，安全步骤将直接执行",
   "mode_bypass_permissions": "完全访问",
   "mode_bypass_permissions_detail": "所有操作均不经确认直接执行，仅可在新建会话时选择",
-  "mode_bypass_permissions_assistant_detail": "编辑文件和执行命令均不经确认，存在风险",
+  "mode_bypass_permissions_assistant_detail": "编辑文件和执行命令均不经确认，以你身份发出的消息仍会询问，存在风险",
   "bypass_warning": "完全访问：编辑文件和执行命令均不会向你确认",
   "mode_launcher_default": "跟随启动器",
   "mode_launcher_default_detail": "由启动器自身的审批设置决定是否确认，可能默认允许全部操作",

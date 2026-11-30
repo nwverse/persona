@@ -304,6 +304,7 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 			return nil, nil
 		}
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
+		t.SendGrant = nil  // nor a send grant
 		return &modelRecord{Revision: old.Revision + 1, Binding: b}, nil
 	}
 	p := ModelPurpose{ID: "task." + t.ID, Kind: "launcher", CategoryID: "assistant", Parent: "assistant", MachineID: s.taskMachine(ctx, *t)}
@@ -352,13 +353,16 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 	if b == old.Binding {
 		return nil, nil
 	}
-	if t.StartGrant != nil {
+	if t.StartGrant != nil || t.SendGrant != nil {
 		basis := t.grantBasis()
 		if b != (ModelBinding{}) {
 			basis = t.grantBasis(effective)
 		}
 		if t.liveGrant(basis) == nil {
 			t.StartGrant = nil
+		}
+		if t.liveSendGrant(basis) == nil {
+			t.SendGrant = nil
 		}
 	}
 	return &modelRecord{Revision: old.Revision + 1, Binding: b}, nil

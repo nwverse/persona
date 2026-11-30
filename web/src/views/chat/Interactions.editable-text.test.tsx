@@ -411,3 +411,39 @@ it("resets busy and sending after a failed resolve so retrying deny with the pre
     { path: "/interactions/p_edit/resolve", body: { allow: false, message: "retry this reason" } },
   ]);
 });
+
+// A routine's send card (#18642): with outward confirmation on (the default), the card still offers the Always the
+// manager keeps (always_honored with an always_label), and its confirmation sends that Always, not a plain Allow.
+it("keeps a routine send grant's Always through the confirmation step", async () => {
+  const routine = JSON.parse(JSON.stringify({
+    ...editable, id: "p_routine", outward_write: true, always_honored: true,
+    routine_sends: [{ gate: "ex", chat: "oc_team", route: "POST /conversations/oc_team/messages", chat_name: "Team" }],
+    always_label: "from now on, “Weekly reminder” sends messages to Team in its own runs on this computer without asking",
+  })) as Interaction;
+  act(() => root.render(<InteractionCard ix={routine} />));
+  const always = button(t("chat-interactions.always_allow"));
+  expect(always).toBeDefined();
+  expect(host.textContent).toContain("Weekly reminder");
+  act(() => always.click());
+  expect(calls).toEqual([]);
+  act(() => button(t("approval-impact.confirm")).click());
+  await flush();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].body).toEqual({ allow: true, always: true });
+});
+
+it("still offers no Always on an outward card whose Always nothing keeps", async () => {
+  const plain = JSON.parse(JSON.stringify({ ...editable, id: "p_plain", outward_write: true, always_honored: false })) as Interaction;
+  act(() => root.render(<InteractionCard ix={plain} />));
+  expect(button(t("chat-interactions.always_allow"))).toBeUndefined();
+});
+
+// Review 2, item 7: only a routine's send grant keeps Always through outward confirmation; another outward card whose
+// manager keeps a named Always (a named scope, a runtime's keep_always) behaves as before: no Always under confirmation.
+it("offers no Always on another outward card with a named, honored Always", async () => {
+  const named = JSON.parse(JSON.stringify({
+    ...editable, id: "p_named", outward_write: true, always_honored: true, always_label: "publish to this channel without asking",
+  })) as Interaction;
+  act(() => root.render(<InteractionCard ix={named} />));
+  expect(button(t("chat-interactions.always_allow"))).toBeUndefined();
+});

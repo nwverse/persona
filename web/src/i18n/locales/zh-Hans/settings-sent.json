@@ -24,6 +24,8 @@
   "by_auto_setting": "扩展自行发送 · {setting}",
   "detail_rule": "由网关规则自动放行。",
   "detail_always": "你曾在此对话中选择过「总是允许」，因此未弹出确认卡片。",
+  "by_routine": "此定时任务已获允许",
+  "detail_routine": "你曾在此定时任务的某次运行中对这个会话选择「总是允许」，因此未弹出确认卡片。",
   "detail_card": "系统弹出了确认卡片，并已获你允许。",
   "detail_card_by": "确认卡片由 {name} 回复。",
   "detail_assistant": "确认卡片由助手代你回复。",

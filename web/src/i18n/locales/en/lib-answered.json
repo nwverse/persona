@@ -13,6 +13,7 @@
   "allowed_edited": "Allowed (edited)",
   "denied_reason": "Denied: {reason}",
   "always_allowed": "Always allowed",
+  "allowed_once_not_saved": "Approved once; this routine’s standing permission could not be saved",
   "denied": "Denied",
   "handled": "Handled",
   "entered": "(Entered)",

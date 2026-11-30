@@ -1003,6 +1003,9 @@ func (n *Node) watchAgent(ctx context.Context, req sockRequest) (_ context.Conte
 // ask forwards an interaction to the hub and blocks until the phone answers, it expires, or the hook is cancelled.
 // It fails with errNodeGone when the hub connection ends first: a resumable hook then asks the next node.
 func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
+	if named, _ := ctx.Value(routineSendsKey{}).(bool); !named {
+		ix.RoutineSends = nil // only the command gate names what a scheduled task's send grant may cover (larkgate.go)
+	}
 	afterHookEvent(ctx) // a hook's card goes after its event
 	if c, ok := ctx.Value(codexApprovalOwner{}).(*codexConn); ok {
 		return c.askResumable(ctx, ix)

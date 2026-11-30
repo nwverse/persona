@@ -22,6 +22,8 @@ export const TASK_PUSH_FEATURE = "task_push";
 
 /** The hub feature that says it runs cron tasks (repeat "cron", Task.cron, GET /assistant/tasks/cron). */
 export const TASK_CRON_FEATURE = "task_cron";
+/** The hub relays DELETE …/send-grant (#18642): the editor offers Remove on a routine's send grant only with it. */
+export const TASK_SEND_GRANT_FEATURE = "task_send_grant";
 
 /** A new cron task's expression: 09:00 on weekdays. */
 export const DEFAULT_CRON = "0 9 * * 1-5";
@@ -115,6 +117,37 @@ export interface Task {
    *  ("machine|folder|read" or "…|edit", as Settings › Assistant's remembered rules). Only the owner adds to it, by
    *  ticking it on one of its runs' cards; the editor shows it and removes kinds (DELETE …/start-grant), never saves it. */
   start_grant?: StartGrant | null;
+  /** Read-only (#18642): the chats this task's own runs may send plain text messages into without the card. Only the
+   *  owner adds to it, by choosing Always allow on one of its runs' send cards; the editor shows it and removes sends
+   *  (DELETE …/send-grant), never saves it. */
+  send_grant?: SendGrant | null;
+}
+
+export interface SendGrant {
+  sends: GrantedSend[];
+  granted_at?: string;
+}
+
+/** One send a send grant covers: a plain text message into one exact chat through one gate (`title` its name for
+ *  people, as the card had it), keyed by `key` for Remove. */
+export interface GrantedSend {
+  key: string;
+  /** The computer the round that showed the card ran on: the grant covers that computer's runs only. */
+  machine?: string;
+  plugin?: string;
+  gate: string;
+  account?: string;
+  chat: string;
+  route: string;
+  chat_name?: string;
+  title?: string;
+  granted_at?: string;
+  /** Written for a card occurrence whose answer has not ended yet: not in force, never listed. */
+  pending?: string;
+}
+
+export function grantedSends(task: Pick<Task, "send_grant">): GrantedSend[] {
+  return (task.send_grant?.sends ?? []).filter((s) => s && !s.pending && typeof s.key === "string" && s.key && typeof s.chat === "string" && s.chat);
 }
 
 export interface StartGrant {

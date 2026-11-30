@@ -510,6 +510,7 @@ struct AssistantTaskEditor: View {
     @State private var runs: [APIClient.ScheduleRun] = []
     /// The kind whose Remove under Starts Without Asking is on its way (#8045).
     @State private var ungranting: String?
+    @State private var unsending: String?
     /// Presented as the "new task" sheet: nothing is saved unless Add (or Run Now) is tapped.
     private let creating: Bool
     /// The task as the sheet opened: Cancel asks first once it differs (Mac).
@@ -562,6 +563,7 @@ struct AssistantTaskEditor: View {
             }
             runsWithSection
             if let grant = saved?.startGrant, !grant.kinds.isEmpty { startGrantSection(grant) }
+            if let grant = saved?.sendGrant, !grant.sends.isEmpty { sendGrantSection(grant) }
             if showsPush { pushSection }
             if showsInbox { inboxSection }
             conversationSection
@@ -636,7 +638,8 @@ struct AssistantTaskEditor: View {
             Button("Allow Everything", role: .destructive) { draft.permissionMode = "bypassPermissions" }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When this task runs, it won't ask before running any command, changing any file or using any tool, and no one can stop it midway. Use it only for prompts you trust and whose mistakes you can live with.")
+            Text(String(localized: "When this task runs, it won't ask before running any command, changing any file or using any tool, and no one can stop it midway. Use it only for prompts you trust and whose mistakes you can live with.")
+                 + " " + String(localized: "Messages it sends as you (to a chat or by mail) still ask for your OK, unless you chose “Always Allow” for that chat on one of its runs."))
         }
         .onDisappear { if !creating { Task { await persist(leaving: true) } } }
         .task(id: saved?.id) {
@@ -696,6 +699,67 @@ struct AssistantTaskEditor: View {
             let t = try await api.revokeStartGrant(task: id, kind: kind)
             // only the grant: what is being edited stays as it is
             withAnimation(Theme.Motion.standard) { saved?.startGrant = t.startGrant }
+            Haptics.success()
+        } catch {
+            model.show(error)
+        }
+    }
+
+    /// Sends without asking (#18642): the chats this task's own runs send text messages into without the card, each with
+    /// the service, a non-primary account and the computer, and Remove where the hub relays it (`sendGrantFeature`: an
+    /// older hub has no route for it). Not drawn while there are none: only Always Allow on one of its runs' send cards
+    /// adds one.
+    private var canRemoveSendGrant: Bool { model.hubFeatures.contains(APIClient.sendGrantFeature) }
+
+    private func sendGrantDetail(_ send: APIClient.SendGrant.Send) -> String {
+        [String(localized: "Text messages through \(send.service)"),
+         send.account.map { String(localized: "account \($0) [Send Grant]") },
+         send.machine.map { TaskPlace.machineName($0) }].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func sendGrantSection(_ grant: APIClient.SendGrant) -> some View {
+        Section {
+            ForEach(grant.sends, id: \.key) { send in
+                HStack(spacing: Theme.Space.m) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(send.place).font(Theme.Font.body).lineLimit(2).truncationMode(.middle)
+                        Text(sendGrantDetail(send))
+                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer(minLength: Theme.Space.s)
+                    if !canRemoveSendGrant {
+                        EmptyView()
+                    } else if unsending == send.key {
+                        ProgressView()
+                    } else {
+                        Button(role: .destructive) { Task { await removeSendGrant(send.key) } } label: {
+                            Text("Remove [Start Grant]").lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(unsending != nil)
+                        .accessibilityLabel(String(localized: "Remove \(send.place)"))
+                    }
+                }
+            }
+        } header: {
+            Text("Sends without asking")
+        } footer: {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text("Runs of this scheduled task post text messages to these chats without your OK. To keep that safe, each run starts in a fresh conversation, and a run that read mail, Inbox, web pages or other outside content, a second message in the same run, replies, files and other chats still ask. Changing its instructions or where it runs clears this list.")
+                if !canRemoveSendGrant {
+                    Text("Update the hub to remove one here; changing the instructions also clears the list.")
+                }
+            }
+        }
+    }
+
+    private func removeSendGrant(_ key: String) async {
+        guard let id = saved?.id, let api = model.api, unsending == nil else { return }
+        unsending = key
+        defer { unsending = nil }
+        do {
+            let t = try await api.revokeSendGrant(task: id, key: key)
+            withAnimation(Theme.Motion.standard) { saved?.sendGrant = t.sendGrant }
             Haptics.success()
         } catch {
             model.show(error)
@@ -889,8 +953,11 @@ struct AssistantTaskEditor: View {
             Text("How It Runs")
         } footer: {
             if draft.permissionMode == "bypassPermissions" {
-                Label("Allow Everything: it won't ask before running commands or changing files.", systemImage: "exclamationmark.shield.fill")
-                    .foregroundStyle(Theme.danger)
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Label("Allow Everything: it won't ask before running commands or changing files.", systemImage: "exclamationmark.shield.fill")
+                        .foregroundStyle(Theme.danger)
+                    Text("Messages it sends as you (to a chat or by mail) still ask for your OK, unless you chose “Always Allow” for that chat on one of its runs.")
+                }
             } else {
                 Text(String(localized: "Scheduled tasks run in the background. When one needs your approval you get a notification, and it waits until someone responds. To let it run commands without asking, choose “Auto” (it judges the risk itself).")
                      + (draft.sessionID != nil ? String(localized: " When it continues in the original chat, that chat switches to these settings too.", comment: "Appended right after the previous sentence") : ""))

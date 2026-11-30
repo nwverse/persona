@@ -13,6 +13,7 @@
   "allowed_edited": "許可（編集済み）",
   "denied_reason": "拒否：{reason}",
   "always_allowed": "常に許可",
+  "allowed_once_not_saved": "1 回だけ承認しました。この定期タスクの常時許可は保存できませんでした",
   "denied": "拒否",
   "handled": "対応済み",
   "entered": "（入力済み）",

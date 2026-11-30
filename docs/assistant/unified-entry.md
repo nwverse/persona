@@ -1611,6 +1611,85 @@ writable task it hands out used to wait on its card however much the owner wante
   to), space, `facts` and `report` are the ones it was given under; editing any of them drops it, and so does deleting
   the task. The scheduled task's page lists the kinds with Remove (`DELETE /api/v1/assistant/tasks/{id}/start-grant`).
 
+### A scheduled task's own send grant
+
+A routine whose whole job is to post a message into a chat runs in `bypassPermissions`, yet a message sent as the owner
+is a hard boundary of the command gate, so every round raised a send card and waited on the phone, and the card's
+Always allow was dropped (#18642). The start grant's model above now covers that send too
+(`assistant/schedule_send_grant.go`). Every rule below leans the safe way: where something cannot be proven, the card
+asks.
+
+- **What a card can name**: only the node's command gate names, on a bypass card, the sends a grant could cover
+  (`proto.Interaction.routine_sends`; the node drops the field from every other card, a runtime's included). It names
+  them only for a gate the node proxies (its credentials stay in the node, which sends the call itself), when every call
+  it asks about creates one plain text message in one exact chat: `POST /conversations/<chat>/messages` with a static
+  JSON body of text and nothing that changes where or how it goes (no reply, thread, mention, file, image, card, rich
+  content or Markdown mode, no query, no `@file` body), sent as a sender the node can bind: on every gate, the headers
+  it forwards may only be `accept`, `accept-encoding`, `accept-language`, `content-type` and `user-agent`, and the
+  variables a call may set only `*_TIMEOUT`; the one exception is the routed account selector of the Agent API's
+  authenticated protocol (its `*-account` header and `*_ACCOUNT` variable), which the node reads into the call's
+  account and so into the grant's key. Any other declared header or variable (a custom sender header, a profile
+  variable, a second account-like header), on a gate shaped like the Agent API too, keeps the card, with Allow once
+  only. Each send names its extension (`plugin`), gate, account, chat and route, so
+  another extension reusing the command's name is another gate. **A gate the node does not proxy** (`auth: {"env":
+  true}`, or no `base_env` / several secrets) runs with its credentials in the assistant's process, where a script may
+  send as any account: its sends keep the per-send card, with Allow once only (no Always). It also gets no Sent ledger
+  rows, and so no "Allow this chat" rule. Replies, forwards, files, images, mail, deletion and lark-cli never qualify.
+- **Only behind a hub that can revoke it**: the hub says so in its hello (`send_grant_revoke`, and the feature
+  `task_send_grant` to the apps). Behind an older hub a manager neither offers, creates nor uses a send grant.
+- **Set**: only by the owner, with Always allow on such a card from one of that task's own rounds (the round the hub
+  noted, whose latest turn began with that task's prompt; a task whose rounds can be clean, as above; a conversation
+  the computer lists as Claude Code's own, not a runtime's). The card's Always label names the task and the chats (and
+  a non-primary account). The offer is installed as this very occurrence of the card is admitted, before anyone can
+  read or answer it, so a duplicate occurrence refused under the same id leaves the shown card's offer alone, and only
+  an offer of the same occurrence is ever dropped. The owner's Always is checked before any
+  claim and written only by the claim that wins the card, and only for an answer the hub vouches came from the owner's
+  own full-access device (`owner_answer`), for the occurrence that was shown: the sends, the computer the round ran
+  on, the chat's and the service's names for people go into the task's `send_grant`. A failed write releases the
+  claim, the card staying answerable. On a prepared card (the usual gate card) the write happens under a reservation of
+  the card and is **pending**: each entry carries the occurrence it was written for (`pending`) and is never in force.
+  Only the answer that wins the card settles it, before its outcome is recorded or anyone (the caller, the apps, the
+  history) is told: an owner's Always whose operation applied puts it in force; if that write fails (tried twice), the
+  answer is recorded as what the owner then got, an allow once, with no Always in its receipt and a note to the agent
+  that the standing permission was not saved. The answer says which (`standing_permission`: `saved` / `not_saved`) and
+  goes back to the device that answered, on a replay too: the web and iOS show "Approved once; this routine's standing
+  permission could not be saved" rather than the Always that was sent, and nothing is sent again. Only the winning
+  routine's own grant (its task, under its offer's basis) counts as saved; another routine's grant of the same chat
+  never does. The reservation is held from the staging write until the claim is published, so a waiter whose caller
+  left hears the claim's outcome. Any other end (the original caller went away, the card ended meanwhile,
+  the operation was not applied) drops it by occurrence, never by key, so a later approval of the same chat stays. An
+  answer that loses the card never touches what was staged, so it cannot drop the winner's entry. A caller that leaves
+  while an Always is being staged waits for the claim's outcome rather than leaving an orphaned card. A failed drop or a
+  crash before the outcome leaves entries pending: still never in force, and dropped when a manager next loads the
+  schedule (no occurrence of an earlier process can be answered then); the apps do not list them. A person's Always that cannot be kept is refused with its reason and the card stays
+  for Allow (once) or Deny, never taken as a one-time allow: an extension's or a chat's answer (`routine_send_owner`,
+  403; the Lark card does not offer it), a task edited since the card appeared, an offer lost to a hub restart (the
+  restored card offers no Always, and a late tap on it is refused too) or displaced, a failed save
+  (`routine_send_stale`, 409). The assistant's answer, Allow once, a tool call and an app body never set or widen it.
+- **Used only in a clean round, up to that send, on that computer**: the manager answers a later send card itself
+  (`remembered` and `routine_granted` on the resolution) when the task's live grant has every send the card names for
+  the computer the round runs on and the round is clean as above: its conversation, read strictly and acknowledged as
+  such by the node (`strict_read` on the page), is the prompt, Persona's safe tools and then this very Bash call, by the
+  hook's tool-use id and command. Claude Code may run the hook a moment before it writes the call, so the card waits for
+  it under one wall-clock deadline of about 0.6 s for the whole wait, reads included (a read that fails or is not
+  acknowledged is tried again within it); past that it asks, and an earlier call never stands in. A conversation the
+  manager adopted as a logical one is read through its projection, whose pages carry no strict acknowledgment: such a
+  round always asks. The node lets the call through as it does a kept Always; a send the proxy forwards is recorded in the
+  Sent ledger as `routine_grant`.
+- **Conservative defaults** (the routine page says so): a routine with a grant starts every run in a fresh conversation
+  of its own (so the hub can tell nothing from outside came in); only Persona's own safe tools may come before the send;
+  a second send in the same run asks (the first send's Bash call is not one of the safe tools).
+- **Still asks**: another chat, account, extension or computer, a reply, a file or image, Markdown, mail, deletion, a
+  conversation that is not the task's round, a round after outside content (mail, Inbox, web pages, shell commands,
+  files, a message written into it), a task that gets facts or a report, runs in its source conversation or in a space
+  (the health space included), and a guest.
+- **Lifetime**: as the start grant's: editing the task's prompt or where it runs drops it, and so does deleting the
+  task. A grant is kept per computer: when a routine on the default placement moves to another computer, the first
+  computer's entries stay in the grant (and apply again if it runs there again) while the new computer asks; Remove
+  takes any of them out. The scheduled task's page lists the chats (with a non-primary account and the computer) on the
+  web and iOS, with Remove (`DELETE /api/v1/assistant/tasks/{id}/send-grant`, body `{"key"}` for one, none for all)
+  where the hub lists `task_send_grant`. Android is left to its owners.
+
 ### Chat activity
 
 Hub-inserted chat entries do not enter Claude's transcript (that would trigger another turn and later be compacted away). Store separately in `assistant_feed`:

@@ -1053,6 +1053,9 @@ export interface Interaction {
   /** Whether answering "Always allow" is kept, as the manager says (#3590): false hides the choice, true offers it;
    *  absent (an older hub, an Agents session's card) the card's own rule (offersAlways). */
   always_honored?: boolean;
+  /** The plain text sends a scheduled task's own send grant would cover (#18642): with always_honored true, the card's
+   *  Always is that routine's grant, the one outward Always kept through the confirmation step (PermissionCard). */
+  routine_sends?: { gate?: string; chat?: string; route?: string; account?: string; chat_name?: string }[];
   /** The tool by its name for people, from the manager: its own tools ("iPhone control" for iphone_do) and Persona's
    *  MCP tools on a node's card ("Report to supervisor · Done", #4966); absent on other cards. */
   tool_title?: string;

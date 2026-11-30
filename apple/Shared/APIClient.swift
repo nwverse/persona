@@ -2080,8 +2080,12 @@ nonisolated struct APIClient: Sendable {
         /// Read-only (#8045): the kinds of task this task's own runs start without the plan card. Only the owner adds to it,
         /// on one of its runs' cards; the editor shows it and removes kinds (`revokeStartGrant`), and never sends it.
         var startGrant: StartGrant?
+        /// Read-only (#18642): the chats this task's own runs send text messages into without the card. Only the owner adds
+        /// to it, with Always Allow on one of its runs' send cards; the editor shows it and removes chats (`revokeSendGrant`),
+        /// and never sends it.
+        var sendGrant: SendGrant?
         enum CodingKeys: String, CodingKey {
-            case id, title, prompt, at, time, weekdays, enabled, launcher, effort, push, inbox, startGrant = "start_grant"
+            case id, title, prompt, at, time, weekdays, enabled, launcher, effort, push, inbox, startGrant = "start_grant", sendGrant = "send_grant"
             case repeats = "repeat", everyMinutes = "every_minutes", machineID = "machine_id", sessionID = "session_id"
             case permissionMode = "permission_mode", createdBy = "created_by"
             case lastRun = "last_run", lastSessionID = "last_session_id", nextRun = "next_run"
@@ -2132,6 +2136,7 @@ nonisolated struct APIClient: Sendable {
             nextRun = date(.nextRun)
             runMachineID = text(.runMachineID); runSessionID = text(.runSessionID)
             startGrant = (try? c.decodeIfPresent(StartGrant.self, forKey: .startGrant)) ?? nil
+            sendGrant = (try? c.decodeIfPresent(SendGrant.self, forKey: .sendGrant)) ?? nil
         }
         func encode(to e: Encoder) throws { // only what the user edits; "" = the default
             var c = e.container(keyedBy: CodingKeys.self)
@@ -2187,6 +2192,53 @@ nonisolated struct APIClient: Sendable {
                       grantedAt: (try? c.decodeIfPresent(Date.self, forKey: .grantedAt)) ?? nil)
         }
     }
+    /// A scheduled task's own send grant (#18642): the chats its runs send plain text messages into without the card, each
+    /// through one gate (`title`, the gate's name for people) and keyed for Remove. Sends without a key or chat are dropped
+    /// as they are decoded.
+    struct SendGrant: Decodable, Hashable, Sendable {
+        struct Send: Decodable, Hashable, Sendable {
+            var key: String
+            var gate: String
+            var chat: String
+            var chatName: String?
+            var title: String?
+            /// The account it sends as when not the primary one, and the computer the round that granted it ran on: the
+            /// grant covers that computer's runs only.
+            var account: String?
+            var machine: String?
+            /// Written for a card whose answer has not ended yet: not in force, never listed (dropped as decoded).
+            var pending: String?
+            enum CodingKeys: String, CodingKey { case key, gate, chat, chatName = "chat_name", title, account, machine, pending }
+            init(key: String, gate: String, chat: String, chatName: String? = nil, title: String? = nil, account: String? = nil, machine: String? = nil) {
+                self.key = key; self.gate = gate; self.chat = chat; self.chatName = chatName; self.title = title
+                self.account = account; self.machine = machine
+            }
+            init(from d: Decoder) throws {
+                let c = try d.container(keyedBy: CodingKeys.self)
+                func text(_ k: CodingKeys) -> String? { (try? c.decodeIfPresent(String.self, forKey: k)).flatMap { $0?.isEmpty == false ? $0 : nil } }
+                key = text(.key) ?? ""; gate = text(.gate) ?? ""; chat = text(.chat) ?? ""
+                chatName = text(.chatName); title = text(.title); account = text(.account); machine = text(.machine)
+                pending = text(.pending)
+            }
+            /// The chat as the page names it: its name when the card had one, else its id.
+            var place: String { chatName ?? chat }
+            /// The service it goes through, for people.
+            var service: String { title ?? gate }
+        }
+        var sends: [Send]
+        var grantedAt: Date?
+        enum CodingKeys: String, CodingKey { case sends, grantedAt = "granted_at" }
+
+        init(sends: [Send], grantedAt: Date? = nil) {
+            self.sends = sends.filter { !$0.key.isEmpty && !$0.chat.isEmpty && $0.pending == nil }
+            self.grantedAt = grantedAt
+        }
+        init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            self.init(sends: (try? c.decodeIfPresent([Send].self, forKey: .sends)) ?? [],
+                      grantedAt: (try? c.decodeIfPresent(Date.self, forKey: .grantedAt)) ?? nil)
+        }
+    }
     struct TasksBody: Decodable { var tasks: [ScheduledTask] }
     struct TaskBody: Codable { var task: ScheduledTask }
     func scheduledTasks() async throws -> [ScheduledTask] { try await get("/api/v1/assistant/tasks", as: TasksBody.self).tasks }
@@ -2203,6 +2255,14 @@ nonisolated struct APIClient: Sendable {
     /// then has it.
     func revokeStartGrant(task id: String, kind: String) async throws -> ScheduledTask {
         let data = try await request("DELETE", "/api/v1/assistant/tasks/\(TodosLogic.pathComponent(id))/start-grant", body: ["kind": kind])
+        return try JSON.decoder.decode(TaskBody.self, from: data).task
+    }
+    /// The hub relays `revokeSendGrant` (#18642): the editor offers Remove on a routine's send grant only with it.
+    static let sendGrantFeature = "task_send_grant"
+    /// Stops one chat (a send's key) from receiving task `id`'s messages without asking (#18642); returns the task as the
+    /// hub then has it.
+    func revokeSendGrant(task id: String, key: String) async throws -> ScheduledTask {
+        let data = try await request("DELETE", "/api/v1/assistant/tasks/\(TodosLogic.pathComponent(id))/send-grant", body: ["key": key])
         return try JSON.decoder.decode(TaskBody.self, from: data).task
     }
 
@@ -2498,7 +2558,7 @@ nonisolated struct APIClient: Sendable {
     func resolve(_ id: String, _ r: Resolution, opID: UUID = UUID(), occurrence: String? = nil, handoffCard: Bool = false, secretRunEnv: Bool = false) async throws -> ResolveResult {
         var headers = occurrence.map { ["X-Persona-Interaction-Created-At": $0] } ?? [:]
         if handoffCard { headers["X-Persona-Features"] = secretRunEnv ? "secret_run_env" : SecretHandoff.feature }
-        return try JSON.decoder.decode(ResolveResult.self, from: try await post("/api/v1/interactions/\(Self.pathPart(id))/resolve", body: r, opID: opID,
+        return try JSON.decoder.decode(ResolveResult.self, from: try await post("/api/v1/interactions/\(Self.pathPart(id))/resolve", body: r.outbound, opID: opID,
                                                                                  extraHeaders: headers))
     }
 

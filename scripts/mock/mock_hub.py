@@ -65,6 +65,7 @@ def features():
                 ["sessions_side_fold"] if SIDE_FOLD else []) + (
                 mock_preview.features() if globals().get("preview_route") else (["preview"] if os.environ.get("MOCK_PREVIEW") else [])) + (
                 ["task_cron"] if os.environ.get("MOCK_CRON") == "1" else []) + (
+                ["task_send_grant"] if os.environ.get("MOCK_SEND_GRANT") == "1" else []) + (
                 [] if os.environ.get("MOCK_TODO_SEEN") == "off" else ["todo_seen"]) + (
                 ([] if os.environ.get("MOCK_LOOK_UPLOADS") == "off" else
                  ["look_uploads"] if os.environ.get("MOCK_LOOK_UPLOADS") == "basic" else
@@ -2625,6 +2626,23 @@ if os.environ.get("MOCK_CRON") == "1":
     SCHEDULE.insert(2, {"id": "rt_cron", "title": "工作时间巡检", "prompt": "工作时间里每半小时看一眼 CI 和各台电脑上的 Agent，有卡住的告诉我。",
                         "repeat": "cron", "cron": "*/30 9-18 * * 1-5", "enabled": True, "created_by": "assistant",
                         "last_run": ago(minutes=20), "last_status": "ok", "created_at": ago(days=1)})
+
+
+# MOCK_SEND_GRANT=1 (#18642, docs/assistant/unified-entry.md "A scheduled task's own send grant"): the weekly report runs
+# in full access and may send text messages into two chats without the card (one named, one by its id only); the
+# routine page lists them (the second as account 2) with Remove (DELETE …/send-grant, body {"key"} or none for all, feature
+# task_send_grant).
+if os.environ.get("MOCK_SEND_GRANT") == "1":
+    for _t in SCHEDULE:
+        if _t["id"] == "rt_weekly":
+            _t["permission_mode"] = "bypassPermissions"
+            _t["send_grant"] = {"basis": "mock", "granted_at": ago(days=3), "sends": [
+                {"key": "server|lark-ext|ol||POST /conversations/oc_team/messages", "machine": "server", "plugin": "lark-ext",
+                 "gate": "ol", "chat": "oc_team", "route": "POST /conversations/oc_team/messages", "chat_name": "产品周会群",
+                 "title": "飞书", "granted_at": ago(days=3)},
+                {"key": "server|lark-ext|ol|2|POST /conversations/oc_7f3a91/messages", "machine": "server", "plugin": "lark-ext",
+                 "gate": "ol", "account": "2", "chat": "oc_7f3a91", "route": "POST /conversations/oc_7f3a91/messages",
+                 "title": "飞书", "granted_at": ago(days=1)}]}
 
 
 def save_task(old, new):
@@ -29828,6 +29846,13 @@ class H(BaseHTTPRequestHandler):
             tid = p.split("/")[5]
             i = next((i for i, t in enumerate(SCHEDULE) if t["id"] == tid), None)
             if i is None: return self.send_json({"error": "这个定时任务已经不在了"}, 404)
+            if self.command == "DELETE" and p.endswith("/send-grant"):  # MOCK_SEND_GRANT: Remove on the routine page
+                key = (json.loads(self.last_body or b"{}") or {}).get("key", "") if self.last_body else ""
+                g = SCHEDULE[i].get("send_grant") or {}
+                sends = [x for x in g.get("sends", []) if key and x["key"] != key]
+                if sends: SCHEDULE[i]["send_grant"] = {**g, "sends": sends}
+                else: SCHEDULE[i].pop("send_grant", None)
+                return self.send_json({"task": cron_view(SCHEDULE[i], cron_lang(self.headers.get("Accept-Language")))})
             if self.command == "DELETE":
                 del SCHEDULE[i]
                 return self.send_json({"ok": True})

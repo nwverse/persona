@@ -24,6 +24,8 @@
   "by_auto_setting": "Sent by the extension itself · {setting}",
   "detail_rule": "A gate rule allowed it.",
   "detail_always": "You chose “Always allow” for this in the chat, so no card was shown.",
+  "by_routine": "Allowed for this scheduled task",
+  "detail_routine": "You chose “Always allow” for this chat on one of the scheduled task’s runs, so no card was shown.",
   "detail_card": "You were asked on a confirmation card and allowed it.",
   "detail_card_by": "The card was answered by {name}.",
   "detail_assistant": "The assistant answered the card on your behalf.",

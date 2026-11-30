@@ -59,6 +59,10 @@ type Hello struct {
 	// SecretHandoffGate: the hub lets only a device that may approve a hand-off card say yes to one, and names it in
 	// HTTPRequest.HandoffApprover. An older hub never sends it; a manager then shows no hand-off card at all.
 	SecretHandoffGate bool `json:"secret_handoff_gate,omitempty"`
+	// SendGrantRevoke: the hub relays DELETE /api/v1/assistant/tasks/{id}/send-grant, so the owner can remove a
+	// scheduled task's own send grant (#18642). An older hub never sends it; a manager then neither offers, creates
+	// nor uses such a grant (assistant/schedule_send_grant.go).
+	SendGrantRevoke bool `json:"send_grant_revoke,omitempty"`
 	// ArchivedApart: the hub takes a machine's archived rows apart from its list (EventFleetArchived, #6836). An older
 	// hub never sends it, and a manager then tells them inside EventFleetSessions as before.
 	ArchivedApart bool `json:"archived_apart,omitempty"`

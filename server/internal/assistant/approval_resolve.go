@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/db"
@@ -21,6 +22,27 @@ func (s *Service) resolvePreparedAnswer(ctx context.Context, p *pending, r proto
 }
 
 func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation) error {
+	return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, nil)
+}
+
+// routineReceiptWait bounds how long an answer to a routine's send card that another answer won waits for that
+// answer's final resolution (resolvePreparedGrantAt).
+var routineReceiptWait = 10 * time.Second
+
+// errAnswerSettling: another answer won the card and its outcome is not final yet; ask again in a moment.
+var errAnswerSettling = errors.New("another answer to this card is still being settled; check again in a moment")
+
+// stagedGrantHook is a test seam: run after an owner's Always was staged on a prepared card, before its claim.
+var stagedGrantHook func()
+
+// resolvePreparedGrantAt is resolvePreparedAnswerAt with the owner's Always on a card that offers a scheduled task's
+// send grant (routineSendIntent): the grant is staged (pending, bound to the card occurrence, never in force) under a
+// reservation of the card after the checks that can still refuse the answer, before it is claimed; a failed write
+// leaves the card as it was. Only the answer that wins the card settles what was staged, before its outcome is
+// recorded or told (settleRoutineOccurrence): an owner's Always whose operation applied puts it in force, or, when that
+// cannot be saved, is recorded as the allow once it then is; any other end drops it. An answer that loses the card
+// never touches it.
+func (s *Service) resolvePreparedGrantAt(ctx context.Context, p *pending, r proto.Resolution, remember bool, authorization *standingResolution, expected *interactionExpectation, grant *routineGrant) error {
 	if authorization != nil || r.Remembered {
 		// Other prepared operations still require a fresh owner decision. A
 		// detachable command is the narrow exception: before release its original
@@ -45,9 +67,37 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	r = honest(p.ix, r)
 
 	s.fleet.mu.Lock()
+	// release ends this answer's staging reservation (under fleet.mu): held from the staging write until this answer
+	// claims the card or gives up, so no waiter or other answer acts in between.
+	release := func() {
+		if grant != nil && grant.reservation != nil {
+			if p.prepared.attempt == grant.reservation {
+				p.prepared.attempt = nil
+			}
+			close(grant.reservation.done)
+			grant.reservation = nil
+		}
+	}
 	if !expected.matches(p.ix) {
+		release()
 		s.fleet.mu.Unlock()
 		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
+	}
+	if p.claimed && len(p.ix.RoutineSends) > 0 && !p.prepared.finished && p.resolved != nil {
+		// Another answer won a routine's send card and is still settling its standing permission: its resolution so
+		// far is the request, not what took effect. Wait for the final one before answering "already answered"
+		// (#18642), so two devices never get contradictory receipts; past the wait, say it is still settling.
+		resolved := p.resolved
+		release()
+		s.fleet.mu.Unlock()
+		select {
+		case <-resolved:
+		case <-time.After(routineReceiptWait):
+			return errAnswerSettling
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		s.fleet.mu.Lock()
 	}
 	if s.fleet.interactions[p.ix.ID] != p || p.prepared.terminal || p.claimed {
 		kept := r
@@ -55,22 +105,50 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 			kept = *p.resolution
 		}
 		first := &answeredJustNow{id: p.ix.ID, status: endStatus(kept), kept: redacted(p.ix, kept)}
+		release()
 		s.fleet.mu.Unlock()
 		return first
 	}
-	if p.prepared.attempt != nil {
+	if p.prepared.attempt != nil && (grant == nil || p.prepared.attempt != grant.reservation) {
 		a := p.prepared.attempt
 		s.fleet.mu.Unlock()
 		<-a.done
-		return s.resolvePreparedAnswerAt(ctx, p, r, remember, authorization, expected)
+		return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, grant)
 	}
 	if detachedWaitElapsedLocked(p) {
 		// The original deadline can elapse while a stored row is being read.
 		// A delayed timer must not extend the owner's execution authority.
 		gen := p.prepared.decisionGen
+		release()
 		s.fleet.mu.Unlock()
 		s.expirePreparedGen(p, gen)
 		return fmt.Errorf("interaction %s is %w", p.ix.ID, errNotPending)
+	}
+	if grant != nil && !grant.written {
+		if !sameSendCard(grant.ix, p.ix) {
+			s.fleet.mu.Unlock()
+			return errRoutineSendStale // another occurrence under this id
+		}
+		if p.prepared.clarified || p.prepared.caller.Err() == nil {
+			grant.pending = true // not in force until this card's winning answer puts it in force (settleRoutineOccurrence)
+			grant.reservation = &clarifyAttempt{done: make(chan struct{}), routineGrant: true}
+			p.prepared.attempt = grant.reservation
+			s.fleet.mu.Unlock()
+			err := s.persistRoutineGrant(ctx, grant)
+			if err != nil {
+				s.fleet.mu.Lock()
+				release()
+				s.fleet.mu.Unlock()
+				return err // nothing written, the card as it was
+			}
+			grant.written = true
+			// The reservation stays until the claim below (or a give-up) is published under the same lock.
+			if stagedGrantHook != nil {
+				stagedGrantHook()
+			}
+			return s.resolvePreparedGrantAt(ctx, p, r, remember, authorization, expected, grant)
+		}
+		grant = nil // its caller is gone: the answer ends without an allow, so there is nothing to write
 	}
 	p.claimed = true
 	p.resolution = &r
@@ -80,6 +158,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	}
 	a := p.prepared
 	a.terminal = true
+	release() // the claim is published with it: a waiter that waited on the reservation sees the card claimed
 	clarified := a.clarified
 	caller := a.caller
 	if a.decisionTimer != nil {
@@ -159,6 +238,25 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 		text = cmpOr(a.op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
 	}
 
+	if len(p.ix.RoutineSends) > 0 {
+		// This answer won the card: it alone settles the staged send grant, before anything is recorded or told.
+		applied := grant != nil && grant.written && applyErr == nil && r.UserAllowed() && a.reportStatus != "cancelled"
+		task, basis := "", ""
+		if grant != nil {
+			task, basis = grant.offer.task, grant.offer.basis
+		}
+		if err := s.settleRoutineOccurrence(p.ix, applied, task, basis); err != nil && applied {
+			// Allowed and done, but the standing permission is not saved: say what the owner got, an allow once,
+			// in the answer itself (its receipt to the device that answered, the history, the waiting caller).
+			s.logf("send grant: card %s: put in force: %v", p.ix.ID, err)
+			r.Always = false
+			r.StandingPermission = proto.StandingPermissionNotSaved
+			text = strings.TrimSpace(text + " " + routineSendNotKeptText)
+		} else if applied {
+			grant.committed = true
+			r.StandingPermission = proto.StandingPermissionSaved
+		}
+	}
 	s.fleet.mu.Lock()
 	if p.ix.Detachable && clarified && r.UserAllowed() && applyErr == nil {
 		// A late detached Allow records a continuation grant, not permission to
@@ -174,6 +272,10 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	p.expired = false
 	s.fleet.mu.Unlock()
 	s.finishPrepared(p, status)
+	noteResolveReceipt(ctx, redacted(p.ix, r))
+	if grant != nil && grant.committed {
+		s.dropSendOfferFor(p.ix)
+	}
 	if remember && applyErr == nil && r.UserAllowed() {
 		s.keepAlways(p.ix, r)
 	}

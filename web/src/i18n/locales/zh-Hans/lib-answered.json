@@ -13,6 +13,7 @@
   "allowed_edited": "允许（已编辑）",
   "denied_reason": "拒绝：{reason}",
   "always_allowed": "总是允许",
+  "allowed_once_not_saved": "已批准一次；这个定时任务的长期授权未能保存",
   "denied": "拒绝",
   "handled": "已处理",
   "entered": "（已输入）",

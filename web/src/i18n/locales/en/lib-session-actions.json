@@ -9,7 +9,7 @@
   "mode_auto_detail": "Judges the risk itself and goes ahead with safe steps",
   "mode_bypass_permissions": "Full access",
   "mode_bypass_permissions_detail": "Never asks; can only be chosen when starting",
-  "mode_bypass_permissions_assistant_detail": "Edits files and runs commands without asking. Risky",
+  "mode_bypass_permissions_assistant_detail": "Edits files and runs commands without asking; messages sent as you still ask. Risky",
   "bypass_warning": "Full access: edits files and runs commands without asking",
   "mode_launcher_default": "Launcher default",
   "mode_launcher_default_detail": "Its own approval settings decide what it asks, and may already allow everything",

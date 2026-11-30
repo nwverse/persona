@@ -996,6 +996,9 @@ func TestRuntimeStartFromTheLauncher(t *testing.T) {
 
 func TestRuntimeStartForwardsAntigravityImageOnlyPrompt(t *testing.T) {
 	node, _ := runtimeNode(t)
+	// Where it falls back to saving the image for a terminal start (the runtime not taken for agy's), the file goes
+	// under the node's directory: a temporary one, never the source tree (an uploads/ leftover was committed once).
+	node.dir = t.TempDir()
 	hello := map[string]any{"runtime": "agy", "launcher": "agy", "version": "test", "caps": map[string]any{"start": true}}
 	host := dialRuntime(t, node, hello)
 	host.answer = func(method string, params json.RawMessage) (any, error) {

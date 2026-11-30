@@ -20,7 +20,7 @@ export interface SentRule {
   decision?: string;
 }
 
-/** How the gate let a send through: rule, conversation_always, card or auto (an unknown kind is shown as it is). */
+/** How the gate let a send through: rule, conversation_always, routine_grant (a scheduled task's send grant), card or auto (an unknown kind is shown as it is). */
 export interface SentLetThrough {
   kind?: string;
   rule?: SentRule;
@@ -323,6 +323,8 @@ export function allowedBy(lt: SentLetThrough | undefined): { label: string; tone
       return { label: t("settings-sent.by_rule"), tone: "neutral", detail: ruleText(lt?.rule) || t("settings-sent.detail_rule") };
     case "conversation_always":
       return { label: t("settings-sent.by_always"), tone: "neutral", detail: t("settings-sent.detail_always") };
+    case "routine_grant":
+      return { label: t("settings-sent.by_routine"), tone: "neutral", detail: t("settings-sent.detail_routine") };
     case "card": {
       // `answered_by` is empty when the user answered (in the app: on the phone, the Mac, the web or a chat channel, which
       // the ledger does not say), "assistant" when the assistant did, and anyone else is named: not the user's own word

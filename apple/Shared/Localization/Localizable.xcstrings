@@ -248228,6 +248228,204 @@
         }
       }
     },
+    "Allowed for this scheduled task": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allowed for this scheduled task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この定期タスクに許可済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此定时任务已获允许"
+          }
+        }
+      }
+    },
+    "Messages it sends as you (to a chat or by mail) still ask for your OK, unless you chose “Always Allow” for that chat on one of its runs.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages it sends as you (to a chat or by mail) still ask for your OK, unless you chose “Always Allow” for that chat on one of its runs."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あなたとして送るメッセージ（チャットやメール）は引き続き確認します。ただし、その実行中にそのチャットで「常に許可」を選んだ場合は除きます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以你的身份发出的消息（发到会话或邮件）仍会先请你确认，除非你曾在它的某次运行中对那个会话选择「总是允许」。"
+          }
+        }
+      }
+    },
+    "Runs of this scheduled task post text messages to these chats without your OK. To keep that safe, each run starts in a fresh conversation, and a run that read mail, Inbox, web pages or other outside content, a second message in the same run, replies, files and other chats still ask. Changing its instructions or where it runs clears this list.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs of this scheduled task post text messages to these chats without your OK. To keep that safe, each run starts in a fresh conversation, and a run that read mail, Inbox, web pages or other outside content, a second message in the same run, replies, files and other chats still ask. Changing its instructions or where it runs clears this list."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この定期タスクの実行では、これらのチャットへのテキストメッセージを確認なしで送信します。安全のため、実行ごとに新しい会話を始めます。メール・受信箱・Web ページなど外部の内容を読んだ実行、同じ実行での 2 通目のメッセージ、返信、ファイル、ほかのチャットは引き続き確認します。指示や実行場所を変更するとこの一覧はクリアされます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此定时任务运行时向以下会话发送文字消息将不再请你确认。为保证安全，每次运行都会开一个新对话；读取过邮件、收件箱、网页或其他外部内容的运行、同一次运行里的第二条消息、回复、文件和其他会话仍会询问。修改任务指令或运行位置将清空此列表。"
+          }
+        }
+      }
+    },
+    "Sends without asking": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sends Without Asking"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認なしで送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无需确认即可发送"
+          }
+        }
+      }
+    },
+    "Text messages through %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text messages through %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ でテキストメッセージを送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过%@发送文字消息"
+          }
+        }
+      }
+    },
+    "Update the hub to remove one here; changing the instructions also clears the list.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update the hub to remove one here; changing the instructions also clears the list."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここで削除するには hub を更新してください。指示を変更しても一覧はクリアされます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新 hub 后才能在这里移除；修改任务指令也会清空此列表。"
+          }
+        }
+      }
+    },
+    "You chose “Always allow” for this chat on one of the scheduled task’s runs, so no card was shown.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You chose “Always allow” for this chat on one of the scheduled task’s runs, so no card was shown."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この定期タスクの実行中にこのチャットで「常に許可」を選んだため、確認カードは表示されませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你曾在此定时任务的某次运行中对这个会话选择「总是允许」，因此未弹出确认卡片。"
+          }
+        }
+      }
+    },
+    "account %@ [Send Grant]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "account %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アカウント %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "账号 %@"
+          }
+        }
+      }
+    },
+    "Approved once; this routine’s standing permission could not be saved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Approved once; this routine’s standing permission could not be saved"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 回だけ承認しました。この定期タスクの常時許可は保存できませんでした"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已批准一次；这个定时任务的长期授权未能保存"
+          }
+        }
+      }
+    },
     "Task Orchestration": {
       "localizations": {
         "en": {

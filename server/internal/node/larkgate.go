@@ -115,6 +115,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	// manager's exact-call continuation fingerprint.
 	ix.ExecutionCwd = cwd
 	ix.OutwardWrite = false
+	ix.RoutineSends = nil // only this gate names them, below
 	cfg := n.assistantLark(ctx)
 	if slices.ContainsFunc(cfg.Gates, func(g proto.CommandGate) bool { return g.Auth != nil }) {
 		n.gates() // the proxy goes by this Node's config from now on (a resident node's next connection)
@@ -276,8 +277,14 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
 	}
 	title := callTitle(cfg.Gates, ask[0])
+	contexts := n.larkCardContexts(ctx, cfg, ask)
 	ix.Kind, ix.ToolName, ix.Summary = proto.IxPermission, cmp.Or(title, "Bash"),
-		larkSummaryWithContext(cfg.Gates, ask, n.larkCardContexts(ctx, cfg, ask), i18n.From(ctx))
+		larkSummaryWithContext(cfg.Gates, ask, contexts, i18n.From(ctx))
+	if bypass {
+		// What a scheduled task's own send grant could cover (#18642): the manager offers or uses one only in a round
+		// of that task, and answers this card itself when one covers every send (res.RoutineGranted below).
+		ix.RoutineSends = routineSends(cfg.Gates, ask, contexts)
+	}
 	ix.WriteOperation = slices.ContainsFunc(ask, larkKnownWrite)
 	// The hub remembers these routes for assistant conversations and checks them again on every call.
 	ix.AlwaysKeys = nil
@@ -303,6 +310,126 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	}
 	return out, err
 }
+
+// routineSends names calls (a bypassPermissions card's, every one of which asks) as sends a scheduled task's own send
+// grant may cover (proto.RoutineSend, #18642), nil unless every one is a gated call that creates one plain text message
+// in one exact chat: POST /conversations/<chat>/messages, a static JSON text body with nothing else that changes where
+// or how it goes (no reply, thread, mention or other field: parseCleanLarkMessage), no query, no @file body. Files,
+// images, replies, forwards, mail, deletion, lark-cli and any call the gate could not read whole are never named.
+// contexts are the card's (larkCardContexts), for the chat's name.
+func routineSends(gates []proto.CommandGate, calls []larkCall, contexts []larkCardContext) []proto.RoutineSend {
+	var out []proto.RoutineSend
+	for i, c := range calls {
+		if c.CLI || c.Gate < 0 || c.Gate >= len(gates) || c.Method != "POST" || c.Query != "" ||
+			c.fileBody || c.relFile || c.queryUnknown || c.dataInQuery || !plainTextBody(c.Body) {
+			return nil
+		}
+		g := gates[c.Gate]
+		// The sender must be one the node can bind: only a gate it proxies (its credentials stay in the node, which
+		// sends the call itself), and one no call can point at a sender the grant does not name (singleSenderGate).
+		// A gate the node does not proxy runs with its credentials in the process, where a script may pick any
+		// account it likes: like any other gate that fails here, it keeps the per-send card with Allow once only.
+		if g.Auth == nil || !singleSenderGate(g) {
+			return nil
+		}
+		parts := strings.Split(strings.Trim(c.Path, "/"), "/")
+		kind, chat, _ := larkMessageTarget(c)
+		if kind != "send" || len(parts) != 3 || parts[0] != "conversations" || parts[2] != "messages" {
+			return nil
+		}
+		parsed, ok := parseCleanLarkMessage(c)
+		if !ok || len(parsed.Mentions) > 0 || parsed.InTopic || parsed.ReplyTo != "" {
+			return nil
+		}
+		if _, _, _, ok := larkEffectiveTarget(c, parsed); !ok {
+			return nil
+		}
+		send := proto.RoutineSend{Plugin: g.Plugin, Gate: g.Command, Account: c.Account, Chat: chat, Route: proto.RoutineSendRoute(chat)}
+		if !send.Valid() {
+			return nil
+		}
+		if i < len(contexts) && contexts[i].OK {
+			send.ChatName = larkExcerpt(contexts[i].Chat, 80)
+		}
+		if !slices.ContainsFunc(out, func(o proto.RoutineSend) bool { return o.Key() == send.Key() }) {
+			out = append(out, send)
+		}
+	}
+	return out
+}
+
+// singleSenderHeaders are the only headers a generic proxied gate may let a call set and still be taken for a gate of
+// one sender: none of them can pick who sends.
+var singleSenderHeaders = []string{"accept", "accept-encoding", "accept-language", "content-type", "user-agent"}
+
+// singleSenderGate: a proxied gate declares nothing a call could use to pick a sender the grant does not name: only
+// singleSenderHeaders among the headers it forwards and only *_TIMEOUT among the variables a call may set, every gate
+// alike. The one exception is the account selector the Agent API's authenticated protocol binds, the routed account
+// header and variable the node itself reads into the call's account and so into the grant's key (gateAgentToken,
+// gateAgentAccountHeader, gateAgentAccountEnv). Any other (a custom sender header, a profile variable, a second
+// account-like header) may route one credential to several senders, even on a gate shaped like the Agent API
+// (#18642 review).
+func singleSenderGate(g proto.CommandGate) bool {
+	_, agent := gateAgentToken(g)
+	boundHeader, boundEnv := "", ""
+	if agent {
+		boundHeader, boundEnv = gateAgentAccountHeader(g), gateAgentAccountEnv(g)
+	}
+	for _, h := range g.Headers {
+		name := strings.ToLower(strings.TrimSpace(h))
+		if !slices.Contains(singleSenderHeaders, name) && (boundHeader == "" || name != strings.ToLower(boundHeader)) {
+			return false
+		}
+	}
+	for _, name := range g.AllowedEnv {
+		if !strings.HasSuffix(strings.ToUpper(name), "_TIMEOUT") && (boundEnv == "" || name != boundEnv) {
+			return false
+		}
+	}
+	return true
+}
+
+// plainTextBody: body is a JSON object that asks for a plain text message and nothing else: its text, a text message
+// type, a client id or the expected sender, and no Markdown or rich editor mode (the card's summary reads more shapes
+// than a grant may cover: parseCleanLarkMessage accepts Markdown mode and rich content).
+func plainTextBody(body string) bool {
+	fields, ok := decodeStrictJSONObject(body)
+	if !ok {
+		return false
+	}
+	text := false
+	for k, raw := range fields {
+		switch k {
+		case "text":
+			s, ok := decodeJSONNullOrString(raw)
+			if !ok || strings.TrimSpace(s) == "" {
+				return false
+			}
+			text = true
+		case "msg_type", "msgType":
+			s, ok := decodeJSONNullOrString(raw)
+			if !ok || !slices.Contains([]string{"", "text"}, strings.ToLower(strings.TrimSpace(s))) {
+				return false
+			}
+		case "editorType", "editor_type":
+			s, ok := decodeJSONNullOrString(raw)
+			if !ok || !slices.Contains([]string{"", "plain", "text"}, strings.ToLower(strings.TrimSpace(s))) {
+				return false
+			}
+		case "clientId", "client_id", "uuid", "expectedSenderId", "expected_sender_id", "expect_user", "expectUser":
+			if _, ok := decodeJSONNullOrString(raw); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return text
+}
+
+// routineSendsKey marks a context whose card's RoutineSends this gate named itself (confirmLark): ask drops them
+// from any other card, so no runtime or hook input can offer a scheduled task's send grant.
+type routineSendsKey struct{}
 
 // grantGateCalls lets calls larkCheck let through for session go once through the gate proxy: those of gates with
 // Auth (lark-cli and the others carry their own credentials). through is how they were let through, which the proxy
@@ -465,6 +592,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 		ix.ID = "ix_" + randHex(6)
 	}
 	ix.Detachable = n.state != nil && n.isAssistantSession(session)
+	if len(ix.RoutineSends) > 0 {
+		ctx = context.WithValue(ctx, routineSendsKey{}, true) // named by larkCheckOutcome, the only place that may
+	}
 	res, ok, err := n.ask(ctx, ix)
 	if err != nil {
 		return larkCheckOutcome{}, err
@@ -510,6 +640,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	card := proto.LarkLetThrough{Kind: proto.LarkThroughCard, InteractionID: approvalID, AnsweredBy: res.AnsweredBy}
 	if res.Remembered { // the manager answered from an "Always allow" it kept: no card was answered for this one
 		card = proto.LarkLetThrough{Kind: proto.LarkThroughAlways}
+		if res.RoutineGranted { // a scheduled task's own send grant (#18642)
+			card = proto.LarkLetThrough{Kind: proto.LarkThroughRoutine}
+		}
 	}
 	editedText := ""
 	if ix.EditableText != "" && res.EditedText != "" && !res.Remembered {
