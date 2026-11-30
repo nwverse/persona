@@ -192,6 +192,10 @@ build() {
   identity=$(signing_identity)
   screen_bundle "$screen" "$(screen_binary "${archs[@]}")" "$ID.screen" "$identity"
   input_bundle "$input" "$(input_binary "${archs[@]}")" "$ID.input" "$identity"
+  mkdir -p "$APP/Contents/Library/LaunchAgents"
+  for plist in com.persona.node.agent.plist com.persona.link.agent.plist; do
+    sed "s/__BUNDLE_ID__/$ID/g" "$APP_PKG/LaunchAgents/$plist" > "$APP/Contents/Library/LaunchAgents/$plist"
+  done
   # The App last, sealing the helpers as they are (no --deep: Persona Screen's and Persona Input's own signatures stay).
   codesign --force --sign - --identifier "$ID" "$APP"
   codesign --verify --strict "$APP/Contents/Helpers/persona-link" "$APP/Contents/Helpers/persona-node" "$screen" "$input" "$APP"

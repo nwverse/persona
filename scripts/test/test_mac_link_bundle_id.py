@@ -24,7 +24,9 @@ COPIED = ('scripts/app/mac-link.sh', 'scripts/persona_config.py', 'scripts/perso
           'apple/PersonaLink/Input/Package.swift', 'apple/PersonaLink/Input/PersonaInput-Info.plist',
           'apple/PersonaLink/Input/Sources/PersonaInput/main.swift', 'apple/PersonaLink/Input/Sources/PersonaInput/UnixSocket.swift',
           'apple/Packages/PersonaInputKit/Package.swift', 'apple/Packages/PersonaInputKit/Sources/PersonaInputKit/ScrollRecord.swift',
-          'apple/PersonaLink/Package.swift', 'apple/PersonaLink/App/Info.plist', 'apple/PersonaLink/App/AppIcon.png')
+          'apple/PersonaLink/Package.swift', 'apple/PersonaLink/App/Info.plist', 'apple/PersonaLink/App/AppIcon.png',
+          'apple/PersonaLink/App/LaunchAgents/com.persona.node.agent.plist',
+          'apple/PersonaLink/App/LaunchAgents/com.persona.link.agent.plist')
 # Whole folders: Persona Screen, the kit it is built from, and a PersonaScreenKit file it is not built from.
 COPIED_TREES = ('apple/PersonaLink/Sources/PersonaScreen', 'apple/Packages/PersonaScreenCore/Sources',
                 'apple/Packages/PersonaScreenKit/Sources')
@@ -193,6 +195,35 @@ class MacLinkBundleIdTests(unittest.TestCase):
 
     def test_no_placeholder_id_is_left_in_the_script(self):
         self.assertNotIn('com.example', (ROOT / 'scripts/app/mac-link.sh').read_text())
+
+    def test_bundled_smappservice_launchagents_substitute_bundle_id(self):
+        self.built_ids(self.build({'app': {'bundle_id': 'org.sample.assistant'}}))
+        launch_agents = self.root / 'apple/PersonaLink/build/Persona Link.app/Contents/Library/LaunchAgents'
+        expected = {
+            'com.persona.node.agent.plist': {
+                'Label': 'com.persona.link.node',
+                'BundleProgram': 'Contents/Helpers/persona-node',
+                'ProgramArguments': ['Contents/Helpers/persona-node', 'node', '--attach', '--mac-service'],
+                'ProcessType': 'Interactive',
+                'KeepAlive': True,
+                'ThrottleInterval': 10,
+            },
+            'com.persona.link.agent.plist': {
+                'Label': 'com.persona.link.connector',
+                'BundleProgram': 'Contents/Helpers/persona-link',
+                'ProgramArguments': ['Contents/Helpers/persona-link', 'run', '--mac-service'],
+                'KeepAlive': True,
+                'ThrottleInterval': 5,
+            },
+        }
+        for filename, fields in expected.items():
+            plist_path = launch_agents / filename
+            self.assertTrue(plist_path.is_file(), f'missing {plist_path}')
+            with open(plist_path, 'rb') as f:
+                parsed = plistlib.load(f)
+            self.assertEqual(parsed['AssociatedBundleIdentifiers'], ['org.sample.assistant.link'])
+            for key, value in fields.items():
+                self.assertEqual(parsed[key], value)
 
 
 if __name__ == '__main__':
