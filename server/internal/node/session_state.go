@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -79,6 +80,9 @@ type sessionState struct {
 	// RanAt: when a node last saw the Agent run (unix seconds, written at most every ranAtEvery). A session whose agent
 	// ran until shortly before this node started and is gone now was stopped by the restart (interrupted.go, #11441).
 	RanAt int64 `json:"ran_at,omitempty"`
+	// SideOf: this session is a side chat opened from that session (fork_side.go, #19005); the list names it as the
+	// row's parent_agent_id while both are listed, so it folds under it.
+	SideOf string `json:"side_of,omitempty"`
 	// AwaitingFirstMessage: an empty start reserved this conversation without sending
 	// a model input. Runtime instructions and the idle state wait for actual delivery.
 	AwaitingFirstMessage bool `json:"awaiting_first_message,omitempty"`
@@ -207,6 +211,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			}
 			s.Sessions[id] = v
 		} else {
+			cur.keepLaunchMetadata(v)
 			if len(v.SegmentInputs) > 0 {
 				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
 			}
@@ -216,6 +221,14 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.Sessions[id] = cur
 		}
 		s.indexStartAlias(id, s.Sessions[id].LaunchTranscript)
+	}
+}
+
+func (v *sessionState) keepLaunchMetadata(previous sessionState) {
+	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
+	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
+	if v.StartedAt.IsZero() {
+		v.StartedAt = previous.StartedAt
 	}
 }
 
@@ -338,6 +351,7 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		return
 	}
 	if had {
+		prev.keepLaunchMetadata(v)
 		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = prev.Launcher, prev.Model, prev.ModelFingerprint, prev.ModelEffort
 		v.Cwd, v.StartedAt, v.PlanThen, v.EngineRuntime = prev.Cwd, prev.StartedAt, prev.PlanThen, prev.EngineRuntime
 	} else {
@@ -362,6 +376,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	if cur, ok := s.Sessions[id]; ok {
+		v.keepLaunchMetadata(cur)
 		cur.ModelSource = v.ModelSource
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
@@ -589,6 +604,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	if old, ok := s.Sessions[id]; ok {
+		v.keepLaunchMetadata(old)
 		v.ExternalResume = old.ExternalResume
 		if old.LaunchTranscript != "" {
 			v.LaunchTranscript = old.LaunchTranscript
