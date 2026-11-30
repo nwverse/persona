@@ -303,6 +303,12 @@ function PurposeEditor({ manager, id, sourceName, catalog, onClose, onSaved }: {
   // provider starts from its own default. Use the current draft, not the saved override being cleared.
   const sameParentProvider = !draft.provider || draft.provider === parent?.effective?.provider;
   const sameEffectiveProvider = !draft.provider || draft.provider === p?.effective?.provider;
+  const inheritsModelFromParent = Boolean((parent || p?.inherited_from || followsAgents || category) && sameParentProvider);
+  const modelDefaultLabel = t(
+    inheritsModelFromParent
+      ? "settings-modelconfiguration.follow_inherited_default"
+      : "settings-modelconfiguration.follow_launcher_default",
+  );
   const inheritedModel = following
     ? sameParentProvider ? parent?.effective?.model : undefined
     : sameEffectiveProvider && !p?.override?.model ? p?.effective?.model : undefined;
@@ -434,6 +440,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onClose, onSaved }: {
             models={launcherList}
             model={launcherBinding.model}
             followed={inherited}
+            defaultLabel={modelDefaultLabel}
             ariaLabel={t("settings-modelconfiguration.specific_model")}
             open={picking}
             onToggle={() => setPicking((o) => !o)}
@@ -449,12 +456,12 @@ function PurposeEditor({ manager, id, sourceName, catalog, onClose, onSaved }: {
             custom
             failedNote={t("settings-modelconfiguration.list_failed")}
           /></Suspense></div> : <input aria-label={t("settings-modelconfiguration.specific_model")} className={`${inputClass} font-mono`} value={draft.model} disabled={busy}
-            placeholder={(following && inherited.model) || chosen?.model || p.effective?.model || t("settings-modelconfiguration.follow_default")}
+            placeholder={(following && inherited.model) || chosen?.model || p.effective?.model || modelDefaultLabel}
             spellCheck={false} autoComplete="off" onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value }))} />}
           <span className="mt-1 block text-[11px] text-ink-3">
             {!picker ? t("settings-modelconfiguration.field_hint")
-              : listMachine ? (draft.provider ? t("settings-modelconfiguration.picker_hint_provider_machine", { machine: listMachine }) : t("settings-modelconfiguration.picker_hint_inherit_machine", { machine: listMachine }))
-              : draft.provider ? t("settings-modelconfiguration.picker_hint_provider") : t("settings-modelconfiguration.picker_hint_inherit")}
+              : listMachine ? (inheritsModelFromParent ? t("settings-modelconfiguration.picker_hint_inherit_machine", { machine: listMachine }) : t("settings-modelconfiguration.picker_hint_provider_machine", { machine: listMachine }))
+              : inheritsModelFromParent ? t("settings-modelconfiguration.picker_hint_inherit") : t("settings-modelconfiguration.picker_hint_provider")}
           </span>
           {modelsError && <span role="alert" className="mt-1 block text-[11px] text-red">{t("settings-modelconfiguration.extension_list_error", { error: modelsError })}</span>}
           {launcherList.status === "error" && (

@@ -628,6 +628,14 @@ function PurposeBindingCard({
   });
   useCanonicalLauncherBinding(binding.legacy, onChange);
 
+  const inheritsParent = Boolean(parent && (!entry.provider || entry.provider === parent.provider));
+  const modelDefaultLabel = t(
+    inheritsParent
+      ? "settings-modelconfiguration.follow_inherited_default"
+      : entry.provider
+        ? "settings-modelconfiguration.follow_launcher_default"
+        : "settings-modelprofiles.purpose_follow_default",
+  );
   const summary = !entry.included
     ? t("settings-modelprofiles.purpose_unchanged")
     : [
@@ -709,16 +717,16 @@ function PurposeBindingCard({
                 onReload={reloadLauncher}
                 model={binding.model}
                 followed={followed}
-                defaultLabel={t("settings-modelconfiguration.follow_default")}
+                defaultLabel={modelDefaultLabel}
                 disabled={busy}
                 ariaLabel={`${title} ${t("settings-modelconfiguration.specific_model")}`}
-                placeholder={chosen?.model || purpose.effective?.model || t("settings-modelconfiguration.follow_default")}
+                placeholder={chosen?.model || purpose.effective?.model || modelDefaultLabel}
                 hint={
                   !hasPicker
                     ? t("settings-modelconfiguration.field_hint")
-                    : entry.provider
-                      ? t("settings-modelconfiguration.picker_hint_provider")
-                      : t("settings-modelconfiguration.picker_hint_inherit")
+                    : inheritsParent
+                      ? t("settings-modelconfiguration.picker_hint_inherit")
+                      : t("settings-modelconfiguration.picker_hint_provider")
                 }
                 onChange={(model) => onChange(binding.pickModel(model))}
               />
@@ -1354,9 +1362,10 @@ function TierCandidateCard({
           onReload={reloadLauncher}
           model={binding.model}
           followed={followed}
+          defaultLabel={t("settings-modelconfiguration.follow_launcher_default")}
           disabled={busy}
           ariaLabel={`${tierLabel} #${index + 1} ${t("settings-modelconfiguration.specific_model")}`}
-          placeholder={chosenProvider?.model || t("settings-modelconfiguration.provider_default")}
+          placeholder={chosenProvider?.model || t("settings-modelconfiguration.follow_launcher_default")}
           onChange={(model) => onChange(binding.pickModel(model))}
         />
       </div>

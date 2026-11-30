@@ -152,5 +152,12 @@ class MessageContextsTest {
         assertEquals(2, c4.size)
         assertEquals("含 <persona-context> 标签", c4[0].body)
         assertEquals("第二块", c4[1].body)
+
+        val escapedClose = "<persona-context kind=\"quote\" title=\"Persona\" url=\"\" msg=\"m1\">\n" +
+            "含 <persona-context> 与 &lt;/persona-context> 的字面标签\n</persona-context>\n\n修"
+        val (escapedCloseContexts, escapedCloseRest) = parseContexts(escapedClose)
+        assertEquals("修", escapedCloseRest)
+        assertEquals(1, escapedCloseContexts.size)
+        assertEquals("含 <persona-context> 与 </persona-context> 的字面标签", escapedCloseContexts.single().body)
     }
 }
