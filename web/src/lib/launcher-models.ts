@@ -12,6 +12,16 @@ import { CODEX_EFFORTS, EFFORTS } from "./session-actions";
 import { launcherTitle, type Named } from "./provider-names";
 import type { Launcher, Session } from "./types";
 
+export interface OrchestratorSpec {
+  default_planner?: string;
+  default_executor?: string;
+}
+
+export interface OrchestratorConfig {
+  planner?: string;
+  executor?: string;
+}
+
 export interface AgentModel {
   /** What a start sends as `model` (Claude Code's aliases too: opus, sonnet…). */
   id: string;
@@ -24,6 +34,8 @@ export interface AgentModel {
   /** Thinking efforts it takes, weakest first; none: no effort setting. */
   efforts?: string[];
   default_effort?: string;
+  /** Default Planner & Executor roles for Antigravity Orchestrator models. */
+  orchestrator?: OrchestratorSpec;
   /** Native speed choices (Codex serviceTiers), preserved rather than inferred from the model name. */
   service_tiers?: Session["service_tiers"];
   /** An ID the user typed before that ran here, remembered on the hub for this computer and launcher (#1644): listed
@@ -51,6 +63,7 @@ export interface LocalCLIDefault {
   model?: string;
   model_name?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   origin_file?: string;
   settings_target?: string;
   warning?: string;
@@ -79,6 +92,7 @@ export interface LauncherDefault {
   provider?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   /** The purpose names no model and `model` is its launcher's own default: a session running on that launcher answers
    *  as its transcript's model, which is what this default runs (`assistantSetup`). */
@@ -95,6 +109,7 @@ export interface PickerTier {
   /** "" or absent: the launcher's default (the model settings' when the launcher is theirs). */
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   /** When to use it. */
   description?: string;

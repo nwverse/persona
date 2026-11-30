@@ -123,18 +123,26 @@ struct ClaudeSettingsView: View {
                     title(s)
                 }
             case "enum":
+                let current = value?.string ?? ""
+                let options = AgentSettingOptions.enumOptions(for: s, currentValue: value?.string)
                 Picker(selection: Binding(
-                    get: { value?.string ?? "" },
+                    get: { current },
                     set: { v in Task { await set(s.key, v.isEmpty ? .null : .string(v)) } }
                 )) {
                     if includesDefault { Text("Default [Prompt Composer 844b8c]").tag("") }
-                    ForEach(s.options ?? [], id: \.self) { Text(AgentSettingOptions.name($0, key: s.key)).tag($0) }
+                    ForEach(options, id: \.value) { option in
+                        Text(option.label).tag(option.value)
+                    }
                 } label: { title(s) }
+                .lineLimit(1)
             default:
                 title(s)
                 let draft = strings[s.key] ?? value?.string ?? ""
                 let cleaned = ModelID.cleaned(draft)
-                let canSubmit = s.key != "model" || cleaned.isEmpty || ModelID.isValid(cleaned)
+                let isRoleField = s.key == "orchestrator.planner" || s.key == "orchestrator.executor"
+                let isModelField = s.key == "model" || isRoleField
+                let canSubmit = !isModelField || cleaned.isEmpty
+                    || (ModelID.isValid(cleaned) && (!isRoleField || !OrchestratorModelLogic.isOrchestratorModelID(cleaned)))
                 TextField(s.default?.string.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Not set"),
                           text: Binding(get: { strings[s.key] ?? value?.string ?? "" }, set: { strings[s.key] = $0 }))
                     .onSubmit {
@@ -142,10 +150,16 @@ struct ClaudeSettingsView: View {
                         Task { await set(s.key, cleaned.isEmpty ? .null : .string(cleaned)) }
                     }
                     .submitLabel(.done)
-                if s.key == "model" {
+                if isModelField {
                     ModelIDValidationHint(text: draft, accessibilityPrefix: "claude-setting-model-\(s.key)") { slug in
                         strings[s.key] = slug
                         Task { await set(s.key, .string(slug)) }
+                    }
+                    if isRoleField && OrchestratorModelLogic.isOrchestratorModelID(cleaned) {
+                        Label("Planner and Executor cannot use an Orchestrator model.", systemImage: Theme.Icon.error)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(Theme.danger)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

@@ -134,5 +134,14 @@
   "follow_scheme": "スキームに従う",
   "pinned_badge": "個別固定",
   "pinned_reset_done": "「{name}」を既定追従に戻しました",
-  "advanced_section": "詳細設定"
+  "advanced_section": "詳細設定",
+  "orchestrator_planner": "プランナーモデル",
+  "orchestrator_executor": "実行モデル",
+  "orchestrator_planner_short": "Planner",
+  "orchestrator_executor_short": "Executor",
+  "orchestrator_role_effort": "思考の深さ",
+  "orchestrator_hint": "この Orchestrator モデルで計画と実行に使うモデルを個別に選びます。推論の深さが複数あるモデルでは段階も選べます。",
+  "orchestrator_err_recursive": "Planner と Executor に Orchestrator モデルは指定できません。",
+  "orchestrator_err_model_id": "無効なモデル ID です。",
+  "search_effort_words": "思考強度 推論の深さ"
 }

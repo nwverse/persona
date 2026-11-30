@@ -4,11 +4,14 @@ import { MANAGER_HEADER } from "./manager-choice";
 import { api, enc } from "./api";
 import type { ProviderAPI, ProviderModel } from "./providers";
 import type { ModelCandidates } from "./model-candidates";
+import type { OrchestratorConfig } from "./launcher-models";
 
 export interface ModelBinding {
   provider?: string;
   model?: string;
   effort?: string;
+  /** Planner & Executor role overrides when Model is an Antigravity Orchestrator model. */
+  orchestrator?: OrchestratorConfig;
   /** Launcher-backed purposes only: default, acceptEdits, plan, auto or bypassPermissions. */
   permission_mode?: string;
   /** Main chat only (#2455): how it runs Claude, "cli" or "agentsdk"; absent is the CLI. */
@@ -47,6 +50,7 @@ export interface ResolvedBinding {
   model?: string;
   model_name?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   origin_kind?: string;
   origin_label?: string;
   origin_file?: string;
@@ -119,6 +123,8 @@ export interface ModelDraft {
   provider: string;
   model: string;
   effort: string;
+  /** Antigravity Orchestrator role overrides when editing/running an Orchestrator model. */
+  orchestrator?: OrchestratorConfig;
   /** Launcher-backed purposes only; "" inherits from parent or launcher default. */
   permission_mode?: string;
   /** "" when the purpose has no runtime choice. */

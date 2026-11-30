@@ -259,10 +259,16 @@ func (n *Node) localCLIDefault(agent, name string, models []proto.AgentModel) *p
 			}
 			effort = defRow.DefaultEffort
 		}
+		var orch *proto.OrchestratorConfig
+		if proto.IsOrchestratorModelID(modelID) {
+			effort = ""
+			orch = parseAgyOrchestratorSettings(raw, models)
+		}
 		return &proto.LocalCLIDefault{
 			Model:          modelID,
 			ModelName:      modelName,
 			Effort:         effort,
+			Orchestrator:   orch,
 			OriginFile:     "~/.gemini/antigravity-cli/settings.json",
 			SettingsTarget: agyAgent,
 		}
@@ -297,4 +303,27 @@ func (n *Node) localCLIDefault(agent, name string, models []proto.AgentModel) *p
 	default:
 		return nil
 	}
+}
+
+func parseAgyOrchestratorSettings(raw map[string]any, models []proto.AgentModel) *proto.OrchestratorConfig {
+	m, ok := raw["orchestrator"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	resolve := func(rawVal any) string {
+		s, _ := rawVal.(string)
+		s = strings.TrimSpace(s)
+		if s == "" || agyCatalogIsOrchestrator(s, models) {
+			return ""
+		}
+		id := agyResolveRoleID(s, models)
+		if agyCatalogIsOrchestrator(id, models) {
+			return ""
+		}
+		return id
+	}
+	return (&proto.OrchestratorConfig{
+		Planner:  resolve(m["planner"]),
+		Executor: resolve(m["executor"]),
+	}).Normalized()
 }

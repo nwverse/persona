@@ -152,5 +152,8 @@
   "save_only": "仅保存方案",
   "saved_and_applied": "已保存并应用「{name}」",
   "apply_failed_after_save": "方案已保存，但应用失败：{error}",
-  "apply_pinned_notice": "以下用途已单独固定，切换方案时保持不变：{names}"
+  "apply_pinned_notice": "以下用途已单独固定，切换方案时保持不变：{names}",
+  "err_orchestrator_model": "「{where}」中的 Planner / Executor 配置仅适用于 Orchestrator 模型。",
+  "err_orchestrator_role": "「{where}」中的 Orchestrator 角色模型「{model}」无效或存在嵌套循环。",
+  "search_profile_words": "模型档位 模型预设"
 }

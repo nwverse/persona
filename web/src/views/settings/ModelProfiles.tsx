@@ -31,6 +31,7 @@ import { t } from "../../i18n";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
 import { suggestProfileId, validateNewProfile } from "./model-profile-create";
 import { Group, Pill, Row, settingsInputClass } from "./SettingsParts";
+import { formatOrchestratorSummary, isOrchestratorModelId } from "../../lib/orchestrator-models";
 
 // Load the interactive profile editor only when the user chooses Edit, keeping Settings' initial chunk light.
 const ModelProfileEditor = lazyPage(() => import("./ModelProfileEditor").then((m) => m.ModelProfileEditor));
@@ -78,11 +79,16 @@ function describeChange(
     const binding = profile?.purposes && Object.prototype.hasOwnProperty.call(profile.purposes, parsed.id)
       ? profile.purposes[parsed.id]
       : undefined;
+    const orchText = formatOrchestratorSummary(binding?.orchestrator, [], {
+      planner: t("settings-modelconfiguration.orchestrator_planner_short"),
+      executor: t("settings-modelconfiguration.orchestrator_executor_short"),
+    });
     const target = binding
       ? [
           binding.provider ? (providerName(binding.provider, providers) ?? binding.provider) : t("settings-modelprofiles.purpose_follow_default"),
           binding.model,
-          binding.effort && effortTitle(binding.effort),
+          orchText,
+          !isOrchestratorModelId(binding.model) && binding.effort && effortTitle(binding.effort),
           binding.permission_mode && modeTitle(binding.permission_mode),
         ].filter(Boolean).join(" · ")
       : undefined;
@@ -1135,18 +1141,23 @@ function ModelProfilesForOwner({
                 // the launcher by its display name, its startup ID after it in small mono (#5029); an rc alias by its ID
                 const multiCandidates = x.candidates && x.candidates.length > 1 ? x.candidates : null;
                 const tr = profile.tiers_resolved?.[name];
-                const renderCandidate = (c: { launcher: string; model?: string; effort?: string; permission_mode?: string; speed?: string }, isPrimary = false) => {
+                const renderCandidate = (c: { launcher: string; model?: string; effort?: string; orchestrator?: { planner?: string; executor?: string }; permission_mode?: string; speed?: string }, isPrimary = false) => {
                   const l = namedLauncher(c.launcher, names);
                   const id = providerIdNote(l);
                   const speed = c.speed === "fast" || c.speed === "ultrafast" ? c.speed : "";
                   const resolvedModel = !c.model && isPrimary ? resolvedModelDisplay(tr) : "";
                   const modelText = c.model || (resolvedModel ? t("settings-modelprofiles.purpose_follow_resolved", { detail: resolvedModel }) : "");
-                  const effortText = c.effort || (isPrimary && tr?.effort ? effortTitle(tr.effort) : "");
+                  const isOrch = isOrchestratorModelId(c.model || (isPrimary ? tr?.model : ""));
+                  const orchText = formatOrchestratorSummary(c.orchestrator ?? (isPrimary ? tr?.orchestrator : undefined), [], {
+                    planner: t("settings-modelconfiguration.orchestrator_planner_short"),
+                    executor: t("settings-modelconfiguration.orchestrator_executor_short"),
+                  });
+                  const effortText = isOrch ? "" : (c.effort || (isPrimary && tr?.effort ? effortTitle(tr.effort) : ""));
                   return (
                     <>
                       {providerTitle(l)}
                       {id && <> <span className="font-mono text-submeta">{id}</span></>}
-                      {[modelText, effortText, c.permission_mode && modeTitle(c.permission_mode), speed].filter(Boolean).map((v) => ` · ${v}`).join("")}
+                      {[modelText, orchText, effortText, c.permission_mode && modeTitle(c.permission_mode), speed].filter(Boolean).map((v) => ` · ${v}`).join("")}
                     </>
                   );
                 };
@@ -1206,7 +1217,7 @@ function ModelProfilesForOwner({
                   ? [
                       !b.provider ? resolvedProviderDisplay(pr, providers) : "",
                       !b.model ? resolvedModelDisplay(pr) : "",
-                      !b.effort && pr.effort ? effortTitle(pr.effort) : "",
+                      !isOrchestratorModelId(pr.model) && !b.effort && pr.effort ? effortTitle(pr.effort) : "",
                     ].filter(Boolean).join(" · ")
                   : "";
                 const providerLabel = b.provider
@@ -1214,10 +1225,16 @@ function ModelProfilesForOwner({
                   : resolvedDetail
                     ? t("settings-modelprofiles.purpose_follow_resolved", { detail: resolvedDetail })
                     : t("settings-modelprofiles.purpose_follow_default");
+                const isOrch = isOrchestratorModelId(b.model || pr?.model);
+                const orchText = formatOrchestratorSummary(b.orchestrator ?? pr?.orchestrator, [], {
+                  planner: t("settings-modelconfiguration.orchestrator_planner_short"),
+                  executor: t("settings-modelconfiguration.orchestrator_executor_short"),
+                });
                 const summary = [
                   providerLabel,
                   b.model || (b.provider && pr ? resolvedModelDisplay(pr) : ""),
-                  (b.effort && effortTitle(b.effort)) || (b.provider && pr?.effort ? effortTitle(pr.effort) : ""),
+                  orchText,
+                  !isOrch && ((b.effort && effortTitle(b.effort)) || (b.provider && pr?.effort ? effortTitle(pr.effort) : "")),
                   b.permission_mode && modeTitle(b.permission_mode),
                 ].filter(Boolean).join(" · ");
                 const target = pr?.warning_target || pr?.jump_target;

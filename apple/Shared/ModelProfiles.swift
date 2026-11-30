@@ -77,20 +77,22 @@ nonisolated struct ModelProfileTier: Codable, Hashable, Sendable {
     var speed: String? = nil
     var permissionMode: String? = nil
     var description: String? = nil
+    var orchestrator: OrchestratorConfig? = nil
 
     enum CodingKeys: String, CodingKey {
-        case launcher, model, effort, speed, description
+        case launcher, model, effort, orchestrator, speed, description
         case permissionMode = "permission_mode"
     }
 
     init(launcher: String, model: String? = nil, effort: String? = nil, speed: String? = nil,
-         permissionMode: String? = nil, description: String? = nil) {
+         permissionMode: String? = nil, description: String? = nil, orchestrator: OrchestratorConfig? = nil) {
         self.launcher = launcher
         self.model = model
         self.effort = effort
         self.speed = speed
         self.permissionMode = permissionMode
         self.description = description
+        self.orchestrator = orchestrator
     }
 
     init(from decoder: any Decoder) throws {
@@ -98,6 +100,7 @@ nonisolated struct ModelProfileTier: Codable, Hashable, Sendable {
         launcher = try c.decodeIfPresent(String.self, forKey: .launcher) ?? ""
         model = try c.decodeIfPresent(String.self, forKey: .model)
         effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        orchestrator = try c.decodeIfPresent(OrchestratorConfig.self, forKey: .orchestrator)
         speed = try c.decodeIfPresent(String.self, forKey: .speed)
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
         description = try c.decodeIfPresent(String.self, forKey: .description)
@@ -108,6 +111,7 @@ nonisolated struct ModelProfileTier: Codable, Hashable, Sendable {
         try c.encode(launcher, forKey: .launcher)
         if let model = Self.nonEmpty(model) { try c.encode(model, forKey: .model) }
         if let effort = Self.nonEmpty(effort) { try c.encode(effort, forKey: .effort) }
+        if let orchestrator = orchestrator?.normalized() { try c.encode(orchestrator, forKey: .orchestrator) }
         if let speed = Self.nonEmpty(speed), speed != "standard" { try c.encode(speed, forKey: .speed) }
         if let permissionMode = Self.nonEmpty(permissionMode) { try c.encode(permissionMode, forKey: .permissionMode) }
         if let description = Self.nonEmpty(description) { try c.encode(description, forKey: .description) }
@@ -313,10 +317,11 @@ nonisolated struct ModelProfileSaveInput: Encodable, Hashable, Sendable {
         var provider: String?
         var model: String?
         var effort: String?
+        var orchestrator: OrchestratorConfig?
         var permissionMode: String?
 
         enum CodingKeys: String, CodingKey {
-            case provider, model, effort
+            case provider, model, effort, orchestrator
             case permissionMode = "permission_mode"
         }
 
@@ -324,6 +329,7 @@ nonisolated struct ModelProfileSaveInput: Encodable, Hashable, Sendable {
             provider = Self.nonEmpty(binding.provider)
             model = Self.nonEmpty(binding.model)
             effort = Self.nonEmpty(binding.effort)
+            orchestrator = binding.orchestrator?.normalized()
             permissionMode = Self.nonEmpty(binding.permissionMode)
         }
 
@@ -332,6 +338,7 @@ nonisolated struct ModelProfileSaveInput: Encodable, Hashable, Sendable {
             if let provider { try c.encode(provider, forKey: .provider) }
             if let model { try c.encode(model, forKey: .model) }
             if let effort { try c.encode(effort, forKey: .effort) }
+            if let orchestrator { try c.encode(orchestrator, forKey: .orchestrator) }
             if let permissionMode { try c.encode(permissionMode, forKey: .permissionMode) }
         }
 

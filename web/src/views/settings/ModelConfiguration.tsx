@@ -31,6 +31,8 @@ import { ModelIdValidation } from "./ApiModelSelect";
 import { DirectAPIEditor, DirectEffortSelect, directEffortState } from "./DirectAPIEditor";
 import { ModelPicker, useLauncherModels } from "./ModelBindingPickers";
 import { ModelProfiles } from "./ModelProfiles";
+import { OrchestratorPickers } from "./OrchestratorPickers";
+import { isOrchestratorModelId, resolveOrchestratorRoleDefaults, roleDisplayName, validateRoleModelInput } from "../../lib/orchestrator-models";
 import { candidateDraft, candidateProblem, candidateProviders, candidateUpdate, type CandidateDraft } from "../../lib/model-candidates";
 import { typedModelProblem } from "../../lib/model-id-input";
 import { ExtensionCandidates } from "./ExtensionCandidates";
@@ -448,6 +450,29 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
     : chosenAgent === "traex" ? CODEX_EFFORTS.map((level) => level.id)
     : p?.kind === "api" ? ["off", ...ALL_EFFORTS] : ALL_EFFORTS;
   const launcherBinding = launcherBindingState(launcherList.list, draft, inherited, { allowed });
+  const targetOrchModel = (launcherBinding.model || effortModel || "").trim();
+  const isOrchestratorModel =
+    !directAPI &&
+    !unavailableInboxProvider &&
+    p?.kind !== "plugin" &&
+    (isOrchestratorModelId(targetOrchModel) || Boolean(launcherList.list?.models?.find((m) => m.id === targetOrchModel)?.orchestrator));
+  const inheritedOrch = following
+    ? (sameParentProvider ? parent?.effective?.orchestrator : undefined)
+    : (sameEffectiveProvider && !p?.override?.model ? p?.effective_resolved?.orchestrator : undefined);
+  const orchDefaults = isOrchestratorModel
+    ? resolveOrchestratorRoleDefaults({
+        models: launcherList.list?.models ?? [],
+        selectedModel: targetOrchModel,
+        inherited: inheritedOrch,
+        localDefault: sameEffectiveProvider || Boolean(draft.provider) ? launcherList.list?.local_default : undefined,
+      })
+    : undefined;
+  const orchProblem =
+    isOrchestratorModel && !(launcherList.list?.models?.length)
+      ? [draft.orchestrator?.planner, draft.orchestrator?.executor].some(
+          (val) => val && validateRoleModelInput(val, launcherList.list?.models ?? []).problem !== undefined,
+        )
+      : false;
   const mainDefaultProvider = draft.provider || p?.effective?.provider;
   const mainInfo: AssistantLaunchers = {
     launchers: (data?.providers ?? []).map((v) => ({ name: v.id, display_name: v.name, agent: providerAgent(v) })),
@@ -469,7 +494,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   const previewForm = p ? executionForm({ ...p, effective: { ...p.effective, provider: runsOn, runtime: draft.runtime || p.effective?.runtime } }, data?.providers, machines) : undefined;
   const listMachine = machines.find((m) => m.id === launcherList.machine)?.name ?? launcherList.machine;
   const modelProblem = p && supportsField(p, "model") ? typedModelProblem(draft.model) : "";
-  const canSave = !!(writable || candidateChange) && !unavailableInboxProvider && !conflict && !(candidateChange && candidateError) && !modelProblem;
+  const canSave = !!(writable || candidateChange) && !unavailableInboxProvider && !conflict && !(candidateChange && candidateError) && !modelProblem && !orchProblem;
   // The binding reset saves immediately. Keep a pending candidate draft until Save or Cancel.
   const canReset = writable && !conflict && !candidateChange;
   const save = async (restore = false) => {
@@ -553,7 +578,23 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
         <Group title={t("settings-modelconfiguration.effective")} footer={p.inherited_from ? t("settings-modelconfiguration.inherited_from", { name: sourceName(p.inherited_from) ?? "" }) : t("settings-modelconfiguration.effective_footer")}>
           <Row label={t("settings-modelconfiguration.provider")} mono><span className="max-w-[220px] truncate">{resolvedProviderDisplay(resolved, data?.providers) || (providerName(p.effective?.provider, data?.providers) ?? t("settings-modelconfiguration.not_configured"))}</span></Row>
           <Row label={t("settings-modelconfiguration.model")} mono><span data-testid="effective-resolved-model" className="max-w-[220px] truncate">{resolvedModelDisplay(resolved) || p.effective?.model || t("settings-modelconfiguration.provider_default")}</span></Row>
-          {(resolved?.effort || p.effective?.effort) && <Row label={t("settings-modelconfiguration.effort")}><span data-testid="effective-resolved-effort">{effortTitle((resolved?.effort || p.effective?.effort) ?? "")}</span></Row>}
+          {resolved?.orchestrator?.planner && (
+            <Row label={t("settings-modelconfiguration.orchestrator_planner")} mono>
+              <span data-testid="effective-resolved-planner" className="max-w-[220px] truncate">
+                {roleDisplayName(launcherList.list?.models ?? [], resolved.orchestrator.planner)}
+              </span>
+            </Row>
+          )}
+          {resolved?.orchestrator?.executor && (
+            <Row label={t("settings-modelconfiguration.orchestrator_executor")} mono>
+              <span data-testid="effective-resolved-executor" className="max-w-[220px] truncate">
+                {roleDisplayName(launcherList.list?.models ?? [], resolved.orchestrator.executor)}
+              </span>
+            </Row>
+          )}
+          {!isOrchestratorModelId(resolved?.model ?? p.effective?.model) && (resolved?.effort || p.effective?.effort) && (
+            <Row label={t("settings-modelconfiguration.effort")}><span data-testid="effective-resolved-effort">{effortTitle((resolved?.effort || p.effective?.effort) ?? "")}</span></Row>
+          )}
           {resolved?.origin_label && (
             <Row label={t("settings-modelconfiguration.origin")} wrapHint>
               <div className="flex flex-wrap items-center justify-end gap-2">
@@ -617,7 +658,14 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
             onQuery={setQuery}
             search={search}
             onPick={(id) => {
-              setDraft((d) => ({ ...d, ...launcherBinding.pickModel(id) }));
+              const patch = launcherBinding.pickModel(id);
+              const nextModel = patch.model ?? "";
+              const nextIsOrch = isOrchestratorModelId(nextModel || (!draft.provider ? inheritedModel : ""));
+              setDraft((d) => ({
+                ...d,
+                ...patch,
+                ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
+              }));
               setPicking(false);
               setQuery("");
             }}
@@ -627,8 +675,23 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           /></Suspense></div> : <>
             <input aria-label={t("settings-modelconfiguration.specific_model")} className={`${inputClass} font-mono`} value={draft.model} disabled={busy}
               placeholder={(!draft.provider && resolvedModelDisplay(resolved)) || (following && inherited.model) || chosen?.model || p.effective?.model || t("settings-modelconfiguration.follow_default")}
-              spellCheck={false} autoComplete="off" onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value }))} />
-            <ModelIdValidation value={draft.model} disabled={busy} onFix={(model) => setDraft((d) => ({ ...d, model }))} />
+              spellCheck={false} autoComplete="off" onChange={(e) => {
+                const next = e.target.value;
+                const nextIsOrch = isOrchestratorModelId(next || (!draft.provider ? inheritedModel : ""));
+                setDraft((d) => ({
+                  ...d,
+                  model: next,
+                  ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
+                }));
+              }} />
+            <ModelIdValidation value={draft.model} disabled={busy} onFix={(model) => {
+              const nextIsOrch = isOrchestratorModelId(model || (!draft.provider ? inheritedModel : ""));
+              setDraft((d) => ({
+                ...d,
+                model,
+                ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
+              }));
+            }} />
           </>}
           <span className="mt-1 block text-[11px] text-ink-3">
             {!picker ? t("settings-modelconfiguration.field_hint")
@@ -643,7 +706,16 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
             </span>
           )}
         </div>}
-        {!directAPI && !unavailableInboxProvider && effortAllowed && (chatEffort ? <DirectEffortSelect state={chatEffort} value={draft.effort} inherited={resolvedDefaultEffort} disabled={busy}
+        {isOrchestratorModel && supportsField(p, "model") && (
+          <OrchestratorPickers
+            models={launcherList.list?.models ?? []}
+            value={draft.orchestrator}
+            defaults={orchDefaults}
+            disabled={busy}
+            onChange={(orchestrator) => setDraft((d) => ({ ...d, orchestrator }))}
+          />
+        )}
+        {!directAPI && !unavailableInboxProvider && effortAllowed && !isOrchestratorModel && (chatEffort ? <DirectEffortSelect state={chatEffort} value={draft.effort} inherited={resolvedDefaultEffort} disabled={busy}
           onChange={(effort) => setDraft((d) => ({ ...d, effort }))} /> : <LauncherEffortSelect
           {...launcherBinding} defaultEffort={launcherBinding.defaultEffort || resolvedDefaultEffort} className={inputClass} disabled={busy || launcherList.status === "loading"}
           onChange={(effort) => setDraft((d) => ({ ...d, ...launcherBinding.pickEffort(effort) }))} />)}

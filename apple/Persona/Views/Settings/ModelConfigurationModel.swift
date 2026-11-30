@@ -117,6 +117,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         providers = detail.providers
         candidateProviders = Self.directProviders(in: detail)
         draft = detail.purpose.override
+        draft.orchestrator = draft.orchestrator?.normalized()
         let selection = detail.purpose.extensionCandidates?.selection
         candidateMode = selection?.mode ?? "extension"
         candidateRows = selection?.custom.map { CandidateRow(choice: $0) } ?? []
@@ -223,6 +224,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         return !(o.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || !(o.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || !(o.effort?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(o.orchestrator?.isEmpty ?? true)
             || !(o.permissionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
@@ -261,10 +263,13 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         let resolvedProvider = ModelProfilesLogic.trim(er?.providerName)
             ?? (ModelProfilesLogic.trim(er?.provider) ?? ModelProfilesLogic.trim(p.effective.provider))
                 .map { ModelProfilesLogic.providerDisplayName($0, providers: providers) }
+        let resolvedModelID = ModelProfilesLogic.trim(er?.model) ?? ModelProfilesLogic.trim(p.effective.model)
         let resolvedModel = Self.resolvedModelDisplay(er) ?? ModelProfilesLogic.trim(p.effective.model)
-        let resolvedEffort = (ModelProfilesLogic.trim(er?.effort) ?? ModelProfilesLogic.trim(p.effective.effort))
+        let isOrch = OrchestratorModelLogic.isOrchestratorModelID(resolvedModelID)
+        let resolvedEffort = isOrch ? nil : (ModelProfilesLogic.trim(er?.effort) ?? ModelProfilesLogic.trim(p.effective.effort))
             .flatMap(Self.resolvedEffortDisplay)
-        let summary = [resolvedProvider, resolvedModel, resolvedEffort].compactMap { $0 }.joined(separator: " · ")
+        let orchSummary = isOrch ? ModelProfilesLogic.trim(OrchestratorModelLogic.formatSummary(er?.orchestrator ?? p.effective.orchestrator)) : nil
+        let summary = [resolvedProvider, resolvedModel, resolvedEffort, orchSummary].compactMap { $0 }.joined(separator: " · ")
         if !summary.isEmpty { return summary }
         return p.effective.provider == nil ? String(localized: "Not set up") : String(localized: "Default [Prompt Composer 844b8c]")
     }
@@ -294,9 +299,26 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         ]
     }
 
+    var activeModelForDraft: String? {
+        guard let purpose else { return nil }
+        if let model = Self.trim(draft.model) { return model }
+        if draft.provider == nil {
+            return Self.trim(purpose.effective.model) ?? Self.trim(purpose.effectiveResolved?.model)
+        }
+        return Self.trim(providers.first(where: { $0.id == draft.provider })?.model)
+    }
+
+    var supportsOrchestrator: Bool {
+        guard let purpose, purpose.kind == "launcher", purpose.supports("model") else { return false }
+        let id = draft.provider ?? purpose.effective.provider
+        let provider = providers.first { $0.id == id }
+        let isAgy = id == "launcher.agy" || provider?.agent == "agy" || Self.providerAgent(provider) == "agy"
+        return isAgy && OrchestratorModelLogic.isOrchestratorModelID(activeModelForDraft)
+    }
+
     /// Launchers translate effort to their runtime; direct API calls still require Responses.
     var allowsEffort: Bool {
-        guard let purpose, purpose.supports("effort") else { return false }
+        guard let purpose, purpose.supports("effort"), !supportsOrchestrator else { return false }
         let id = draft.provider ?? purpose.effective.provider
         guard let provider = providers.first(where: { $0.id == id }) else { return true }
         return purpose.kind == "launcher" || provider.kind != "api" || provider.api == "responses"
@@ -413,10 +435,13 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     }
 
     func modelSummary(_ p: ModelPurpose) -> String {
+        let rawModel = p.effective.model.flatMap { $0.isEmpty ? nil : $0 } ?? p.effectiveResolved?.model
+        let isOrch = OrchestratorModelLogic.isOrchestratorModelID(rawModel)
         let model = p.effective.model.flatMap { $0.isEmpty ? nil : $0 } ?? Self.resolvedModelDisplay(p.effectiveResolved)
-        let effort = (p.effective.effort.flatMap { $0.isEmpty ? nil : $0 } ?? p.effectiveResolved?.effort).flatMap { Self.resolvedEffortDisplay($0) }
+        let effort = isOrch ? nil : (p.effective.effort.flatMap { $0.isEmpty ? nil : $0 } ?? p.effectiveResolved?.effort).flatMap { Self.resolvedEffortDisplay($0) }
+        let orchSummary = isOrch ? ModelProfilesLogic.trim(OrchestratorModelLogic.formatSummary(p.effectiveResolved?.orchestrator ?? p.effective.orchestrator)) : nil
         let permission = Self.permissionModeInEffect(p).map { SessionModes.mode($0)?.title ?? SessionModes.listedOption($0).title }
-        let result = [model, effort, permission].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let result = [model, effort, orchSummary, permission].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         if !result.isEmpty { return result }
         return p.effective.provider == nil ? String(localized: "Not set up") : String(localized: "Default [Prompt Composer 844b8c]")
     }
@@ -460,7 +485,13 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
             }
             requestAPI = api
             let fields = (target.fields ?? ["provider", "model"]).filter { $0 != "runtime" }
-            let patch = ModelConfigurationPatch(revision: target.revision, binding: ModelBinding(), fields: fields, candidates: nil)
+            let patch = ModelConfigurationPatch(
+                revision: target.revision,
+                binding: ModelBinding(),
+                fields: fields,
+                candidates: nil,
+                includeOrchestrator: target.override.orchestrator != nil
+            )
             _ = try await api.saveModelPurpose(target.id, patch: patch)
             error = nil
             conflict = false
@@ -530,15 +561,20 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
                 throw APIError(status: 0, message: String(localized: "Not connected to the hub yet"))
             }
             requestAPI = api
-            let binding = ModelBinding(provider: Self.trim(draft.provider), model: Self.trim(draft.model), effort: Self.trim(draft.effort),
-                                       runtime: Self.trim(draft.runtime), permissionMode: Self.trim(draft.permissionMode))
+            let normalizedOrch = supportsOrchestrator ? draft.orchestrator?.normalized() : nil
+            let binding = ModelBinding(provider: Self.trim(draft.provider), model: Self.trim(draft.model),
+                                       effort: supportsOrchestrator ? nil : Self.trim(draft.effort),
+                                       runtime: Self.trim(draft.runtime), permissionMode: Self.trim(draft.permissionMode),
+                                       orchestrator: normalizedOrch)
             var fields = purpose.fields ?? ["provider", "model"]
             if purpose.isExtensionPurpose {
                 let changed = [("provider", draft.provider != purpose.override.provider), ("model", draft.model != purpose.override.model),
                                ("effort", draft.effort != purpose.override.effort), ("runtime", draft.runtime != purpose.override.runtime)]
                 fields = fields.filter { field in changed.contains { $0.0 == field && $0.1 } }
             }
-            let patch = ModelConfigurationPatch(revision: purpose.revision, binding: binding, fields: fields, candidates: candidateChange)
+            let includeOrchestrator = normalizedOrch != nil || purpose.override.orchestrator != nil
+            let patch = ModelConfigurationPatch(revision: purpose.revision, binding: binding, fields: fields,
+                                                candidates: candidateChange, includeOrchestrator: includeOrchestrator)
             let result = try await api.saveModelPurpose(purpose.id, patch: patch)
             accept(result)
             error = nil

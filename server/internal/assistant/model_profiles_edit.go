@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strconv"
@@ -54,9 +55,36 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 				break
 			}
 		}
-		if b.Effort != "" && !slices.Contains(effortLevelsForKind(kind), b.Effort) {
+		if b.Effort != "" && (proto.IsOrchestratorModelID(b.Model) || !slices.Contains(effortLevelsForKind(kind), b.Effort)) {
 			return profileEffortErr(id, b.Effort, effortLevelsForKind(kind))
 		}
+		if err := b.Orchestrator.Validate(); err != nil {
+			return err
+		}
+		b.Orchestrator = b.Orchestrator.Value()
+		if !(&b.Orchestrator).Empty() {
+			if b.Model != "" && !proto.IsOrchestratorModelID(b.Model) {
+				return errors.New("orchestrator planner and executor settings require an Orchestrator model")
+			}
+			name, ok := strings.CutPrefix(b.Provider, "launcher.")
+			if !ok || name == "" {
+				return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+			}
+			agent := ""
+			for _, l := range stored {
+				if l.Name == name {
+					agent = l.AgentType()
+					break
+				}
+			}
+			if agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
+				agent = name
+			}
+			if agent != "" && agent != "agy" {
+				return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+			}
+		}
+		p.Purposes[id] = b
 		if b.PermissionMode != "" {
 			if kind != "launcher" {
 				return i18n.Err("assistant-models.err_permission_mode_launcher_only")
@@ -113,7 +141,7 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 			delete(p.Launchers, name)
 		}
 	}
-	if err := checkModelTiers(p.Tiers); err != nil {
+	if err := checkModelTiers(p.Tiers, stored); err != nil {
 		return err
 	}
 	if len(p.Purposes) == 0 {
@@ -132,7 +160,7 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 // a launcher per candidate, model ids, effort levels, speeds, permission modes, one-line descriptions, and aliases
 // that are tier names no other tier has or answers to. Whether a launcher exists is the editor's to check
 // (settings_tiers.go): a ~/.zshrc one is known only to its computers.
-func checkModelTiers(tiers map[string]ModelTier) error {
+func checkModelTiers(tiers map[string]ModelTier, stored ...[]storedLauncher) error {
 	if len(tiers) > maxModelTiers {
 		return i18n.Err("assistant-model_profiles.err_tiers", i18n.Args{"max": maxModelTiers})
 	}
@@ -151,7 +179,7 @@ func checkModelTiers(tiers map[string]ModelTier) error {
 			return i18n.Err("assistant-model_profiles.err_value", i18n.Args{"where": name, "field": "host"})
 		}
 		for i, c := range t.list() {
-			if err := checkTierCandidate(candidateWhere(name, i), c); err != nil {
+			if err := checkTierCandidate(candidateWhere(name, i), c, stored...); err != nil {
 				return err
 			}
 		}
@@ -190,7 +218,7 @@ func candidateWhere(name string, i int) string {
 
 // checkTierCandidate is what one candidate of a tier needs: a launcher Persona can start an Agent on, and the form of
 // its model, effort, speed and permission mode.
-func checkTierCandidate(where string, c TierCandidate) error {
+func checkTierCandidate(where string, c TierCandidate, stored ...[]storedLauncher) error {
 	if proto.IsExternalLauncher(c.Launcher) {
 		return i18n.Err("external-adapter.purpose_unsupported")
 	}
@@ -202,8 +230,33 @@ func checkTierCandidate(where string, c TierCandidate) error {
 			return i18n.Err("assistant-model_profiles.err_value", i18n.Args{"where": where, "field": field})
 		}
 	}
-	if c.Effort != "" && !slices.Contains(proto.EffortLevels, c.Effort) {
+	if c.Effort != "" && (proto.IsOrchestratorModelID(c.Model) || !slices.Contains(proto.EffortLevels, c.Effort)) {
 		return profileEffortErr(where, c.Effort, proto.EffortLevels)
+	}
+	if err := c.Orchestrator.Validate(); err != nil {
+		return err
+	}
+	if !(&c.Orchestrator).Empty() {
+		if c.Model != "" && !proto.IsOrchestratorModelID(c.Model) {
+			return errors.New("orchestrator planner and executor settings require an Orchestrator model")
+		}
+		var list []storedLauncher
+		if len(stored) > 0 {
+			list = stored[0]
+		}
+		agent := ""
+		for _, l := range list {
+			if l.Name == c.Launcher {
+				agent = l.AgentType()
+				break
+			}
+		}
+		if agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, c.Launcher) {
+			agent = c.Launcher
+		}
+		if agent != "" && agent != "agy" {
+			return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+		}
 	}
 	if !proto.ValidSpeed(c.Speed) {
 		return i18n.Err("assistant-model_profiles.err_tier_speed", i18n.Args{"tier": where, "speed": c.Speed})

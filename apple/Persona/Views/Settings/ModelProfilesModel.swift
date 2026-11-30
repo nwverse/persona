@@ -102,6 +102,7 @@ nonisolated struct ModelProfilePurposeDraft: Equatable, Sendable {
     var model = ""
     var effort = ""
     var permissionMode = ""
+    var orchestrator: OrchestratorConfig? = nil
 }
 
 nonisolated struct ModelProfileTierDraft: Identifiable, Equatable, Sendable {
@@ -115,6 +116,7 @@ nonisolated struct ModelProfileTierDraft: Identifiable, Equatable, Sendable {
     var permissionMode = ""
     var speed = ""
     var description = ""
+    var orchestrator: OrchestratorConfig? = nil
 }
 
 nonisolated struct ModelProfileDraft: Equatable, Sendable {
@@ -189,7 +191,8 @@ nonisolated enum ModelProfilesLogic {
                     provider: binding.provider ?? "",
                     model: binding.model ?? "",
                     effort: binding.effort ?? "",
-                    permissionMode: binding.permissionMode ?? ""
+                    permissionMode: binding.permissionMode ?? "",
+                    orchestrator: binding.orchestrator?.normalized()
                 )
             } else {
                 purposes[id] = ModelProfilePurposeDraft(included: false)
@@ -207,7 +210,8 @@ nonisolated enum ModelProfilesLogic {
                 effort: tier.effort ?? "",
                 permissionMode: tier.permissionMode ?? "",
                 speed: tier.speed == "standard" ? "" : (tier.speed ?? ""),
-                description: tier.description ?? ""
+                description: tier.description ?? "",
+                orchestrator: tier.orchestrator?.normalized()
             )
         }
         return ModelProfileDraft(
@@ -240,8 +244,21 @@ nonisolated enum ModelProfilesLogic {
                 }
             }
             let effort = entry.effort.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !effort.isEmpty && !ModelProfileRules.effortLevels.contains(effort) {
-                problems.append(String(localized: "\(id) thinking effort “\(effort)” is not supported."))
+            let modelID = entry.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let providerID = entry.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !effort.isEmpty {
+                if !modelID.isEmpty && OrchestratorModelLogic.isOrchestratorModelID(modelID) {
+                    problems.append(String(localized: "\(id) thinking effort “\(effort)” is not supported."))
+                } else if !ModelProfileRules.effortLevels.contains(effort) {
+                    problems.append(String(localized: "\(id) thinking effort “\(effort)” is not supported."))
+                }
+            }
+            if let orch = entry.orchestrator?.normalized() {
+                if (!providerID.isEmpty && !providerID.hasPrefix("launcher.agy"))
+                    || (!modelID.isEmpty && !OrchestratorModelLogic.isOrchestratorModelID(modelID)) {
+                    problems.append(String(localized: "Planner and Executor roles require an Orchestrator model."))
+                }
+                problems.append(contentsOf: OrchestratorModelLogic.validationProblems(for: orch, selectedModel: modelID, models: []))
             }
             let mode = entry.permissionMode.trimmingCharacters(in: .whitespacesAndNewlines)
             if !mode.isEmpty && (!ModelProfileRules.isValidValue(mode) || !ModelProfileRules.validPermissionModes.contains(mode)) {
@@ -274,8 +291,19 @@ nonisolated enum ModelProfilesLogic {
                 }
             }
             let effort = tier.effort.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !effort.isEmpty && !ModelProfileRules.effortLevels.contains(effort) {
-                problems.append(String(localized: "\(label) thinking effort “\(effort)” is not supported."))
+            if !effort.isEmpty {
+                if !model.isEmpty && OrchestratorModelLogic.isOrchestratorModelID(model) {
+                    problems.append(String(localized: "\(label) thinking effort “\(effort)” is not supported."))
+                } else if !ModelProfileRules.effortLevels.contains(effort) {
+                    problems.append(String(localized: "\(label) thinking effort “\(effort)” is not supported."))
+                }
+            }
+            if let orch = tier.orchestrator?.normalized() {
+                if (!launcher.isEmpty && !launcher.hasPrefix("agy"))
+                    || (!model.isEmpty && !OrchestratorModelLogic.isOrchestratorModelID(model)) {
+                    problems.append(String(localized: "Planner and Executor roles require an Orchestrator model."))
+                }
+                problems.append(contentsOf: OrchestratorModelLogic.validationProblems(for: orch, selectedModel: model, models: []))
             }
             let mode = tier.permissionMode.trimmingCharacters(in: .whitespacesAndNewlines)
             if !mode.isEmpty && (!ModelProfileRules.isValidValue(mode) || !ModelProfileRules.validPermissionModes.contains(mode)) {
@@ -298,12 +326,15 @@ nonisolated enum ModelProfilesLogic {
         var purposes: [String: ModelBinding] = [:]
         for id in draft.purposeOrder {
             guard let entry = draft.purposes[id], entry.included else { continue }
+            let modelID = trim(entry.model)
+            let isOrch = OrchestratorModelLogic.isOrchestratorModelID(modelID)
             purposes[id] = ModelBinding(
                 provider: trim(entry.provider),
-                model: trim(entry.model),
-                effort: trim(entry.effort),
+                model: modelID,
+                effort: isOrch ? nil : trim(entry.effort),
                 runtime: nil,
-                permissionMode: trim(entry.permissionMode)
+                permissionMode: trim(entry.permissionMode),
+                orchestrator: isOrch || modelID == nil ? entry.orchestrator?.normalized() : nil
             )
         }
         let launchers = draft.launchers.filter { !$0.value.isEmpty }
@@ -311,14 +342,17 @@ nonisolated enum ModelProfilesLogic {
         for entry in draft.tiers {
             guard let tierName = trim(entry.name) else { continue }
             let speed = trim(entry.speed)
+            let tierModelID = trim(entry.model)
+            let tierIsOrch = OrchestratorModelLogic.isOrchestratorModelID(tierModelID)
             tiers[tierName] = ModelProfileTier(
                 launcher: entry.launcher.trimmingCharacters(in: .whitespacesAndNewlines),
-                model: trim(entry.model),
-                effort: trim(entry.effort),
+                model: tierModelID,
+                effort: tierIsOrch ? nil : trim(entry.effort),
                 // Omit default/standard speed so older hubs using strict JSON decoding accept saves cleanly.
                 speed: speed == "standard" ? nil : speed,
                 permissionMode: trim(entry.permissionMode),
-                description: trim(entry.description)
+                description: trim(entry.description),
+                orchestrator: tierIsOrch || tierModelID == nil ? entry.orchestrator?.normalized() : nil
             )
         }
         return ModelProfileSaveInput(
@@ -390,15 +424,19 @@ nonisolated enum ModelProfilesLogic {
 
     static func purposeSummary(_ binding: ModelBinding, providers: [ModelProvider], resolved: ResolvedBinding? = nil) -> String {
         let resolvedProvider = trim(resolved?.providerName) ?? trim(resolved?.provider).map { providerDisplayName($0, providers: providers) }
+        let rawModel = trim(binding.model) ?? trim(resolved?.model)
+        let isOrch = OrchestratorModelLogic.isOrchestratorModelID(rawModel)
         let resolvedModel = ModelConfigurationModel.resolvedModelDisplay(resolved)
-        let resolvedEffort = resolved?.effort.flatMap { ModelConfigurationModel.resolvedEffortDisplay($0) }
-        let resolvedDetail = [resolvedProvider, resolvedModel, resolvedEffort].compactMap { $0 }.joined(separator: " · ")
+        let resolvedEffort = isOrch ? nil : resolved?.effort.flatMap { ModelConfigurationModel.resolvedEffortDisplay($0) }
+        let resolvedOrch = isOrch ? trim(OrchestratorModelLogic.formatSummary(binding.orchestrator ?? resolved?.orchestrator)) : nil
+        let resolvedDetail = [resolvedProvider, resolvedModel, resolvedEffort, resolvedOrch].compactMap { $0 }.joined(separator: " · ")
         let providerLabel: String
         if let pid = trim(binding.provider) {
             providerLabel = [
                 providerDisplayName(pid, providers: providers),
                 trim(binding.model) ?? resolvedModel,
-                trim(binding.effort).map(effortLabel) ?? resolvedEffort,
+                isOrch ? nil : (trim(binding.effort).map(effortLabel) ?? resolvedEffort),
+                resolvedOrch,
                 trim(binding.permissionMode).map(permissionModeLabel),
             ].compactMap { $0 }.joined(separator: " · ")
             return providerLabel
@@ -409,17 +447,22 @@ nonisolated enum ModelProfilesLogic {
         return [
             followLabel,
             trim(binding.model),
-            trim(binding.effort).map(effortLabel),
+            isOrch ? nil : trim(binding.effort).map(effortLabel),
+            isOrch ? trim(OrchestratorModelLogic.formatSummary(binding.orchestrator)) : nil,
             trim(binding.permissionMode).map(permissionModeLabel),
         ].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func tierRunsSummary(_ tier: ModelProfileTier, providers: [ModelProvider], resolved: ResolvedBinding? = nil) -> String {
         let speedLabel = trim(tier.speed).flatMap { ($0 == "fast" || $0 == "ultrafast") ? tierSpeedLabel($0) : nil }
+        let rawModel = trim(tier.model) ?? trim(resolved?.model)
+        let isOrch = OrchestratorModelLogic.isOrchestratorModelID(rawModel)
+        let orchSummary = isOrch ? trim(OrchestratorModelLogic.formatSummary(tier.orchestrator ?? resolved?.orchestrator)) : nil
         return [
             trim(tier.launcher).map { launcherDisplayName($0, providers: providers) },
             trim(tier.model) ?? ModelConfigurationModel.resolvedModelDisplay(resolved),
-            trim(tier.effort).map(effortLabel) ?? resolved?.effort.flatMap { ModelConfigurationModel.resolvedEffortDisplay($0) },
+            isOrch ? nil : (trim(tier.effort).map(effortLabel) ?? resolved?.effort.flatMap { ModelConfigurationModel.resolvedEffortDisplay($0) }),
+            orchSummary,
             trim(tier.permissionMode).map(permissionModeLabel),
             speedLabel,
         ].compactMap { $0 }.joined(separator: " · ")

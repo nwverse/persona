@@ -1,5 +1,6 @@
 import { MANAGER_HEADER } from "./manager-choice";
 import { api, ApiError, enc } from "./api";
+import type { OrchestratorConfig } from "./launcher-models";
 import type { ModelBinding, ResolvedBinding } from "./model-config";
 
 /** The six model categories a profile can bind (server/internal/assistant/models.go modelCategoryIDs). */
@@ -49,6 +50,7 @@ export interface ModelProfileTierCandidate {
   channel?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   speed?: string;
 }
@@ -59,6 +61,7 @@ export interface ModelProfileTier {
   channel?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   speed?: string;
   description?: string;

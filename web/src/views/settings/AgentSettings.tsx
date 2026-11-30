@@ -240,9 +240,12 @@ function SettingRow({ s, i, busy, others, onChange, onPushAll }: { s: AgentSetti
         {s.type === "bool" ? (
           <Switch on={v === true} onChange={(on) => onChange(on)} disabled={busy} label={title} />
         ) : s.type === "enum" ? (
-          <select value={typeof v === "string" ? v : ""} disabled={busy} onChange={(e) => onChange(e.target.value || null)} className={cx(controlClass, "max-w-[180px]")} aria-label={title}>
-            {(typeof v !== "string" || s.key === "model" || s.default === null || s.default === "") && (
+          <select value={typeof v === "string" ? v : ""} disabled={busy} onChange={(e) => onChange(e.target.value || null)} className={cx(controlClass, "max-w-[200px]")} aria-label={title}>
+            {(typeof v !== "string" || s.key === "model" || s.key === "orchestrator.planner" || s.key === "orchestrator.executor" || s.default === null || s.default === "") && (
               <option value="">{t("settings-agentsettings.unset_option")}</option>
+            )}
+            {typeof v === "string" && v !== "" && !(s.options ?? []).includes(v) && (
+              <option value={v}>{optionText(s.key, v)}</option>
             )}
             {(s.options ?? []).map((o) => (
               <option key={o} value={o}>

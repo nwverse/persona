@@ -17,20 +17,21 @@ import (
 // explicit overrides -> parent category -> provider -> local CLI config file -> CLI/catalog native default.
 // All fields are additive so older clients ignore them cleanly.
 type ResolvedBinding struct {
-	Provider       string   `json:"provider,omitempty"`
-	ProviderName   string   `json:"provider_name,omitempty"`
-	Model          string   `json:"model,omitempty"`
-	ModelName      string   `json:"model_name,omitempty"`
-	Effort         string   `json:"effort,omitempty"`
-	OriginKind     string   `json:"origin_kind,omitempty"` // "explicit" | "purpose" | "provider" | "local_cli" | "native_default" | "hub_config"
-	OriginLabel    string   `json:"origin_label,omitempty"`
-	OriginFile     string   `json:"origin_file,omitempty"`
-	JumpTarget     string   `json:"jump_target,omitempty"` // "purpose:<id>" | "agent:<codex|claude|agy|omp>" | "providers"
-	Warning        string   `json:"warning,omitempty"`
-	WarningTarget  string   `json:"warning_target,omitempty"` // "agent:<codex|claude|agy|omp>"
-	IgnoredModel   string   `json:"ignored_model,omitempty"`
-	SuggestedModel string   `json:"suggested_model,omitempty"`
-	ModelEfforts   []string `json:"model_efforts,omitempty"`
+	Provider       string                    `json:"provider,omitempty"`
+	ProviderName   string                    `json:"provider_name,omitempty"`
+	Model          string                    `json:"model,omitempty"`
+	ModelName      string                    `json:"model_name,omitempty"`
+	Effort         string                    `json:"effort,omitempty"`
+	OriginKind     string                    `json:"origin_kind,omitempty"` // "explicit" | "purpose" | "provider" | "local_cli" | "native_default" | "hub_config"
+	OriginLabel    string                    `json:"origin_label,omitempty"`
+	OriginFile     string                    `json:"origin_file,omitempty"`
+	JumpTarget     string                    `json:"jump_target,omitempty"` // "purpose:<id>" | "agent:<codex|claude|agy|omp>" | "providers"
+	Warning        string                    `json:"warning,omitempty"`
+	WarningTarget  string                    `json:"warning_target,omitempty"` // "agent:<codex|claude|agy|omp>"
+	IgnoredModel   string                    `json:"ignored_model,omitempty"`
+	SuggestedModel string                    `json:"suggested_model,omitempty"`
+	ModelEfforts   []string                  `json:"model_efforts,omitempty"`
+	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
 }
 
 const (
@@ -58,6 +59,10 @@ func cloneLocalDefault(d *proto.LocalCLIDefault) *proto.LocalCLIDefault {
 		return nil
 	}
 	copied := *d
+	if d.Orchestrator != nil {
+		orch := *d.Orchestrator
+		copied.Orchestrator = &orch
+	}
 	return &copied
 }
 
@@ -249,7 +254,7 @@ func (s *Service) probeLocalCLISettings(ctx context.Context, machine, agent, lau
 		OriginFile:     originFile,
 		SettingsTarget: target,
 	}
-	var effortDefault string
+	var effortDefault, orchPlanner, orchExecutor string
 	for _, item := range res.Settings {
 		switch item.Key {
 		case modelKey:
@@ -277,9 +282,37 @@ func (s *Service) probeLocalCLISettings(ctx context.Context, machine, agent, lau
 			if item.IgnoredValue != "" && out.Warning == "" {
 				out.Warning = item.Detail
 			}
+		case "orchestrator.planner":
+			if v, ok := item.Value.(string); ok {
+				orchPlanner = strings.TrimSpace(v)
+			}
+		case "orchestrator.executor":
+			if v, ok := item.Value.(string); ok {
+				orchExecutor = strings.TrimSpace(v)
+			}
 		}
 	}
 	if rows := s.cachedLauncherModelRows(ctx, machine, cmp.Or(launcherName, agent)); len(rows) > 0 {
+		resolveAgyRow := func(raw string, allowOrch bool) string {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				return ""
+			}
+			for i := range rows {
+				if rows[i].ID == raw && (allowOrch || rows[i].Orchestrator == nil) {
+					return rows[i].ID
+				}
+			}
+			for i := range rows {
+				if strings.EqualFold(rows[i].Name, raw) && (allowOrch || rows[i].Orchestrator == nil) {
+					return rows[i].ID
+				}
+			}
+			return raw
+		}
+		if agent == "agy" && out.Model != "" {
+			out.Model = resolveAgyRow(out.Model, true)
+		}
 		var row *proto.AgentModel
 		if out.Model != "" {
 			for i := range rows {
@@ -314,8 +347,25 @@ func (s *Service) probeLocalCLISettings(ctx context.Context, machine, agent, lau
 				out.Effort = cmp.Or(row.DefaultEffort, effortDefault)
 			}
 		}
+		if agent == "agy" {
+			orchPlanner = resolveAgyRow(orchPlanner, false)
+			orchExecutor = resolveAgyRow(orchExecutor, false)
+		}
 	}
-	if out.Effort == "" {
+	if agent == "agy" {
+		orch := proto.OrchestratorConfig{}
+		if proto.ValidModelID(orchPlanner) && !proto.IsOrchestratorModelID(orchPlanner) {
+			orch.Planner = orchPlanner
+		}
+		if proto.ValidModelID(orchExecutor) && !proto.IsOrchestratorModelID(orchExecutor) {
+			orch.Executor = orchExecutor
+		}
+		out.Orchestrator = orch.Normalized()
+		if proto.IsOrchestratorModelID(out.Model) {
+			out.Effort = ""
+		}
+	}
+	if out.Effort == "" && !(agent == "agy" && proto.IsOrchestratorModelID(out.Model)) {
 		out.Effort = effortDefault
 	}
 	return out
@@ -433,12 +483,12 @@ func (s *Service) resolveBindingFacts(
 		}
 	}
 
+	var matched *proto.AgentModel
 	var modelName string
 	var modelEfforts []string
 	var rowDefaultEffort string
 	var noEffort bool
 	if lookupID != "" && len(rows) > 0 {
-		var matched *proto.AgentModel
 		for i := range rows {
 			if rows[i].ID == lookupID {
 				matched = &rows[i]
@@ -522,6 +572,30 @@ func (s *Service) resolveBindingFacts(
 		modelEfforts = slices.Clone(proto.CodexEffortLevels)
 	}
 
+	var orchestrator *proto.OrchestratorConfig
+	if proto.IsOrchestratorModelID(model) {
+		effort = ""
+		modelEfforts = nil
+		o := effective.Orchestrator.Value()
+		if !isManaged && local != nil && local.Orchestrator != nil {
+			if o.Planner == "" {
+				o.Planner = local.Orchestrator.Planner
+			}
+			if o.Executor == "" {
+				o.Executor = local.Orchestrator.Executor
+			}
+		}
+		if matched != nil && matched.Orchestrator != nil {
+			if o.Planner == "" {
+				o.Planner = matched.Orchestrator.DefaultPlanner
+			}
+			if o.Executor == "" {
+				o.Executor = matched.Orchestrator.DefaultExecutor
+			}
+		}
+		orchestrator = o.Normalized()
+	}
+
 	out := &ResolvedBinding{
 		Provider:     effective.Provider,
 		ProviderName: providerName,
@@ -529,6 +603,7 @@ func (s *Service) resolveBindingFacts(
 		ModelName:    modelName,
 		Effort:       effort,
 		ModelEfforts: modelEfforts,
+		Orchestrator: orchestrator,
 	}
 
 	parentID := parent
@@ -673,9 +748,10 @@ func (s *Service) resolveProfileTierBinding(
 ) ResolvedBinding {
 	cand := tier.first()
 	binding := ModelBinding{
-		Provider: launcherProvider(cand.Launcher),
-		Model:    cand.Model,
-		Effort:   cand.Effort,
+		Provider:     launcherProvider(cand.Launcher),
+		Model:        cand.Model,
+		Effort:       cand.Effort,
+		Orchestrator: cand.Orchestrator,
 	}
 	res := s.resolveBindingFacts(
 		ctx, l,

@@ -394,6 +394,7 @@ nonisolated struct AgentPreset: Decodable, Hashable, Sendable, Identifiable {
     var model: String? = nil
     var effort: String? = nil
     var description: String? = nil
+    var orchestrator: OrchestratorConfig? = nil
     var id: String { name }
 }
 
@@ -411,6 +412,7 @@ nonisolated struct LauncherDefault: Codable, Hashable, Sendable {
     var model: String?
     var effort: String?
     var runtime: String?
+    var orchestrator: OrchestratorConfig? = nil
 
     /// The launcher's own name (the provider id without `launcher.`).
     var launcher: String? {

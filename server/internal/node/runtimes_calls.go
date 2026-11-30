@@ -229,26 +229,27 @@ func errRuntimeUnsupported(label, what string) error {
 
 // runtimeCallParams are the parameters of a hub call about a runtime's session that the node looks at.
 type runtimeCallParams struct {
-	MessageSource  *proto.MessageSource `json:"message_source"`
-	A2AWakeOnSend  bool                 `json:"a2a_wake_on_send"`
-	Force          bool                 `json:"force"`
-	SessionID      string               `json:"session_id"`
-	Text           string               `json:"text"`
-	Images         []proto.Image        `json:"images"`
-	SinceSeq       int                  `json:"since_seq"`
-	History        string               `json:"history"`
-	FoldWork       bool                 `json:"fold_work"`
-	BeforeSeq      int                  `json:"before_seq"`
-	LazyImages     bool                 `json:"lazy_images"`
-	UserInputs     bool                 `json:"user_inputs"`
-	MetaOnly       bool                 `json:"meta_only"`
-	AfterSeq       *int                 `json:"after_seq"`
-	ThroughSeq     int                  `json:"through_seq"`
-	Title          *string              `json:"title"`
-	ItemID         string               `json:"item_id"`
-	PermissionMode string               `json:"permission_mode"`
-	Effort         string               `json:"effort"`
-	Model          string               `json:"model"`
+	MessageSource  *proto.MessageSource      `json:"message_source"`
+	A2AWakeOnSend  bool                      `json:"a2a_wake_on_send"`
+	Force          bool                      `json:"force"`
+	SessionID      string                    `json:"session_id"`
+	Text           string                    `json:"text"`
+	Images         []proto.Image             `json:"images"`
+	SinceSeq       int                       `json:"since_seq"`
+	History        string                    `json:"history"`
+	FoldWork       bool                      `json:"fold_work"`
+	BeforeSeq      int                       `json:"before_seq"`
+	LazyImages     bool                      `json:"lazy_images"`
+	UserInputs     bool                      `json:"user_inputs"`
+	MetaOnly       bool                      `json:"meta_only"`
+	AfterSeq       *int                      `json:"after_seq"`
+	ThroughSeq     int                       `json:"through_seq"`
+	Title          *string                   `json:"title"`
+	ItemID         string                    `json:"item_id"`
+	PermissionMode string                    `json:"permission_mode"`
+	Effort         string                    `json:"effort"`
+	Model          string                    `json:"model"`
+	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator"`
 }
 
 // runtimeHandle serves a hub call for a session a runtime lists; handled is false for methods that are not about one
@@ -545,10 +546,23 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if !caps.Modes || p.Model != "" && !caps.Model || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
 		}
+		if !p.Orchestrator.Empty() && h.agent() != agyAgent {
+			return nil, errRuntimeUnsupported(label, "Orchestrator"), true
+		}
+		if err := p.Orchestrator.Validate(); err != nil {
+			return nil, refusal("invalid_orchestrator_model", err.Error(), nil), true
+		}
+		if !p.Orchestrator.Empty() && p.Model != "" && !proto.IsOrchestratorModelID(p.Model) {
+			return nil, refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil), true
+		}
 		if err := validModes(p.PermissionMode, p.Effort); err != nil {
 			return nil, err, true
 		}
-		_, err := call("session.modes", map[string]any{"session_id": p.SessionID, "permission_mode": p.PermissionMode, "effort": p.Effort, "model": p.Model})
+		modeParams := map[string]any{"session_id": p.SessionID, "permission_mode": p.PermissionMode, "effort": p.Effort, "model": p.Model}
+		if orch := p.Orchestrator.Normalized(); orch != nil {
+			modeParams["orchestrator"] = orch
+		}
+		_, err := call("session.modes", modeParams)
 		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" && n.state != nil {
 			n.state.update(p.SessionID, func(st *sessionState) bool {
 				if st.AppMode == p.PermissionMode {

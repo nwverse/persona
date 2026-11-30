@@ -1088,6 +1088,7 @@ struct ModelProfileEditorView: View {
                         $0.provider = next
                         $0.model = ""
                         $0.effort = ""
+                        $0.orchestrator = nil
                         $0.permissionMode = ""
                     }
                 }
@@ -1112,7 +1113,16 @@ struct ModelProfileEditorView: View {
                 request: request,
                 model: Binding(
                     get: { draft.purposes[purposeID]?.model ?? "" },
-                    set: { next in updatePurpose(purposeID) { $0.model = next } }
+                    set: { next in
+                        updatePurpose(purposeID) {
+                            $0.model = next
+                            if OrchestratorModelLogic.isOrchestratorModelID(next) {
+                                $0.effort = ""
+                            } else if !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                $0.orchestrator = nil
+                            }
+                        }
+                    }
                 ),
                 inheritedModel: inheritedModel,
                 defaultLabel: String(localized: "Follow default [Model Profiles]"),
@@ -1121,29 +1131,51 @@ struct ModelProfileEditorView: View {
 
             let effortModel = entry.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? inheritedModel : entry.model
             let purposeList = request.flatMap { modelLists[$0.key] }
-            let purposeEfforts = ModelConfigurationModel.filteredEffortLevels(
-                for: effortModel,
-                in: purposeList,
-                resolved: resolvedPurpose,
-                currentEffort: entry.effort,
-                allowOff: catalogPurpose?.kind == "api" || purposeID == "inbox.triage"
-            )
-            let defaultPurposeEffort = ModelConfigurationModel.resolvedDefaultEffort(
-                for: effortModel,
-                in: purposeList,
-                resolved: resolvedPurpose
-            )
-            Picker("Thinking Effort", selection: Binding(
-                get: { draft.purposes[purposeID]?.effort ?? "" },
-                set: { next in updatePurpose(purposeID) { $0.effort = next } }
-            )) {
-                Text(defaultPurposeEffort.flatMap(ModelConfigurationModel.resolvedEffortDisplay).map { String(localized: "Follow default (\($0))") }
-                     ?? String(localized: "Follow default [Model Profiles]")).tag("")
-                ForEach(purposeEfforts, id: \.self) { level in
-                    Text(ModelConfigurationModel.resolvedEffortDisplay(level) ?? level).tag(level)
+            let activeProviderID = entry.provider.isEmpty ? (catalogPurpose?.effective.provider ?? "") : entry.provider
+            let activeProvider = providers.first(where: { $0.id == activeProviderID })
+            let isAgyProvider = activeProviderID == "launcher.agy" || activeProvider?.agent == "agy"
+            let purposeIsOrch = isAgyProvider && OrchestratorModelLogic.isOrchestratorModelID(effortModel)
+            if purposeIsOrch {
+                let orchDefaults = OrchestratorModelLogic.resolveRoleDefaults(
+                    models: purposeList?.models ?? [],
+                    selectedModel: effortModel,
+                    inherited: entry.provider.isEmpty ? (catalogPurpose?.effective.orchestrator ?? resolvedPurpose?.orchestrator) : nil,
+                    localDefault: purposeList?.localDefault?.orchestrator
+                )
+                OrchestratorPickerSection(
+                    value: Binding(
+                        get: { draft.purposes[purposeID]?.orchestrator },
+                        set: { next in updatePurpose(purposeID) { $0.orchestrator = next } }
+                    ),
+                    models: purposeList?.models ?? [],
+                    defaults: orchDefaults,
+                    accessibilityPrefix: "purpose-orchestrator-\(purposeID)"
+                )
+            } else {
+                let purposeEfforts = ModelConfigurationModel.filteredEffortLevels(
+                    for: effortModel,
+                    in: purposeList,
+                    resolved: resolvedPurpose,
+                    currentEffort: entry.effort,
+                    allowOff: catalogPurpose?.kind == "api" || purposeID == "inbox.triage"
+                )
+                let defaultPurposeEffort = ModelConfigurationModel.resolvedDefaultEffort(
+                    for: effortModel,
+                    in: purposeList,
+                    resolved: resolvedPurpose
+                )
+                Picker("Thinking Effort", selection: Binding(
+                    get: { draft.purposes[purposeID]?.effort ?? "" },
+                    set: { next in updatePurpose(purposeID) { $0.effort = next } }
+                )) {
+                    Text(defaultPurposeEffort.flatMap(ModelConfigurationModel.resolvedEffortDisplay).map { String(localized: "Follow default (\($0))") }
+                         ?? String(localized: "Follow default [Model Profiles]")).tag("")
+                    ForEach(purposeEfforts, id: \.self) { level in
+                        Text(ModelConfigurationModel.resolvedEffortDisplay(level) ?? level).tag(level)
+                    }
                 }
+                .lineLimit(1)
             }
-            .lineLimit(1)
 
             if showPermissionMode {
                 Picker("Permission Mode", selection: Binding(
@@ -1185,6 +1217,7 @@ struct ModelProfileEditorView: View {
                     tier.wrappedValue.launcher = next
                     tier.wrappedValue.model = ""
                     tier.wrappedValue.effort = ""
+                    tier.wrappedValue.orchestrator = nil
                     tier.wrappedValue.permissionMode = ""
                 }
             )) {
@@ -1199,9 +1232,20 @@ struct ModelProfileEditorView: View {
             let tierResolved = profile.tiersResolved[tierKeyResolved]?.provider == "launcher.\(current.launcher)"
                 ? profile.tiersResolved[tierKeyResolved] : nil
             let tierDefaultModel = providers.first(where: { $0.id == "launcher.\(current.launcher)" })?.model ?? tierResolved?.model ?? ""
+            let tierModelBinding = Binding<String>(
+                get: { tier.wrappedValue.model },
+                set: { next in
+                    tier.wrappedValue.model = next
+                    if OrchestratorModelLogic.isOrchestratorModelID(next) {
+                        tier.wrappedValue.effort = ""
+                    } else if !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        tier.wrappedValue.orchestrator = nil
+                    }
+                }
+            )
             profileModelField(
                 request: tierRequest,
-                model: tier.model,
+                model: tierModelBinding,
                 inheritedModel: tierDefaultModel,
                 defaultLabel: String(localized: "Follow default [Model Profiles]"),
                 accessibilityPrefix: "tier-model-\(current.id)"
@@ -1209,25 +1253,42 @@ struct ModelProfileEditorView: View {
 
             let tierEffortModel = current.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? tierDefaultModel : current.model
             let tierList = tierRequest.flatMap { modelLists[$0.key] }
-            let tierEfforts = ModelConfigurationModel.filteredEffortLevels(
-                for: tierEffortModel,
-                in: tierList,
-                resolved: tierResolved,
-                currentEffort: current.effort
-            )
-            let tierDefaultEffort = ModelConfigurationModel.resolvedDefaultEffort(
-                for: tierEffortModel,
-                in: tierList,
-                resolved: tierResolved
-            )
-            Picker("Thinking Effort", selection: tier.effort) {
-                Text(tierDefaultEffort.flatMap(ModelConfigurationModel.resolvedEffortDisplay).map { String(localized: "Follow default (\($0))") }
-                     ?? String(localized: "Follow default [Model Profiles]")).tag("")
-                ForEach(tierEfforts, id: \.self) { level in
-                    Text(ModelConfigurationModel.resolvedEffortDisplay(level) ?? level).tag(level)
+            let tierProvider = providers.first(where: { $0.id == "launcher.\(current.launcher)" })
+            let isAgyTier = current.launcher == "agy" || tierProvider?.agent == "agy"
+            let tierIsOrch = isAgyTier && OrchestratorModelLogic.isOrchestratorModelID(tierEffortModel)
+            if tierIsOrch {
+                let tierOrchDefaults = OrchestratorModelLogic.resolveRoleDefaults(
+                    models: tierList?.models ?? [],
+                    selectedModel: tierEffortModel,
+                    localDefault: tierList?.localDefault?.orchestrator
+                )
+                OrchestratorPickerSection(
+                    value: tier.orchestrator,
+                    models: tierList?.models ?? [],
+                    defaults: tierOrchDefaults,
+                    accessibilityPrefix: "tier-orchestrator-\(current.id)"
+                )
+            } else {
+                let tierEfforts = ModelConfigurationModel.filteredEffortLevels(
+                    for: tierEffortModel,
+                    in: tierList,
+                    resolved: tierResolved,
+                    currentEffort: current.effort
+                )
+                let tierDefaultEffort = ModelConfigurationModel.resolvedDefaultEffort(
+                    for: tierEffortModel,
+                    in: tierList,
+                    resolved: tierResolved
+                )
+                Picker("Thinking Effort", selection: tier.effort) {
+                    Text(tierDefaultEffort.flatMap(ModelConfigurationModel.resolvedEffortDisplay).map { String(localized: "Follow default (\($0))") }
+                         ?? String(localized: "Follow default [Model Profiles]")).tag("")
+                    ForEach(tierEfforts, id: \.self) { level in
+                        Text(ModelConfigurationModel.resolvedEffortDisplay(level) ?? level).tag(level)
+                    }
                 }
+                .lineLimit(1)
             }
-            .lineLimit(1)
 
             Picker("Speed [Model Profiles]", selection: Binding(
                 get: { tier.wrappedValue.speed == "standard" ? "" : tier.wrappedValue.speed },

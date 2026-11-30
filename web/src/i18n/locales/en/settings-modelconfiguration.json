@@ -136,5 +136,14 @@
   "follow_scheme": "Follow scheme",
   "pinned_badge": "Pinned",
   "pinned_reset_done": "{name} now follows defaults",
-  "advanced_section": "Advanced"
+  "advanced_section": "Advanced",
+  "orchestrator_planner": "Planner model",
+  "orchestrator_executor": "Executor model",
+  "orchestrator_planner_short": "Planner",
+  "orchestrator_executor_short": "Executor",
+  "orchestrator_role_effort": "Thinking depth",
+  "orchestrator_hint": "Choose which models handle planning and execution for this Orchestrator model. Selecting a model with multiple reasoning variants lets you pick its thinking depth.",
+  "orchestrator_err_recursive": "Planner and Executor cannot use an Orchestrator model.",
+  "orchestrator_err_model_id": "Invalid model ID.",
+  "search_effort_words": "thinking depth reasoning"
 }

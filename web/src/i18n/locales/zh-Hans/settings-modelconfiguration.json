@@ -134,5 +134,14 @@
   "follow_scheme": "恢复跟随方案",
   "pinned_badge": "已固定覆盖",
   "pinned_reset_done": "「{name}」已恢复跟随默认",
-  "advanced_section": "高级设置"
+  "advanced_section": "高级设置",
+  "orchestrator_planner": "思考模型 (Planner)",
+  "orchestrator_executor": "执行模型 (Executor)",
+  "orchestrator_planner_short": "Planner",
+  "orchestrator_executor_short": "Executor",
+  "orchestrator_role_effort": "思考深度",
+  "orchestrator_hint": "为当前 Orchestrator 混合模型分别选择思考模型与执行模型；若模型包含多个思考深度档位，可单独选择对应深度。",
+  "orchestrator_err_recursive": "Planner 与 Executor 不能再选择 Orchestrator 模型。",
+  "orchestrator_err_model_id": "模型 ID 格式无效。",
+  "search_effort_words": "思考强度 推理深度"
 }

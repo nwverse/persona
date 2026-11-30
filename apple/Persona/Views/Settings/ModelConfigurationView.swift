@@ -359,7 +359,19 @@ struct ModelPurposeEditorView: View {
                     return localDefault?.settingsTarget.map { "agent:\($0)" }
                 }()
                 let resolvedEffortCode = resolved?.effort?.isEmpty == false ? resolved?.effort : purpose.effective.effort
+                let resolvedModelID = resolved?.model?.isEmpty == false ? resolved?.model : purpose.effective.model
+                let resolvedIsOrch = OrchestratorModelLogic.isOrchestratorModelID(resolvedModelID)
+                let resolvedOrchestrator = resolved?.orchestrator ?? purpose.effective.orchestrator
+                let catalogModels = listFor == listProvider ? (launcherList?.models ?? []) : []
                 let effortModel = !draftModelText.isEmpty ? draftModelText : (page.draft.provider == nil ? (purpose.effective.model ?? resolved?.model) : (modelListProvider?.model ?? resolved?.model))
+                let inheritedOrch = (page.followLabel != nil && draftModelText.isEmpty && page.draft.provider == nil && purpose.override.orchestrator == nil)
+                    ? (resolved?.orchestrator ?? purpose.effective.orchestrator) : nil
+                let orchestratorDefaults = OrchestratorModelLogic.resolveRoleDefaults(
+                    models: catalogModels,
+                    selectedModel: effortModel,
+                    inherited: inheritedOrch,
+                    localDefault: localDefault?.orchestrator
+                )
                 let effortLevels = ModelConfigurationModel.filteredEffortLevels(
                     for: effortModel,
                     in: listFor == listProvider ? launcherList : nil,
@@ -379,9 +391,19 @@ struct ModelPurposeEditorView: View {
                             .accessibilityIdentifier("model-config-inheritance")
                     }
                     LabeledContent("Model [Assistant View c98e11]", value: page.modelSummary(purpose))
-                    if let resolvedEffort = resolvedEffortCode.flatMap(ModelConfigurationModel.resolvedEffortDisplay), !resolvedEffort.isEmpty {
+                    if !resolvedIsOrch, let resolvedEffort = resolvedEffortCode.flatMap(ModelConfigurationModel.resolvedEffortDisplay), !resolvedEffort.isEmpty {
                         LabeledContent("Thinking Effort", value: resolvedEffort)
                             .accessibilityIdentifier("model-config-resolved-effort")
+                    }
+                    if resolvedIsOrch, let orch = resolvedOrchestrator?.normalized() {
+                        if let planner = orch.planner {
+                            LabeledContent("Planner [Orchestrator Short]", value: OrchestratorModelLogic.roleDisplayName(planner, models: catalogModels))
+                                .accessibilityIdentifier("model-config-resolved-planner")
+                        }
+                        if let executor = orch.executor {
+                            LabeledContent("Executor [Orchestrator Short]", value: OrchestratorModelLogic.roleDisplayName(executor, models: catalogModels))
+                                .accessibilityIdentifier("model-config-resolved-executor")
+                        }
                     }
                     if let originLabel = resolved?.originLabel, !originLabel.isEmpty {
                         LabeledContent("Resolved from", value: originLabel)
@@ -444,6 +466,15 @@ struct ModelPurposeEditorView: View {
                                 }
                             }
                         }
+                    }
+                    if page.supportsOrchestrator {
+                        OrchestratorPickerSection(
+                            value: $page.draft.orchestrator,
+                            models: catalogModels,
+                            defaults: orchestratorDefaults,
+                            disabled: page.saving || page.loading,
+                            accessibilityPrefix: "model-config-orchestrator"
+                        )
                     }
                     if page.allowsEffort {
                         Picker("Thinking Effort", selection: optional(\.effort)) {
@@ -524,6 +555,15 @@ struct ModelPurposeEditorView: View {
             await page.loadIfNeeded(purposeID: purposeID)
         }
         .task(id: listProvider) { await loadList() }
+        .onChange(of: page.draft.model) { _, now in
+            if OrchestratorModelLogic.isOrchestratorModelID(now) {
+                page.draft.effort = nil
+            } else if let trimmed = now?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                page.draft.orchestrator = nil
+            } else if !page.supportsOrchestrator {
+                page.draft.orchestrator = nil
+            }
+        }
         .accessibleConfirmationDialog("Reloading discards your unsaved edits.", isPresented: $confirmReload, titleVisibility: .visible) {
             Button("Reload [Lark Chat Pins View 7bdd5c]", role: .destructive) { Task { await page.load(purposeID: purposeID) } }
                 .accessibilityIdentifier("model-config-confirm-reload")
@@ -551,7 +591,13 @@ struct ModelPurposeEditorView: View {
     private var hasInvalidModelDraft: Bool {
         guard let purpose = page.purpose, purpose.supports("model") else { return false }
         let cleaned = ModelID.cleaned(page.draft.model ?? "")
-        return !cleaned.isEmpty && !ModelID.isValid(cleaned)
+        if !cleaned.isEmpty && !ModelID.isValid(cleaned) { return true }
+        let catalogModels = listFor == listProvider ? (launcherList?.models ?? []) : []
+        return !OrchestratorModelLogic.validationProblems(
+            for: page.draft.orchestrator,
+            selectedModel: page.activeModelForDraft,
+            models: catalogModels
+        ).isEmpty
     }
 
     private var saveButton: some View {

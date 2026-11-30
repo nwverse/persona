@@ -10,10 +10,14 @@ nonisolated struct ModelBinding: Codable, Hashable, Sendable {
     var runtime: String? = nil
     /// A launcher's saved permission override; nil follows the purpose's ordinary inheritance, except the Inbox's safe default.
     var permissionMode: String? = nil
+    var orchestrator: OrchestratorConfig? = nil
 
-    var isEmpty: Bool { provider == nil && model == nil && effort == nil && runtime == nil && permissionMode == nil }
+    var isEmpty: Bool {
+        provider == nil && model == nil && effort == nil && (orchestrator?.isEmpty ?? true)
+            && runtime == nil && permissionMode == nil
+    }
     enum CodingKeys: String, CodingKey {
-        case provider, model, effort, runtime
+        case provider, model, effort, orchestrator, runtime
         case permissionMode = "permission_mode"
     }
 }
@@ -25,6 +29,7 @@ nonisolated struct ResolvedBinding: Codable, Hashable, Sendable {
     var model: String?
     var modelName: String?
     var effort: String?
+    var orchestrator: OrchestratorConfig? = nil
     var originKind: String?
     var originLabel: String?
     var originFile: String?
@@ -36,7 +41,7 @@ nonisolated struct ResolvedBinding: Codable, Hashable, Sendable {
     var modelEfforts: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case provider, model, effort, warning
+        case provider, model, effort, orchestrator, warning
         case providerName = "provider_name"
         case modelName = "model_name"
         case originKind = "origin_kind"
@@ -101,7 +106,7 @@ nonisolated struct ModelPurpose: Codable, Hashable, Identifiable, Sendable {
 
     /// Explicit capabilities allow a child to own a binding without pretending to be a category.
     var hasWritableFields: Bool {
-        fields?.contains(where: { ["provider", "model", "effort", "runtime", "permission_mode"].contains($0) }) == true
+        fields?.contains(where: { ["provider", "model", "effort", "orchestrator", "runtime", "permission_mode"].contains($0) }) == true
     }
 }
 
@@ -217,7 +222,8 @@ nonisolated struct ModelConfigurationPatch: Encodable, Sendable {
     var fields: [String]
 
     var candidates: ModelCandidateSelection? = nil
-    enum CodingKeys: String, CodingKey { case revision, provider, model, effort, runtime, candidates
+    var includeOrchestrator: Bool = false
+    enum CodingKeys: String, CodingKey { case revision, provider, model, effort, orchestrator, runtime, candidates
         case permissionMode = "permission_mode"
     }
 
@@ -233,6 +239,11 @@ nonisolated struct ModelConfigurationPatch: Encodable, Sendable {
                                     ("runtime", binding.runtime, CodingKeys.runtime),
                                     ("permission_mode", binding.permissionMode, CodingKeys.permissionMode)] where fields.contains(field) {
             if let value { try c.encode(value, forKey: key) } else { try c.encodeNil(forKey: key) }
+        }
+        if let normalized = binding.orchestrator?.normalized() {
+            try c.encode(normalized, forKey: .orchestrator)
+        } else if includeOrchestrator {
+            try c.encodeNil(forKey: .orchestrator)
         }
     }
 }

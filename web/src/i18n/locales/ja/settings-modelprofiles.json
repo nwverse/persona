@@ -152,5 +152,8 @@
   "save_only": "テンプレートのみ保存",
   "saved_and_applied": "「{name}」を保存して適用しました",
   "apply_failed_after_save": "保存しましたが適用に失敗しました：{error}",
-  "apply_pinned_notice": "個別固定中（切り替え対象外）：{names}"
+  "apply_pinned_notice": "個別固定中（切り替え対象外）：{names}",
+  "err_orchestrator_model": "「{where}」の Planner / Executor 設定は Orchestrator モデルでのみ指定できます。",
+  "err_orchestrator_role": "「{where}」の Orchestrator ロールモデル「{model}」が無効か自己参照しています。",
+  "search_profile_words": "モデルティア プリセット"
 }

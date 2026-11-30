@@ -152,5 +152,8 @@
   "save_only": "Save template only",
   "saved_and_applied": "Saved and applied \"{name}\"",
   "apply_failed_after_save": "Saved changes, but applying failed: {error}",
-  "apply_pinned_notice": "Separately pinned (unchanged on switch): {names}"
+  "apply_pinned_notice": "Separately pinned (unchanged on switch): {names}",
+  "err_orchestrator_model": "Orchestrator planner/executor settings in {where} require an Orchestrator model.",
+  "err_orchestrator_role": "Invalid or recursive Orchestrator role model \"{model}\" in {where}.",
+  "search_profile_words": "model tiers presets"
 }

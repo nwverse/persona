@@ -235,9 +235,24 @@ func mergeModel(base, over ModelBinding) ModelBinding {
 	}
 	if over.Model != "" {
 		base.Model = over.Model
+		if !proto.IsOrchestratorModelID(over.Model) {
+			base.Orchestrator = proto.OrchestratorConfig{}
+		}
 	}
 	if over.Effort != "" {
 		base.Effort = over.Effort
+	} else if proto.IsOrchestratorModelID(base.Model) {
+		base.Effort = ""
+	}
+	if !over.Orchestrator.Empty() {
+		if over.Orchestrator.Planner != "" {
+			base.Orchestrator.Planner = over.Orchestrator.Planner
+		}
+		if over.Orchestrator.Executor != "" {
+			base.Orchestrator.Executor = over.Orchestrator.Executor
+		}
+	} else if base.Model != "" && !proto.IsOrchestratorModelID(base.Model) {
+		base.Orchestrator = proto.OrchestratorConfig{}
 	}
 	if over.PermissionMode != "" {
 		base.PermissionMode = over.PermissionMode
@@ -245,6 +260,7 @@ func mergeModel(base, over ModelBinding) ModelBinding {
 	if over.ConfigDir != "" {
 		base.ConfigDir = over.ConfigDir
 	}
+	base.Orchestrator = base.Orchestrator.Value()
 	return base
 }
 
@@ -414,8 +430,14 @@ func (s *Service) apiConfig(ctx context.Context, b ModelBinding) (ai.Config, err
 	if b.Model != "" {
 		c.Model = b.Model
 	}
-	if b.Effort != "" {
+	if proto.IsOrchestratorModelID(c.Model) {
+		c.ReasoningEffort = ""
+	} else if b.Effort != "" {
 		c.ReasoningEffort = b.Effort
+	}
+	if c.RunLauncher != "" && !(&b.Orchestrator).Empty() {
+		o := b.Orchestrator.Value()
+		c.OrchestratorPlanner, c.OrchestratorExecutor = o.Planner, o.Executor
 	}
 	if c.API != "" && c.API != "messages" && c.API != "responses" && c.API != "chat" {
 		return c, i18n.Err("assistant-models.err_api_protocol")

@@ -8,6 +8,8 @@ import { takesEffort } from "../../lib/launcher-models";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { providerAgent, type ModelBinding, type ModelProvider, type ModelPurpose, type ResolvedBinding } from "../../lib/model-config";
 import { chooseProvider, effortOffered, modelConfiguration, permissionModesForLauncher, permissionModesForProvider, resolvedEffortFallback, resolvedModelDisplay, resolvedProviderDisplay, supportsField } from "../../lib/model-config-execution";
+import { OrchestratorPickers } from "./OrchestratorPickers";
+import { formatOrchestratorSummary, isOrchestratorModelId, resolveOrchestratorRoleDefaults } from "../../lib/orchestrator-models";
 import {
   draftToProfileInput,
   isProfileDraftDirty,
@@ -670,8 +672,29 @@ function PurposeBindingCard({
   });
   useCanonicalLauncherBinding(binding.legacy, onChange);
 
+  const activeModel = (binding.model || followed.model || "").trim();
+  const isOrch = !isDirectApi && isOrchestratorModelId(activeModel);
+  const orchDefaults = isOrch
+    ? resolveOrchestratorRoleDefaults({
+        models: launcherList.list?.models ?? [],
+        selectedModel: activeModel,
+        inherited: sameResolvedProvider ? resolved?.orchestrator : undefined,
+        localDefault: launcherList.list?.local_default,
+      })
+    : undefined;
+  const orchSummary = isOrch
+    ? formatOrchestratorSummary(
+        entry.orchestrator ?? (sameResolvedProvider ? resolved?.orchestrator : undefined),
+        launcherList.list?.models ?? [],
+        {
+          planner: t("settings-modelconfiguration.orchestrator_planner_short"),
+          executor: t("settings-modelconfiguration.orchestrator_executor_short"),
+        },
+      )
+    : "";
+
   const resolvedDetail = !entry.provider && resolved
-    ? [resolvedProviderDisplay(resolved, providers), resolvedModelDisplay(resolved), resolved.effort && effortTitle(resolved.effort)].filter(Boolean).join(" · ")
+    ? [resolvedProviderDisplay(resolved, providers), resolvedModelDisplay(resolved), !isOrchestratorModelId(resolved.model) && resolved.effort && effortTitle(resolved.effort)].filter(Boolean).join(" · ")
     : "";
   const summary = !entry.included
     ? t("settings-modelprofiles.purpose_unchanged")
@@ -682,7 +705,8 @@ function PurposeBindingCard({
             ? t("settings-modelprofiles.purpose_follow_resolved", { detail: resolvedDetail })
             : t("settings-modelprofiles.purpose_follow_default"),
         binding.model || (entry.provider && sameResolvedProvider ? resolvedModelDisplay(resolved) : ""),
-        (binding.value && effortTitle(binding.value)) || (!entry.effort && resolvedDefaultEffort ? effortTitle(resolvedDefaultEffort) : ""),
+        orchSummary,
+        !isOrch && ((binding.value && effortTitle(binding.value)) || (!entry.effort && resolvedDefaultEffort ? effortTitle(resolvedDefaultEffort) : "")),
         entry.permission_mode && modeTitle(entry.permission_mode),
       ]
         .filter(Boolean)
@@ -729,7 +753,7 @@ function PurposeBindingCard({
                   { provider: entry.provider, model: entry.model, effort: entry.effort, permission_mode: entry.permission_mode, runtime: "" },
                   nextProvider,
                 );
-                onChange({ provider: updated.provider, model: updated.model, effort: updated.effort, permission_mode: updated.permission_mode ?? "" });
+                onChange({ provider: updated.provider, model: updated.model, effort: updated.effort, orchestrator: undefined, permission_mode: updated.permission_mode ?? "" });
               }}
             />
           </label>
@@ -743,7 +767,7 @@ function PurposeBindingCard({
               value={entry.model}
               placeholder={(sameResolvedProvider ? resolvedModelDisplay(resolved) : "") || chosen?.model || purpose.effective?.model || t("settings-modelconfiguration.follow_default")}
               disabled={busy}
-              onChange={(model) => onChange({ model })}
+              onChange={(model) => onChange({ model, orchestrator: undefined })}
             />
           ) : (
             <div className="block">
@@ -767,12 +791,29 @@ function PurposeBindingCard({
                       ? t("settings-modelconfiguration.picker_hint_provider")
                       : t("settings-modelconfiguration.picker_hint_inherit")
                 }
-                onChange={(model) => onChange(binding.pickModel(model))}
+                onChange={(model) => {
+                  const patch = binding.pickModel(model);
+                  const nextIsOrch = isOrchestratorModelId((patch.model ?? followed.model ?? "").trim());
+                  onChange({
+                    ...patch,
+                    ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
+                  });
+                }}
               />
             </div>
           )}
 
-          {effortAllowed && (
+          {isOrch && (
+            <OrchestratorPickers
+              models={launcherList.list?.models ?? []}
+              value={entry.orchestrator}
+              defaults={orchDefaults}
+              disabled={busy}
+              onChange={(orchestrator) => onChange({ orchestrator })}
+            />
+          )}
+
+          {effortAllowed && !isOrch && (
             <ProfileEffortSelect
               chosen={chosen}
               launcherBinding={binding}
@@ -1288,6 +1329,17 @@ function TierCandidateCard({
   });
   useCanonicalLauncherBinding(binding.legacy, onChange);
 
+  const activeCandModel = (binding.model || followed.model || "").trim();
+  const isCandOrch = isOrchestratorModelId(activeCandModel);
+  const candOrchDefaults = isCandOrch
+    ? resolveOrchestratorRoleDefaults({
+        models: launcherList.list?.models ?? [],
+        selectedModel: activeCandModel,
+        inherited: sameTierProvider ? resolved?.orchestrator : undefined,
+        localDefault: launcherList.list?.local_default,
+      })
+    : undefined;
+
   const headroom = status?.headroom;
   const stats = status?.stats;
 
@@ -1372,7 +1424,7 @@ function TierCandidateCard({
           onChange={(e) => {
             const nextLauncher = e.target.value;
             if (nextLauncher === candidate.launcher) return;
-            onChange({ launcher: nextLauncher, model: "", effort: "", permission_mode: "", speed: "", originalModel: undefined, runtime: "", channel: "" });
+            onChange({ launcher: nextLauncher, model: "", effort: "", orchestrator: undefined, permission_mode: "", speed: "", originalModel: undefined, runtime: "", channel: "" });
           }}
         >
           <option value="">{t("settings-modelprofiles.tier_launcher_placeholder")}</option>
@@ -1419,21 +1471,40 @@ function TierCandidateCard({
           disabled={busy}
           ariaLabel={`${tierLabel} #${index + 1} ${t("settings-modelconfiguration.specific_model")}`}
           placeholder={(sameTierProvider ? resolvedModelDisplay(resolved) : "") || chosenProvider?.model || t("settings-modelconfiguration.provider_default")}
-          onChange={(model) => onChange(binding.pickModel(model))}
+          onChange={(model) => {
+            const patch = binding.pickModel(model);
+            const nextIsOrch = isOrchestratorModelId((patch.model ?? followed.model ?? "").trim());
+            onChange({
+              ...patch,
+              ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
+            });
+          }}
         />
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <ProfileEffortSelect
-          chosen={chosenProvider}
-          launcherBinding={binding}
-          model={candidate.model}
-          followed={followed}
-          defaultEffort={tierDefaultEffort}
-          value={candidate.effort}
-          disabled={busy || launcherList.status === "loading"}
-          onChange={(effort) => onChange(binding.pickEffort(effort))}
+      {isCandOrch && (
+        <OrchestratorPickers
+          models={launcherList.list?.models ?? []}
+          value={candidate.orchestrator}
+          defaults={candOrchDefaults}
+          disabled={busy}
+          onChange={(orchestrator) => onChange({ orchestrator })}
         />
+      )}
+
+      <div className={cx("grid grid-cols-1 gap-3", !isCandOrch && "sm:grid-cols-2")}>
+        {!isCandOrch && (
+          <ProfileEffortSelect
+            chosen={chosenProvider}
+            launcherBinding={binding}
+            model={candidate.model}
+            followed={followed}
+            defaultEffort={tierDefaultEffort}
+            value={candidate.effort}
+            disabled={busy || launcherList.status === "loading"}
+            onChange={(effort) => onChange(binding.pickEffort(effort))}
+          />
+        )}
 
         <label className="block">
           <span className="mb-1 block text-label font-medium text-ink-2">

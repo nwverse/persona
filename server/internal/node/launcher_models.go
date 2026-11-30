@@ -538,6 +538,10 @@ func agyModelListWithWindows(r io.Reader) ([]proto.AgentModel, map[string]int, e
 	}
 	for i := range models {
 		model := &models[i]
+		if proto.IsOrchestratorModelID(model.ID) {
+			model.Orchestrator = inferAgyOrchestratorSpec(model.ID, seen)
+			continue
+		}
 		base := model.ID
 		for _, level := range proto.EffortLevels {
 			if prefix, ok := strings.CutSuffix(base, "-"+level); ok {
@@ -552,6 +556,47 @@ func agyModelListWithWindows(r io.Reader) ([]proto.AgentModel, map[string]int, e
 		}
 	}
 	return models, windows, scanner.Err()
+}
+
+func inferAgyOrchestratorSpec(id string, seen map[string]bool) *proto.OrchestratorSpec {
+	trimmed := strings.TrimSpace(id)
+	if !proto.IsOrchestratorModelID(trimmed) {
+		return nil
+	}
+	seenLower := make(map[string]string, len(seen))
+	for k := range seen {
+		seenLower[strings.ToLower(k)] = k
+	}
+	variant := "carbon"
+	if rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "gemini-pro-orchestrator-"); ok && rest != "" {
+		variant = rest
+	} else if rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "gemini-orchestrator-"); ok && rest != "" {
+		variant = rest
+	}
+	planner := pickAgyOrchestratorVariant("gemini-4-"+variant, seenLower)
+	executor := pickAgyOrchestratorVariant("gemini-4-hydrogen", seenLower)
+	if planner == "" && executor == "" {
+		return nil
+	}
+	return &proto.OrchestratorSpec{
+		DefaultPlanner:  planner,
+		DefaultExecutor: executor,
+	}
+}
+
+func pickAgyOrchestratorVariant(prefix string, seenLower map[string]string) string {
+	if prefix == "" {
+		return ""
+	}
+	if exact, ok := seenLower[strings.ToLower(prefix+"-high")]; ok {
+		return exact
+	}
+	for _, level := range []string{"max", "xhigh", "high", "medium", "low"} {
+		if exact, ok := seenLower[strings.ToLower(prefix+"-"+level)]; ok {
+			return exact
+		}
+	}
+	return seenLower[strings.ToLower(prefix)]
 }
 
 // claudeModelList asks a headless claude (stream-json both ways) for the models of its /model menu.
