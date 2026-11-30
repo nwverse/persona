@@ -47,8 +47,9 @@ export function activeFilterCount(f: AgentDimensionFilters): number {
 }
 
 // The Agents list's Filter (#4397, #6589): an icon button on the Agents title row, beside fold all and ⋯, whose menu holds
-// the scope, Pinned, the four facets, the chat-list view and Search as Code. The list has no search field of its own: ⌘K
-// (Search chats) finds sessions with the same words and operators, and its "Filter Agents list" puts them on the list.
+// the scope, Pinned, the four facets and the chat-list view. Search as Code sits one level down under Search in.
+// The list has no search field of its own: ⌘K (Search chats) finds sessions with the same words and operators, and its
+// "Filter Agents list" puts them on the list.
 export function AgentFilterButton({
   filters,
   onChange,
