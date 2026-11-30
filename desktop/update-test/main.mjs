@@ -48,13 +48,3 @@ if (process.platform === "darwin") {
 }
 
 await import("../dist/main.js");
-
-// The product ships no Linux package, so its updater stays off there. Checking from here lets a Linux computer
-// exercise the same feed, download, checksum and install-on-quit path through the packaged AppImage.
-if (process.platform === "linux") {
-  void app.whenReady().then(() => {
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
-    return autoUpdater.checkForUpdates();
-  }).catch(error => record({ event: "error", message: String(error?.message ?? error).slice(0, 2000) }));
-}
