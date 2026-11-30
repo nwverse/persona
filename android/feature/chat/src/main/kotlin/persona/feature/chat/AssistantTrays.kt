@@ -11,6 +11,11 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.Layout
@@ -35,6 +40,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -407,6 +413,23 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val cardPadding = Tokens.Space.xs
     val listBottomPadding = Tokens.Space.xs
     val minimumListHeight = Tokens.MinTouch.android
+    val expandedDecisions = remember { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(state.expanded) {
+        if (state.expanded != AssistantTray.NeedsYou) expandedDecisions.clear()
+    }
+    val hasExpandedDecision = state.expanded == AssistantTray.NeedsYou && expandedDecisions.isNotEmpty()
+    val density = LocalDensity.current
+    val imeOpen = WindowInsets.ime.getBottom(density) > 0
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    val expandedTargetCap = minOf(
+        screenHeight * AssistantTrayTokens.expandedMaximumHeightFraction,
+        AssistantTrayTokens.expandedMaximumHeight,
+    )
+    val effectiveCap by animateDpAsState(
+        targetValue = if (hasExpandedDecision && !imeOpen) expandedTargetCap else AssistantTrayTokens.maximumHeight,
+        animationSpec = if (PersonaTheme.reduceMotion) SharedMotion.instant() else SharedMotion.reveal(),
+        label = "assistant-tray-cap",
+    )
     AssistantTrayLayout(
         modifier = modifier,
         horizontalPadding = horizontalPadding,
@@ -416,8 +439,10 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
         verticalGap = verticalGap,
         cardPadding = cardPadding,
         minimumListHeight = minimumListHeight,
+        maximumCap = effectiveCap,
         maximumListHeight = { trayChromeHeight ->
-            maximumHeightForChrome?.invoke(trayChromeHeight) ?: maximumHeight()
+            val base = maximumHeightForChrome?.invoke(trayChromeHeight) ?: maximumHeight()
+            if (hasExpandedDecision && !imeOpen) maxOf(base, effectiveCap) else base
         },
     ) {
         state.expanded?.let { tray ->
@@ -503,7 +528,16 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                     val row = progressByTodo[todo.id]
                                     val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
                                     when {
-                                        todo.ask?.outcome == "decide" -> TaskDecisionCard(todo, host, enabled) { openTask(host, todo) }
+                                        todo.ask?.outcome == "decide" -> TaskDecisionCard(
+                                            todo = todo,
+                                            host = host,
+                                            enabled = enabled,
+                                            onOpen = { openTask(host, todo) },
+                                            onExpandedChange = { isExpanded ->
+                                                if (isExpanded) expandedDecisions[todo.id] = true
+                                                else expandedDecisions.remove(todo.id)
+                                            },
+                                        )
                                         todo.reviewState == "user_check" && todo.ask?.askedAt?.isNotBlank() == true ->
                                             TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) })
                                         entry.status == TriageStatus.Failed || entry.status == TriageStatus.Interrupted ->
@@ -617,6 +651,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                                 TrayProgressRow(row, activity = entry.activity, agentWaiting = entry.waiting,
                                                     working = entry.status == TriageStatus.Working, supervisorReview = entry.supervisorReview,
                                                     supervisorHandling = entry.supervisorHandling,
+                                                    undispatched = entry.todo.isUndispatchedRunningTodo(entry.status),
                                                     onClick = { openTask(host, entry.todo) })
                                             }
                                         }
@@ -747,18 +782,20 @@ private inline fun AssistantTrayLayout(
     verticalGap: Dp,
     cardPadding: Dp,
     minimumListHeight: Dp,
+    maximumCap: Dp = AssistantTrayTokens.maximumHeight,
     noinline maximumListHeight: (Dp) -> Dp,
     content: @Composable () -> Unit,
 ) {
     val latestMax by rememberUpdatedState(maximumListHeight)
+    val latestCap by rememberUpdatedState(maximumCap)
     val policy = remember(
         horizontalPadding, expandedTopPadding, collapsedTopPadding, bottomPadding, verticalGap, cardPadding, minimumListHeight,
     ) {
         assistantTrayMeasurePolicy(
             horizontalPadding, expandedTopPadding, collapsedTopPadding, bottomPadding, verticalGap, cardPadding, minimumListHeight,
-        ) {
-            latestMax(it)
-        }
+            maximumCap = { latestCap },
+            maximumListHeight = { latestMax(it) },
+        )
     }
     Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
@@ -771,6 +808,7 @@ private fun assistantTrayMeasurePolicy(
     verticalGap: Dp,
     cardPadding: Dp,
     minimumListHeight: Dp,
+    maximumCap: () -> Dp = { AssistantTrayTokens.maximumHeight },
     maximumListHeight: (Dp) -> Dp,
 ) = MeasurePolicy { measurables, constraints ->
     val horizontalPadPx = horizontalPadding.roundToPx()
@@ -809,7 +847,7 @@ private fun assistantTrayMeasurePolicy(
     if (cardIndex >= 0) {
         val cardGapPx = if (nonCardCount > 0) gapPx else 0
         val trayChromeHeightPx = nonCardHeight + expandedTopPadPx + bottomPadPx + cardGapPx + cardVertPadPx
-        val requestedCapPx = minOf(maximumListHeight(trayChromeHeightPx.toDp()), AssistantTrayTokens.maximumHeight)
+        val requestedCapPx = minOf(maximumListHeight(trayChromeHeightPx.toDp()), maximumCap())
             .roundToPx().coerceAtLeast(0)
         val constraintListRoomPx = if (constraints.hasBoundedHeight) {
             (constraints.maxHeight - trayChromeHeightPx).coerceAtLeast(0)
@@ -1120,8 +1158,9 @@ internal fun formatTrayScheduleTime(raw: String, locale: Locale, zone: ZoneId = 
 @Composable
 private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null, agentWaiting: Boolean = false,
     working: Boolean = false, supervisorReview: Boolean = false, supervisorHandling: Boolean = false,
-    queued: Boolean = false, waitingOnTitles: List<String> = emptyList(), onClick: () -> Unit) {
+    queued: Boolean = false, waitingOnTitles: List<String> = emptyList(), undispatched: Boolean = false, onClick: () -> Unit) {
     val waiting = agentWaiting || (!queued && row.placementWait != null)
+    val notStarted = undispatched && !waiting && !queued && !row.blocked && row.plan == null
     val live = !row.done && !row.cancelled
     val work = activity.takeIf { live }
     val detail = trayBackgroundLine(work) ?: row.text
@@ -1135,7 +1174,9 @@ private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null,
             else if (live && supervisorReview) R.string.chat_tray_supervisor_review
             else if (live && queued) R.string.chat_tray_queued
             else if (row.cancelled) R.string.chat_tray_cancelled else if (row.blocked) R.string.chat_tray_blocked else if (row.plan != null) R.string.chat_tray_planned
-            else if (row.stopped) R.string.chat_tray_stopped_state else R.string.chat_tray_in_progress),
+            else if (row.stopped) R.string.chat_tray_stopped_state
+            else if (notStarted) persona.core.designsystem.R.string.designsystem_core_todo_not_started
+            else R.string.chat_tray_in_progress),
             style = PersonaTheme.type.micro, color = if (row.blocked || row.orphaned != null) palette.cautionText else palette.ink3, maxLines = 1)
     }) {
         if (live && (work != null || (working && !waiting))) {
@@ -1173,8 +1214,8 @@ private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null,
                 if (counted) Text(pluralStringResource(R.plurals.chat_tray_steps, total, done, total),
                     style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1)
                 val fraction = if (counted) done!!.toFloat() / total!! else if (row.plan != null) 0f else null
-                // a stopped or queued task draws only a real count: nothing runs, so no indeterminate bar (#3576)
-                if (fraction != null || (!row.stopped && !queued)) JLinearProgress(fraction, Modifier.semantics {
+                // A stopped, queued, or undispatched task draws a bar only for a real count (#3576).
+                if (fraction != null || (!row.stopped && !queued && !notStarted)) JLinearProgress(fraction, Modifier.semantics {
                     progressBarRangeInfo = if (counted) ProgressBarRangeInfo(done!!.toFloat(), 0f..total!!.toFloat())
                         else if (row.plan != null) ProgressBarRangeInfo(0f, 0f..1f) else ProgressBarRangeInfo.Indeterminate
                 }, tone = if (row.blocked) Tone.Caution else null,

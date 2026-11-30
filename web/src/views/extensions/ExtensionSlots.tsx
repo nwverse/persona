@@ -194,7 +194,7 @@ export function OverviewArranging(props: { items: readonly ArrangedItem<UIPlace>
  *  page wide enough for two columns of rows takes one of them. `editing`: Overview is being arranged (cards dragged,
  *  moved with their arrows, widened, hidden or shown; `items`, all of them and the sections), the hidden ones drawn in
  *  their place without their content. */
-export function OverviewCards({ cards, items, editing = false, fold }: { cards: readonly ArrangedCard<UIPlace>[]; items: readonly ArrangedItem<UIPlace>[]; editing?: boolean; fold?: readonly [boolean, () => void] }) {
+export function OverviewCards({ cards, items, manager, editing = false, fold }: { cards: readonly ArrangedCard<UIPlace>[]; items: readonly ArrangedItem<UIPlace>[]; manager?: string; editing?: boolean; fold?: readonly [boolean, () => void] }) {
   const shown = cards.filter((c) => !c.hidden);
   const drawn = editing ? cards : shown;
   // A section like the page's others, with their heading (its name and how many cards it shows), and it folds (#11148):
@@ -217,12 +217,12 @@ export function OverviewCards({ cards, items, editing = false, fold }: { cards: 
           </button>
         )}
       </div>
-      {open && <CardGrid id={grid} items={items} drawn={drawn} editing={editing} />}
+      {open && <CardGrid id={grid} items={items} drawn={drawn} manager={manager} editing={editing} />}
     </section>
   );
 }
 
-function CardGrid({ id, items, drawn, editing }: { id: string; items: readonly ArrangedItem<UIPlace>[]; drawn: readonly ArrangedCard<UIPlace>[]; editing: boolean }) {
+function CardGrid({ id, items, drawn, manager, editing }: { id: string; items: readonly ArrangedItem<UIPlace>[]; drawn: readonly ArrangedCard<UIPlace>[]; manager?: string; editing: boolean }) {
   return (
     // a card is never wider than one of the overview's two columns of rows below it (Home's GRID.rows, from 60rem of
     // the page) unless the user made it a full row: alone at 1920 px it stretched its chart to 1540 px of sparse bars,
@@ -231,7 +231,7 @@ function CardGrid({ id, items, drawn, editing }: { id: string; items: readonly A
     // the shorter one in every row, and the rows read as ragged (#11093 tried it, #11109 took it back)
     <div id={id} className={cx("grid grid-cols-1 gap-3 @min-[60rem]:grid-cols-2", halvesPaired(drawn, editing) && "md:grid-cols-2")}>
       {drawn.map((c, i) => (
-        <OverviewCard key={c.key} place={c.card} i={i} span={c.span} hidden={c.hidden} edit={editing ? items : undefined} />
+        <OverviewCard key={`${manager ?? ""}\0${c.key}`} place={c.card} manager={manager} i={i} span={c.span} hidden={c.hidden} edit={editing ? items : undefined} />
       ))}
     </div>
   );
@@ -247,7 +247,7 @@ const CARD_FADE = "[mask-image:linear-gradient(to_bottom,black_calc(100%-2.75rem
 
 /** One card; `edit`: Overview's cards and sections being arranged, this one among them (its controls and drag are the
  *  editor's). */
-function OverviewCard({ place, i, span = "half", hidden = false, edit }: { place: UIPlace; i: number; span?: CardSpan; hidden?: boolean; edit?: readonly ArrangedItem<UIPlace>[] }) {
+function OverviewCard({ place, manager, i, span = "half", hidden = false, edit }: { place: UIPlace; manager?: string; i: number; span?: CardSpan; hidden?: boolean; edit?: readonly ArrangedItem<UIPlace>[] }) {
   const [gone, setGone] = useState(false);
   // its entrance plays once: a card moved while arranging is moved in the DOM, which would play it again (and keep the
   // card invisible for its delay), so once played it is dropped; the card looks the same after it either way
@@ -327,7 +327,7 @@ function OverviewCard({ place, i, span = "half", hidden = false, edit }: { place
           <div data-card-view data-cut={limited && cut ? true : undefined} className={cx(limited && `${CARD_MAX} overflow-hidden`, limited && cut && CARD_FADE)}>
             <div ref={view} className="flex flex-col">
               <Suspense fallback={<Loading />}>
-                <OwnerScope extension={place.extension}><ExtensionUI extension={place.extension} ui={place.id} context={context} compact remember onMissing={() => setGone(true)} /></OwnerScope>
+                <ExtensionUI extension={place.extension} ui={place.id} manager={manager} context={context} compact remember onMissing={() => setGone(true)} />
               </Suspense>
             </div>
           </div>
