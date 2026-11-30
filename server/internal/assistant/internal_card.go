@@ -95,7 +95,9 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 }
 
 // activeInternalCard needs the manager-owned reviewer entry rather than the
-// existing task ladder or a node's ordinary answer lookup.
+// existing task ladder or a node's ordinary answer lookup. An unavailable
+// unattended turn enters this route to close unanswered, not to grant authority;
+// toolInteractionAnswer separately requires current proof before allowing it.
 func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 	if !s.internalCard(ix) {
 		return false

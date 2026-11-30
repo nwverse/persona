@@ -226,6 +226,46 @@ func TestUnattendedPermissionMissingCurrentTurnClosesUnanswered(t *testing.T) {
 	}
 }
 
+func TestUnattendedReviewerCannotAllowWithoutCurrentInput(t *testing.T) {
+	for _, missing := range []string{"read-failed", "empty", "no-input"} {
+		t.Run(missing, func(t *testing.T) {
+			e, ix := unattendedPermissionEnv(t, OriginTask)
+			done := e.raise(ix)
+			e.noticeWith("conv1", "interaction_id="+ix.ID)
+			e.f.mu.Lock()
+			switch missing {
+			case "read-failed":
+				e.f.itemsFail = 100
+			case "empty":
+				e.f.items = nil
+			case "no-input":
+				e.f.items = []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "Inspecting status"}}
+			}
+			e.f.mu.Unlock()
+			args := map[string]any{"machine": ix.MachineID, "session_id": ix.SessionID, "interaction_id": ix.ID, "allow": true}
+			if _, err := runJSON(t, e.s, "conv1", "interaction_answer", args); err == nil {
+				t.Fatal("reviewer approved after current input became unavailable")
+			}
+			if _, pending := e.s.pendingIx(ix.ID); !pending {
+				t.Fatal("failed proof resolved the pending permission")
+			}
+			select {
+			case got := <-done:
+				t.Fatalf("failed proof completed a permission: %+v", got)
+			default:
+			}
+			// The same reviewer may still deny: this does not execute the command.
+			args["allow"], args["reason"] = false, "Cannot verify the current input"
+			if _, err := runJSON(t, e.s, "conv1", "interaction_answer", args); err != nil {
+				t.Fatal(err)
+			}
+			if got := answerOf(t, done); got.Allow == nil || *got.Allow || got.UserAllowed() || got.AnsweredBy != proto.AnsweredByAssistant || e.pushesOf(ix.ID) != 0 {
+				t.Fatalf("missing proof became authorization or owner work: %+v", got)
+			}
+		})
+	}
+}
+
 func TestInteractiveAssistantPermissionStillBelongsToOwner(t *testing.T) {
 	for _, origin := range []string{"", OriginUser, OriginChannel, OriginLarkAgent, "unknown", "other-machine"} {
 		t.Run(origin, func(t *testing.T) {
