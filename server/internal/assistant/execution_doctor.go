@@ -124,7 +124,7 @@ func checkExecutionChannels(d execDecl, machine string, picker []proto.Launcher,
 	if len(items) == 0 {
 		return devicewire.DoctorCheck{
 			Name:   doctorExecutionChannelsCheck,
-			Status: "ok",
+			Status: devicewire.DoctorStatusOK,
 			Detail: i18n.T(lang, "node-doctor.execution_channels_ok"),
 			Items:  []string{},
 		}
@@ -132,7 +132,7 @@ func checkExecutionChannels(d execDecl, machine string, picker []proto.Launcher,
 	sep := i18n.T(lang, "node-doctor.list_separator")
 	return devicewire.DoctorCheck{
 		Name:   doctorExecutionChannelsCheck,
-		Status: "warn",
+		Status: devicewire.DoctorStatusWarn,
 		Detail: i18n.T(lang, "node-doctor.execution_channels_mismatch", i18n.Args{"count": len(items), "first": items[0]}),
 		Hint:   i18n.T(lang, "node-doctor.execution_channels_mismatch_hint", i18n.Args{"launchers": strings.Join(names, sep)}),
 		Items:  items,

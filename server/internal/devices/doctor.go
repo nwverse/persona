@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -45,7 +46,7 @@ func (m *Machine) enrichDoctor(ctx context.Context, method string, params, out j
 			c.Items = []string{}
 		}
 		rawChecks = append(rawChecks, c)
-		if c.Status == "fail" {
+		if c.Status == devicewire.DoctorStatusFail {
 			doc["ok"] = false
 		}
 	}

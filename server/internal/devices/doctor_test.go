@@ -21,7 +21,7 @@ func TestEnrichDoctorAppendsManagerChecks(t *testing.T) {
 			gotMachine, gotLang, gotFix = machine, lang, fix
 			return []devicewire.DoctorCheck{{
 				Name:   "execution-channels",
-				Status: "warn",
+				Status: devicewire.DoctorStatusWarn,
 				Detail: "mismatch found",
 				Hint:   "refresh launchers",
 				Items:  nil,
@@ -54,14 +54,14 @@ func TestEnrichDoctorAppendsManagerChecks(t *testing.T) {
 		t.Fatalf("report = %+v", rep)
 	}
 	last := rep.Checks[1]
-	if last.Name != "execution-channels" || last.Status != "warn" || last.Items == nil {
+	if last.Name != "execution-channels" || last.Status != devicewire.DoctorStatusWarn || last.Items == nil {
 		t.Fatalf("appended check = %+v", last)
 	}
 
 	// node.doctor.fix sets fix=true, and a fail check flips report.ok to false.
 	d.opts.DoctorChecks = func(_ context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck {
 		gotMachine, gotLang, gotFix = machine, lang, fix
-		return []devicewire.DoctorCheck{{Name: "execution-channels", Status: "fail", Detail: "broken", Items: []string{"claude"}}}
+		return []devicewire.DoctorCheck{{Name: "execution-channels", Status: devicewire.DoctorStatusFail, Detail: "broken", Items: []string{"claude"}}}
 	}
 	out = m.enrichDoctor(context.Background(), "node.doctor.fix", json.RawMessage(`{}`), base)
 	if gotLang != i18n.Default || !gotFix {
@@ -70,7 +70,7 @@ func TestEnrichDoctorAppendsManagerChecks(t *testing.T) {
 	if err := json.Unmarshal(out, &rep); err != nil {
 		t.Fatal(err)
 	}
-	if rep.OK || len(rep.Checks) != 2 || rep.Checks[1].Status != "fail" {
+	if rep.OK || len(rep.Checks) != 2 || rep.Checks[1].Status != devicewire.DoctorStatusFail {
 		t.Fatalf("fail report = %+v", rep)
 	}
 }

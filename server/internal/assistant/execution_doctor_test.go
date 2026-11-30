@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,7 +52,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 		{i18n.Ja, "claude", "モデル設定"},
 	} {
 		chk := checkExecutionChannels(d, "box", picker, tc.lang)
-		if chk.Name != doctorExecutionChannelsCheck || chk.Status != "warn" || chk.State != "" {
+		if chk.Name != doctorExecutionChannelsCheck || chk.Status != devicewire.DoctorStatusWarn || chk.State != devicewire.DoctorStateNone {
 			t.Fatalf("%s: check = %+v, want warn with empty state", tc.lang, chk)
 		}
 		if !strings.Contains(chk.Detail, tc.wantDetail) || !strings.Contains(chk.Hint, tc.wantHint) || !strings.Contains(chk.Hint, "claude") {
@@ -67,7 +68,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 		{Name: "work", Source: "zshrc"},
 		{Name: "unmapped", Source: "zshrc"},
 	}, i18n.En)
-	if chkNoAlias.Status != "warn" || len(chkNoAlias.Items) != 1 || !strings.Contains(chkNoAlias.Items[0], "unmapped") {
+	if chkNoAlias.Status != devicewire.DoctorStatusWarn || len(chkNoAlias.Items) != 1 || !strings.Contains(chkNoAlias.Items[0], "unmapped") {
 		t.Fatalf("missing alias check = %+v", chkNoAlias)
 	}
 
@@ -92,7 +93,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 		{Name: "gw-codex", Source: "persona", Agent: "codex"},
 		{Name: "ext:custom", Source: proto.ExternalLauncherSource},
 	}, i18n.En)
-	if chkManagedOK.Status != "ok" || len(chkManagedOK.Items) != 0 {
+	if chkManagedOK.Status != devicewire.DoctorStatusOK || len(chkManagedOK.Items) != 0 {
 		t.Fatalf("managed missing-runtime / external check = %+v, want ok", chkManagedOK)
 	}
 
@@ -102,7 +103,7 @@ func TestCheckExecutionChannelsDetectsPickerExecutionMismatch(t *testing.T) {
 	chkScope := checkExecutionChannels(d, "box", []proto.Launcher{
 		{Name: "gw-claude", Source: "persona", Agent: "claude"},
 	}, i18n.En)
-	if chkScope.Status != "warn" || len(chkScope.Items) != 1 || !strings.Contains(chkScope.Items[0], "gw-claude") {
+	if chkScope.Status != devicewire.DoctorStatusWarn || len(chkScope.Items) != 1 || !strings.Contains(chkScope.Items[0], "gw-claude") {
 		t.Fatalf("out-of-scope managed check = %+v, want warn", chkScope)
 	}
 }
@@ -133,7 +134,7 @@ func TestMachineDoctorChecksStaleSnapshotAndFixRefresh(t *testing.T) {
 
 	// Read-only check catches the stale snapshot gap (fresh-alias is in picker but not yet in execution catalog).
 	checks := s.machineDoctorChecks(ctx, "box", i18n.En, false)
-	if len(checks) != 1 || checks[0].Name != doctorExecutionChannelsCheck || checks[0].Status != "warn" {
+	if len(checks) != 1 || checks[0].Name != doctorExecutionChannelsCheck || checks[0].Status != devicewire.DoctorStatusWarn {
 		t.Fatalf("read-only doctor checks = %+v, want warn for fresh-alias", checks)
 	}
 	if !strings.Contains(checks[0].Detail, "fresh-alias") || !strings.Contains(checks[0].Hint, "fresh-alias") {
@@ -142,7 +143,7 @@ func TestMachineDoctorChecksStaleSnapshotAndFixRefresh(t *testing.T) {
 
 	// Fix refreshes the computer's launcher snapshot and clears the stale-snapshot mismatch (plain claude is also ready).
 	fixedChecks := s.machineDoctorChecks(ctx, "box", i18n.En, true)
-	if len(fixedChecks) != 1 || fixedChecks[0].Name != doctorExecutionChannelsCheck || fixedChecks[0].Status != "ok" {
+	if len(fixedChecks) != 1 || fixedChecks[0].Name != doctorExecutionChannelsCheck || fixedChecks[0].Status != devicewire.DoctorStatusOK {
 		t.Fatalf("post-fix doctor checks = %+v, want ok", fixedChecks)
 	}
 }
