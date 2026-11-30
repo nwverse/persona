@@ -120,7 +120,10 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 		if !it.TS.IsZero() && it.TS.Before(msg.TriedAt.Add(-relayClockSlack)) {
 			continue
 		}
-		if msg.TodoDeliveryID != "" {
+		// New supervision sends carry a delivery ID. A different attempt
+		// with the same rendered words cannot confirm this one.
+		markedSupervision := msg.Tool == superviseTool && prompts.RelayMessageID(it.Text) != ""
+		if msg.TodoDeliveryID != "" || markedSupervision {
 			if !it.Queued && prompts.RelayMessageID(it.Text) == relayMsgID(to, msg) {
 				return true, nil
 			}

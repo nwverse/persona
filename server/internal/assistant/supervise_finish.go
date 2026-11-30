@@ -60,7 +60,7 @@ func (s *Service) deferSupervisionHold(machine, id, onceID string, at time.Time)
 		b.pendingHolds = make(map[string]pendingSupervisionHold)
 	}
 	delete(b.holds, id)
-	b.pendingHolds[id] = pendingSupervisionHold{hold: hold, machine: machine, clientID: proto.SegmentOnceIDPrefix + onceID}
+	b.pendingHolds[id] = pendingSupervisionHold{hold: hold, machine: machine, relayID: onceID}
 	b.holdsDirty = true
 	ctx := context.Background()
 	_ = s.saveSupervisionHoldsLocked(ctx) // the hold sweep retries a failed write
@@ -81,7 +81,7 @@ func (s *Service) pendingSupervisionIsCurrent(ctx context.Context, id string, pe
 			continue
 		}
 		src := prompts.ItemSource(it)
-		return !it.Queued && it.ClientMsgID == pending.clientID && src != nil && src.Kind == proto.SourceSupervision
+		return !it.Queued && prompts.RelayMessageID(it.Text) == pending.relayID && src != nil && src.Kind == proto.SourceSupervision
 	}
 	return false
 }

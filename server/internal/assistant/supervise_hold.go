@@ -33,8 +33,8 @@ type supervisionHold struct {
 }
 
 type pendingSupervisionHold struct {
-	hold              supervisionHold
-	machine, clientID string
+	hold             supervisionHold
+	machine, relayID string
 }
 
 // supervisionEnd carries a turn's hold to the push and channel decisions after the active hold has been cleared.
