@@ -779,7 +779,7 @@ stated above; #15088 lists the ones known.
 | `out-literal` | no literal of a core's or the kit's type outside it, tests and the zero literal included | the core |
 | `out-conversion` | no conversion to a core's or the kit's type outside it | the core |
 | `out-wire-ref` | no `.Wire` outside adapters and testkit, called or not | the package it is in |
-| `out-parse-call` | a core's `Parse` and `Restore` only from it, its tests, adapters and testkit | the core |
+| `out-parse-call` | a core's `Parse` and `Restore` (direct calls, calls through a core's package variables or aliases to them, and method expressions on a core's types) only from it, its tests, adapters and testkit | the core |
 | `out-visitor-impl` | a `Visit` method that takes a core's or the kit's type, a parameterless `Visit` method matching an imported core's or the kit's visitor interface, or any `Visit` method of a generic type in a package that imports a core or the kit, only in adapters, testkit and the core's own tests | the core |
 | `out-clock-read` | `instant.ReadClock` only in `domainkit/clock` and its testkit | `domainkit/instant` |
 | `out-slot-mint` | `slot.NewSlot` only in adapters and testkit | `domainkit/slot` |

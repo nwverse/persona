@@ -257,6 +257,42 @@ func TestDomainRuleCases(t *testing.T) {
 			app("internal/assistant/sample", "", ""), map[string]string{"internal/assistant/sample/sample_test.go": "package sample\n\n" +
 				"import (\n\t\"github.com/nwverse/persona/server/internal/agentref\"\n\t\"github.com/nwverse/persona/server/internal/" +
 				"agentref/agentrefadapt\"\n)\n\nfunc wire(r agentref.Ref) { _ = agentrefadapt.Wire(r) }\n"}), []string{}},
+		{"calls on a core's package variable, chained aliases, index and type method expression", merged(
+			pkgFiles("internal/assistant/legacycore", "core",
+				"// Parser parses items. The zero Parser is idle.\ntype Parser struct{ parser uint8 }\n\n"+
+					"// ParseItem parses an item.\nfunc (p Parser) ParseItem() Parser { return p }\n\n"+
+					"// RestoreItem restores an item.\nfunc (p Parser) RestoreItem() Parser { return p }\n\n"+
+					"// Describe describes the parser.\nfunc (p Parser) Describe() bool { return false }\n\n"+
+					"// Holder wraps a parser. The zero Holder is idle.\ntype Holder struct{ Holder Parser }\n\n"+
+					"// Default is a package var.\nvar Default Parser\n\n"+
+					"// Holders is a slice package var.\nvar Holders []Holder\n"),
+			app("internal/assistant/caller", "\"github.com/nwverse/persona/server/internal/assistant/legacycore\"",
+				"var aliasB = aliasA\nvar aliasA = legacycore.Default\n\n"+
+					"type fakeParser struct{}\nfunc (fakeParser) ParseItem() {}\n\n"+
+					"func call() {\n"+
+					"\t_ = legacycore.Default.ParseItem()\n"+
+					"\t_ = legacycore.Holders[0].Holder.RestoreItem()\n"+
+					"\t_ = aliasB.ParseItem()\n"+
+					"\t_ = (*legacycore.Parser).RestoreItem(&legacycore.Default)\n"+
+					"\t_ = legacycore.Default.Describe()\n"+
+					"\tif aliasA := (fakeParser{}); true { aliasA.ParseItem() }\n"+
+					"\t_ = aliasA.ParseItem()\n"+
+					"}\n\n"+
+					"func shadowed(aliasA fakeParser) { aliasA.ParseItem() }\n"),
+			map[string]string{
+				"internal/assistant/caller/other.go": "package caller\n\nvar aliasC = aliasB\n\nfunc callFromOtherFile() {\n\t_ = aliasC.ParseItem()\n}\n",
+			},
+		), []string{"core-exported-field", "core-field-name", "core-package-var", "core-package-var",
+			"out-parse-call", "out-parse-call", "out-parse-call", "out-parse-call", "out-parse-call", "out-parse-call"}},
+		{"calls on a core's package variable from its adapter pass", merged(
+			pkgFiles("internal/assistant/legacycore", "core",
+				"// Parser parses items. The zero Parser is idle.\ntype Parser struct{ parser uint8 }\n\n"+
+					"// ParseItem parses an item.\nfunc (p Parser) ParseItem() Parser { return p }\n\n"+
+					"// Default is a package var.\nvar Default Parser\n"),
+			pkgFiles("internal/assistant/legacycore/legacycoreadapt", "adapter",
+				"import \"github.com/nwverse/persona/server/internal/assistant/legacycore\"\n\n"+
+					"func Parse() legacycore.Parser { return legacycore.Default.ParseItem() }\n"),
+		), []string{"core-package-var"}},
 		// A call written as a statement drops its results when the parsed declarations say it has some: another
 		// core's method, an interface method; one they cannot tell (the standard library's, a name declared both
 		// ways) is left alone.
