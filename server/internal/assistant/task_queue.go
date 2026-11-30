@@ -178,10 +178,6 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 				s.logf("task %s: admission queue: read prerequisites: %v", pt.TodoID, err)
 				continue
 			}
-			if len(readiness.missingPRs) > 0 {
-				s.recoverApprovedPRBlockers(cctx, todo.ID, readiness.missingPRs)
-				continue
-			}
 			if pt.RequestGate != "" {
 				s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, q.Retry, nil)
 				continue

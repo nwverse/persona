@@ -77,11 +77,30 @@ func (d *DB) ReadTodoState(ctx context.Context, id string) (TodoStateRow, error)
 	return queryTodoState(ctx, d.pool, id)
 }
 
-func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow, error) {
-	var row TodoStateRow
-	var currentLifecycle, currentExecution bool
-	v, legacy := &row.State, &row.Legacy
-	err := q.QueryRow(ctx, `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
+// ReadTodoStateTx observes the current state inside the caller's transaction.
+func ReadTodoStateTx(ctx context.Context, tx pgx.Tx, id string) (TodoStateRow, error) {
+	return queryTodoState(ctx, tx, id)
+}
+
+// ListTodoStates reads only the requested rows, using the same rolling-upgrade fence as the guarded writer.
+func (d *DB) ListTodoStates(ctx context.Context, ids []string) (map[string]TodoStateRow, error) {
+	rows, err := d.pool.Query(ctx, todoStateSelect+` WHERE t.id = ANY($1)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	states := make(map[string]TodoStateRow, len(ids))
+	for rows.Next() {
+		row, err := scanTodoState(rows)
+		if err != nil {
+			return nil, err
+		}
+		states[row.id] = row
+	}
+	return states, rows.Err()
+}
+
+const todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
 		COALESCE(r.revision, 0), COALESCE(t.state_legacy_basis->0 = basis.value->0, false),
 		COALESCE(t.state_legacy_basis->1 = basis.value->1, false),
 		COALESCE(t.lifecycle, ''), COALESCE(t.close_reason, ''), COALESCE(t.execution_state, ''),
@@ -95,8 +114,17 @@ func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow,
 	FROM todos t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
 	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
-	CROSS JOIN LATERAL (SELECT `+todoStateBasis+` AS value) basis
-	WHERE t.id = $1`, id).Scan(
+	CROSS JOIN LATERAL (SELECT ` + todoStateBasis + ` AS value) basis`
+
+func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow, error) {
+	return scanTodoState(q.QueryRow(ctx, todoStateSelect+` WHERE t.id = $1`, id))
+}
+
+func scanTodoState(scanner interface{ Scan(...any) error }) (TodoStateRow, error) {
+	var row TodoStateRow
+	var currentLifecycle, currentExecution bool
+	v, legacy := &row.State, &row.Legacy
+	err := scanner.Scan(
 		&row.id, &row.rowVersion, &row.revision, &row.supervisionVersion, &row.supervisionUpdatedAt, &row.repoRevision,
 		&currentLifecycle, &currentExecution, &v.Lifecycle, &v.CloseReason, &v.ExecutionState,
 		&v.AskID, &v.WaitActor, &v.CanWait, &v.WaitSource, &v.WaitReference, &v.Wake, &v.WakeAt,

@@ -30,41 +30,88 @@ struct CarPlayMicPermission: MicPermission {
 
 /// CarPlay's thin shell over `VoiceCalls` / `VoiceConversation(surface: .carPlay)` (docs/assistant/voice.md 6.4, #3789).
 @MainActor enum CarPlayVoiceSession {
-    /// Starts (or restarts) the car's call on the assistant's main conversation. Returns a Chinese sentence when it
-    /// cannot start; nil once `VoiceCalls` owns the call (it may still end itself with `VoiceEnd`).
-    static func start() async -> String? {
+    /// Starts (or restarts) the car's call on the assistant's main conversation. Returns a localized sentence when it
+    /// cannot start; nil once `VoiceCalls` owns the call (it may still end itself with `VoiceEnd`) or when cancelled.
+    static func start(
+        model: AppModel = .shared,
+        calls: VoiceCalls = .shared,
+        routeTimeout: Duration = AppModel.outsideWayLimit,
+        onPhoneCall: @MainActor () -> String? = Self.onPhoneCall,
+        micBlockReason: @MainActor () -> String? = CarPlayMicGate.blockReason,
+        makeDeps: @MainActor (String) -> VoiceDeps = Self.deps(group:)
+    ) async -> String? {
         // A call to Persona on the phone goes on (#9290 follow-up: nothing ends it by itself); the car says it is there,
         // and plays it when the car is its audio.
         if let onPhone = onPhoneCall() { return onPhone }
-        if let reason = CarPlayMicGate.blockReason() { return reason }
+        if let reason = micBlockReason() { return reason }
+        model.retryRegistry()
+        guard let group = targetGroup(in: model) else { return CarPlayVoiceStartError.noHub.sentence }
         do {
-            let (key, extensionID) = try await resolve()
-            // Not under Persona's urgent call (#9290): its audio is the system's.
-            if let refused = await VoiceCalls.shared.start(key, extensionID: extensionID, surface: .carPlay, deps: deps(group: key.group)) {
-                return refused.title
+            return try await model.keepingTunnels(for: group) {
+                let (key, extensionID) = try await resolve(model: model, group: group, routeTimeout: routeTimeout)
+                try Task.checkCancellation()
+                // Not under Persona's urgent call (#9290): its audio is the system's.
+                if let refused = await calls.start(key, extensionID: extensionID, surface: .carPlay, deps: makeDeps(key.group)) {
+                    return refused.title
+                }
+                if Task.isCancelled {
+                    calls.end(.left, from: .carPlay)
+                    return nil
+                }
+                if let call = calls.current, call.surface == .carPlay, case .ended(let end) = call.phase {
+                    return CarPlayVoiceScreen.endedHeadline(for: end)
+                }
+                return nil
             }
-            if let call = VoiceCalls.shared.current, call.surface == .carPlay, case .ended(let end) = call.phase {
-                return CarPlayVoiceScreen.endedHeadline(for: end)
-            }
+        } catch is CancellationError {
             return nil
         } catch let error as CarPlayVoiceStartError {
             return error.sentence
         } catch {
-            return IntentFailure.sentence(for: error, host: IntentSupport.host())
+            return IntentFailure.sentence(for: error, host: model.hubHost(for: group))
         }
     }
 
     /// Continue on an ended car call, or a fresh start when there is none.
-    static func resume() async -> String? {
+    static func resume(
+        model: AppModel = .shared,
+        calls: VoiceCalls = .shared,
+        routeTimeout: Duration = AppModel.outsideWayLimit,
+        onPhoneCall: @MainActor () -> String? = Self.onPhoneCall,
+        micBlockReason: @MainActor () -> String? = CarPlayMicGate.blockReason,
+        makeDeps: @MainActor (String) -> VoiceDeps = Self.deps(group:)
+    ) async -> String? {
         if let onPhone = onPhoneCall() { return onPhone }
-        if let call = VoiceCalls.shared.current, call.surface == .carPlay, call.phase.isEnded {
-            if let refused = await VoiceCalls.shared.resume(call.key) { return refused.title }
-            if let call = VoiceCalls.shared.current, call.surface == .carPlay, case .ended(let end) = call.phase {
-                return CarPlayVoiceScreen.endedHeadline(for: end)
+        if let call = calls.current, call.surface == .carPlay, call.phase.isEnded {
+            if let reason = micBlockReason() { return reason }
+            let group = call.key.group
+            model.retryRegistry()
+            do {
+                return try await model.keepingTunnels(for: group) {
+                    guard try await model.ensureRoute(for: group, timeout: routeTimeout) != nil else {
+                        throw CarPlayVoiceStartError.noHub
+                    }
+                    try Task.checkCancellation()
+                    if let refused = await calls.resume(call.key) { return refused.title }
+                    if Task.isCancelled {
+                        calls.end(.left, from: .carPlay)
+                        return nil
+                    }
+                    if let call = calls.current, call.surface == .carPlay, case .ended(let end) = call.phase {
+                        return CarPlayVoiceScreen.endedHeadline(for: end)
+                    }
+                    return nil
+                }
+            } catch is CancellationError {
+                return nil
+            } catch let error as CarPlayVoiceStartError {
+                return error.sentence
+            } catch {
+                return IntentFailure.sentence(for: error, host: model.hubHost(for: group))
             }
-            return nil
         }
-        return await start()
+        return await start(model: model, calls: calls, routeTimeout: routeTimeout, onPhoneCall: onPhoneCall,
+                           micBlockReason: micBlockReason, makeDeps: makeDeps)
     }
 
     /// What the car says while a call to Persona is on the phone, or nil when there is none: the car's voice chat would
@@ -99,30 +146,43 @@ struct CarPlayMicPermission: MicPermission {
         return call
     }
 
-    private static func deps(group: String) -> VoiceDeps {
+    static func deps(group: String) -> VoiceDeps {
         var d = VoiceDeps.live(group: group)
         d.mic = CarPlayMicPermission()
         return d
     }
 
-    private static func resolve() async throws -> (SessionKey, String) {
-        let api: APIClient
+    private static func targetGroup(in model: AppModel) -> String? {
+        if let main = model.assistantMain, model.link(main.group) != nil { return main.group }
+        if let hub = model.hub { return hub.group }
+        #if DEBUG
+        if let api = model.apiForTests { return api.group }
+        #endif
+        return nil
+    }
+
+    static func resolve(
+        model: AppModel = .shared,
+        group: String? = nil,
+        routeTimeout: Duration = AppModel.outsideWayLimit
+    ) async throws -> (SessionKey, String) {
+        model.retryRegistry()
+        guard let targetGroup = group ?? targetGroup(in: model),
+              let api = try await model.ensureRoute(for: targetGroup, timeout: routeTimeout) else {
+            throw CarPlayVoiceStartError.noHub
+        }
+        try Task.checkCancellation()
         let key: SessionKey
-        if let main = AppModel.shared.assistantMain,
-           let client = AppModel.shared.api(main.group) {
-            api = client
+        if let main = model.assistantMain, main.group == targetGroup {
             key = main
         } else {
-            do {
-                api = try IntentSupport.client()
-            } catch {
-                throw CarPlayVoiceStartError.noHub
-            }
             let st = try await api.assistant()
+            try Task.checkCancellation()
             guard let confirmed = st.mainKey(group: api.group) else { throw CarPlayVoiceStartError.noMain }
             key = confirmed
         }
         let list = try await api.pluginList()
+        try Task.checkCancellation()
         guard let voice = VoiceAvailability.pick(list.plugins) else { throw CarPlayVoiceStartError.noExtension }
         return (key, voice.id)
     }

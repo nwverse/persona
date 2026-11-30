@@ -30,7 +30,7 @@ func TestPRStatusPublishesObservedFactsAfterExplicitBlockerWrites(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddTodoBlocker(ctx, waiter.ID, todoBlockerKindExternalPR, pr, ""); err != nil {
+	if _, err := s.AddTodoBlocker(ctx, waiter.ID, todoBlockerKindPRMerged, pr, ""); err != nil {
 		t.Fatal(err)
 	}
 	todosTold(t, s)
@@ -73,7 +73,8 @@ func TestPRStatusPublishesObservedFactsAfterExplicitBlockerWrites(t *testing.T) 
 		want   observed
 	}{
 		{TodoPRStatus{URL: pr, State: "open", HeadOID: "current", Conflicts: true, CheckedAt: now}, observed{conflict: true, waiting: 1}},
-		{TodoPRStatus{URL: pr, State: "closed", CheckedAt: now.Add(time.Second)}, observed{}},
+		{TodoPRStatus{URL: pr, State: "closed", CheckedAt: now.Add(time.Second)}, observed{waiting: 1}},
+		{TodoPRStatus{URL: pr, State: "merged", CheckedAt: now.Add(2 * time.Second)}, observed{}},
 	} {
 		if err := s.applyPRStatus(ctx, upstream, step.status); err != nil {
 			t.Fatal(err)

@@ -559,10 +559,12 @@ func (st *contendedLogicalHistoryStore) ObserveConversationRevision(context.Cont
 }
 
 func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
+	active := placeholderSegment("main-segment", 0, "server", "main-chat", "", "active")
+	active.SourceHistory = "h1"
 	st := &contendedLogicalHistoryStore{
 		logicalHistoryMemStore: newLogicalHistoryMemStore(db.LogicalConversation{
 			MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
-			Segments: []conversationlog.Segment{{ID: "main-segment", MachineID: "server", SessionID: "main-chat", State: "active", SourceHistory: "h1"}},
+			Segments: []conversationlog.Segment{active},
 		}),
 		revisionErr: db.ErrConversationSwitchBusy,
 	}

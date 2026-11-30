@@ -184,6 +184,8 @@ type Service struct {
 	// (SetExtensions); nil: none (tests).
 	trans              transcribers
 	transcriptionReady transcriptionReadiness
+	dictationReady     dictationReadiness
+	dictationSessions  atomic.Int32
 	// heard is told when the owner speaks in a conversation (extensions.go ownerHeard): the extensions' when they
 	// listen; nil: none.
 	heard ownerHeard
@@ -267,10 +269,9 @@ type Service struct {
 	prepared     map[string]preparedState
 
 	epoch string
-	// todosV2BootEpoch is the stable per-process boot epoch for todos_v2 restart recovery (#16099).
+	// recoveryBootEpoch is the stable per-manager boot epoch for restart recovery (#16099).
 	// Lazily initialized when a zero-value Service{} is constructed in tests.
-	todosV2BootEpoch     atomic.Pointer[string]
-	todosV2RecoverySwept atomic.Bool
+	recoveryBootEpoch atomic.Pointer[string]
 	// born is when this manager started: a background supervisor started before it may be in a profile with no login
 	// (backgroundSignedOut).
 	born  time.Time
@@ -314,7 +315,7 @@ type Service struct {
 	progress         progressBook           // supervise_progress.go
 	preempt          preemptBook            // owner_preempt.go
 	tbriefs          taskBriefBook          // task_brief.go
-	handoffs         todoContextHandoffBook // todo_context_handoff.go
+	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
 	search           searchIndex            // search_index.go
 
 	deletedConversations conversationDeleteBook // conversation_delete.go
@@ -330,6 +331,7 @@ type Service struct {
 	outcomeLines         outcomeLines   // todo_outcome.go
 	workerOutcomes       workerOutcomes // worker_memory.go
 	conversationWrites   sync.RWMutex
+	conversationsOut     conversationInflight // conversation_inflight.go
 
 	modelPicks modelPickBook // model_pick.go
 	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches materialized
@@ -514,7 +516,7 @@ func New(o Options) *Service {
 		}
 	}
 	bootEpoch := "boot_" + randomHex(8)
-	s.todosV2BootEpoch.Store(&bootEpoch)
+	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.setStore(o.Store)
 	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: s.remoteImageDoH})
@@ -741,11 +743,15 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
 	sessionSend := method == DeviceSessionSend || method == DeviceSessionSendOnce || a2aDeliveryMethod(method)
+	// A write is checked and counted under conversationWrites; the lock is not held across the node call (#18578,
+	// conversation_inflight.go).
 	if conversationWrite(method) {
-		s.conversationWrites.RLock()
-		defer s.conversationWrites.RUnlock()
-	}
-	if method != DeviceSessionGet && method != "session.unwatch" {
+		leave, err := s.admitConversationWrite(params, func() error { return s.conversationParamsAvailable(ctx, device, params) })
+		if err != nil {
+			return beforeNodeWrite(method, err)
+		}
+		defer leave()
+	} else if method != DeviceSessionGet && method != "session.unwatch" {
 		if err := s.conversationParamsAvailable(ctx, device, params); err != nil {
 			return beforeNodeWrite(method, err)
 		}

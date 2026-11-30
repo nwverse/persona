@@ -130,9 +130,12 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 
 // TodoSupervisionGuard binds an asynchronous update or answer to its observed execution.
 type TodoSupervisionGuard struct {
-	Run         *TodoRun
-	AnswerAskID string
-	PriorAt     *time.Time
+	Run              *TodoRun
+	AnswerAskID      string
+	PriorAt          *time.Time
+	DirectionID      *string
+	DirectionIfEmpty bool
+	ExternalRun      *TodoExternalRunReview
 }
 
 func (e todoStateEdit) checkSupervision(prior *time.Time) error {
@@ -145,7 +148,7 @@ func (e todoStateEdit) checkSupervision(prior *time.Time) error {
 // PutTodoSupervision commits a ledger change and any execution transition it describes together.
 func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		_, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
+		current, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
 		if err != nil {
 			return err
 		}
@@ -166,7 +169,18 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 				answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
 			}
 		}
-		return edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r})
+		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
+			return err
+		}
+		if run := r.StateGuard.ExternalRun; run != nil {
+			if err := putTodoExternalRunReviewTx(ctx, tx, current, *run, r.UpdatedAt); err != nil {
+				return err
+			}
+		}
+		if r.StateGuard.DirectionID != nil {
+			_, err = tx.Exec(ctx, `UPDATE todos SET direction_id = $2, direction_stored = true WHERE id = $1 AND (NOT $3 OR direction_id = '')`, r.TodoID, *r.StateGuard.DirectionID, r.StateGuard.DirectionIfEmpty)
+		}
+		return err
 	})
 }
 

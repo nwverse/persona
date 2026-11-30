@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -126,7 +127,10 @@ type Todo struct {
 	Audience string `json:"audience,omitempty"`
 	// DirectionID: optional organizational direction membership, decoupled from runtime supervision.supervisor and
 	// origin; omitted when unset (#14660).
-	DirectionID string `json:"direction_id,omitempty"`
+	DirectionID     string `json:"direction_id,omitempty"`
+	directionStored bool
+	SplitFrom       string `json:"split_from,omitempty"`
+	MergedInto      string `json:"merged_into,omitempty"`
 	// ItemType: stored explicit 2-type classification ("personal" or "task"), or "" when unset (#15758).
 	// Emitted only on listedTodo when todos_v2=true so legacy/mobile wire payloads remain byte-identical when off.
 	ItemType string `json:"-"`
@@ -169,9 +173,12 @@ type Todo struct {
 	Lineage []LineageStep `json:"lineage,omitempty"`
 	// Images are metadata and private media URLs only. The storeless service keeps their bytes separately; a database
 	// reload reconstructs the same metadata without reading those bytes in the to-do list.
-	Images     []TodoImage `json:"images,omitempty"`
-	imageData  map[string][]byte
-	mergeTrain map[string]mergeTrainTiming
+	Images []TodoImage `json:"images,omitempty"`
+	// ExternalRun is the opt-in generic workflow-run binding (#16160); nil unless one is linked. It is additive to
+	// older clients, and no row without one changes shape.
+	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
+	imageData   map[string][]byte
+	mergeTrain  map[string]mergeTrainTiming
 }
 
 // todoStore is what the todos keep in the database (internal/db). A Store without it (the unit tests' memStore) keeps
@@ -209,6 +216,10 @@ type todoStore interface {
 	ListTodoThreads(ctx context.Context) (map[string]db.TodoThread, error)
 	SetTodoThread(ctx context.Context, todoID string, th db.TodoThread, at time.Time) error
 	ClearTodoThread(ctx context.Context, todoID string, at time.Time) (bool, error)
+	SetTodoExternalRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, at time.Time) (*db.TodoRow, error)
+	CompareAndSetTodoExternalRun(ctx context.Context, id string, run db.TodoExternalRunReview, at time.Time, wake *db.TodoExternalRunFollowUp) (*db.TodoRow, error)
+	GetTodo(ctx context.Context, id string) (*db.TodoRow, error)
+	ClearTodoExternalRun(ctx context.Context, id string, at time.Time) (*db.TodoRow, error)
 	ListTodoSources(ctx context.Context) (map[string]db.TodoSource, error)
 	SetTodoSource(ctx context.Context, todoID string, src db.TodoSource) error
 	StopTodoSourceReport(ctx context.Context, todoID string, at time.Time) (bool, error)
@@ -242,6 +253,8 @@ type todoBook struct {
 	writing             sync.Mutex
 	loaded              bool
 	todos               map[string]*Todo
+	childrenByTodo      todoMembership
+	closedByRelation    todoMembership
 	deletedRequestGates map[string]bool
 	activeBySession     map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
 	refusedResumes      map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
@@ -382,23 +395,24 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	for _, tr := range tlist {
 		images, imageData := todoImageMetadata(tr.ID, tr.Images)
 		tmap[tr.ID] = &Todo{
-			ID:         tr.ID,
-			Title:      tr.Title,
-			Notes:      tr.Notes,
-			DoneAt:     tr.DoneAt,
-			CreatedAt:  tr.CreatedAt,
-			UpdatedAt:  tr.UpdatedAt,
-			Origin:     tr.Origin,
-			PlanID:     tr.PlanID,
-			StartError: tr.StartError,
-			DoneBy:     tr.DoneBy,
-			DoneReason: tr.DoneReason,
-			ReopenedAt: tr.ReopenedAt,
-			Quiet:      tr.Quiet,
-			Spaces:     make([]TodoSpace, 0),
-			Agents:     make([]TodoAgent, 0),
-			Images:     images,
-			imageData:  imageData,
+			ID:          tr.ID,
+			Title:       tr.Title,
+			Notes:       tr.Notes,
+			DoneAt:      tr.DoneAt,
+			CreatedAt:   tr.CreatedAt,
+			UpdatedAt:   tr.UpdatedAt,
+			Origin:      tr.Origin,
+			PlanID:      tr.PlanID,
+			StartError:  tr.StartError,
+			DoneBy:      tr.DoneBy,
+			DoneReason:  tr.DoneReason,
+			ReopenedAt:  tr.ReopenedAt,
+			Quiet:       tr.Quiet,
+			Spaces:      make([]TodoSpace, 0),
+			Agents:      make([]TodoAgent, 0),
+			Images:      images,
+			imageData:   imageData,
+			ExternalRun: cloneExternalRun(tr.ExternalRun),
 		}
 		tmap[tr.ID].setPlan(tr)
 	}
@@ -479,6 +493,10 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	}
 
 	b.todos = tmap
+	b.childrenByTodo, b.closedByRelation = nil, nil
+	for _, todo := range tmap {
+		b.indexTodoLocked(todo, true)
+	}
 	b.activeBySession = active
 	b.spacesByKey = spaces
 	b.loaded = true
@@ -616,6 +634,7 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 			delete(s.todos.spacesByKey, sp.MachineID+"/"+sp.Space)
 		}
 		s.todoGone(cur)
+		s.todos.indexTodoLocked(cur, false)
 		delete(s.todos.todos, id)
 	}
 	s.todos.mu.Unlock()
@@ -709,6 +728,34 @@ func (s *Service) insertPiece(ctx context.Context, row db.TodoRow, bindings ...*
 		return Todo{}, err
 	}
 	row.PartOf, row.After = *e.PartOf, *e.After
+	var binding *repository.CreateBindings
+	if len(bindings) > 0 {
+		binding = bindings[0]
+	}
+	s.setCreatedDirection(ctx, &row)
+	if store, ok := s.store().(topology.Store); ok {
+		err := topology.TransactGraph(ctx, store, time.Now(), func(w topology.Write) error {
+			if _, err := w.Lock(ctx, append([]string{row.PartOf}, row.After...)); err != nil {
+				return err
+			}
+			if err := w.Create(ctx, row, binding); err != nil {
+				return err
+			}
+			return bindLegacyAfter(ctx, w, row.ID, row.After)
+		})
+		if err != nil {
+			return Todo{}, err
+		}
+		s.todos.mu.Lock()
+		out := s.addTodoRowLocked(row)
+		s.todos.mu.Unlock()
+		return out, nil
+	}
+	if edges, ok := s.store().(topology.Edges); ok {
+		if err := bindLegacyAfter(ctx, edges, row.ID, row.After); err != nil {
+			return Todo{}, err
+		}
+	}
 	return s.putNewTodo(ctx, row, bindings...)
 }
 
@@ -720,7 +767,7 @@ func (s *Service) putNewTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	if err := db.ValidateTodoItemType(row.ItemType); err != nil {
 		return Todo{}, err
 	}
-	row.DirectionID = strings.TrimSpace(row.DirectionID)
+	s.setCreatedDirection(ctx, &row)
 	if len(bindings) > 0 && bindings[0] != nil {
 		st, ok := s.store().(todoRepositoryStore)
 		if !ok {
@@ -745,9 +792,11 @@ func (s *Service) addTodoRowLocked(row db.TodoRow) Todo {
 	id := row.ID
 	images, imageData := todoImageMetadata(id, row.Images)
 	t := &Todo{ID: id, Title: row.Title, Notes: row.Notes, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Origin: row.Origin,
-		PlanID: row.PlanID, Quiet: row.Quiet, Spaces: []TodoSpace{}, Agents: []TodoAgent{}, Images: images, imageData: imageData}
+		PlanID: row.PlanID, Quiet: row.Quiet, Spaces: []TodoSpace{}, Agents: []TodoAgent{}, Images: images, imageData: imageData,
+		ExternalRun: cloneExternalRun(row.ExternalRun)}
 	t.setPlan(row)
 	s.todos.todos[id] = t
+	s.todos.indexTodoLocked(t, true)
 	return formatTodo(copyTodoLocked(t))
 }
 
@@ -813,6 +862,7 @@ func copyTodoLocked(t *Todo) Todo {
 		src := *t.Source
 		out.Source = &src
 	}
+	out.ExternalRun = cloneExternalRun(t.ExternalRun)
 	out.Responsible = cloneResponsible(t.Responsible)
 	return out
 }
@@ -1095,6 +1145,7 @@ func (s *Service) todoRoutes() {
 	s.todoAskRoutes()
 	s.todoTimelineRoutes()
 	s.todoCausalTraceRoutes()
+	s.todoExternalRunRoute()
 	// GET /api/v1/todos: list all todos (newest created_at first), agents sorted (active first, then released); a todo
 	// waiting for the owner carries its ask (todo_ask.go), an open one nobody works on why (tasks_orphan.go); each its
 	// view, and the list its counts (todo_view_routes.go); to an extension's token without the to-dos it is not shown,
@@ -1142,7 +1193,10 @@ func (s *Service) todoRoutes() {
 		}
 		var sharedBlockers []assistantwire.TodoSharedBlocker
 		var board *todoBoardProjection
+		var metadata assistantwire.TodoReadMetadata
+		var countRevision string
 		if !isExtension {
+			metadata = todoReadMetadataOf(cfg)
 			sharedBlockers = p.sharedBlockers()
 			prefs := todoRevisionPrefsOf(cfg)
 			var directions map[string]string
@@ -1156,6 +1210,11 @@ func (s *Service) todoRoutes() {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 					// client has to parse; it does not silently create a second, smaller set of board totals.
 					board = buildTodoBoardProjectionWithOptions(list, directions, prefs.FoldChildren, counts)
+					board.ProjectGroups = boardProjectGroups(list, p.repos, s.todoProjectTitles(ctx, p.facts))
+					board.PendingDecisions = s.pendingBoardDecisions(ctx, list)
+					if writes == s.trevision.writes.Load() {
+						countRevision = s.todoCountRevision(writes, cfg)
+					}
 				}
 			}
 			if !paged {
@@ -1172,6 +1231,8 @@ func (s *Service) todoRoutes() {
 			return
 		}
 		apierr.WriteJSON(w, todosList{
+			TodoReadMetadata: metadata,
+			CountRevision:    countRevision,
 			Todos:            list,
 			Counts:           counts,
 			SharedBlockers:   sharedBlockers,
@@ -1394,6 +1455,14 @@ func (s *Service) todoRoutes() {
 				}
 			}
 		}
+		var observation *todoWriteObservation
+		if !ext {
+			newParent := ""
+			if e.PartOf != nil {
+				newParent = *e.PartOf
+			}
+			observation = s.observeTodoWrite(ctx, id, newParent, e.Done != nil)
+		}
 		resTodo, err := s.editTodo(ctx, id, e)
 		if err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
@@ -1423,7 +1492,7 @@ func (s *Service) todoRoutes() {
 		if ext && !s.extensionTodoAllowed(ctx, w, id, &resTodo, nil) {
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": resTodo})
+		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, &resTodo))
 	})
 
 	// DELETE /api/v1/todos/{id}: delete todo
@@ -1441,7 +1510,9 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusNotFound, errors.New("todo not found"))
 			return
 		}
-		if err := s.deleteTodo(r.Context(), id); err != nil {
+		ctx := r.Context()
+		observation := s.observeTodoWrite(ctx, id, "", true)
+		if err := s.deleteTodo(ctx, id); err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
 				apierr.Write(w, http.StatusNotFound, err)
 			} else if errors.Is(err, errOutsideDecisionPending) || isInvestigationGuardError(err) {
@@ -1451,7 +1522,7 @@ func (s *Service) todoRoutes() {
 			}
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, nil))
 	})
 
 	// PUT /api/v1/todos/{id}/spaces/{mid}/{space...}: link whole space to todo
@@ -1822,6 +1893,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 		// A concern closes only by its report (concerns.go): no other writer's row closes it in memory either.
 		return Todo{}, nil, nil, false
 	}
+	s.todos.indexTodoLocked(t, false)
 	t.Title = row.Title
 	t.Notes = row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil
@@ -1843,11 +1915,13 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	t.DoneAt = row.DoneAt
 	t.StartError = row.StartError
 	t.DoneBy, t.DoneReason, t.ReopenedAt = row.DoneBy, row.DoneReason, row.ReopenedAt
+	t.ExternalRun = cloneExternalRun(row.ExternalRun)
 	t.resetReopenedUserCheck(row.UpdatedAt)
 	if reopened {
 		t.Check = nil // the work it judged is over (task_check.go)
 	}
 	t.setPlan(row)
+	s.todos.indexTodoLocked(t, true)
 	t.UpdatedAt = row.UpdatedAt
 	var doneKeys [][2]string
 	for _, a := range t.Agents {
@@ -2275,7 +2349,9 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	if t != nil {
 		before = copyTodoLocked(t)
 		closing = threadClosing(t.DoneAt == nil, reason, "")
+		s.todos.indexTodoLocked(t, false)
 		t.DoneAt, t.StartError, t.UpdatedAt = row.DoneAt, row.StartError, row.UpdatedAt
+		s.todos.indexTodoLocked(t, true)
 		for _, a := range t.Agents {
 			key := [2]string{a.MachineID, a.SessionID}
 			if s.todos.activeBySession[key] == id {

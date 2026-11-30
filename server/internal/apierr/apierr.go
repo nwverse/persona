@@ -111,6 +111,10 @@ func Body(status int, code string, err error) map[string]any {
 	switch code {
 	case "search_changed":
 		body["retryable"] = true
+	case proto.CodeStaleRoute:
+		body["retryable"], body["delivered"] = true, "none"
+	case proto.CodeDuplicateOp, proto.CodeStaleInteraction:
+		body["retryable"], body["delivered"] = false, "none"
 	case "conversation_deleted", "conversation_protected", "conversation_busy":
 		body["retryable"], body["delivered"] = false, "none"
 	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone":
@@ -556,12 +560,13 @@ func reasonArgs(data map[string]any) i18n.Args {
 	return args
 }
 
-// notFoundKeys word a node's not_found by why its session's history can't be read (data.reason, node/transcript_files.go
-// readErr, #11388). One without a known reason (an older node, a runtime's own answer, a missing file) keeps the plain
-// summary.
+// notFoundKeys word a node's or runtime's not_found by why its session can't be read (data.reason,
+// node/transcript_files.go readErr, #11388, #17176). One without a known reason (an older node, a runtime's own
+// answer, a missing file) keeps the plain summary.
 var notFoundKeys = map[string]string{
-	proto.NotFoundNoTranscript:   "apierr-apierr.session_no_transcript",
-	proto.NotFoundUnknownSession: "apierr-apierr.session_unknown",
+	proto.NotFoundNoTranscript:      "apierr-apierr.session_no_transcript",
+	proto.NotFoundUnknownSession:    "apierr-apierr.session_unknown",
+	proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
 }
 
 // bridgeReasonKeys word the refusals of the node's Orca chat bridge by their reason (node/orcabridge.go): Orca is not

@@ -1002,11 +1002,6 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	if terminal {
 		wakeErr = errors.Join(wakeErr, reconcileTerminalBlockers())
 	}
-	if v2 && terminal {
-		// A terminal observation can complete a prerequisite's bound delivery.
-		_, err := s.ReconcileTodoBlockers(ctx, t.ID)
-		wakeErr = errors.Join(wakeErr, err)
-	}
 	if strings.EqualFold(status.State, "merged") {
 		if !parkWoke && !needsUserMergeHandled {
 			wakeErr = errors.Join(wakeErr, s.maybeEmitUnparkedPRMerged(ctx, t.ID, status.URL, held, parkWoke, wasOpen, claim.PreStage))

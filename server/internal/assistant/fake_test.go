@@ -1571,6 +1571,7 @@ func newServiceOn(t testing.TB, f *fakeHub, st Store) *Service {
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
+	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
 	// These tests are about what a plan does once it exists; what task_plan requires of a brief is task_brief_test.go's,
@@ -1733,7 +1734,11 @@ func putTodo(s *Service, t Todo) {
 	if t.Spaces == nil {
 		t.Spaces = []TodoSpace{}
 	}
+	if previous := s.todos.todos[t.ID]; previous != nil {
+		s.todos.indexTodoLocked(previous, false)
+	}
 	s.todos.todos[t.ID] = &t
+	s.todos.indexTodoLocked(&t, true)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && t.DoneAt == nil {
 			s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = t.ID

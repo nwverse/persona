@@ -135,9 +135,10 @@ import (
 // Publishing validated model IDs instead of display names in Antigravity launcher announcements (#18503) adds 62 B (332,459 B -> 332,521 B).
 // Bounded cold-start waits, cancellable single-flight startup and capped Assistant idle retention add
 // 1,033 B of required runtime code on the current discovery/model-ID baseline (332,521 B -> 333,554 B).
+// Returning structured not_found / session_unreadable when Antigravity reload still fails before typing (#17176) adds 53 B (333,554 B -> 333,607 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 333_554
+	const budget = 333_607
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

@@ -27,12 +27,12 @@ var kitAPI = map[string][]string{
 	"internal/domainkit/outcome":        {"core-fail-family"},
 	"internal/domainkit/outcome.Of.Ok":  {"core-pointer-receiver"},
 	"internal/domainkit/outcome.Of.Err": {"core-pointer-receiver", "core-any"},
-	"internal/domainkit/outcome.Unpack": {"core-constructor"},
+	"internal/domainkit/outcome.Unpack": {"core-constructor", "core-accessor"},
 	"internal/domainkit/outcome.Fold":   {"core-interface-param", "core-constructor"},
 	"internal/domainkit/outcome.Widen":  {"core-constructor"},
 	"internal/domainkit/outcome.Then":   {"core-interface-param", "core-constructor"},
 	"internal/domainkit/outcome.Map":    {"core-interface-param", "core-constructor"},
-	"internal/domainkit/outcome.Must":   {"core-primitive-signature", "core-constructor"},
+	"internal/domainkit/outcome.Must":   {"core-primitive-signature", "core-constructor", "core-accessor"},
 	// opt: absence for a value of any type, so a presence flag beside it, made by Some and None and read through
 	// callbacks.
 	"internal/domainkit/opt.Some":         {"core-constructor"},
@@ -203,22 +203,8 @@ func (c *coreChecks) typeRules(t *typeDecl, shapes map[string]*typeDecl) {
 	if t.strct != nil {
 		c.structRules(t)
 		if exported(t.name) {
-			if name, ok := singleField(t.strct); ok {
-				want := lowerCamel(t.name)
-				alt := ""
-				if strings.HasSuffix(t.name, "ID") && len(t.name) > 2 {
-					alt = lowerCamel(strings.TrimSuffix(t.name, "ID")) // MachineID{machine}
-				}
-				if name != want && name != alt {
-					c.at(f, s.Name, "core-field-name", t.name+"'s field is "+name+", not "+want)
-				}
-			}
-			sh := shape(t.strct)
-			if other, ok := shapes[sh]; ok {
-				c.at(f, s.Name, "core-distinct-shape", other.name+" and "+t.name+" share "+sh)
-			} else {
-				shapes[sh] = t
-			}
+			c.exportedFieldName(t, t.strct)
+			c.recordShape(t, t.strct, shapes)
 			for _, suffix := range []string{"Service", "Manager", "Repository", "Store", "Port", "Client", "Gateway", "Handler"} {
 				if strings.HasSuffix(t.name, suffix) {
 					c.at(f, s.Name, "core-service-name", t.name+" is a service object")
@@ -618,62 +604,30 @@ func (c *coreChecks) accessorOK(fd *funcDecl) bool {
 	return false
 }
 
-// fieldReturn is core-accessor on an exported function or method whose whole body returns state as it is: a field of
-// a parameter or of the receiver (`return n.title`), whatever the function is named. ID and Wire are the exceptions;
-// a constructor or a domain service that only hands a field out is a getter all the same.
+// fieldReturn is core-accessor on an exported function or method whose body hands state out as it is: a field of a
+// parameter or of the receiver, whether returned directly (`return n.title`), through a local variable or named return,
+// across every branch of an if/switch, through a type conversion or Clone, or through a same-package forwarding helper.
+// ID and Wire are the exceptions; a constructor or a domain service that only hands a field out is a getter all the same.
 func (c *coreChecks) fieldReturn(fd *funcDecl) {
 	decl := fd.decl
 	if n := decl.Name.Name; n == "ID" || n == "Wire" {
-		return
-	}
-	results := soleReturn(decl)
-	if len(results) == 0 {
 		return
 	}
 	inputs := map[string]bool{}
 	if r := receiverIdent(decl); r != "" {
 		inputs[r] = true
 	}
-	for _, fl := range decl.Type.Params.List {
-		for _, n := range fl.Names {
-			inputs[n.Name] = true
+	if decl.Type.Params != nil {
+		for _, fl := range decl.Type.Params.List {
+			for _, n := range fl.Names {
+				inputs[n.Name] = true
+			}
 		}
 	}
-	for _, r := range results {
-		if !fieldOf(r, inputs) {
-			return
-		}
-	}
-	c.at(fd.file, decl.Name, "core-accessor", fd.name()+"() hands state out, returning "+exprString(results[0]))
-}
-
-// soleReturn gives the returned expressions when the body consists of one return.
-func soleReturn(decl *ast.FuncDecl) []ast.Expr {
-	if decl.Body != nil && len(decl.Body.List) == 1 {
-		if ret, ok := decl.Body.List[0].(*ast.ReturnStmt); ok {
-			return ret.Results
-		}
-	}
-	return nil
-}
-
-// fieldOf says whether e is a field reached from one of inputs (n.title, b.noteBuilder.title), parentheses and
-// dereferences aside.
-func fieldOf(e ast.Expr, inputs map[string]bool) bool {
-	sel := false
-	for {
-		switch x := e.(type) {
-		case *ast.ParenExpr:
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		case *ast.SelectorExpr:
-			e, sel = x.X, true
-		case *ast.Ident:
-			return sel && inputs[x.Name]
-		default:
-			return false
-		}
+	if rep := bodyFieldReturn(decl.Body, namedResultIdents(decl), true, func(e ast.Expr, env map[string]ast.Expr) ast.Expr {
+		return c.fieldExprCore(fd.file, e, inputs, env, 0)
+	}); rep != nil {
+		c.at(fd.file, decl.Name, "core-accessor", fd.name()+"() hands state out, returning "+exprString(rep))
 	}
 }
 
@@ -1498,7 +1452,34 @@ func (c *coreChecks) mapField(fd *funcDecl, name string) bool {
 	return false
 }
 
-// seamRules checks a seam's exported fields, variables, ports and direct field getters.
+// exportedFieldName enforces core-field-name on an exported one-field struct (or defined type over one).
+func (c *coreChecks) exportedFieldName(t *typeDecl, st *ast.StructType) {
+	if name, ok := singleField(st); ok {
+		want := lowerCamel(t.name)
+		alt := ""
+		if strings.HasSuffix(t.name, "ID") && len(t.name) > 2 {
+			alt = lowerCamel(strings.TrimSuffix(t.name, "ID")) // MachineID{machine}
+		}
+		if name != want && name != alt {
+			c.at(t.file, t.spec.Name, "core-field-name", t.name+"'s field is "+name+", not "+want)
+		}
+	}
+}
+
+// recordShape enforces core-distinct-shape on exported structs so sibling types cannot convert into each other across
+// packages. Build variants declaring the same type name are not distinct types.
+func (c *coreChecks) recordShape(t *typeDecl, st *ast.StructType, shapes map[string]*typeDecl) {
+	sh := shape(st)
+	if other, ok := shapes[sh]; ok {
+		if other.name != t.name {
+			c.at(t.file, t.spec.Name, "core-distinct-shape", other.name+" and "+t.name+" share "+sh)
+		}
+	} else {
+		shapes[sh] = t
+	}
+}
+
+// seamRules checks a seam's exported fields, variables, ports, exported struct shapes and direct field getters.
 func (c *coreChecks) seamRules() {
 	d := c.p.decls
 	types := seamTypes{}
@@ -1526,6 +1507,21 @@ func (c *coreChecks) seamRules() {
 			}
 		}
 	}
+	shapes := map[string]*typeDecl{}
+	for _, t := range d.order {
+		if !exported(t.name) || t.spec.Assign.IsValid() {
+			continue
+		}
+		st := t.strct
+		if st == nil {
+			st = types.resolveStruct(t.spec.Type, t.file, []string{t.name})
+		}
+		if st == nil {
+			continue
+		}
+		c.exportedFieldName(t, st)
+		c.recordShape(t, st, shapes)
+	}
 	check := func(fd *funcDecl) {
 		if !exported(fd.decl.Name.Name) {
 			return
@@ -1552,31 +1548,17 @@ func (c *coreChecks) seamRules() {
 	}
 }
 
-// seamGetter reports a direct return of a declared receiver field. A selector can also name a method.
+// seamGetter reports an exported seam method whose body hands out a declared receiver field (directly, via a local
+// variable, named return, branches, conversion/Clone, or an unexported helper method on the same receiver).
 func (c *coreChecks) seamGetter(types seamTypes, fd *funcDecl) {
 	recv := receiverIdent(fd.decl)
-	for _, result := range soleReturn(fd.decl) {
-		sel, ok := ast.Unparen(result).(*ast.SelectorExpr)
-		if !ok {
-			continue
-		}
-		root := ast.Unparen(sel.X)
-		switch ptr := root.(type) {
-		case *ast.StarExpr:
-			root = ast.Unparen(ptr.X)
-		case *ast.UnaryExpr:
-			if ptr.Op == token.AND {
-				root = ast.Unparen(ptr.X)
-			}
-		}
-		id, ok := root.(*ast.Ident)
-		if !ok || id.Name != recv {
-			continue
-		}
-		if types.hasField(fd.recv, fd.file, sel.Sel.Name, false, nil) {
-			c.at(fd.file, fd.decl.Name, "core-accessor", fd.name()+"() hands state out, returning "+exprString(result))
-			return
-		}
+	if recv == "" {
+		return
+	}
+	if rep := bodyFieldReturn(fd.decl.Body, namedResultIdents(fd.decl), false, func(e ast.Expr, env map[string]ast.Expr) ast.Expr {
+		return c.fieldExprSeam(types, fd, recv, e, env, 0)
+	}); rep != nil {
+		c.at(fd.file, fd.decl.Name, "core-accessor", fd.name()+"() hands state out, returning "+exprString(rep))
 	}
 }
 
@@ -1620,6 +1602,41 @@ func (types seamTypes) hasField(name string, file *File, field string, public bo
 		}
 	}
 	return true
+}
+
+// resolveStruct follows a local non-generic type name through local defined types and aliases to an underlying struct
+// declaration without unwrapping pointers or generic instantiations. When build variants declare the same name, a
+// declaration in file wins.
+func (types seamTypes) resolveStruct(e ast.Expr, file *File, path []string) *ast.StructType {
+	x := ast.Unparen(e)
+	if st, ok := x.(*ast.StructType); ok {
+		return st
+	}
+	id, ok := x.(*ast.Ident)
+	if !ok || contains(path, id.Name) {
+		return nil
+	}
+	name := id.Name
+	candidates := types[name]
+	if len(candidates) == 0 {
+		return nil
+	}
+	for _, t := range candidates {
+		if t.file == file {
+			candidates = []*typeDecl{t}
+			break
+		}
+	}
+	nextPath := append(path, name)
+	for _, t := range candidates {
+		if t.strct != nil {
+			return t.strct
+		}
+		if st := types.resolveStruct(t.spec.Type, t.file, nextPath); st != nil {
+			return st
+		}
+	}
+	return nil
 }
 
 // seamPortType checks the type a seam exports, leaving type parameter constraints outside the check.

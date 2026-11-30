@@ -119,18 +119,17 @@ internal fun RunningModeToggleBar(
 @Composable
 internal fun OverviewSummaryStrip(
     activeCount: Int,
-    externalCount: Int,
+    queuedCount: Int = 0,
+    externalCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
-    val text = when {
-        activeCount > 0 && externalCount > 0 ->
-            stringResource(R.string.chat_tray_overview_summary_both, activeCount, externalCount)
-        activeCount > 0 ->
-            stringResource(R.string.chat_tray_overview_summary_active, activeCount)
-        externalCount > 0 ->
-            stringResource(R.string.chat_tray_overview_summary_external, externalCount)
-        else -> return
+    val parts = buildList {
+        if (activeCount > 0) add(stringResource(R.string.chat_tray_overview_summary_active, activeCount))
+        if (queuedCount > 0) add(stringResource(R.string.chat_tray_overview_summary_queued, queuedCount))
+        if (externalCount > 0) add(stringResource(R.string.chat_tray_overview_summary_external, externalCount))
     }
+    if (parts.isEmpty()) return
+    val text = parts.joinToString(" · ")
     Text(
         text = text,
         modifier = modifier
@@ -173,7 +172,7 @@ internal fun OverviewItemCard(
             Box(Modifier.size(Tokens.Size.iconXS), contentAlignment = Alignment.Center) {
                 when {
                     item.active -> JSpinner(Modifier.testTag("assistant-overview-spinner-${item.id}"))
-                    item.passiveExternal -> JIcon(
+                    item.queued || item.passiveExternal -> JIcon(
                         PersonaIcons.backgroundWaiting,
                         decorative = true,
                         size = Tokens.Size.markS,
@@ -200,15 +199,20 @@ internal fun OverviewItemCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = stringResource(R.string.chat_tray_overview_progress, item.doneCount, item.totalCount),
+                        text = if (item.queued && item.totalCount <= 1) {
+                            stringResource(R.string.chat_tray_queued)
+                        } else {
+                            stringResource(R.string.chat_tray_overview_progress, item.doneCount, item.totalCount)
+                        },
                         style = PersonaTheme.type.micro,
                         color = palette.ink3,
                         maxLines = 1,
                     )
                 }
-                if (!summaryText.isNullOrBlank()) {
+                val displaySummary = summaryText ?: if (item.queued && item.totalCount > 1) stringResource(R.string.chat_tray_queued) else null
+                if (!displaySummary.isNullOrBlank()) {
                     Text(
-                        text = summaryText,
+                        text = displaySummary,
                         style = PersonaTheme.type.caption,
                         color = palette.ink2,
                         maxLines = 1,
@@ -278,7 +282,7 @@ private fun OverviewStepRow(
                 step.done -> JIcon(PersonaIcons.done, decorative = true, size = Tokens.Size.markS, tint = palette.positive)
                 step.activity != null || (step.status == TriageStatus.Working && !step.waiting) ->
                     JSpinner(Modifier.testTag("assistant-overview-step-spinner-${step.todo.id}"))
-                step.waiting || step.restStatus != null ->
+                step.queued || step.waiting || step.restStatus != null ->
                     JIcon(PersonaIcons.backgroundWaiting, decorative = true, size = Tokens.Size.markS, tint = palette.ink3)
                 else -> AssistantTrayMark(AssistantTrayTone.Progress)
             }
@@ -380,6 +384,14 @@ private fun formatOverviewStepStatus(step: OverviewStep): String = when {
     step.activity != null -> trayBackgroundLine(step.activity) ?: stringResource(R.string.chat_tray_working)
     step.supervisorHandling -> stringResource(R.string.chat_tray_supervisor_handling)
     step.supervisorReview -> stringResource(R.string.chat_tray_supervisor_review)
+    step.queued -> if (step.waitingOnTitles.isNotEmpty()) {
+        stringResource(
+            R.string.chat_tray_queued_after,
+            step.waitingOnTitles.take(2).joinToString(stringResource(R.string.chat_tasks_list_separator)),
+        )
+    } else {
+        stringResource(R.string.chat_tray_queued)
+    }
     step.waiting -> stringResource(R.string.chat_tray_waiting)
     step.status == TriageStatus.Working -> stringResource(R.string.chat_tray_working)
     step.restStatus != null -> step.restStatus?.let { formatPrRestStatus(it) }.orEmpty()
@@ -424,6 +436,7 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.runningOverviewItems
         item(key = "overview:summary") {
             OverviewSummaryStrip(
                 activeCount = overview.activeCount,
+                queuedCount = overview.queuedCount,
                 externalCount = overview.externalCount,
             )
         }
@@ -491,6 +504,26 @@ internal fun androidx.compose.foundation.lazy.LazyListScope.runningOverviewItems
                     }
                 }
             }
+        }
+    }
+    if (overview.queuedItems.isNotEmpty()) {
+        item(key = "overview:queued-header") {
+            JSectionHeader(
+                title = stringResource(R.string.chat_tray_overview_queued_group, overview.queuedItems.size),
+                modifier = Modifier.testTag("assistant-overview-queued-header"),
+            )
+        }
+        items(
+            items = overview.queuedItems,
+            key = { "overview:queued:${it.id}" },
+        ) { item ->
+            OverviewItemCard(
+                item = item,
+                expanded = item.id in uiState.expandedIds,
+                onToggle = { uiState.toggleItem(item.id) },
+                onOpenTask = { openTask(host, it) },
+                onOpenAgent = { host.onOpen(it) },
+            )
         }
     }
     if (overview.externalItems.isNotEmpty()) {

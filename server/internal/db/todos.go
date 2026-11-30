@@ -11,12 +11,16 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 var (
 	ErrTodoNotFound      = errors.New("todo not found")
 	ErrTodoCompleted     = errors.New("todo is already completed")
 	ErrTodoImageNotFound = errors.New("todo image not found")
+	// ErrTodoExternalRunLinked means the same source + run_id is already bound to another to-do.
+	ErrTodoExternalRunLinked = errors.New("external run is linked to another todo")
 )
 
 // TodoImage is one picture attached to a to-do. Data is present when it is being created or explicitly read as
@@ -93,12 +97,17 @@ type TodoRow struct {
 	Audience string `json:"audience,omitempty"`
 	// DirectionID is the optional organizational direction this to-do belongs to (#14660), decoupled from runtime
 	// supervision (supervision.supervisor) and origin. Empty for ungrouped/legacy to-dos.
-	DirectionID string `json:"direction_id,omitempty"`
+	DirectionID     string `json:"direction_id,omitempty"`
+	DirectionStored bool   `json:"-"`
+	SplitFrom       string `json:"split_from,omitempty"`
+	MergedInto      string `json:"merged_into,omitempty"`
 	// ItemType is the optional explicit 2-type classification ("personal" or "task"), or "" (SQL NULL) when unset (#15758).
 	ItemType string `json:"item_type,omitempty"`
 	// Images are the to-do's pictures, in the order the client supplied them. CreateTodo stores Data atomically with
 	// the row; ListTodos reconstructs only their metadata.
 	Images []TodoImage `json:"images,omitempty"`
+	// ExternalRun is the opt-in generic workflow-run binding (#16160); nil unless one is linked.
+	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
 }
 
 // TodoResponsible is an external responsible party for a to-do (#12712, docs/assistant/todos.md): either a
@@ -223,13 +232,14 @@ type TodoAgentRow struct {
 }
 
 const todoColumns = `id, title, notes, done_at, created_at, updated_at, origin, plan_id, start_error, done_by, done_reason, reopened_at, quiet,
-	due_at, due_date, remind_at, reminded_at, priority, project, kind, seen_at, auto_seen_undone, inbox_item, part_of, after_ids, restored_at, someday_until, require_accepted_after, responsible, audience, direction_id, COALESCE(item_type, '')`
+	due_at, due_date, remind_at, reminded_at, priority, project, kind, seen_at, auto_seen_undone, inbox_item, part_of, after_ids, restored_at, someday_until, require_accepted_after, responsible, audience, direction_id, direction_stored, COALESCE(item_type, ''), split_from, merged_into, external_run`
 
 // todoDest is where a row of todoColumns is scanned to.
 func todoDest(r *TodoRow) []any {
-	return []any{&r.ID, &r.Title, &r.Notes, &r.DoneAt, &r.CreatedAt, &r.UpdatedAt, &r.Origin, &r.PlanID, &r.StartError, &r.DoneBy,
+	dest := []any{&r.ID, &r.Title, &r.Notes, &r.DoneAt, &r.CreatedAt, &r.UpdatedAt, &r.Origin, &r.PlanID, &r.StartError, &r.DoneBy,
 		&r.DoneReason, &r.ReopenedAt, &r.Quiet, &r.DueAt, &r.DueDate, &r.RemindAt, &r.RemindedAt, &r.Priority, &r.Project, &r.Kind,
-		&r.SeenAt, &r.AutoSeenUndone, &r.InboxItem, &r.PartOf, &r.After, &r.RestoredAt, &r.SomedayUntil, &r.RequireAcceptedAfter, &r.Responsible, &r.Audience, &r.DirectionID, &r.ItemType}
+		&r.SeenAt, &r.AutoSeenUndone, &r.InboxItem, &r.PartOf, &r.After, &r.RestoredAt, &r.SomedayUntil, &r.RequireAcceptedAfter, &r.Responsible, &r.Audience, &r.DirectionID, &r.DirectionStored, &r.ItemType, &r.SplitFrom, &r.MergedInto}
+	return append(dest, &r.ExternalRun)
 }
 
 // ListTodos returns all todos ordered by created_at DESC, with image metadata but without image bytes.
@@ -393,11 +403,15 @@ func createTodo(ctx context.Context, executor interface {
 	if err != nil {
 		return err
 	}
+	externalRun, err := externalRunParam(t.ExternalRun)
+	if err != nil {
+		return err
+	}
 	_, err = executor.Exec(ctx, `INSERT INTO todos (id, title, notes, done_at, created_at, updated_at, origin, plan_id, start_error, done_by,
-		done_reason, reopened_at, quiet, due_at, due_date, remind_at, reminded_at, priority, project, kind, inbox_item, part_of, after_ids, require_accepted_after, responsible, audience, direction_id, item_type)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
+		done_reason, reopened_at, quiet, due_at, due_date, remind_at, reminded_at, priority, project, kind, inbox_item, part_of, after_ids, require_accepted_after, responsible, audience, direction_id, item_type, split_from, external_run, direction_stored)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, true)`,
 		t.ID, t.Title, t.Notes, t.DoneAt, t.CreatedAt, t.UpdatedAt, t.Origin, t.PlanID, t.StartError, t.DoneBy, t.DoneReason, t.ReopenedAt, t.Quiet,
-		t.DueAt, t.DueDate, t.RemindAt, t.RemindedAt, t.Priority, t.Project, t.Kind, t.InboxItem, t.PartOf, nonNilIDs(t.After), t.RequireAcceptedAfter, resp, t.Audience, strings.TrimSpace(t.DirectionID), nullableItemType(t.ItemType))
+		t.DueAt, t.DueDate, t.RemindAt, t.RemindedAt, t.Priority, t.Project, t.Kind, t.InboxItem, t.PartOf, nonNilIDs(t.After), t.RequireAcceptedAfter, resp, t.Audience, strings.TrimSpace(t.DirectionID), nullableItemType(t.ItemType), t.SplitFrom, externalRun)
 	if err != nil {
 		return err
 	}
@@ -517,7 +531,7 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 		cur.Audience = *e.Audience
 	}
 	if e.DirectionID != nil {
-		cur.DirectionID = strings.TrimSpace(*e.DirectionID)
+		cur.DirectionID, cur.DirectionStored = strings.TrimSpace(*e.DirectionID), true
 	}
 	if e.ItemType != nil {
 		cur.ItemType = strings.TrimSpace(*e.ItemType)
@@ -585,11 +599,11 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	_, err = tx.Exec(ctx, `UPDATE todos SET title = $2, notes = $3, updated_at = $4,
 		due_at = $5, due_date = $6, remind_at = $7, reminded_at = $8,
 		priority = $9, project = $10, origin = $11, part_of = $12, after_ids = $13, inbox_item = $14,
-		require_accepted_after = $15, responsible = $16, audience = $17, direction_id = $18, item_type = $19
+		require_accepted_after = $15, responsible = $16, audience = $17, direction_id = $18, item_type = $19, direction_stored = direction_stored OR $20
 		WHERE id = $1`,
 		cur.ID, cur.Title, cur.Notes, cur.UpdatedAt, cur.DueAt, cur.DueDate, cur.RemindAt, cur.RemindedAt,
 		cur.Priority, cur.Project, cur.Origin, cur.PartOf, nonNilIDs(cur.After), cur.InboxItem,
-		cur.RequireAcceptedAfter, resp, cur.Audience, cur.DirectionID, nullableItemType(cur.ItemType))
+		cur.RequireAcceptedAfter, resp, cur.Audience, cur.DirectionID, nullableItemType(cur.ItemType), e.DirectionID != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -874,6 +888,30 @@ func writeTodoCompletion(ctx context.Context, tx pgx.Tx, cur *TodoRow, edit todo
 	cur.projectCompletion(&at, by, reason, "")
 	cur.UpdatedAt = at
 	return edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur), Supervision: ledger})
+}
+
+// ProjectMerged records the legacy representation of a merged source.
+func (r *TodoRow) ProjectMerged(target string, at time.Time) {
+	r.projectCompletion(&at, DoneByCancelled, "merged into "+target, "")
+	r.UpdatedAt, r.MergedInto = at, target
+}
+
+// CloseMergedTodoTx records a merged source through the lifecycle machine.
+// The legacy projection files it under closed/cancelled without fabricating a review.
+func CloseMergedTodoTx(ctx context.Context, tx pgx.Tx, source, target string, at time.Time, machine TodoStateMachine) (*TodoRow, error) {
+	row, edit, err := lockTodoStateEdit(ctx, tx, source, machine)
+	if err != nil {
+		return nil, err
+	}
+	if edit.completed() {
+		return nil, ErrTodoCompleted
+	}
+	row.ProjectMerged(target, at)
+	if err := edit.write(ctx, tx, TodoStateRecord{Lifecycle: "closed", CloseReason: "merged_into"}, "", TodoStateProjection{Todo: legacyTodo(row)}); err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE todos SET merged_into = $2 WHERE id = $1`, source, target)
+	return row, err
 }
 
 // DeleteTodo deletes a todo by id. Cascading deletes remove its todo_agents.
