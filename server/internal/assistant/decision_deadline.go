@@ -409,8 +409,10 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 	a := b.list[i]
 	b.mu.Unlock()
 	s.snapshotStale()
-	// its list ask changes: a default being sent takes it off; a reminder keeps it, now listed past its deadline (#18758)
-	s.askChanged(ctx)
+	if a.Reversible {
+		// a default being sent takes its ask off the list (#18758); a reminder leaves the listed ask as it was
+		s.askChanged(ctx)
+	}
 	t, _ := s.todoNow(id)
 	l, loc := s.lang(ctx), s.location(ctx)
 	if !a.Reversible {
