@@ -168,6 +168,37 @@ struct CalendarTodoLine<Content: View>: View {
     }
 }
 
+/// Where a new to-do would be made under a held finger (#18857, the system Calendar's long press): a line as a to-do's,
+/// "New To-Do" in the accent, ringed as a dragged to-do's landing; its time is in the hours' column.
+struct CalendarNewLine: View {
+    var narrow = false
+
+    var body: some View {
+        HStack(spacing: Theme.Space.xs) {
+            if !narrow {
+                ThemedIcon(Theme.Icon.unchecked)
+                    .font(Theme.Font.body)
+            }
+            Text("New To-Do")
+                .font(narrow ? Theme.Font.labelStrong : Theme.Font.captionStrong)
+                .lineLimit(1)
+        }
+        .foregroundStyle(Theme.accent)
+        .padding(.leading, narrow ? Theme.Space.xs : Theme.Space.s)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .calendarLanding()
+    }
+}
+
+/// A pinch of the axis under way (#18857): the hour's height now, the zoom it started from, and the moment that was
+/// between the fingers, `y` below the top of the part in sight.
+struct CalendarPinch: Equatable {
+    var hour: CGFloat
+    var zoom: Double
+    var minutes: Double
+    var y: CGFloat
+}
+
 /// What a folded row opens (#18857): each to-do that shares it on its own line, with its time, ticked or opened here.
 struct CalendarStackList: View {
     var entries: [CalendarEntry]
@@ -390,8 +421,8 @@ struct CalendarDateLine: View {
 }
 
 /// A day or a week on a time axis: the all-day row on top, then the hours, each to-do a line at its due time, those
-/// whose lines would overlap folded into one (#18857); a red line at the moment, its time in a red capsule. Tapping
-/// the empty axis offers a new to-do due there.
+/// whose lines would overlap folded into one (#18857); a red line at the moment, its time in a red capsule. A finger
+/// held on the empty axis places a new to-do, due where it is let go; two fingers pinch the hours taller or shorter.
 struct TodoCalendarTimeline: View {
     var days: [Date]
     var entries: [CalendarEntry]
@@ -413,12 +444,23 @@ struct TodoCalendarTimeline: View {
     /// Calendar's days do. Nil until the first page has scrolled; without it each axis is on its own.
     var axisY: Binding<CGFloat?>? = nil
     var leads = true
+    /// The pages around hold still (true) while a new to-do is placed or the axis pinched, and may turn again (false).
+    var holdPage: (Bool) -> Void = { _ in }
 
     @Environment(\.displayScale) private var displayScale
     private let calendar = TodoCalendar.userCalendar
-    private let hour = Theme.CalendarGrid.hour
+    /// An hour's height (#18857): taller with the text, so a to-do's line keeps a whole line of it, times the zoom the
+    /// axis was last pinched to on this device; while a pinch is on, the fingers'.
+    @ScaledMetric(relativeTo: .footnote) private var textHour = Theme.CalendarGrid.hour
+    @ScaledMetric(relativeTo: .footnote) private var leastHour = Theme.CalendarGrid.hourLeast
+    @StoredValue("todos.calendar.hourZoom") private var zoom = 1.0
+    @State private var pinch: CalendarPinch?
+    @GestureState private var pinching = false
+    private var hour: CGFloat { pinch?.hour ?? zoomed(zoom) }
     /// A to-do being dragged, and the parts' frames and the axis's scroll that say where it would land.
     @State private var dragging: CalendarDragging?
+    /// A new to-do being placed by a held finger (#18857, the system Calendar's long press): where the finger is.
+    @State private var making: CGPoint?
     @State private var width: CGFloat = 0
     @State private var allDayFrame = CGRect.zero
     @State private var axisFrame = CGRect.zero
@@ -454,9 +496,12 @@ struct TodoCalendarTimeline: View {
                     }
                 }
                 .scrollIndicators(.hidden)
-                // a carried to-do moves, not the axis under it (near its edges it scrolls by itself)
-                .scrollDisabled(dragging != nil)
+                // a carried to-do or a new one's place moves, not the axis under it (near its edges it scrolls by
+                // itself); a pinch zooms it about the fingers
+                .scrollDisabled(dragging != nil || making != nil || pinch != nil)
                 .scrollPosition($scroll)
+                .simultaneousGesture(pinchGesture)
+                .onChange(of: pinching) { _, on in if !on { endPinch() } }
                 .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in
                     scrolled = y
                     // once this axis has opened where it should: its first offset (the top) would move the others
@@ -493,9 +538,90 @@ struct TodoCalendarTimeline: View {
             allDayOpen = false
             stackShown = nil
         }
-        // a tick at each new quarter hour or day it would land on
+        // a tick at each new quarter hour or day it would land on, or a new one would be made
         .onChange(of: landing) { old, new in if old != nil, new != nil { Haptics.selection() } }
+        .onChange(of: made) { old, new in if old != nil, new != nil { Haptics.selection() } }
         .task(id: autoscroll) { await scrollWhileHeld(autoscroll) }
+        // gone mid-gesture (a page turned by VoiceOver): the pages are free again
+        .onDisappear { if making != nil || pinch != nil { holdPage(false) } }
+    }
+
+    // MARK: Zooming the axis (#18857)
+
+    private func zoomed(_ zoom: Double) -> CGFloat {
+        CGFloat(TodoCalendar.zoomedHour(Double(textHour), zoom: zoom, least: Double(leastHour), most: Double(Theme.CalendarGrid.hourMost)))
+    }
+
+    /// Two fingers pinch the hours apart or together about the moment between them, which stays under them.
+    private var pinchGesture: some Gesture {
+        MagnifyGesture()
+            .updating($pinching) { _, on, _ in on = true }
+            .onChanged { value in
+                if pinch == nil {
+                    let y = value.startLocation.y
+                    pinch = CalendarPinch(hour: hour, zoom: Double(hour / textHour), minutes: Double((scrolled + y) / hour) * 60, y: y)
+                    holdPage(true)
+                }
+                guard var p = pinch else { return }
+                p.hour = zoomed(p.zoom * Double(value.magnification))
+                pinch = p
+                let tail = TodoCalendar.axisTail(hour: Double(p.hour), rowMinutes: rowMinutes, margin: Double(Theme.Space.l))
+                scroll.scrollTo(y: CGFloat(TodoCalendar.pinchedScroll(minutes: p.minutes, y: Double(p.y), hour: Double(p.hour),
+                                                                      visible: Double(axisFrame.height) - tail)))
+            }
+    }
+
+    /// The pinch ended or was cancelled: its zoom kept on this device.
+    private func endPinch() {
+        guard let p = pinch else { return }
+        zoom = Double(p.hour / textHour)
+        pinch = nil
+        holdPage(false)
+    }
+
+    // MARK: A new to-do (#18857)
+
+    /// Where the new to-do under a held finger would be: its time snapped down to `snapMinutes` on the axis, all day
+    /// over the All Day row.
+    private var made: TodoCalendarSlot? {
+        guard let p = making, !days.isEmpty, let spot = dropMap.spot(p, grab: 0) else { return nil }
+        switch spot {
+        case .allDay(let i):
+            return TodoCalendarSlot(day: days[i], time: nil)
+        case .axis(let i, let minutes):
+            return TodoCalendarSlot(day: days[i], time: TodoCalendar.slot(day: days[i], minutes: minutes,
+                                                                          snap: Theme.CalendarGrid.snapMinutes, calendar: calendar))
+        }
+    }
+
+    /// A finger held still where no to-do is: a new to-do's line follows it, and where it is let go one is made due
+    /// there (`add`). A tap there does nothing (the system Calendar's way; "+" is a tap away). `refuses`: where it
+    /// means nothing, in the view's coordinates.
+    @ViewBuilder private func makesNew(_ content: some View, refuses: ((CGPoint) -> Bool)? = nil) -> some View {
+        #if os(iOS)
+        content.gesture(CalendarHold(
+            space: Self.space, forNew: true, refuses: refuses,
+            began: { p, _ in
+                making = p
+                holdPage(true)
+                Haptics.tap()
+                #if DEBUG
+                CalendarDragTrace.shared.note("make began \(CalendarDragTrace.point(p))") // i18n-ignore: DEBUG trace
+                #endif
+            },
+            moved: { making = $0 },
+            ended: { letGo in
+                let slot = letGo ? made : nil
+                #if DEBUG
+                CalendarDragTrace.shared.note("make \(letGo ? "let go" : "cancelled") \(slot.map { "\($0.time ?? $0.day)" } ?? "none")") // i18n-ignore: DEBUG trace
+                #endif
+                making = nil
+                holdPage(false)
+                if let slot { add(slot) }
+            }))
+        #else
+        content
+        #endif
     }
 
     // MARK: Moving a to-do (#2045)
@@ -521,14 +647,15 @@ struct TodoCalendarTimeline: View {
     }
 
     private var autoscroll: Int {
-        dragging.map { dropMap.autoscroll($0.point, edge: Theme.Size.tapTarget) } ?? 0
+        (dragging?.point ?? making).map { dropMap.autoscroll($0, edge: Theme.Size.tapTarget) } ?? 0
     }
 
-    /// Scrolls the axis a step each frame while the dragged to-do is held near its edge `way` (-1 up, 1 down).
+    /// Scrolls the axis a step each frame while the dragged to-do or a new one's place is held near its edge `way` (-1
+    /// up, 1 down).
     private func scrollWhileHeld(_ way: Int) async {
         guard way != 0 else { return }
         while !Task.isCancelled {
-            let bottom = max(0, hour * 24 - axisFrame.height)
+            let bottom = max(0, axisHeight - axisFrame.height)
             let y = min(max(scrolled + CGFloat(way) * Theme.CalendarGrid.autoscrollStep, 0), bottom)
             if y != scrolled { scroll.scrollTo(y: y) }
             try? await Task.sleep(for: .milliseconds(16))
@@ -637,30 +764,34 @@ struct TodoCalendarTimeline: View {
             ForEach(Array(days.enumerated()), id: \.offset) { _, day in
                 let all = TodoCalendar.on(day, entries, calendar: calendar).filter(\.allDay)
                 let ghost = landed.flatMap { $0.allDay && calendar.isDate($0.start, inSameDayAs: day) ? $0 : nil }
-                Group {
+                let new = made.map { $0.time == nil && calendar.isDate($0.day, inSameDayAs: day) } ?? false
+                makesNew(Group {
                     if days.count == 1 {
-                        allDayGrid(all, ghost: ghost)
+                        allDayGrid(all, ghost: ghost, new: new)
                     } else {
-                        allDayColumn(all, ghost: ghost)
+                        allDayColumn(all, ghost: ghost, new: new)
                     }
                 }
                 .padding(.horizontal, Theme.Space.xxs)
                 .padding(.vertical, Theme.Space.xs)
                 .frame(maxWidth: .infinity, minHeight: Theme.Size.iconS, alignment: .topLeading)
-                .background(ghost != nil ? Theme.accent.opacity(Theme.CalendarGrid.tint) : .clear)
-                .contentShape(.rect)
-                .onTapGesture { add(TodoCalendarSlot(day: day, time: nil)) }
+                .background(ghost != nil || new ? Theme.accent.opacity(Theme.CalendarGrid.tint) : .clear)
+                .contentShape(.rect))
             }
         }
     }
 
     /// A day's All Day row (#18857, as the system Calendar's): its to-dos in two columns, each with its tick, at most two
     /// rows; more fold into "N more", which opens them all (and "Show Less" again).
-    private func allDayGrid(_ all: [CalendarEntry], ghost: CalendarEntry?) -> some View {
+    private func allDayGrid(_ all: [CalendarEntry], ghost: CalendarEntry?, new: Bool) -> some View {
         let cap = Theme.CalendarGrid.allDayColumns * Theme.CalendarGrid.allDayRows
         let fit: (shown: [CalendarEntry], more: Int) = allDayOpen ? (all, 0) : TodoCalendar.fit(all, lines: cap)
         let columns = Array(repeating: GridItem(.flexible(), spacing: Theme.Space.xs), count: Theme.CalendarGrid.allDayColumns)
         return LazyVGrid(columns: columns, alignment: .leading, spacing: Theme.Space.xs) {
+            if new {
+                CalendarNewLine()
+                    .scaledFrame(height: Theme.Size.iconS)
+            }
             if let ghost {
                 CalendarEntryChip(entry: ghost)
                     .calendarLanding()
@@ -691,9 +822,12 @@ struct TodoCalendarTimeline: View {
     }
 
     /// A week's day in the All Day row: its to-dos one under another, two at most and how many more.
-    private func allDayColumn(_ all: [CalendarEntry], ghost: CalendarEntry?) -> some View {
+    private func allDayColumn(_ all: [CalendarEntry], ghost: CalendarEntry?, new: Bool) -> some View {
         let fit = TodoCalendar.fit(all, lines: Theme.CalendarGrid.allDayRows)
         return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            if new {
+                CalendarNewLine(narrow: true)
+            }
             if let ghost {
                 CalendarEntryChip(entry: ghost, compact: narrow)
                     .calendarLanding()
@@ -714,11 +848,13 @@ struct TodoCalendarTimeline: View {
     private func axis(now: Date) -> some View {
         let todayShown = days.contains { calendar.isDate($0, inSameDayAs: now) }
         let nowMinutes = TodoCalendar.minutes(now, in: now, calendar: calendar)
-        // where a dragged to-do would land on the axis: its time in the gutter, over the hour's
-        let dropAt = landed.flatMap { $0.allDay ? nil : $0.start }
+        // where a dragged to-do would land on the axis, or a new one be made: its time in the gutter, over the hour's
+        let dropAt = landed.flatMap { $0.allDay ? nil : $0.start } ?? made?.time
         let dropMinutes = dropAt.map { TodoCalendar.minutes($0, in: $0, calendar: calendar) }
+        // the minutes a label's height takes: fewer as the hour is pinched taller
+        let room = Double(TodoCalendar.nowLabelRoom) * labelRoomScale * Double(Theme.CalendarGrid.hour / hour)
         func near(_ minutes: Double?, _ h: Int) -> Bool {
-            minutes.map { abs(Double(h * 60) - $0) < Double(TodoCalendar.nowLabelRoom) * labelRoomScale } ?? false
+            minutes.map { abs(Double(h * 60) - $0) < room } ?? false
         }
         return ZStack(alignment: .topLeading) {
             VStack(spacing: Theme.Space.flush) {
@@ -731,11 +867,11 @@ struct TodoCalendarTimeline: View {
                 let column = (geo.size.width - gutter) / CGFloat(max(days.count, 1))
                 ForEach(Array(days.enumerated()), id: \.offset) { i, day in
                     dayColumn(day, width: column, now: now)
-                        .calendarPlaced(CGRect(x: gutter + column * CGFloat(i), y: .zero, width: column, height: hour * 24))
+                        .calendarPlaced(CGRect(x: gutter + column * CGFloat(i), y: .zero, width: column, height: axisHeight))
                 }
             }
         }
-        .frame(height: hour * 24)
+        .frame(height: axisHeight, alignment: .top)
         // the moment across the other days of a week, faint (#18857, as the system Calendar's)
         .overlay(alignment: .topLeading) {
             if todayShown && days.count > 1 {
@@ -749,7 +885,7 @@ struct TodoCalendarTimeline: View {
         // over the axis, so its height (half above the line) moves nothing under it
         .overlay(alignment: .topLeading) {
             // a dragged to-do's time near it takes its place
-            if todayShown && !(dropMinutes.map { abs($0 - nowMinutes) < Double(TodoCalendar.nowLabelRoom) * labelRoomScale } ?? false) {
+            if todayShown && !(dropMinutes.map { abs($0 - nowMinutes) < room } ?? false) {
                 nowPill(now)
                     .offset(y: y(nowMinutes))
             }
@@ -794,10 +930,22 @@ struct TodoCalendarTimeline: View {
     }
 
     /// An hour of the axis: its line at the top, its time centered on the line. Both over the row, so the hour's line is
-    /// exactly where the to-dos due at that hour start, with a label or without.
+    /// exactly where the to-dos due at that hour start, with a label or without. For VoiceOver the hour is one element,
+    /// its time, with an action that makes a new to-do due then (on each day shown), where a finger would hold.
     private func hourRow(_ h: Int, hideLabel: Bool) -> some View {
         Color.clear
             .frame(height: hour)
+            .accessibilityElement()
+            .accessibilityLabel(hourLabel(h))
+            .accessibilityActions {
+                ForEach(days, id: \.self) { day in
+                    Button(days.count == 1 ? String(localized: "New To-Do")
+                           : String(localized: "New To-Do on \(day.formatted(.dateTime.weekday(.wide).day())) [To-dos Calendar]")) {
+                        add(TodoCalendarSlot(day: day, time: calendar.date(bySettingHour: h, minute: 0, second: 0, of: day)))
+                    }
+                }
+            }
+            .accessibilityIdentifier("todo.calendar.hour")
             .overlay(alignment: .top) {
                 Rectangle().fill(Theme.CalendarGrid.line)
                     .frame(height: pixel)
@@ -814,6 +962,7 @@ struct TodoCalendarTimeline: View {
                         .padding(.trailing, Theme.Space.sm)
                         .frame(width: gutter, alignment: .trailing)
                         .alignmentGuide(.top) { d in d[VerticalAlignment.center] }
+                        .accessibilityHidden(true)
                 }
             }
     }
@@ -831,6 +980,11 @@ struct TodoCalendarTimeline: View {
 
     private func y(_ minutes: Double) -> CGFloat { CGFloat(minutes / 60) * hour }
 
+    /// The axis's height: the day's hours and room under 24:00 (#18857), so a line due late in the evening (a 23:59
+    /// deadline runs half an hour past the day's end) scrolls into sight whole, its margin under it, with no pull past
+    /// the end.
+    private var axisHeight: CGFloat { hour * 24 + TodoCalendar.axisTail(hour: Double(hour), rowMinutes: rowMinutes, margin: Double(Theme.Space.l)) }
+
     /// A to-do's line in its day's column (#18857): its top edge at the time it is due, half an hour high, the column wide.
     private func rowFrame(_ start: Date, in day: Date, width: CGFloat) -> CGRect {
         CGRect(x: Theme.Space.xxs, y: y(TodoCalendar.minutes(start, in: day, calendar: calendar)) + pixel,
@@ -840,9 +994,11 @@ struct TodoCalendarTimeline: View {
     @ViewBuilder private func dayColumn(_ day: Date, width: CGFloat, now: Date) -> some View {
         let mine = TodoCalendar.on(day, timed, calendar: calendar)
         let groups = TodoCalendar.clusters(mine, minutes: rowMinutes)
-        // where each line is hit: past its edges as a finger's row (`tapTargetOutset`)
-        let rows = groups.map { rowFrame($0[0].start, in: day, width: width).insetBy(dx: .zero, dy: -Theme.Space.l) }
-        ZStack(alignment: .topLeading) {
+        let lines = groups.map { rowFrame($0[0].start, in: day, width: width) }
+        // A finger held where no to-do is places a new one (`makesNew`). The column's, around its lines, as a month's
+        // day is around its chips: on a view beside the lines it took an iPad's finger from them (#2045). A to-do's own
+        // hold goes first; one held on a line's tick (or a folded line) means nothing.
+        makesNew(ZStack(alignment: .topLeading) {
             Color.clear
                 .accessibilityIdentifier("todo.calendar.axis")
             if days.count > 1 {
@@ -860,7 +1016,11 @@ struct TodoCalendarTimeline: View {
                 }
                 .calendarPlaced(rowFrame(group[0].start, in: day, width: width))
             }
-            // where a dragged to-do would land, over what is there, the whole column wide
+            // where a new one would be made, and where a dragged to-do would land, over what is there, the whole column wide
+            if let time = made?.time, calendar.isDate(time, inSameDayAs: day) {
+                CalendarNewLine(narrow: narrow)
+                    .calendarPlaced(rowFrame(time, in: day, width: width))
+            }
             if let landed, !landed.allDay, calendar.isDate(landed.start, inSameDayAs: day) {
                 CalendarTodoLine(entry: landed, narrow: narrow) {
                     CalendarEntryRow(entry: landed, narrow: narrow)
@@ -875,18 +1035,7 @@ struct TodoCalendarTimeline: View {
                     .allowsHitTesting(false)
             }
         }
-        // A tap where no to-do is adds one due then. The column's, around its lines, as a month's day is around its
-        // chips: on a view beside the lines it took an iPad's finger from them (#2045). Simultaneous, so a tap on a
-        // line is the line's whichever gesture ends first.
-        .contentShape(.rect)
-        .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-            #if DEBUG
-            CalendarDragTrace.shared.note("axis tap \(CalendarDragTrace.point(tap.location))") // i18n-ignore: DEBUG trace
-            #endif
-            guard !rows.contains(where: { $0.contains(tap.location) }) else { return }
-            let minutes = Double(tap.location.y / hour) * 60
-            add(TodoCalendarSlot(day: day, time: TodoCalendar.slot(day: day, minutes: minutes, snap: Theme.CalendarGrid.snapMinutes, calendar: calendar)))
-        })
+        .contentShape(.rect), refuses: { p in lines.contains { $0.contains(p) } })
     }
 
     /// To-dos whose lines would overlap, folded into the first one's line, which says how many more (#18857, as the

@@ -228,7 +228,7 @@ extension LauncherCheck {
     /// "The request didn't finish" only when nothing answered (a client timeout, no network) or it was cancelled.
     nonisolated static func failed(_ error: any Error) -> LauncherCheck {
         let reason: String?
-        if let api = error as? APIError { reason = api.message.isEmpty ? nil : api.localizedDescription }
+        if let api = error as? APIError { reason = (api.userMessage == nil && api.message.isEmpty) ? nil : api.localizedDescription }
         else { reason = error.shown }
         return LauncherCheck(ok: false, millis: 0, error: reason ?? String(localized: "The request didn't finish"))
     }

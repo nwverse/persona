@@ -95,7 +95,24 @@ nonisolated struct APIError: LocalizedError, Sendable {
     var requestPath: String?
     /// A node-menu action relays the computer's actionable refusal as 502 internal; keep those words, not a generic service error.
     var showsNodeReason = false
+    /// Localized plain-language explanation from the hub (`user_message`), naming the computer, cause, and remedy.
+    var userMessage: String? {
+        guard let value = fields["user_message"]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
+    /// Target computer's display name from the hub error body (`machine_name`), when known.
+    var machineName: String? {
+        guard let value = fields["machine_name"]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
     var errorDescription: String? {
+        if !(showsNodeReason && status == 502 && code == "internal" && !message.isEmpty), let userMessage {
+            guard (500..<600).contains(status) else { return userMessage }
+            if let requestID = requestID?.trimmingCharacters(in: .whitespacesAndNewlines), !requestID.isEmpty {
+                return String(localized: "\(userMessage) (HTTP \(status), request \(requestID))")
+            }
+            return String(localized: "\(userMessage) (HTTP \(status))")
+        }
         let text = businessMessage ?? (code == "internal" && status >= 500 && !showsNodeReason
             ? String(localized: "The service couldn't complete this request. Try again later. (HTTP \(status))") : message)
         guard status >= 500, let requestID else { return text }
@@ -134,7 +151,16 @@ nonisolated struct APIError: LocalizedError, Sendable {
 
     static func fields(in data: Data) -> [String: String] {
         guard case .object(let obj)? = try? JSON.decoder.decode(JSONValue.self, from: data) else { return [:] }
-        return obj.compactMapValues { $0.string }
+        var out = obj.compactMapValues { $0.string }
+        for key in ["user_message", "machine_name"] {
+            if case .string(let raw)? = obj[key] {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { out.removeValue(forKey: key) } else { out[key] = trimmed }
+            } else {
+                out.removeValue(forKey: key)
+            }
+        }
+        return out
     }
 
     /// The hub's `{"error":"…"}`, or the Lark gateway's `{"error":{"code","message"}}` passed through the read-only proxy.
@@ -1207,7 +1233,9 @@ nonisolated struct APIClient: Sendable {
         let (data, resp) = try await Self.uncachedSession.data(for: req) // ChatImageLoader keeps it on disk
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status))
+            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
+                           fields: APIError.fields(in: data),
+                           requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id"))
         }
         return data
     }
@@ -1229,7 +1257,8 @@ nonisolated struct APIClient: Sendable {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
-                           fields: APIError.fields(in: data))
+                           fields: APIError.fields(in: data),
+                           requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id"))
         }
         return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Item.self, from: data) }.value
     }
@@ -2725,7 +2754,9 @@ extension Error {
         guard let api = self as? APIError else { return false }
         if api.code == "timeout" { return true }
         if api.businessMessage != nil { return false }
-        return api.status == 504 || APIError.isTimeoutText(api.message)
+        if api.status == 504 { return true }
+        if api.userMessage != nil { return false }
+        return APIError.isTimeoutText(api.message)
     }
 
     /// A history read the node answered as gone, not a route-level or retryable failure.
