@@ -122,30 +122,20 @@ func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.In
 		!s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
 		return false, nil
 	}
-	switch s.permissionTurnInput(ctx, ix) {
-	case turnOwnerInput:
-		return false, nil
-	case turnBackgroundInput:
-		return true, nil
-	case turnNoInput:
-		return true, errors.New("unattended permission has no current input")
-	case turnInputUnknown:
-		return true, errors.New("unattended permission input provenance unavailable")
-	default:
-		return true, errors.New("unattended permission turn unavailable")
+	in := s.permissionTurnInput(ctx, ix)
+	if in.err != nil {
+		return true, in.err
 	}
+	return !in.owner, nil
 }
 
-// turnInput is who started the turn a permission was raised in, read from that conversation's latest turn.
-type turnInput int
-
-const (
-	turnUnread          turnInput = iota // the turn could not be read: nothing is known
-	turnNoInput                          // the turn has no input message
-	turnInputUnknown                     // an input whose provenance cannot be told
-	turnBackgroundInput                  // only hub-made input: a patrol, follow-up, supervision, extension or inbox round
-	turnOwnerInput                       // the owner's own message, including one queued into a background round
-)
+// turnInput is who started the turn a permission was raised in, read from that conversation's latest turn: the
+// owner's own message (owner, including one queued into a background round), only hub-made input (a patrol, follow-up,
+// supervision, extension or inbox round; owner false), or err when that cannot be told.
+type turnInput struct {
+	owner bool
+	err   error
+}
 
 // permissionTurnInput reads who started the latest turn of the conversation that raised ix. The first owner message
 // decides it even after background notices, as an owner keeps an interactive approval for what they asked for.
@@ -154,7 +144,7 @@ func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction)
 	defer cancel()
 	items, read := s.lastTurnItems(ctx, s.canonical(ix.MachineID), ix.SessionID)
 	if !read || len(items) == 0 {
-		return turnUnread
+		return turnInput{err: errors.New("unattended permission turn unavailable")}
 	}
 	background := false
 	for _, it := range items {
@@ -177,14 +167,14 @@ func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction)
 			}
 		}
 		if it.ClientMsgID != "" && !strings.HasPrefix(it.ClientMsgID, proto.A2ADeliveryPrefix) || prompts.UserAuthoredContext(it.Text) {
-			return turnOwnerInput
+			return turnInput{owner: true}
 		}
-		return turnInputUnknown
+		return turnInput{err: errors.New("unattended permission input provenance unavailable")}
 	}
 	if !background {
-		return turnNoInput
+		return turnInput{err: errors.New("unattended permission has no current input")}
 	}
-	return turnBackgroundInput
+	return turnInput{}
 }
 
 // ownerStartedSupervisorPermission: a supervising conversation (main, background supervisor, leader) asks for a tool
@@ -195,7 +185,8 @@ func (s *Service) ownerStartedSupervisorPermission(ctx context.Context, ix proto
 		!s.settings(ctx).supervisorConversation(ix.SessionID) {
 		return false
 	}
-	return s.permissionTurnInput(ctx, ix) == turnOwnerInput
+	in := s.permissionTurnInput(ctx, ix)
+	return in.err == nil && in.owner
 }
 
 // unattendedAssistantConversation distinguishes hub-started work from the owner's
