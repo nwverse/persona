@@ -7,7 +7,8 @@ import { passthroughModelProviders, type ExecutionCatalog } from "./execution";
 import { t } from "../i18n";
 import { agentId, providerAgent } from "./agent-kind";
 import {
-  ALL_EFFORTS, defaultModel, effortChoices, effortRule, effortVariantBase, followedBinding, launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
+  ALL_EFFORTS, defaultModel, effortChoices, effortRule, effortVariantBase, followedBinding, LAUNCHER_DEFAULT_MODEL_ID as DEFAULT_ROW,
+  launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
   type UnavailableLauncher,
 } from "./launcher-models";
 import { launcherBlock } from "./launcher-health";
@@ -32,11 +33,6 @@ export interface ModelChoice {
 function settingsEffort(agent: string, choice: ModelChoice, followed: ModelBinding, launcher?: Launcher): string | undefined {
   return terminalOmp(agent, launcher) || (agent === "agy" && choice.launcher) ? undefined : followed.effort;
 }
-
-/** The id of a launcher's "Default" row, which sends no model: Claude Code's own name for its default entry, which that
- *  row stands in for. A list whose default entry is a model of its own (Codex's) keeps that model as a row of its own, so
- *  a favorite or a recent setup of it is that model, never "no model". */
-export const DEFAULT_ROW = "default";
 
 /** A list's model by an id it may stand for (its own id, or what an alias resolves to; a named model before the default
  *  entry standing for the same one). */
@@ -131,21 +127,23 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     const effortsOf = (m: AgentModel | undefined): string[] => (rule === "none" ? [] : m && !m.custom ? effortChoices(list, m.id, undefined, rule) : rule === "listed" ? [] : ALL_EFFORTS);
     const all = list?.models ?? [];
     const d = defaultModel(all);
-    // Claude Code's `default` entry is folded into the Default row; a real model marked default stays a row of its own
+    // Claude Code's placeholder contributes its details to the Default row.
     const folded = d?.id === DEFAULT_ROW ? d : undefined;
     const locked = list?.locked;
     // the Default row: what runs with no model sent, in its name (the model settings' model, the model the default entry
     // stands for, the launcher's own --model when it fixes it); a launcher that fixes it says why under it
     const runsModel = defaultRuns(l, list, followed);
     p.defaultModel = runsModel;
+    const followsAgents = Boolean(!locked && followed.model);
     const first: PanelModel = {
       id: DEFAULT_ROW,
-      name: runsModel ? t("lib-launcher-models.default_named", { name: runsModel }) : t("lib-launcher-models.default"),
+      name: t(followsAgents ? "lib-new-agent-panel.follow_agents" : "lib-new-agent-panel.follow_launcher"),
       efforts: effortChoices(list, "", followed, rule),
       providerDefault: true,
     };
     const note = locked || folded?.description || (nativeOmp ? t("newagent.follow_launcher") : undefined);
-    if (note) first.description = note;
+    const detail = [runsModel, note].filter(Boolean).join(" · ");
+    if (detail) first.description = detail;
     const defaultEffort = settingsEffort(agent, choice, followed, l) || (agent === "codex" ? undefined : d?.default_effort);
     if (defaultEffort) first.defaultEffort = defaultEffort;
     if (folded?.resolved) first.resolved = folded.resolved;
@@ -154,8 +152,9 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     const typed = typedModelOffered(agent, list, nativeOmp);
     if (!locked && (!terminal || typed)) {
       for (const m of all) {
-        if (m === folded) continue;
+        if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
+        if (m.default && !m.custom) row.currentDefault = true;
         if (m.description) row.description = m.description;
         if (m.resolved) row.resolved = m.resolved;
         if (m.aliases?.length) row.aliases = m.aliases;

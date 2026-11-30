@@ -81,6 +81,17 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	h.requestLarkCLIRecovery(ctx)
 	if by.machine == "" || by.session == "" {
 		ctx = connector.WithoutOwnerCaller(ctx)
+		if cc, ok := connector.CallContextOf(ctx); ok && cc.ConversationID != "" {
+			cc.ConversationID = ""
+			ctx = connector.WithCallContext(ctx, cc)
+		}
+	} else if connector.OwnerCallerOf(ctx) {
+		// Backfill from asker.session only when no CallContext was attached at all.
+		// An explicitly attached CallContext with an empty ConversationID (for example,
+		// background supervisor calls from assistant.mcpCallWithOrigin) must stay empty.
+		if _, ok := connector.CallContextOf(ctx); !ok {
+			ctx = connector.WithCallContext(ctx, connector.CallContext{ConversationID: by.session})
+		}
 	}
 	if inSpace(h.askerCwd(by)) { // a space conversation's writes: on the phone each time (hubglue.go inSpace)
 		ctx = connector.ConfirmEach(ctx)
