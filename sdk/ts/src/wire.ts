@@ -5020,8 +5020,6 @@ export interface ConnectorInboxThing {
   /** Where a reply goes and who sees it. */
   reply_to?: string;
   can_reply?: boolean;
-  /** The selected card explicitly names the current user as its owner. */
-  owner_assigned?: boolean;
   /**
    * The thread's picture: one of the connector's own media refs (thread.media, as a ThreadChat's avatar) or an https
    * address the hub fetches, either always naming the same bytes (docs "Avatars"). The other person of a private
