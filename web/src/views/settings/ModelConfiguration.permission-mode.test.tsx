@@ -289,7 +289,7 @@ describe("Model configuration model and effort", () => {
     lark = makeLark();
     await render();
     await openPurpose("lark.agent");
-    expect(modelPicker()?.textContent).toContain(t("ui-modelpicker.default"));
+    expect(modelPicker()?.textContent).toContain(t("settings-modelconfiguration.follow_inherited_default"));
     expect(effortSelect().value).toBe("");
     expect(effortSelect().options[0].textContent).toContain("Medium");
     await selectValue(effortSelect(), "high");

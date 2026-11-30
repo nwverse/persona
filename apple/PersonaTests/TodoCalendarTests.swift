@@ -115,6 +115,42 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.clusters([long, entry("x", at(9, 11))], minutes: rows).count == 1)
     }
 
+    @Test func theLevels() {
+        // A phone's week is a few days from the anchor, turned a day at a time; an iPad's the whole week (#18857).
+        #expect(TodoCalendar.days(.week, anchor: at(11, 15), calendar: cal, compact: true) == [at(11, 0), at(12, 0)])
+        #expect(TodoCalendar.step(at(11, 0), mode: .week, by: 1, calendar: cal, compact: true) == at(12, 0))
+        #expect(TodoCalendar.step(at(11, 0), mode: .week, by: 1, calendar: cal) == at(18, 0))
+        // The year: its months' first days, the year as its range, a year a step.
+        let months = TodoCalendar.days(.year, anchor: at(11, 0), calendar: cal)
+        #expect(months.count == 12 && months.first == cal.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        let year = TodoCalendar.range(.year, anchor: at(11, 0), calendar: cal)
+        #expect(year.start == months.first && year.end == cal.date(from: DateComponents(year: 2027, month: 1, day: 1)))
+        #expect(cal.component(.year, from: TodoCalendar.step(at(11, 0), mode: .year, by: 1, calendar: cal)) == 2027)
+        // Up: a day's and a week's month, a month's year, nothing above a year.
+        #expect(TodoCalendarMode.day.up == .month && TodoCalendarMode.week.up == .month)
+        #expect(TodoCalendarMode.month.up == .year && TodoCalendarMode.year.up == nil)
+        let en = Locale(identifier: "en_US")
+        #expect(TodoCalendar.upTitle(.day, anchor: at(11, 0), calendar: cal, locale: en) == "November")
+        #expect(TodoCalendar.upTitle(.month, anchor: at(11, 0), calendar: cal, locale: en) == "2026")
+        #expect(TodoCalendar.upTitle(.year, anchor: at(11, 0), calendar: cal, locale: en) == nil)
+        // A small month of the year: November 2026 starts on a Sunday, the seventh place of a Monday-first week.
+        let november = TodoCalendar.monthGrid(at(11, 0), calendar: cal)
+        #expect(november.lead == 6 && november.days.count == 30)
+    }
+
+    /// The Chinese calendar's day names come from the system (#18857): shown in Simplified Chinese, as the tests run.
+    @MainActor @Test func lunarDays() {
+        guard CalendarLunar.shown else { return }
+        var shanghai = Calendar(identifier: .gregorian)
+        shanghai.timeZone = TodoCalendar.userCalendar.timeZone
+        func noon(_ m: Int, _ d: Int) -> Date { shanghai.date(from: DateComponents(year: 2026, month: m, day: d, hour: 12))! }
+        #expect(CalendarLunar.day(noon(11, 30), calendar: shanghai) == "廿二") // i18n-ignore: the Chinese calendar's name
+        // the first day of a lunar month says the month's name
+        #expect(CalendarLunar.day(noon(12, 9), calendar: shanghai) == "冬月") // i18n-ignore: the Chinese calendar's name
+        #expect(CalendarLunar.date(noon(11, 30)) == "丙午年十月廿二") // i18n-ignore: the Chinese calendar's name
+        #expect(CalendarLunar.year(noon(11, 30)) == "丙午年") // i18n-ignore: the Chinese calendar's name
+    }
+
     @Test func aMonthDayFits() {
         let five = (0..<5).map { entry("t\($0)", at(20, 9 + $0)) }
         let fit = TodoCalendar.fit(five, lines: 3)
@@ -228,28 +264,31 @@ struct TodoCalendarTests {
         #expect(map.autoscroll(CGPoint(x: 150, y: 60), edge: 44) == 0)
     }
 
-    /// The month: the day under the finger with the scroll counted, none off the grid.
-    @Test func whichDayOfTheMonthAFingerIsOver() {
-        let map = MonthDropMap(grid: CGRect(x: 0, y: 100, width: 350, height: 500), scrolled: 0, cell: 100, rows: 5)
-        #expect(map.day(CGPoint(x: 10, y: 110)) == 0)
-        #expect(map.day(CGPoint(x: 349, y: 110)) == 6)
-        #expect(map.day(CGPoint(x: 120, y: 350)) == 2 * 7 + 2)
-        #expect(map.day(CGPoint(x: 120, y: 90)) == nil)
+    /// The months (#18857): the day under the finger from the month's grid in the scroll's content, with the scroll
+    /// counted; none on an empty place, off the months or out of sight.
+    @Test func whichDayOfTheMonthsAFingerIsOver() {
+        let november = TodoCalendar.monthGrid(at(9, 0), calendar: cal)
+        var map = MonthDropMap(viewport: CGRect(x: 0, y: 100, width: 350, height: 500), scrolled: 0, content: 1200)
+        // November 2026's grid 40 points into the content, weeks of 100: the 1st is a Sunday, the seventh place
+        map.blocks[november.days[0]] = MonthDropMap.Block(grid: CGRect(x: 0, y: 40, width: 350, height: 600), lead: november.lead,
+                                                          days: november.days, cell: 100)
+        #expect(map.day(CGPoint(x: 349, y: 145)) == november.days[0])
+        #expect(map.day(CGPoint(x: 10, y: 145)) == nil) // an empty place before the 1st
+        #expect(map.day(CGPoint(x: 120, y: 350)) == november.days[2 * 7 + 2 - november.lead])
+        #expect(map.day(CGPoint(x: 120, y: 120)) == nil) // the month's title
+        #expect(map.day(CGPoint(x: 120, y: 90)) == nil) // out of sight
         var scrolled = map
         scrolled.scrolled = 100
-        #expect(scrolled.day(CGPoint(x: 120, y: 350)) == 3 * 7 + 2)
-        #expect(scrolled.day(CGPoint(x: 120, y: 590)) == nil) // past the last week
-        // five weeks of 100 fit in 500: nothing to scroll
-        #expect(map.autoscroll(CGPoint(x: 120, y: 595), edge: 44) == 0)
-        // six don't (a phone on its side): down near the bottom or below it, up near the top or above it
-        var tall = map
-        tall.rows = 6
-        #expect(tall.scrollRange == 100)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 580), edge: 44) == 1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 700), edge: 44) == 1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 120), edge: 44) == -1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 50), edge: 44) == -1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 350), edge: 44) == 0)
+        #expect(scrolled.day(CGPoint(x: 120, y: 350)) == november.days[3 * 7 + 2 - november.lead])
+        // 1200 of content in 500: down near the bottom or below it, up near the top or above it
+        #expect(map.scrollRange == 700)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 580), edge: 44) == 1)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 700), edge: 44) == 1)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 120), edge: 44) == -1)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 350), edge: 44) == 0)
+        var short = map
+        short.content = 400
+        #expect(short.autoscroll(CGPoint(x: 120, y: 580), edge: 44) == 0)
     }
 
     /// A move is drawn at once and saved as `due_date` / `due_at`; a failed save puts only that to-do back.
