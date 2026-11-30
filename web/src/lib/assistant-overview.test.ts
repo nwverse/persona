@@ -357,6 +357,10 @@ describe("assistant-overview", () => {
       // a prerequisite the hub names but this client has not loaded still holds it: Queued, with no title to show
       const blocked = makeTodo({ id: "q-unloaded", title: "Ship the build", prerequisite_blockers: ["dep-unloaded"], created_at: relativeIso(-10_000), updated_at: relativeIso(-10_000) });
       expect(isQueuedTodo(blocked, { runningItem: makeRunningTask(blocked, { status: "not_started" }), byId: new Map([[blocked.id, blocked]]), lookup, plans: {} })).toBe(true);
+      // and so does a loaded one whose title has nothing to show
+      const untitled = makeTodo({ id: "dep-untitled", title: "   ", created_at: relativeIso(-30_000), updated_at: relativeIso(-30_000) });
+      const blockedByUntitled = makeTodo({ id: "q-untitled", title: "Ship the docs", prerequisite_blockers: ["dep-untitled"], created_at: relativeIso(-10_000), updated_at: relativeIso(-10_000) });
+      expect(isQueuedTodo(blockedByUntitled, { runningItem: makeRunningTask(blockedByUntitled, { status: "not_started" }), byId: new Map([[untitled.id, untitled], [blockedByUntitled.id, blockedByUntitled]]), lookup, plans: {} })).toBe(true);
     });
 
     it("keeps Working, Needs Start, starting-in-flight, and Parked strictly excluded from Queued", () => {
