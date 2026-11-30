@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,15 @@ func (s *Service) toolTaskPlanFrom(ctx context.Context, machine, sessionID strin
 
 // taskPlanFrom is task_plan from sessionID: a conversation (scope nil), or the agent of the task leader's task in scope,
 // which plans workers beneath that task only and starts them at once (task_leader.go).
-func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, args json.RawMessage, scope *leaderScope) (string, error) {
+func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, args json.RawMessage, scope *leaderScope) (result string, returnErr error) {
+	var schedulerWarnings []string
+	ctx = context.WithValue(ctx, placementWarningsContextKey{}, &schedulerWarnings)
+	defer func() {
+		if returnErr == nil && len(schedulerWarnings) > 0 {
+			raw, _ := json.Marshal(map[string]any{"warnings": schedulerWarnings})
+			result += "\n" + string(raw)
+		}
+	}()
 	wait, err := agentWaitDuration(args)
 	if err != nil {
 		return "", err
@@ -150,6 +159,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Dispatch = nil // the hub's: written by the start that resolves the tier
 		t.Title, t.Prompt, t.Cwd = strings.TrimSpace(t.Title), strings.TrimSpace(t.Prompt), strings.TrimSpace(t.Cwd)
 		t.Machine = strings.TrimSpace(t.Machine)
+		if err := validatePlacementForceReason(t); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		t.Model = strings.TrimSpace(t.Model)
 		t.Speed = strings.TrimSpace(t.Speed)
 		t.Permission = strings.TrimSpace(t.Permission)
@@ -295,6 +307,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		if m, ok := s.machineByName(ctx, t.Machine); ok && assistantWorkspace(m, t.Cwd) {
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
+		}
+		if err := s.preflightPlacementMachineVerdict(ctx, t, t.Machine, true); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		// Validate the tier now without pinning its route: it is resolved again at dispatch.
 		preview := *t
@@ -855,6 +870,8 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 			// The user's explicit retarget supersedes a plan-time health detour: drop the stale reroute so the receipt
 			// names the machine the task will actually run on, not the old landing (#2271).
 			t.Reroute, t.Placement = nil, nil
+			t.schedulerForceAudited = false
+			t.schedulerWarnings = nil
 			if t.scratchWorkspace() && (t.WorkspaceResolved == nil || (!t.WorkspaceResolved.Created && !t.WorkspaceResolved.Reused)) {
 				t.WorkspaceResolved = nil
 			}
@@ -863,6 +880,11 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 	}
 	if e.MachinePolicy != "" {
 		t.MachinePolicy = e.MachinePolicy
+	}
+	if e.ForceMachine || strings.TrimSpace(e.ForceReason) != "" {
+		t.ForceMachine = e.ForceMachine
+		t.ForceReason = strings.TrimSpace(e.ForceReason)
+		t.schedulerForceAudited = false
 	}
 	if s := strings.TrimSpace(e.Cwd); s != "" {
 		t.Cwd = s
@@ -891,9 +913,41 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 	}
 }
 
+func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err error) {
+	var overlap dispatchOverlap
+	if errors.As(err, &overlap) {
+		title := strings.TrimSpace(overlap.todoTitle)
+		var msg error
+		if title != "" {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap", i18n.Args{"title": title})
+		} else {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_untitled")
+		}
+		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
+		body["retryable"] = false
+		if overlap.todoID != "" {
+			body["todo_id"] = overlap.todoID
+			if u := todoLink(s.webBase(r.Context()), overlap.todoID); u != "" {
+				body["todo_url"] = u
+			} else if path := deeplink.Todo(overlap.todoID); path != "" {
+				body["todo_url"] = path
+			}
+		}
+		if title != "" {
+			body["todo_title"] = title
+		}
+		apierr.WriteBody(w, http.StatusConflict, body)
+		return
+	}
+	planErr(w, err)
+}
+
 func planErr(w http.ResponseWriter, err error) {
 	var invalid planInvalid
+	var placementErr *placementHTTPError
 	switch {
+	case errors.As(err, &placementErr):
+		writePlacementErr(w, placementErr)
 	case errors.As(err, &invalid):
 		apierr.Write(w, http.StatusBadRequest, invalid.error)
 	case errors.Is(err, errPlanNotFound):

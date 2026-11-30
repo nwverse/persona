@@ -697,10 +697,11 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
 	}
-	s.BypassAvailable = n.hooks.canBypass(s.SessionID) // modes.go claudeCanBypass
-	n.modeRestartRow(s)                                // mode_restart.go
+	s.BypassAvailable, _ = n.canBypassKnown(nil, s.SessionID) // modes.go claudeCanBypass
+	n.modeRestartRow(s)                                       // mode_restart.go
 	n.ultracodeRow(s, pass)
 	n.wakeEffortChange(s)
+	n.assistantRewindCaps(s, st, pass)
 }
 
 // decorateState restores metadata recorded when Persona started the session.

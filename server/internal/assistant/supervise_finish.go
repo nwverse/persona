@@ -64,7 +64,11 @@ func (s *Service) deferSupervisionHold(machine, id, onceID string, at time.Time)
 		b.pendingHolds = make(map[string]pendingSupervisionHold)
 	}
 	delete(b.holds, id)
+<<<<<<< HEAD
 	b.pendingHolds[id] = pendingSupervisionHold{hold: hold, machine: machine, clientID: proto.SegmentOnceIDPrefix + onceID}
+=======
+	b.pendingHolds[id] = pendingSupervisionHold{hold: hold, machine: machine, relayID: onceID}
+>>>>>>> 5ec1d75e3ca942dab597853932a46d0f2bf30f7d
 	b.holdsDirty = true
 	ctx := context.Background()
 	_ = s.saveSupervisionHoldsLocked(ctx) // the hold sweep retries a failed write
@@ -85,7 +89,11 @@ func (s *Service) pendingSupervisionIsCurrent(ctx context.Context, id string, pe
 			continue
 		}
 		src := prompts.ItemSource(it)
+<<<<<<< HEAD
 		return !it.Queued && it.ClientMsgID == pending.clientID && src != nil && src.Kind == proto.SourceSupervision
+=======
+		return !it.Queued && prompts.RelayMessageID(it.Text) == pending.relayID && src != nil && src.Kind == proto.SourceSupervision
+>>>>>>> 5ec1d75e3ca942dab597853932a46d0f2bf30f7d
 	}
 	return false
 }
@@ -142,12 +150,18 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		b.mu.Unlock()
 		current := s.pendingSupervisionIsCurrent(ctx, key, pending)
 		b.mu.Lock()
+<<<<<<< HEAD
 		hold = b.holds[key]
 		latest := b.pendingHolds[key]
 		if current && !hold.active(time.Now()) && latest.hold.active(time.Now()) &&
-			latest.hold.At.Equal(pending.hold.At) && latest.clientID == pending.clientID && latest.machine == pending.machine {
+			latest.hold.At.Equal(pending.hold.At) && latest.relayID == pending.relayID && latest.machine == pending.machine {
 			hold = latest.hold
 			b.holds[key] = hold
+=======
+		// Take the latest visibility, but require the same attempt after the transcript read.
+		if latest := b.pendingHolds[key]; current && latest.hold.At == pending.hold.At && latest.hold.active(time.Now()) {
+			b.holds[key] = latest.hold
+>>>>>>> 5ec1d75e3ca942dab597853932a46d0f2bf30f7d
 			b.holdsDirty = true
 			if err := s.saveSupervisionHoldsLocked(ctx); err != nil {
 				delete(b.holds, key)
@@ -158,7 +172,11 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 			defer s.publish(ctx)
 		}
 		hold = b.holds[key]
+<<<<<<< HEAD
 		if !hold.At.Equal(pending.hold.At) {
+=======
+		if hold.At != pending.hold.At {
+>>>>>>> 5ec1d75e3ca942dab597853932a46d0f2bf30f7d
 			hold = supervisionHold{}
 		}
 	}
