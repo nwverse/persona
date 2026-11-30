@@ -157,3 +157,20 @@ func TestTierQuotaDoesNotReuseAProbeFromAnotherAccount(t *testing.T) {
 		t.Fatal("the same launcher's other account inherited a failing check")
 	}
 }
+
+func TestScopedCandidateIsNotExcludedByProviderWideHeadroom(t *testing.T) {
+	s, _ := pickerService(t, map[string]ModelTier{})
+	ctx := context.Background()
+	now := time.Now()
+	accounts := []proto.UsageAccount{{Provider: "codex", Windows: []proto.UsageWindow{
+		paceAt(now, "5h", 300, time.Hour, 100, ""),
+	}}}
+	candidate := TierCandidate{Launcher: "codex"}
+	unscoped := s.dispatchHeadroom(ctx, candidate, "", accounts, "server", now, candidatePolicyOrdered)
+	if !unscoped.Known || unscoped.H != 0 {
+		t.Fatalf("fixture did not report exhausted provider headroom: %+v", unscoped)
+	}
+	if scoped := s.dispatchHeadroom(ctx, candidate, "account-b", accounts, "server", now, candidatePolicyOrdered); scoped.Known {
+		t.Fatalf("provider aggregate was applied to a known account: %+v", scoped)
+	}
+}

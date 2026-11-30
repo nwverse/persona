@@ -101,14 +101,24 @@ func (s *Service) availabilityOn(machine string) *launcherAvailability {
 // check says whether launcher can start on the machine now, why not, and the agent it runs (configured metadata;
 // "" unknown).
 func (a *launcherAvailability) check(ctx context.Context, launcher string) (available bool, reason, agent string) {
-	available, reason, agent, _, _ = a.checkQuota(ctx, launcher)
-	return
+	status := a.checkQuota(ctx, launcher)
+	return status.available, status.reason, status.agent
 }
 
-func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string) (available bool, reason, agent, label string, reset time.Time) {
-	label = launcher
+type launcherAvailabilityResult struct {
+	available bool
+	reason    string
+	agent     string
+	label     string
+	scope     string
+	reset     time.Time
+}
+
+func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string) launcherAvailabilityResult {
+	result := launcherAvailabilityResult{label: launcher}
 	if err := a.s.launcherScopeErr(ctx, a.machine, launcher); err != nil {
-		return false, err.Error(), "", label, time.Time{}
+		result.reason = err.Error()
+		return result
 	}
 	if !a.loaded {
 		a.list, a.listKnown = a.s.launchersHere(ctx, a.machine)
@@ -116,7 +126,7 @@ func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string) 
 		a.hidden = a.s.hiddenLaunchers(ctx)
 		a.loaded = true
 	}
-	agent = a.agentOf(launcher)
+	result.agent = a.agentOf(launcher)
 	// A hidden launcher is startable when its health check passes; a plain one must be in the machine's list.
 	var target proto.Launcher
 	index := slices.IndexFunc(a.list, func(l proto.Launcher) bool { return l.Name == launcher })
@@ -136,15 +146,17 @@ func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string) 
 		}
 		has = row.usable
 		if has {
-			agent, target = row.agent, row.launcher
+			result.agent, target = row.agent, row.launcher
 		}
 	}
 	if a.listKnown && !has {
-		return false, "this computer has no launcher " + launcher, agent, label, time.Time{}
+		result.reason = "this computer has no launcher " + launcher
+		return result
 	}
 	if target.DisplayName != "" {
-		label = target.DisplayName
+		result.label = target.DisplayName
 	}
+	result.scope = target.QuotaScope
 	if r, bad := a.s.candidateLauncherHealth(ctx, a.machine, launcher, target.QuotaScope); bad {
 		reason := launcher + " is not available yet"
 		if r.Kind == errKindUsageLimit {
@@ -154,10 +166,12 @@ func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string) 
 			}
 			reason += ")"
 		}
-		reset, _ = r.limitReset()
-		return false, reason, agent, label, reset
+		result.reset, _ = r.limitReset()
+		result.reason = reason
+		return result
 	}
-	return true, "", agent, label, time.Time{}
+	result.available = true
+	return result
 }
 
 // candidates are the presets names (or their aliases) on machine: a preset with several candidates is available when

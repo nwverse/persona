@@ -137,7 +137,8 @@ computer and the node's opaque quota scope. A literal Claude Code configuration 
 a digest of its canonical path. A registered runtime such as the Antigravity companion uses its registration
 identity and launcher. Aliases pointing to the same known profile share its quota evidence. An older node or a
 launcher with no known scope uses the existing machine-and-launcher evidence. Subscription Usage row IDs and
-gateway sources describe reporting. They do not select credentials for a start.
+gateway sources describe reporting. They do not select credentials for a start. Provider-wide headroom cannot
+exclude a known account instance. An explicitly configured gateway pool still uses its own capacity.
 
 The hub retains observed account resets in its existing health settings even after a session closes. A
 confirmed limit with a future reset excludes that account. The dispatch card carries the localized choice and

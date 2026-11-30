@@ -116,6 +116,17 @@ func (s *Service) recordAccountQuota(ctx context.Context, machine string, sessio
 	}
 }
 
+// A provider-wide usage row cannot exclude a known execution account. Preserve
+// explicit gateway pool routing and the existing score for unscoped launchers.
+func (s *Service) dispatchHeadroom(ctx context.Context, c TierCandidate, scope string, accounts []proto.UsageAccount, machine string, now time.Time, policy string) candidateHeadroom {
+	if scope != "" {
+		if _, pooled := s.gatewayPool(ctx, c.Launcher); !pooled {
+			return candidateHeadroom{}
+		}
+	}
+	return s.candidateHeadroomAtFor(ctx, accounts, machine, c.Launcher, c.Model, now, policy)
+}
+
 func quotaPreviewNotes(lang i18n.Lang, tasks []PlanTask, notes []string) string {
 	var out strings.Builder
 	for i, task := range tasks {

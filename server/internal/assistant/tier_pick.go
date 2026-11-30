@@ -81,6 +81,7 @@ type tierCandidateCheck struct {
 	ModelRejected bool   `json:"model_rejected,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 	label         string
+	quotaScope    string
 	quotaReset    time.Time
 }
 
@@ -159,9 +160,10 @@ func (s *Service) pickTierCandidateKeeping(ctx context.Context, p *ModelProfile,
 	}
 	if facts.taskDispatch && facts.Machine != "" && len(list) == 1 {
 		candidate := list[0]
-		available, reason, _, label, reset := s.availabilityOn(facts.Machine).checkQuota(ctx, candidate.Launcher)
-		if !reset.IsZero() {
-			pick.Checks = []tierCandidateCheck{{Launcher: candidate.Launcher, Available: available, Reason: reason, label: label, quotaReset: reset}}
+		status := s.availabilityOn(facts.Machine).checkQuota(ctx, candidate.Launcher)
+		if !status.reset.IsZero() {
+			pick.Checks = []tierCandidateCheck{{Launcher: candidate.Launcher, Available: status.available, Reason: status.reason,
+				label: status.label, quotaScope: status.scope, quotaReset: status.reset}}
 		}
 	}
 	pick.quotaNote, pick.quotaBlocked = pick.quotaExplanation(s.lang(ctx), time.Now())
@@ -191,7 +193,9 @@ func (s *Service) chooseTierCandidate(ctx context.Context, machine string, pick 
 		} else if i == exclude {
 			check.Reason = "the previous Agent's candidate, switched away from"
 		} else {
-			check.Available, check.Reason, _, check.label, check.quotaReset = avail.checkQuota(ctx, c.Launcher)
+			status := avail.checkQuota(ctx, c.Launcher)
+			check.Available, check.Reason = status.available, status.reason
+			check.label, check.quotaScope, check.quotaReset = status.label, status.scope, status.reset
 			if check.Available && strings.TrimSpace(c.Model) != "" {
 				resolved, offered := s.resolveLauncherModel(ctx, machine, c.Launcher, c.Model)
 				if offered {
