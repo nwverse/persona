@@ -425,3 +425,69 @@ func TestExpiredQuestionEmptyStructuredAnswersNeverTakeRecommendation(t *testing
 		})
 	}
 }
+
+// An expired question's to-do tells the Needs you row when it was asked, its deadline and what happens at it (#18758):
+// asked_at is the question's own time from its record, and the deadline and default read as a task decision's do.
+func TestExpiredQuestionAskCarriesItsDeadline(t *testing.T) {
+	old := askInlineSlack
+	askInlineSlack = 2 * time.Minute // the 1m question's card expires at once, a minute before its deadline
+	t.Cleanup(func() { askInlineSlack = old })
+	deadlineView := func(e *askTodoEnv, id string) (askedAt, deadline time.Time, def string) {
+		t.Helper()
+		var payload struct {
+			Todos []struct {
+				ID  string `json:"id"`
+				Ask *struct {
+					AskedAt  time.Time `json:"asked_at"`
+					Deadline time.Time `json:"deadline"`
+					Default  string    `json:"default"`
+				} `json:"ask"`
+			} `json:"todos"`
+		}
+		if err := json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		for _, todo := range payload.Todos {
+			if todo.ID == id && todo.Ask != nil {
+				return todo.Ask.AskedAt, todo.Ask.Deadline, todo.Ask.Default
+			}
+		}
+		t.Fatalf("question to-do %s has no ask in the list", id)
+		return
+	}
+	for _, tc := range []struct {
+		name, args, want string
+		deadline         bool
+	}{
+		{"reversible", strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1), defaultTaken, true},
+		{"irreversible past its deadline", strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "1m", 1), "%s", "false", 1), defaultNever, true},
+		{"without a deadline", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAskTodoEnv(t, nil)
+			if tc.args == "" {
+				e.expire()
+			} else {
+				e.expireWith(tc.args)
+			}
+			todo := e.onlyAskTodo()
+			if tc.want == defaultNever {
+				e.s.sweepDecisionDeadlines(time.Now().Add(48 * time.Hour)) // reminded, still waiting
+			}
+			rec, ok := e.s.askTodoOf(context.Background(), todo.ID)
+			if !ok {
+				t.Fatal("no question record")
+			}
+			askedAt, deadline, def := deadlineView(e, todo.ID)
+			if !askedAt.Equal(rec.AskedAt) {
+				t.Fatalf("asked_at %s, want the question's own %s", askedAt, rec.AskedAt)
+			}
+			if tc.deadline && (rec.Deadline.IsZero() || !deadline.Equal(rec.Deadline)) || !tc.deadline && !deadline.IsZero() {
+				t.Fatalf("deadline %s, record %s", deadline, rec.Deadline)
+			}
+			if def != tc.want {
+				t.Fatalf("default %q, want %q", def, tc.want)
+			}
+		})
+	}
+}

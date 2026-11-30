@@ -12,7 +12,7 @@ import { useStore } from "../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../lib/todos";
 import { reviewState } from "../../lib/supervision";
 import type { Interaction, Session } from "../../lib/types";
-import { Button, cx, IconButton, Loading } from "../../ui/atoms";
+import { Button, cx, IconButton, Loading, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { cardLine } from "../chat/dock";
@@ -22,6 +22,7 @@ import { conversationTitle } from "./conversations";
 import { RunningModeToggle, RunningOverviewList } from "./RunningOverview";
 import { SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
 import { TaskSourceLabel } from "./TaskSourceLabel";
+import { needsYouTime, needsYouTimeParts, type TimePart } from "../../lib/needs-you-time";
 
 /** What a Needs you row says folded (#5569): its mark, the title and, under it, what it waits for, with the kind at the
  *  end. None for the rows that are one line already (an Agent with no question, a task that only waits, a failed start). */
@@ -44,6 +45,21 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   return undefined;
 }
 
+/** A folded Needs you row's time line (#18758): when it started waiting, then its deadline, amber under an hour before
+ *  it and red past it; the exact time on hover. */
+function NeedsYouTimeLine({ parts }: { parts: TimePart[] }) {
+  return (
+    <span data-needs-time className="block truncate text-xs text-ink-3">
+      {parts.map((part, i) => (
+        <span key={i}>
+          {i > 0 && " · "}
+          <span title={part.title} data-time-tone={part.tone} className={cx(part.tone === "soon" && "text-orange", part.tone === "overdue" && "text-red")}>{part.text}</span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /** What a Needs you row's open state is kept under: its key and the round it asks, so the same task or Agent asking
  *  again comes back folded while a row that only blinks out (hidden for a moment, then restored) keeps its state. */
 function openKey(item: NeedsYouItem): string {
@@ -61,6 +77,8 @@ function openKey(item: NeedsYouItem): string {
 function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, verify = false }: { item: NeedsYouItem; conversation: string; group?: string; open: boolean; onToggle: () => void; onOpenChat?: () => void; verify?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const opened = useRef(open);
+  // the time line's "12 minutes ago" and "40 min left" move on while the tray is open
+  const now = useNow(60_000, !open);
   useEffect(() => {
     const row = ref.current;
     const first = open && !opened.current;
@@ -100,6 +118,8 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       else openTask(shown.todo.id);
     } : undefined;
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
+  const time = !open ? needsYouTime(shown) : undefined;
+  const timeParts = time ? needsYouTimeParts(time, now) : [];
   const label = <>
     {verify ? <span aria-hidden className="size-2 shrink-0 rounded-full bg-orange" /> : <StatusMark state="needs_you" />}
     {sourceTodo ? (
@@ -113,11 +133,13 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
           <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} />
           {line && <span className="min-w-0 flex-1 truncate text-xs text-ink-2">{line}</span>}
         </span>
+        {timeParts.length > 0 && <NeedsYouTimeLine parts={timeParts} />}
       </span>
     ) : (
       <span className="min-w-0 flex-1">
         <span className="block truncate font-semibold">{folded.title}</span>
         {line && <span className="block truncate text-xs text-ink-2">{line}</span>}
+        {timeParts.length > 0 && <NeedsYouTimeLine parts={timeParts} />}
       </span>
     )}
   </>;

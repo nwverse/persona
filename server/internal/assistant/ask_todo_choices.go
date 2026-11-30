@@ -69,6 +69,7 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 		questions := s.askTodoQuestions(ctx, a)
 		ask := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
 			Question: a.Questions[0], AskedAt: a.AskedAt}, Questions: questions}
+		ask.Deadline, ask.Default = expiredQuestionDeadline(a)
 		// Legacy rows mark their first option as recommended. Only use that contract for a real recommendation;
 		// the questions above always retain the original order and choices without inventing one.
 		if len(questions) == 1 && !questions[0].MultiSelect {
@@ -84,6 +85,23 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 			}
 		}
 		out[a.TodoID] = ask
+	}
+}
+
+// expiredQuestionDeadline is the deadline question a's to-do shows and what happens at it (#18758), as a task decision's
+// ask says them: "taken" while each recommended option is still taken by default at the deadline (askTodoDue, reversible
+// and not handled yet), "never" for a question that cannot be undone, which keeps waiting past its deadline and so keeps
+// showing it. None for a question asked without one.
+func expiredQuestionDeadline(a askTodo) (time.Time, string) {
+	switch {
+	case a.Deadline.IsZero():
+		return time.Time{}, ""
+	case !a.Reversible:
+		return a.Deadline, defaultNever
+	case a.DueAt.IsZero() && len(a.Recommends) > 0:
+		return a.Deadline, defaultTaken
+	default:
+		return a.Deadline, ""
 	}
 }
 
