@@ -617,6 +617,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                                 TrayProgressRow(row, activity = entry.activity, agentWaiting = entry.waiting,
                                                     working = entry.status == TriageStatus.Working, supervisorReview = entry.supervisorReview,
                                                     supervisorHandling = entry.supervisorHandling,
+                                                    undispatched = entry.todo.isUndispatchedRunningTodo(entry.status),
                                                     onClick = { openTask(host, entry.todo) })
                                             }
                                         }
@@ -1120,8 +1121,9 @@ internal fun formatTrayScheduleTime(raw: String, locale: Locale, zone: ZoneId = 
 @Composable
 private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null, agentWaiting: Boolean = false,
     working: Boolean = false, supervisorReview: Boolean = false, supervisorHandling: Boolean = false,
-    queued: Boolean = false, waitingOnTitles: List<String> = emptyList(), onClick: () -> Unit) {
+    queued: Boolean = false, waitingOnTitles: List<String> = emptyList(), undispatched: Boolean = false, onClick: () -> Unit) {
     val waiting = agentWaiting || (!queued && row.placementWait != null)
+    val notStarted = undispatched && !waiting && !queued && !row.blocked && row.plan == null
     val live = !row.done && !row.cancelled
     val work = activity.takeIf { live }
     val detail = trayBackgroundLine(work) ?: row.text
@@ -1135,7 +1137,9 @@ private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null,
             else if (live && supervisorReview) R.string.chat_tray_supervisor_review
             else if (live && queued) R.string.chat_tray_queued
             else if (row.cancelled) R.string.chat_tray_cancelled else if (row.blocked) R.string.chat_tray_blocked else if (row.plan != null) R.string.chat_tray_planned
-            else if (row.stopped) R.string.chat_tray_stopped_state else R.string.chat_tray_in_progress),
+            else if (row.stopped) R.string.chat_tray_stopped_state
+            else if (notStarted) persona.core.designsystem.R.string.designsystem_core_todo_not_started
+            else R.string.chat_tray_in_progress),
             style = PersonaTheme.type.micro, color = if (row.blocked || row.orphaned != null) palette.cautionText else palette.ink3, maxLines = 1)
     }) {
         if (live && (work != null || (working && !waiting))) {
@@ -1173,8 +1177,8 @@ private fun TrayProgressRow(row: TrayProgress, activity: BackgroundWork? = null,
                 if (counted) Text(pluralStringResource(R.plurals.chat_tray_steps, total, done, total),
                     style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1)
                 val fraction = if (counted) done!!.toFloat() / total!! else if (row.plan != null) 0f else null
-                // a stopped or queued task draws only a real count: nothing runs, so no indeterminate bar (#3576)
-                if (fraction != null || (!row.stopped && !queued)) JLinearProgress(fraction, Modifier.semantics {
+                // A stopped, queued, or undispatched task draws a bar only for a real count (#3576).
+                if (fraction != null || (!row.stopped && !queued && !notStarted)) JLinearProgress(fraction, Modifier.semantics {
                     progressBarRangeInfo = if (counted) ProgressBarRangeInfo(done!!.toFloat(), 0f..total!!.toFloat())
                         else if (row.plan != null) ProgressBarRangeInfo(0f, 0f..1f) else ProgressBarRangeInfo.Indeterminate
                 }, tone = if (row.blocked) Tone.Caution else null,
