@@ -162,20 +162,21 @@ type Manager struct {
 	imessageAIPending        atomic.Bool
 	subs                     *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
 	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
-	subsLive      atomic.Pointer[subscriptions.Service]
-	connectorsOff sync.Map // connector ID -> true for connectors that default to off
-	migrated      sync.Map
-	media         mediaCache
-	avatars       *remoteimage.Fetcher // the avatars route's (avatars.go)
-	recalls       recallLocks
-	extensions    *extensions
-	hostCLIMu     sync.Mutex
-	hostCLIState  *hostCLIState
-	extTokens     extTokens
-	legacyCalls   legacyCalls
-	uiPages       pageSessions
-	uiDelivery    pageDelivery
-	agents        *agents.Service
+	subsLive         atomic.Pointer[subscriptions.Service]
+	connectorsOff    sync.Map // connector ID -> true for connectors that default to off
+	migrated         sync.Map
+	media            mediaCache
+	avatars          *remoteimage.Fetcher // the avatars route's (avatars.go)
+	recalls          recallLocks
+	extensions       *extensions
+	hostCLIMu        sync.Mutex
+	hostCLIState     *hostCLIState
+	extTokens        extTokens
+	legacyCalls      legacyCalls
+	lastLeaseRenewAt atomic.Int64 // unix nanos of last extensionLeaseLoop round (#18578)
+	uiPages          pageSessions
+	uiDelivery       pageDelivery
+	agents           *agents.Service
 	// orcaBots are the Orca bots found on the computers (orcabots.go, #16891), each an Agents → Bots source.
 	orcaBots orcaBotDiscovery
 	bots     botHub

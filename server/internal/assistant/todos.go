@@ -2397,15 +2397,16 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 		}
 	}
 	defer unlock()
+	s.refreshLogicalIndex()
+	if t, ok := s.todoNow(id); ok && t.DoneAt == nil {
+		if err := s.investigationCloseError(ctx, t); err != nil {
+			return false, err
+		}
+	}
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
 			if err := s.taskCloseSnapshotError(t, time.Now()); err != nil {
 				return err
-			}
-			if t.DoneAt == nil {
-				if err := s.investigationCloseError(ctx, t); err != nil {
-					return err
-				}
 			}
 		}
 		return nil

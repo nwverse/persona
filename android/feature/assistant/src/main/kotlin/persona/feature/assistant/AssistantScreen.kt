@@ -63,9 +63,9 @@ import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.row
 import persona.core.domain.ConversationTitle
 import persona.core.domain.sort.isForegroundWorking
-import persona.feature.chat.ChatComposer
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
+import persona.feature.chat.LargeWindowComposer
 import persona.feature.chat.MentionFolders
 import persona.feature.chat.StarterQuoteCards
 import persona.feature.chat.rememberChatComposerState
@@ -1032,7 +1032,7 @@ fun AssistantScreen(
                                 composer.focusRequest++
                             }
                         }
-                        ChatComposer(uploadTarget, composer, working = false, sending = sending || !draftReady,
+                        LargeWindowComposer(uploadTarget, composer, working = false, sending = sending || !draftReady,
                             // The health page sends no files: an upload goes to the main chat's machine, outside the health space.
                             canClear = false, service = assistantComposerService,
                             imageLimits = assistantImageLimits,
