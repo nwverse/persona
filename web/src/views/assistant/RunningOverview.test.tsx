@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import enLocale from "../../i18n/locales/en/assistant-tasks.json";
 import jaLocale from "../../i18n/locales/ja/assistant-tasks.json";
 import zhHansLocale from "../../i18n/locales/zh-Hans/assistant-tasks.json";
@@ -202,6 +203,24 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     await renderRunningTray(entries);
     expect(host.querySelector("[data-running-view=overview]")?.getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector("[data-running-overview]")).not.toBeNull();
+  });
+
+  it("labels an Overview task row another conversation opened, beside its title (#18618)", async () => {
+    localStorage.setItem(RUNNING_TRAY_MODE_KEY, "overview");
+    const elsewhere = makeTodo({ id: "elsewhere-1", title: "Opened elsewhere", origin: "other-chat", agents: [{ machine_id: "m1", session_id: "s-e", linked_at: "2026-11-29T01:00:00Z" }] });
+    const own = makeTodo({ id: "own-1", title: "Opened here", origin: "main", agents: [{ machine_id: "m1", session_id: "s-o", linked_at: "2026-11-29T01:00:00Z" }] });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ todos: [elsewhere, own] }), { status: 200, headers: { "Content-Type": "application/json" } })));
+    await refreshTodos();
+    upsertSession(makeSession({ machine_id: "m1", session_id: "s-e" }));
+    upsertSession(makeSession({ machine_id: "m1", session_id: "s-o" }));
+    const row = (todo: Todo) => ({ kind: "task" as const, key: `task:${todo.id}`, card: { id: `task:${todo.id}`, todo_id: todo.id, state: "working" as const, at: todo.updated_at, updated_at: todo.updated_at }, todo, status: "working" as const, countsOpen: true });
+    await renderRunningTray({ needsYou: [], verify: [], running: [row(elsewhere), row(own)], shelved: [], parked: [], review: [], finished: [] });
+    const group = host.querySelector("[data-overview-group=elsewhere-1]")!;
+    const [inline, narrow] = [...group.querySelectorAll<HTMLElement>("[data-task-source]")];
+    expect(inline.textContent).toBe(t("assistant-tasks.source_from", { name: t("assistant-tasks.needs_group_another") }));
+    expect(inline.parentElement?.querySelector(".font-semibold")?.textContent).toBe("Opened elsewhere");
+    expect(narrow.parentElement).not.toBe(inline.parentElement);
+    expect(host.querySelector("[data-overview-group=own-1] [data-task-source]")).toBeNull();
   });
 
   it("keeps all new Overview/Details i18n keys aligned across en, ja, and zh-Hans", () => {

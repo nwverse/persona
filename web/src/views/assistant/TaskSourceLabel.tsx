@@ -38,8 +38,9 @@ function useTaskSource(todo: Todo | undefined, conversation: string): TaskSource
   const directions = useCachedDirectionNames();
   return useMemo(() => {
     if (!id) return undefined;
-    const sessions = useSummaries ? summaries : Object.values(byMachine).flat();
-    return findTaskSource(id, { main: assistant?.main, backgroundSupervisor: assistant?.background_supervisor, rows: [assistant?.conversations, sessions], directions });
+    // the paged list's window first, then any full row an earlier page left in the store (an archived one, say)
+    const loaded = Object.values(byMachine).flat();
+    return findTaskSource(id, { main: assistant?.main, backgroundSupervisor: assistant?.background_supervisor, rows: [assistant?.conversations, useSummaries ? summaries : undefined, loaded], directions });
   }, [id, assistant, useSummaries, summaries, byMachine, directions]);
 }
 
