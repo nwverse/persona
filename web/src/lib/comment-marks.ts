@@ -42,8 +42,7 @@ export function anchorOf(range: Range): TextAnchor | null {
   const item = (root.dataset.items ?? "").split(/\s+/)[0];
   if (!item) return null;
   const text = textOf(root);
-  const version = root.dataset.commentTextVersion;
-  return { item, ...(version ? { version } : {}), start, end, exact: text.slice(start, end), before: text.slice(Math.max(0, start - BEFORE), start) };
+  return { item, version: root.dataset.commentTextVersion, start, end, exact: text.slice(start, end), before: text.slice(Math.max(0, start - BEFORE), start) };
 }
 
 /** The offset of `exact` in `text` for an anchor that was at `near` with `before` in front of it: the matches that still
