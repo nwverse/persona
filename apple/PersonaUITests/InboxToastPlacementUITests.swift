@@ -72,11 +72,14 @@ final class InboxToastPlacementUITests: XCTestCase {
         if search.exists, search.frame.minY > window.midY {
             XCTAssertLessThanOrEqual(t.maxY, search.frame.minY + 0.5, "the toast \(t) covers the search field \(search.frame) (\(what))")
         }
-        // Over the list's column, in its middle (on an iPad the column beside the app's sidebar).
-        let list = app.collectionViews.containing(.any, identifier: "inbox.bar").firstMatch.frame
-        XCTAssertGreaterThanOrEqual(t.minX, list.minX - 0.5, "the toast \(t) runs past the list's column \(list) (\(what))")
-        XCTAssertLessThanOrEqual(t.maxX, list.maxX + 0.5, "the toast \(t) runs past the list's column \(list) (\(what))")
-        XCTAssertEqual(t.midX, list.midX, accuracy: 1, "the toast \(t) is not in the middle of the list's column \(list) (\(what))")
+        // Over the list's column, in its middle (on an iPad the column beside the app's sidebar): the bar's capsule, from
+        // its first choice to the grouping menu at its end, spans the column less the page's margins on both sides.
+        let grouping = app.buttons["inbox.grouping"].firstMatch
+        XCTAssertTrue(grouping.exists, "no grouping menu at the bar's end (\(what))")
+        let column = CGRect(x: b.minX - 16, y: b.minY, width: grouping.frame.maxX + 16 - (b.minX - 16), height: b.height)
+        XCTAssertGreaterThanOrEqual(t.minX, column.minX - 0.5, "the toast \(t) runs past the list's column \(column) (\(what))")
+        XCTAssertLessThanOrEqual(t.maxX, column.maxX + 0.5, "the toast \(t) runs past the list's column \(column) (\(what))")
+        XCTAssertEqual(t.midX, column.midX, accuracy: 1, "the toast \(t) is not in the middle of the list's column \(column) (\(what))")
     }
 
     /// Done on rows picked in the list (FYI chosen, as the owner had it): the toast with Undo at the list's bottom.
