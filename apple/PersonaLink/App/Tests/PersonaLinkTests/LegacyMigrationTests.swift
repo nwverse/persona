@@ -113,9 +113,14 @@ final class LegacyMigrationTests: XCTestCase {
 
         try Data("old-node".utf8).write(to: binDir.appendingPathComponent("persona-node"))
         try Data("old-link".utf8).write(to: binDir.appendingPathComponent("persona-link"))
+        try Data("{}".utf8).write(to: binDir.appendingPathComponent("persona-node.node-update-pending.json"))
+        try Data("old".utf8).write(to: binDir.appendingPathComponent("persona-node.node-update-backup-0123abcd456789ef"))
         try Data("{}".utf8).write(to: binDir.appendingPathComponent(".node-update-pending.json"))
         try fm.createDirectory(at: binDir.appendingPathComponent(".node-update-backup-1"), withIntermediateDirectories: true)
         try fm.createDirectory(at: binDir.appendingPathComponent(".node-update-stage-1"), withIntermediateDirectories: true)
+        try Data("m".utf8).write(to: binDir.appendingPathComponent(".node-update-marker-1"))
+        try Data("p".utf8).write(to: binDir.appendingPathComponent(".node-update-probe-1"))
+        try Data("keep".utf8).write(to: binDir.appendingPathComponent("custom-helper"))
         try fm.createDirectory(at: binDir.appendingPathComponent("Persona Screen.app"), withIntermediateDirectories: true)
         try Data("stamp".utf8).write(to: binDir.appendingPathComponent("Persona Screen.app.source"))
         try fm.createDirectory(at: binDir.appendingPathComponent("Persona Input.app"), withIntermediateDirectories: true)
@@ -201,10 +206,15 @@ final class LegacyMigrationTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: backupURL.appendingPathComponent("bin/persona-node").path))
         XCTAssertTrue(fm.fileExists(atPath: backupURL.appendingPathComponent("bin/persona-link").path))
 
-        // Stale updater files cleaned; helper apps removed when OfficialSigned == true.
+        // Stale updater files cleaned; helper apps removed when OfficialSigned == true; unrelated tools preserved.
+        XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent("persona-node.node-update-pending.json").path))
+        XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent("persona-node.node-update-backup-0123abcd456789ef").path))
         XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent(".node-update-pending.json").path))
         XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent(".node-update-backup-1").path))
         XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent(".node-update-stage-1").path))
+        XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent(".node-update-marker-1").path))
+        XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent(".node-update-probe-1").path))
+        XCTAssertTrue(fm.fileExists(atPath: binDir.appendingPathComponent("custom-helper").path))
         XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent("Persona Screen.app").path))
         XCTAssertFalse(fm.fileExists(atPath: binDir.appendingPathComponent("Persona Input.app").path))
 

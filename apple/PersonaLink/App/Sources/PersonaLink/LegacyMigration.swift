@@ -577,9 +577,11 @@ nonisolated struct LegacyMigration: Sendable {
         }
         for entry in entries {
             let name = entry.lastPathComponent
-            if name == ".node-update-pending.json" ||
-                name.hasPrefix(".node-update-backup-") ||
-                name.hasPrefix(".node-update-stage-") {
+            if name.hasSuffix(".node-update-pending.json") ||
+                name.contains(".node-update-backup-") ||
+                name.hasPrefix(".node-update-stage-") ||
+                name.hasPrefix(".node-update-marker-") ||
+                name.hasPrefix(".node-update-probe-") {
                 try? fm.removeItem(at: entry)
             }
         }
