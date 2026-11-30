@@ -20,6 +20,7 @@ import persona.core.contracts.TaskStartQueue
 import persona.core.contracts.TodoOrphaned
 import persona.core.contracts.WorkState
 import persona.core.contracts.TodoPRStatus
+import persona.core.contracts.generated.TodoID
 import persona.core.contracts.generated.TodoListSection
 import persona.core.contracts.generated.TodoReason
 import persona.core.contracts.generated.TodoSummary
@@ -557,7 +558,7 @@ class AssistantOverviewTest {
             origin = "main",
             prerequisiteBlockers = listOf("t-prereq"),
             supervision = Supervision(state = "parked"),
-            wait = TodoWait(kind = TodoWaitKind.TodoHandoff, reason = "Waiting on Finish schema migration"),
+            wait = TodoWait(kind = TodoWaitKind.TodoHandoff, handoffTodoId = TodoID("t-prereq"), reason = "Waiting on Finish schema migration"),
             view = TodoSummary(section = TodoListSection.Waiting, reason = TodoReason.Parked),
             createdAt = recent,
             updatedAt = recent,
@@ -760,5 +761,65 @@ class AssistantOverviewTest {
         assertFalse(overview.activeItems.single().queued)
         assertTrue(details.queued.isEmpty())
         assertEquals(listOf("c-idle-open"), details.active.filterIsInstance<RunningEntry.Task>().map { it.todo.id })
+    }
+
+    @Test
+    fun `explicit generic park stays external even when task also has an unmet prerequisite`() {
+        val worker = Session(
+            machineId = "box",
+            sessionId = "ses_dep",
+            title = "Prereq worker",
+            state = "working",
+            status = "working",
+            updatedAt = recent,
+        )
+        val prereq = Todo(
+            id = "t-dep-open",
+            title = "Prepare backend API",
+            origin = "main",
+            agents = listOf(TodoAgent(machineId = "box", sessionId = "ses_dep", title = "Prereq worker")),
+            createdAt = recent,
+            updatedAt = recent,
+        )
+        val explicitlyParked = Todo(
+            id = "t-explicit-park",
+            title = "Roll out partner integration",
+            origin = "main",
+            after = listOf("t-dep-open"),
+            prerequisiteBlockers = listOf("t-dep-open"),
+            supervision = Supervision(state = "parked"),
+            wait = TodoWait(kind = TodoWaitKind.Parked, reason = "Paused until partner window opens"),
+            view = TodoSummary(section = TodoListSection.Waiting, reason = TodoReason.Parked),
+            createdAt = recent,
+            updatedAt = recent,
+        )
+
+        val todos = listOf(prereq, explicitlyParked)
+        val entries = assistantEntries(
+            conversation = "main",
+            main = "main",
+            todos = todos,
+            sessions = listOf(worker),
+            interactions = emptyList(),
+            plans = emptyList(),
+            feed = emptyList(),
+            now = now,
+        )
+
+        val lookup = { key: SessionKey -> if (key == worker.key) worker else null }
+        val overview = buildRunningOverview(entries.running, todos, lookup, now = now)
+        val details = partitionRunningDetails(entries.running, todos, lookup, now = now)
+
+        assertEquals(1, overview.activeCount)
+        assertEquals(listOf("t-dep-open"), overview.activeItems.map { it.id })
+        assertEquals(0, overview.queuedCount)
+        assertTrue(overview.queuedItems.isEmpty())
+        assertEquals(1, overview.externalCount)
+        assertEquals(listOf("t-explicit-park"), overview.externalItems.map { it.id })
+        assertTrue(overview.externalItems.single().passiveExternal)
+        assertFalse(overview.externalItems.single().queued)
+
+        assertTrue(details.queued.isEmpty())
+        assertTrue(details.active.any { it is RunningEntry.Task && it.todo.id == "t-explicit-park" })
     }
 }
