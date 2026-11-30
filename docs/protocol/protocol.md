@@ -47,6 +47,18 @@ App 核对 state 并向原 HTTPS 地址兑换 code，禁止重定向。跳转链
 
 设置版本不匹配返回 `409 stale_settings`；错误密码、过期或重复验证返回 `401 bad_password`；未开启返回 `403 password_login_disabled`。
 
+
+### Runner nodes and Hub self-update
+
+During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
+that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
+including when automatic node updates are enabled. A deploying computer still blocks. Local
+nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
+This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
+There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
+keep the conservative behavior for older nodes.
+
+
 ## Authentication
 
 - Tell Health (#14714) adds only `POST /api/v1/assistant/health/tell` to the watch's `answer` allowlist. Full devices may also call it; no extension scope opens it. Neighboring paths and other methods remain forbidden to the watch. See "Tell Health".
@@ -2162,6 +2174,8 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | PUT | `/api/v1/navigation` | `{start?, pages?, overview?}` → the record; `full` only; none of them, or one of another shape, returns 400 |
 | GET | `/api/v1/settings/web-fonts` | The default manager's shared web font choices `{sans, mono}`. Each choice is `{preset, family?}` and starts at `{"preset":"default"}` |
 | PUT | `/api/v1/settings/web-fonts` | Full access only. Send one of `{sans: {preset, family?}}` or `{mono: {preset, family?}}` and receive both choices. Only `custom` accepts a family name |
+| GET | `/api/v1/settings/account-language` | Full access only. The explicit account-wide assistant/hub reply language: `{locale, configured}`. `configured:false` means `user_locale` has never been set, and `locale` is the effective `initial_locale`/`zh-Hans` fallback |
+| PUT | `/api/v1/settings/account-language` | Full access only. `{locale}` persists `user_locale` for assistant replies, generated instructions, server notifications, and bot replies; sends connected managers `manager.updated`. Unknown language codes 400; storage failure 503 without changing the current language |
 | GET | `/api/v1/workspaces` | `{workspaces:[Workspace],errors?:[{machine_id,error}]}`; workspace discovery independent of Agents, keeps the last known info on failure, readable by `answer` |
 | POST | `/api/v1/machines/{mid}/reconnect` | Reconnect that machine's node |
 | GET · POST | `/api/v1/machines/{mid}/codex/{sid}/takeover` | Signed-in full-device route; generic device-call APIs are denied. GET → `{token,cwd,transcript_path,continuation_prompt}` with a single-use two-minute token. POST requires `{token,confirm_stop:true}` while a CLI writer is running or when taking over an idle, unowned Codex App thread (`app_owned: true`); `false` is accepted once a CLI writer has exited. For a running CLI writer, the manager verifies process identity and terminal instance, then sends one Ctrl+D only with empty composer and no modal or queued input. For an idle, unowned Codex App thread, it refuses if the Codex App is running (`app_running`). It waits for process exit, a complete stable transcript ending, and a fresh writer scan; any failed check or timeout refuses. No signals or forced termination. Takeover resumes the same thread/session ID in a new terminal tab under the same `CODEX_HOME`. The separate continue option alone starts an independent session with context and attached to-do preserved. `encrypted_context` and `app_running` are continuation-only. |
@@ -3623,7 +3637,7 @@ Once the client sees that the server supports `client_hello`, it may send:
 {"type":"client_hello","device_id":"<device id>","platform":"android","version":"<version>","build":1,"os":{"name":"Android","version":"<OS version>","sdk":36},"features":["endpoints"],"locale":"en","heartbeat":{"interval":240,"pong_timeout":15}}
 ```
 
-`locale` is the resolved UI language (`zh-Hans` / `en` / `ja`, [i18n.md](i18n.md)), not "Match System". The hub uses it for the text of `notify`, `error` and the like on this connection. A `full`-role connection's value also decides the **user language** (Postgres `settings.user_locale`), used for assistant answers, injected messages, task notifications, bot replies, and pushes to devices without their own `locale`: the first device to report one sets it, and after that only a device reporting a different language than it did before changes it; another device connecting in its own language does not ([i18n.md](i18n.md), "Protocol: telling hub the language"). If no client has ever reported one, it's `zh-Hans`. Omitting `locale` changes neither. When the user changes the language (or the system language changes under Match System), send `client_hello` again right away (with the other fields as before; omitting `features` clears the capability set).
+`locale` is the resolved UI language (`zh-Hans` / `en` / `ja`, [i18n.md](i18n.md)), not "Match System". The hub uses it for the text of `notify`, `error` and the like on this connection. A `full`-role connection's value may seed the account-wide **user language** (`settings.user_locale`, used for assistant answers, generated instructions, task notifications, bot replies, and pushes to devices without their own `locale`) only when no value has ever been stored. After that seed, `client_hello.locale` stays scoped to its connection and only `PUT /api/v1/settings/account-language` changes the account language ([i18n.md](i18n.md), "Protocol: telling hub the language"). Omitting `locale` changes neither. When the user changes this browser's or app's interface language (or the system language changes under Match System), send `client_hello` again right away (with the other fields as before; omitting `features` clears the capability set).
 
 The web client's `device_id` is its notification device id (`web-<uuid>`, #7459): while a connection that named it is open, the hub pushes nothing to that browser's Web Push subscription ("Web Push (browsers)" above). This metadata is only recorded on the current connection and doesn't change the authenticated device identity or permissions. `build` currently accepts any JSON.
 
@@ -7821,3 +7835,36 @@ After an operator deploys the change, register one runner and verify:
 
 Rollback: restore the prior binary and registry. The runner's own locks and
 commands remain compatible; the additive manager table can remain in place.
+
+### Capability-gated Runner handover
+
+All additions are optional and leave the node protocol floor unchanged. Old nodes keep
+`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
+A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
+30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
+if either cannot safely finish. The hub skips its idle polling only for that capability.
+It transfers the package, commits, and displays `deploy_phase: switching` through confirmation.
+
+`node.info.runners` optionally lists `{session, runner_version, protocol, since}`; `since` is
+UTC. A node advertising the capability supplies complete inventory and associates handover
+evidence with its pending update transaction. It also refuses `node.update.confirm` until that
+transaction's Runner handover is complete, so an older hub cannot confirm it prematurely.
+The node reports optional integer `runners_before` and `runners_reattached` after handover,
+including explicit zeroes for an empty inventory. These count the committed transaction's
+Runner inventory, not just processes found by a later scan. A node must retain both counts
+until that update is confirmed or rolled back. Runners that finish during handover must still
+be accounted for as successfully reattached before their idle retirement. The new instance must
+have a different `instance.id`; missing counters, negative counts or unequal counts never
+confirm. The hub persists its pre-transfer count and instance with the deployment and requires
+the handover inventory to cover that count. It withholds `node.update.confirm` on incomplete
+evidence, reports `not_confirmed`, and leaves the existing node watchdog to restore the old binary.
+An eager reconnect must never bypass this check. While reattachment is incomplete, the hub
+refreshes `node.info` within the existing confirmation deadline so progress after the first
+handshake can be confirmed. No new rollback RPC is introduced.
+
+Machine snapshots optionally carry `legacy_runners`, the number of distinct conversations in
+reported Runners whose nonempty version differs from the current node version. Offline inventory
+is hidden. Machines explains that these conversations continue on the previous version and
+switch after finishing; it does not imply that the node update is still waiting for them.
+Old clients ignore added fields and unknown phases; new clients keep their generic deployment
+fallback for unknown phases. Capability production and Runner retirement are separate node work.

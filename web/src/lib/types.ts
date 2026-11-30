@@ -37,7 +37,8 @@ export interface Machine {
   deploying?: boolean;
   can_deploy?: boolean;
   deploy_reason?: string;
-  deploy_phase?: "waiting_idle" | "transferring" | "draining" | "restarting" | "confirming";
+  legacy_runners?: number;
+  deploy_phase?: "switching" | "waiting_idle" | "transferring" | "draining" | "restarting" | "confirming";
   deploy_error?: string;
   /** Where the owning assistant obtained the program for this deployment, when known. */
   deploy_source?: "hub_package" | "local_build";
@@ -1219,6 +1220,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   integrations_v2?: boolean;
   /** Experimental chat timeline highlights Labs toggle (#18813, #18863); off by default and absent from older hubs. */
   timeline_highlights?: boolean;
+  /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
+  agents_highlights?: boolean;
   work_guide?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
