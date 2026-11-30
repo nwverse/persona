@@ -41,7 +41,7 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 
 	// Declaring a conflict, or repeating the exact title of current work, is
 	// deterministic evidence. Neither needs a model to rediscover the overlap.
-	matched := false
+	remaining := eligible[:0]
 	for _, todo := range eligible {
 		declared := false
 		for _, d := range task.DistinctFrom {
@@ -53,16 +53,16 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 		sameTitle := strings.TrimSpace(task.Title) != "" && strings.EqualFold(strings.TrimSpace(task.Title), strings.TrimSpace(todo.Title)) &&
 			!todo.Cancelled() && (todo.DoneAt == nil || time.Since(*todo.DoneAt) <= dispatchRecentClose) && s.reusableDispatchAgent(ctx, todo)
 		if !declared && !sameTitle {
+			remaining = append(remaining, todo)
 			continue
 		}
 		if err := s.checkMatchedDispatchReuse(ctx, task, todo, false); err != nil {
 			return err
 		}
-		matched = true
 	}
-	if matched {
-		return nil
-	}
+	// An accepted separation clears only that task, never other request, Inbox
+	// or semantic matches. Exclude it so it cannot mask another candidate.
+	eligible = remaining
 
 	var exact, bound []Todo
 	for _, todo := range eligible {
