@@ -1,5 +1,5 @@
 // Local changes to an existing board last until the next authoritative list.
-import { conversationID, todoID } from "../../lib/ids-wire";
+import type { ConversationID, TodoID } from "../../lib/ids-wire";
 import { defaultManager } from "../../lib/manager-choice";
 import type { State } from "../../lib/store";
 import { seenCanFile } from "../../lib/todo-details";
@@ -34,7 +34,7 @@ function updateBoard(
   seen: boolean,
 ): TodoBoardProjection {
   const todo = (next ?? before)!;
-  const id = todoID(todo.id);
+  const id = todo.id as TodoID;
   const group = board.status_groups.find((g) => g.entries.some((e) => e.todo_id === id));
   const entry = group?.entries.find((e) => e.todo_id === id);
   const direction = board.direction_groups.find((g) => g.todo_ids.includes(id));
@@ -111,7 +111,7 @@ function updateBoard(
     statusGroups.push({ key: to, total_count: 1, visible_count: 1, entries: [entry ?? { todo_id: id }] });
   }
 
-  const directionId = conversationID(todo.effective_direction_id ?? todo.direction_id ?? "");
+  const directionId = (todo.effective_direction_id ?? todo.direction_id ?? "") as ConversationID;
   const addedDirection = !before && board.direction_groups.find((g) => g.direction_id === directionId);
   const newDirection = () => ({
     direction_id: directionId, todo_ids: [],
@@ -169,10 +169,10 @@ export function patchTodoBoards(
 ): Boards {
   const manager = (before ?? next)?.manager || defaultManager();
   const update = (board: TodoBoardProjection) => updateBoard(board, todos, before, next, seen);
-  const owned = boardsByManager?.get(manager);
+  const owned = boardsByManager?.[manager];
   if (owned) {
     const changed = update(owned);
-    if (changed !== owned) boardsByManager = new Map(boardsByManager).set(manager, changed);
+    if (changed !== owned) boardsByManager = { ...boardsByManager, [manager]: changed };
   }
   if (scopedTodoBoard?.manager === manager && scopedTodoBoard.board) {
     const board = update(scopedTodoBoard.board);

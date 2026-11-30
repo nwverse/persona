@@ -25,10 +25,3 @@ export async function refreshScopedTodoBoard(manager: string, source: TodoBoardP
   }
   if (requested === request) requested = undefined;
 }
-
-export function readBoards({ board, boards_by_manager }: TodoBoardRead) {
-  return {
-    todoBoard: board ?? null,
-    boardsByManager: boards_by_manager ? new Map(Object.entries(boards_by_manager)) : undefined,
-  };
-}

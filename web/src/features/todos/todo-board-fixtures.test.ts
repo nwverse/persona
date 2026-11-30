@@ -97,7 +97,7 @@ describe("shared to-do v2 wire fixtures", () => {
     vi.stubGlobal("fetch", fetch);
     await refreshTodos();
     const { todos, todoBoard, boardsByManager } = getState();
-    expect(boardsByManager?.get("m-0c0c0c")).toEqual(scoped["m-0c0c0c"]);
+    expect(boardsByManager?.["m-0c0c0c"]).toEqual(scoped["m-0c0c0c"]);
     expect(todoBoard?.project_groups?.find((group) => group.project === "release")).toMatchObject({
       todo_ids: ["todo_a_decision", "todo_b_decision"],
       counts: { total: 2, open: 2, needs_you: 2 },
