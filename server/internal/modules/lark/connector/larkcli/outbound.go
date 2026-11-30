@@ -174,6 +174,19 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		options = append(options, userOpt)
 	}
 
+	if excluded {
+		reason := i18n.T(lang, "assistant-outbound.larkcli_chat_excluded")
+		for i := range options {
+			options[i].Disabled = true
+			options[i].UnavailableReason = reason
+			options[i].Hint = ""
+		}
+		return connectorwire.OutboundPrepareResult{
+			Supported: true,
+			Options:   options,
+		}, nil
+	}
+
 	replyTo := strings.TrimSpace(req.ReplyTo)
 	if (replyTo != "" || req.ReplyInThread) && !validLarkReplyMessageID(replyTo) {
 		if req.ReplyInThread {
@@ -229,7 +242,8 @@ func (c *Connector) SendOutbound(ctx context.Context, req connectorwire.Outbound
 			Reason:  i18n.T(lang, "assistant-outbound.larkcli_unsupported_target"),
 		}, nil
 	}
-	if strings.TrimSpace(req.Text) == "" || strings.TrimSpace(req.RequestKey) == "" {
+	requestKey := strings.TrimSpace(req.RequestKey)
+	if strings.TrimSpace(req.Text) == "" || requestKey == "" {
 		return connectorwire.OutboundSendResult{
 			Outcome: connectorwire.OutboundOutcomeRefused,
 			Reason:  "outbound send requires non-empty text and request_key",
@@ -253,15 +267,29 @@ func (c *Connector) SendOutbound(ctx context.Context, req connectorwire.Outbound
 			Reason:  i18n.T(lang, "assistant-outbound.larkcli_not_installed"),
 		}, nil
 	}
+	if c.outboundChatExcluded(ctx, identity, target) {
+		return connectorwire.OutboundSendResult{
+			Outcome: connectorwire.OutboundOutcomeRefused,
+			Reason:  i18n.T(lang, "assistant-outbound.larkcli_chat_excluded"),
+		}, nil
+	}
+	if useReply {
+		if ok, reason := c.verifyReplyTarget(ctx, lang, identity, target, replyTo); !ok {
+			return connectorwire.OutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeRefused,
+				Reason:  reason,
+			}, nil
+		}
+	}
 
 	var (
 		raw json.RawMessage
 		err error
 	)
 	if useReply {
-		raw, err = c.runner.ReplyTextAs(ctx, identity, replyTo, req.Text, req.RequestKey, req.ReplyInThread)
+		raw, err = c.runner.ReplyTextAs(ctx, identity, replyTo, req.Text, requestKey, req.ReplyInThread)
 	} else {
-		raw, err = c.runner.SendTextAs(ctx, identity, target, req.Text, req.RequestKey)
+		raw, err = c.runner.SendTextAs(ctx, identity, target, req.Text, requestKey)
 	}
 	if err != nil {
 		return mapOutboundSendError(lang, err), nil
@@ -280,6 +308,81 @@ func (c *Connector) SendOutbound(ctx context.Context, req connectorwire.Outbound
 			"identity": identity,
 		},
 	}, nil
+}
+
+func (c *Connector) outboundChatExcluded(ctx context.Context, identity, target string) bool {
+	c.inboxMu.Lock()
+	invalid := c.managedInboxVisibilityInvalid
+	_, listed := c.inboxExcludeChats[target]
+	_, managedListed := c.managedInboxExcludeChats[target]
+	allDirect := c.inboxExcludeDirectChats || c.managedInboxExcludeDirectChats
+	c.inboxMu.Unlock()
+	if invalid || listed || managedListed {
+		return true
+	}
+	if !allDirect {
+		return false
+	}
+	if c.runner == nil {
+		return true
+	}
+	chat, err := c.runner.GetChatAs(ctx, identity, target)
+	if err != nil && identity != "user" {
+		chat, err = c.runner.GetChat(ctx, target)
+	}
+	if err != nil {
+		return true
+	}
+	direct, known := directChatType(chat.ChatType, chat.ChatMode)
+	return !known || direct
+}
+
+func (c *Connector) knownReplyMessageChat(replyTo string) (string, bool) {
+	c.inboxMu.Lock()
+	defer c.inboxMu.Unlock()
+	for thread, thing := range c.inboxThings {
+		if strings.TrimSpace(thing.Last) != replyTo {
+			continue
+		}
+		if chatID, ok := chatIDFromThread(thread); ok && chatID != "" {
+			return chatID, true
+		}
+	}
+	return "", false
+}
+
+// verifyReplyTarget verifies that replyTo belongs to target via in-memory
+// inboxThings or read-only `im +messages-mget` before invoking ReplyTextAs.
+// Cross-chat mismatches and absent messages fail closed with Refused; bot-only
+// setups lacking message-read scopes are allowed through once target itself has
+// passed chat-ID and visibility checks.
+func (c *Connector) verifyReplyTarget(ctx context.Context, lang i18n.Lang, identity, target, replyTo string) (bool, string) {
+	if knownChat, ok := c.knownReplyMessageChat(replyTo); ok {
+		if knownChat != target {
+			return false, i18n.T(lang, "assistant-outbound.larkcli_reply_target_mismatch")
+		}
+		return true, ""
+	}
+	msgChat, found, err := c.runner.MessageChatIDAs(ctx, identity, replyTo)
+	if err != nil && identity == "bot" {
+		if userChat, userFound, userErr := c.runner.MessageChatIDAs(ctx, "user", replyTo); userErr == nil {
+			msgChat, found, err = userChat, userFound, nil
+		}
+	}
+	if err != nil {
+		switch adapter.KindOf(err) {
+		case adapter.KindBotNotInChat:
+			return false, i18n.T(lang, "assistant-outbound.bot_not_in_chat")
+		case adapter.KindMissingPermission, adapter.KindNotLoggedIn, adapter.KindExpired, adapter.KindUnsupportedVersion:
+			return true, ""
+		default:
+			return false, i18n.T(lang, "assistant-outbound.larkcli_reply_target_mismatch")
+		}
+	}
+	if !found || msgChat != target {
+		return false, i18n.T(lang, "assistant-outbound.larkcli_reply_target_mismatch")
+	}
+	return true, ""
 }
 
 func (c *Connector) inboxChatTitleLocked(chatID string) string {

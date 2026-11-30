@@ -41,6 +41,12 @@ const (
 	maxOutboundTargetEntries       = 16
 	maxOutboundTargetKeyBytes      = 64
 	maxOutboundTargetValueBytes    = 200
+
+	// outboundCrossChannelReplyMarker replaces a connector-private reply_to
+	// reference when re-probing peer connectors in phase 2 via a plugin-supplied
+	// canonical_target, so a crafted or foreign reply_to (such as an om_ ID) is
+	// never misinterpreted as native to canonical_target.
+	outboundCrossChannelReplyMarker = "cross-channel-reply"
 )
 
 type outboundCandidate struct {
@@ -152,6 +158,9 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 		if len(phase2Idx) > 0 {
 			phase2Req := req
 			phase2Req.Target = canonicalTarget
+			if phase2Req.ReplyTo != "" {
+				phase2Req.ReplyTo = outboundCrossChannelReplyMarker
+			}
 			var wg2 sync.WaitGroup
 			for _, idx := range phase2Idx {
 				wg2.Add(1)
@@ -159,6 +168,14 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 					defer wg2.Done()
 					res2 := invokeOutboundPrepare(prepCtx, candidates[i], phase2Req, canonicalTarget)
 					res2.canonicalTarget = ""
+					if req.ReplyInThread {
+						for j := range res2.options {
+							if !res2.options[j].Disabled {
+								res2.options[j].Disabled = true
+								res2.options[j].UnavailableReason = "cannot reply inside the original thread across channels"
+							}
+						}
+					}
 					results[i] = res2
 				}(idx)
 			}
@@ -493,7 +510,7 @@ func sanitizeOutboundNoSpaceToken(raw string, maxBytes int) string {
 		return ""
 	}
 	for _, r := range val {
-		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			return ""
 		}
 	}
@@ -564,7 +581,7 @@ func sanitizeOutboundToken(raw string, maxBytes int) string {
 		return ""
 	}
 	for _, r := range val {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			return ""
 		}
 	}

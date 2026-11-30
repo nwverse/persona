@@ -19,13 +19,9 @@ const (
 	outboundSourceAccountMaxBytes  = 128
 	outboundRequestKeyMaxBytes     = 200
 	outboundOptionKeyMaxBytes      = 128
+	outboundTextMaxRunes           = 16384
+	outboundMentionsMaxItems       = 100
 )
-
-func isUnsafeOutboundBidi(r rune) bool {
-	return r == 0x061C || r == 0x200E || r == 0x200F ||
-		(r >= 0x202A && r <= 0x202E) ||
-		(r >= 0x2066 && r <= 0x2069)
-}
 
 func cleanOutboundToken(raw string, maxBytes int, allowSpace bool) (string, bool) {
 	val := strings.TrimSpace(raw)
@@ -36,7 +32,7 @@ func cleanOutboundToken(raw string, maxBytes int, allowSpace bool) (string, bool
 		return "", false
 	}
 	for _, r := range val {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			return "", false
 		}
 		if !allowSpace && (r == ' ' || unicode.IsSpace(r)) {
@@ -48,8 +44,8 @@ func cleanOutboundToken(raw string, maxBytes int, allowSpace bool) (string, bool
 
 // CleanOutboundCanonicalTarget trims and validates a canonical conversation
 // target token, rejecting oversized values, invalid UTF-8, control/whitespace/
-// BiDi characters, path separators, dot-dot traversal, and URL query/fragment/
-// percent delimiters. Returns "" when empty or unsafe.
+// Unicode Cf format characters, path separators, dot-dot traversal, and URL
+// query/fragment/percent delimiters. Returns "" when empty or unsafe.
 func CleanOutboundCanonicalTarget(raw string) string {
 	val, ok := cleanOutboundToken(raw, outboundTargetMaxBytes, false)
 	if !ok || val == "" || val == "." || strings.Contains(val, "..") {
@@ -66,15 +62,21 @@ func CleanOutboundCanonicalTarget(raw string) string {
 
 // SanitizeOutboundPrepareParams trims and validates outbound.prepare fields on
 // the serve/proc wire boundary, enforcing schema length caps and rejecting
-// unsafe control, whitespace, or BiDi characters in token fields.
+// unsafe control, whitespace, Unicode Cf format, or path-traversal characters.
 func SanitizeOutboundPrepareParams(p *OutboundPrepareParams) error {
 	ch, ok := cleanOutboundToken(p.Channel, outboundChannelMaxBytes, false)
 	if !ok || ch == "" {
 		return errors.New("outbound.prepare needs a valid channel")
 	}
-	target, ok := cleanOutboundToken(p.Target, outboundTargetMaxBytes, false)
-	if !ok || target == "" {
+	target := CleanOutboundCanonicalTarget(p.Target)
+	if target == "" {
 		return errors.New("outbound.prepare needs a valid target")
+	}
+	if !utf8.ValidString(p.Text) || utf8.RuneCountInString(p.Text) > outboundTextMaxRunes {
+		return errors.New("outbound.prepare received invalid text")
+	}
+	if len(p.Mentions) > outboundMentionsMaxItems {
+		return errors.New("outbound.prepare exceeded maximum mentions")
 	}
 	replyTo, ok := cleanOutboundToken(p.ReplyTo, outboundReplyToMaxBytes, false)
 	if !ok {
@@ -103,8 +105,8 @@ func SanitizeOutboundPrepareResult(res OutboundPrepareResult) OutboundPrepareRes
 }
 
 // SanitizeOutboundSendParams trims and validates outbound.send fields on the
-// serve/proc wire boundary, enforcing schema length caps and refusing
-// reply_in_thread without a valid reply_to reference.
+// serve/proc wire boundary, enforcing schema length caps, non-blank valid text,
+// and refusing reply_in_thread without a valid reply_to reference.
 func SanitizeOutboundSendParams(p *OutboundSendParams) error {
 	reqKey, ok := cleanOutboundToken(p.RequestKey, outboundRequestKeyMaxBytes, false)
 	if !ok || reqKey == "" {
@@ -118,8 +120,8 @@ func SanitizeOutboundSendParams(p *OutboundSendParams) error {
 	if !ok || ch == "" {
 		return errors.New("outbound.send needs a valid channel")
 	}
-	target, ok := cleanOutboundToken(p.Target, outboundTargetMaxBytes, false)
-	if !ok || target == "" {
+	target := CleanOutboundCanonicalTarget(p.Target)
+	if target == "" {
 		return errors.New("outbound.send needs a valid target")
 	}
 	resolvedTarget, ok := cleanOutboundToken(p.ResolvedTarget, outboundResolvedTargetMaxBytes, true)
@@ -133,8 +135,11 @@ func SanitizeOutboundSendParams(p *OutboundSendParams) error {
 	if p.ReplyInThread && replyTo == "" {
 		return errors.New("outbound.send requires reply_to when reply_in_thread is set")
 	}
-	if p.Text == "" {
-		return errors.New("outbound.send needs request_key, option_key, channel, target and text")
+	if strings.TrimSpace(p.Text) == "" || !utf8.ValidString(p.Text) || utf8.RuneCountInString(p.Text) > outboundTextMaxRunes {
+		return errors.New("outbound.send needs valid non-empty text within the schema limit")
+	}
+	if len(p.Mentions) > outboundMentionsMaxItems {
+		return errors.New("outbound.send exceeded maximum mentions")
 	}
 	p.RequestKey = reqKey
 	p.OptionKey = optKey

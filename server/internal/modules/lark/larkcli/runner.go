@@ -610,6 +610,70 @@ func (r *Runner) GetChatAs(ctx context.Context, identity, chatID string) (Chat, 
 	return chat, nil
 }
 
+// MessageChatIDAs looks up the chat_id that owns messageID via read-only
+// `im +messages-mget` under the explicit identity ("bot" or "user").
+// Returns ("", false, nil) when the command returned a valid response that did
+// not contain a chat_id for messageID.
+func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string) (string, bool, error) {
+	if r == nil {
+		return "", false, &Error{Kind: KindNotInstalled}
+	}
+	if identity != "bot" && identity != "user" {
+		return "", false, ErrInvalidIdentity
+	}
+	if !ValidMessageID(messageID) {
+		return "", false, ErrInvalidMessageID
+	}
+	out, err := r.executeAs(ctx, []string{"im", "+messages-mget", "--message-ids", messageID, "--no-reactions"}, outputJSON, identity)
+	if err != nil {
+		return "", false, err
+	}
+	var env struct {
+		OK    *bool           `json:"ok"`
+		Code  json.RawMessage `json:"code"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return "", false, cliError(KindOther, errors.New("invalid message JSON"))
+	}
+	code := parseErrorCode(env.Code)
+	if (env.OK != nil && !*env.OK) || (code != "" && code != "0") || hasJSONError(env.Error) {
+		classified := classifyFailure(commandResult{stdout: out})
+		if classified == nil {
+			classified = cliError(KindOther, errors.New("message query failed"))
+		}
+		return "", false, classified
+	}
+	var page MessagePage
+	if err := decodeData(out, &page); err == nil {
+		for _, m := range page.Messages {
+			if m.MessageID == messageID {
+				cid := strings.TrimSpace(m.ChatID)
+				if ValidChatID(cid) {
+					return cid, true, nil
+				}
+			}
+		}
+	}
+	var raw struct {
+		Items []struct {
+			MessageID string `json:"message_id"`
+			ChatID    string `json:"chat_id"`
+		} `json:"items"`
+	}
+	if err := decodeData(out, &raw); err == nil {
+		for _, item := range raw.Items {
+			if item.MessageID == messageID {
+				cid := strings.TrimSpace(item.ChatID)
+				if ValidChatID(cid) {
+					return cid, true, nil
+				}
+			}
+		}
+	}
+	return "", false, nil
+}
+
 // ListDirectChats lists the user's direct (p2p) chats, most recently active
 // first. It needs the user identity, like every Inbox read.
 func (r *Runner) ListDirectChats(ctx context.Context, limit int) (ChatList, error) {

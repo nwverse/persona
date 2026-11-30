@@ -91,6 +91,33 @@ if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-send" ]; then
   esac
   exit 0
 fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-mget" ]; then
+  if [ "${LARKCLI_OUTBOUND_MGET:-ok}" = "missing_permission" ]; then
+    printf '%s\n' '{"error":{"type":"permission","message":"missing required scope im:message:readonly"}}' >&2
+    exit 1
+  fi
+  msg=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--message-ids" ]; then msg="$arg"; fi
+    prev="$arg"
+  done
+  case "$msg" in
+    om_example_parent_1)
+      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_parent_1","chat_id":"oc_example_group"}]}}'
+      ;;
+    om_example_other_chat)
+      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_other_chat","chat_id":"oc_example_other"}]}}'
+      ;;
+    om_example_missing)
+      printf '%s\n' '{"ok":true,"data":{"messages":[]}}'
+      ;;
+    *)
+      printf '%s\n' '{"ok":true,"data":{"messages":[]}}'
+      ;;
+  esac
+  exit 0
+fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-reply" ]; then
   case "${LARKCLI_OUTBOUND_REPLY:-ok}" in
     bot_not_in_chat)
@@ -376,7 +403,12 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 
 	// Verify zh-Hans and ja localizations exist and are distinct from raw keys.
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		for _, key := range []string{"assistant-outbound.larkcli_cross_channel_thread_unsupported", "assistant-outbound.larkcli_cross_channel_reply_as_new"} {
+		for _, key := range []string{
+			"assistant-outbound.larkcli_cross_channel_thread_unsupported",
+			"assistant-outbound.larkcli_cross_channel_reply_as_new",
+			"assistant-outbound.larkcli_chat_excluded",
+			"assistant-outbound.larkcli_reply_target_mismatch",
+		} {
 			got := i18n.T(lang, key)
 			if got == "" || got == key {
 				t.Fatalf("missing localization for %s %s: %q", lang, key, got)
@@ -480,5 +512,114 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 	delta = strings.TrimPrefix(string(afterLog), string(beforeLog))
 	if !strings.Contains(delta, "--as bot") || strings.Contains(delta, "--as user") || strings.Contains(delta, "+messages-send") {
 		t.Fatalf("bot reply failure fell back: %q", delta)
+	}
+
+	// 11. Trimmed RequestKey is forwarded cleanly to CLI without whitespace.
+	t.Setenv("LARKCLI_OUTBOUND_REPLY", "ok")
+	beforeLog = afterLog
+	trimRes, err := c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		RequestKey: "  rk_trimmed_1  ", OptionKey: "bot", Channel: "lark",
+		Target: "oc_example_group", Text: "Trimmed key",
+	})
+	if err != nil || trimRes.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("trimmed RequestKey send = %+v, err=%v", trimRes, err)
+	}
+	afterLog, _ = os.ReadFile(logPath)
+	delta = strings.TrimPrefix(string(afterLog), string(beforeLog))
+	if !strings.Contains(delta, "--idempotency-key rk_trimmed_1 ") && !strings.HasSuffix(strings.TrimSpace(delta), "--idempotency-key rk_trimmed_1") {
+		if !strings.Contains(delta, "--idempotency-key rk_trimmed_1") || strings.Contains(delta, "--idempotency-key   rk_trimmed_1") {
+			t.Fatalf("RequestKey was not trimmed before CLI invocation: %q", delta)
+		}
+	}
+
+	// 12. Same-chat reply_to ownership verification refuses cross-chat and missing messages with ZERO +messages-reply calls.
+	beforeLog = afterLog
+	for _, badMsg := range []string{"om_example_other_chat", "om_example_missing"} {
+		mismatch, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+			RequestKey: "rk_mismatch_" + badMsg, OptionKey: "bot", Channel: "lark",
+			Target: "oc_example_group", Text: "Cross-chat spoof",
+			ReplyTo: badMsg, ReplyInThread: false,
+		})
+		if err != nil || mismatch.Outcome != connectorwire.OutboundOutcomeRefused ||
+			mismatch.Reason != i18n.T(i18n.En, "assistant-outbound.larkcli_reply_target_mismatch") {
+			t.Fatalf("mismatch (%s) = %+v, err=%v, want refused mismatch", badMsg, mismatch, err)
+		}
+	}
+	afterLog, _ = os.ReadFile(logPath)
+	delta = strings.TrimPrefix(string(afterLog), string(beforeLog))
+	if strings.Contains(delta, "+messages-reply") || strings.Contains(delta, "+messages-send") {
+		t.Fatalf("cross-chat reply_to invoked write CLI: %q", delta)
+	}
+
+	// 13. In-memory inboxThings mismatch refuses with ZERO CLI calls.
+	c.inboxMu.Lock()
+	c.inboxThings = map[string]connectorwire.InboxThing{
+		"larkcli:chat:oc_example_other": {Last: "om_example_mem_other"},
+	}
+	c.inboxMu.Unlock()
+	beforeLog = afterLog
+	memMismatch, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+		RequestKey: "rk_mem_mismatch", OptionKey: "bot", Channel: "lark",
+		Target: "oc_example_group", Text: "Mem mismatch",
+		ReplyTo: "om_example_mem_other", ReplyInThread: true,
+	})
+	if err != nil || memMismatch.Outcome != connectorwire.OutboundOutcomeRefused {
+		t.Fatalf("in-memory mismatch = %+v, err=%v, want refused", memMismatch, err)
+	}
+	afterLog, _ = os.ReadFile(logPath)
+	if string(afterLog) != string(beforeLog) {
+		t.Fatalf("in-memory mismatch invoked CLI: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
+	}
+
+	// 14. Bot-only missing message-read permission does not break legitimate native replies.
+	t.Setenv("LARKCLI_OUTBOUND_MGET", "missing_permission")
+	botOnlyRes, err := c.SendOutbound(context.Background(), connectorwire.OutboundSend{
+		RequestKey: "rk_bot_only_mget", OptionKey: "bot", Channel: "lark",
+		Target: "oc_example_group", Text: "Bot only reply",
+		ReplyTo: "om_example_parent_1", ReplyInThread: false,
+	})
+	if err != nil || botOnlyRes.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("bot-only missing mget scope send = %+v, err=%v, want sent", botOnlyRes, err)
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET", "ok")
+
+	// 15. Visibility-excluded chats are disabled in PrepareOutbound and refused in SendOutbound with ZERO writes.
+	if err := c.SetManagedInboxVisibility([]string{"oc_example_excluded"}, false); err != nil {
+		t.Fatal(err)
+	}
+	exclPrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "lark", Target: "oc_example_excluded", Text: "hi",
+	})
+	if err != nil || len(exclPrep.Options) == 0 {
+		t.Fatalf("excluded prepare = %+v, err=%v", exclPrep, err)
+	}
+	for _, opt := range exclPrep.Options {
+		if !opt.Disabled || opt.UnavailableReason != i18n.T(i18n.En, "assistant-outbound.larkcli_chat_excluded") ||
+			opt.ResolvedName != "" || opt.ChatScope != connectorwire.OutboundChatScopeUnknown {
+			t.Fatalf("excluded prepare option = %+v", opt)
+		}
+	}
+	beforeLog, _ = os.ReadFile(logPath)
+	exclSend, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+		RequestKey: "rk_excl_send", OptionKey: "bot", Channel: "lark",
+		Target: "oc_example_excluded", Text: "Must refuse excluded",
+	})
+	if err != nil || exclSend.Outcome != connectorwire.OutboundOutcomeRefused ||
+		exclSend.Reason != i18n.T(i18n.En, "assistant-outbound.larkcli_chat_excluded") {
+		t.Fatalf("excluded send = %+v, err=%v, want refused excluded", exclSend, err)
+	}
+	afterLog, _ = os.ReadFile(logPath)
+	if string(afterLog) != string(beforeLog) {
+		t.Fatalf("excluded send invoked CLI: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
+	}
+	if err := c.SetManagedInboxVisibility(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	exclDMSend, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+		RequestKey: "rk_excl_dm", OptionKey: "user", Channel: "lark",
+		Target: "oc_example_owner_dm", Text: "Must refuse excluded DM",
+	})
+	if err != nil || exclDMSend.Outcome != connectorwire.OutboundOutcomeRefused {
+		t.Fatalf("excluded DM send = %+v, err=%v, want refused", exclDMSend, err)
 	}
 }

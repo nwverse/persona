@@ -471,7 +471,7 @@ func TestExtmgrOutboundPrepareTwoPhaseCanonicalTarget(t *testing.T) {
 		t.Fatalf("call counts resolver=%d lark=%d mail=%d, want 1, 2, 1",
 			resolverCalls.Load(), larkCalls.Load(), mailCalls.Load())
 	}
-	if larkPhase2Req.Target != "oc_example_group" || larkPhase2Req.ReplyTo != "700555111" ||
+	if larkPhase2Req.Target != "oc_example_group" || larkPhase2Req.ReplyTo != outboundCrossChannelReplyMarker ||
 		larkPhase2Req.SourceAccount != "acct_2" || larkPhase2ID != connectorwire.OutboundIdentityUser {
 		t.Fatalf("phase 2 req=%+v prefID=%q", larkPhase2Req, larkPhase2ID)
 	}
@@ -614,6 +614,8 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 			{"slash", "oc_a/oc_b", false, "7001"},
 			{"whitespace", "oc_a oc_b", false, "7001"},
 			{"bidi", "oc_a\u202e1", false, "7001"},
+			{"zwsp_cf", "700123456\u200b", false, "7001"},
+			{"bom_cf", "oc_a\ufeff", false, "7001"},
 			{"same_as_req", "700123456", false, "700123456"},
 			{"unresolved_emitter", "oc_spoof", true, ""},
 		} {
@@ -861,6 +863,89 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 		if res.Options[0].Key != "larkcli:bot" || !res.Options[0].Disabled ||
 			res.Options[0].UnavailableReason != "bot not in dm" || res.Options[0].DispatchTarget != "oc_example_owner_dm" {
 			t.Fatalf("phase-2 disabled dm option = %+v", res.Options[0])
+		}
+	})
+
+	t.Run("phase 2 sanitizes foreign om_ reply_to and forces reply_in_thread fail-closed", func(t *testing.T) {
+		reg := connector.NewRegistry(nil)
+		var gotPhase2ReplyTo string
+		resolver := &testOutboundConnector{
+			id: "plugpriv", name: "Private Plugin", caps: []connector.Capability{connector.CapOutboundSend},
+			prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				return connector.OutboundPrepareResult{
+					Supported:       true,
+					CanonicalTarget: "oc_example_group",
+					Options: []connector.OutboundOption{{
+						OptionKey:      "acct:1",
+						Label:          "Me",
+						Identity:       connector.OutboundIdentityUser,
+						ResolvedTarget: "700123456",
+					}},
+				}, nil
+			},
+		}
+		peer := &testOutboundConnector{
+			id: "larkcli", name: "Lark via lark-cli", caps: []connector.Capability{connector.CapOutboundSend},
+			prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				if req.Target != "oc_example_group" {
+					return connector.OutboundPrepareResult{
+						Supported: true,
+						Options:   []connector.OutboundOption{{OptionKey: "bot", Label: "Bot", Identity: connector.OutboundIdentityBot, Disabled: true}},
+					}, nil
+				}
+				gotPhase2ReplyTo = req.ReplyTo
+				// Intentionally return enabled option even under ReplyInThread to verify extmgr defense-in-depth.
+				return connector.OutboundPrepareResult{
+					Supported: true,
+					Options: []connector.OutboundOption{{
+						OptionKey:      "bot",
+						Label:          "Bot",
+						Identity:       connector.OutboundIdentityBot,
+						ResolvedTarget: req.Target,
+					}},
+				}, nil
+			},
+		}
+		if err := reg.Add(resolver); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Add(peer); err != nil {
+			t.Fatal(err)
+		}
+		m := newTestManager(t)
+		m.connectors = reg
+
+		// Plain quote-reply with crafted om_ reply_to: phase 2 must NOT see raw om_victim_secret.
+		resPlain, err := m.outboundPrepare(context.Background(), assistantwire.InboxOutboundPrepareParams{
+			Channel: "lark", Target: "700123456", Text: "hi",
+			ReplyTo: "om_victim_secret", ReplyInThread: false,
+		})
+		if err != nil {
+			t.Fatalf("plain phase 2 prepare: %v", err)
+		}
+		if gotPhase2ReplyTo != outboundCrossChannelReplyMarker || strings.HasPrefix(gotPhase2ReplyTo, "om_") {
+			t.Fatalf("phase 2 leaked raw om_ reply_to: %q", gotPhase2ReplyTo)
+		}
+		if len(resPlain.Options) != 2 || resPlain.Options[0].Disabled {
+			t.Fatalf("plain phase 2 options = %+v", resPlain.Options)
+		}
+
+		// Thread reply with crafted om_ reply_to: phase 2 options MUST be forced disabled.
+		resThread, err := m.outboundPrepare(context.Background(), assistantwire.InboxOutboundPrepareParams{
+			Channel: "lark", Target: "700123456", Text: "hi",
+			ReplyTo: "om_victim_secret", ReplyInThread: true,
+		})
+		if err != nil {
+			t.Fatalf("thread phase 2 prepare: %v", err)
+		}
+		if gotPhase2ReplyTo != outboundCrossChannelReplyMarker {
+			t.Fatalf("thread phase 2 reply_to = %q", gotPhase2ReplyTo)
+		}
+		if len(resThread.Options) != 2 || !resThread.Options[0].Disabled || resThread.Options[0].UnavailableReason == "" {
+			t.Fatalf("thread phase 2 option must be forced disabled: %+v", resThread.Options[0])
+		}
+		if resThread.Options[1].Disabled {
+			t.Fatalf("phase-1 originating option must remain enabled: %+v", resThread.Options[1])
 		}
 	})
 }

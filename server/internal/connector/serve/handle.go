@@ -409,7 +409,10 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, err
 		}
 		if err := SanitizeOutboundSendParams(&p); err != nil {
-			return nil, err
+			return OutboundSendResult{
+				Outcome: connector.OutboundOutcomeRefused,
+				Reason:  err.Error(),
+			}, nil
 		}
 		return s.outbound.do(p.RequestKey, func() (OutboundSendResult, error) {
 			return o.SendOutbound(ctx, p)
