@@ -134,14 +134,16 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     // stands for, the launcher's own --model when it fixes it); a launcher that fixes it says why under it
     const runsModel = defaultRuns(l, list, followed);
     p.defaultModel = runsModel;
+    const followsAgents = Boolean(!locked && followed.model);
     const first: PanelModel = {
       id: DEFAULT_ROW,
-      name: runsModel ? t("lib-launcher-models.default_named", { name: runsModel }) : t("lib-launcher-models.default"),
+      name: t(followsAgents ? "lib-new-agent-panel.follow_agents" : "lib-new-agent-panel.follow_launcher"),
       efforts: effortChoices(list, "", followed, rule),
       providerDefault: true,
     };
     const note = locked || folded?.description || (nativeOmp ? t("newagent.follow_launcher") : undefined);
-    if (note) first.description = note;
+    const detail = [runsModel, note].filter(Boolean).join(" · ");
+    if (detail) first.description = detail;
     const defaultEffort = settingsEffort(agent, choice, followed, l) || (agent === "codex" ? undefined : d?.default_effort);
     if (defaultEffort) first.defaultEffort = defaultEffort;
     if (folded?.resolved) first.resolved = folded.resolved;
@@ -152,6 +154,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
       for (const m of all) {
         if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
+        if (m.default && !m.custom) row.currentDefault = true;
         if (m.description) row.description = m.description;
         if (m.resolved) row.resolved = m.resolved;
         if (m.aliases?.length) row.aliases = m.aliases;
