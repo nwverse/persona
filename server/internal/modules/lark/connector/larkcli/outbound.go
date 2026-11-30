@@ -2,6 +2,7 @@ package larkcli
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +14,12 @@ import (
 )
 
 const sendAsUserScope = "im:message:send_as_user"
+
+// validLarkReplyMessageID reports whether id is a safe Lark Open Platform
+// message ID ("om_...") suitable for lark-cli im +messages-reply.
+func validLarkReplyMessageID(id string) bool {
+	return strings.HasPrefix(id, "om_") && len(id) > 3 && adapter.ValidMessageID(id)
+}
 
 var _ connectorwire.OutboundSender = (*Connector)(nil)
 
@@ -167,6 +174,30 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		options = append(options, userOpt)
 	}
 
+	replyTo := strings.TrimSpace(req.ReplyTo)
+	if (replyTo != "" || req.ReplyInThread) && !validLarkReplyMessageID(replyTo) {
+		if req.ReplyInThread {
+			// Fail closed: never allow posting a top-level message when a
+			// reply inside an unaddressable cross-channel thread was requested.
+			reason := i18n.T(lang, "assistant-outbound.larkcli_cross_channel_thread_unsupported")
+			for i := range options {
+				if !options[i].Disabled {
+					options[i].Disabled = true
+					options[i].UnavailableReason = reason
+				}
+			}
+		} else {
+			// Plain quote-reply across channels: allow sending as a new chat
+			// message with an explicit hint on selectable options.
+			hint := i18n.T(lang, "assistant-outbound.larkcli_cross_channel_reply_as_new")
+			for i := range options {
+				if !options[i].Disabled {
+					options[i].Hint = hint
+				}
+			}
+		}
+	}
+
 	return connectorwire.OutboundPrepareResult{
 		Supported: true,
 		Options:   options,
@@ -204,6 +235,18 @@ func (c *Connector) SendOutbound(ctx context.Context, req connectorwire.Outbound
 			Reason:  "outbound send requires non-empty text and request_key",
 		}, nil
 	}
+	replyTo := strings.TrimSpace(req.ReplyTo)
+	useReply := false
+	if replyTo != "" || req.ReplyInThread {
+		if validLarkReplyMessageID(replyTo) {
+			useReply = true
+		} else if req.ReplyInThread {
+			return connectorwire.OutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeRefused,
+				Reason:  i18n.T(lang, "assistant-outbound.larkcli_cross_channel_thread_unsupported"),
+			}, nil
+		}
+	}
 	if c == nil || c.runner == nil {
 		return connectorwire.OutboundSendResult{
 			Outcome: connectorwire.OutboundOutcomeUnavailable,
@@ -211,11 +254,23 @@ func (c *Connector) SendOutbound(ctx context.Context, req connectorwire.Outbound
 		}, nil
 	}
 
-	raw, err := c.runner.SendTextAs(ctx, identity, target, req.Text, req.RequestKey)
+	var (
+		raw json.RawMessage
+		err error
+	)
+	if useReply {
+		raw, err = c.runner.ReplyTextAs(ctx, identity, replyTo, req.Text, req.RequestKey, req.ReplyInThread)
+	} else {
+		raw, err = c.runner.SendTextAs(ctx, identity, target, req.Text, req.RequestKey)
+	}
 	if err != nil {
 		return mapOutboundSendError(lang, err), nil
 	}
 	ref := proto.CleanMessageRef(adapter.SentMessageID(raw))
+	if useReply && ref == replyTo {
+		// Never record the parent message id as the newly created reply's ref.
+		ref = ""
+	}
 	return connectorwire.OutboundSendResult{
 		Outcome:      connectorwire.OutboundOutcomeSent,
 		MessageRef:   ref,

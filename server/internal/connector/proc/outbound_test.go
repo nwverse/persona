@@ -289,3 +289,175 @@ func TestProcOutboundOutcomeNormalizationAndUndeclaredCapability(t *testing.T) {
 		t.Fatalf("oversized post-send reply = %+v (err=%v), want outcome=unknown with limit 512 reason", got, err)
 	}
 }
+
+func TestProcOutboundReplyCanonicalTargetAndBoundarySanitization(t *testing.T) {
+	var (
+		gotPrep connector.OutboundPrepare
+		gotSend connector.OutboundSend
+	)
+	backend := &fakeOutboundConnector{
+		id:   "canonicalplug",
+		caps: []connector.Capability{connector.CapOutboundSend},
+		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			gotPrep = req
+			switch req.Target {
+			case "700123456":
+				return connector.OutboundPrepareResult{
+					Supported:       true,
+					CanonicalTarget: "  oc_example_canonical  ",
+					Options: []connector.OutboundOption{{
+						OptionKey:      "acct:1",
+						Label:          "Me (Example)",
+						Identity:       connector.OutboundIdentityUser,
+						ChatScope:      connector.OutboundChatScopeGroup,
+						ResolvedTarget: "700123456",
+					}},
+				}, nil
+			case "700_unsafe_traversal":
+				return connector.OutboundPrepareResult{
+					Supported:       true,
+					CanonicalTarget: "../etc/passwd",
+					Options: []connector.OutboundOption{{
+						OptionKey: "acct:1",
+						Label:     "Me",
+						Identity:  connector.OutboundIdentityUser,
+					}},
+				}, nil
+			case "700_unsafe_bidi":
+				return connector.OutboundPrepareResult{
+					Supported:       true,
+					CanonicalTarget: "oc_bad\u202e1",
+					Options: []connector.OutboundOption{{
+						OptionKey: "acct:1",
+						Label:     "Me",
+						Identity:  connector.OutboundIdentityUser,
+					}},
+				}, nil
+			case "700_unsupported":
+				return connector.OutboundPrepareResult{
+					Supported:       false,
+					CanonicalTarget: "oc_should_be_dropped",
+				}, nil
+			default:
+				// Legacy plugin omitting CanonicalTarget.
+				return connector.OutboundPrepareResult{
+					Supported: true,
+					Options: []connector.OutboundOption{{
+						OptionKey: "acct:1",
+						Label:     "Legacy",
+						Identity:  connector.OutboundIdentityUser,
+					}},
+				}, nil
+			}
+		},
+		sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
+			gotSend = req
+			return connector.OutboundSendResult{
+				Outcome:    connector.OutboundOutcomeSent,
+				MessageRef: "700999888",
+			}, nil
+		},
+	}
+
+	c := pipedConn(t, backend, []connector.Capability{connector.CapOutboundSend})
+
+	// Prepare forwards trimmed ReplyTo, ReplyInThread, SourceAccount and returns trimmed CanonicalTarget.
+	prep, err := c.PrepareOutbound(context.Background(), connector.OutboundPrepare{
+		Channel:       " lark ",
+		Target:        " 700123456 ",
+		Text:          "Hello reply",
+		ReplyTo:       " 700555111 ",
+		ReplyInThread: true,
+		SourceAccount: " acct_1 ",
+	})
+	if err != nil || !prep.Supported || prep.CanonicalTarget != "oc_example_canonical" {
+		t.Fatalf("PrepareOutbound canonical = %+v, err=%v", prep, err)
+	}
+	if gotPrep.Target != "700123456" || gotPrep.ReplyTo != "700555111" || !gotPrep.ReplyInThread || gotPrep.SourceAccount != "acct_1" {
+		t.Fatalf("backend saw prepare = %+v", gotPrep)
+	}
+
+	// Unsafe CanonicalTarget values are stripped on the serve/proc boundary.
+	for _, tgt := range []string{"700_unsafe_traversal", "700_unsafe_bidi"} {
+		res, err := c.PrepareOutbound(context.Background(), connector.OutboundPrepare{
+			Channel: "lark", Target: tgt, Text: "hi",
+		})
+		if err != nil || !res.Supported || res.CanonicalTarget != "" {
+			t.Fatalf("unsafe canonical target (%s) = %+v, err=%v, want empty canonical_target", tgt, res, err)
+		}
+	}
+
+	// Unsupported channel strips CanonicalTarget.
+	unsup, err := c.PrepareOutbound(context.Background(), connector.OutboundPrepare{
+		Channel: "lark", Target: "700_unsupported", Text: "hi",
+	})
+	if err != nil || unsup.Supported || unsup.CanonicalTarget != "" || len(unsup.Options) != 0 {
+		t.Fatalf("unsupported canonical = %+v, err=%v", unsup, err)
+	}
+
+	// Legacy plugin omitting CanonicalTarget keeps backward compatibility.
+	legacy, err := c.PrepareOutbound(context.Background(), connector.OutboundPrepare{
+		Channel: "lark", Target: "oc_legacy", Text: "hi",
+	})
+	if err != nil || !legacy.Supported || legacy.CanonicalTarget != "" || len(legacy.Options) != 1 {
+		t.Fatalf("legacy prepare = %+v, err=%v", legacy, err)
+	}
+
+	// Oversized / unsafe ReplyTo or SourceAccount is rejected before RPC.
+	if _, err := c.PrepareOutbound(context.Background(), connector.OutboundPrepare{
+		Channel: "lark", Target: "oc_legacy", Text: "hi", ReplyTo: "bad reply id",
+	}); err == nil {
+		t.Fatal("expected error for whitespace in ReplyTo")
+	}
+	if _, err := c.PrepareOutbound(context.Background(), connector.OutboundPrepare{
+		Channel: "lark", Target: "oc_legacy", Text: "hi", SourceAccount: strings.Repeat("a", 129),
+	}); err == nil {
+		t.Fatal("expected error for oversized SourceAccount")
+	}
+
+	// SendOutbound forwards ReplyTo and ReplyInThread cleanly.
+	sent, err := c.SendOutbound(context.Background(), connector.OutboundSend{
+		RequestKey:     "rk_reply_1",
+		OptionKey:      "acct:1",
+		Channel:        "lark",
+		Target:         "700123456",
+		ResolvedTarget: "700123456",
+		Text:           "In thread",
+		ReplyTo:        " 700555111 ",
+		ReplyInThread:  true,
+	})
+	if err != nil || sent.Outcome != connector.OutboundOutcomeSent || sent.MessageRef != "700999888" {
+		t.Fatalf("SendOutbound reply = %+v, err=%v", sent, err)
+	}
+	if gotSend.ReplyTo != "700555111" || !gotSend.ReplyInThread {
+		t.Fatalf("backend saw send = %+v", gotSend)
+	}
+
+	// SendOutbound refuses reply_in_thread without reply_to or malformed reply_to before calling backend.
+	callsBefore := backend.sendCalls.Load()
+	refusedNoRef, err := c.SendOutbound(context.Background(), connector.OutboundSend{
+		RequestKey:    "rk_no_ref",
+		OptionKey:     "acct:1",
+		Channel:       "lark",
+		Target:        "700123456",
+		Text:          "Should refuse",
+		ReplyInThread: true,
+	})
+	if err != nil || refusedNoRef.Outcome != connector.OutboundOutcomeRefused {
+		t.Fatalf("reply_in_thread without reply_to = %+v, err=%v, want refused", refusedNoRef, err)
+	}
+	refusedBadRef, err := c.SendOutbound(context.Background(), connector.OutboundSend{
+		RequestKey: "rk_bad_ref",
+		OptionKey:  "acct:1",
+		Channel:    "lark",
+		Target:     "700123456",
+		Text:       "Should refuse",
+		ReplyTo:    "om_bad\nline",
+	})
+	if err != nil || refusedBadRef.Outcome != connector.OutboundOutcomeRefused {
+		t.Fatalf("malformed reply_to = %+v, err=%v, want refused", refusedBadRef, err)
+	}
+	if backend.sendCalls.Load() != callsBefore {
+		t.Fatalf("backend sendCalls rose from %d to %d on refused boundary validation", callsBefore, backend.sendCalls.Load())
+	}
+}
