@@ -57,6 +57,14 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
 
     /// Type-erased destination keeps `NavigationStack` / `MainPagesStackTests` frame sizes flat across all 12 subpages.
     @MainActor var destination: AnyView {
+        #if os(iOS)
+        AnyView(page.dismissedWhenHidden(navigationPage))
+        #else
+        page
+        #endif
+    }
+
+    @MainActor private var page: AnyView {
         switch self {
         case .routines: AnyView(AssistantRoutinesView())
         case .runs: AnyView(AssistantRunsView())

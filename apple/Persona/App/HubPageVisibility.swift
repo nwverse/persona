@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Observation
+import SwiftUI
 
 nonisolated enum HubNavigationPage: String, Sendable {
     case inbox, todos, routines
@@ -140,6 +141,36 @@ extension ShellPage {
         case .routines: .routines
         default: nil
         }
+    }
+}
+
+extension AssistantProfileRoute {
+    var navigationPage: HubNavigationPage? {
+        switch self {
+        case .routines: .routines
+        default: nil
+        }
+    }
+}
+
+/// A page pushed over the profile goes back to it when the hub hides that page (the pushed page can sit on any stack
+/// that holds `AssistantProfileRoute`, so it dismisses itself rather than being popped by its host).
+private struct DismissWhenHidden: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    var page: HubNavigationPage
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: model.hiddenNavigationPages, initial: true) { _, hidden in
+                if hidden.contains(page) { dismiss() }
+            }
+    }
+}
+
+extension View {
+    @ViewBuilder func dismissedWhenHidden(_ page: HubNavigationPage?) -> some View {
+        if let page { modifier(DismissWhenHidden(page: page)) } else { self }
     }
 }
 #endif
