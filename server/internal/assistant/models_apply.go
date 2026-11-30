@@ -51,6 +51,13 @@ func (s *Service) applyModelBinding(ctx context.Context, id string, params map[s
 			b.Model = "" // the parent explicitly ran without a model override
 		}
 	}
+	if id == "agent.new" && b.Model != "" {
+		if _, set := params["explicit_model"]; !set {
+			// The model new Agents run on is named for this start as concretely as a tier's: a managed gateway node
+			// keeps it instead of dropping a Claude ID it only took for a default (node launcher_settings.go).
+			params["explicit_model"] = b.Model
+		}
+	}
 	if rawOrch, hasOrch := params["orchestrator"]; hasOrch {
 		orch, err := parseOrchestratorParam(rawOrch)
 		if err != nil {
