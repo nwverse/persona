@@ -11,7 +11,7 @@ import (
 
 // Recognize explicit recommendation labels. Prose is advisory evidence and never blocks acceptance.
 var nextStepLine = lazyre.New(`(?i)^(?:suggested next steps?|recommended next steps?|next steps?|recommendations?|next|建议(?:的)?下一步|下一步(?:建议)?|建议|次のステップ|提案)(?:[[:space:]]*[:：][[:space:]]*(.*))?$`) // i18n-ignore: labels found in agent reports
-var recommendationLine = lazyre.New(`(?i)^(?:I recommend[[:space:]]+|建议[[:space:]]*)(.+)$`)                                                                                                         // i18n-ignore: recommendation wording in agent reports
+var recommendationLine = lazyre.New(`(?i)(?:^|[。！？][[:space:]]*|[.!?][[:space:]]+)(?:I recommend[[:space:]]+|建议[[:space:]]*)([^。！？]+)`)                                                             // i18n-ignore: recommendation wording in agent reports
 var recommendationBullet = lazyre.New(`^(?:[-*]|[0-9]+[.)])[[:space:]]+(.+)$`)
 
 func (s *Service) reviewNextStepAdvisory(ctx context.Context, parent Todo, note, reason, scope, followUpID string) string {
