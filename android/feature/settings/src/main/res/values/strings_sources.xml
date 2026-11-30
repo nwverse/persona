@@ -513,4 +513,6 @@
     <string name="settings_src_orch_err_recursive">Planner and Executor cannot use an Orchestrator model.</string>
     <string name="settings_src_orch_err_model_id">Orchestrator role model ID is invalid.</string>
     <string name="settings_src_orch_follow_resolved">Follow default (%1$s)</string>
+    <string name="settings_src_codex_model_ignored">Saved model “%1$s” in config.toml is invalid and cannot be sent by Codex. Choose a valid model or reset to default.</string>
+    <string name="settings_src_codex_model_ignored_suggest">Saved model “%1$s” in config.toml is invalid and cannot be sent by Codex. Use “%2$s” instead, or reset to default.</string>
 </resources>

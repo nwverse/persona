@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -93,6 +94,39 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 		er.IgnoredModel != "GPT-6.2 Sol" || er.SuggestedModel != "gpt-6.2-sol" ||
 		er.Effort != "high" || !strings.Contains(er.Warning, "gpt-6.2-sol") {
 		t.Fatalf("unexpected assistant effective_resolved: %+v", er)
+	}
+
+	// Resolved warning localizes with Accept-Language rather than leaking raw English node detail.
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{"zh-Hans", "请改用“gpt-6.2-sol”"},
+		{"ja", "代わりに「gpt-6.2-sol」"},
+	} {
+		lrec := httptest.NewRecorder()
+		lreq := httptest.NewRequest(http.MethodGet, "/api/v1/model-config", nil)
+		lreq.Header.Set("Accept-Language", tc.lang)
+		s.ServeHTTP(lrec, lreq)
+		if lrec.Code != http.StatusOK {
+			t.Fatalf("%s GET /model-config = %d %s", tc.lang, lrec.Code, lrec.Body.String())
+		}
+		var lcat struct {
+			Purposes []ModelPurpose `json:"purposes"`
+		}
+		if err := json.Unmarshal(lrec.Body.Bytes(), &lcat); err != nil {
+			t.Fatal(err)
+		}
+		var localizedAssistant ModelPurpose
+		for _, p := range lcat.Purposes {
+			if p.ID == "assistant" {
+				localizedAssistant = p
+				break
+			}
+		}
+		if localizedAssistant.EffectiveResolved == nil || !strings.Contains(localizedAssistant.EffectiveResolved.Warning, tc.want) {
+			t.Fatalf("%s expected warning containing %q, got %+v", tc.lang, tc.want, localizedAssistant.EffectiveResolved)
+		}
 	}
 
 	// Scheduled tasks inherits assistant -> carries JumpTarget purpose:assistant + WarningTarget agent:codex.

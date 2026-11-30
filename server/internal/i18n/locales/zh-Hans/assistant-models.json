@@ -164,5 +164,7 @@
   "origin_explicit": "为“{purpose}”单独指定",
   "origin_local_cli": "{agent} 本地配置（{file}）",
   "origin_provider": "{provider} 供应商默认",
-  "origin_native_default": "{provider} 默认"
+  "origin_native_default": "{provider} 默认",
+  "codex_invalid_model_warning": "config.toml 中保存的模型“{model}”格式无效，Codex 无法发送。请选择有效模型或清除该配置。",
+  "codex_invalid_model_warning_suggest": "config.toml 中保存的模型“{model}”格式无效，Codex 无法发送。请改用“{suggestion}”，或清除该配置。"
 }

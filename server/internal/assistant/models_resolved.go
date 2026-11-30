@@ -643,7 +643,15 @@ func (s *Service) resolveBindingFacts(
 		needsModel := override.Model == "" && local.IgnoredModel != ""
 		needsEffort := override.Effort == "" && local.IgnoredModel == ""
 		if needsModel || needsEffort {
-			out.Warning = local.Warning
+			if local.SettingsTarget == "codex" && local.IgnoredModel != "" {
+				if local.SuggestedModel != "" {
+					out.Warning = mc(l, "codex_invalid_model_warning_suggest", i18n.Args{"model": local.IgnoredModel, "suggestion": local.SuggestedModel})
+				} else {
+					out.Warning = mc(l, "codex_invalid_model_warning", i18n.Args{"model": local.IgnoredModel})
+				}
+			} else {
+				out.Warning = local.Warning
+			}
 			out.OriginFile = cmp.Or(out.OriginFile, local.OriginFile)
 			out.IgnoredModel = local.IgnoredModel
 			out.SuggestedModel = local.SuggestedModel

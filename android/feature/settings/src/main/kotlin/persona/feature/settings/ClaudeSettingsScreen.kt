@@ -225,8 +225,21 @@ private fun SettingTitle(setting: ClaudeSetting) {
                 color = PersonaTheme.palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (setting.isDefault) JTag(stringResource(R.string.settings_src_default))
         }
-        if (!setting.ignoredValue.isNullOrBlank() && setting.detail.isNotBlank()) {
-            JInlineStatus(setting.detail, tone = InlineTone.Failed)
+        if (!setting.ignoredValue.isNullOrBlank()) {
+            val ignoredText = if (setting.key == "model") {
+                val ignored = setting.ignoredValue.orEmpty()
+                val suggestion = ModelPanel.suggestModelId(ignored, setting.options.orEmpty().map { AgentModel(it, it) })
+                if (suggestion != null) {
+                    stringResource(R.string.settings_src_codex_model_ignored_suggest, ignored, suggestion)
+                } else {
+                    stringResource(R.string.settings_src_codex_model_ignored, ignored)
+                }
+            } else {
+                setting.detail
+            }
+            if (ignoredText.isNotBlank()) {
+                JInlineStatus(ignoredText, tone = InlineTone.Failed)
+            }
         } else if (setting.detail.isNotBlank()) {
             Text(setting.detail, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         }

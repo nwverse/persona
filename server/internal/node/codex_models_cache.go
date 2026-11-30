@@ -356,7 +356,7 @@ func validateCodexConfigModel(home string) error {
 	} else {
 		msg = fmt.Sprintf("Codex config.toml sets invalid model %q. Fix it in Settings › Codex Settings or pick an explicit model.", raw)
 	}
-	return refusal("codex_invalid_config_model", msg, data)
+	return refusal(proto.CodeCodexInvalidConfigModel, msg, data)
 }
 
 // readCodexHomeModels reads visible models from <home>/models_cache.json and <home>/config.toml as a local fallback when

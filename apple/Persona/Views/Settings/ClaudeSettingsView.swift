@@ -196,6 +196,14 @@ struct ClaudeSettingsView: View {
         return ModelID.suggestedSlug(for: ignored, candidates: (s.options ?? []).map { ($0, $0) })
     }
 
+    private func ignoredDetail(_ s: APIClient.ClaudeSetting, ignored: String) -> String {
+        guard s.key == "model" else { return s.detail }
+        if let suggestion = ignoredSuggestion(s) {
+            return String(localized: "Saved model \"\(ignored)\" in config.toml is invalid and cannot be sent by Codex. Use \"\(suggestion)\" instead, or reset to default.")
+        }
+        return String(localized: "Saved model \"\(ignored)\" in config.toml is invalid and cannot be sent by Codex. Choose a valid model or reset to default.")
+    }
+
     private func title(_ s: APIClient.ClaudeSetting) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
             HStack(spacing: Theme.Space.sm) {
@@ -203,7 +211,7 @@ struct ClaudeSettingsView: View {
                 if s.value == nil { Text("Default [Prompt Composer 844b8c]").font(Theme.Font.label).foregroundStyle(.tertiary) }
             }
             if let ignored = s.ignoredValue, !ignored.isEmpty {
-                Label(s.detail, systemImage: Theme.Icon.error)
+                Label(ignoredDetail(s, ignored: ignored), systemImage: Theme.Icon.error)
                     .font(Theme.Font.label)
                     .foregroundStyle(Theme.danger)
                     .fixedSize(horizontal: false, vertical: true)

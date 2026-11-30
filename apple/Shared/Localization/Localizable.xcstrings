@@ -250529,6 +250529,52 @@
           }
         }
       }
+    },
+    "Saved model \"%@\" in config.toml is invalid and cannot be sent by Codex. Choose a valid model or reset to default.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved model \"%1$@\" in config.toml is invalid and cannot be sent by Codex. Choose a valid model or reset to default."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "config.toml 中保存的模型“%1$@”格式无效，Codex 无法发送。请选择有效模型或恢复默认以清除。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "config.toml に保存されたモデル「%1$@」は無効な形式のため Codex で送信できません。有効なモデルを選ぶかデフォルトに戻してください。"
+          }
+        }
+      }
+    },
+    "Saved model \"%@\" in config.toml is invalid and cannot be sent by Codex. Use \"%@\" instead, or reset to default.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved model \"%1$@\" in config.toml is invalid and cannot be sent by Codex. Use \"%2$@\" instead, or reset to default."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "config.toml 中保存的模型“%1$@”格式无效，Codex 无法发送。请改用“%2$@”，或恢复默认。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "config.toml に保存されたモデル「%1$@」は無効な形式のため Codex で送信できません。代わりに「%2$@」を使うかデフォルトに戻してください。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

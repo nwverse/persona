@@ -493,4 +493,6 @@
     <string name="settings_src_orch_err_recursive">Planner 与 Executor 不能再选择 Orchestrator 模型。</string>
     <string name="settings_src_orch_err_model_id">Orchestrator 角色模型 ID 格式无效。</string>
     <string name="settings_src_orch_follow_resolved">跟随默认（%1$s）</string>
+    <string name="settings_src_codex_model_ignored">config.toml 中保存的模型“%1$s”格式无效，Codex 无法发送。请选择有效模型或恢复默认以清除。</string>
+    <string name="settings_src_codex_model_ignored_suggest">config.toml 中保存的模型“%1$s”格式无效，Codex 无法发送。请改用“%2$s”，或恢复默认。</string>
 </resources>

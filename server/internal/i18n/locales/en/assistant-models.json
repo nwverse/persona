@@ -164,5 +164,7 @@
   "origin_explicit": "Configured for {purpose}",
   "origin_local_cli": "{agent} local config ({file})",
   "origin_provider": "{provider} provider defaults",
-  "origin_native_default": "{provider} default"
+  "origin_native_default": "{provider} default",
+  "codex_invalid_model_warning": "Saved model “{model}” in config.toml is invalid and cannot be sent by Codex. Choose a valid model or clear it.",
+  "codex_invalid_model_warning_suggest": "Saved model “{model}” in config.toml is invalid and cannot be sent by Codex. Use “{suggestion}” instead, or clear it."
 }

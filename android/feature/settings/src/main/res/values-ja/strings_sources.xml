@@ -493,4 +493,6 @@
     <string name="settings_src_orch_err_recursive">Planner と Executor に Orchestrator モデルは指定できません。</string>
     <string name="settings_src_orch_err_model_id">Orchestrator ロールモデル ID が無効です。</string>
     <string name="settings_src_orch_follow_resolved">既定（%1$s）</string>
+    <string name="settings_src_codex_model_ignored">config.toml に保存されたモデル「%1$s」は無効な形式のため Codex で送信できません。有効なモデルを選ぶかデフォルトに戻してください。</string>
+    <string name="settings_src_codex_model_ignored_suggest">config.toml に保存されたモデル「%1$s」は無効な形式のため Codex で送信できません。代わりに「%2$s」を使うかデフォルトに戻してください。</string>
 </resources>

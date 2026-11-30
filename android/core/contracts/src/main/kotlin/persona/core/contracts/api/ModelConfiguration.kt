@@ -280,7 +280,7 @@ data class ModelConfigurationDraft(
             if (purpose.kind == "launcher" && purpose.supports("permission_mode")) {
                 put("permission_mode", permissionMode.trim().takeIf { it.isNotEmpty() }?.let(::JsonPrimitive) ?: JsonNull)
             }
-            if (purpose.kind == "launcher" && (purpose.supports("orchestrator") || purpose.fields == null || existingOrch != null)) {
+            if (purpose.kind == "launcher" && (purpose.supports("model") || purpose.supports("orchestrator") || existingOrch != null)) {
                 if (normalizedOrch != null) {
                     put("orchestrator", normalizedOrch.toJson())
                 } else if (existingOrch != null) {

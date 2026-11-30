@@ -71,6 +71,32 @@ class OrchestratorContractTest {
         assertFalse("orchestrator" in restoreWithoutExisting)
     }
 
+    @Test fun modelConfigurationDraftPatchEmitsOrchestratorWithStandardHubFieldsAndSkipsReadOnly() {
+        val hubLauncherPurpose = ModelPurpose(
+            id = "assistant",
+            kind = "launcher",
+            revision = 9,
+            override = ModelBinding(provider = "launcher.agy", model = "gemini-pro-orchestrator"),
+            fields = listOf("provider", "model", "effort", "permission_mode"),
+        )
+        val freshPatch = ModelConfigurationDraft(
+            provider = "launcher.agy",
+            model = "gemini-pro-orchestrator",
+            orchestrator = OrchestratorConfig(planner = " gemini-4-neon-high ", executor = "claude-4"),
+        ).patch(hubLauncherPurpose)
+        val orchObj = freshPatch["orchestrator"]!!.jsonObject
+        assertEquals("gemini-4-neon-high", orchObj["planner"]?.jsonPrimitive?.content)
+        assertEquals("claude-4", orchObj["executor"]?.jsonPrimitive?.content)
+
+        val readOnlyPurpose = hubLauncherPurpose.copy(fields = emptyList())
+        val readOnlyPatch = ModelConfigurationDraft(
+            provider = "launcher.agy",
+            model = "gemini-pro-orchestrator",
+            orchestrator = OrchestratorConfig(planner = "gemini-4-neon-high"),
+        ).patch(readOnlyPurpose)
+        assertFalse("orchestrator" in readOnlyPatch)
+    }
+
     @Test fun profileAndStartRequestOmitNullOrchestratorOnWire() {
         val tierEmpty = ModelProfileTier(launcher = "agy", model = "gemini-pro-orchestrator", orchestrator = OrchestratorConfig())
         assertFalse("orchestrator" in tierEmpty.toJson())
