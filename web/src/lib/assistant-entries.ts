@@ -336,7 +336,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       if (asks.length || (!hiddenDecision && (waits || decision || deliveryApproval || userCheck))) {
         parentSteps.push({ item, rank: todoRank(todo, status), at: card.at });
       }
-    } else if (asks.length && (hub ?? !isClosedForHistory(todo))) asking.push(item);
+    } else if (asks.length && !isClosedForHistory(todo)) asking.push(item);
     else if (hub ?? (waits || decision || deliveryApproval)) {
       if (!hiddenDecision) deciding.push({ item, rank: todoRank(todo, status), at: card.at });
     }

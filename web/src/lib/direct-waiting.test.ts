@@ -115,6 +115,16 @@ describe("main conversation direct-user waiting", () => {
     expect(directUserWaiting([failed]).map((item) => item.key)).toEqual(["task:failed-start"]);
   });
 
+  it("excludes a cancelled failed start with a residual escalated card", () => {
+    const view = { phase: "needs_you", section: "needs_you", reason: "failed_start", rank: 0 } as TodoSummary;
+    const residual = card("stale-escalation", "screen", { delegate: { reason: "Owner confirmation is required" } });
+    const cancelled = task("cancelled-failed-start", "failed", [residual], {
+      done_at: at, cancelled_at: at, start_error: "The computer is offline", view,
+    });
+    expect(hubNeedsYou(cancelled.todo, () => false)).toBe(false);
+    expect(directUserWaiting([cancelled])).toEqual([]);
+  });
+
   it("retains escalated and hub needs_you screen, permission and plan cards while excluding delegating ones", () => {
     const agentView = (section: string, reason = section === "needs_you" ? "agent_asks" : "persona_working") => ({ phase: section, section, reason, rank: 0 }) as TodoSummary;
     const escalated = { delegate: { reason: "Command requires owner sign-off", recommend: "Allow" } };
