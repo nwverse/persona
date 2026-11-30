@@ -433,17 +433,20 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // or the market's, that page; from a category it goes to the list. The Lark bot's settings are a dialog over the
   // Connectors list, not a page, so its address leaves the top bar going to the list.
   const itemOpen = phone && !!sub && itemIsPage(tab) && !(tab === "connectors" && sub === "feishu-bot");
-  const integrationUp = integration && (parent || integration.view.kind !== "list") && !(tab === "sources" && !sub && !parent)
+  const integrationUp = integration && (parent || integration.view.kind !== "list" || (tab === "integrations" && Boolean(other)))
+    && !(tab === "sources" && !sub && !parent)
     && !(tab === "connectors" && sub === "feishu-bot" && !parent);
   const up = integrationUp ? { label: integrationBackLabel(tab, parent?.view) }
     : itemOpen ? { label: t("settings.back_to", { name: tabInfo(tab).label }) } : null;
   const backLabel = advancedChild ? t("settings.back_to", { name: TAB_INFO.advanced.label }) : up?.label ?? t("settings.back");
   const backIntegration = () => {
     if (!integration) return;
-    if (parent) return popSettingsItem();
-    const scope = integrationScope(unavailable ? undefined : other);
-    const filter = integration.filter === "all" && tab === "channels" ? "channels"
-      : integration.filter === "all" && tab === "connectors" ? "data" : integration.filter;
+    if (parent && !(tab === "integrations" && other && parent.view.kind === "list")) return popSettingsItem();
+    const returnToCurrent = unavailable || (tab === "integrations" && Boolean(other));
+    const scope = integrationScope(returnToCurrent ? undefined : other);
+    const filter = returnToCurrent ? "all"
+      : integration.filter === "all" && tab === "channels" ? "channels"
+        : integration.filter === "all" && tab === "connectors" ? "data" : integration.filter;
     openIntegration({ scope, view: { kind: tab === "sources" ? "data-flow" : "list" }, filter }, "root");
   };
   const goBack = () => {
@@ -544,6 +547,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     wideIntegrations &&
     tab === "integrations" &&
     canShowIntegration &&
+    !other &&
     Boolean(integration && isIntegrationDetailRoute(integration.view));
   const pageKey = ASSISTANT_TABS.has(tab) ? `${tab}@${namedManager ?? linkedManager ?? targetManager}` : tab;
   const widePage =
