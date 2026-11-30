@@ -177,16 +177,9 @@ nonisolated enum TodoCalendar {
         date.timeIntervalSince(calendar.startOfDay(for: day)) / 60
     }
 
-    /// An entry placed on a day's axis: in lane `lane` of `lanes` side by side.
-    nonisolated struct Placed: Sendable, Equatable, Identifiable {
-        var entry: CalendarEntry
-        var lane: Int
-        var lanes: Int
-        var id: String { entry.id }
-    }
-
-    /// The timed entries of one day whose blocks overlap, grouped: a block is `minutes` long from its start (a to-do's
-    /// is a fixed height), or until its end when that is later.
+    /// The timed entries of one day whose rows overlap, grouped: a row is `minutes` long from its start (a to-do's is
+    /// `Theme.CalendarGrid.rowMinutes`), or until its end when that is later. The axis draws a group of one as its row
+    /// and a larger one folded into its first entry's row, which says how many more (#18857).
     static func clusters(_ timed: [CalendarEntry], minutes: Double) -> [[CalendarEntry]] {
         var out: [[CalendarEntry]] = []
         var group: [CalendarEntry] = []
@@ -203,21 +196,6 @@ nonisolated enum TodoCalendar {
         return out
     }
 
-    /// Side by side where blocks overlap: each entry in the first lane free at its start, every entry of a cluster
-    /// as narrow as the cluster's lanes need.
-    static func lanes(_ timed: [CalendarEntry], minutes: Double) -> [Placed] {
-        clusters(timed, minutes: minutes).flatMap { group -> [Placed] in
-            var ends: [Date] = []
-            let laned = group.map { e -> (CalendarEntry, Int) in
-                let lane = ends.firstIndex { $0 <= e.start } ?? ends.count
-                if lane == ends.count { ends.append(.distantPast) }
-                ends[lane] = blockEnd(e, minutes: minutes)
-                return (e, lane)
-            }
-            return laned.map { Placed(entry: $0.0, lane: $0.1, lanes: ends.count) }
-        }
-    }
-
     static func blockEnd(_ e: CalendarEntry, minutes: Double) -> Date {
         max(e.end ?? e.start, e.start.addingTimeInterval(minutes * 60))
     }
@@ -229,19 +207,19 @@ nonisolated enum TodoCalendar {
         return calendar.startOfDay(for: day).addingTimeInterval(snapped * 60)
     }
 
-    /// Where the axis first scrolls to on the days shown: the earlier of an hour and a half before now (when today is
-    /// shown) and an hour before their first timed entry, so the morning's to-dos are in sight; the morning without either.
+    /// Where the axis first scrolls to on the days shown (#18857): with today among them, two hours before now, so the
+    /// moment sits in the upper third of the axis as the system Calendar opens it; else an hour before their first timed
+    /// entry, so the morning's to-dos are in sight; the morning without either.
     static func firstHour(days: [Date], timed: [CalendarEntry], now: Date, calendar: Calendar) -> Int {
-        var hours: [Int] = []
         if days.contains(where: { calendar.isDate($0, inSameDayAs: now) }) {
-            let back = now.addingTimeInterval(-90 * 60)
-            hours.append(calendar.isDate(back, inSameDayAs: now) ? calendar.component(.hour, from: back) : 0)
+            let back = now.addingTimeInterval(-2 * 60 * 60)
+            return calendar.isDate(back, inSameDayAs: now) ? calendar.component(.hour, from: back) : 0
         }
         let shown = timed.filter { e in days.contains { calendar.isDate(e.start, inSameDayAs: $0) } }
         if let first = shown.map(\.start).min() {
-            hours.append(max(0, calendar.component(.hour, from: first) - 1))
+            return max(0, calendar.component(.hour, from: first) - 1)
         }
-        return hours.min() ?? morning
+        return morning
     }
 
     /// Where a day without anything on it starts.
