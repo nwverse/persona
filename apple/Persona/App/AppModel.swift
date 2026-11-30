@@ -689,9 +689,23 @@ final class AppModel {
             if let g = hub?.group, let a = assistantConfig {
                 if let m = assistantManagerID { assistantByManager[Self.managerKey(g, m)] = a } else { assistantByGroup[g] = a }
             }
+            let nextHighlights = assistantConfig?.agentsHighlights == true
+            if agentsHighlightsEnabled != nextHighlights {
+                let was = agentsHighlightsEnabled
+                agentsHighlightsEnabled = nextHighlights
+                if was && !nextHighlights && assistantConfig != nil {
+                    UserDefaults.standard.set(false, forKey: AgentHighlightsTab.storedSelectionKey)
+                }
+            }
             saveSnapshot()
         }
     }
+    /// Narrow switch read by `AgentsList` so unrelated `assistantConfig` refreshes do not redraw the Agents list (P5).
+    private(set) var agentsHighlightsEnabled = false
+    /// Bumped when `assistant_settings` arrives for the shown assistant so open settings pages (such as Labs) reload.
+    private(set) var assistantSettingsRevision = 0
+    /// Bumped on hub changes relevant to `GET /api/v1/agents/highlights` while Highlights is enabled.
+    private(set) var highlightsInvalidationRevision = 0
     /// GET /api/v1/assistant failed while no settings are held: the new-conversation page shows Couldn't Load Settings with a retry
     /// instead of a made-up launcher name (#4200). Held settings (or a restored snapshot) keep the page usable. An
     /// answer that names no launcher sets it too (current hubs always name one; purely defensive against old hubs).
@@ -1923,9 +1937,36 @@ final class AppModel {
         }
     }
 
-    /// Assistant Profile › Agent Follow-Up saved one of its settings (#7005): the hub's answer is the assistant's settings
-    /// from now on, so the rest of the app (the background supervisor's rows, the profile's rows) reads what was saved.
-    func assistantSettingsSaved(_ st: APIClient.AssistantState) { assistantConfig = st }
+    /// Assistant Profile › Agent Follow-Up or Labs saved one of its settings (#7005, #18885): the hub's answer is the
+    /// assistant's settings from now on, so the rest of the app reads what was saved.
+    func assistantSettingsSaved(_ st: APIClient.AssistantState) {
+        if assistantConfig != st {
+            assistantConfig = st
+            if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+        }
+    }
+
+    /// Whether an `assistant_settings` broadcast concerns the assistant currently shown.
+    /// The hub stamps `manager` even for the built-in assistant (docs/protocol/protocol.md).
+    nonisolated static func assistantSettingsConcerns(eventManager: String?, shownManager: String?,
+                                                      defaultManager: String?, loadedManager: String?) -> Bool {
+        let event = eventManager?.isEmpty == false ? eventManager : nil
+        guard let event else { return shownManager?.isEmpty != false }
+        if let shown = shownManager, !shown.isEmpty { return event == shown }
+        if let loaded = loadedManager, !loaded.isEmpty { return event == loaded }
+        if let defaultID = defaultManager, !defaultID.isEmpty { return event == defaultID }
+        return true
+    }
+
+    /// Another device updated assistant settings or Labs switches: refresh if it targets the currently shown assistant.
+    private func assistantSettingsChanged(manager: String?) {
+        guard Self.assistantSettingsConcerns(eventManager: manager, shownManager: assistantManagerID,
+                                             defaultManager: managerRoster?.defaultID,
+                                             loadedManager: assistantConfig?.manager) else { return }
+        assistantSettingsRevision &+= 1
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+        Task { await refreshAssistant() }
+    }
 
     /// Whether the main conversation folds its background rounds (docs/apple/ios.md "Background rounds"): on until the
     /// hub says off, an older hub and settings not read yet included.
@@ -3385,7 +3426,10 @@ final class AppModel {
             lists[machineID] = list
             olds.append((old, list))
         }
-        if lists != sessionsByMachine { sessionsByMachine = lists }
+        if lists != sessionsByMachine {
+            sessionsByMachine = lists
+            if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+        }
         // WatchSync drops unchanged content; repeated calls still drive its freshness resend and the widget writer.
         summariesChanged()
         var effortSettled = false
@@ -3633,7 +3677,10 @@ final class AppModel {
         case .sessionsList(let revision, let changes):
             sessionLists.invalidate(group, revision: revision)
             cardSessionsListChanged(group, changes)
-            if isHub { followNeedsYou() }
+            if isHub {
+                followNeedsYou()
+                if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+            }
             for key in subscribers.keys where key.group == group {
                 if passesOver(key, revision: revision, changes: changes) {
                     Task { await refreshOpenChildren(key, hint: revision) }
@@ -3672,7 +3719,10 @@ final class AppModel {
             if isHub { InboxStore.shared.reload() }
         case .todos:
             // Every report of a running Agent pushes this: the store spaces its reads and asks the revision first.
-            if isHub { TodoStore.shared.pushed() }
+            if isHub {
+                TodoStore.shared.pushed()
+                if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+            }
         case .savedPrompts(let manager):
             // another device changed the list: only the shown assistant's is read again (#9436)
             if isHub, SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) { SavedPromptStore.shared.reload() }
@@ -3680,6 +3730,8 @@ final class AppModel {
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
             #endif
+        case .assistantSettings(let manager):
+            if isHub { assistantSettingsChanged(manager: manager) }
         case .textLookupChanged:
             if isHub { textLookup.refresh() }
         case .personas:
@@ -3700,6 +3752,7 @@ final class AppModel {
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
             // manager's page keeps what GET leaders gave it (docs/assistant/managers.md "Clients").
             if isHub, let hubAPI = api, assistantShows(nil) { Task { await refreshDirectionTree(hubAPI) } }
+            if isHub, agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         case .assistantPages:
             // The kept Dashboards pages changed (#15017): the drawer's and the sidebar's places are read again. Only the
             // default manager of the hub shown has them (`ExtensionSlots.shared` names none).
@@ -3898,6 +3951,7 @@ final class AppModel {
         case .todos: "todos"
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
+        case .assistantSettings: "assistant_settings"
         case .textLookupChanged: "text_lookup_changed"
         case .personas: "personas"
         case .look: "look"
@@ -5744,8 +5798,14 @@ final class AppModel {
 
     func isPinned(_ g: SpaceGroup) -> Bool { pinsStore(g.group)?.isPinned(space: Self.pinKey(space: g)) == true }
     func isPinned(_ k: SessionKey) -> Bool { pinsStore(k.group)?.isPinned(session: Self.pinKey(session: k)) == true }
-    func togglePin(_ g: SpaceGroup) { pinsStore(g.group)?.togglePin(space: Self.pinKey(space: g)) }
-    func togglePin(_ k: SessionKey) { pinsStore(k.group)?.togglePin(session: Self.pinKey(session: k)) }
+    func togglePin(_ g: SpaceGroup) {
+        pinsStore(g.group)?.togglePin(space: Self.pinKey(space: g))
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
+    func togglePin(_ k: SessionKey) {
+        pinsStore(k.group)?.togglePin(session: Self.pinKey(session: k))
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
     /// Where a pinned agent sits among its group's pinned agents (the newest pin first).
     func pinOrder(_ k: SessionKey) -> Int { pinsStore(k.group)?.pins.sessions.firstIndex(of: Self.pinKey(session: k)) ?? 0 }
     func loadPins() async {
@@ -5791,8 +5851,14 @@ final class AppModel {
         pinsStore(s.group)?.isMuted(session: Self.pinKey(session: s.key), space: s.spaceName.map { "\(s.machineID)/\($0)" }) == true
     }
     private func spaceKey(_ k: SessionKey) -> String? { session(k)?.spaceName.map { "\(k.machineID)/\($0)" } }
-    func toggleMute(_ g: SpaceGroup) { pinsStore(g.group)?.toggleMute(space: Self.pinKey(space: g)) }
-    func toggleMute(_ k: SessionKey) { pinsStore(k.group)?.toggleMute(session: Self.pinKey(session: k), space: spaceKey(k)) }
+    func toggleMute(_ g: SpaceGroup) {
+        pinsStore(g.group)?.toggleMute(space: Self.pinKey(space: g))
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
+    func toggleMute(_ k: SessionKey) {
+        pinsStore(k.group)?.toggleMute(session: Self.pinKey(session: k), space: spaceKey(k))
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
 
 
     // MARK: Attachments

@@ -76,17 +76,17 @@ describe("the panel's providers", () => {
     expect(provider(p, "codex").isDefault).toBe(false);
     expect(claude.models?.map((m) => m.id)).toEqual(["default", "opus", "sonnet", "gateway/glm-5.3", "vendor/model-x"]);
     // the model settings run sonnet on claude: its Default row says so, and takes their effort as its default
-    expect(claude.models?.[0]).toMatchObject({ name: "默认：Sonnet 5.5", providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
+    expect(claude.models?.[0]).toMatchObject({ name: "跟随 Agents 设置", description: "Sonnet 5.5 · Use the default model", providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
     expect(claude.typable).toBe(true);
     // another launcher's Default row names the model its default entry stands for, by the list's own name for it
-    expect(provider(panel({ configured: null }), "claude").models?.[0].name).toBe("默认：Opus 5.5");
+    expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: "跟随启动器默认", description: "Opus 5.5 · Use the default model" });
   });
 
   it("a launcher that failed its check here is listed, its rows off with why and a fix to show (#1643)", () => {
     const blocked = provider(panel(), "work_gw");
     expect(blocked.unavailable).toBeTruthy();
     // no list: its Default row alone, named by the model the launcher runs
-    expect(blocked.models?.map((m) => m.name)).toEqual(["默认：glm-5.3"]);
+    expect(blocked.models?.map((m) => [m.name, m.description])).toEqual([["跟随启动器默认", "glm-5.3"]]);
   });
 
   it("a provider left out on this computer comes after the launchers, off with the hub's reason (#8109)", () => {
@@ -107,7 +107,7 @@ describe("the panel's providers", () => {
   it("a launcher that fixes its own --model offers its Default row alone, with why, and no typed ID", () => {
     const locked = provider(panel(), "sonnetcc");
     expect(locked.models).toHaveLength(1);
-    expect(locked.models?.[0]).toMatchObject({ id: "default", name: "默认：sonnet", description: "This launcher fixes its own model" });
+    expect(locked.models?.[0]).toMatchObject({ id: "default", name: "跟随启动器默认", description: "sonnet · This launcher fixes its own model" });
     expect(locked.typable).toBeUndefined();
     expect(locked.locked).toBeUndefined();
   });
@@ -148,8 +148,10 @@ describe("the panel's providers", () => {
     const list = { ...catalog, models: [...catalog.models, { id: "default", name: "Default" }] };
     const p = panel({ configured: null, runs: "codex", listOf: (name) => name === "codex" ? { list } : listOf(name) });
     const codex = provider(p, "codex");
-    expect(codex.models?.map((m) => [m.id, m.name])).toEqual([
-      ["default", "默认：GPT-6.2 Sol"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"],
+    expect(codex.models?.map((m) => [m.id, m.name, m.description, m.currentDefault])).toEqual([
+      ["default", "跟随启动器默认", "GPT-6.2 Sol", undefined],
+      ["gpt-6.2-sol", "GPT-6.2 Sol", undefined, true],
+      ["gpt-6.2-astra", "GPT-6.2 Astra", undefined, undefined],
     ]);
     const rows = panelSections({ providers: [codex], state: p.state, view: { kind: "all" }, query: "", favorites: [], recent: [], overrides: {} }).flatMap((s) => s.rows);
     const follow = rows.find((r) => r.model.providerDefault)!;
