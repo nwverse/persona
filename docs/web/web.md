@@ -2395,7 +2395,7 @@ lightweight `web/src/lib/labs-catalog.ts` and assistant state. The configuration
 Each entry must meet all three admission criteria.
 
 1. It trials a real feature to validate stability or usability, or lets the user try a new implementation of the same
-   capability alongside the stable one. The WebGL renderer and the on-demand work management guide are examples.
+   capability alongside the stable one. The WebGL renderer is an example.
 2. The stable path remains the default during the trial. Switching back is lossless and requires no irreversible migration.
 3. A linked tracking issue defines how the trial will graduate or be removed. The issue stays open until that exit.
 
@@ -2420,13 +2420,6 @@ is the current default and the update still removes the override. A matching rul
 Keep selectors disjoint. Overlapping matches or missing confirmation text block the affected action. An invalid
 selector disables its field. The writer still enforces authorization and revision checks for every client. Guidance
 belongs to the Web module registration and adds nothing to the portable configuration document or update.
-
-**On-demand work skill and MCP tools** (#11055, #18743, `web/src/lib/labs-work-guide.ts`). This switch applies to the selected
-Assistant across devices and defaults to on. It moves the workflows for to-dos, delegation, supervision and
-review into the built-in `persona-work` skill. On a fresh chat, the MCP server offers `work_tools_search` and adds
-only the work tools requested by name to that connection. Switching it off restores the full startup instructions
-and the original MCP list, including the existing load-all or deferred-loading preference. After either
-change, the form asks the user to start a new chat. Existing chats may retain earlier guidance and tool information.
 
 **New To-dos & Tasks** (#14538, #14584, `web/src/lib/labs-todos-v2.ts`). This single assistant-scoped switch applies to
 the selected Assistant across devices and defaults to off (`todos_v2` on `GET`/`PUT /api/v1/assistant`, guarded by
