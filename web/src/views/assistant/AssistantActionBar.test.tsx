@@ -910,7 +910,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row()?.querySelector('[data-time-tone="soon"]')).not.toBeNull();
     vi.setSystemTime(new Date("2026-11-10T09:00:01Z"));
     await act(() => new Promise((done) => setTimeout(done, 600)));
-    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_minutes", { count: 1 }) }));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_just_overdue"));
     // a refresh that brings a deadline already passed reads the clock then, not at the last minute's tick
     todo = { ...todo, ask: { ...todo.ask!, asked_at: "2026-11-10T08:30:00Z", deadline: "2026-11-10T08:55:00Z" } };
     vi.setSystemTime(new Date("2026-11-10T09:10:00Z"));

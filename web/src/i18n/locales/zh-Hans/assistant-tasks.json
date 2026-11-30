@@ -236,5 +236,7 @@
   "time_still_waiting": "仍在等你",
   "time_minutes": "{count} 分钟",
   "time_hours": "{count} 小时",
-  "time_days": "{count} 天"
+  "time_days": "{count} 天",
+  "time_left_under_minute": "不到 1 分钟",
+  "time_just_overdue": "刚过截止"
 }

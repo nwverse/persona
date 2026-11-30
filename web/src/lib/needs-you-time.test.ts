@@ -69,6 +69,9 @@ describe("needsYouTimeParts", () => {
   it("reads a deadline plain an hour or more ahead, amber within the hour, red past it", () => {
     expect(text("2026-11-10T10:00:00Z")).toEqual([[t("assistant-tasks.time_due", { time: clock("2026-11-10T10:00:00Z") }), undefined]]);
     expect(text("2026-11-10T09:40:00Z")).toEqual([[t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 40 }) }), "soon"]]);
+    // under a minute either side of it: never a whole minute it does not have
+    expect(text("2026-11-10T09:00:03Z")).toEqual([[t("assistant-tasks.time_left_under_minute"), "soon"]]);
+    expect(text("2026-11-10T08:59:57Z")).toEqual([[t("assistant-tasks.time_just_overdue"), "overdue"]]);
     expect(text("2026-11-08T09:00:00Z")).toEqual([[t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_days", { count: 2 }) }), "overdue"]]);
     expect(text("2026-11-10T08:00:00Z", true)).toEqual([
       [t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 1 }) }), "overdue"],

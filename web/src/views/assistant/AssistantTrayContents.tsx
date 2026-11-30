@@ -22,7 +22,7 @@ import { conversationTitle } from "./conversations";
 import { RunningModeToggle, RunningOverviewList } from "./RunningOverview";
 import { SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
 import { TaskSourceLabel } from "./TaskSourceLabel";
-import { needsYouTime, needsYouTimeParts, type NeedsYouTime } from "../../lib/needs-you-time";
+import { interactionTime, needsYouTime, needsYouTimeParts, type NeedsYouTime } from "../../lib/needs-you-time";
 
 /** What a Needs you row says folded (#5569): its mark, the title and, under it, what it waits for, with the kind at the
  *  end. None for the rows that are one line already (an Agent with no question, a task that only waits, a failed start). */
@@ -239,10 +239,14 @@ function QueuedTaskRow({ entry }: { entry: QueuedRunningTask }) {
 /** One of the conversation's own cards in Needs you (#4883): the card itself is in the chat above the composer, as on
  *  iOS (ActionTrayContent's asks); its row says what it waits for and closes the tray onto it. */
 function OwnAskRow({ ix, onOpen }: { ix: Interaction; onOpen: () => void }) {
+  const time = interactionTime(ix);
   return (
     <button type="button" data-own-ask={ix.id} onClick={onOpen} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm">
       <StatusMark state="needs_you" />
-      <span className="min-w-0 flex-1 truncate">{cardLine(ix)}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{cardLine(ix)}</span>
+        {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
+      </span>
       <span className="shrink-0 whitespace-nowrap text-xs text-ink-2">{interactionKicker(ix)}</span>
     </button>
   );

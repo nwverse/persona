@@ -236,5 +236,7 @@
   "time_still_waiting": "まだあなたを待っています",
   "time_minutes": "{count} 分",
   "time_hours": "{count} 時間",
-  "time_days": "{count} 日"
+  "time_days": "{count} 日",
+  "time_left_under_minute": "残り 1 分未満",
+  "time_just_overdue": "期限を過ぎたところです"
 }

@@ -254,5 +254,7 @@
   "time_hours_one": "{count} hr",
   "time_hours_other": "{count} hr",
   "time_days_one": "{count} day",
-  "time_days_other": "{count} days"
+  "time_days_other": "{count} days",
+  "time_left_under_minute": "under a minute left",
+  "time_just_overdue": "just past due"
 }

@@ -4,6 +4,7 @@ import { decisionRound, type NeedsYouItem } from "./assistant-entries";
 import { ago, clock } from "./format";
 import { reviewState } from "./supervision";
 import { openAsk } from "./todos";
+import type { Interaction } from "./types";
 
 /** When a row started waiting (`since`), whether that was a question being asked (`asked`), and its deadline with whether
  *  it keeps waiting past it (`holds`: a decision whose recommendation is never taken by default). */
@@ -22,13 +23,8 @@ export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
   let time: NeedsYouTime | undefined;
   if (item.kind === "plan") time = { since: item.plan.created_at, asked: false, holds: false };
   else if (item.kind === "message") time = { since: item.item.at, asked: false, holds: false };
-  else if (item.asks.length) {
-    // its deadline as the hub gave it: an ask_user's own, a terminal dialog's countdown end, or the deadline of a question
-    // the assistant left to the owner (the one its expanded card shows); never guessed from the card's expiry here
-    const ix = item.asks[0];
-    const deadline = ix.deadline ?? ix.dialog?.deadline_at ?? ix.delegate?.deadline;
-    time = { since: ix.created_at, asked: ix.kind === "question", deadline, holds: !!ix.deadline && ix.reversible === false };
-  } else if (item.kind === "task") {
+  else if (item.asks.length) return interactionTime(item.asks[0]);
+  else if (item.kind === "task") {
     const ask = openAsk(item.todo);
     const review = item.todo.supervision?.reviews?.at(-1)?.at;
     if (reviewState(item.todo) === "user_check") {
@@ -42,6 +38,18 @@ export function needsYouTime(item: NeedsYouItem): NeedsYouTime | undefined {
       time = { since: decisionRound(item.todo), asked: true, holds: false };
     }
   }
+  return trusted(time);
+}
+
+/** A card's times: when it was raised and its deadline as the hub gave it: an ask_user's own (holding past it when it
+ *  cannot be undone), a terminal dialog's countdown end, or the deadline of a question the assistant left to the owner
+ *  (the one its expanded card shows); never one guessed from the card's expiry. */
+export function interactionTime(ix: Interaction): NeedsYouTime | undefined {
+  const deadline = ix.deadline ?? ix.dialog?.deadline_at ?? ix.delegate?.deadline;
+  return trusted({ since: ix.created_at, asked: ix.kind === "question", deadline, holds: !!ix.deadline && ix.reversible === false });
+}
+
+function trusted(time: NeedsYouTime | undefined): NeedsYouTime | undefined {
   if (!time || (!valid(time.since) && !valid(time.deadline))) return undefined;
   return { ...time, since: valid(time.since) ? time.since : undefined, deadline: valid(time.deadline) ? time.deadline : undefined };
 }
@@ -53,6 +61,7 @@ function valid(iso?: string): iso is string {
 /** One part of the time line and how it reads: `soon` under an hour before the deadline, `overdue` past it. */
 export interface TimePart { text: string; tone?: "soon" | "overdue"; title?: string }
 
+const MINUTE = 60_000;
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 
@@ -63,7 +72,7 @@ function when(iso: string, now: number): string {
   return formatDate(ts, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
-/** A span in its largest whole unit: minutes, hours, days (at least one minute). */
+/** A span in its largest whole unit: minutes, hours, days (a minute or more; under one the callers say so). */
 function span(ms: number): string {
   const minutes = Math.max(1, Math.round(ms / 60_000));
   if (minutes < 60) return t("assistant-tasks.time_minutes", { count: minutes });
@@ -87,10 +96,12 @@ export function needsYouTimeParts(time: NeedsYouTime, now = Date.now()): TimePar
     const left = Date.parse(time.deadline) - now;
     const title = full(time.deadline);
     if (left <= 0) {
-      parts.push({ text: t("assistant-tasks.time_overdue", { span: span(-left) }), tone: "overdue", title });
+      // under a minute past it, "just past due", not a whole minute it has not been yet
+      parts.push({ text: -left < MINUTE ? t("assistant-tasks.time_just_overdue") : t("assistant-tasks.time_overdue", { span: span(-left) }), tone: "overdue", title });
       if (time.holds) parts.push({ text: t("assistant-tasks.time_still_waiting"), tone: "overdue" });
     } else if (left < HOUR) {
-      parts.push({ text: t("assistant-tasks.time_left", { span: span(left) }), tone: "soon", title });
+      // under a minute left (a terminal dialog about to go ahead), never rounded up to a whole one
+      parts.push({ text: left < MINUTE ? t("assistant-tasks.time_left_under_minute") : t("assistant-tasks.time_left", { span: span(left) }), tone: "soon", title });
     } else {
       parts.push({ text: t("assistant-tasks.time_due", { time: clock(time.deadline) }), title });
     }
