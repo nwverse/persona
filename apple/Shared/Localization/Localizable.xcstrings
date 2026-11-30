@@ -35293,6 +35293,29 @@
       },
       "extractionState": "manual"
     },
+    "Back to %@ [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@に戻る"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回%@"
+          }
+        }
+      }
+    },
     "Back to Chat": {
       "localizations": {
         "en": {
@@ -113929,6 +113952,29 @@
         }
       }
     },
+    "Multi-Day [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multi-Day"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複数日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多日"
+          }
+        }
+      }
+    },
     "Music": {
       "extractionState": "manual",
       "localizations": {
@@ -176568,6 +176614,29 @@
         }
       }
     },
+    "Single Day [To-dos Calendar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Single Day"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单日"
+          }
+        }
+      }
+    },
     "Size [File Info]": {
       "extractionState": "manual",
       "localizations": {
@@ -232724,6 +232793,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Y"
+          }
+        }
+      }
+    },
+    "Year": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Year"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年"
           }
         }
       }

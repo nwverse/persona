@@ -93,9 +93,12 @@ struct CalendarEntryRow: View {
     var narrow = false
     /// Others whose rows would overlap this one's, folded into it.
     var more = 0
+    /// The line's width: in a narrow column (an iPad's week, a phone's few days) the title takes it all.
+    @State private var width: CGFloat = .infinity
 
     var body: some View {
         let look = CalendarEntryLook(entry: entry)
+        let roomy = !narrow && width >= Theme.CalendarGrid.trailingRoom
         HStack(spacing: Theme.Space.xs) {
             Text(entry.title)
                 .font(narrow ? Theme.Font.labelStrong : Theme.Font.captionStrong)
@@ -115,7 +118,7 @@ struct CalendarEntryRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: !narrow, vertical: false)
-            } else if !narrow, let word = look.trailing {
+            } else if roomy, let word = look.trailing {
                 Text(word.text)
                     .font(Theme.Font.labelMedium)
                     .foregroundStyle(word.color)
@@ -125,6 +128,7 @@ struct CalendarEntryRow: View {
         }
         .padding(.trailing, Theme.Space.xs)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .tapTargetOutset(.vertical)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(more > 0 ? [look.spoken, String(localized: "and \(more) more")].joined(separator: ", ") : look.spoken)
@@ -260,34 +264,80 @@ struct CalendarEntryChip: View {
     }
 }
 
-/// The day view's week: tap a day to show it; under each date a dot for each of its open to-dos (a few), in their colors.
+/// A day's figure as the calendar marks it (#18857, as the system Calendar's): today in a red disc, or in red figures
+/// while another day is picked; the picked day in a disc of the text's color; the weekend's figures quieter. The Chinese
+/// calendar's day under it in Simplified Chinese (`CalendarLunar`), inside the disc.
+struct CalendarDayFigure: View {
+    var day: Date
+    var picked = false
+    var size: CGFloat = Theme.Size.well
+    private let calendar = TodoCalendar.userCalendar
+
+    var body: some View {
+        let today = calendar.isDateInToday(day)
+        let filled = picked
+        let ink: Color = filled ? (today ? Theme.onSolid : Theme.CalendarGrid.ground)
+            : today ? Theme.CalendarGrid.today
+            : calendar.isDateInWeekend(day) ? Color.secondary : Color.primary
+        VStack(spacing: Theme.Space.flush) {
+            Text(verbatim: String(calendar.component(.day, from: day)))
+                .font(filled || today ? Theme.Font.bodyStrong : Theme.Font.body)
+            if let lunar = CalendarLunar.day(day, calendar: calendar) {
+                Text(verbatim: lunar)
+                    .font(Theme.Font.label)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+        }
+        .foregroundStyle(ink)
+        .scaledFrame(width: size, height: size)
+        .background {
+            if filled { Circle().fill(today ? Theme.CalendarGrid.today : Theme.CalendarGrid.picked) }
+        }
+    }
+}
+
+/// The day view's week (#18857, as the system Calendar's): tap a day to show it, swipe it sideways for the week before
+/// or after; the days the page shows (a phone's few days) on one shade; under each date a dot for each of its open
+/// to-dos (a few), in their colors.
 struct TodoCalendarWeekStrip: View {
     var anchor: Date
     var entries: [CalendarEntry]
+    /// The days the page below shows: the picked day, or a phone's few days.
+    var shown: [Date]
     var pick: (Date) -> Void
+    /// Another week, swiped to: 1 the next, -1 the one before.
+    var turn: (Int) -> Void
 
     private let calendar = TodoCalendar.userCalendar
 
     var body: some View {
-        let days = TodoCalendar.days(.week, anchor: anchor, calendar: calendar)
+        // the week laid out once, unseen, sets the strip's height; the pages follow the finger over it
+        week(anchor)
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay {
+                CalendarPager(turn: turn) { i in
+                    week(TodoCalendar.step(anchor, mode: .week, by: i, calendar: calendar))
+                }
+            }
+            .accessibilityIdentifier("todo.calendar.strip")
+    }
+
+    private func week(_ around: Date) -> some View {
+        let days = TodoCalendar.days(.week, anchor: around, calendar: calendar)
         let names = TodoCalendar.weekdaySymbols(calendar: calendar, narrow: true)
-        HStack(spacing: Theme.Space.flush) {
+        let several = shown.count > 1
+        return HStack(spacing: Theme.Space.flush) {
             ForEach(Array(days.enumerated()), id: \.offset) { i, day in
-                let picked = calendar.isDate(day, inSameDayAs: anchor)
-                let today = calendar.isDateInToday(day)
+                let inShown = shown.contains { calendar.isDate($0, inSameDayAs: day) }
                 let open = TodoCalendar.on(day, entries, calendar: calendar).filter { !$0.done }
                 Button { pick(day) } label: {
                     VStack(spacing: Theme.Space.xxs) {
                         Text(names[i])
                             .font(Theme.Font.label)
                             .foregroundStyle(.secondary)
-                        Text(verbatim: String(calendar.component(.day, from: day)))
-                            .font(picked ? Theme.Font.bodyStrong : Theme.Font.body)
-                            .foregroundStyle(picked ? Theme.onSolid : today ? Theme.accent : Color.primary)
-                            .scaledFrame(width: Theme.Size.well, height: Theme.Size.well)
-                            .background {
-                                if picked { Circle().fill(Theme.accent) }
-                            }
+                        CalendarDayFigure(day: day, picked: inShown && !several)
                         HStack(spacing: Theme.Space.xxs) {
                             ForEach(open.prefix(Theme.CalendarGrid.dots)) { e in
                                 Circle().fill(CalendarEntryLook(entry: e).color)
@@ -296,18 +346,46 @@ struct TodoCalendarWeekStrip: View {
                         }
                         .frame(height: Theme.Size.dotXS)
                     }
+                    .padding(.vertical, Theme.Space.xxs)
                     .frame(maxWidth: .infinity)
+                    .background {
+                        if several && inShown { Theme.Fill.chip }
+                    }
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
                 .accessibilityValue(open.isEmpty ? "" : String(localized: "\(open.count) to-dos"))
-                .accessibilityAddTraits(picked ? .isSelected : [])
+                .accessibilityAddTraits(inShown ? .isSelected : [])
             }
         }
         .padding(.horizontal, Theme.Space.s)
         .padding(.bottom, Theme.Space.s)
-        .accessibilityIdentifier("todo.calendar.strip")
+    }
+}
+
+/// The day view's date under its week (#18857, as the system Calendar's): the whole date, and the Chinese calendar's in
+/// Simplified Chinese. The page's heading for VoiceOver.
+struct CalendarDateLine: View {
+    var day: Date
+
+    var body: some View {
+        VStack(spacing: Theme.Space.flush) {
+            Text(day.formatted(.dateTime.year().month().day().weekday(.abbreviated)))
+                .font(Theme.Font.captionStrong)
+            if let lunar = CalendarLunar.date(day) {
+                Text(verbatim: lunar)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, Theme.Space.xs)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("todo.calendar.dateLine")
     }
 }
 
@@ -330,6 +408,11 @@ struct TodoCalendarTimeline: View {
     var tick: ((CalendarEntry) -> Void)? = nil
     /// Changed by Today: the axis scrolls to the moment again, though the days shown stay the same.
     var refocus = 0
+    /// Where the axis is scrolled, shared by the pages before and after this one (`CalendarPager`, #18857): the page
+    /// shown (`leads`) sets it, the others follow, so a page turned in keeps the hours in sight, as the system
+    /// Calendar's days do. Nil until the first page has scrolled; without it each axis is on its own.
+    var axisY: Binding<CGFloat?>? = nil
+    var leads = true
 
     @Environment(\.displayScale) private var displayScale
     private let calendar = TodoCalendar.userCalendar
@@ -344,6 +427,10 @@ struct TodoCalendarTimeline: View {
     /// The folded line whose to-dos are listed (its first entry's id), and whether the All Day row shows all of its own.
     @State private var stackShown: String?
     @State private var stackOpens: CalendarEntry?
+    /// The to-dos have been read once since this axis appeared.
+    @State private var readOnce = false
+    /// This axis has opened where it should (`axisY`): from then on, the page shown says where the others are.
+    @State private var positioned = false
     @State private var allDayOpen = false
     private static let space = "todo.calendar.timeline"
     /// One device pixel: the grid's lines (0.5 pt is nothing on a 1x screen).
@@ -370,13 +457,33 @@ struct TodoCalendarTimeline: View {
                 // a carried to-do moves, not the axis under it (near its edges it scrolls by itself)
                 .scrollDisabled(dragging != nil)
                 .scrollPosition($scroll)
-                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in scrolled = y }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in
+                    scrolled = y
+                    // once this axis has opened where it should: its first offset (the top) would move the others
+                    if leads, positioned { axisY?.wrappedValue = y }
+                }
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { axisFrame = $0 }
-                .onAppear { proxy.scrollTo(firstHour, anchor: .top) }
-                .onChange(of: days.first) { proxy.scrollTo(firstHour, anchor: .top) }
-                .onChange(of: refocus) { withAnimation(Theme.Motion.layout) { proxy.scrollTo(firstHour, anchor: .top) } }
-                // the page may open before the to-dos are read: once they are, the morning's come into sight
-                .onChange(of: timed.isEmpty) { _, empty in if !empty { proxy.scrollTo(firstHour, anchor: .top) } }
+                // where the pages around are, else where this day opens; another day turned or picked keeps the hours
+                // in sight (the system Calendar's way), Today goes back to the moment
+                .onAppear {
+                    if let y = axisY?.wrappedValue { scroll.scrollTo(y: y) } else { proxy.scrollTo(firstHour, anchor: .top) }
+                    positioned = true
+                }
+                .onChange(of: axisY?.wrappedValue) { _, y in
+                    guard !leads, let y, abs(y - scrolled) > 1 else { return }
+                    scroll.scrollTo(y: y)
+                }
+                .onChange(of: refocus) {
+                    guard leads else { return }
+                    withAnimation(Theme.Motion.layout) { proxy.scrollTo(firstHour, anchor: .top) }
+                }
+                // the page may open before the to-dos are read: once they are, the morning's come into sight (once: a
+                // page turned in later keeps the hours where they were)
+                .onChange(of: timed.isEmpty) { _, empty in
+                    guard !empty, leads, !readOnce else { return }
+                    readOnce = true
+                    proxy.scrollTo(firstHour, anchor: .top)
+                }
             }
         }
         .coordinateSpace(.named(Self.space))
@@ -466,6 +573,8 @@ struct TodoCalendarTimeline: View {
 
     // MARK: Header and all-day row
 
+    /// The week's days over their columns (#18857): today in a red disc, the weekend's figures quieter, the Chinese
+    /// calendar's day beside them in Simplified Chinese; a tap opens the day.
     private var dayHeader: some View {
         let names = TodoCalendar.weekdaySymbols(calendar: calendar, narrow: narrow)
         return HStack(spacing: Theme.Space.flush) {
@@ -475,10 +584,10 @@ struct TodoCalendarTimeline: View {
                 Button { pickDay(day) } label: {
                     let number = Text(verbatim: String(calendar.component(.day, from: day)))
                         .font(today ? Theme.Font.bodyStrong : Theme.Font.body)
-                        .foregroundStyle(today ? Theme.onSolid : Color.primary)
+                        .foregroundStyle(today ? Theme.onSolid : calendar.isDateInWeekend(day) ? Color.secondary : Color.primary)
                         .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
                         .background {
-                            if today { Circle().fill(Theme.accent) }
+                            if today { Circle().fill(Theme.CalendarGrid.today) }
                         }
                     Group {
                         if narrow {
@@ -491,7 +600,14 @@ struct TodoCalendarTimeline: View {
                             HStack(spacing: Theme.Space.xs) {
                                 Text(names[i]).font(Theme.Font.caption).foregroundStyle(.secondary)
                                 number
+                                if let lunar = CalendarLunar.day(day, calendar: calendar) {
+                                    Text(verbatim: lunar)
+                                        .font(Theme.Font.label)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                             .padding(.leading, Theme.Space.s)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -943,7 +1059,7 @@ struct TodoCalendarMonth: View {
                 .foregroundStyle(today ? Theme.onSolid : inMonth ? Color.primary : Color.secondary)
                 .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
                 .background {
-                    if today { Circle().fill(Theme.accent) }
+                    if today { Circle().fill(Theme.CalendarGrid.today) }
                 }
                 .frame(maxWidth: .infinity, alignment: wide ? .leading : .center)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
