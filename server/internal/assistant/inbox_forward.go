@@ -1115,6 +1115,29 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	}
 }
 
+func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	t, ok := s.todoNow(g.Todo)
+	if !ok || !taskOpen(t) || t.Supervision == nil {
+		return prompts.SuperviseEntry{}, false, false
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return prompts.SuperviseEntry{}, false, true
+	}
+	s.inbox.mu.Lock()
+	it := s.inbox.items[g.Inbox.Item]
+	s.inbox.mu.Unlock()
+	if it == nil {
+		return prompts.SuperviseEntry{}, false, false
+	}
+	if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); !allowed || err != nil {
+		return prompts.SuperviseEntry{}, false, err != nil
+	}
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: sigInbox, Detail: g.Detail,
+		Link: todoLink(web, t.ID), Quiet: t.Quiet, Inbox: g.Inbox}
+	s.setEntryOrigin(ctx, t, web, &e)
+	return e, true, false
+}
+
 type resolvedBoundAgent struct {
 	session proto.Session
 	found   bool
