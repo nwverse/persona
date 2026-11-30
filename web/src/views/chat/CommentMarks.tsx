@@ -3,7 +3,7 @@
 // stay lit in the transcript with a numbered pin beside them; clicking a pin reopens the same floating bar anchored at
 // that pin to edit or delete in place without jumping focus down to the bottom composer.
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
+import { anchorOf, commentMessage, jumpToComment, onJumpToComment, rangeFor, rangeInMessage, readElementBounds, sameBounds } from "../../lib/comment-marks";
 import { textQuote, type TextAnchor } from "../../lib/comments";
 import { addQuote, cancelNote, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
 import { focusKind } from "../../lib/shortcuts";
@@ -110,8 +110,12 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
 
 /** `jump`: brings words into view `topOffset` px from the top and keeps them there while the exchanges around them are
  *  drawn (ChatView landRow); without it, the scroller's own smooth scroll. */
-export function CommentMarks({ scroller, jump, onAddImages }: {
-  scroller: RefObject<HTMLDivElement | null>; jump?: (words: Range, topOffset: number) => void; onAddImages?: CommentImagePicker;
+export function CommentMarks({ scroller, jump, visitMessage, lightMessage, onAddImages }: {
+  scroller: RefObject<HTMLDivElement | null>;
+  jump?: (words: Range, topOffset: number) => void;
+  visitMessage?: (item: string, onLand: (message: HTMLElement) => void) => void;
+  lightMessage?: (message: HTMLElement, topOffset: number) => void;
+  onAddImages?: CommentImagePicker;
 }) {
   const chat = useChatActions();
   const key = chat?.draftKey ?? "";
@@ -153,7 +157,7 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     const curDraft = draftRef.current;
     if (curDraft) {
       const active = curDraft.focused || draftNoteRef.current !== "" || Boolean(curDraft.quote.id);
-      const r = (curDraft.anchor ? rangeFor(el, curDraft.anchor) : null) ?? curDraft.range;
+      const r = curDraft.anchor ? rangeFor(el, curDraft.anchor) : curDraft.range;
       const nextRect = r ? rectInBounds(r, bounds) : null;
       if (!nextRect && !active) {
         closeDraft();
@@ -282,14 +286,12 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     (cur: SelectionDraft, note: string) => {
       if (!key || cur.quote.cancelled) return;
       if (cur.quote.id) return cur.quote.id;
+      // The selection is the user's quote even if translation or streaming replaced the DOM before Save.
       const el = scroller.current;
-      // Re-resolve the live range before saving so streaming/re-renders never persist stale offsets or text.
-      const liveRange =
-        (el && cur.anchor ? rangeFor(el, cur.anchor) : null) ??
-        (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
-      const liveAnchor = liveRange ? (anchorOf(liveRange) ?? cur.anchor) : cur.anchor;
-      const liveText = liveRange ? liveRange.toString() : cur.text;
-      const q = textQuote(liveText.trim() ? liveText : cur.text, liveAnchor ?? undefined);
+      const live = el && cur.anchor ? rangeFor(el, cur.anchor) : null;
+      const updated = live ? anchorOf(live) : null;
+      const anchor = updated && updated.version === cur.anchor?.version ? updated : cur.anchor;
+      const q = textQuote(cur.text, anchor ?? undefined);
       if (note) q.comment!.body = note;
       // write = false: note was already written in the floating bar; focus never jumps to the bottom composer
       return cur.quote.id = addQuote(key, q, false);
@@ -342,8 +344,6 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     return selectionQuote ? comments.indexOf(selectionQuote) + 1 : comments.length + 1;
   }, [list, selectionQuote]);
   const [boxes, setBoxes] = useState<Box[]>([]);
-  const boxesNow = useRef(boxes);
-  boxesNow.current = boxes;
   const [flash, setFlash] = useState<string | null>(null);
   const flashNow = useRef(flash);
   flashNow.current = flash;
@@ -447,28 +447,41 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
     };
   }, [marks, measure, scroller, syncCustomHighlights]);
 
-  // the chip popover's click: scroll to the words and pulse them
-  const marksNow = useRef(marks);
-  marksNow.current = marks;
-  const jumpNow = useRef(jump);
-  jumpNow.current = jump;
+  // Find the message even if the transcript has only mounted its placeholder. Then resolve against the current text.
+  const navigationNow = useRef({ marks, measure, jump, visitMessage, lightMessage });
+  navigationNow.current = { marks, measure, jump, visitMessage, lightMessage };
   useEffect(
     () =>
       onJumpToComment((id) => {
-        const box = boxesNow.current.find((b) => b.id === id);
         const el = scroller.current;
-        if (!box || !el) return false;
-        const anchor = marksNow.current.find((m) => m.id === id)?.anchor;
-        const jumpFn = jumpNow.current;
-        const words = jumpFn && anchor ? rangeFor(el, anchor) : null;
-        if (words && jumpFn) jumpFn(words, -el.clientHeight / 3);
-        else el.scrollTo({ top: Math.max(0, box.rects[0].y - el.clientHeight / 3), behavior: scrollBehavior() });
-        window.clearTimeout(flashTimer.current);
-        setFlash(id);
-        flashTimer.current = window.setTimeout(() => {
-          flashTimer.current = undefined;
-          setFlash((f) => (f === id ? null : f));
-        }, FLASH_MS);
+        const { marks, visitMessage } = navigationNow.current;
+        const anchor = marks.find((m) => m.id === id)?.anchor;
+        if (!el || !anchor) return false;
+        const land = (message: HTMLElement) => {
+          const { marks, measure, jump, lightMessage } = navigationNow.current;
+          if (!el.contains(message) || !marks.some((mark) => mark.id === id && mark.anchor === anchor)) return;
+          const offset = -el.clientHeight / 3;
+          const words = message.dataset.items?.split(/\s+/).includes(anchor.item) ? rangeInMessage(message, anchor) : null;
+          const rect = words?.getClientRects()[0];
+          if (words && rect) {
+            if (jump) jump(words, offset);
+            else el.scrollTo({ top: Math.max(0, el.scrollTop + rect.top - el.getBoundingClientRect().top + offset), behavior: scrollBehavior() });
+            measure();
+            window.clearTimeout(flashTimer.current);
+            setFlash(id);
+            flashTimer.current = window.setTimeout(() => {
+              flashTimer.current = undefined;
+              setFlash((f) => (f === id ? null : f));
+            }, FLASH_MS);
+          } else if (lightMessage) lightMessage(message, offset);
+          else message.scrollIntoView({ block: "center", behavior: scrollBehavior() });
+        };
+        if (visitMessage) visitMessage(anchor.item, land);
+        else {
+          const message = commentMessage(el, anchor.item);
+          if (!message) return false;
+          land(message);
+        }
         return true;
       }),
     [scroller],
@@ -492,8 +505,8 @@ export function CommentMarks({ scroller, jump, onAddImages }: {
       (cur.anchor ? rangeFor(el, cur.anchor) : null) ??
       (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
     if (liveRange) {
-      if (jumpNow.current) {
-        jumpNow.current(liveRange, -el.clientHeight / 3);
+      if (navigationNow.current.jump) {
+        navigationNow.current.jump(liveRange, -el.clientHeight / 3);
       } else {
         const target =
           liveRange.startContainer.nodeType === Node.ELEMENT_NODE

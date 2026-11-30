@@ -2235,6 +2235,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       lightRow(el);
     },
   }), [ctx.scope, follow, lightRow, land]);
+  const lightCommentMessage = useCallback((message: HTMLElement, offset: number) => {
+    lightRow(message);
+    landRow(message, offset);
+  }, [lightRow, landRow]);
   // the work the hub folded, fetched for the search while it is open (useFoldSearch, #6281): a hit in it opens its fold
   // into the chat first, as "Jump to the step" does (jump.ts seekCall)
   const folds = useFoldSearch(mid, sid, tr.history, earlier.liveItems, search.open);
@@ -2313,6 +2317,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       target, mid, sid, view: messageView, fromLink: false, current,
       loadEarlier: (stop) => loadForSearch(() => {}, stop),
     }), () => { if (current()) toast(t("chat-chatview.search_not_found")); });
+  }, [beginNavigation, mid, sid, messageView, loadForSearch]);
+  const visitCommentMessage = useCallback((target: string, onLand: (message: HTMLElement) => void) => {
+    const current = beginNavigation();
+    void import("./land-message").then(({ landMessage }) => landMessage({
+      target, mid, sid, view: { ...messageView, land: onLand }, fromLink: true, current,
+      loadEarlier: (stop) => loadForSearch(() => {}, stop),
+    }), () => { if (current()) toast(t("chat-comments.jump_text_gone")); });
   }, [beginNavigation, mid, sid, messageView, loadForSearch]);
   // a message to open the chat at: a search hit's (`?at=`, #6283) or a forward card's original (#3899, lib/forward.ts
   // jumpWhenOpen). Brought into view once the transcript is in and holds it; one further up is paged back for, as "Load
@@ -2985,7 +2996,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               </Suspense>
             ) : <ChatTail {...slotPage} />}
           </div>
-          <CommentMarks scroller={scroller} jump={landRow} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} />
+          <CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} lightMessage={lightCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} />
           </ChatActionsContext.Provider>
         </div>
         {/* NavRail uses the natural left gutter beside the centered transcript. */}

@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
 import { textQuote } from "../../lib/comments";
-import { addQuote, removeQuote, setQuotes } from "../../lib/drafts";
+import { addQuote, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
@@ -41,9 +41,10 @@ function makeActions(draftKey: string): ChatActions {
   };
 }
 
-function makeAnchor(itemId: string, fullText: string, target: string) {
+function makeAnchor(itemId: string, fullText: string, target: string, version?: string) {
   const host = document.createElement("div");
   host.setAttribute("data-items", itemId);
+  if (version) host.dataset.commentTextVersion = version;
   const p = document.createElement("p");
   p.textContent = fullText;
   host.append(p);
@@ -59,23 +60,31 @@ function ChatPane({
   draftKey,
   itemId,
   text,
+  version,
+  hidden,
   jump,
+  visitMessage,
+  lightMessage,
 }: {
   draftKey: string;
   itemId: string;
   text: string;
+  version?: string;
+  hidden?: boolean;
   jump?: (words: Range, topOffset: number) => void;
+  visitMessage?: (item: string, onLand: (message: HTMLElement) => void) => void;
+  lightMessage?: (message: HTMLElement, topOffset: number) => void;
 }) {
   const scroller = useRef<HTMLDivElement | null>(null);
   return (
     <ChatActionsContext.Provider value={makeActions(draftKey)}>
       <div ref={scroller} style={{ position: "relative" }}>
         <div>
-          <div data-items={itemId}>
+          {hidden ? <div data-segment-placeholder /> : <div data-items={itemId} data-comment-text-version={version}>
             <p>{text}</p>
-          </div>
+          </div>}
         </div>
-        <CommentMarks scroller={scroller} jump={jump} />
+        <CommentMarks scroller={scroller} jump={jump} visitMessage={visitMessage} lightMessage={lightMessage} />
       </div>
     </ChatActionsContext.Provider>
   );
@@ -298,6 +307,51 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
 
     unmountPane(entry);
     expect(highlightsMap.has("persona-comment")).toBe(false);
+  });
+
+  it.each([
+    ["original", "zh-Hans", "Full report is ready.", "完整报告已就绪。", "report"],
+    ["zh-Hans", "original", "完整报告已就绪。", "Full report is ready.", "报告"],
+  ])("keeps the %s quote when %s is shown and lands on the whole reply", (version, next, source, shown, quote) => {
+    const key = `test-comment-version-${version}`;
+    usedKeys.push(key);
+    const jump = vi.fn();
+    const lightMessage = vi.fn();
+    const pane = (text: string, version: string) => <ChatPane draftKey={key} itemId="m1" text={text} version={version} jump={jump} lightMessage={lightMessage} />;
+    const entry = mountPane(pane(source, version));
+    let id!: string;
+    act(() => { id = addQuote(key, textQuote(quote, makeAnchor("m1", source, quote, version)), false); });
+    expect(storedQuotes(key)[0]).toMatchObject({ text: quote, comment: { anchor: { item: "m1", version } } });
+
+    act(() => entry.root.render(pane(shown, next)));
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    expect(lightMessage).toHaveBeenCalledWith(entry.host.querySelector('[data-items="m1"]'), expect.any(Number));
+    expect(jump).not.toHaveBeenCalled();
+    expect(storedQuotes(key)[0].text).toBe(quote);
+
+    act(() => entry.root.render(pane(source, version)));
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    expect(jump.mock.calls[0][0].toString()).toBe(quote);
+    expect(highlightTexts("persona-comment-flash")).toEqual([quote]);
+  });
+
+  it("requests an unmounted reply by id before looking up and flashing its passage", () => {
+    const key = "test-deferred-comment";
+    const text = "Bring back the earlier words.";
+    const id = seedComment(key, "m1", text, "earlier words");
+    const jump = vi.fn();
+    const visit = vi.fn<(item: string, onLand: (message: HTMLElement) => void) => void>();
+    const pane = (hidden?: boolean) => <ChatPane draftKey={key} itemId="m1" text={text} hidden={hidden} jump={jump} visitMessage={visit} />;
+    const entry = mountPane(pane(true));
+    expect(entry.host.querySelector("[data-items]")).toBeNull();
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    expect(jump).not.toHaveBeenCalled();
+    expect(visit).toHaveBeenCalledWith("m1", expect.any(Function));
+
+    act(() => entry.root.render(pane()));
+    act(() => visit.mock.calls[0][1](entry.host.querySelector<HTMLElement>("[data-items]")!));
+    expect(jump.mock.calls[0][0].toString()).toBe("earlier words");
+    expect(highlightTexts("persona-comment-flash")).toEqual(["earlier words"]);
   });
 
   it("clears flash after FLASH_MS even when the jump callback identity changes mid-flash", () => {

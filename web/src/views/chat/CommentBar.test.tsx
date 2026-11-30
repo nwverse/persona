@@ -1146,7 +1146,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(onCancel).not.toHaveBeenCalled();
   });
 
-  it("preserves untrimmed selection text and recomputes live range in saveDraft", () => {
+  it.each([false, true])("preserves untrimmed selected text when the reply switches version: %s", (switchVersion) => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -1171,7 +1171,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
         <ChatActionsContext.Provider value={{ draftKey, title: "Test", canCompose: true, speaker: "Persona", images: () => [] }}>
           <div ref={scroller} style={{ position: "relative", height: 400 }}>
             <div>
-              <div data-items="msg-1">
+              <div data-items="msg-1" data-comment-text-version="original">
                 <p>alpha beta gamma</p>
               </div>
             </div>
@@ -1198,7 +1198,10 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
         document.dispatchEvent(new Event("selectionchange"));
       });
 
-      // Simulate streaming prepend before saving -> anchor offsets shift, saveDraft re-resolves live offsets
+      // A streaming prepend can update offsets in the same version. A different version keeps the original anchor.
+      if (switchVersion) {
+        host.querySelector<HTMLElement>('[data-items="msg-1"]')!.dataset.commentTextVersion = "zh-Hans";
+      }
       textNode.data = "PRE " + textNode.data;
 
       act(() => {
@@ -1206,8 +1209,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       });
       const saved = getQuotes(draftKey).list[0];
       expect(saved.text).toBe(" beta ");
-      expect(saved.comment?.anchor?.start).toBe(9);
-      expect(saved.comment?.anchor?.end).toBe(15);
+      expect(saved.comment?.anchor).toMatchObject({ version: "original", start: switchVersion ? 5 : 9, end: switchVersion ? 11 : 15 });
     } finally {
       vi.unstubAllGlobals();
     }

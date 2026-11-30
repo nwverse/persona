@@ -42,7 +42,8 @@ export function anchorOf(range: Range): TextAnchor | null {
   const item = (root.dataset.items ?? "").split(/\s+/)[0];
   if (!item) return null;
   const text = textOf(root);
-  return { item, start, end, exact: text.slice(start, end), before: text.slice(Math.max(0, start - BEFORE), start) };
+  const version = root.dataset.commentTextVersion;
+  return { item, ...(version ? { version } : {}), start, end, exact: text.slice(start, end), before: text.slice(Math.max(0, start - BEFORE), start) };
 }
 
 /** The offset of `exact` in `text` for an anchor that was at `near` with `before` in front of it: the matches that still
@@ -62,13 +63,26 @@ export function nearest(text: string, exact: string, near: number, before = ""):
 }
 
 /** The anchor's words as a Range in the message under `scope`; null when the message or the words are not there. */
+export function commentMessage(scope: ParentNode, item: string): HTMLElement | undefined {
+  return [...scope.querySelectorAll<HTMLElement>(ITEM)].find((el) => (el.dataset.items ?? "").split(/\s+/).includes(item));
+}
+
 export function rangeFor(scope: ParentNode, a: TextAnchor): Range | null {
-  const root = [...scope.querySelectorAll<HTMLElement>(ITEM)].find((el) => (el.dataset.items ?? "").split(/\s+/).includes(a.item));
-  if (!root) return null;
+  const root = commentMessage(scope, a.item);
+  return root ? rangeInMessage(root, a) : null;
+}
+
+export function rangeInMessage(root: HTMLElement, a: TextAnchor): Range | null {
+  if (!a.exact) return null;
   const nodes = textNodes(root);
   const text = nodes.map((n) => n.data).join("");
-  const start = text.slice(a.start, a.end) === a.exact ? a.start : nearest(text, a.exact, a.start, a.before);
+  // Offsets and preceding text describe one language version. Across versions only an unambiguous literal match is safe.
+  const differentVersion = a.version !== undefined && a.version !== root.dataset.commentTextVersion;
+  const start = differentVersion
+    ? text.indexOf(a.exact)
+    : text.slice(a.start, a.end) === a.exact ? a.start : nearest(text, a.exact, a.start, a.before);
   if (start < 0) return null;
+  if (differentVersion && text.indexOf(a.exact, start + 1) >= 0) return null;
   const end = start + a.exact.length;
   const range = document.createRange();
   let seen = 0;
