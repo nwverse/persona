@@ -177,6 +177,9 @@ struct TodoCalendarView: View {
     /// A tap on an empty slot: given by the V1 list, whose New To-Do saves on the device first (#10465); nil opens the
     /// calendar's own sheet (`TodoQuickAddSheet`), as the to-dos page always has.
     var add: ((TodoCalendarSlot) -> Void)? = nil
+    /// A to-do's tick (#18857): given by the V1 list, whose tick has its own Undo and asks before stopping an Agent;
+    /// nil marks it done or open again here with Undo in the toast, as the to-dos list's swipe does.
+    var tick: ((TodoItem) -> Void)? = nil
 
     @StoredValue("todos.calendar.showDone") private var showDone = true
     @State private var adding: TodoCalendarSlot?
@@ -184,6 +187,8 @@ struct TodoCalendarView: View {
     @State private var rescheduling: TodoItem?
     /// A to-do is being dragged: a sideways move carries it, it doesn't turn the page.
     @State private var carrying = false
+    /// Today's taps: the axis scrolls back to the moment even when today is already shown.
+    @State private var todayTaps = 0
     #if DEBUG
     /// The `-openRescheduleTitled` sheet came up (then it isn't asked for again).
     @State private var debugRescheduleShown = false
@@ -275,14 +280,14 @@ struct TodoCalendarView: View {
                 TodoCalendarTimeline(
                     days: [calendar.startOfDay(for: anchor)], entries: TodoCalendar.on(anchor, entries, calendar: calendar),
                     narrow: false, showsDayHeader: false, open: openEntry, pickDay: { go(to: $0) }, add: addAt,
-                    moves: moves)
+                    moves: moves, tick: tickEntry, refocus: todayTaps)
             }
             .id(TodoCalendar.range(.week, anchor: anchor, calendar: calendar).start)
         case .week:
             TodoCalendarTimeline(
                 days: TodoCalendar.days(.week, anchor: anchor, calendar: calendar), entries: entries,
                 narrow: !wide, showsDayHeader: true, open: openEntry, pickDay: { show(.day, $0) }, add: addAt,
-                moves: moves)
+                moves: moves, tick: tickEntry, refocus: todayTaps)
                 .padding(.top, Theme.Space.s)
                 .id(TodoCalendar.range(.week, anchor: anchor, calendar: calendar).start)
         case .month:
@@ -297,6 +302,15 @@ struct TodoCalendarView: View {
         switch entry.source {
         case .todo(let id): open(id)
         }
+    }
+
+    /// A to-do's tick: done, or open again once done (#18857).
+    private func tickEntry(_ entry: CalendarEntry) {
+        guard case .todo(let id) = entry.source,
+              let todo = todos.first(where: { $0.id == id }) ?? TodoStore.shared.todo(id: id) else { return }
+        if let tick { return tick(todo) }
+        Haptics.tap()
+        TodoDoneUndo.set(todo, done: !entry.done)
     }
 
     // MARK: Moving one (#2045)
@@ -335,7 +349,10 @@ struct TodoCalendarView: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("todo.calendar.title")
             Spacer(minLength: Theme.Space.s)
-            Button { go(to: .now) } label: {
+            Button {
+                go(to: .now)
+                todayTaps += 1
+            } label: {
                 Text("Today").lineLimit(1)
             }
             .themedButton()
