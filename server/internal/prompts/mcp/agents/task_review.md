@@ -1,4 +1,4 @@
-accepted closes after delivery_gate (default merged: park verified open PRs and issues). user_check keeps the task and Agent open until owner Pass. Active-work closure: accepted+user_check makes Pass confirm; needs_user never releases it. Start may opt in to idle-tab cleanup after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework: stalled/low-ROI cap 2; external_input/substantive_new cap 10 total. Replace stopped Agents with agent_start. Park external waits with evidence.
+accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task and Agent open until owner Pass; with active work, Pass confirms and needs_user never releases. Start may clean the idle tab after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework caps: stalled/low-ROI 2; external_input/substantive_new 10 total. Replace stopped Agents with agent_start. Park waits with evidence.
 
 For accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. Outcome=cannot, cancelled and criteria-free tasks keep prior rules. For uncovered scope or outstanding Closeout Missing/Waiting, use needs_user, or record the outstanding text in deferred_scope with an open linked follow_up_todo_id. Before acceptance, including user_check, confirm each finding disposition with verdict=findings.
 
@@ -21,7 +21,7 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
     },
     "findings_review": {
       "type": "object",
-      "description": "verdict=findings: omit to read; supply the displayed version to confirm and record dispositions without moving task state.",
+      "description": "verdict=findings: omit to read; supply displayed version to confirm dispositions without state change.",
       "required": ["version"],
       "properties": {
         "version": {"type":"integer","minimum":1},
@@ -46,7 +46,7 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
-      "description": "rework, optional: external_input (external review/conflict/owner input; skips 2-round stalled cap), substantive_new (prior gap fixed, new defect found; resets stalled cap), repeated_error/low_roi_edge (default when omitted; cap 2 stalled, 10 total)"
+      "description": "rework cause; external_input skips stalled cap, substantive_new resets it; default repeated_error/low_roi_edge"
     },
     "checks": {
       "type": "array",
@@ -59,7 +59,7 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
           "evidence": {"type": "string", "description": "proof it is met (link, command output), or what is missing"}
         }
       },
-      "description": "each criterion with evidence/gap; updates state, evidence, time, and supervisor. Omitted entries keep progress"
+      "description": "criteria with evidence/gaps; omitted entries keep progress"
     },
     "note": {
       "type": "string",
@@ -108,11 +108,11 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
           "leads_to": {"type": "string", "description": "one sentence: what choosing it leads to"}
         }
       },
-      "description": "needs_user (required): 2–4 options, recommended first"
+      "description": "needs_user: 2–4 options, recommended first"
     },
     "cost_of_waiting": {
       "type": "string",
-      "description": "needs_user (required): one sentence on the cost of waiting"
+      "description": "needs_user: wait cost"
     },
     "question_quote": {
       "type": "string",
@@ -165,16 +165,16 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
         "target": {"type": "string", "maxLength": 200, "description": "The person or external object"},
         "wake": {"type": "string", "maxLength": 600, "description": "Observable change that ends the wait"},
         "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party, system or time, without a prior owner step. owner: use needs_user"},
-        "url": {"type": "string", "maxLength": 2000, "description": "Required for merge_review (ready PR/MR) and external_event unless deploy_contains is given"},
-        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event only. This worker's exact pending owner request ID from agents_list. Shows the existing request"},
+        "url": {"type": "string", "maxLength": 2000, "description": "Required for merge_review and external_event without deploy_contains"},
+        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event: exact pending owner request ID from agents_list; shows it"},
         "pr_event": {
           "type": "string",
           "enum": ["merged", "terminal", "terminal_or_review"],
-          "description": "GitHub PR waits only. merged waits for this exact PR to merge, independent of other deliveries. external_event can also use terminal for merge or close, or terminal_or_review to include new submitted reviews"
+          "description": "PR waits: merged = exact PR merge; terminal = merge/close; terminal_or_review adds new reviews"
         },
         "deploy_contains": {
           "type": "object",
-          "description": "external_event only, in place of url. The hub wakes you when its serving build is proven to contain this commit.",
+          "description": "external_event instead of url: wake when the serving hub build contains commit",
           "required": ["environment", "repository", "commit"],
           "properties": {
             "environment": {"type": "string", "enum": ["local_hub"]},
@@ -187,7 +187,7 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
           "required": ["channel", "url", "sender", "sent_at", "request", "status"],
           "properties": {
             "channel": {"type": "string", "maxLength": 100},
-            "url": {"type": "string", "maxLength": 2000, "description": "sent-message/receipt link, not a channel homepage"},
+            "url": {"type": "string", "maxLength": 2000},
             "sender": {"type": "string", "maxLength": 200},
             "sent_at": {"type": "string", "format": "date-time", "description": "actual sent time; not in the future"},
             "request": {"type": "string", "maxLength": 600},
@@ -195,7 +195,7 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
           },
           "description": "Sent request, required for person_reply and merge_review"
         },
-        "ready": {"type": "boolean", "enum": [true], "description": "merge_review only. The PR/MR is ready for the reviewer"},
+        "ready": {"type": "boolean", "enum": [true], "description": "merge_review: PR/MR is ready for review"},
         "reply": {
           "type": "object",
           "required": ["source", "brand", "app_id", "account_open_id", "person_open_id", "chat_id", "thread_id", "request_message_id"],
@@ -209,10 +209,10 @@ A non-main reviewer of another supervisor's task may only accept/cancel; send ga
             "thread_id": {"type": "string", "description": "provider topic ID, not root-message ID"},
             "request_message_id": {"type": "string"}
           },
-          "description": "person_reply: exact IDs from a configured lark-cli reader, never names. contact.url must be the sent request's matching topic AppLink. A verified reply asks the current supervisor to review, not direct Agent delivery"
+          "description": "person_reply: exact lark-cli IDs, not names. contact.url is the request topic AppLink; replies go to supervisor review"
         }
       },
-      "description": "Required for parked. Inspect the source. recorded_by is output only. Missing legacy evidence is unverified"
+      "description": "Required for parked. Inspect the source. Missing legacy evidence is unverified"
     }
   }
 }

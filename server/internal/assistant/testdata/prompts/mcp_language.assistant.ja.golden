@@ -3257,7 +3257,7 @@
   },
   {
     "name": "task_review",
-    "description": "accepted closes after delivery_gate (default merged: park verified open PRs and issues). user_check keeps the task and Agent open until owner Pass. Active-work closure: accepted+user_check makes Pass confirm; needs_user never releases it. Start may opt in to idle-tab cleanup after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework: stalled/low-ROI cap 2; external_input/substantive_new cap 10 total. Replace stopped Agents with agent_start. Park external waits with evidence.\n\nFor accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. Outcome=cannot, cancelled and criteria-free tasks keep prior rules. For uncovered scope or outstanding Closeout Missing/Waiting, use needs_user, or record the outstanding text in deferred_scope with an open linked follow_up_todo_id. Before acceptance, including user_check, confirm each finding disposition with verdict=findings.\n\nGive accepted outcome/reason/link. Bare acceptance of requested read-only work needs a visible assistant reply after the latest Agent turn or the result in reason/note during supervision in its original chat. Give a direct PR/MR/doc link when available. The hub passes verification unless user_check. Reversible needs_user can default to recommend at 24h/deadline. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. Clarify owner replies without repeating or acting irreversibly/externally.\n\nA non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task and Agent open until owner Pass; with active work, Pass confirms and needs_user never releases. Start may clean the idle tab after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework caps: stalled/low-ROI 2; external_input/substantive_new 10 total. Replace stopped Agents with agent_start. Park waits with evidence.\n\nFor accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. Outcome=cannot, cancelled and criteria-free tasks keep prior rules. For uncovered scope or outstanding Closeout Missing/Waiting, use needs_user, or record the outstanding text in deferred_scope with an open linked follow_up_todo_id. Before acceptance, including user_check, confirm each finding disposition with verdict=findings.\n\nGive accepted outcome/reason/link. Bare acceptance of requested read-only work needs a visible assistant reply after the latest Agent turn or the result in reason/note during supervision in its original chat. Give a direct PR/MR/doc link when available. The hub passes verification unless user_check. Reversible needs_user can default to recommend at 24h/deadline. Recheck at 24h. can_wait needs low cost, nobody blocked today and no deadline within 12h. Clarify owner replies without repeating or acting irreversibly/externally.\n\nA non-main reviewer of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3282,7 +3282,7 @@
         },
         "findings_review": {
           "type": "object",
-          "description": "verdict=findings: omit to read; supply the displayed version to confirm and record dispositions without moving task state.",
+          "description": "verdict=findings: omit to read; supply displayed version to confirm dispositions without state change.",
           "required": [
             "version"
           ],
@@ -3342,7 +3342,7 @@
             "repeated_error",
             "low_roi_edge"
           ],
-          "description": "rework, optional: external_input (external review/conflict/owner input; skips 2-round stalled cap), substantive_new (prior gap fixed, new defect found; resets stalled cap), repeated_error/low_roi_edge (default when omitted; cap 2 stalled, 10 total)"
+          "description": "rework cause; external_input skips stalled cap, substantive_new resets it; default repeated_error/low_roi_edge"
         },
         "checks": {
           "type": "array",
@@ -3366,7 +3366,7 @@
               }
             }
           },
-          "description": "each criterion with evidence/gap; updates state, evidence, time, and supervisor. Omitted entries keep progress"
+          "description": "criteria with evidence/gaps; omitted entries keep progress"
         },
         "note": {
           "type": "string",
@@ -3437,11 +3437,11 @@
               }
             }
           },
-          "description": "needs_user (required): 2–4 options, recommended first"
+          "description": "needs_user: 2–4 options, recommended first"
         },
         "cost_of_waiting": {
           "type": "string",
-          "description": "needs_user (required): one sentence on the cost of waiting"
+          "description": "needs_user: wait cost"
         },
         "question_quote": {
           "type": "string",
@@ -3524,12 +3524,12 @@
             "url": {
               "type": "string",
               "maxLength": 2000,
-              "description": "Required for merge_review (ready PR/MR) and external_event unless deploy_contains is given"
+              "description": "Required for merge_review and external_event without deploy_contains"
             },
             "interaction_id": {
               "type": "string",
               "maxLength": 200,
-              "description": "external_event only. This worker's exact pending owner request ID from agents_list. Shows the existing request"
+              "description": "external_event: exact pending owner request ID from agents_list; shows it"
             },
             "pr_event": {
               "type": "string",
@@ -3538,11 +3538,11 @@
                 "terminal",
                 "terminal_or_review"
               ],
-              "description": "GitHub PR waits only. merged waits for this exact PR to merge, independent of other deliveries. external_event can also use terminal for merge or close, or terminal_or_review to include new submitted reviews"
+              "description": "PR waits: merged = exact PR merge; terminal = merge/close; terminal_or_review adds new reviews"
             },
             "deploy_contains": {
               "type": "object",
-              "description": "external_event only, in place of url. The hub wakes you when its serving build is proven to contain this commit.",
+              "description": "external_event instead of url: wake when the serving hub build contains commit",
               "required": [
                 "environment",
                 "repository",
@@ -3584,8 +3584,7 @@
                 },
                 "url": {
                   "type": "string",
-                  "maxLength": 2000,
-                  "description": "sent-message/receipt link, not a channel homepage"
+                  "maxLength": 2000
                 },
                 "sender": {
                   "type": "string",
@@ -3614,7 +3613,7 @@
               "enum": [
                 true
               ],
-              "description": "merge_review only. The PR/MR is ready for the reviewer"
+              "description": "merge_review: PR/MR is ready for review"
             },
             "reply": {
               "type": "object",
@@ -3663,10 +3662,10 @@
                   "type": "string"
                 }
               },
-              "description": "person_reply: exact IDs from a configured lark-cli reader, never names. contact.url must be the sent request's matching topic AppLink. A verified reply asks the current supervisor to review, not direct Agent delivery"
+              "description": "person_reply: exact lark-cli IDs, not names. contact.url is the request topic AppLink; replies go to supervisor review"
             }
           },
-          "description": "Required for parked. Inspect the source. recorded_by is output only. Missing legacy evidence is unverified"
+          "description": "Required for parked. Inspect the source. Missing legacy evidence is unverified"
         }
       }
     },
@@ -3981,13 +3980,45 @@
                   },
                   "value": {
                     "type": "string",
-                    "description": "Required when kind is not default.",
                     "minLength": 1
                   }
                 },
                 "additionalProperties": false,
                 "required": [
                   "kind"
+                ],
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "default"
+                      }
+                    },
+                    "not": {
+                      "required": [
+                        "value"
+                      ]
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "branch",
+                          "tag",
+                          "commit",
+                          "ref"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "value"
+                    ]
+                  }
                 ]
               },
               "links": {
@@ -3997,7 +4028,6 @@
                   "properties": {
                     "url": {
                       "type": "string",
-                      "description": "Exact issue/PR URL; use url or kind+number, not both.",
                       "minLength": 1
                     },
                     "kind": {
@@ -4017,7 +4047,39 @@
                       "maxLength": 1024
                     }
                   },
-                  "additionalProperties": false
+                  "additionalProperties": false,
+                  "oneOf": [
+                    {
+                      "required": [
+                        "url"
+                      ],
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "kind"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "number"
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "required": [
+                        "kind",
+                        "number"
+                      ],
+                      "not": {
+                        "required": [
+                          "url"
+                        ]
+                      }
+                    }
+                  ]
                 },
                 "maxItems": 50
               }
@@ -4061,7 +4123,6 @@
             "properties": {
               "url": {
                 "type": "string",
-                "description": "Exact issue/PR URL; use url or kind+number, not both.",
                 "minLength": 1
               },
               "kind": {
@@ -4089,7 +4150,39 @@
                 ]
               }
             },
-            "additionalProperties": false
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "url"
+                ],
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "kind"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "number"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "required": [
+                  "kind",
+                  "number"
+                ],
+                "not": {
+                  "required": [
+                    "url"
+                  ]
+                }
+              }
+            ]
           }
         }
       },
@@ -4345,13 +4438,45 @@
                       },
                       "value": {
                         "type": "string",
-                        "description": "Required when kind is not default.",
                         "minLength": 1
                       }
                     },
                     "additionalProperties": false,
                     "required": [
                       "kind"
+                    ],
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "default"
+                          }
+                        },
+                        "not": {
+                          "required": [
+                            "value"
+                          ]
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "branch",
+                              "tag",
+                              "commit",
+                              "ref"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "value"
+                        ]
+                      }
                     ]
                   },
                   "links": {
@@ -4361,7 +4486,6 @@
                       "properties": {
                         "url": {
                           "type": "string",
-                          "description": "Exact issue/PR URL; use url or kind+number, not both.",
                           "minLength": 1
                         },
                         "kind": {
@@ -4381,7 +4505,39 @@
                           "maxLength": 1024
                         }
                       },
-                      "additionalProperties": false
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "url"
+                          ],
+                          "not": {
+                            "anyOf": [
+                              {
+                                "required": [
+                                  "kind"
+                                ]
+                              },
+                              {
+                                "required": [
+                                  "number"
+                                ]
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "kind",
+                            "number"
+                          ],
+                          "not": {
+                            "required": [
+                              "url"
+                            ]
+                          }
+                        }
+                      ]
                     },
                     "maxItems": 50
                   }
