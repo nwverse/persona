@@ -74,7 +74,8 @@ func TestSameDatabase(t *testing.T) {
 		t.Error("the hub's own database named by host= / port=")
 	}
 	socket := "postgres://persona@/persona?host=/var/run/postgresql"
-	if !SameDatabase("postgres:///persona?host=/var/run/postgresql&port=5432", socket) {
+	if !SameDatabase("postgres:///persona?host=/var/run/postgresql&port=5432", socket) ||
+		!SameDatabase("postgres:///persona?host=/var/run/postgresql/&port=05432", socket) {
 		t.Error("the same socket")
 	}
 	if SameDatabase("postgres:///persona?host=/tmp", socket) || SameDatabase("postgres:///persona?host=/var/run/postgresql&port=5433", socket) ||

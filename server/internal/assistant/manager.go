@@ -13,6 +13,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,7 +165,8 @@ var ErrHubDatabase = errors.New("this is the hub's own database: a manager keeps
 
 // SameDatabase: a and b name the same database on the same server, as far as their URLs tell: host names compared
 // without case, every loopback name (localhost, 127.0.0.0/8, ::1) as one, a missing port as 5432. A host= or port=
-// option stands for the URL's own, as pgx reads it (host=/var/run/postgresql: a Unix socket's directory).
+// option stands for the URL's own, as pgx reads it (host=/var/run/postgresql: a Unix socket's directory, compared
+// as a cleaned path), and a port by its number.
 func SameDatabase(a, b string) bool {
 	server := func(raw string) string {
 		u, err := neturl.Parse(raw)
@@ -178,11 +180,15 @@ func SameDatabase(a, b string) bool {
 		if p := u.Query().Get("port"); p != "" {
 			port = p
 		}
-		if !strings.HasPrefix(host, "/") {
+		if strings.HasPrefix(host, "/") {
+			host = filepath.Clean(host)
+		} else {
 			host = strings.ToLower(host)
 		}
 		if port == "" {
 			port = "5432"
+		} else if n, err := strconv.ParseUint(port, 10, 16); err == nil {
+			port = strconv.FormatUint(n, 10)
 		}
 		if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
 			host = "loopback"
