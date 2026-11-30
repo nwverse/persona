@@ -248227,6 +248227,116 @@
           }
         }
       }
+    },
+    "Task Orchestration": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task Orchestration"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务编排方式"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスク編成スタイル"
+          }
+        }
+      }
+    },
+    "Guided (default)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guided (default)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准引导（默认）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ガイド付き（既定）"
+          }
+        }
+      }
+    },
+    "Model-led": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model-led"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原则优先"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原則ベース"
+          }
+        }
+      }
+    },
+    "Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「原则优先」保留所有安全与审批护栏，将细碎流程规则收敛为简洁原则，并在任务结单后提示剩余待办，适合主力强模型。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全・承認ガードレールを維持したまま細かい手順を原則へ簡素化し、完了後に未着手タスクを提示します。高性能モデル向けです。"
+          }
+        }
+      }
+    },
+    "The assistant did not confirm the task orchestration policy. Reload before trying again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The assistant did not confirm the task orchestration policy. Reload before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手未能确认任务编排方式设置，请重新加载后再试。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスク編成スタイルの設定を確認できませんでした。再読み込みして再試行してください。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
