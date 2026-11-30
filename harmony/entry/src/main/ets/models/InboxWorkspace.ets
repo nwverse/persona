@@ -418,6 +418,9 @@ export class InboxWorkspace {
   private currentThreadRootMessage: string = '';
   private currentThreadCanReply: boolean = false;
   private referenceThreadLoaded: boolean = false;
+  private connectorThreadSeq: number = 0;
+  private connectorThreadSendSeq: number = 0;
+  private connectorThreadActiveKey: string = '';
 
   setSearch(value:string):void {
     const previous = !!this.search.trim(), next = !!value.trim();
@@ -751,6 +754,8 @@ export class InboxWorkspace {
   onDisconnected(): void {
     this.interruptWrite();
     this.revision++; this.boundRepo = undefined; this.error = 'offline'; this.loading = false; this.detailLoading = false; this.feedLoading = false; this.draftLoading = true; this.attachmentBusy = false; this.handoffBusy = false;
+    this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
+    this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false; this.connectorThreadSending = false;
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
   }
@@ -767,6 +772,8 @@ export class InboxWorkspace {
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
     this.loading = false; this.detailLoading = false; this.feedLoading = false; this.attachmentBusy = false; this.handoffBusy = false;
+    this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
+    this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false; this.connectorThreadSending = false;
     this.error = '';
     if (!this.selectedKey && this.pendingRow) {
       const next = this.pendingRow; this.pendingRow = undefined;
@@ -830,6 +837,7 @@ export class InboxWorkspace {
     this.referenceMode = false; this.referenceThreadId = ''; this.referenceThreadTitle = '';
     this.currentThreadRootMessage = ''; this.currentThreadCanReply = false; this.referenceThreadLoaded = false;
     this.kbChat = {};
+    this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
     this.connectorThreadChat = undefined; this.connectorThreadMessages = []; this.connectorThreadBefore = '';
     this.connectorThreadLoaded = false; this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false;
     this.connectorThreadSending = false; this.connectorThreadError = ''; this.connectorThreadUnavailable = false;
@@ -851,8 +859,9 @@ export class InboxWorkspace {
     try { return client.repo() === owner.repo && this.boundRepo === owner.repo; } catch (_) { return false; }
   }
 
-  private ownsConnector(owner: OwnerSnapshot): boolean {
-    return this.owns(owner) && owner.client.owns(owner.generation, owner.scope);
+  private ownsConnector(owner: OwnerSnapshot, expectedConnector: string, expectedThread: string): boolean {
+    return this.owns(owner) && owner.client.owns(owner.generation, owner.scope) &&
+      this.connectorSourceId() === expectedConnector && this.connectorThreadId() === expectedThread;
   }
 
   private owns(owner: OwnerSnapshot, rowRequired: boolean = true): boolean {
@@ -1862,96 +1871,111 @@ export class InboxWorkspace {
   }
 
   async loadConnectorThread(): Promise<void> {
-    const connector = this.connectorSourceId();
-    const thread = this.connectorThreadId();
-    if (!connector || !thread) return;
+    const expectedConnector = this.connectorSourceId();
+    const expectedThread = this.connectorThreadId();
+    if (!expectedConnector || !expectedThread) return;
     let owner: OwnerSnapshot;
     try { owner = this.capture(); } catch (error) {
       this.connectorThreadError = error instanceof Error ? error.message : 'offline';
       this.connectorThreadLoaded = true;
       return;
     }
+    const activeKey = `${owner.managerId}:${expectedConnector}:${expectedThread}`;
+    if (this.connectorThreadLoading && this.connectorThreadActiveKey === activeKey) return;
+    const seq = ++this.connectorThreadSeq;
+    this.connectorThreadActiveKey = activeKey;
     this.connectorThreadLoading = true;
+    this.connectorThreadLoadingOlder = false;
     this.connectorThreadError = '';
     try {
-      const path = buildConnectorThreadPath(connector, thread, '', CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
+      const path = buildConnectorThreadPath(expectedConnector, expectedThread, '', CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
       const raw = await owner.repo.call(path);
-      if (!this.ownsConnector(owner)) return;
+      if (seq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return;
       const page = parseThreadPage(raw);
       this.connectorThreadChat = page.chat;
       this.connectorThreadMessages = page.messages;
       this.connectorThreadBefore = page.before;
       this.connectorThreadUnavailable = false;
     } catch (error) {
-      if (!this.ownsConnector(owner)) return;
+      if (seq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return;
       const httpError = error as HttpFailure;
       const noConv = httpError instanceof HttpFailure && (httpError.status === 404 || (httpError.status === 409 && httpError.code !== 'unavailable'));
       this.connectorThreadError = noConv ? '' : this.errorCode(error as Error);
       this.connectorThreadUnavailable = this.connectorThreadMessages.length === 0;
     } finally {
-      if (this.ownsConnector(owner)) {
+      if (seq === this.connectorThreadSeq) {
         this.connectorThreadLoading = false;
-        this.connectorThreadLoaded = true;
+        this.connectorThreadActiveKey = '';
+        if (this.ownsConnector(owner, expectedConnector, expectedThread)) {
+          this.connectorThreadLoaded = true;
+        }
       }
     }
   }
 
   async loadOlderConnectorThread(): Promise<boolean> {
-    const connector = this.connectorSourceId();
-    const thread = this.connectorThreadId();
+    const expectedConnector = this.connectorSourceId();
+    const expectedThread = this.connectorThreadId();
     const before = this.connectorThreadBefore;
-    if (!connector || !thread || !before || this.connectorThreadLoadingOlder) return false;
+    if (!expectedConnector || !expectedThread || !before || this.connectorThreadLoading || this.connectorThreadLoadingOlder) return false;
     let owner: OwnerSnapshot;
     try { owner = this.capture(); } catch (_) { return false; }
+    const seq = this.connectorThreadSeq;
     this.connectorThreadLoadingOlder = true;
     try {
-      const path = buildConnectorThreadPath(connector, thread, before, CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
+      const path = buildConnectorThreadPath(expectedConnector, expectedThread, before, CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
       const raw = await owner.repo.call(path);
-      if (!this.ownsConnector(owner)) return false;
+      if (seq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return false;
       const page = parseThreadPage(raw);
       this.connectorThreadMessages = mergeOlderThreadMessages(this.connectorThreadMessages, page.messages);
       this.connectorThreadBefore = page.before;
       this.connectorThreadError = '';
       return true;
     } catch (error) {
-      if (this.ownsConnector(owner)) this.connectorThreadError = this.errorCode(error as Error);
+      if (seq === this.connectorThreadSeq && this.ownsConnector(owner, expectedConnector, expectedThread)) {
+        this.connectorThreadError = this.errorCode(error as Error);
+      }
       return false;
     } finally {
-      if (this.ownsConnector(owner)) this.connectorThreadLoadingOlder = false;
+      if (seq === this.connectorThreadSeq) this.connectorThreadLoadingOlder = false;
     }
   }
 
   async replyConnectorThread(text: string, quote?: ThreadMessage): Promise<boolean> {
-    const connector = this.connectorSourceId();
-    const thread = this.connectorThreadId();
+    const expectedConnector = this.connectorSourceId();
+    const expectedThread = this.connectorThreadId();
     const action = this.connectorThreadChat?.reply || '';
     const trimmed = text.trim();
-    if (!connector || !thread || !action || !trimmed || this.connectorThreadSending) return false;
+    if (!expectedConnector || !expectedThread || !action || !trimmed || this.connectorThreadSending) return false;
     let owner: OwnerSnapshot;
     try { owner = this.capture(); } catch (error) {
       this.connectorThreadError = error instanceof Error ? error.message : 'offline';
       return false;
     }
+    const sendSeq = ++this.connectorThreadSendSeq;
+    const loadSeq = this.connectorThreadSeq;
     const isGitHub = this.connectorThreadChat ? isGitHubThreadKind(this.connectorThreadChat.kind) : false;
     const outboundText = isGitHub ? formatGitHubQuoteReply(quote, trimmed) : trimmed;
     const replyToId = isGitHub ? '' : (quote?.id || '');
     this.connectorThreadSending = true;
     this.connectorThreadError = '';
     try {
-      const replyPath = buildConnectorThreadReplyPath(connector, owner.managerId);
-      const body = buildConnectorThreadReplyBody(thread, action, outboundText, replyToId);
+      const replyPath = buildConnectorThreadReplyPath(expectedConnector, owner.managerId);
+      const body = buildConnectorThreadReplyBody(expectedThread, action, outboundText, replyToId);
       await owner.repo.call(replyPath, 'POST', body);
-      if (!this.ownsConnector(owner)) return false;
+      if (sendSeq !== this.connectorThreadSendSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return false;
     } catch (error) {
-      if (this.ownsConnector(owner)) this.connectorThreadError = this.errorCode(error as Error);
+      if (sendSeq === this.connectorThreadSendSeq && this.ownsConnector(owner, expectedConnector, expectedThread)) {
+        this.connectorThreadError = this.errorCode(error as Error);
+      }
       return false;
     } finally {
-      if (this.ownsConnector(owner)) this.connectorThreadSending = false;
+      if (sendSeq === this.connectorThreadSendSeq) this.connectorThreadSending = false;
     }
     try {
-      const refreshPath = buildConnectorThreadPath(connector, thread, '', CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
+      const refreshPath = buildConnectorThreadPath(expectedConnector, expectedThread, '', CONNECTOR_THREAD_DEFAULT_LIMIT, owner.managerId);
       const refreshedRaw = await owner.repo.call(refreshPath);
-      if (!this.ownsConnector(owner)) return false;
+      if (sendSeq !== this.connectorThreadSendSeq || loadSeq !== this.connectorThreadSeq || !this.ownsConnector(owner, expectedConnector, expectedThread)) return false;
       const refreshed = parseThreadPage(refreshedRaw);
       this.connectorThreadMessages = mergeRefreshedThreadMessages(this.connectorThreadMessages, refreshed.messages);
       this.connectorThreadChat = refreshed.chat;

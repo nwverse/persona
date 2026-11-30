@@ -624,7 +624,8 @@ export struct ConnectorThreadSheet {
                   )
                 }
               },
-              (_layout: ThreadRunLayout, index: number) => this.workspace.connectorThreadMessages[index]?.id || String(index)
+              (layout: ThreadRunLayout, index: number) =>
+                `${this.workspace.connectorThreadMessages[index]?.id || String(index)}:${layout.separates ? 1 : 0}:${layout.continues ? 1 : 0}:${layout.endsRun ? 1 : 0}`
             )
           }
         }

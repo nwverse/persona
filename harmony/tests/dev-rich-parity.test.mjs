@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const stubs = new Map([
   ['dev-rich-stub:transport', `
@@ -24,10 +24,31 @@ const stubs = new Map([
       close() {}
     }
   `],
-  ['dev-rich-stub:local-store', 'export class LocalStore {}'],
-  ['dev-rich-stub:mutation-store', 'export class MutationRecord {} export class MutationStore { static shared() { throw new Error("stub"); } }'],
+  ['dev-rich-stub:local-store', 'export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v){this.data.set(k,v);} async get(k){return this.data.get(k)||"";} async remove(k){this.data.delete(k);} allowHub(){} async purgeHub(){} }'],
+  ['dev-rich-stub:mutation-store', 'export class MutationRecord {} export class MutationStore { static forgetHub(){} static shared() { throw new Error("stub"); } }'],
   ['dev-rich-stub:client-model', 'export class ClientModel {}'],
-  ['dev-rich-stub:arkts', 'export const util = { generateRandomUUID: () => "uuid-1", TextDecoder: { create: () => ({ decodeToString: () => "" }) } };']
+  ['dev-rich-stub:arkts', 'export const url = { URL: { parseURL: (v) => new URL(v) } }; export const util = { generateRandomUUID: () => "uuid-1", TextEncoder: class { static create(){ return new this(); } encodeInto(v){ return new TextEncoder().encode(v); } }, TextDecoder: { create: () => ({ decodeToString: () => "" }) } };'],
+  ['dev-rich-stub:client-boundary', `
+    export class SshTunnel { initialize(){} stop(){} async bind(client){this.client=client;} async acquire(){return undefined;} async forget(){} }
+    export class KnowledgeRecording { static async forgetProfile(){} }
+    export const deviceLook = { async forgetHub(){} };
+    export const dictationPreference = { choice:'auto', last:'', load(){}, remember(){} };
+    export const i18n = { getSystemLanguage(){ return 'en-US'; }, System: { setAppPreferredLanguage(){} } };
+    export function clearImagePreviews() {}
+    export class ChatAttachments { static allowHub(){} static async forgetHub(){} static suppressStoredSnapshot(){} static async commitStoredSnapshot(){} }
+    export const nativeNotifications = { async clear(){}, features(){ return ['elicitation']; } };
+    export const nativeLiveView = { async initialize(){}, async receiveFleetEvent(){}, async syncFromModel(){}, async stopNow(){}, setForeground(){} };
+    export class SessionWorkspace {}
+    export const common = {};
+    export class CredentialVault {}
+    export const tr = (k) => k;
+    export const Strings = { refresh(){} };
+    export const withSourceContext = (t) => t;
+    export const messageDisplay = (t) => t;
+    export class TranscriptModel {}
+    export class Pairing { static async reachable(p){ return p; } }
+    export class PairingTarget {}
+  `]
 ]);
 
 registerHooks({
@@ -42,6 +63,19 @@ registerHooks({
     if (specifier === '../platform/LocalStore') return { url: 'dev-rich-stub:local-store', shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'dev-rich-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'dev-rich-stub:arkts', shortCircuit: true };
+    if (context.parentURL?.endsWith('/ClientModel.ets')) {
+      if (['../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback', '../core/ClientLocale', '../core/DictationLanguage', '../core/Domain', '../core/HubModules', '../core/Markdown', '../core/MessageContent', '../core/NextSuggestions', '../core/PhoneInterfaceStyle', '../core/ScopePolicy', '../core/StorageOwnership', '../core/TranscriptCache', '../core/XiaoYiActions', './AgentAttention', './AssistantView', './ChatDraftStore', './DemoRepository', './HubRepository', './InteractionDecision', './NavigationContext', './Wire'].includes(specifier)) {
+        const base = new URL(specifier, context.parentURL);
+        return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+      }
+      return { url: 'dev-rich-stub:client-boundary', shortCircuit: true };
+    }
+    if ((context.parentURL?.endsWith('/AssistantView.ets') || context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/NavigationContext.ets') || context.parentURL?.endsWith('/ChatDraftStore.ets') || context.parentURL?.endsWith('/InteractionDecision.ets') || context.parentURL?.endsWith('/AgentAttention.ets')) && specifier.startsWith('.')) {
+      if (specifier === '../core/StorageOwnership') return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+      if (specifier.startsWith('../platform/') || specifier === '@kit.ArkTS') return { url: 'dev-rich-stub:client-boundary', shortCircuit: true };
+      const base = new URL(specifier, context.parentURL);
+      return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+    }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       if (specifier.startsWith('../core/')) {
         return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
@@ -105,6 +139,7 @@ const {
 
 const { CHAT_EXPORT_DEFAULT_LIMIT } = await import('../entry/src/main/ets/core/ChatExport.ts');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
+const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const { InboxWorkspace } = await import('../entry/src/main/ets/models/InboxWorkspace.ets');
 const { SessionComposerModes } = await import('../entry/src/main/ets/models/SessionComposerModes.ets');
 const { sessionModeAvailable, sessionModeSettingsPage } = await import('../entry/src/main/ets/models/SessionModes.ets');
@@ -428,4 +463,102 @@ test('ChatExportCard builds truncated share card model and ChatExportSheet wires
   assert.match(sheetSrc, /pixelMap\?\.release\(\)/);
   assert.match(sheetSrc, /UniformDataType\.PNG/);
   assert.match(sheetSrc, /ShareController/);
+});
+
+test('InboxWorkspace connector thread resets busy flags on disconnect/reconnect and rejects stale (connector, thread) / sequence responses', async () => {
+  const repo = new DemoRepository();
+  const ws = new InboxWorkspace();
+  let generation = 1;
+  let scope = 'demo-scope';
+  const gates = [];
+  let holdNextCall = false;
+  const calls = [];
+  const wrappedRepo = {
+    async call(path, method = 'GET', body = {}) {
+      calls.push({ path, method, body });
+      if (holdNextCall && path.includes('/connectors/')) {
+        holdNextCall = false;
+        await new Promise((resolve) => { gates.push(resolve); });
+      }
+      return repo.call(path, method, body);
+    }
+  };
+  const client = {
+    connected: true,
+    demo: true,
+    features: ['messaging'],
+    profile: { id: 'demo-hub', manager: 'demo' },
+    connectionGeneration: () => generation,
+    scope: () => scope,
+    owns: (g, s) => g === generation && s === scope,
+    repo: () => wrappedRepo,
+    loadView: async () => '',
+    saveView: async () => {}
+  };
+
+  const rows = await repo.inbox();
+  const gh = rows.find((r) => r.id === 'demo-inbox-github');
+  assert.ok(gh);
+
+  await ws.open(client, gh);
+
+  // 1. Concurrent duplicate loadConnectorThread calls for the same (connector, thread) coalesce into one request.
+  holdNextCall = true;
+  const p1 = ws.loadConnectorThread();
+  assert.equal(ws.connectorThreadLoading, true);
+  const p2 = ws.loadConnectorThread();
+  assert.equal(calls.filter((c) => c.path.includes('/connectors/')).length, 1);
+  gates.shift()?.();
+  await Promise.all([p1, p2]);
+  assert.equal(ws.connectorThreadLoading, false);
+  assert.equal(ws.connectorThreadMessages.length, 3);
+
+  // 2. Disconnect mid-load resets busy flags and outdated response cannot clobber newer reconnect request.
+  holdNextCall = true;
+  const stalledLoad = ws.loadOlderConnectorThread();
+  assert.equal(ws.connectorThreadLoadingOlder, true);
+  ws.onDisconnected();
+  assert.equal(ws.connectorThreadLoading, false);
+  assert.equal(ws.connectorThreadLoadingOlder, false);
+  assert.equal(ws.connectorThreadSending, false);
+  client.connected = true;
+  generation = 2;
+  await ws.reconnect();
+  holdNextCall = true;
+  const newerLoad = ws.loadOlderConnectorThread();
+  assert.equal(ws.connectorThreadLoadingOlder, true);
+  // Release older stalled request first: must not clear newer request's busy flag or overwrite messages.
+  gates.shift()?.();
+  assert.equal(await stalledLoad, false);
+  assert.equal(ws.connectorThreadLoadingOlder, true);
+  gates.shift()?.();
+  assert.equal(await newerLoad, true);
+  assert.equal(ws.connectorThreadLoadingOlder, false);
+
+  // 3. Stale (connector, thread) rejection: changing detail.connector.thread mid-flight drops stale response.
+  const beforeMsgs = ws.connectorThreadMessages.map((m) => m.id);
+  holdNextCall = true;
+  const crossThreadLoad = ws.loadConnectorThread();
+  const detailCopy = Object.assign({}, ws.detail);
+  detailCopy['connector'] = { thread: 'other/repo#999' };
+  ws.detail = detailCopy;
+  gates.shift()?.();
+  await crossThreadLoad;
+  assert.deepEqual(ws.connectorThreadMessages.map((m) => m.id), beforeMsgs);
+  assert.equal(ws.connectorThreadLoading, false);
+});
+
+test('ClientModel.refreshDemo syncs selected conversation service_tier', async () => {
+  const model = new ClientModel();
+  model.useDemo();
+  const mainRow = model.conversations.find((r) => r.id === 'demo-main');
+  assert.ok(mainRow, 'demo-main conversation must exist');
+  model.selected = mainRow;
+  assert.equal(currentServiceTier(model.selected.data()), 'default');
+
+  await model.repo().call('/api/v1/sessions/demo-mac/demo-main/modes', 'POST', { service_tier: 'priority' });
+  model.refreshDemo();
+  assert.equal(model.selected.kind, 'conversation');
+  assert.equal(model.selected.id, 'demo-main');
+  assert.equal(currentServiceTier(model.selected.data()), 'priority');
 });

@@ -24,6 +24,7 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
 import { SessionWorkspace, WorkspaceEntry } from '../models/SessionWorkspace';
+import { Wire } from '../models/Wire';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -48,17 +49,27 @@ export struct FileInfoSheet {
   @Local private draftMode: number = 0;
   @Local private hasMode: boolean = false;
   @Local private savingMode: boolean = false;
+  @Local private mounted: boolean = true;
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   aboutToAppear(): void {
+    this.mounted = true;
     void this.loadInfo();
   }
 
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.loading = false;
+    this.savingMode = false;
+  }
+
   private async loadInfo(): Promise<void> {
+    const targetPath = this.entry.path;
     this.loading = true;
     this.error = '';
     try {
-      const data = await this.workspace.statFileInfo(this.entry.path);
+      const data = await this.workspace.statFileInfo(targetPath);
+      if (!this.mounted || this.entry.path !== targetPath) return;
       this.info = data;
       if (data && data.mode !== undefined) {
         this.hasMode = true;
@@ -68,10 +79,13 @@ export struct FileInfoSheet {
         this.hasMode = false;
       }
     } catch (err) {
+      if (!this.mounted || this.entry.path !== targetPath) return;
       const msg = err instanceof Error ? err.message : 'failed';
       this.error = trError(msg);
     } finally {
-      this.loading = false;
+      if (this.mounted && this.entry.path === targetPath) {
+        this.loading = false;
+      }
     }
   }
 
@@ -93,6 +107,11 @@ export struct FileInfoSheet {
   }
 
   private canEditPermissions(): boolean {
+    if (!this.model.connected) return false;
+    const selectedData = this.model.selected.data();
+    if (Wire.bool(selectedData, 'read_only', Wire.bool(selectedData, 'readonly')) || Wire.text(selectedData, 'read_only_reason')) {
+      return false;
+    }
     if (this.isWindows()) return false;
     if (this.info?.symlink || this.entry.symlink) return false;
     const features = this.model.features;
@@ -151,9 +170,11 @@ export struct FileInfoSheet {
 
   private async savePermissions(): Promise<void> {
     if (this.savingMode) return;
+    const targetPath = this.entry.path;
     this.savingMode = true;
     try {
-      const updated = await this.workspace.chmodFile(this.entry.path, this.draftMode);
+      const updated = await this.workspace.chmodFile(targetPath, this.draftMode);
+      if (!this.mounted || this.entry.path !== targetPath) return;
       this.originalMode = updated & 0o777;
       this.draftMode = updated & 0o777;
       this.editingPermissions = false;
@@ -161,10 +182,13 @@ export struct FileInfoSheet {
       toastCenter.success(tr('file_perm_changed_toast'));
       await this.loadInfo();
     } catch (err) {
+      if (!this.mounted || this.entry.path !== targetPath) return;
       Haptics.error();
       toastCenter.error(trError(err instanceof Error ? err.message : 'failed'));
     } finally {
-      this.savingMode = false;
+      if (this.mounted && this.entry.path === targetPath) {
+        this.savingMode = false;
+      }
     }
   }
 

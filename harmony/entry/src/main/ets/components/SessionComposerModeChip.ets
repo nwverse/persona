@@ -25,7 +25,7 @@ export struct SessionComposerModeChip {
   }
   aboutToAppear():void { this.update(); }
   aboutToDisappear():void { this.close(); this.modes.clear(); }
-  @Monitor('model.selected','model.sessions','model.connected','model.profile','active') changed():void { this.update(); }
+  @Monitor('model.selected','model.sessions','model.conversations','model.connected','model.profile','active') changed():void { this.update(); }
   private close():void { if (this.opened) { this.opened=false; if (!this.custom) this.onMenu(false); } }
   private level(key:string):string { return ['auto','low','medium','high','xhigh','max'].includes(key) ? tr(key) : key; }
   private description():string {

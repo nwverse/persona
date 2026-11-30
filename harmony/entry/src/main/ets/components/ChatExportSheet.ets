@@ -43,7 +43,17 @@ export struct ChatExportSheet {
   @Local private includeWorkSteps: boolean = false;
   @Local private cardDark: boolean = nativeEnvironment.dark;
   @Local private sharing: boolean = false;
+  @Local private mounted: boolean = true;
   @Local private env: NativeEnvironment = nativeEnvironment;
+
+  aboutToAppear(): void {
+    this.mounted = true;
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.sharing = false;
+  }
 
   @Computed get chatTitle(): string {
     return this.model.selected.title || tr('conversation');
@@ -160,7 +170,7 @@ export struct ChatExportSheet {
   }
 
   private async shareMarkdown(): Promise<void> {
-    if (this.sharing || !this.exported.markdown) return;
+    if (!this.mounted || this.sharing || !this.exported.markdown) return;
     this.sharing = true;
     let filePath = '';
     let shared = false;
@@ -181,6 +191,7 @@ export struct ChatExportSheet {
           title: this.chatTitle
         };
         await new systemShare.ShareController(new systemShare.SharedData(record)).show(context, {});
+        if (!this.mounted) return;
         shared = true;
         Haptics.success();
       }
@@ -189,15 +200,16 @@ export struct ChatExportSheet {
         try { fileIo.unlinkSync(filePath); } catch (_) {}
       }
     } finally {
-      this.sharing = false;
+      if (this.mounted) this.sharing = false;
     }
+    if (!this.mounted) return;
     if (!shared) {
       this.copyMarkdown();
     }
   }
 
   private async shareCardImage(): Promise<void> {
-    if (this.sharing || this.cardModel.messages.length === 0) return;
+    if (!this.mounted || this.sharing || this.cardModel.messages.length === 0) return;
     this.sharing = true;
     let pixelMap: image.PixelMap | undefined = undefined;
     let packer: image.ImagePacker | undefined = undefined;
@@ -207,8 +219,10 @@ export struct ChatExportSheet {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       pixelMap = await this.getUIContext().getComponentSnapshot().get('chat.export.card.canvas');
+      if (!this.mounted) return;
       packer = image.createImagePacker();
       const pngBuffer = await packer.packToData(pixelMap, { format: 'image/png', quality: 100 });
+      if (!this.mounted) return;
       if (context && context.cacheDir) {
         filePath = this.prepareExportDir(context, '.png');
         const file = fileIo.openSync(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
@@ -224,18 +238,20 @@ export struct ChatExportSheet {
           title: this.chatTitle
         };
         await new systemShare.ShareController(new systemShare.SharedData(record)).show(context, {});
+        if (!this.mounted) return;
         shared = true;
         Haptics.success();
       }
     } catch (_) {
-      if (fileWritten && !shared) {
+      if (this.mounted && fileWritten && !shared) {
         toastCenter.show(tr('export_card_saved_fallback'));
       }
     } finally {
       try { await packer?.release(); } catch (_) {}
       try { await pixelMap?.release(); } catch (_) {}
-      this.sharing = false;
+      if (this.mounted) this.sharing = false;
     }
+    if (!this.mounted) return;
     if (!shared && !fileWritten) {
       this.copyMarkdown('export_card_snapshot_fallback');
     }
@@ -250,8 +266,9 @@ export struct ChatExportSheet {
       .fontWeight(this.mode === targetMode ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.mode === targetMode ? Colors.onAction : Colors.ink)
       .backgroundColor(this.mode === targetMode ? Colors.action : Color.Transparent)
+      .enabled(!this.sharing)
       .onClick(() => {
-        if (this.mode !== targetMode) {
+        if (!this.sharing && this.mode !== targetMode) {
           Haptics.selection();
           this.mode = targetMode;
         }
@@ -276,8 +293,9 @@ export struct ChatExportSheet {
     .layoutWeight(1)
     .height(Tokens.controlBar)
     .backgroundColor(this.cardDark === dark ? Colors.action : Colors.control)
+    .enabled(!this.sharing)
     .onClick(() => {
-      if (this.cardDark !== dark) {
+      if (!this.sharing && this.cardDark !== dark) {
         Haptics.selection();
         this.cardDark = dark;
       }
