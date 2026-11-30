@@ -348,6 +348,8 @@ export function RunningOverviewList({
             <OverviewGroupRow
               key={group.key}
               group={group}
+              conversation={conversation}
+              todo={todoById.get(group.todoId)}
               open={expandedGroups.has(group.key)}
               onToggle={() => toggleGroup(group.key)}
             />
