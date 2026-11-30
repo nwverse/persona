@@ -31,7 +31,7 @@ object ProtocolCompatibility {
         RegexOption.IGNORE_CASE,
     )
     val fileTag = Regex("\\s*<(?:persona|jarvis)-file\\b([^>]*?)/?>(?:\\s*</(?:persona|jarvis)-file>)?\\s*")
-    private val contextToken = Regex("<(?:persona|jarvis)-context(?:\\s+[^<>]*)?>|</(?:persona|jarvis)-context\\s*>")
+    private val contextToken = Regex("(?<!&lt;)<(?:persona|jarvis)-context(?:\\s+[^<>]*)?>|(?<!&lt;)</(?:persona|jarvis)-context\\s*>")
     private val legacyOpenTag = Regex("^<persona-context(?=[\\s>])")
     private val legacyCloseTag = Regex("^</persona-context(?=[\\s>])")
     private val outgoingFileElement = Regex("<\\s*/?\\s*(?:persona|jarvis)-file\\b[^>]*>", RegexOption.IGNORE_CASE)

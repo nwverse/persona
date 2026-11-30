@@ -63,6 +63,7 @@ def features():
                 (["sessions_list", "sessions_lookup"] + (["sessions_hierarchy"] if NET["hierarchy"] else []) + ["sessions_todo", "sessions_quick_filters", "sessions_just_finished", "sessions_agents_only"]) if os.environ.get("MOCK_SESSIONS_LIST") == "1" else []) + (
                 ["sessions_catalog"] if CATALOG else []) + (
                 ["sessions_side_fold"] if SIDE_FOLD else []) + (
+                ["session_side"] if SIDE_FOLD and os.environ.get("MOCK_SIDE_CHAT") != "0" else []) + (
                 mock_preview.features() if globals().get("preview_route") else (["preview"] if os.environ.get("MOCK_PREVIEW") else [])) + (
                 ["task_cron"] if os.environ.get("MOCK_CRON") == "1" else []) + (
                 [] if os.environ.get("MOCK_TODO_SEEN") == "off" else ["todo_seen"]) + (
@@ -1873,6 +1874,7 @@ if os.environ.get("MOCK_OVERVIEW_DENSE"):
 # adds a side session of the side chat that has stopped, and the /btw question's card. With the hub's side folding
 # (`sessions_side_fold`, on unless MOCK_SIDE_FOLD=0, which is the older hub that the Agents list nests them for) the
 # three fold into the review's chat: its Side sessions button and panel (fold_hierarchy).
+# It also lists `session_side` (off with MOCK_SIDE_CHAT=0): "Ask on the side…" on any Agent chat makes a side folded under it (#19005).
 SIDE_BTW = "a1f3c2d4-0000-4000-8000-0000000059a1"
 SIDE_CHAT = "a1f3c2d4-0000-4000-8000-0000000059a2"
 SIDE_STOPPED = "a1f3c2d4-0000-4000-8000-0000000059a3"
@@ -3277,82 +3279,6 @@ def _todo_list_fixture(variant):
 _TODO_LIST = os.environ.get("MOCK_TODO_LIST", "")
 if _TODO_LIST:
     TODOS_INIT[:] = _todo_list_fixture(_TODO_LIST)
-
-# MOCK_TODO_CALENDAR=1 (the to-dos calendar, docs/assistant/todos.md "Calendar"): only these to-dos, a month of them
-# around today, for the calendar's screenshots: a busy afternoon whose to-dos overlap, two at 18:00, an all-day one
-# today, overdue ones (a day and a moment), done ones earlier in the month and this morning, a day with five, a day
-# with four all day, some open later, and one without a due date. Each row: days from today (None: no due date),
-# "HH:MM" or None (all day), title, who works on it (own: nobody; else the Agent's state), flags (done, high, remind).
-# Plain literals: the simulator's Calendar is seeded from the same rows.
-_CALENDAR_TODOS = [
-    (-24, None, "交季度物业费", "own", "done"),
-    (-17, "10:00", "体检预约", "own", "done"),
-    (-11, None, "更新简历", "own", "done"),
-    (-6, "15:00", "给客户发报价单", "own", "done"),
-    (-3, None, "照片同步脚本支持 HEIC", "working", ""),
-    (-1, "16:00", "续签健身卡", "own", ""),
-    (0, None, "提交报销单", "own", ""),
-    (0, "08:30", "整理本周会议纪要", "idle", "done"),
-    (0, "10:00", "检查 PR #42", "working", ""),
-    (0, "14:00", "排查 /orders 接口变慢", "needs_you", ""),
-    (0, "14:00", "给妈妈订生日蛋糕", "own", "high,remind"),
-    (0, "14:30", "回复房东邮件", "own", ""),
-    (0, "18:00", "天气 App 发 1.3 版", "needs_you", ""),
-    (0, "20:00", "博客迁移到 Astro", "unread", ""),
-    (1, None, "准备季度汇报", "own", "high"),
-    (1, "10:30", "牙医复诊", "own", "remind"),
-    (2, None, "给 NAS 配自动备份", "own", "high,remind"),
-    (2, "09:00", "设置页加搜索", "idle", ""),
-    (2, "13:00", "数据库升级到 18", "needs_you", ""),
-    (2, "16:00", "补 #412 回归测试", "working", ""),
-    (2, "19:30", "取快递", "own", ""),
-    (3, "19:00", "订周末机票", "own", ""),
-    (5, "11:00", "去宜家买书架", "own", ""),
-    (6, None, "交电费", "own", ""),
-    (6, None, "给猫买粮", "own", ""),
-    (6, None, "备份照片库", "working", ""),
-    (6, None, "洗车", "own", ""),
-    (8, None, "年会节目排练", "own", ""),
-    (10, "09:30", "续保车险", "own", "high"),
-    (15, None, "给 NAS 换硬盘", "working", ""),
-    (None, None, "研究一下家用储能", "own", ""),
-]
-
-
-def _todo_calendar_fixture():
-    out = []
-    local = NOW.astimezone()
-    states = {"working": "working", "needs_you": "blocked", "unread": "done", "idle": "idle"}
-    for n, (days, clock, title, who, flags) in enumerate(_CALENDAR_TODOS):
-        flags = set(filter(None, flags.split(",")))
-        t = {"id": f"tc_{n}", "title": title, "notes": "", "done_at": None, "created_at": ago(days=30),
-             "updated_at": ago(hours=2), "origin": "" if who == "own" else "conv_demo", "spaces": [], "agents": [],
-             "priority": "high" if "high" in flags else ""}
-        if days is None:
-            pass
-        elif clock:
-            hour, minute = (int(x) for x in clock.split(":"))
-            t["due_at"] = today_at(hour, minute, days=days)
-        else:
-            t["due_date"] = (local + timedelta(days=days)).date().isoformat()
-        if "done" in flags:
-            t["done_at"] = t.get("due_at") or today_at(17, days=days)
-        if "remind" in flags:
-            t["remind_at"] = later(hours=20)
-        if who != "own":
-            sid = f"c3d5e7f9-0000-4000-8000-{2029000 + n:012d}"
-            cwd = "/Users/me/code/persona"
-            SESSIONS.append(sess("macbook", sid, title, cwd, states[who], who, "persona", 7, "1", 1, 30, "在做了。",
-                                 pending=1 if who == "needs_you" else 0))
-            t["agents"].append({"machine_id": "macbook", "session_id": sid, "linked_at": ago(days=1), "released_at": None,
-                                "title": title, "cwd": cwd, "agent": "claude", "start_error": "", "source": "spawned",
-                                "via": ""})
-        out.append(t)
-    return out
-
-
-if os.environ.get("MOCK_TODO_CALENDAR") == "1":
-    TODOS_INIT[:] = _todo_calendar_fixture()
 
 # MOCK_TODO_BADGE=1 (#11085, docs/assistant/todos.md "Sidebar and main navigation"): only these to-dos, for the sidebar's
 # To-dos badge. A goal of the owner's whose two pieces (`part_of`) Agents are working on, and an errand of the owner's
@@ -29927,8 +29853,26 @@ class H(BaseHTTPRequestHandler):
             if is_read_only(self): return self.send_json({"error": "只读角色不能分支"}, 403)
             mid, sid = p.split("/")[4:6]
             s = next((s for s in SESSIONS if s["machine_id"] == mid and s["session_id"] == sid), None)
+            body = json.loads(self.last_body or b"{}")
+            if body.get("side"):
+                # "Ask on the side…" (#19005, docs/protocol/protocol.md "Side chats"): a side chat of any Agent session, folded
+                # under it (parent_agent_id), its first message the question behind the side note, answering at once.
+                if "session_side" not in features(): return self.send_json({"error": "node too old", "code": "side_unsupported"}, 409)
+                if s is None or s.get("assistant"): return self.send_json({"error": "Side chats are for Agent sessions", "code": "side_unsupported"}, 400)
+                text = (body.get("text") or "").strip()
+                if not text: return self.send_json({"error": "Write the question", "code": "side_text_required"}, 400)
+                new = str(uuid.uuid4())
+                title = {"zh-Hans": "分支会话", "ja": "子セッション"}.get(body.get("lang"), "Side chat")
+                ITEMS[new] = [it("user", "text", 0,
+                               text='<persona-context kind="context" title="%s">This is a side chat the user opened beside another session of theirs.</persona-context>\n\n%s' % (title, text))]
+                side = dict(s, session_id=new, title=text[:40], status="working", state="working", pane_id=None, tab_id=None, slot_id=None, slot_name=None,
+                            pending_interactions=0, rev=1, updated_at=ago(minutes=0), parent_agent_id=s.get("folded_under") or sid, can_fork=False)
+                side.pop("folded_under", None)
+                SESSIONS.insert(0, side)
+                push_machine(mid)
+                return self.send_json({"session_id": new})
             if s is None or not s.get("can_fork"): return self.send_json({"error": "这个会话不能分支", "code": "fork_unsupported"}, 400)
-            at = json.loads(self.last_body or b"{}").get("at_item_id", "")
+            at = body.get("at_item_id", "")
             new = str(uuid.uuid4())
             items = ITEMS.get(sid, [])
             cut = next((i for i, x in enumerate(items) if x.get("id") == at), None) if at else len(items) - 1

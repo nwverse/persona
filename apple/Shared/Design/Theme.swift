@@ -769,6 +769,10 @@ nonisolated enum Theme {
         static let gutterNarrow: CGFloat = 40
         /// A day of the month grid, at the least: its date and two lines.
         static let monthCell: CGFloat = 92
+        /// A day of the month in its compact and list styles (#18857): its date and a row of dots.
+        static let monthCellCompact: CGFloat = 58
+        /// Months the month view scrolls on to, either side of the one it opens on (#18857).
+        static let monthSpan = 12
         /// The width from which the week shows each to-do's own block with its time and state (iPad, Mac); narrower,
         /// a block is a few characters and the to-dos due at one time share one.
         static let wide: CGFloat = 600
@@ -778,8 +782,6 @@ nonisolated enum Theme {
         static let tint: Double = 0.14
         /// A done to-do, faded.
         static let doneFade: Double = 0.5
-        /// A day of the month grid that belongs to the month before or after.
-        static let outsideFade: Double = 0.45
         /// A to-do being dragged, where it was (#2045): where it would land is drawn in full.
         static let liftedFade: Double = 0.3
         /// How far the axis scrolls each frame while a dragged to-do is held near its top or bottom edge.
@@ -797,6 +799,19 @@ nonisolated enum Theme {
         static let allDayRows = 2
         /// The moment's line across a week's other days: faint, the full line on today's.
         static let nowElsewhere: Double = 0.3
+        /// How far a finger moves sideways before the pages follow it (an up-and-down move is the axis's scroll).
+        static let pageSlop = Space.xl
+        /// The strip at the screen's leading edge where a swipe is the system's Back, never a page turn (#18857).
+        static let backEdge = Space.xl
+        /// Today's mark (a red disc, as the moment's line) and the picked day's (a disc in the text's color).
+        static var today: Color { Theme.danger }
+        static let picked = Color.primary
+        /// A to-do's line narrower than this keeps its room for the title: no "Overdue" or state at its end (the red tick
+        /// still says overdue; VoiceOver reads it all).
+        static let trailingRoom: CGFloat = 200
+        /// A day of the year view's small months, and the dot under one with an open to-do.
+        static let yearDay: CGFloat = 16
+        static let yearDot: CGFloat = 3
         /// The calendar's ground under the page's controls: white on the grouped gray in the glass styles, as the list's
         /// rows are; the style's card otherwise.
         static var ground: Color { StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card }

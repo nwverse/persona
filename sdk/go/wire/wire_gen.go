@@ -4208,6 +4208,8 @@ type ConnectorCallParams struct {
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
 	Categories []string `json:"categories,omitempty"`
+	// The calling assistant conversation's canonical logical id; absent when not known or not an assistant conversation.
+	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
 	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
 	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
 	// exclusively by the hub from verified credentials.
@@ -4281,6 +4283,8 @@ type ConnectorDoParams struct {
 	// general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
 	// confirms a write stays the hub's decision.
 	Categories []string `json:"categories,omitempty"`
+	// The calling assistant conversation's canonical logical id; absent when not known or not an assistant conversation.
+	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
 	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
 	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
 	// exclusively by the hub from verified credentials.
@@ -4442,14 +4446,22 @@ type ConnectorOutboundMention struct {
 	Name string `json:"name,omitempty"`
 }
 
-// ConnectorOutboundPrepareParams: outbound.prepare's read-only preflight before showing an outbound approval card.
-// Must never send a message or mutate remote state.
+// ConnectorOutboundPrepareParams: outbound.prepare's read-only preflight before showing an outbound approval card or
+// sender picker. Must never send a message or mutate remote state.
 type ConnectorOutboundPrepareParams struct {
 	Contribution string                     `json:"contribution"`
 	Channel      string                     `json:"channel"`
 	Target       string                     `json:"target"`
 	Text         string                     `json:"text"`
 	Mentions     []ConnectorOutboundMention `json:"mentions,omitempty"`
+	// Optional source message reference being replied to, so connectors can report quote-reply or thread-reply
+	// compatibility.
+	ReplyTo string `json:"reply_to,omitempty"`
+	// Whether the reply must stay inside the original thread or topic. Connectors that cannot address reply_to must
+	// disable their options rather than posting a top-level message.
+	ReplyInThread bool `json:"reply_in_thread,omitempty"`
+	// Optional originating account hint for multi-account connectors so options can be ordered or defaulted accurately.
+	SourceAccount string `json:"source_account,omitempty"`
 }
 
 // ConnectorOutboundOption: one sender option offered by a connector for an outbound approval card.
@@ -4471,6 +4483,9 @@ type ConnectorOutboundOption struct {
 type ConnectorOutboundPrepareResult struct {
 	Supported bool                      `json:"supported"`
 	Options   []ConnectorOutboundOption `json:"options,omitempty"`
+	// Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to
+	// re-probe peer connectors in a second prepare phase.
+	CanonicalTarget string `json:"canonical_target,omitempty"`
 }
 
 // ConnectorOutboundSendParams: outbound.send delivers one message after explicit owner approval on the chosen sender
@@ -4485,6 +4500,11 @@ type ConnectorOutboundSendParams struct {
 	ResolvedTarget string                     `json:"resolved_target,omitempty"`
 	Text           string                     `json:"text"`
 	Mentions       []ConnectorOutboundMention `json:"mentions,omitempty"`
+	// Optional source message reference being replied to.
+	ReplyTo string `json:"reply_to,omitempty"`
+	// Whether the reply must stay inside the original thread or topic. Connectors that cannot address reply_to must
+	// refuse rather than posting a top-level message.
+	ReplyInThread bool `json:"reply_in_thread,omitempty"`
 }
 
 // ConnectorOutboundSendResult: outbound.send's result. Only sent and already_delivered confirm delivery; an empty or
@@ -4781,6 +4801,12 @@ type ConnectorMentionUserID string
 
 // String returns the ID as it is on the wire.
 func (v ConnectorMentionUserID) String() string { return string(v) }
+
+// ConnectorConversationID: canonical logical id of the calling assistant conversation.
+type ConnectorConversationID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorConversationID) String() string { return string(v) }
 
 // ConnectorOriginDeviceID: hub-authenticated paired device ID (for example dev_...) that originated the current user
 // turn.
@@ -6542,11 +6568,12 @@ type ModelRefusal struct {
 // AssistantErrorCode: error.code of the assistant calls besides permission_denied (data {scope: "assistant.read"}, or
 // "assistant.memory.read" for assistant.memory, or "assistant.entries.read" for assistant.entries.list, or
 // "assistant.events" for assistant.event): invalid_params; not_found (assistant.messages: no such conversation in the
-// assistant's own space); assistant_offline (the manager is away: try again); machine_offline (the assistant's
-// computer is not connected or not set up: try again); assistant.event only: no_main_conversation (the user has no
-// main conversation: nothing was started or changed, do not retry until they have one); rate_limited (data
-// {retry_after} in seconds: too many events from this extension); queue_full (this extension already has the most
-// events waiting behind a running turn: try again later).
+// assistant's own space; assistant.event: explicit conversation_id does not match an active owner assistant
+// conversation); assistant_offline (the manager is away: try again); machine_offline (the assistant's computer is not
+// connected or not set up: try again); assistant.event only: no_main_conversation (the user has no main conversation:
+// nothing was started or changed, do not retry until they have one); rate_limited (data {retry_after} in seconds: too
+// many events from this extension); queue_full (this extension already has the most events waiting behind a running
+// turn: try again later).
 const (
 	AssistantErrorCodeInvalidParams      = "invalid_params"
 	AssistantErrorCodeNotFound           = "not_found"
@@ -6824,10 +6851,11 @@ func (v *AssistantEventReplace) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// AssistantEventParams: assistant.event (assistant.events): one event for the assistant's main conversation. The
-// assistant gets it as something an extension observed, never as the user's words, and decides what to tell the user.
-// An event with the same key as one of this extension's still waiting behind a running turn replaces it, unless
-// replace is false. Lengths are in characters.
+// AssistantEventParams: assistant.event (assistant.events): one event for the assistant's main conversation, or an
+// explicit active owner assistant conversation when conversation_id is set. The assistant gets it as something an
+// extension observed, never as the user's words, and decides what to tell the user. An event with the same key as one
+// of this extension's still waiting behind a running turn replaces it, unless replace is false. Lengths are in
+// characters.
 type AssistantEventParams struct {
 	// What the event is about (one monitored thing). The same extension and key replace an event not yet delivered.
 	Key      string `json:"key"`
@@ -6842,7 +6870,15 @@ type AssistantEventParams struct {
 	State AssistantEventState `json:"state,omitempty"`
 	// false keeps an earlier event with the same key as its own message instead of replacing it. Absent is true.
 	Replace AssistantEventReplace `json:"replace,omitzero"`
+	// Optional target assistant conversation id. Absent delivers to the main conversation.
+	ConversationID AssistantConversationID `json:"conversation_id,omitempty"`
 }
+
+// AssistantConversationID: canonical logical id of an assistant conversation targeted by assistant.event.
+type AssistantConversationID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantConversationID) String() string { return string(v) }
 
 // AssistantEventDelivery: what happened to the event. delivered: sent into the idle main conversation now. queued:
 // the conversation is running (or not reachable just now), so it goes in when its turn ends. replaced: it took the
