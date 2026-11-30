@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -344,6 +345,9 @@ func (n *Node) modelRunCodex(ctx context.Context, p proto.ModelRunParams, dir st
 	if msg == "" && runErr != nil {
 		msg = clipText(redactCheck(runErr.Error()), 400)
 	}
+	if code := codexLimitCode(res.errCode, errText, text); code != "" {
+		return proto.ModelRunAnswer{}, &rpc.Error{Code: code, Message: "model.run: " + msg}
+	}
 	return proto.ModelRunAnswer{}, errors.New("model.run: " + msg)
 }
 
@@ -352,6 +356,7 @@ type codexExecOut struct {
 	usage     aiwire.Usage
 	completed bool
 	failed    bool
+	errCode   string
 	errMsg    string
 }
 
@@ -359,7 +364,7 @@ type codexExecOut struct {
 // item-level warnings (e.g. malformed user agent files or WebSocket-to-HTTPS fallback notices).
 func parseCodexExecOutput(out string) codexExecOut {
 	var res codexExecOut
-	var lastTopErr string
+	var lastTopErr, lastTopCode string
 	for line := range strings.SplitSeq(textfmt.StripTerminalEscapes(out), "\n") {
 		line = strings.TrimSpace(line)
 		i := strings.IndexByte(line, '{')
@@ -368,6 +373,7 @@ func parseCodexExecOutput(out string) codexExecOut {
 		}
 		var ev struct {
 			Type    string `json:"type"`
+			Code    string `json:"code"`
 			Message string `json:"message"`
 			Item    *struct {
 				Type string `json:"type"`
@@ -380,7 +386,10 @@ func parseCodexExecOutput(out string) codexExecOut {
 				OutputTokens          int `json:"output_tokens"`
 			} `json:"usage"`
 			Error *struct {
-				Message string `json:"message"`
+				Code           string          `json:"code"`
+				Type           string          `json:"type"`
+				Message        string          `json:"message"`
+				CodexErrorInfo json.RawMessage `json:"codex_error_info"`
 			} `json:"error"`
 		}
 		if json.Unmarshal([]byte(line[i:]), &ev) != nil || ev.Type == "" {
@@ -404,19 +413,101 @@ func parseCodexExecOutput(out string) codexExecOut {
 			}
 		case "turn.failed":
 			res.failed = true
-			if ev.Error != nil && strings.TrimSpace(ev.Error.Message) != "" {
-				res.errMsg = strings.TrimSpace(ev.Error.Message)
+			if ev.Error != nil {
+				if msg := strings.TrimSpace(ev.Error.Message); msg != "" {
+					res.errMsg = msg
+				}
+				if code := codexErrorInfoCode(ev.Error.Code, ev.Error.Type, ev.Error.CodexErrorInfo); code != "" {
+					res.errCode = code
+				}
 			}
 		case "error":
 			if msg := strings.TrimSpace(ev.Message); msg != "" {
 				lastTopErr = msg
+			}
+			if code := strings.TrimSpace(ev.Code); code != "" {
+				lastTopCode = code
 			}
 		}
 	}
 	if res.errMsg == "" && (!res.completed || res.failed) {
 		res.errMsg = lastTopErr
 	}
+	if res.errCode == "" && (!res.completed || res.failed) {
+		res.errCode = lastTopCode
+	}
 	return res
+}
+
+func codexErrorInfoCode(code, typ string, raw json.RawMessage) string {
+	if s := strings.TrimSpace(cmp.Or(code, typ)); s != "" {
+		return s
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.TrimSpace(str)
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		for k := range obj {
+			if strings.TrimSpace(k) != "" {
+				return strings.TrimSpace(k)
+			}
+		}
+	}
+	return ""
+}
+
+func codexLimitCode(errCode, errText, fullText string) string {
+	codeLow := strings.ToLower(strings.TrimSpace(errCode))
+	for _, sample := range []string{codeLow, errText, fullText} {
+		if sample == "" {
+			continue
+		}
+		if assistantwire.UsageLimitText(sample) {
+			return proto.CodeModelRunQuota
+		}
+		low := strings.ToLower(sample)
+		for _, needle := range []string{
+			"usage_limit",
+			"usage limit",
+			"insufficient_quota",
+			"account_quota_exhausted",
+			"quota_exhausted",
+			"credit_balance_exhausted",
+			"spend_limit_exceeded",
+			"budget_exhausted",
+			"billing_hard_limit",
+		} {
+			if strings.Contains(low, needle) {
+				return proto.CodeModelRunQuota
+			}
+		}
+		if strings.Contains(low, "quota") && !strings.Contains(low, "disk quota") {
+			return proto.CodeModelRunQuota
+		}
+	}
+	for _, sample := range []string{codeLow, errText, fullText} {
+		if sample == "" {
+			continue
+		}
+		low := strings.ToLower(sample)
+		if codeLow == "" && assistantClientError.MatchString(low) {
+			continue
+		}
+		if assistantRateLimit.MatchString(low) ||
+			strings.Contains(low, "rate_limit") ||
+			strings.Contains(low, "rate limit") ||
+			strings.Contains(low, "too many requests") ||
+			strings.Contains(low, "slow_down") {
+			return proto.CodeModelRunRateLimit
+		}
+	}
+	return ""
 }
 
 func isCodexLoggedOut(text string) bool {

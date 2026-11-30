@@ -226,8 +226,50 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 
 	// Bad model / API error surfaced from turn.failed.
 	fakeModelRunCLIHome(t, "codex", "codex", `printf '{"type":"turn.failed","error":{"message":"The model bad-x is not supported"}}\n'; exit 1`)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") {
-		t.Fatalf("codex bad model: %v", err)
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") || runCode(err) != "" {
+		t.Fatalf("codex bad model: %v (code=%q)", err, runCode(err))
+	}
+
+	// Quota / usage limit errors return CodeModelRunQuota; rate limit / 429 errors return CodeModelRunRateLimit.
+	for _, tc := range []struct {
+		name, script, wantCode, wantSubstr string
+	}{
+		{
+			name:       "usage limit message",
+			script:     `printf '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 5:00 PM.","codex_error_info":"usage_limit_exceeded"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "You've hit your usage limit",
+		},
+		{
+			name:       "usage_limit_reached code",
+			script:     `printf '{"type":"turn.failed","error":{"code":"usage_limit_reached","message":"Weekly limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "Weekly limit reached",
+		},
+		{
+			name:       "429 quota message",
+			script:     `printf '{"type":"error","message":"HTTP 429 insufficient_quota: exceeded your current quota"}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "429 rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"429 Too Many Requests: rate limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+		{
+			name:       "4290ms is not 429",
+			script:     `printf '{"type":"turn.failed","error":{"message":"upstream closed after 4290ms"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "4290ms",
+		},
+	} {
+		fakeModelRunCLIHome(t, "codex", "codex", tc.script)
+		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
+		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		}
 	}
 
 	// Fail closed when an older codex binary lacks required isolation flags (never retry without flags).
@@ -240,6 +282,85 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 	fakeModelRunCLIHome(t, "codex", "codex", "sleep 5\n")
 	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping", TimeoutMS: 300}); runCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("codex timeout: %v", err)
+	}
+}
+
+func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(binDir, "codex")
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", sh)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	withShellLaunchers(t)
+	launcherCache.Lock()
+	launcherCache.list = []proto.Launcher{{Name: "codex", Source: "zshrc", Agent: "codex"}}
+	launcherCache.Unlock()
+	probeCache.Lock()
+	oldAt, oldGot := probeCache.at, probeCache.got
+	probeCache.at = map[string]time.Time{"codex": time.Now()}
+	probeCache.got = map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
+	probeCache.Unlock()
+	t.Cleanup(func() {
+		probeCache.Lock()
+		probeCache.at, probeCache.got = oldAt, oldGot
+		probeCache.Unlock()
+	})
+
+	for _, tc := range []struct {
+		name, script, wantCode, wantSubstr string
+	}{
+		{
+			name:       "usage limit message",
+			script:     `printf '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 5:00 PM.","codex_error_info":"usage_limit_exceeded"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "You've hit your usage limit",
+		},
+		{
+			name:       "usage_limit_reached object info",
+			script:     `printf '{"type":"turn.failed","error":{"message":"Limit hit","codex_error_info":{"usage_limit_reached":{"resets_at":1767286800}}}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "Limit hit",
+		},
+		{
+			name:       "429 quota",
+			script:     `printf '{"type":"error","message":"HTTP 429 insufficient_quota: exceeded your current quota"}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "429 rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"429 Too Many Requests: rate limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+		{
+			name:       "400 client error is not rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"message":"API Error: 400 invalid request"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "400 invalid request",
+		},
+		{
+			name:       "4290ms is not 429",
+			script:     `printf '{"type":"turn.failed","error":{"message":"upstream closed after 4290ms"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "4290ms",
+		},
+	} {
+		if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
+		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		}
 	}
 }
 
