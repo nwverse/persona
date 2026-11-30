@@ -136,7 +136,7 @@ func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.In
 				continue
 			}
 		}
-		// The inbox's original processing prompt predates MessageSource. Keep
+		// Inbox follow-up notices predate MessageSource. Keep
 		// its exact injected template, while protected owner messages stay owner input.
 		if it.ClientMsgID == "" && !prompts.UserAuthoredContext(it.Text) {
 			if in := prompts.ParseInjected(it.Text); in != nil && in.Kind == proto.InjectedSystem && in.State == "inbox" {
@@ -163,9 +163,14 @@ func (s *Service) unattendedAssistantConversation(ctx context.Context, machine, 
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	machine = s.canonical(machine)
-	for _, task := range s.taskViews(ctx) {
-		if task.RunSessionID == sid && s.canonical(task.RunMachineID) == machine ||
-			task.SessionID == sid && s.canonical(cmp.Or(task.MachineID, s.settings(ctx).MachineID)) == machine {
+	cfg := s.settings(ctx)
+	if sc, err := s.lockedSchedule(ctx); err == nil {
+		found := slices.ContainsFunc(sc.tasks, func(task Task) bool {
+			return task.RunSessionID == sid && s.canonical(task.RunMachineID) == machine ||
+				task.SessionID == sid && s.canonical(cmp.Or(task.MachineID, cfg.MachineID)) == machine
+		})
+		sc.mu.Unlock()
+		if found {
 			return true
 		}
 	}

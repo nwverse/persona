@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -70,6 +71,17 @@ func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
 			default:
 				e.s.originSet(ctx, "server", ix.SessionID, origin, "task_example", "")
 			}
+			e.f.mu.Lock()
+			switch origin {
+			case OriginInbox:
+				e.f.items[0].Source = nil
+				e.f.items[0].Text = prompts.RenderInboxHandoffNote(prompts.InboxHandoffNote{Language: "English", ID: "example", Title: "Report", Note: "New information"})
+			case OriginSpawned:
+				e.f.items[0].Source = &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conv1"}
+			case OriginExtension:
+				e.f.items[0].Source = &proto.MessageSource{Kind: proto.SourceExtension}
+			}
+			e.f.mu.Unlock()
 			done := e.raise(ix)
 			if got := e.pushesOf(ix.ID); got != 0 {
 				t.Fatalf("unattended permission pushed to owner %d times", got)
@@ -239,12 +251,14 @@ func TestInteractiveAssistantPermissionStillBelongsToOwner(t *testing.T) {
 }
 
 func TestUnattendedPermissionPreservesOwnerBoundaries(t *testing.T) {
-	for _, boundary := range []string{"secret", "outward", "spending", "delete", "private"} {
+	for _, boundary := range []string{"secret", "form", "outward", "spending", "delete", "private"} {
 		t.Run(boundary, func(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, OriginTask)
 			switch boundary {
 			case "secret":
 				ix.Secret = true
+			case "form":
+				ix.Fields = []proto.Field{{Key: "account", Label: "Account"}}
 			case "outward":
 				ix.OutwardWrite = true
 			case "spending":
