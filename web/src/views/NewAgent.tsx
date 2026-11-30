@@ -33,7 +33,7 @@ import {
   type UnavailableLauncher,
 } from "../lib/launcher-models";
 import { OrchestratorPickers } from "./settings/OrchestratorPickers";
-import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults } from "../lib/orchestrator-models";
+import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults, validateRoleModelInput } from "../lib/orchestrator-models";
 import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
@@ -906,6 +906,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       })
     : undefined;
   const startOrchestrator = startIsOrchestrator ? normalizeOrchestratorConfig(orchestrator) : undefined;
+  const startOrchProblem = startIsOrchestrator
+    ? [orchestrator?.planner, orchestrator?.executor].some(
+        (val) => Boolean(val && validateRoleModelInput(val, models.list?.models ?? []).problem !== undefined),
+      )
+    : false;
   const speedModel = !loadingModels && !desktopStart && agent === "codex" && features.includes("session_start_service_tier") && models.list?.supports_start_service_tier
     ? (startModel ? listedModel(models.list.models, startModel) : defaultModel(models.list.models))
     : undefined;
@@ -972,7 +977,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   };
 
   const start = () => {
-    if (!open || submitted.current || loadingModels || presetUnavailable || presetNeedsModels || presetCatalogFailed || !workspaceCurrent || !online.some((m) => m.id === mid) || !(cwd.trim() || desktopScratch) || (needsFirst && !prompt.trim() && !projectDocument)) return;
+    if (!open || submitted.current || loadingModels || presetUnavailable || presetNeedsModels || presetCatalogFailed || startOrchProblem || !workspaceCurrent || !online.some((m) => m.id === mid) || !(cwd.trim() || desktopScratch) || (needsFirst && !prompt.trim() && !projectDocument)) return;
     if (documentBlocked || (projectDocument && (projectDocument.owner !== credentialOwner()
       || projectDocument.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager())))) return;
     // Read ownership at admission too: credential/store changes can precede React's next render.
@@ -1165,7 +1170,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             <Button tone="quiet" onClick={dismiss}>
               {t("common.cancel")}
             </Button>
-            <Button tone="primary" busy={wtBusy} disabled={loadingModels || presetUnavailable || presetNeedsModels || presetCatalogFailed || execBlocked || !workspaceCurrent || !targetOnline || !(cwd.trim() || desktopScratch) || Boolean(documentBlocked) || (needsFirst && !prompt.trim() && !projectDocument)} onClick={start}>
+            <Button tone="primary" busy={wtBusy} disabled={loadingModels || presetUnavailable || presetNeedsModels || presetCatalogFailed || startOrchProblem || execBlocked || !workspaceCurrent || !targetOnline || !(cwd.trim() || desktopScratch) || Boolean(documentBlocked) || (needsFirst && !prompt.trim() && !projectDocument)} onClick={start}>
               {runCount > 1 ? t("newagent.start_runs", { count: runCount }) : t("newagent.start")}
             </Button>
           </>

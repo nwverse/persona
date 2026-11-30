@@ -277,3 +277,32 @@ func TestOrchestratorColdProbeAgySettings(t *testing.T) {
 		t.Fatalf("unexpected cold-probed agent.new resolved: %+v", agentNew.EffectiveResolved)
 	}
 }
+
+func TestOrchestratorBuiltInClaudeAPIAndMultiAgy(t *testing.T) {
+	s, _, _ := modelService(t)
+	putLaunchers(t, s,
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "launcher", Name: "agy-work", Agent: "agy", BaseURL: "https://agy.example.invalid"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "api", Name: "api-provider", API: "messages", Model: "api-default", BaseURL: "https://api.example.invalid"}},
+	)
+
+	// Unmanaged built-in launcher.claude rejects orchestrator on PATCH/PUT.
+	badClaude := request(s, http.MethodPatch, "/api/v1/model-config/purposes/agent.new",
+		`{"revision":0,"provider":"launcher.claude","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-4-neon-xhigh"}}`)
+	if badClaude.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on built-in launcher.claude orchestrator, got %d %s", badClaude.Code, badClaude.Body.String())
+	}
+
+	// API provider rejects orchestrator even on an API purpose.
+	badAPI := request(s, http.MethodPatch, "/api/v1/model-config/purposes/kb",
+		`{"revision":0,"provider":"launcher.api-provider","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-4-neon-xhigh"}}`)
+	if badAPI.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on API provider orchestrator, got %d %s", badAPI.Code, badAPI.Body.String())
+	}
+
+	// Custom-named managed agy wrapper accepts valid orchestrator on PATCH.
+	okMultiAgy := request(s, http.MethodPatch, "/api/v1/model-config/purposes/agent.new",
+		`{"revision":0,"provider":"launcher.agy-work","model":"gemini-pro-orchestrator-neon","orchestrator":{"planner":"gemini-4-neon-xhigh"}}`)
+	if okMultiAgy.Code != http.StatusOK {
+		t.Fatalf("expected 200 on custom agy-work wrapper, got %d %s", okMultiAgy.Code, okMultiAgy.Body.String())
+	}
+}

@@ -271,3 +271,29 @@ func TestAgyModelRunOrchestratorSettingsAndValidation(t *testing.T) {
 		t.Fatalf("expected non-orchestrator modelRun rejection, got %v", err)
 	}
 }
+
+func TestAgySessionStartRejectsResumeAndNonAgyOrchestrator(t *testing.T) {
+	n, _ := testNode(t)
+	cwd := t.TempDir()
+
+	_, resumeErr := nodeCall(t, n, "session.start", map[string]any{
+		"cwd":               cwd,
+		"launcher":          "agy",
+		"resume_session_id": "agy-existing-session",
+		"orchestrator":      map[string]any{"planner": "gemini-4-neon-xhigh"},
+	})
+	var rpcErr *rpc.Error
+	if !errors.As(resumeErr, &rpcErr) || rpcErr.Code != "orchestrator_override_unsupported" {
+		t.Fatalf("expected orchestrator_override_unsupported on resume session.start, got %v", resumeErr)
+	}
+
+	_, nonAgyErr := nodeCall(t, n, "session.start", map[string]any{
+		"cwd":          cwd,
+		"launcher":     "claude",
+		"prompt":       "hello",
+		"orchestrator": map[string]any{"planner": "gemini-4-neon-xhigh"},
+	})
+	if nonAgyErr == nil || !strings.Contains(nonAgyErr.Error(), "Antigravity") {
+		t.Fatalf("expected non-agy session.start rejection, got %v", nonAgyErr)
+	}
+}

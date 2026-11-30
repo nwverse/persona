@@ -16,6 +16,11 @@ import (
 
 // ---- checking a profile ----
 
+type modelProfileBadInputError struct{ err error }
+
+func (e modelProfileBadInputError) Error() string { return e.err.Error() }
+func (e modelProfileBadInputError) Unwrap() error { return e.err }
+
 func validProfileValue(v string) bool {
 	return v == strings.TrimSpace(v) && !strings.ContainsAny(v, "\r\n\t\x00") && len(v) <= modelProfileValue
 }
@@ -59,29 +64,32 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 			return profileEffortErr(id, b.Effort, effortLevelsForKind(kind))
 		}
 		if err := b.Orchestrator.Validate(); err != nil {
-			return err
+			return modelProfileBadInputError{err}
 		}
 		b.Orchestrator = b.Orchestrator.Value()
 		if !(&b.Orchestrator).Empty() {
 			if b.Model != "" && !proto.IsOrchestratorModelID(b.Model) {
-				return errors.New("orchestrator planner and executor settings require an Orchestrator model")
+				return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Orchestrator model")}
 			}
 			name, ok := strings.CutPrefix(b.Provider, "launcher.")
 			if !ok || name == "" {
-				return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+				return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
 			}
 			agent := ""
 			for _, l := range stored {
 				if l.Name == name {
+					if l.Kind != "" && l.Kind != "launcher" {
+						return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+					}
 					agent = l.AgentType()
 					break
 				}
 			}
-			if agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
+			if agent == "" && slices.Contains([]string{"claude", "codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
 				agent = name
 			}
 			if agent != "" && agent != "agy" {
-				return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+				return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
 			}
 		}
 		p.Purposes[id] = b
@@ -234,11 +242,11 @@ func checkTierCandidate(where string, c TierCandidate, stored ...[]storedLaunche
 		return profileEffortErr(where, c.Effort, proto.EffortLevels)
 	}
 	if err := c.Orchestrator.Validate(); err != nil {
-		return err
+		return modelProfileBadInputError{err}
 	}
 	if !(&c.Orchestrator).Empty() {
 		if c.Model != "" && !proto.IsOrchestratorModelID(c.Model) {
-			return errors.New("orchestrator planner and executor settings require an Orchestrator model")
+			return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Orchestrator model")}
 		}
 		var list []storedLauncher
 		if len(stored) > 0 {
@@ -247,15 +255,18 @@ func checkTierCandidate(where string, c TierCandidate, stored ...[]storedLaunche
 		agent := ""
 		for _, l := range list {
 			if l.Name == c.Launcher {
+				if l.Kind != "" && l.Kind != "launcher" {
+					return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+				}
 				agent = l.AgentType()
 				break
 			}
 		}
-		if agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, c.Launcher) {
+		if agent == "" && slices.Contains([]string{"claude", "codex", "traex", "agy", "omp", "pi", "cursor"}, c.Launcher) {
 			agent = c.Launcher
 		}
 		if agent != "" && agent != "agy" {
-			return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+			return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
 		}
 	}
 	if !proto.ValidSpeed(c.Speed) {

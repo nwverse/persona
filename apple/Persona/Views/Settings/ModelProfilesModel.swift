@@ -224,8 +224,14 @@ nonisolated enum ModelProfilesLogic {
         )
     }
 
-    static func draftProblems(_ draft: ModelProfileDraft) -> [String] {
+    static func draftProblems(_ draft: ModelProfileDraft, providers: [ModelProvider] = []) -> [String] {
         var problems: [String] = []
+        let isAgyProvider: (String) -> Bool = { providerID in
+            if let provider = providers.first(where: { $0.id == providerID }) {
+                return provider.kind == "launcher" && (provider.agent == "agy" || provider.id == "launcher.agy")
+            }
+            return providerID.hasPrefix("launcher.agy")
+        }
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty || name.unicodeScalars.count > ModelProfileRules.maxName
             || name.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" }) {
@@ -254,7 +260,7 @@ nonisolated enum ModelProfilesLogic {
                 }
             }
             if let orch = entry.orchestrator?.normalized() {
-                if (!providerID.isEmpty && !providerID.hasPrefix("launcher.agy"))
+                if (!providerID.isEmpty && !isAgyProvider(providerID))
                     || (!modelID.isEmpty && !OrchestratorModelLogic.isOrchestratorModelID(modelID)) {
                     problems.append(String(localized: "Planner and Executor roles require an Orchestrator model."))
                 }
@@ -299,7 +305,7 @@ nonisolated enum ModelProfilesLogic {
                 }
             }
             if let orch = tier.orchestrator?.normalized() {
-                if (!launcher.isEmpty && !launcher.hasPrefix("agy"))
+                if (!launcher.isEmpty && !isAgyProvider("launcher.\(launcher)"))
                     || (!model.isEmpty && !OrchestratorModelLogic.isOrchestratorModelID(model)) {
                     problems.append(String(localized: "Planner and Executor roles require an Orchestrator model."))
                 }

@@ -252,6 +252,7 @@ func modelProfileDeleteRevision(r *http.Request) (*int64, error) {
 // modelProfileStatus is the HTTP status of err from the profiles' functions.
 func modelProfileStatus(err error) int {
 	var m *i18n.Message
+	var badInput modelProfileBadInputError
 	switch {
 	case errors.Is(err, errModelProfileAtomicStore):
 		return http.StatusInternalServerError
@@ -259,6 +260,8 @@ func modelProfileStatus(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, errModelProfileConflict), errors.Is(err, errModelProfileNoRollback):
 		return http.StatusConflict
+	case errors.As(err, &badInput):
+		return http.StatusBadRequest
 	case errors.As(err, &m) && (strings.HasPrefix(m.Key, "assistant-model_profiles.") ||
 		m.Key == "assistant-models.err_permission_mode_launcher_only" ||
 		m.Key == "assistant-models.err_permission_mode_unsupported"):

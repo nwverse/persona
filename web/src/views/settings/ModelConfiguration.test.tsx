@@ -588,4 +588,51 @@ describe("Server-resolved defaults, origins, warnings, and jump links (#18754)",
       vi.unstubAllGlobals();
     }
   });
+
+  it("blocks Save when an Orchestrator role is invalid even with loaded agy catalog (#18756)", async () => {
+    await initI18n("en");
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    current = child({
+      provider: "launcher.agy",
+      model: "gemini-pro-orchestrator-neon",
+      orchestrator: { planner: "gemini-pro-orchestrator-neon" },
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/purposes/agent.new")) {
+        return json({ purpose: agents, providers });
+      }
+      if (path.endsWith("/models")) {
+        return json({
+          agent: "agy",
+          models: [
+            {
+              id: "gemini-pro-orchestrator-neon",
+              name: "Orchestrator (Neon)",
+              orchestrator: { default_planner: "gemini-4-neon-high", default_executor: "claude-4" },
+            },
+            { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { id: "claude-4", name: "Claude 4" },
+          ],
+        });
+      }
+      return hub(input, init);
+    }));
+    await render();
+    await open();
+    await flush();
+
+    const plannerSelect = dialog().querySelector<HTMLSelectElement>('[data-testid="orchestrator-planner-model"]')!;
+    expect(plannerSelect).not.toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+
+    await act(async () => {
+      plannerSelect.value = "gemini-4-neon";
+      plannerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+  });
 });

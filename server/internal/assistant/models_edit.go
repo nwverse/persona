@@ -380,7 +380,7 @@ func (s *Service) launcherPermissionModeDetails(ctx context.Context, machine, na
 				}
 			}
 		}
-		if agent == "" && listed == 0 && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
+		if agent == "" && listed == 0 && slices.Contains([]string{"claude", "codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
 			agent = name
 		}
 	}
@@ -447,6 +447,9 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 		return err
 	}
 	if !(&b.Orchestrator).Empty() {
+		if provider != nil && provider.Kind != "launcher" {
+			return errors.New("orchestrator planner and executor settings require an Antigravity launcher")
+		}
 		name, ok := strings.CutPrefix(b.Provider, "launcher.")
 		if !ok || name == "" {
 			return errors.New("orchestrator planner and executor settings require an Antigravity launcher")

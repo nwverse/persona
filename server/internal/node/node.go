@@ -1918,6 +1918,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := p.Orchestrator.Validate(); err != nil {
 			return nil, refusal("invalid_orchestrator_model", err.Error(), nil)
 		}
+		p.Orchestrator = p.Orchestrator.Normalized()
+		if p.Orchestrator != nil && p.ResumeSessionID != "" {
+			return nil, refusal("orchestrator_override_unsupported", "orchestrator settings require a new Antigravity session", nil)
+		}
 		if len(p.ModelAliases) != 0 {
 			_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
 			runtime, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher)

@@ -621,4 +621,42 @@ struct ModelProfilesModelTests {
         #expect(saveApplyOK == .applied)
         #expect(model.catalog?.revision == 9)
     }
+
+    @Test func customNamedAgyLauncherPassesOrchestratorDraftValidationWhileClaudeFails() {
+        let providers = [
+            ModelProvider(id: "launcher.claude", name: "Claude", kind: "launcher", agent: "claude"),
+            ModelProvider(id: "launcher.work-antigravity", name: "Antigravity Work", kind: "launcher", agent: "agy"),
+        ]
+        let validDraft = ModelProfileDraft(
+            name: "Custom Agy Orch",
+            purposeOrder: ["agent.new"],
+            purposes: [
+                "agent.new": ModelProfilePurposeDraft(
+                    included: true,
+                    provider: "launcher.work-antigravity",
+                    model: "gemini-pro-orchestrator-neon",
+                    orchestrator: OrchestratorConfig(planner: "gemini-4-neon-xhigh", executor: "gemini-4-hydrogen-medium")
+                ),
+            ],
+            tiers: [
+                ModelProfileTierDraft(
+                    id: "tier-1",
+                    name: "orch",
+                    launcher: "work-antigravity",
+                    model: "gemini-pro-orchestrator-neon",
+                    description: "Orch tier",
+                    orchestrator: OrchestratorConfig(planner: "gemini-4-neon-xhigh")
+                ),
+            ]
+        )
+        #expect(ModelProfilesLogic.draftProblems(validDraft, providers: providers).isEmpty)
+
+        var badPurposeDraft = validDraft
+        badPurposeDraft.purposes["agent.new"]?.provider = "launcher.claude"
+        #expect(!ModelProfilesLogic.draftProblems(badPurposeDraft, providers: providers).isEmpty)
+
+        var badTierDraft = validDraft
+        badTierDraft.tiers[0].launcher = "claude"
+        #expect(!ModelProfilesLogic.draftProblems(badTierDraft, providers: providers).isEmpty)
+    }
 }

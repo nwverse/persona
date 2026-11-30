@@ -944,7 +944,7 @@ struct ModelProfileEditorView: View {
     }
 
     var body: some View {
-        let problems = ModelProfilesLogic.draftProblems(draft)
+        let problems = ModelProfilesLogic.draftProblems(draft, providers: providers)
         let dirty = ModelProfilesLogic.isDraftDirty(draft, original: initialDraft)
         let canSave = !profiles.busy && !profiles.conflict && problems.isEmpty && !hasInvalidPurposeModel && dirty
         let hubSupportsPermissionMode = ModelProfileRules.hubSupportsPermissionMode(purposes: purposes)

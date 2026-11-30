@@ -1068,6 +1068,11 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	p.Orchestrator = p.Orchestrator.Normalized()
+	if p.Orchestrator != nil && p.ResumeSessionID != "" {
+		writeErr(w, http.StatusBadRequest, errors.New("orchestrator settings require a new Antigravity session"))
+		return
+	}
 	orig := p
 	replay := heldStartReplayOf(r.Context())
 	if strings.HasPrefix(p.ClientMsgID, proto.A2ADeliveryPrefix) {

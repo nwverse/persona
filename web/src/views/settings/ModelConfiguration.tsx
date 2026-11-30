@@ -468,7 +468,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
       })
     : undefined;
   const orchProblem =
-    isOrchestratorModel && !(launcherList.list?.models?.length)
+    isOrchestratorModel
       ? [draft.orchestrator?.planner, draft.orchestrator?.executor].some(
           (val) => val && validateRoleModelInput(val, launcherList.list?.models ?? []).problem !== undefined,
         )
