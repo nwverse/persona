@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { isAbsolute, join, normalize, posix } from "node:path";
+import { posix, win32 } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
 import { linkArguments, publicLinkStatus } from "./link-contract.cjs";
@@ -13,6 +13,10 @@ export interface PersonaLinkOptions {
   readonly exists?: ((path: string) => boolean) | undefined;
   readonly readFile?: ((path: string) => string) | undefined;
   readonly bundledExecutable?: string | undefined;
+}
+
+function pathModule(platform: NodeJS.Platform): typeof posix | typeof win32 {
+  return platform === "win32" ? win32 : posix;
 }
 
 function hasControlChar(value: string): boolean {
@@ -38,9 +42,9 @@ export function macServiceProfilePath(home = homedir(), env: NodeJS.ProcessEnv =
   const xdg = env.XDG_CONFIG_HOME;
   if (xdg && xdg.startsWith("/") && !hasControlChar(xdg) && !hasDotDotSegment(xdg)) {
     const cleaned = posix.normalize(xdg).replace(/\/+$/, "") || "/";
-    return join(cleaned, "persona", "mac-service.json");
+    return posix.join(cleaned, "persona", "mac-service.json");
   }
-  return join(home, ".config", "persona", "mac-service.json");
+  return posix.join(home, ".config", "persona", "mac-service.json");
 }
 
 function readMacServicePersonaHome(home: string, options: PersonaLinkOptions): string | undefined {
@@ -58,19 +62,20 @@ function readMacServicePersonaHome(home: string, options: PersonaLinkOptions): s
 export function personaLinkDataDir(home = homedir(), options: PersonaLinkOptions = {}): string {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
+  const pathMod = pathModule(platform);
   const explicit = env.PERSONA_HOME;
   if (explicit !== undefined) {
-    if (explicit === "") return join(home, ".persona");
+    if (explicit === "") return pathMod.join(home, ".persona");
     if (explicit === "~") return home;
-    if (explicit.startsWith("~/")) return join(home, explicit.slice(2));
-    if (isAbsolute(explicit)) return normalize(explicit);
-    return join(home, explicit);
+    if (explicit.startsWith("~/")) return pathMod.join(home, explicit.slice(2));
+    if (pathMod.isAbsolute(explicit)) return pathMod.normalize(explicit);
+    return pathMod.join(home, explicit);
   }
   if (platform === "darwin") {
     const configured = readMacServicePersonaHome(home, options);
     if (configured) return configured;
   }
-  return join(home, ".persona");
+  return pathMod.join(home, ".persona");
 }
 
 export function personaLinkEnvironment(home = homedir(), options: PersonaLinkOptions = {}): NodeJS.ProcessEnv {
@@ -86,9 +91,10 @@ export function personaLinkEnvironment(home = homedir(), options: PersonaLinkOpt
 /** Only the separately installed connector is accepted, never a renderer-provided executable or arbitrary PATH program. */
 export function personaLinkExecutable(home = homedir(), options: PersonaLinkOptions = {}): string {
   const platform = options.platform ?? process.platform;
+  const pathMod = pathModule(platform);
   const exists = options.exists ?? existsSync;
   const name = platform === "win32" ? "persona-link.exe" : "persona-link";
-  const primary = join(personaLinkDataDir(home, options), "bin", name);
+  const primary = pathMod.join(personaLinkDataDir(home, options), "bin", name);
   if (exists(primary)) return primary;
   const bundled = options.bundledExecutable ?? MAC_BUNDLED_PERSONA_LINK;
   if (platform === "darwin" && exists(bundled)) return bundled;

@@ -26,7 +26,7 @@ func cleanMacServiceTestEnv(t *testing.T, extraKeys ...string) {
 
 func TestMacServiceProfileRoundTripAndPermissions(t *testing.T) {
 	home := t.TempDir()
-	targetHome := filepath.Join(home, "custom dir", ".persona-alt")
+	targetHome := "/Users/example/custom dir/.persona-alt"
 	profile, err := NewMacServiceProfile(targetHome+"/", "/opt/custom/bin:/usr/local/bin/", map[string]string{
 		"CLAUDE_CONFIG_DIR": "/Users/example/.claude-alt",
 		"PERSONA_LANG":      "en",
@@ -37,8 +37,8 @@ func TestMacServiceProfileRoundTripAndPermissions(t *testing.T) {
 	if profile.IsZero() {
 		t.Fatal("expected non-zero profile")
 	}
-	if got := profile.PersonaHome(); got != filepath.ToSlash(targetHome) && got != targetHome {
-		t.Fatalf("PersonaHome() = %q", got)
+	if got := profile.PersonaHome(); got != targetHome {
+		t.Fatalf("PersonaHome() = %q, want %q", got, targetHome)
 	}
 	if got := profile.Path(); got != "/opt/custom/bin:/usr/local/bin" {
 		t.Fatalf("Path() = %q", got)
@@ -215,7 +215,7 @@ func TestMacServiceDataDirPrecedence(t *testing.T) {
 	}
 
 	// 2. mac-service.json beats LaunchAgent plists.
-	profileTarget := filepath.Join("/Users/example", ".persona-service")
+	profileTarget := "/Users/example/.persona-service"
 	profilePath := MacServiceProfilePath(home)
 	prof, err := NewMacServiceProfile(profileTarget, "", nil)
 	if err != nil {
