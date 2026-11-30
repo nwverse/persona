@@ -28,7 +28,11 @@ func TestTierSkipsCachedSessionQuotaUntilReset(t *testing.T) {
 				t.Fatalf("limited launcher selected: %+v %v", pick, err)
 			}
 			raw, _ := json.Marshal(pick.dispatch())
-			note := taskPlanRoutingNotes([]PlanTask{{Title: "Check", Dispatch: pick.dispatch()}})
+			var restored TaskDispatch
+			if err := json.Unmarshal(raw, &restored); err != nil {
+				t.Fatal(err)
+			}
+			note := taskPlanRoutingNotes([]PlanTask{{Title: "Check", Dispatch: &restored}})
 			if !strings.Contains(note, "usage_limit") || !strings.Contains(note, reset.Format(time.RFC3339)) {
 				t.Fatalf("task_plan receipt lacks skip/reset: %s", note)
 			}

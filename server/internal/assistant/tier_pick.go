@@ -384,7 +384,10 @@ func taskPlanRoutingNotes(tasks []PlanTask) string {
 		if task.Dispatch == nil {
 			continue
 		}
-		reasons, _ := task.Dispatch.Args["passed_over_reasons"].([]string)
+		// Plans read back from storage decode argument arrays as []any.
+		raw, _ := json.Marshal(task.Dispatch.Args["passed_over_reasons"])
+		var reasons []string
+		_ = json.Unmarshal(raw, &reasons)
 		for _, reason := range reasons {
 			b.WriteString("\n" + task.Title + ": " + reason)
 		}
