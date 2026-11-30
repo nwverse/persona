@@ -227,7 +227,7 @@ func TestUnattendedPermissionMissingCurrentTurnClosesUnanswered(t *testing.T) {
 }
 
 func TestUnattendedReviewerCannotAllowWithoutCurrentInput(t *testing.T) {
-	for _, missing := range []string{"read-failed", "empty", "no-input"} {
+	for _, missing := range []string{"read-failed", "empty", "no-input", "unmarked-input"} {
 		t.Run(missing, func(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, OriginTask)
 			done := e.raise(ix)
@@ -240,6 +240,8 @@ func TestUnattendedReviewerCannotAllowWithoutCurrentInput(t *testing.T) {
 				e.f.items = nil
 			case "no-input":
 				e.f.items = []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "Inspecting status"}}
+			case "unmarked-input":
+				e.f.items = []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Inspecting status"}}
 			}
 			e.f.mu.Unlock()
 			args := map[string]any{"machine": ix.MachineID, "session_id": ix.SessionID, "interaction_id": ix.ID, "allow": true}

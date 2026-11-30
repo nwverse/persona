@@ -146,7 +146,10 @@ func (s *Service) unattendedAssistantPermission(ctx context.Context, ix proto.In
 				continue
 			}
 		}
-		return false, nil
+		if it.ClientMsgID != "" || it.From != "" || prompts.UserAuthoredContext(it.Text) {
+			return false, nil
+		}
+		return true, errors.New("unattended permission input provenance unavailable")
 	}
 	if !background {
 		return true, errors.New("unattended permission has no current input")
