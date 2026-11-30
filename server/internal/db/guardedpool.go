@@ -896,7 +896,7 @@ type PoolStatsReport struct {
 	SaturatedTotal int64
 	// TransactionsBegun counts the transactions begun on the pools.
 	TransactionsBegun int64
-	Pools          []PoolStat
+	Pools             []PoolStat
 }
 
 // PoolStats is a read-only look at the DB's pools: their sizes, use and current holders.
@@ -972,7 +972,6 @@ func (d *DB) CheckPoolCapacity(ctx context.Context) (PoolCapacity, error) {
 		(SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')::int`).Scan(&c.MaxConnections, &c.Reserved, &c.InUse)
 	return c, err
 }
-
 
 // wrapPool guards a pool made elsewhere (tests that dial with their own configuration): the default guards, holders
 // noted but, without the release tracer, not forgotten on release.
