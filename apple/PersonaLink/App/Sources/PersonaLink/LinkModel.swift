@@ -315,6 +315,8 @@ enum LinkText {
     @ObservationIgnored private let updater: AppUpdater = AppUpdater()
     @ObservationIgnored private var openPairWindowHandler: (() -> Void)?
     @ObservationIgnored private var pendingOpenPairWindow = false
+    @ObservationIgnored private var activeMigrationTask: Task<LegacyMigration.Outcome, Never>?
+    @ObservationIgnored private var serviceBusyDepth = 0
 
     var updaterConfigured: Bool { updater.isConfigured }
     var canCheckForUpdates: Bool { updater.canCheckForUpdates }
@@ -403,18 +405,15 @@ enum LinkText {
 
     func start() {
         let manager = serviceManager
-        Task.detached(priority: .utility) { [weak self] in
-            if manager.supportsBundledAgents && !manager.snapshot().anyRegistered {
-                let migration = LegacyMigration(serviceManager: manager)
-                if migration.hasLegacyPlists() {
-                    let outcome = migration.migrate()
-                    let note = Self.migrationNote(for: outcome)
-                    await self?.applyMigrationOutcome(note: note)
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let outcome = await self.runBundledMigration(autoOnly: true) {
+                self.applyMigrationOutcome(note: Self.migrationNote(for: outcome))
             }
-            let coordinator = BundleUpdateCoordinator(serviceManager: manager)
-            let postLaunch = coordinator.reconcileAfterLaunch()
-            await self?.applyPostLaunchOutcome(postLaunch)
+            let postLaunch = await Task.detached(priority: .utility) {
+                BundleUpdateCoordinator(serviceManager: manager).reconcileAfterLaunch()
+            }.value
+            self.applyPostLaunchOutcome(postLaunch)
         }
         // Every 1.5 s, off the main actor: two small files and a kill(pid, 0) (docs/apple/performance.md P1).
         poller = Task.detached(priority: .utility) { [weak self] in
@@ -606,17 +605,61 @@ enum LinkText {
         serviceManager.openSystemSettingsLoginItems()
     }
 
+    private func beginServiceBusy() {
+        serviceBusyDepth += 1
+        serviceBusy = true
+    }
+
+    private func endServiceBusy() {
+        serviceBusyDepth = max(0, serviceBusyDepth - 1)
+        serviceBusy = serviceBusyDepth > 0
+    }
+
+    /// Coalesces launch auto-migration and user-initiated service installation into one active task.
+    private func runBundledMigration(autoOnly: Bool) async -> LegacyMigration.Outcome? {
+        if let existing = activeMigrationTask {
+            beginServiceBusy()
+            defer { endServiceBusy() }
+            return await existing.value
+        }
+        let manager = serviceManager
+        if autoOnly {
+            let needsAuto = await Task.detached(priority: .utility) {
+                guard manager.supportsBundledAgents, !manager.snapshot().anyRegistered else { return false }
+                return LegacyMigration(serviceManager: manager).hasLegacyPlists()
+            }.value
+            guard needsAuto else { return nil }
+            if let existing = activeMigrationTask {
+                beginServiceBusy()
+                defer { endServiceBusy() }
+                return await existing.value
+            }
+        }
+        beginServiceBusy()
+        defer { endServiceBusy() }
+        let task = Task.detached(priority: autoOnly ? .utility : .userInitiated) {
+            LegacyMigration(serviceManager: manager).migrate()
+        }
+        activeMigrationTask = task
+        let outcome = await task.value
+        activeMigrationTask = nil
+        return outcome
+    }
+
     /// Installs or migrates the background services. When bundled `SMAppService` LaunchAgents are present,
     /// runs `LegacyMigration` safely off the main actor; otherwise falls back to legacy CLI install.
     func installService() async {
-        serviceBusy = true
+        beginServiceBusy()
+        defer {
+            endServiceBusy()
+            refresh()
+            Task { await refreshNodeService() }
+        }
         serviceNote = nil
         let manager = serviceManager
         let supportsBundled = await Task.detached(priority: .userInitiated) { manager.supportsBundledAgents }.value
         if supportsBundled {
-            let outcome = await Task.detached(priority: .userInitiated) {
-                LegacyMigration(serviceManager: manager).migrate()
-            }.value
+            let outcome = await runBundledMigration(autoOnly: false) ?? .unsupportedBundle
             switch outcome {
             case .migrated, .alreadyMigrated, .requiresApproval:
                 serviceNote = nil
@@ -630,9 +673,6 @@ enum LinkText {
             let r = await Self.runInstall()
             if !r.ok { serviceNote = r.message }
         }
-        serviceBusy = false
-        refresh()
-        await refreshNodeService()
     }
 
     nonisolated static func migrationNote(for outcome: LegacyMigration.Outcome) -> String? {
@@ -670,8 +710,11 @@ enum LinkText {
             return
         }
         if bundleManagedServices {
-            serviceBusy = true
+            beginServiceBusy()
             serviceNote = nil
+            if let existing = activeMigrationTask {
+                _ = await existing.value
+            }
             let targetAgent: BundledAgent = (look == .nodeMissing) ? .node : .connector
             let manager = serviceManager
             let result: String? = await Task.detached(priority: .userInitiated) {
@@ -706,7 +749,7 @@ enum LinkText {
             if let result {
                 serviceNote = linkText("Couldn't restart the background service: \(result)")
             }
-            serviceBusy = false
+            endServiceBusy()
             refresh()
             await refreshNodeService()
             return
@@ -866,6 +909,11 @@ enum LinkText {
     /// Registers the bundled node `SMAppService` agent when bundle-managed and not hosting a Hub/Manager,
     /// otherwise installs via `persona-link node install`.
     func installNode() async {
+        beginServiceBusy()
+        defer { endServiceBusy() }
+        if let existing = activeMigrationTask {
+            _ = await existing.value
+        }
         nodeNote = nil
         let manager = serviceManager
         let useBundled = await Task.detached(priority: .userInitiated) {

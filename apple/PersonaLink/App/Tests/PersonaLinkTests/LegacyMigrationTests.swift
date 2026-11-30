@@ -11,6 +11,7 @@ private final class MigrationMockController: AgentServiceControlling, @unchecked
     ]
     var postRegisterStatuses: [BundledAgent: AgentRegistrationStatus] = [:]
     var registerError: Error?
+    private(set) var registerCalls: [BundledAgent] = []
     private(set) var unregisterCalls: [BundledAgent] = []
 
     func status(for agent: BundledAgent) -> AgentRegistrationStatus {
@@ -22,6 +23,7 @@ private final class MigrationMockController: AgentServiceControlling, @unchecked
     func register(_ agent: BundledAgent) throws {
         lock.lock()
         defer { lock.unlock() }
+        registerCalls.append(agent)
         if let err = registerError {
             throw err
         }
@@ -497,5 +499,73 @@ final class LegacyMigrationTests: XCTestCase {
                 URL(fileURLWithPath: $0[3]).resolvingSymlinksInPath() == plistURL.resolvingSymlinksInPath()
         }
         XCTAssertEqual(bootstraps.count, 2, "expected transient bootstrap failure to retry and succeed on attempt 2")
+    }
+
+    func testConcurrentMigrateCallsSerializeWithoutDuplicateRegistrationOrRollback() throws {
+        let tmp = try makeTempDir("concurrent")
+        let home = tmp.appendingPathComponent("home", isDirectory: true)
+        let xdg = tmp.appendingPathComponent("xdg", isDirectory: true)
+        let stateDir = home.appendingPathComponent(".persona", isDirectory: true)
+        _ = try writePlist(
+            in: home.appendingPathComponent("Library/LaunchAgents"),
+            filename: "com.persona.node.plist",
+            label: "com.persona.node",
+            env: ["PERSONA_HOME": stateDir.path]
+        )
+        let controller = MigrationMockController()
+        let bundleURL = try makeBundle(in: tmp)
+        let enteredVerify = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let migration = LegacyMigration(
+            home: home,
+            bundleURL: bundleURL,
+            environment: ["XDG_CONFIG_HOME": xdg.path],
+            uid: 501,
+            serviceManager: ServiceManager(controller: controller, bundleURL: bundleURL),
+            runCommand: { _, _ in LegacyMigration.CommandResult(exitCode: 0) },
+            isOfficialSigned: { _ in false },
+            verifyStartup: { _ in
+                enteredVerify.signal()
+                _ = allowFinish.wait(timeout: .now() + 5)
+                return true
+            },
+            rollbackBootstrapRetryDelay: 0
+        )
+
+        let outcomesLock = NSLock()
+        var outcomes: [LegacyMigration.Outcome] = []
+        let group = DispatchGroup()
+
+        group.enter()
+        DispatchQueue.global().async {
+            let outcome = migration.migrate()
+            outcomesLock.lock()
+            outcomes.append(outcome)
+            outcomesLock.unlock()
+            group.leave()
+        }
+
+        XCTAssertEqual(enteredVerify.wait(timeout: .now() + 5), .success)
+
+        let secondStarted = DispatchSemaphore(value: 0)
+        group.enter()
+        DispatchQueue.global().async {
+            secondStarted.signal()
+            let outcome = migration.migrate()
+            outcomesLock.lock()
+            outcomes.append(outcome)
+            outcomesLock.unlock()
+            group.leave()
+        }
+        XCTAssertEqual(secondStarted.wait(timeout: .now() + 5), .success)
+        // Release the first in-flight migration so the waiting caller proceeds cleanly.
+        allowFinish.signal()
+
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertTrue(outcomes.contains { if case .migrated = $0 { return true }; return false }, "outcomes: \(outcomes)")
+        XCTAssertTrue(outcomes.contains { if case .alreadyMigrated = $0 { return true }; return false }, "outcomes: \(outcomes)")
+        XCTAssertEqual(controller.unregisterCalls, [], "serialized callers must never roll back an in-flight migration")
+        XCTAssertEqual(controller.registerCalls, [.connector, .node])
     }
 }

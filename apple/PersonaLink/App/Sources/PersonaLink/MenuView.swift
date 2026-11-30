@@ -46,7 +46,7 @@ struct MenuView: View {
                         }
                     }
                 } else if let node = model.nodeService, !node.installed {
-                    MenuRow(title: linkText("Install the Local node Service"), symbol: "square.and.arrow.down") {
+                    MenuRow(title: linkText("Install the Local node Service"), symbol: "square.and.arrow.down", disabled: model.serviceBusy) {
                         Task { await model.installNode() }
                     }
                 }

@@ -60,6 +60,7 @@ nonisolated struct LegacyMigration: Sendable {
     private static let nodePlistFilename = "com.persona.node.plist"
     private static let helperBinaryNames = ["persona-node", "persona-link"]
     private static let helperBundleNames = ["Persona Screen.app", "Persona Input.app"]
+    private static let migrationLock = NSLock()
 
     let home: URL
     let bundleURL: URL
@@ -165,7 +166,15 @@ nonisolated struct LegacyMigration: Sendable {
         }
     }
 
+    /// Serializes migrations process-wide so launch auto-migration and menu actions never race on global
+    /// `SMAppService` registrations, backup copies, or rollback state.
     func migrate(preferredPersonaHome: String? = nil) -> Outcome {
+        Self.migrationLock.lock()
+        defer { Self.migrationLock.unlock() }
+        return performMigrate(preferredPersonaHome: preferredPersonaHome)
+    }
+
+    private func performMigrate(preferredPersonaHome: String? = nil) -> Outcome {
         let fm = FileManager.default
         guard serviceManager.supportsBundledAgents,
               fm.isExecutableFile(atPath: bundledNodeURL.path),
