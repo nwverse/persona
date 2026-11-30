@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -734,5 +736,202 @@ func TestExecutionPoolAgentStartKeepsTheLauncherOnTheNode(t *testing.T) {
 	waitFor(t, "the start", func() bool { return len(startsOf(f)) == 1 })
 	if st := startsOf(f)[0]; st["require_launcher"] != true || st["launcher"] != "claude" {
 		t.Fatalf("node start = %v", st)
+	}
+}
+
+func seedCappedNodePool(t *testing.T, cap int) *Service {
+	t.Helper()
+	s, f, _ := modelService(t)
+	mux := http.Handler(s)
+	f.sessions["m1"] = nil
+	f.devices = []Device{{ID: "m1", Name: "box-1", Online: true, Home: "/home/u1"}}
+	if err := s.store().PutSetting(t.Context(), launchersZshrcKey, map[string][]proto.Launcher{
+		"m1": {{Name: "claude", Agent: "claude"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := proto.ExecutionPoolConfig{
+		ID:                 "capped",
+		Name:               "Capped Pool",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Spec:               proto.ExecutionSpec{Runtime: "claude", Channel: "native:claude"},
+		MaxConcurrentTasks: cap,
+	}
+	raw, _ := json.Marshal(cfg)
+	if code, body := launcherCall(t, mux, "PUT", "/api/v1/execution/pools/capped", string(raw)); code != 200 {
+		t.Fatalf("save pool: %d %s", code, body)
+	}
+	return s
+}
+
+func TestExecutionPoolReserveConcurrentAtomicCap(t *testing.T) {
+	s := seedCappedNodePool(t, 2)
+	const workers = 12
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var granted []assistantwire.ExecutionPoolReservationID
+	var saturated int
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, id, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+			if err != nil {
+				t.Errorf("reserveExecutionPool: %v", err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if res.Saturated {
+				if id != "" {
+					t.Errorf("saturated result must not mint reservation id: %q", id)
+				}
+				saturated++
+				return
+			}
+			if id == "" {
+				t.Errorf("non-saturated capped pool must mint reservation id: %+v", res)
+				return
+			}
+			granted = append(granted, id)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if len(granted) != 2 || saturated != workers-2 {
+		t.Fatalf("granted=%d saturated=%d (want 2 and %d)", len(granted), saturated, workers-2)
+	}
+	if granted[0] == granted[1] {
+		t.Fatalf("duplicate reservation ids: %v", granted)
+	}
+	// Read-only resolve and pool view reflect the 2 held slots.
+	readOnly, err := s.resolveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || !readOnly.Saturated || readOnly.ActiveTasks != 2 {
+		t.Fatalf("resolveExecutionPool with 2 reserved = %+v, %v", readOnly, err)
+	}
+
+	// Releasing one slot frees exactly one slot; double release is idempotent.
+	if !s.releaseExecutionPoolSlot(granted[0]) {
+		t.Fatalf("first release of %q returned false", granted[0])
+	}
+	if s.releaseExecutionPoolSlot(granted[0]) {
+		t.Fatalf("second release of %q returned true", granted[0])
+	}
+	res3, id3, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || res3.Saturated || id3 == "" {
+		t.Fatalf("reserve after release = %+v id=%q err=%v", res3, id3, err)
+	}
+	res4, id4, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || !res4.Saturated || id4 != "" {
+		t.Fatalf("reserve when full again = %+v id=%q err=%v", res4, id4, err)
+	}
+	s.releaseExecutionPoolSlot(granted[1])
+	s.releaseExecutionPoolSlot(id3)
+	if got := s.poolGroupClaims(poolAdmissionGroupName("capped")); got != 0 {
+		t.Fatalf("groupClaims after releasing all = %d, want 0", got)
+	}
+}
+
+func TestExecutionPoolReserveSharesCapWithAssistantAdmission(t *testing.T) {
+	s := seedCappedNodePool(t, 1)
+	d := &resourceDevs{
+		fleetDevs: newFleetDevs(),
+		machines:  map[string]*proto.Machine{"m1": admissionMachine(8)},
+		samples:   map[string]*proto.MetricSample{"m1": admissionSample(0.5, 16*1024*1024*1024, 6*1024*1024*1024, 1)},
+		versions:  map[string]*bool{},
+	}
+	d.add("m1", "box-1")
+	s.devs = d
+
+	// 1. HTTP reservation blocks assistant admission until released.
+	res, id, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || res.Saturated || id == "" {
+		t.Fatalf("http reserve = %+v id=%q err=%v", res, id, err)
+	}
+	if _, err := s.admitAgentStartInPool(t.Context(), "m1", "claude", "capped"); err == nil {
+		t.Fatalf("expected assistant admission to refuse while HTTP reservation holds the only slot")
+	}
+	s.releaseExecutionPoolSlot(id)
+
+	// 2. Assistant admission blocks HTTP reservation until released.
+	releaseAsst, err := s.admitAgentStartInPool(t.Context(), "m1", "claude", "capped")
+	if err != nil {
+		t.Fatalf("assistant admit after HTTP release: %v", err)
+	}
+	res2, id2, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || !res2.Saturated || id2 != "" {
+		t.Fatalf("expected HTTP reserve saturated while assistant holds slot: %+v id=%q err=%v", res2, id2, err)
+	}
+	releaseAsst()
+
+	res3, id3, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || res3.Saturated || id3 == "" {
+		t.Fatalf("HTTP reserve after assistant release = %+v id=%q err=%v", res3, id3, err)
+	}
+	s.releaseExecutionPoolSlot(id3)
+}
+
+func TestExecutionPoolReserveTTLExpiry(t *testing.T) {
+	oldTTL := poolReservationTTL
+	poolReservationTTL = 40 * time.Millisecond
+	t.Cleanup(func() { poolReservationTTL = oldTTL })
+
+	s := seedCappedNodePool(t, 1)
+	res, id, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || res.Saturated || id == "" {
+		t.Fatalf("initial reserve = %+v id=%q err=%v", res, id, err)
+	}
+	// Immediately saturated before TTL.
+	resBusy, idBusy, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || !resBusy.Saturated || idBusy != "" {
+		t.Fatalf("expected saturated before TTL: %+v id=%q err=%v", resBusy, idBusy, err)
+	}
+
+	waitFor(t, "reservation ttl expiry", func() bool {
+		return s.poolGroupClaims(poolAdmissionGroupName("capped")) == 0
+	})
+
+	// Expired slot is reclaimed automatically for both HTTP and assistant paths.
+	resAfter, idAfter, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || resAfter.Saturated || idAfter == "" {
+		t.Fatalf("expected slot reclaimed after TTL: %+v id=%q err=%v", resAfter, idAfter, err)
+	}
+	// Late release of the expired id must not decrement the new reservation's claim.
+	if s.releaseExecutionPoolSlot(id) {
+		t.Fatalf("late release of expired reservation %q returned true", id)
+	}
+	if got := s.poolGroupClaims(poolAdmissionGroupName("capped")); got != 1 {
+		t.Fatalf("groupClaims after late expired release = %d, want 1", got)
+	}
+	s.releaseExecutionPoolSlot(idAfter)
+	if got := s.poolGroupClaims(poolAdmissionGroupName("capped")); got != 0 {
+		t.Fatalf("groupClaims after releasing active reservation = %d, want 0", got)
+	}
+}
+
+func TestExecutionPoolReserveSkipsUnlimitedBlockedAndAPI(t *testing.T) {
+	s := seedCappedNodePool(t, 0)
+	// Unlimited node pool: resolves cleanly without minting a reservation.
+	res, id, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)
+	if err != nil || res.Saturated || id != "" {
+		t.Fatalf("unlimited pool should not reserve: %+v id=%q err=%v", res, id, err)
+	}
+	// Blocked pool (disallowed machine): does not mint a reservation even if capped.
+	sCapped := seedCappedNodePool(t, 1)
+	resBlocked, idBlocked, err := sCapped.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{
+		Pool:            "capped",
+		AllowedMachines: []string{"nonexistent"},
+	}, i18n.En)
+	if err != nil || resBlocked.Verdict.Level != proto.CombinationBlocked || idBlocked != "" {
+		t.Fatalf("blocked pool should not reserve: %+v id=%q err=%v", resBlocked, idBlocked, err)
+	}
+	if got := sCapped.poolGroupClaims(poolAdmissionGroupName("capped")); got != 0 {
+		t.Fatalf("blocked pool incremented groupClaims to %d", got)
 	}
 }

@@ -1,10 +1,10 @@
-Start an Agent with a project and first prompt. Check machines_list. Returns its session ID. Failed launcher health may switch machines and remap home paths. Claude-family and Paseo Auto Accept use bypassPermissions. TRAE CLI accepts model/effort overrides. Omp takes no effort.
+Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.
 
-Reuse via agent_send or replace via task_plan with continues. Separate work needs distinct_from (todo_id and reason).
+Send to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).
 
 The launcher decides the agent: Claude Code's starts Claude Code; pi or cursor (or one listed as that agent) starts pi or the Cursor CLI in a herdr pane with the model you give; agy starts the Antigravity CLI on the computer's companion when connected, else in a pane. Those three take no permission mode and no ultracode; their effort is their own.
 
-For parallel work use worktree.branch, which the machine engine lists. Existing branches are reused, new ones start at workspace HEAD, and busy branches are refused. Do not use git worktree add.
+For parallel work, worktree.branch uses the machine engine to create a visible checkout. Never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, and a branch checked out elsewhere is refused.
 
 Claude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.
 

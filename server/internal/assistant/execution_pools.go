@@ -1087,6 +1087,9 @@ func (s *Service) buildExecutionPoolView(ctx context.Context, ep effectivePool, 
 		}
 	}
 	active := s.countPoolActiveTasks(ctx, ep.config)
+	if ep.config.Kind == proto.ExecutionPoolNode {
+		active += s.poolGroupClaims(poolAdmissionGroupName(ep.config.ID))
+	}
 	avail := -1
 	if ep.config.MaxConcurrentTasks > 0 {
 		avail = max(0, ep.config.MaxConcurrentTasks-active)

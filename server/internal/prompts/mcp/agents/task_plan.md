@@ -1,6 +1,6 @@
 Plan multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead, readonly, user_requested and preapproved tasks start now. Others and owner_step need 开始. Queued means dispatched. Reuse Agents via agent_send. Keep reminders and events apart.
 
-Machine is fixed, flexible for portable work, or omitted for auto placement. Leads own tasks and escalate needs_user to main. Main picks leads via agent_transfer. Use supervision_policy for incompatible leads. Match task/session IDs, saved issue/PR links or high overlap via agent_send, continues or distinct_from with reason. Use todo_id for unassigned work.
+Machine defaults to fixed. Flexible is for portable work. Omit machine for auto placement. Leads own tasks and escalate needs_user to main. Main picks leads (agent_transfer persists). Use supervision_policy for incompatible leads. Task/session IDs, saved issue/PR links or high overlap need agent_send, continues or distinct_from with reason. Use todo_id for unassigned tasks.
 
 Writable tasks need done_when; read-only ones need goal. Set completion_mode for draft or review-ready delivery. Use continues and continues_why to carry work on, task_retry for failed starts and task_scope with scope_revision for scope changes.
 
@@ -43,12 +43,6 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
           "readonly",
           "user_requested",
           "why"
-        ],
-        "anyOf": [
-          {"required": ["cwd"]},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "string", "enum": ["scratch"]}}},
-          {"type": "object", "required": ["workspace", "todo_id"], "properties": {"workspace": {"type": "object", "required": ["backend"]}}},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "object", "required": ["container"]}}}
         ],
         "properties": {
           "title": {
