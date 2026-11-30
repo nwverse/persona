@@ -42,3 +42,42 @@ func TestScopePacksCoverSyncReaders(t *testing.T) {
 		}
 	}
 }
+
+func TestMissingScopes(t *testing.T) {
+	if got := MissingScopes(TierDocs, ScopesFor(TierDocs)); got != nil {
+		t.Fatalf("all docs scopes granted: got %v, want nil", got)
+	}
+	if got := MissingScopes(TierFull, ScopesFor(TierFull)); got != nil {
+		t.Fatalf("all full scopes granted: got %v, want nil", got)
+	}
+	// Extra whitespace and extra scopes from TierFull still satisfy TierDocs cleanly.
+	withSpaces := make([]string, 0, len(ScopesFor(TierFull)))
+	for _, s := range ScopesFor(TierFull) {
+		withSpaces = append(withSpaces, " "+s+" ")
+	}
+	if got := MissingScopes(TierDocs, withSpaces); got != nil {
+		t.Fatalf("trimmed full scopes for docs tier: got %v, want nil", got)
+	}
+
+	// Docs tier missing two specific scopes reports only those two in ScopesDocs order (no IM scopes).
+	partialDocs := slices.DeleteFunc(ScopesFor(TierDocs), func(s string) bool {
+		return s == "search:docs:read" || s == "minutes:minutes.search:read"
+	})
+	wantDocs := []string{"search:docs:read", "minutes:minutes.search:read"}
+	if got := MissingScopes(TierDocs, partialDocs); !slices.Equal(got, wantDocs) {
+		t.Fatalf("partial docs missing = %v, want %v", got, wantDocs)
+	}
+	// Unknown tier falls back to TierDocs, matching ScopesFor.
+	if got := MissingScopes("unknown", partialDocs); !slices.Equal(got, wantDocs) {
+		t.Fatalf("unknown tier missing = %v, want %v", got, wantDocs)
+	}
+
+	// Full tier with only docs scopes granted reports exactly ScopesFullExtra.
+	if got := MissingScopes(TierFull, ScopesFor(TierDocs)); !slices.Equal(got, ScopesFullExtra) {
+		t.Fatalf("full tier with docs granted = %v, want %v", got, ScopesFullExtra)
+	}
+	// Empty granted list reports the entire tier pack.
+	if got := MissingScopes(TierDocs, nil); !slices.Equal(got, ScopesFor(TierDocs)) {
+		t.Fatalf("nil granted = %v, want %v", got, ScopesFor(TierDocs))
+	}
+}

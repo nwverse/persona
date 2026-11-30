@@ -98,9 +98,20 @@ func (s *Service) authorize(ctx context.Context, botID, redirect, tier string) (
 	mode := modeBrowser
 	consoleURL := ""
 	// A known redirect does not imply the app has scopes added by a newer reader. Reconfigure a binding
-	// reporting missing scopes when the owner explicitly starts authorization again.
+	// reporting missing scopes (or whose stored token lacks required scopes for its tier) when the owner
+	// explicitly starts authorization again.
 	missingScopes := slices.ContainsFunc(st.bindings, func(b syncBinding) bool {
-		return b.BotID == botID && b.Health == larksyncwire.HealthScopeMissing
+		if b.BotID != botID {
+			return false
+		}
+		if b.Health == larksyncwire.HealthScopeMissing {
+			return true
+		}
+		bTier := b.Tier
+		if !larksyncwire.ValidTier(bTier) {
+			bTier = st.tierOf(botID)
+		}
+		return b.authorized() && len(b.GrantedScopes) > 0 && len(larksyncwire.MissingScopes(bTier, b.GrantedScopes)) > 0
 	})
 	if configured != redirect || missingScopes {
 		rep := ua.ConfigureRedirect(ctx, app, redirect, scopes)
