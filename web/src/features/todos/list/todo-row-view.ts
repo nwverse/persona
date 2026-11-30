@@ -23,7 +23,7 @@ import { todoUltracode } from "../../../lib/ultracode";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 
 import { askText, ownerCard } from "../ask-text";
-import { boardRowStatus } from "../board-consumer";
+import { boardRowStatus } from "../board-row-status";
 
 /** What a todo's row draws from its agents and their cards: plain values, so a push that leaves them alone leaves an
  *  equal view and the row skips its render. */

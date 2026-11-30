@@ -1270,7 +1270,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     );
     return () => { active = false; };
   }, [wantsV2Tree, v2Sidebar]);
-  const todoTreePending = byTodo && (layout === null || (wantsV2Tree && !v2Sidebar));
+  const todoTreePending = byTodo && (layout === null || (wantsV2Tree && serverBoard !== null && !v2Sidebar));
   const olderClosed = useStore((s) => wantsV2Tree ? s.olderClosedTodos : undefined);
   const availableGroupings = useGroupings();
   // the title row's ⋯ (#2812): the archived Agents

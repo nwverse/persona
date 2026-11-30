@@ -25,7 +25,7 @@ import {
   type Todo,
 } from "../../lib/todos";
 import type { Machine, Session } from "../../lib/types";
-import { boardRowStatus, boardSectionToTriageSection } from "./board-consumer";
+import { boardRowStatus, boardSectionToTriageSection } from "./board-row-status";
 import { repoGatePRLook } from "./repo-gate";
 
 function defaultSessionCompare(mutes: AgentMutes) {

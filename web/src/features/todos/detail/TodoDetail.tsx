@@ -60,7 +60,7 @@ import { TodoAskPanel } from "../../../views/TodoAsk";
 import { prLink, TodoStageBar } from "../../../views/TodoStageBar";
 import { useTodoField } from "../../../views/use-todo-field";
 import { ExternalSourcesEntry } from "../../external-sources/ExternalSourcesEntry";
-import { boardRowStatus } from "../board-consumer";
+import { boardRowStatus } from "../board-row-status";
 import { repoGatePRLook } from "../repo-gate";
 import { TodoCausalTraceSection } from "../TodoCausalTraceSection";
 
