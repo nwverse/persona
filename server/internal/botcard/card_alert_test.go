@@ -41,6 +41,21 @@ func TestCardMarkdownRewritesGitHubAlertsOutsideCode(t *testing.T) {
 			in:   "```markdown\n> [!WARNING]\n> keep verbatim\n```\n\n> [!NOTE]\n> outside",
 			want: "```markdown\n> [!WARNING]\n> keep verbatim\n```\n\n> **Note:**\n> outside",
 		},
+		{
+			name: "four-space indented code block unchanged",
+			in:   "    > [!WARNING]\n    > keep indented code",
+			want: "    > [!WARNING]\n    > keep indented code",
+		},
+		{
+			name: "tab-indented code block unchanged",
+			in:   "\t> [!NOTE]\n\t> keep tab code",
+			want: "\t> [!NOTE]\n\t> keep tab code",
+		},
+		{
+			name: "up to three spaces blockquote rewritten",
+			in:   "   > [!TIP] still a quote",
+			want: "   > **Tip:** still a quote",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := CardMarkdown(tc.in); got != tc.want {

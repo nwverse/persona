@@ -411,7 +411,8 @@ var (
 	// A list item's line: its indentation, its marker ("- ", "* ", "+ ", "1. ", "1) ") and what follows it.
 	listItemRe = lazyre.New(`^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+\S`)
 	// A GitHub Flavored Alert blockquote marker (Feishu CardKit renders [!NOTE] verbatim unless rewritten).
-	alertLineRe = lazyre.New(`(?i)^([ \t]*>[ \t]*)\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+(.*))?$`)
+	// CommonMark blockquotes allow at most 3 leading spaces; 4+ spaces or leading tabs start an indented code block.
+	alertLineRe = lazyre.New(`(?i)^( {0,3}>[ \t]*)\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+(.*))?$`)
 )
 
 // CardMarkdown turns GitHub Markdown (a model's answer) into what a card shows as written: outside code, "<" is
