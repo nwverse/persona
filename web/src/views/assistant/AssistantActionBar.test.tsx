@@ -902,6 +902,17 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row()?.textContent).toContain(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 4 }) }));
   });
 
+  it("turns a folded row's last minute to past due when its deadline passes, without reopening it (#18758)", async () => {
+    const row = () => host.querySelector<HTMLElement>('button[data-needs-row="task:tray-task"] [data-needs-time]');
+    todo = { ...todo, ask: { outcome: "decide" as const, verdict: "Choose", recommend: "A", asked_at: at, deadline: "2026-11-10T09:00:00.300Z", default: "never" }, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => entry("needs").click());
+    expect(row()?.querySelector('[data-time-tone="soon"]')).not.toBeNull();
+    vi.setSystemTime(new Date("2026-11-10T09:00:01Z"));
+    await act(() => new Promise((done) => setTimeout(done, 600)));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_minutes", { count: 1 }) }));
+  });
+
   it("dates a Needs you row by its card, and an expired question by when it was asked, not when it became a to-do (#18758)", async () => {
     moreInteractions = [{ id: "ix-1", machine_id: "demo", session_id: "worker", kind: "permission", created_at: "2026-11-10T08:48:00Z", tool_name: "Bash", summary: "npm test" } as Interaction];
     const question = { id: "todo_ask_q1", title: "Merge the release PR now?", origin: conversation, created_at: "2026-11-10T08:55:00Z", updated_at: "2026-11-10T08:55:00Z",

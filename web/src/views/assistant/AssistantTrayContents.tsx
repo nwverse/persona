@@ -12,7 +12,7 @@ import { useStore } from "../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../lib/todos";
 import { reviewState } from "../../lib/supervision";
 import type { Interaction, Session } from "../../lib/types";
-import { Button, cx, IconButton, Loading, useNow } from "../../ui/atoms";
+import { Button, cx, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { cardLine } from "../chat/dock";
@@ -48,8 +48,15 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
 /** A folded Needs you row's time line (#18758): when it started waiting, then its deadline, amber under an hour before
  *  it and red past it; the exact time on hover. */
 function NeedsYouTimeLine({ time }: { time: NeedsYouTime }) {
-  // mounted while the row is folded, so a row folded again reads the clock at once; then once a minute
-  const now = useNow(60_000);
+  // mounted while the row is folded, so a row folded again reads the clock at once; then once a minute, and at the
+  // deadline itself, so "1 min left" turns to "past due" when it passes rather than up to a minute later
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = window.setInterval(() => setNow(Date.now()), 60_000);
+    const left = time.deadline ? Date.parse(time.deadline) - Date.now() : 0;
+    const due = left > 0 && left < 2 ** 31 - 1 ? window.setTimeout(() => setNow(Date.now()), left + 50) : undefined;
+    return () => { window.clearInterval(tick); window.clearTimeout(due); };
+  }, [time.deadline]);
   const parts = needsYouTimeParts(time, now);
   if (!parts.length) return null;
   return (
