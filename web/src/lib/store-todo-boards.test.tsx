@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "./ids-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -7,26 +8,26 @@ import { todosV2LabsSource } from "./labs-todos-v2";
 import { setTodoSeen } from "./todo-seen";
 import { useTodoBoard } from "./todo-owner-needs";
 import { connect, dropTodo, getState, putTodo, refreshAssistant, refreshTodos, reset } from "./store";
-import type { Todo, TodoBoardProjection } from "./todos";
+import type { Todo, TodoBoardProjection, TodoBoardSectionKey } from "./todos";
 
 const row = (id: string, manager = "assistant", fields: Partial<Todo> = {}): Todo =>
   ({ id, manager, title: id, created_at: "", updated_at: "", ...fields });
 
 function board(open: Todo[], review: Todo[] = [], needs: Todo[] = []): TodoBoardProjection {
   const rows = [...open, ...review, ...needs];
-  const group = (key: string, todos: Todo[]) =>
-    ({ key, total_count: todos.length, visible_count: todos.length, entries: todos.map((t) => ({ todo_id: t.id })) });
+  const group = (key: TodoBoardSectionKey, todos: Todo[]) =>
+    ({ key, total_count: todos.length, visible_count: todos.length, entries: todos.map((t) => ({ todo_id: todoID(t.id) })) });
   return {
     status_groups: [group("needs_you", needs), group("pending_review", review), group("todo", open), group("done", [])],
     direction_groups: [{
-      direction_id: "", todo_ids: rows.map((t) => t.id),
+      direction_id: conversationID(""), todo_ids: rows.map((t) => todoID(t.id)),
       counts: { needs_you: needs.length, pending_review: review.length, total: rows.length, in_progress: 0, waiting: 0, done: 0 },
     }],
     sidebar_tree: rows.map((t) => ({
-      todo_id: t.id, section: review.includes(t) ? "pending_review" : needs.includes(t) ? "needs_you" : "todo",
+      todo_id: todoID(t.id), section: review.includes(t) ? "pending_review" : needs.includes(t) ? "needs_you" : "todo",
       item_type: "personal", folded_count: 0, active_count: Number(review.includes(t)), needs_you_count: Number(needs.includes(t)),
     })),
-    counts: {
+    counts: { can_wait: 0, cancelled: 0,
       needs_you: needs.length, pending_review: review.length, open_total: rows.length,
       todo: open.length, in_progress: 0, waiting: 0, someday: 0, done: 0,
     },

@@ -1,4 +1,5 @@
 // Local changes to an existing board last until the next authoritative list.
+import { conversationID, todoID } from "../../lib/ids-wire";
 import { defaultManager } from "../../lib/manager-choice";
 import type { State } from "../../lib/store";
 import { seenCanFile } from "../../lib/todo-details";
@@ -22,7 +23,7 @@ const isClosed = (section: string | undefined) => section === "done" || section 
 const isOpen = (section: string | undefined) => !!section && !isClosed(section) && section !== "someday";
 const isActive = (section: string | undefined) => section === "in_progress" || section === "pending_review";
 const count = (value: number, delta: number) => Math.max(0, value + delta);
-const without = (ids: string[] | undefined, id: string) => ids?.includes(id) ? ids.filter((x) => x !== id) : ids;
+const without = <ID extends string>(ids: ID[] | undefined, id: ID) => ids?.includes(id) ? ids.filter((x) => x !== id) : ids;
 const delta = (before: boolean, after: boolean) => Number(after) - Number(before);
 
 function updateBoard(
@@ -33,7 +34,7 @@ function updateBoard(
   seen: boolean,
 ): TodoBoardProjection {
   const todo = (next ?? before)!;
-  const id = todo.id;
+  const id = todoID(todo.id);
   const group = board.status_groups.find((g) => g.entries.some((e) => e.todo_id === id));
   const entry = group?.entries.find((e) => e.todo_id === id);
   const direction = board.direction_groups.find((g) => g.todo_ids.includes(id));
@@ -110,7 +111,7 @@ function updateBoard(
     statusGroups.push({ key: to, total_count: 1, visible_count: 1, entries: [entry ?? { todo_id: id }] });
   }
 
-  const directionId = todo.effective_direction_id ?? todo.direction_id ?? "";
+  const directionId = conversationID(todo.effective_direction_id ?? todo.direction_id ?? "");
   const addedDirection = !before && board.direction_groups.find((g) => g.direction_id === directionId);
   const newDirection = () => ({
     direction_id: directionId, todo_ids: [],
@@ -156,7 +157,7 @@ function updateBoard(
       child_summary: entry?.child_summary,
     });
   }
-  return { status_groups: statusGroups, direction_groups: directionGroups, sidebar_tree: sidebarTree, counts };
+  return { ...board, status_groups: statusGroups, direction_groups: directionGroups, sidebar_tree: sidebarTree, counts };
 }
 
 /** Keep the merged board and this row's owner in the same local update. */

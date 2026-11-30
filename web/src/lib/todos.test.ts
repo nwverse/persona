@@ -1256,7 +1256,7 @@ describe("open PR, parked, and concern status labels when no active agent runs",
   });
 
   it("maps target repo_gate open non-draft PR states while ignoring draft/missing/reference/ready", () => {
-    const withGate = (state: string, reason?: string): Todo => ({
+    const withGate = (state: NonNullable<Todo["repo_gate"]>["state"], reason?: string): Todo => ({
       ...base,
       repo_gate: { state, target_count: 1, ready_count: 0, reference_count: 0, reason },
     });

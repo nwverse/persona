@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { todoID } from "../../lib/ids-wire";
+import type { TodoDecisionGroupsResponse } from "../../lib/todo-board-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -319,22 +321,22 @@ describe("DecisionQueuePanel (#15757)", () => {
       makeDecisionTodo("t2", "Fix login", { options: ["Proceed", "Hold"] }),
       makeDecisionTodo("t3", "Update docs", { options: ["Merge", "Skip"] }),
     ];
-    const onFetchGroups = vi.fn(async () => ({
+    const onFetchGroups = vi.fn(async (): Promise<TodoDecisionGroupsResponse> => ({
       groups: [
         {
           key: "blocker:pr-99",
           cause_kind: "shared_blocker",
           label: "org/repo#99",
           url: "https://github.com/org/repo/pull/99",
-          todo_ids: ["t1", "t2"],
+          todo_ids: [todoID("t1"), todoID("t2")],
           count: 2,
         },
         {
           key: "standalone:t3",
-          cause_kind: "standalone",
+          cause_kind: "singleton",
           label: "Update docs",
           url: "https://user:pw@evil.example/pr/3",
-          todo_ids: ["t3"],
+          todo_ids: [todoID("t3")],
           count: 1,
         },
       ],

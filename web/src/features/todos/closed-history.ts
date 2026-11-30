@@ -1,13 +1,11 @@
 import { api, credentialOwner, errorText } from "../../lib/api";
 import { stampedHeaders } from "../../lib/manager-choice";
-import { appendClosedTodos, getState, setClosedHistoryLoading, type TodoClosedCursor } from "../../lib/store";
+import { appendClosedTodos, getState, setClosedHistoryLoading } from "../../lib/store";
 import { isClosedForHistory, type Todo } from "../../lib/todos";
 
-type TodoPageAnswer = {
-  todos: Todo[];
-  next_cursor?: string;
-  has_more: boolean;
-};
+import type { TodoClosedCursor, TodoPageMetadata } from "../../lib/todo-board-wire";
+
+type TodoPageAnswer = TodoPageMetadata & { todos: Todo[] };
 
 /** Walk a bounded number of pages per manager. A page with only duplicates may lead to an older one. */
 async function readOlderClosed(

@@ -72,7 +72,7 @@ export function useTodoBoard({ id, several }: Scope, enabled = true) {
   });
   const legacy = useStore(({ todoBoard, boardsByManager }) => on && several && !boardsByManager ? todoBoard : null);
   useEffect(() => {
-    if (legacy) void import("../features/todos/board-wire").then((wire) => wire.refreshScopedTodoBoard(id, legacy), () => {});
+    if (legacy) void import("../features/todos/board-reads").then((wire) => wire.refreshScopedTodoBoard(id, legacy), () => {});
   }, [id, legacy]);
   return board;
 }

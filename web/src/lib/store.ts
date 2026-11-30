@@ -30,6 +30,7 @@ import { activityOf, sessionCan, sessionMenuActions } from "./format";
 import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
 import { holdNotedSeen, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
+import type { TodoBoardRead, TodoClosedCursor, TodoReadMetadata } from "./todo-board-wire";
 import type { AssistantInfo, Interaction, Item, Machine, MeshHub, Session } from "./types";
 import type { Resolution } from "./answered";
 import { answersIn, type DelegatedAnswer, type Reanswer } from "./delegate";
@@ -49,9 +50,6 @@ import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
 
 export type Conn = "connecting" | "online" | "offline";
-
-/** One manager's cursor for closed rows older than GET /todos's bounded default window (#15683). */
-export type TodoClosedCursor = { next_cursor: string; has_more: boolean };
 
 export interface AnsweredCard {
   ix: Interaction;
@@ -1855,45 +1853,10 @@ function numbered<T>(path: string, read: (dedupe: boolean) => Promise<T> = (dedu
 // to-do, a bounded closed window and the server's board projection, so it replaces this list whole; older closed
 // history uses the advertised cursor.
 // Memory only, one login's: reset() drops it, and a tag kept under another login is not sent.
-type TodosListAnswer = {
-  todos: Todo[];
-  shared_blockers?: unknown[];
-  board?: TodoBoardProjection;
-  boards_by_manager?: Record<string, unknown>;
-  closed_cursors?: Record<string, TodoClosedCursor>;
-};
+type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[] };
 
-let todoBoardWire: typeof import("../features/todos/board-wire") | undefined;
+let todoBoardReads: typeof import("../features/todos/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
-
-function closedCursorsOf(answer: TodosListAnswer): Record<string, TodoClosedCursor> {
-  const out: Record<string, TodoClosedCursor> = {};
-  for (const [manager, cursor] of Object.entries(answer.closed_cursors ?? {})) {
-    if (cursor?.has_more && cursor.next_cursor) out[manager] = cursor;
-  }
-  return out;
-}
-
-/** The closed rows still carried by the bounded list are authoritative; an older row survives only while no fresher
- *  row with its id says it was reopened or failed to start. A missing older row is retained: a bounded answer cannot
- *  distinguish "older than the window" from "deleted", while an explicit drop or reopen always names the id. */
-function retainOlderClosed(list: Todo[], older: Todo[]): Todo[] {
-  const fresh = new Set(list.map((todo) => todo.id));
-  return older.filter((todo) => !fresh.has(todo.id));
-}
-
-/** Keep a cursor that has already walked history instead of resetting it to a newer page's boundary. */
-function mergeClosedCursors(
-  previous: Record<string, TodoClosedCursor>,
-  next: Record<string, TodoClosedCursor>,
-): Record<string, TodoClosedCursor> {
-  const out = { ...next };
-  for (const [manager, cursor] of Object.entries(previous)) {
-    // A manager already in the state has advanced or exhausted its cursor; do not put its first page back.
-    out[manager] = cursor;
-  }
-  return out;
-}
 
 async function readTodos(dedupe = false) {
   const owner = credentialOwner();
@@ -1910,10 +1873,10 @@ async function readTodos(dedupe = false) {
   const etag = (notModified ? kept?.etag : reply?.get("ETag")) ?? "";
   const revision = reply?.get("X-Persona-Todos-Revision") ?? "";
   const hasBoard = answer?.board || answer?.boards_by_manager;
-  const boards = hasBoard ? await import("../features/todos/board-wire").then(
-    (wire) => (todoBoardWire = wire).readTodoBoards(answer),
+  const boards = hasBoard ? await import("../features/todos/board-reads").then(
+    (wire) => (todoBoardReads = wire).readBoards(answer),
     () => undefined,
-  ) : { todoBoard: null, boardsByManager: undefined };
+  ) : null;
   // A failed chunk load leaves the rows usable and lets another read try the board again.
   return { answer, owner, etag, revision, notModified, boards };
 }
@@ -1999,11 +1962,13 @@ function applyTodos(todos: PromiseSettledResult<TodosRead>, fresh: () => boolean
       return;
     }
     // Only the answer that may update the rows can replace their validators.
-    keptTodos = boards && (etag || revision) ? { owner, etag, revision } : null;
+    keptTodos = boards !== undefined && (etag || revision) ? { owner, etag, revision } : null;
     const list = answer.todos ?? [];
-    const sharedBlockers = Array.isArray(answer.shared_blockers) ? answer.shared_blockers : [];
+    const sharedBlockers = answer.shared_blockers ?? [];
     const { olderClosedTodos, scopedTodoBoard } = beforeTodoSeen ?? state;
-    const older = retainOlderClosed(list, olderClosedTodos);
+    // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
+    const listed = new Set(list.map(({ id }) => id));
+    const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
     for (const t of list) {
       if (t.manager) noteItemManager(`/todos/${encodeURIComponent(t.id)}`, t.manager);
     }
@@ -2014,7 +1979,7 @@ function applyTodos(todos: PromiseSettledResult<TodosRead>, fresh: () => boolean
       todoBoard: boards?.todoBoard ?? null,
       boardsByManager: boards?.boardsByManager,
       scopedTodoBoard: boards?.todoBoard && !boards.boardsByManager ? scopedTodoBoard : undefined,
-      closedCursors: mergeClosedCursors(state.closedCursors, closedCursorsOf(answer)),
+      closedCursors: { ...answer.closed_cursors, ...state.closedCursors },
       closedLoading: false,
       closedError: null,
       todosSupported: true,
@@ -2074,7 +2039,7 @@ function replaceTodo(cache: TodoCache, before: Todo | undefined, next: Todo, see
   return {
     todos: before ? todos.map(update) : [next, ...todos],
     olderClosedTodos: older,
-    ...todoBoardWire?.patchTodoBoards(cache, before, next, seen),
+    ...todoBoardReads?.patchTodoBoards(cache, before, next, seen),
   };
 }
 
@@ -2122,7 +2087,7 @@ export function dropTodo(id: string, manager?: string) {
   publishTodoCache({
     todos: cache.todos.filter((t) => !matches(t)),
     olderClosedTodos: cache.olderClosedTodos.filter((t) => !matches(t)),
-    ...(before && todoBoardWire?.patchTodoBoards(cache, before, undefined)),
+    ...(before && todoBoardReads?.patchTodoBoards(cache, before, undefined)),
   });
 }
 

@@ -69,7 +69,7 @@ func TestSharedBlockersGatedByTodosV2(t *testing.T) {
 		Kind:    assistantwire.TodoSharedBlockerKindPullRequest,
 		Label:   "acme/app#42",
 		URL:     "https://github.com/acme/app/pull/42",
-		TodoIDs: []wireids.TodoID{"todo_a", "todo_b"},
+		TodoIds: []wireids.TodoID{"todo_a", "todo_b"},
 		Count:   2,
 	}}
 	if !reflect.DeepEqual(got, want) {
@@ -161,7 +161,7 @@ func TestSharedBlockersNormalizationFilteringAndDeterministicOrder(t *testing.T)
 			Kind:    assistantwire.TodoSharedBlockerKindPullRequest,
 			Label:   "nwverse/persona#100",
 			URL:     "https://github.com/nwverse/persona/pull/100",
-			TodoIDs: []wireids.TodoID{"todo_pr_1", "todo_pr_2", "todo_pr_3"},
+			TodoIds: []wireids.TodoID{"todo_pr_1", "todo_pr_2", "todo_pr_3"},
 			Count:   3,
 		},
 		{
@@ -169,14 +169,14 @@ func TestSharedBlockersNormalizationFilteringAndDeterministicOrder(t *testing.T)
 			Kind:    assistantwire.TodoSharedBlockerKindIssue,
 			Label:   "org/service#77",
 			URL:     "https://github.com/org/service/issues/77",
-			TodoIDs: []wireids.TodoID{"todo_iss_a", "todo_iss_b"},
+			TodoIds: []wireids.TodoID{"todo_iss_a", "todo_iss_b"},
 			Count:   2,
 		},
 		{
 			Key:     "target:alice chen",
 			Kind:    assistantwire.TodoSharedBlockerKindExternalTarget,
 			Label:   "Alice Chen",
-			TodoIDs: []wireids.TodoID{"todo_tgt_1", "todo_tgt_2"},
+			TodoIds: []wireids.TodoID{"todo_tgt_1", "todo_tgt_2"},
 			Count:   2,
 		},
 	}

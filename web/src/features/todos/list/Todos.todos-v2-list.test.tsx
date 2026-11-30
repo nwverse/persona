@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../../../lib/ids-wire";
 import { act } from "react";
 import { describe, expect, it } from "vitest";
 import type { Todo, TodoBoardProjection } from "../../../lib/todos";
@@ -624,43 +625,43 @@ describe("TodosView left-list density, direction header & readable shared blocke
         visible_count: 2,
         entries: [
           {
-            todo_id: "todo_e8acf635da201b7a",
-            folded_child_ids: ["todo_child_direct", "todo_grandchild"],
+            todo_id: todoID("todo_e8acf635da201b7a"),
+            folded_child_ids: [todoID("todo_child_direct"), todoID("todo_grandchild")],
             folded_count: 2,
           },
-          { todo_id: "todo_pr_dup" },
+          { todo_id: todoID("todo_pr_dup") },
         ],
       },
       {
         key: "pending_review",
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "todo_delivered_ready" }],
+        entries: [{ todo_id: todoID("todo_delivered_ready") }],
       },
       {
         key: "done",
         total_count: 1,
         visible_count: 1,
-        entries: [{ todo_id: "todo_steam_done" }],
+        entries: [{ todo_id: todoID("todo_steam_done") }],
       },
     ],
     direction_groups: [
       {
-        direction_id: "dir-steam",
+        direction_id: conversationID("dir-steam"),
         label: "Steam Extension",
         counts: { needs_you: 0, in_progress: 3, pending_review: 1, waiting: 1, done: 1, total: 6 },
         todo_ids: [
-          "todo_e8acf635da201b7a",
-          "todo_child_direct",
-          "todo_grandchild",
-          "todo_pr_dup",
-          "todo_delivered_ready",
-          "todo_steam_done",
+          todoID("todo_e8acf635da201b7a"),
+          todoID("todo_child_direct"),
+          todoID("todo_grandchild"),
+          todoID("todo_pr_dup"),
+          todoID("todo_delivered_ready"),
+          todoID("todo_steam_done"),
         ],
       },
     ],
     sidebar_tree: [],
-    counts: {
+    counts: { can_wait: 0, todo: 0, cancelled: 0,
       needs_you: 0,
       in_progress: 3,
       pending_review: 1,
