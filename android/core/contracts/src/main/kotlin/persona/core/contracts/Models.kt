@@ -453,8 +453,6 @@ data class SessionCapabilities(
     @SerialName("rewind_code") val rewindCode: Boolean? = null,
     /** Server supports in-place editing with collapsed read-only history branches (#18238); null on older hubs. */
     @SerialName("edit_in_place") val editInPlace: Boolean? = null,
-    /** Reserved for future Assistant side-effect preview (Track B, #18238); absent or false in Track A. */
-    @SerialName("rewind_impact") val rewindImpact: Boolean? = null,
     /**
      * The permission modes it takes when its agent is not Claude Code (#8261, Paseo's Grok, OpenCode or Codex): `default`,
      * its own approval, and `bypassPermissions` where it has an Allow everything. With two the chat offers a switch
