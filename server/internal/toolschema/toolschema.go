@@ -8,8 +8,11 @@
 package toolschema
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sort"
 )
@@ -23,25 +26,20 @@ func Problems(schema json.RawMessage) []string {
 	if len(schema) == 0 {
 		return nil
 	}
-	var v any
-	if err := json.Unmarshal(schema, &v); err != nil {
+	v, err := decodeSchema(schema)
+	if err != nil {
 		return []string{"not JSON: " + err.Error()}
 	}
-	var out []string
-	walkSchema(v, "", &out)
-	return out
+	return schemaProblems(v)
 }
 
 // Portable returns schema without what Problems names: empty strings leave an enum (and an enum left empty is dropped),
-// combinators (oneOf / anyOf / allOf) on a node with properties whose branches reference undefined properties in
-// required are dropped along with any such not subschema, and undefined keys are pruned from remaining required lists.
+// undefined keys leave required lists, and incompatible combinators lose the affected constraint. A standalone
+// oneOf with weakened branches can become anyOf so a usable input stays usable when it matches an extra branch.
 // A schema with nothing to change, or that is not JSON, comes back byte-for-byte as it was.
 func Portable(schema json.RawMessage) json.RawMessage {
-	if len(Problems(schema)) == 0 {
-		return schema
-	}
-	var v any
-	if json.Unmarshal(schema, &v) != nil {
+	v, err := decodeSchema(schema)
+	if err != nil || len(schemaProblems(v)) == 0 {
 		return schema
 	}
 	fixSchema(v)
@@ -50,6 +48,25 @@ func Portable(schema json.RawMessage) json.RawMessage {
 		return schema
 	}
 	return b
+}
+
+func decodeSchema(schema json.RawMessage) (any, error) {
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(schema))
+	dec.UseNumber() // annotations and constraints can hold integers beyond float64 precision
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if len(bytes.Trim(schema[dec.InputOffset():], " \t\r\n")) != 0 {
+		return nil, errors.New("trailing data after schema")
+	}
+	return v, nil
+}
+
+func schemaProblems(v any) []string {
+	var out []string
+	walkSchema(v, "", &out)
+	return out
 }
 
 func walkSchema(v any, path string, out *[]string) {
@@ -81,15 +98,10 @@ func walkSchema(v any, path string, out *[]string) {
 					}
 					continue
 				}
-			case "properties", "$defs", "definitions", "patternProperties":
-				if m, ok := n[k].(map[string]any); ok {
-					for _, pk := range sortedKeys(m) {
-						walkSchema(m[pk], path+"."+k+"."+pk, out)
-					}
-					continue
-				}
 			}
-			walkSchema(n[k], path+"."+k, out)
+			for suffix, child := range childSchemas(k, n[k]) {
+				walkSchema(child, path+suffix, out)
+			}
 		}
 	case []any:
 		for i, e := range n {
@@ -112,21 +124,10 @@ func hasUndefinedRequired(v any) bool {
 			}
 		}
 		for k, child := range n {
-			switch k {
-			case "enum", "required":
-				continue
-			case "properties", "$defs", "definitions", "patternProperties":
-				if m, ok := child.(map[string]any); ok {
-					for _, prop := range m {
-						if hasUndefinedRequired(prop) {
-							return true
-						}
-					}
-					continue
+			for _, sub := range childSchemas(k, child) {
+				if hasUndefinedRequired(sub) {
+					return true
 				}
-			}
-			if hasUndefinedRequired(child) {
-				return true
 			}
 		}
 	case []any:
@@ -139,12 +140,38 @@ func hasUndefinedRequired(v any) bool {
 	return false
 }
 
+// childSchemas visits schema-bearing keywords, including the older forms of items and dependencies.
+// Values in default, const, examples and other annotations are instance data.
+func childSchemas(keyword string, value any) iter.Seq2[string, any] {
+	return func(yield func(string, any) bool) {
+		switch keyword {
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies":
+			m, _ := value.(map[string]any)
+			for _, name := range sortedKeys(m) {
+				if !yield("."+keyword+"."+name, m[name]) {
+					return
+				}
+			}
+		case "items", "prefixItems", "additionalItems", "unevaluatedItems", "contains", "additionalProperties",
+			"unevaluatedProperties", "propertyNames", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contentSchema":
+			yield("."+keyword, value)
+		}
+	}
+}
+
 func fixSchema(v any) {
 	switch n := v.(type) {
 	case map[string]any:
 		props, _ := n["properties"].(map[string]any)
+		var inclusive []any
+		if list, ok := n["oneOf"].([]any); ok && slices.ContainsFunc(list, hasUndefinedRequired) {
+			delete(n, "oneOf")
+			if _, exists := n["anyOf"]; len(props) == 0 && !exists {
+				inclusive = list
+			}
+		}
 		if len(props) > 0 {
-			for _, comb := range []string{"oneOf", "anyOf", "allOf"} {
+			for _, comb := range []string{"anyOf", "allOf"} {
 				if list, ok := n[comb].([]any); ok && slices.ContainsFunc(list, hasUndefinedRequired) {
 					delete(n, comb)
 				}
@@ -177,24 +204,30 @@ func fixSchema(v any) {
 			}
 		}
 		for k, child := range n {
-			switch k {
-			case "enum", "required":
-				continue
-			case "properties", "$defs", "definitions", "patternProperties":
-				if m, ok := child.(map[string]any); ok {
-					for _, prop := range m {
-						fixSchema(prop)
-					}
-					continue
-				}
+			for _, sub := range childSchemas(k, child) {
+				fixSchema(sub)
 			}
-			fixSchema(child)
+		}
+		if len(inclusive) > 0 {
+			fixSchema(inclusive)
+			// An empty branch already matches every input, so the inclusive constraint can be omitted.
+			if !slices.ContainsFunc(inclusive, matchesEverything) {
+				n["anyOf"] = inclusive
+			}
 		}
 	case []any:
 		for _, e := range n {
 			fixSchema(e)
 		}
 	}
+}
+
+func matchesEverything(v any) bool {
+	if schema, ok := v.(map[string]any); ok {
+		return len(schema) == 0
+	}
+	valid, _ := v.(bool)
+	return valid
 }
 
 func sortedKeys(m map[string]any) []string {

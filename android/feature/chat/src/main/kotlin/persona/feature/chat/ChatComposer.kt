@@ -19,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -642,15 +644,24 @@ fun ChatComposer(
         },
     ) {
         ReadingContent {
+            val sendFlight = LocalChatSendFlight.current
             BasicTextField(state.value, { state.beginEdit(); state.value = it },
                 modifier = Modifier.fillMaxWidth().then(if (AdaptiveProbe.enabled) Modifier.semantics { testTagsAsResourceId = true }
                     .testTag("chat-composer-field") else Modifier)
                     .then(if (offersExpand) Modifier.padding(end = ComposerExpandInset) else Modifier)
+                    .then(
+                        if (sendFlight != null) Modifier.onGloballyPositioned { coords ->
+                            if (coords.isAttached) sendFlight.reportSourceBounds(coords.boundsInRoot())
+                        } else Modifier,
+                    )
                     .focusRequester(focusRequester).onFocusChanged {
                         state.focused = it.isFocused
                         if (AdaptiveProbe.enabled) AdaptiveProbe.publishComposerFocus(adaptiveProbePage, it.isFocused)
                     },
-                maxLines = growLines, onTextLayout = { lineCount = it.lineCount },
+                maxLines = growLines, onTextLayout = {
+                    lineCount = it.lineCount
+                    sendFlight?.reportComposerLineCount(it.lineCount)
+                },
                 enabled = enabled, textStyle = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink),
                 cursorBrush = SolidColor(PersonaTheme.palette.ink),
                 decorationBox = { field ->

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -90,16 +91,27 @@ func exitNodeUsage(err error) {
 	os.Exit(2)
 }
 
-// residentArgs reads what may follow --attach: --supervised, at most once. Anything else is refused rather than
-// ignored: a mistyped flag would leave the node quietly unable to take updates from the hub.
-func residentArgs(args []string) (supervised bool, err error) {
+// residentArgs reads what may follow --attach: --supervised and --mac-service, each at most once. Anything else is
+// refused rather than ignored: a mistyped flag would leave the node quietly unable to take updates or load its service
+// profile.
+func residentArgs(args []string) (supervised, macService bool, err error) {
 	for _, a := range args {
-		if a != "--supervised" || supervised {
-			return false, fmt.Errorf("node --attach takes only --supervised, not %q (%s node -h for usage)", strings.Join(args, " "), CommandName())
+		switch a {
+		case "--supervised":
+			if supervised {
+				return false, false, fmt.Errorf("node --attach takes only --supervised and --mac-service, not %q (%s node -h for usage)", strings.Join(args, " "), CommandName())
+			}
+			supervised = true
+		case "--mac-service":
+			if macService {
+				return false, false, fmt.Errorf("node --attach takes only --supervised and --mac-service, not %q (%s node -h for usage)", strings.Join(args, " "), CommandName())
+			}
+			macService = true
+		default:
+			return false, false, fmt.Errorf("node --attach takes only --supervised and --mac-service, not %q (%s node -h for usage)", strings.Join(args, " "), CommandName())
 		}
-		supervised = true
 	}
-	return supervised, nil
+	return supervised, macService, nil
 }
 
 // residentSigner is this Mac's node signing setting (nodesign): nil without one, or when it cannot be read (logged).
@@ -119,7 +131,18 @@ func residentSigner(program string) nodeupdate.Signer {
 // supervised describes an external supervisor other than systemd or launchd (nodeupdate.Options): a container's entry
 // script, or persona-link's scheduled-task supervisor on Windows, where there is no exec and the supervisor starts the
 // new program instead.
-func runResident(ctx context.Context, b Build, supervised bool) error {
+func runResident(ctx context.Context, b Build, supervised, macService bool) error {
+	logOut := io.Writer(os.Stderr)
+	if macService {
+		rotLog, err := initMacServiceResident()
+		if err != nil {
+			return err
+		}
+		defer rotLog.Close()
+		logOut = rotLog
+		log.SetOutput(rotLog)
+		defer log.SetOutput(os.Stderr)
+	}
 	stop := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -166,7 +189,7 @@ func runResident(ctx context.Context, b Build, supervised bool) error {
 		return files.Exec(updater.Executable(), os.Args, os.Environ())
 	}
 	node.SetResident(b.Program, b.Version)
-	logger := log.New(os.Stderr, "", log.LstdFlags)
+	logger := log.New(logOut, "", log.LstdFlags)
 	node.StartClaudePlugin(ctx, logger) // keeps the Persona plugin for Claude Code installed (node/claudeplugin.go)
 	tctx, tstop := context.WithCancel(context.Background())
 	defer tstop()
