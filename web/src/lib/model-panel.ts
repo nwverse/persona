@@ -61,6 +61,8 @@ export interface PanelModel {
   /** It stands for whatever its provider runs when no model is given (New Agent's "Default" row), not a model of its
    *  own: no other provider's row is the same model. */
   providerDefault?: boolean;
+  /** A concrete catalog model currently advertised as the launcher's default: picking it pins its concrete ID. */
+  currentDefault?: boolean;
 }
 
 /** A model's levels listed as models of their own (PanelModel.variants). */
@@ -324,7 +326,13 @@ export function foldVariants(levels: PanelModel[], chosen: PanelModel): PanelMod
   const base = variantBase(levels[0]) ?? chosen.id;
   const name = variantName(levels.map((m) => m.name), base);
   const sorted = levels.map((m) => ({ effort: m.defaultEffort ?? "", id: m.id })).sort((a, b) => levelRank(a.effort) - levelRank(b.effort));
-  return { ...chosen, name, efforts: sorted.map((l) => l.effort), variants: { base, levels: sorted, first: defaultLevel(levels).defaultEffort ?? "" } };
+  return {
+    ...chosen,
+    ...(levels.some((m) => m.currentDefault) ? { currentDefault: true } : {}),
+    name,
+    efforts: sorted.map((l) => l.effort),
+    variants: { base, levels: sorted, first: defaultLevel(levels).defaultEffort ?? "" },
+  };
 }
 
 /** The level a model's folded row stands for: the one that runs now, else the one a switch waits for, else the one
