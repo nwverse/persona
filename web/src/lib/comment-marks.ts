@@ -63,12 +63,8 @@ export function nearest(text: string, exact: string, near: number, before = ""):
 }
 
 /** The anchor's words as a Range in the message under `scope`; null when the message or the words are not there. */
-export function commentMessage(scope: ParentNode, item: string): HTMLElement | undefined {
-  return [...scope.querySelectorAll<HTMLElement>(ITEM)].find((el) => (el.dataset.items ?? "").split(/\s+/).includes(item));
-}
-
 export function rangeFor(scope: ParentNode, a: TextAnchor): Range | null {
-  const root = commentMessage(scope, a.item);
+  const root = [...scope.querySelectorAll<HTMLElement>(ITEM)].find((el) => (el.dataset.items ?? "").split(/\s+/).includes(a.item));
   return root ? rangeInMessage(root, a) : null;
 }
 

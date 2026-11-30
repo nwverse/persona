@@ -3,7 +3,7 @@
 // stay lit in the transcript with a numbered pin beside them; clicking a pin reopens the same floating bar anchored at
 // that pin to edit or delete in place without jumping focus down to the bottom composer.
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { anchorOf, commentMessage, jumpToComment, onJumpToComment, rangeFor, rangeInMessage, readElementBounds, sameBounds } from "../../lib/comment-marks";
+import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
 import { textQuote, type TextAnchor } from "../../lib/comments";
 import { addQuote, cancelNote, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
 import { focusKind } from "../../lib/shortcuts";
@@ -110,11 +110,10 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
 
 /** `jump`: brings words into view `topOffset` px from the top and keeps them there while the exchanges around them are
  *  drawn (ChatView landRow); without it, the scroller's own smooth scroll. */
-export function CommentMarks({ scroller, jump, visitMessage, lightMessage, onAddImages }: {
+export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   scroller: RefObject<HTMLDivElement | null>;
   jump?: (words: Range, topOffset: number) => void;
-  visitMessage?: (item: string, onLand: (message: HTMLElement) => void) => void;
-  lightMessage?: (message: HTMLElement, topOffset: number) => void;
+  visitMessage?: (anchor: TextAnchor, flash: () => void, active: () => boolean) => void;
   onAddImages?: CommentImagePicker;
 }) {
   const chat = useChatActions();
@@ -448,43 +447,22 @@ export function CommentMarks({ scroller, jump, visitMessage, lightMessage, onAdd
   }, [marks, measure, scroller, syncCustomHighlights]);
 
   // Find the message even if the transcript has only mounted its placeholder. Then resolve against the current text.
-  const navigationNow = useRef({ marks, measure, jump, visitMessage, lightMessage });
-  navigationNow.current = { marks, measure, jump, visitMessage, lightMessage };
+  const navigationNow = useRef({ marks, measure, jump });
+  navigationNow.current = { marks, measure, jump };
   useEffect(
     () =>
       onJumpToComment((id) => {
-        const el = scroller.current;
-        const { marks, visitMessage } = navigationNow.current;
-        const anchor = marks.find((m) => m.id === id)?.anchor;
-        if (!el || !anchor) return false;
-        const land = (message: HTMLElement) => {
-          const { marks, measure, jump, lightMessage } = navigationNow.current;
-          if (!el.contains(message) || !marks.some((mark) => mark.id === id && mark.anchor === anchor)) return;
-          const offset = -el.clientHeight / 3;
-          const words = message.dataset.items?.split(/\s+/).includes(anchor.item) ? rangeInMessage(message, anchor) : null;
-          const rect = words?.getClientRects()[0];
-          if (words && rect) {
-            if (jump) jump(words, offset);
-            else el.scrollTo({ top: Math.max(0, el.scrollTop + rect.top - el.getBoundingClientRect().top + offset), behavior: scrollBehavior() });
-            measure();
-            window.clearTimeout(flashTimer.current);
-            setFlash(id);
-            flashTimer.current = window.setTimeout(() => {
-              flashTimer.current = undefined;
-              setFlash((f) => (f === id ? null : f));
-            }, FLASH_MS);
-          } else if (lightMessage) lightMessage(message, offset);
-          else message.scrollIntoView({ block: "center", behavior: scrollBehavior() });
-        };
-        if (visitMessage) visitMessage(anchor.item, land);
-        else {
-          const message = commentMessage(el, anchor.item);
-          if (!message) return false;
-          land(message);
-        }
+        const mark = navigationNow.current.marks.find((m) => m.id === id);
+        if (!mark || !visitMessage) return false;
+        visitMessage(mark.anchor, () => {
+          navigationNow.current.measure();
+          window.clearTimeout(flashTimer.current);
+          setFlash(id);
+          flashTimer.current = window.setTimeout(() => setFlash(null), FLASH_MS);
+        }, () => navigationNow.current.marks.some((m) => m.id === id && m.anchor === mark.anchor));
         return true;
       }),
-    [scroller],
+    [visitMessage],
   );
 
   const openPin = (id: string, e: React.MouseEvent<HTMLButtonElement>) => {

@@ -4,7 +4,7 @@ import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { defaultManager, LinkManager, useShownManager } from "../../lib/manager-choice";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import { attentionReason, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
@@ -2235,10 +2235,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       lightRow(el);
     },
   }), [ctx.scope, follow, lightRow, land]);
-  const lightCommentMessage = useCallback((message: HTMLElement, offset: number) => {
-    lightRow(message);
-    landRow(message, offset);
-  }, [lightRow, landRow]);
   // the work the hub folded, fetched for the search while it is open (useFoldSearch, #6281): a hit in it opens its fold
   // into the chat first, as "Jump to the step" does (jump.ts seekCall)
   const folds = useFoldSearch(mid, sid, tr.history, earlier.liveItems, search.open);
@@ -2318,13 +2314,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       loadEarlier: (stop) => loadForSearch(() => {}, stop),
     }), () => { if (current()) toast(t("chat-chatview.search_not_found")); });
   }, [beginNavigation, mid, sid, messageView, loadForSearch]);
-  const visitCommentMessage = useCallback((target: string, onLand: (message: HTMLElement) => void) => {
+  const visitCommentMessage = useCallback<NonNullable<ComponentProps<typeof CommentMarks>["visitMessage"]>>((anchor, flash, active) => {
     const current = beginNavigation();
-    void import("./land-message").then(({ landMessage }) => landMessage({
-      target, mid, sid, view: { ...messageView, land: onLand }, fromLink: true, current,
+    void import("./land-message").then(({ landComment }) => landComment({
+      target: anchor.item, mid, sid, view: messageView, fromLink: true, current: () => current() && active(),
       loadEarlier: (stop) => loadForSearch(() => {}, stop),
-    }), () => { if (current()) toast(t("chat-comments.jump_text_gone")); });
-  }, [beginNavigation, mid, sid, messageView, loadForSearch]);
+    }, anchor, landRow, lightRow, flash), () => { if (current()) navTargetFailed(); });
+  }, [beginNavigation, mid, sid, messageView, loadForSearch, landRow, lightRow]);
   // a message to open the chat at: a search hit's (`?at=`, #6283) or a forward card's original (#3899, lib/forward.ts
   // jumpWhenOpen). Brought into view once the transcript is in and holds it; one further up is paged back for, as "Load
   // earlier and keep searching" does (at most SEARCH_PAGES pages, the reader scrolling away or another landing stops
@@ -2996,7 +2992,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               </Suspense>
             ) : <ChatTail {...slotPage} />}
           </div>
-          <CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} lightMessage={lightCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} />
+          <CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} />
           </ChatActionsContext.Provider>
         </div>
         {/* NavRail uses the natural left gutter beside the centered transcript. */}

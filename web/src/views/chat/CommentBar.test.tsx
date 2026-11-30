@@ -2,7 +2,7 @@
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { onJumpToComment } from "../../lib/comment-marks";
+import { onJumpToComment, rangeFor } from "../../lib/comment-marks";
 import { textQuote, parseCommentBlock } from "../../lib/comments";
 import { addQuote, getQuotes, removeQuote, setQuotes, withQuoteBlock } from "../../lib/drafts";
 import { t } from "../../i18n";
@@ -1649,7 +1649,12 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
                 <p>alpha beta gamma delta</p>
               </div>
             </div>
-            <CommentMarks scroller={scroller} jump={jumpSpy} />
+            <CommentMarks scroller={scroller} jump={jumpSpy} visitMessage={(anchor, flash) => {
+              const el = scroller.current!;
+              const words = rangeFor(el, anchor);
+              if (words) jumpSpy(words, -el.clientHeight / 3);
+              flash();
+            }} />
           </div>
         </ChatActionsContext.Provider>
       );

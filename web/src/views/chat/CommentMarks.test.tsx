@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, StrictMode, useRef } from "react";
+import { act, StrictMode, useRef, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
@@ -8,6 +8,7 @@ import { addQuote, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
+import { landCommentPassage } from "./land-message";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -72,10 +73,17 @@ function ChatPane({
   version?: string;
   hidden?: boolean;
   jump?: (words: Range, topOffset: number) => void;
-  visitMessage?: (item: string, onLand: (message: HTMLElement) => void) => void;
-  lightMessage?: (message: HTMLElement, topOffset: number) => void;
+  visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
+  lightMessage?: (message: HTMLElement) => void;
 }) {
   const scroller = useRef<HTMLDivElement | null>(null);
+  const visit: NonNullable<typeof visitMessage> = (anchor, flash) => {
+    const el = scroller.current!;
+    const message = el.querySelector<HTMLElement>(`[data-items="${anchor.item}"]`);
+    if (message) landCommentPassage(message, el, anchor, (row, offset) => {
+      if (row instanceof Range) jump?.(row, offset);
+    }, lightMessage ?? (() => {}), flash);
+  };
   return (
     <ChatActionsContext.Provider value={makeActions(draftKey)}>
       <div ref={scroller} style={{ position: "relative" }}>
@@ -84,7 +92,7 @@ function ChatPane({
             <p>{text}</p>
           </div>}
         </div>
-        <CommentMarks scroller={scroller} jump={jump} visitMessage={visitMessage} lightMessage={lightMessage} />
+        <CommentMarks scroller={scroller} jump={jump} visitMessage={visitMessage ?? visit} />
       </div>
     </ChatActionsContext.Provider>
   );
@@ -325,7 +333,7 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
 
     act(() => entry.root.render(pane(shown, next)));
     act(() => { expect(jumpToComment(id)).toBe(true); });
-    expect(lightMessage).toHaveBeenCalledWith(entry.host.querySelector('[data-items="m1"]'), expect.any(Number));
+    expect(lightMessage).toHaveBeenCalledWith(entry.host.querySelector('[data-items="m1"]'));
     expect(jump).not.toHaveBeenCalled();
     expect(storedQuotes(key)[0].text).toBe(quote);
 
@@ -340,16 +348,17 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
     const text = "Bring back the earlier words.";
     const id = seedComment(key, "m1", text, "earlier words");
     const jump = vi.fn();
-    const visit = vi.fn<(item: string, onLand: (message: HTMLElement) => void) => void>();
+    const visit = vi.fn<NonNullable<ComponentProps<typeof CommentMarks>["visitMessage"]>>();
     const pane = (hidden?: boolean) => <ChatPane draftKey={key} itemId="m1" text={text} hidden={hidden} jump={jump} visitMessage={visit} />;
     const entry = mountPane(pane(true));
     expect(entry.host.querySelector("[data-items]")).toBeNull();
     act(() => { expect(jumpToComment(id)).toBe(true); });
     expect(jump).not.toHaveBeenCalled();
-    expect(visit).toHaveBeenCalledWith("m1", expect.any(Function));
+    expect(visit).toHaveBeenCalledWith(expect.objectContaining({ item: "m1" }), expect.any(Function), expect.any(Function));
 
     act(() => entry.root.render(pane()));
-    act(() => visit.mock.calls[0][1](entry.host.querySelector<HTMLElement>("[data-items]")!));
+    const [anchor, flash] = visit.mock.calls[0];
+    act(() => landCommentPassage(entry.host.querySelector<HTMLElement>("[data-items]")!, entry.host.firstElementChild as HTMLElement, anchor, jump, vi.fn(), flash));
     expect(jump.mock.calls[0][0].toString()).toBe("earlier words");
     expect(highlightTexts("persona-comment-flash")).toEqual(["earlier words"]);
   });
