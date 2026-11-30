@@ -328,6 +328,15 @@ describe("checking an uncertain send", () => {
     expect(fetcher.mock.calls[0][1].method).toBeUndefined();
   });
 
+  it("offers retry with the same ID when the hub has no receipt for a recent send", async () => {
+    keepFailed("m", "s", { id, text: "a recent send", images: [], at: Date.now() }, new ApiError(502, "x", { delivered: "unknown" }));
+    const fetcher = vi.fn().mockResolvedValue(response({ code: "not_found", error: "no such operation" }, 404));
+    vi.stubGlobal("fetch", fetcher);
+    expect(await checkOutbox("m", "s", id)).toBe("not_applied");
+    expect(outbox()["m/s"][0]).toMatchObject({ id, state: "failed", inDoubt: false, newId: false });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { name: "expired", at: () => 1000, code: undefined },
     { name: "held", at: () => Date.now(), code: "peer_held" },
