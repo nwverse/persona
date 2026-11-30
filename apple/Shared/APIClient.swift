@@ -1788,6 +1788,8 @@ nonisolated struct APIClient: Sendable {
         /// Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472).
         /// Off by default; nil from a hub without the setting, which hides the switch.
         var memoryDreaming: Bool?
+        /// Task orchestration policy (`"guided"` default or `"model_led"`, #18766); nil from a hub without the setting.
+        var orchestrationPolicy: String?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
@@ -1808,6 +1810,7 @@ nonisolated struct APIClient: Sendable {
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
             case memoryDreaming = "memory_dreaming"
+            case orchestrationPolicy = "orchestration_policy"
         }
 
         /// Whether conversation `id` is the built-in background supervisor (#5083): listed with the scheduled tasks'
@@ -1966,6 +1969,8 @@ nonisolated struct APIClient: Sendable {
         var dashboards: Bool?
         /// Consolidate durable preferences into memory (#18472).
         var memoryDreaming: Bool?
+        /// Task orchestration policy (`"guided"` / `"model_led"`, #18766).
+        var orchestrationPolicy: String?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -1984,6 +1989,7 @@ nonisolated struct APIClient: Sendable {
             case ownerReplyApproval = "owner_reply_approval", persistentOwnerActionCards = "persistent_owner_action_cards"
             case ownerReplyApprovalPhrases = "owner_reply_approval_phrases"
             case memoryDreaming = "memory_dreaming"
+            case orchestrationPolicy = "orchestration_policy"
         }
     }
     /// A sparse write of the assistant's settings: only the fields set are sent (Agent Follow-Up, #7005).

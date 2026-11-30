@@ -47,6 +47,18 @@ App 核对 state 并向原 HTTPS 地址兑换 code，禁止重定向。跳转链
 
 设置版本不匹配返回 `409 stale_settings`；错误密码、过期或重复验证返回 `401 bad_password`；未开启返回 `403 password_login_disabled`。
 
+
+### Runner nodes and Hub self-update
+
+During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
+that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
+including when automatic node updates are enabled. A deploying computer still blocks. Local
+nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
+This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
+There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
+keep the conservative behavior for older nodes.
+
+
 ## Authentication
 
 - Tell Health (#14714) adds only `POST /api/v1/assistant/health/tell` to the watch's `answer` allowlist. Full devices may also call it; no extension scope opens it. Neighboring paths and other methods remain forbidden to the watch. See "Tell Health".
@@ -1414,7 +1426,9 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "reviewer_session_id":"uuid",                                 // that review's hidden reviewer, for correlation, not a list entry
  "plan_then":"acceptEdits",                                     // plan: the supported mode recorded at start, authoritative on every approving surface; absent, plan or unknown keeps legacy choices (#3784)
  "tool_input":{...}, "summary":"rm -rf build",                   // permission
- "editable_text":"the current outgoing text",                    // permission, node → clients only on an eligible Claude Code, local assistant_environment runtime, or node MCP command-gate Lark send/reply; absent everywhere else
+ "editable_text":"the current outgoing text",                    // permission, only on an eligible outbound send/reply card (assistant outbound approval, Claude Code, local assistant_environment runtime, or node MCP command-gate Lark send/reply); absent everywhere else
+ "sender_options":[{"key":"larkcli:bot","label":"Bot","connector":"larkcli","identity":"bot","chat_scope":"group"}], // manager → clients: prepared sender choices for an outbound approval card; nodes and runtimes cannot declare it
+ "default_sender":"larkcli:bot",                                 // manager → clients: initial default sender key matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option)
  "screen":"visible terminal text",                                // screen (TUI dialogs hooks can't cover)
  "always_keys":["tool:Bash"],  // node → hub: what "Always Allow" on an assistant chat's permission card lets through; the hub records it and answers the same card itself (docs/assistant/assistant.md "Always allow in this session"); not used by clients
  "always_honored":false,       // manager → clients: whether answering Always is kept; see "Always allow" below
@@ -1436,7 +1450,8 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
 {"approve":true,"mode":"bypassPermissions|acceptEdits|default|auto"}          // plan approved; plan_then on the card, when present, replaces an older client's mode
 {"approve":false,"feedback":"Change it to…"}                                  // plan sent back
 {"allow":true,"always":false} / {"allow":false,"message":"…"}                // permission
-{"allow":true,"edited_text":"replacement text"}                             // permission, only on the card's editable_text and with no other resolution field
+{"allow":true,"edited_text":"replacement text"}                             // permission, only on the card's editable_text and with no other resolution field except selected_sender when sender_options is present
+{"allow":true,"selected_sender":"larkcli:bot"}                              // permission, only on a card with sender_options (optional edited_text allowed when editable_text is also present; always is rejected)
 {"keys":["down","enter"],"text":""}                                         // screen: keys / text sent to the pane
 {"dismiss":true}                                                            // any: give up, hand back to the computer's TUI
 {"dismiss":true,"pending":true,"approval_id":"ix_…","message":"End this turn…"} // detachable initial hook only: no decision and no execution; the card stays pending
@@ -1461,7 +1476,19 @@ request), while Dismiss sends nothing. Review cards have no notification quick a
 
 Only the Claude Code Bash `PreToolUse` gate, a local `assistant_environment` runtime's command gate (`runtimeAssistantCommandGate`, such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`) declare `editable_text`, and only for one static, proxy-authenticated Lark message send/reply whose JSON object has a non-empty top-level `text`. Codex, remote or non-`assistant_environment` Bash runtimes, lark-cli, file-backed or dynamic bodies, multi-call commands and non-message routes keep the ordinary permission card. The field carries the current text alone: no route, method, query, recipient, mention or tool argument is editable.
 
-`edited_text` is valid only as `{"allow":true,"edited_text":"…"}` on that card. The manager rejects it with Always, Deny, dismiss, cancel, answers, fields, action, reason, remembered or any other resolution field; an answer-only device cannot submit it. After a plain edited Allow whose text differs from `editable_text`, the node never mints an unedited grant for the original body and records the authoritative interaction id (`approval_id` on detached continuation retries). On Claude Code, the node splices only that body word, re-reads the current gate config by command name, classifies and checks the new command through the same gate, grants only the edited call once, and returns `updatedInput` with every original tool-input field and only `command` replaced. On a local `assistant_environment` runtime whose permission response cannot rewrite `tool_input` and in `assistantGateTool`, the node builds and re-validates the rewritten JSON body against the latest gate config and mints a one-use rewrite grant pinned strictly to the original method, path, query and exact JSON body (including large integers without float64 rounding): when the unmodified original command runs, `gateProxy` matches it once, forwards the rewritten JSON body (both direct HTTP and relayed gates), and records the sent edited text with `let_through.edited_from`. A denial note remains `{"allow":false,"message":"…"}` and is delivered back to the session (tool result on Claude Code and `assistantGateTool`; refusal follow-up on Antigravity Bash; appended to the journaled denial outcome on detached approvals).
+`edited_text` is valid only as `{"allow":true,"edited_text":"…"}` (plus `selected_sender` when the card also carries `sender_options`). The manager rejects it with Always, Deny, dismiss, cancel, answers, fields, action, reason, remembered or any other resolution field; an answer-only device cannot submit it. After a plain edited Allow whose text differs from `editable_text`, the node never mints an unedited grant for the original body and records the authoritative interaction id (`approval_id` on detached continuation retries). On Claude Code, the node splices only that body word, re-reads the current gate config by command name, classifies and checks the new command through the same gate, grants only the edited call once, and returns `updatedInput` with every original tool-input field and only `command` replaced. On a local `assistant_environment` runtime whose permission response cannot rewrite `tool_input` and in `assistantGateTool`, the node builds and re-validates the rewritten JSON body against the latest gate config and mints a one-use rewrite grant pinned strictly to the original method, path, query and exact JSON body (including large integers without float64 rounding): when the unmodified original command runs, `gateProxy` matches it once, forwards the rewritten JSON body (both direct HTTP and relayed gates), and records the sent edited text with `let_through.edited_from`. A denial note remains `{"allow":false,"message":"…"}` and is delivered back to the session (tool result on Claude Code and `assistantGateTool`; refusal follow-up on Antigravity Bash; appended to the journaled denial outcome on detached approvals).
+
+### Outbound sender selection
+
+When an assistant outbound message requires owner approval and one or more enabled connectors implement the `outbound_send` capability (`docs/protocol/connector-protocol.md` "Outbound send (`outbound_send`)"), the manager prepares `sender_options` and `default_sender` on the permission interaction:
+
+- **Manager-only origin**: only manager-internal outbound message preparation populates `sender_options` and `default_sender`; any value sent by a node, runtime, or extension/hub bridge is scrubbed before the card is published (`server/internal/node/runtimes_events.go`, `server/internal/assistant/fleet_ix.go`, `server/internal/assistant/fleet_ix_codex.go`, `server/internal/assistant/extensions.go`).
+- **Non-auto-promotion invariant**: `default_sender` reflects the owner's configured channel identity (such as `larkcli:bot` or an explicitly configured `larkcli:user`) and **never** auto-promotes from `bot` to `user` or to another connector's personal option when the configured default is disabled or absent. If the preferred option is disabled or absent (for example a bot not in a group), `default_sender` remains that disabled option or empty so an older client that omits `selected_sender` fails closed with HTTP 400 rather than silently sending as the owner.
+- **Strict whitelist on resolution**:
+  - On a card without `sender_options`, any non-empty `selected_sender` is rejected with HTTP 400 while leaving the card pending.
+  - On a card with `sender_options` and `allow: true`: `always: true` is rejected with HTTP 400; an empty `selected_sender` defaults to `default_sender`; the effective `selected_sender` must match an entry in `sender_options` with `disabled` false, otherwise the manager returns HTTP 400 and keeps the card pending so the owner can pick an available sender or deny.
+  - `edited_text` and `selected_sender` are orthogonal: when a card advertises both `editable_text` and `sender_options`, `{"allow":true,"edited_text":"…","selected_sender":"…"}` is accepted and delivers the edited text through the selected connector alone.
+- **Single-channel execution and ledger**: after approval, the manager dispatches `outbound.send` exclusively to the chosen `(connector, option_key)` without falling back to any other connector or identity on failure, records `sent_as_user` under the selected connector ID, and settles `message_ref`, `recall_action`, and target metadata atomically. Standing outbound authorizations never switch sender.
 
 ### Always allow
 
@@ -2264,8 +2291,8 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 | GET | `/api/v1/sessions/{mid}/{sid}/items?strict=1&before_seq=&limit=80&lazy_images=1` | Private CLI export's backward page. The hub forwards `strict_read: true` with `session.items` and requires the node to acknowledge it. A node reading its local transcript first opens the source and propagates refresh failures. The successful page includes `strict_read: true`, `history` when the source has recorded lines, and `from_seq` / `to_seq` as its coverage. The first page's `to_seq` is the snapshot high-water mark. For an earlier page `to_seq` is `before_seq-1`. `from_seq` is zero when there is no earlier page, otherwise one less than the first item's sequence. Same-sequence siblings remain together. A node or runtime that cannot acknowledge the request gets `409 node_outdated`; an older hub's response without the acknowledgment cannot be treated as a fresh read. |
 | GET | `/api/v1/sessions/{mid}/{sid}/items/{item id}/full?strict=1` | Export's full item uses the same fresh-source requirement. It returns the normal item with `strict_read: true` and `source_text_bytes`, the node's full text size before hub presentation transforms. A missing acknowledgment is refused the same way as for the strict page. |
 | GET | `/api/v1/sessions/{mid}/{sid}/items?user_inputs=1` | Web navigation index (#2338, #15335). `{total, inputs:[{id,seq,preview?,answer?,attachments?}], history}` lists genuine human inputs oldest first across the conversation, independently of page cursors. Text and image siblings share one position. Genuine queued inputs and user-authored contexts count. System deliveries, supervision, scheduled and wake inputs, and tool results are excluded. `preview` is the first nonblank query line outside quote blocks and context wrappers, capped at 100 Unicode code points including any ellipsis. `answer` is up to 180 code points of plain assistant prose from that exchange, with Markdown formatting, comments, code blocks and tool data removed. `attachments` counts the input's files and images when the cleaned query body is empty. Empty excerpts and zero counts are omitted. The response contains no full message bodies, attachment paths from markup or image bytes. Excerpts are computed locally without model calls. An incomplete or rewritten read returns an error. Older nodes with index support return `id` and `seq` alone. Clients can use loaded history when index mode is unavailable. |
-| GET | `/api/v1/sessions/{mid}/{sid}/items?user_inputs=1&meta_only=1` | Compact index `{total,inputs:[{id,seq}],history}` for all visible user-input positions. See "Chat navigation reads". |
-| GET | `/api/v1/sessions/{mid}/{sid}/items?preview=42:turn%230&history=` | Excerpts for up to 16 exact input positions, `{inputs:[{id,seq,preview?,answer?,attachments?}],history}`. Repeat `preview` for each position. See "Chat navigation reads". |
+| GET | `/api/v1/sessions/{mid}/{sid}/items?user_inputs=1&meta_only=1` | Compact index `{total,inputs:[{id,seq,marks?,origin?,changed_files?}],history}` for all visible user-input positions. Optional `highlights=1` attaches deterministic turn highlight metadata and visible important non-user turns. See "Chat navigation reads". |
+| GET | `/api/v1/sessions/{mid}/{sid}/items?preview=42:turn%230&history=` | Excerpts for up to 16 exact input positions, `{inputs:[{id,seq,preview?,answer?,attachments?}],history}`. Repeat `preview` for each position; optional `highlights=1` also serves excerpts for visible highlighted non-user positions. See "Chat navigation reads". |
 | GET | `/api/v1/sessions/{mid}/{sid}/items?around_seq=42&radius=40&history=` | Direct history window `{items,history,from_seq,to_seq,has_more,more_after}` with cursors on both sides. See "Chat navigation reads". |
 | GET | `/api/v1/sessions/{mid}/{sid}/items/{item id}/image` | The raw bytes of an item's image (Content-Type is the image type, cacheable forever); the item id contains `#` and must be percent-encoded |
 | GET | `/api/v1/sessions/{mid}/{sid}/items/{item id}/visualization` | A Codex visualization item's self-contained HTML fragment (`text/html; charset=utf-8`, cacheable forever, at most 1 MiB; #10321). The node only serves files under its visualizations tree that belong to this session (symlinks resolved), and clients run the fragment in their offline HTML sandbox with no bridge |
@@ -4709,13 +4736,25 @@ page, request excerpts when needed, and open a conversation at a chosen position
 - **Compact index.** `user_inputs=1&meta_only=1` counts the same genuine inputs as `user_inputs=1` and returns their
   `id` and `seq` oldest first. `total` counts the whole visible conversation independently of chat paging and the
   viewport. A successful response includes every position. An incomplete source read fails with a non-success status.
-  Nodes use the same input classification in both modes. Transcript nodes can build the cold prefix from input
-  and branch records without filling the chat page cache. Runtime sessions can reduce one native page at a time.
-  A hub talking to an older node accepts its complete legacy index and strips its excerpts. A node without any
-  input-index support still yields the existing fallback to questions loaded in chat.
+  Nodes use the same input classification in both modes (excluding automated triggers and bot-sent BotMux turns).
+  Transcript nodes can build the cold prefix from input and branch records without filling the chat page cache.
+  Runtime sessions can reduce one native page at a time. A hub talking to an older node accepts its complete legacy
+  index and strips its excerpts. A node without any input-index support still yields the existing fallback to questions
+  loaded in chat.
+- **Timeline highlights (`highlights=1`).** When `highlights=1` is passed alongside `user_inputs=1` (opt-in behind the
+  assistant-scoped `timeline_highlights` Labs toggle, default `false`), each position may carry additive optional
+  `marks` (canonical priority order: `needs_you`, `error`, `interrupted`, `starred`, `decision`, `delivered`),
+  `origin` (`supervision`, `scheduled_task`, `conversation`, `extension`, `system`; omitted for genuine user inputs),
+  and `changed_files` (count of uniquely edited files in the turn). Marks are derived deterministically from structured
+  transcript and manager state without calling a model; failing tool results (`tool_result.is_error`, `fold.errors`)
+  never produce `error`, and silently folded background rounds never enter the index. Visible non-user turns that hit
+  an important mark enter with their `origin`, and `preview=<seq>:<id>&highlights=1` serves excerpts for those
+  positions. When `highlights=1` is omitted, servers and nodes perform no highlight scan. Older clients ignore unknown
+  fields, and older nodes still receive manager-side overlays (`needs_you`, `starred`, historical `decision`, and feed
+  `delivered` marks).
 - **Previews.** Repeat `preview=<seq>:<item id>` for 1–16 distinct positions returned by the index. Percent-encode
   the value, including any `#` in the ID. The first colon separates the sequence from the opaque ID. Missing,
-  automated and stale positions are omitted. Excerpts use the same 100- and 180-code-point limits as the legacy
+  automated (unless `highlights=1` is set) and stale positions are omitted. Excerpts use the same 100- and 180-code-point limits as the legacy
   index. The answer can be shorter or absent if it is outside the first 128 source lines of the requested exchange.
   Replies stop at the next exchange or the exclusive source bound, whichever comes first. Only the requested
   positions produce excerpts. Results are in ascending sequence order.
@@ -7623,8 +7662,8 @@ another manager for this shared preference.
 
 | Method | Path | Response / request |
 | --- | --- | --- |
-| GET | `/api/v1/agents/display-settings` | Defaults to `{show_botmux: true, configured: false, use_herdr_tab_name: false, sort_by_activity: false, show_filter: false, botmux_owner_union_id: "", grouping: "", sort: ""}`. `grouping` and `sort` are the Agents list's, one choice every client follows (#18750): `grouping` is one of `repo`, `space`, `todo`, `state`, `machine`, `app`, `recent`, `direction`, `sort` one of `priority` (the hub's `view.rank`, then the latest update), `updated` (the latest update only), `structural` (the stable order of computers, tabs and panes); `""` while nobody chose one, and a saved word this hub does not know reads as `""`. A saved `sort` decides `sort_by_activity` (true for `updated` only); without one, a saved or configured `sort_by_activity` stands for `updated` (true) or `structural` (false). An older hub omits both and a client keeps its own choice. `botmux_owner_union_id` is the BotMux Owner Union ID (`""` for none; absent from an older hub, where clients hide the field). `configured` reports whether `show_botmux` was saved. `sort_by_activity` and `show_filter` are the effective values: the saved choice (either way), else `agents.sort_by_activity` / `agents.show_filter` in the manager's `manager.json` (see [config.md](../operations/config.md)), else `false`; an older hub omits them and a client then hides the switches. Authenticated answer-only devices may read. |
-| PUT | `/api/v1/agents/display-settings` | Full access only (403 otherwise). Send exactly one of `{show_botmux: boolean}`, `{use_herdr_tab_name: boolean}`, `{sort_by_activity: boolean}`, `{show_filter: boolean}`, `{botmux_owner_union_id: string}`, `{grouping: string}` or `{sort: string}`; only that setting changes, so a client that does not know `grouping` / `sort` never clears them. `grouping` and `sort` must be one of the words above (400 otherwise, `""` included). A `sort` also saves `sort_by_activity` (true for `updated`), and a `sort_by_activity` also saves `sort` (`updated` for true, `structural` for false). For `show_botmux`, optional `only_if_unset: true` uses an atomic insert without updating an existing key. `botmux_owner_union_id` is trimmed and must match `^on_[A-Za-z0-9_-]+$` (at most 128 bytes) or be `""` to clear it (400 otherwise); a save hands it to every computer online with `node.configure {"botmux_owner_union_id"}`, and each new connection gets it too (another manager's computers read it from the default manager through `agents.display.get` and get it when they next connect; a failed read hands nothing, so a node keeps what it has). Returns the current settings, including when another writer won. |
+| GET | `/api/v1/agents/display-settings` | Defaults to `{show_botmux: true, configured: false, use_herdr_tab_name: false, sort_by_activity: false, show_filter: false, botmux_owner_union_id: "", grouping: "", sort: "", row_style: ""}`. `row_style` is how the Agents list draws a row (#18851): one of `avatar`, `compact`, `cards`, `list` (the iPhone's words), `""` while nobody chose one or for a saved word this hub does not know. `grouping` and `sort` are the Agents list's, one choice every client follows (#18750): `grouping` is one of `repo`, `space`, `todo`, `state`, `machine`, `app`, `recent`, `direction`, `sort` one of `priority` (the hub's `view.rank`, then the latest update), `updated` (the latest update only), `structural` (the stable order of computers, tabs and panes); `""` while nobody chose one, and a saved word this hub does not know reads as `""`. A saved `sort` decides `sort_by_activity` (true for `updated` only); without one, a saved or configured `sort_by_activity` stands for `updated` (true) or `structural` (false). An older hub omits both and a client keeps its own choice. `botmux_owner_union_id` is the BotMux Owner Union ID (`""` for none; absent from an older hub, where clients hide the field). `configured` reports whether `show_botmux` was saved. `sort_by_activity` and `show_filter` are the effective values: the saved choice (either way), else `agents.sort_by_activity` / `agents.show_filter` in the manager's `manager.json` (see [config.md](../operations/config.md)), else `false`; an older hub omits them and a client then hides the switches. Authenticated answer-only devices may read. |
+| PUT | `/api/v1/agents/display-settings` | Full access only (403 otherwise). Send exactly one of `{show_botmux: boolean}`, `{use_herdr_tab_name: boolean}`, `{sort_by_activity: boolean}`, `{show_filter: boolean}`, `{botmux_owner_union_id: string}`, `{grouping: string}`, `{sort: string}` or `{row_style: string}`; only that setting changes, so a client that does not know `grouping` / `sort` never clears them. `grouping`, `sort` and `row_style` must be one of the words above (400 otherwise, `""` included). A `sort` also saves `sort_by_activity` (true for `updated`), and a `sort_by_activity` also saves `sort` (`updated` for true, `structural` for false). For `show_botmux`, optional `only_if_unset: true` uses an atomic insert without updating an existing key. `botmux_owner_union_id` is trimmed and must match `^on_[A-Za-z0-9_-]+$` (at most 128 bytes) or be `""` to clear it (400 otherwise); a save hands it to every computer online with `node.configure {"botmux_owner_union_id"}`, and each new connection gets it too (another manager's computers read it from the default manager through `agents.display.get` and get it when they next connect; a failed read hands nothing, so a node keeps what it has). Returns the current settings, including when another writer won. |
 | GET | `/api/v1/agents/botmux-owner-candidates` | Full access only (403 otherwise). `{candidates: [{union_id, bots, sole, machines}]}`: what the computers online found in their botmux's bots.json (`botmux.owner_candidates`, read-only), merged and sorted with ids bots name as their only person first, at most 8; a computer that does not answer within 3 s, or whose node predates the method, adds nothing. Suggestions only: nothing is saved until a client PUTs `botmux_owner_union_id`. |
 
 Invalid or missing booleans return 400; unavailable storage or failed reads/writes
@@ -7814,3 +7853,36 @@ After an operator deploys the change, register one runner and verify:
 
 Rollback: restore the prior binary and registry. The runner's own locks and
 commands remain compatible; the additive manager table can remain in place.
+
+### Capability-gated Runner handover
+
+All additions are optional and leave the node protocol floor unchanged. Old nodes keep
+`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
+A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
+30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
+if either cannot safely finish. The hub skips its idle polling only for that capability.
+It transfers the package, commits, and displays `deploy_phase: switching` through confirmation.
+
+`node.info.runners` optionally lists `{session, runner_version, protocol, since}`; `since` is
+UTC. A node advertising the capability supplies complete inventory and associates handover
+evidence with its pending update transaction. It also refuses `node.update.confirm` until that
+transaction's Runner handover is complete, so an older hub cannot confirm it prematurely.
+The node reports optional integer `runners_before` and `runners_reattached` after handover,
+including explicit zeroes for an empty inventory. These count the committed transaction's
+Runner inventory, not just processes found by a later scan. A node must retain both counts
+until that update is confirmed or rolled back. Runners that finish during handover must still
+be accounted for as successfully reattached before their idle retirement. The new instance must
+have a different `instance.id`; missing counters, negative counts or unequal counts never
+confirm. The hub persists its pre-transfer count and instance with the deployment and requires
+the handover inventory to cover that count. It withholds `node.update.confirm` on incomplete
+evidence, reports `not_confirmed`, and leaves the existing node watchdog to restore the old binary.
+An eager reconnect must never bypass this check. While reattachment is incomplete, the hub
+refreshes `node.info` within the existing confirmation deadline so progress after the first
+handshake can be confirmed. No new rollback RPC is introduced.
+
+Machine snapshots optionally carry `legacy_runners`, the number of distinct conversations in
+reported Runners whose nonempty version differs from the current node version. Offline inventory
+is hidden. Machines explains that these conversations continue on the previous version and
+switch after finishing; it does not imply that the node update is still waiting for them.
+Old clients ignore added fields and unknown phases; new clients keep their generic deployment
+fallback for unknown phases. Capability production and Runner retirement are separate node work.

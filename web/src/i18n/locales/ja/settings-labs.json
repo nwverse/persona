@@ -66,5 +66,19 @@
   "integrations_v2_activation": "次の画面表示またはリクエストからすぐに反映されます。",
   "integrations_v2_rollback": "いつでもオフに切り替えて、コネクタ、チャンネル、受信箱のソース、拡張機能の各画面と、以前のチャンネルのルーティングに戻せます。データはすべて保持されます。",
   "integrations_v2_saved": "保存しました。次の画面表示またはリクエストからすぐに反映されます。",
-  "integrations_v2_unsupported": "この設定を変更するには、アシスタントを更新してください。"
+  "integrations_v2_unsupported": "この設定を変更するには、アシスタントを更新してください。",
+  "timeline_highlights_title": "チャットタイムラインで重要なやり取りを強調表示",
+  "timeline_highlights_hint": "要対応、エラー・中断、お気に入り、確認済み、成果物のあるやり取りを左側のタイムライン上で色・長さ・記号で区別し、移動や絞り込みを使えるようにします。",
+  "timeline_highlights_scope": "選択中のアシスタントに適用されます（現在はウェブ版とデスクトップ版で表示）。",
+  "timeline_highlights_activation": "開いているチャットにも新しく開くチャットにもすぐに反映されます。",
+  "timeline_highlights_rollback": "いつでもオフにして元の均一なタイムラインに戻せます。会話内容やお気に入り、履歴には影響しません。",
+  "timeline_highlights_saved": "保存しました。開いているチャットにすぐ反映されます。",
+  "timeline_highlights_unsupported": "この設定を変更するには、アシスタントを更新してください。",
+  "agents_highlights_title": "Agents おすすめタブ",
+  "agents_highlights_hint": "デフォルトでオフです。エージェント一覧の先頭に「おすすめ」タブを追加し、要対応・最近の閲覧と返信・ピン留め・進行中の作業で並べ替えます。",
+  "agents_highlights_scope": "すべてのデバイスの、現在選択中のアシスタントに適用されます。",
+  "agents_highlights_activation": "すぐに反映されます。オンにするとグループバーの先頭に「おすすめ」タブが追加され、現在の表示はそのまま保たれます。",
+  "agents_highlights_rollback": "いつでもオフにでき、「おすすめ」タブを隠して以前のグループ表示に戻せます。セッションと履歴はすべて保持されます。",
+  "agents_highlights_saved": "保存しました。「おすすめ」タブにすぐ反映されます。",
+  "agents_highlights_unsupported": "この設定を変更するには、アシスタントを更新してください。"
 }
