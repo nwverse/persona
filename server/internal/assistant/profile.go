@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -178,7 +179,10 @@ type Settings struct {
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
 	// built-in contribution (or a choice stored before pins were kept).
-	MeetingTranscriptionInstall *string `json:"meeting_transcription_install,omitempty"`
+	MeetingTranscriptionInstall     *string `json:"meeting_transcription_install,omitempty"`
+	DictationTranscriptionMode      *string `json:"dictation_transcription_mode,omitempty"`
+	DictationTranscriptionExtension *string `json:"dictation_transcription_extension,omitempty"`
+	DictationTranscriptionInstall   *string `json:"dictation_transcription_install,omitempty"`
 	// DeliveryGate: three-tier closeout gate for PR/Issue tasks (off, merged, live; delivery.go). nil falls back to
 	// DoneNeedsDelivery (true -> live, explicit false -> off) and otherwise defaults to merged.
 	DeliveryGate *string `json:"delivery_gate,omitempty"`
@@ -191,6 +195,9 @@ type Settings struct {
 	// TaskLessons: a supervised task accepted after friction teaches its project's next Agents what it learned
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
+	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
+	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
+	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
 	// CloseEndedTerminals: when an Agent's session ends (its task is done or cancelled, it quit by itself or was told
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
@@ -547,12 +554,6 @@ func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	def := s.hello(ctx).Assistant
 	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
 		v.MachineID = def.MachineID
-	}
-	if s.isWorkMachine(v.MachineID) {
-		v.MachineID = def.MachineID
-		if s.isWorkMachine(v.MachineID) {
-			v.MachineID = ""
-		}
 	}
 	if v.Launcher == "" {
 		v.Launcher = def.Launcher
@@ -976,6 +977,8 @@ func stateDirOn(home, dataDir, name string) string {
 }
 
 type assistantView struct {
+	assistantwire.TodoReadMetadata
+	MachineHandoffs         bool                   `json:"machine_handoffs,omitempty"`
 	WorkspaceNamingVersion  string                 `json:"workspace_naming_version"`
 	EffectiveWorkspaceRules workspacenaming.Rules  `json:"effective_workspace_rules"`
 	SystemDefaults          *workspacenaming.Rules `json:"system_defaults,omitempty"`
@@ -1033,11 +1036,14 @@ type assistantView struct {
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MeetingAttendanceDefault is in effect (off until changed).
-	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
-	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
-	MeetingGlossary               []string `json:"meeting_glossary"`
-	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
-	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
+	MeetingAttendanceDefault        string   `json:"meeting_attendance_default"`
+	MeetingTranscriptionDefault     string   `json:"meeting_transcription_default"`
+	MeetingGlossary                 []string `json:"meeting_glossary"`
+	MeetingTranscriptionExtension   string   `json:"meeting_transcription_extension"`
+	MeetingTranscriptionReady       bool     `json:"meeting_transcription_ready"`
+	DictationTranscriptionMode      string   `json:"dictation_transcription_mode"`
+	DictationTranscriptionExtension string   `json:"dictation_transcription_extension"`
+	DictationTranscriptionReady     bool     `json:"dictation_transcription_ready"`
 	// IdleCloseHours is in effect (0: off).
 	IdleCloseHours int `json:"idle_close_hours"`
 	// ArchiveClosedDays is in effect (0: off).
@@ -1056,6 +1062,8 @@ type assistantView struct {
 	AgentTasks bool `json:"agent_tasks"`
 	// TaskLessons is in effect, like DoneNeedsDelivery.
 	TaskLessons bool `json:"task_lessons"`
+	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
+	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals          bool `json:"close_ended_terminals"`
 	AgentAutoNaming              bool `json:"agent_auto_naming"`
@@ -1092,13 +1100,17 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 	if len(space) > 0 {
 		sp = space[0]
 	}
+	dictationReady := s.dictationReadyNow(v)
 	v.MeetingTranscriptionInstall = nil // the hub's own, never shown
+	v.DictationTranscriptionInstall = nil
 	if sp == "" {
 		v.MainMachineID = s.confirmedMainMachine(ctx, v)
 	}
 	v.Launcher = s.launcherNow(ctx)
 	effectiveRules, _ := workspacenaming.Effective(v.WorkspaceRules, workspacenaming.Rules{})
-	out := assistantView{WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet),
+	_, machineHandoffs := s.store().(machineHandoffStore)
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet),
+		TodoReadMetadata:    todoReadMetadataOf(v),
 		ApprovalMirrorMain:  quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools: approvalMirrorToolNames(v),
 		StartRequestedTasks: quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
@@ -1109,7 +1121,8 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),
 		Dashboards:                  v.Dashboards != nil && *v.Dashboards,
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
-		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyNow(),
+		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
+		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:      s.taskWorkspacePreference(ctx),
 		ReadonlyMode:                 readonlyModeOf(v),
 		MainBackgroundFolded:         quietOn(v.MainBackgroundFolded),
@@ -1137,6 +1150,7 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		OwnerApprovalPhrases:         ownerApprovalPhrasesForView(v),
 		AgentTasks:                   v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                  v.TaskLessons != nil && *v.TaskLessons,
+		MemoryDreaming:               s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:          v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentAutoNaming:              quietOn(v.AgentAutoNaming),
 		AgentAutoNamingMax:           agentNamingLimit(v),
@@ -1231,7 +1245,11 @@ func (s *Service) profileRoutes() {
 	})
 	s.handle("GET /api/v1/assistant/memory", func(w http.ResponseWriter, r *http.Request) {
 		var res json.RawMessage
-		if err := s.memory(r.Context(), map[string]any{"op": "list", "space": r.URL.Query().Get("space")}, &res); err != nil {
+		op := map[string]any{"op": "list", "space": r.URL.Query().Get("space")}
+		if r.URL.Query().Get("view") == "cards" {
+			op["cards"] = true
+		}
+		if err := s.memory(r.Context(), op, &res); err != nil {
 			apierr.Call(w, err)
 			return
 		}
@@ -1256,6 +1274,7 @@ func (s *Service) profileRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
+	s.handle("PATCH /api/v1/assistant/memory/{name}", s.patchMemoryCard)
 	s.handle("DELETE /api/v1/assistant/memory/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change memory"))

@@ -121,11 +121,15 @@ func (h *Hub) todoImageFeatures() []string {
 }
 
 // todoListSums are the members of a merged to-dos list the hub adds up over its answers (mergeList, before the list's
-// validator is taken): counts, closed cursors and the optional todos_v2 board and shared blockers.
+// validator is taken): counts, closed cursors and the optional todos_v2 boards and shared blockers.
 func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 	var all []json.RawMessage
 	var blockers []json.RawMessage
 	var boards []json.RawMessage
+	var boardsByManager map[assistantwire.ManagerID]json.RawMessage
+	if len(answers) > 1 {
+		boardsByManager = make(map[assistantwire.ManagerID]json.RawMessage)
+	}
 	for i := range answers {
 		if raw, ok := mergedMember(&answers[i], "todos", "counts"); ok {
 			all = append(all, raw)
@@ -135,6 +139,9 @@ func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 		}
 		if raw, ok := mergedMember(&answers[i], "todos", "board"); ok && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
 			boards = append(boards, raw)
+			if boardsByManager != nil {
+				boardsByManager[assistantwire.ManagerID(answers[i].id)] = raw
+			}
 		}
 	}
 	var out map[string]json.RawMessage
@@ -152,6 +159,9 @@ func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 			out = map[string]json.RawMessage{}
 		}
 		out["board"] = merged
+		if len(boardsByManager) > 0 {
+			out["boards_by_manager"], _ = json.Marshal(boardsByManager)
+		}
 	}
 	if cursors := todoClosedCursors(answers); len(cursors) > 0 {
 		if out == nil {
@@ -159,6 +169,70 @@ func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 		}
 		raw, _ := json.Marshal(cursors)
 		out["closed_cursors"] = raw
+	}
+	return mergeTodoReadMetadata(out, answers)
+}
+
+func mergeTodoReadMetadata(out map[string]json.RawMessage, answers []listAnswer) map[string]json.RawMessage {
+	var contract *assistantwire.TodoReadCapabilities
+	complete := len(answers) > 0
+	revisions := make(map[assistantwire.ManagerID]string)
+	countRevisions := make(map[assistantwire.ManagerID]string)
+	for i := range answers {
+		answer := &answers[i]
+		if len(answers) > 1 {
+			if raw, ok := mergedMember(answer, "todos", "count_revision"); ok {
+				var revision string
+				if json.Unmarshal(raw, &revision) == nil && revision != "" {
+					countRevisions[assistantwire.ManagerID(answer.id)] = revision
+				}
+			}
+		}
+		if raw, ok := mergedMember(answer, "todos", "settings_revision"); ok {
+			var revision string
+			if json.Unmarshal(raw, &revision) == nil && revision != "" {
+				revisions[assistantwire.ManagerID(answer.id)] = revision
+				if i == 0 {
+					if out == nil {
+						out = make(map[string]json.RawMessage)
+					}
+					out["settings_revision"] = raw
+				}
+			}
+		}
+		var peer assistantwire.TodoReadCapabilities
+		raw, _ := mergedMember(answer, "todos", "todo_contract")
+		if json.Unmarshal(raw, &peer) != nil || peer.Version == 0 {
+			complete = false
+			continue
+		}
+		if contract == nil {
+			contract = &peer
+			continue
+		}
+		contract.Version = min(contract.Version, peer.Version)
+		contract.CanonicalStates = contract.CanonicalStates && peer.CanonicalStates
+		contract.ProjectGroups = contract.ProjectGroups && peer.ProjectGroups
+		contract.PrimaryWait = contract.PrimaryWait && peer.PrimaryWait
+		contract.PendingDecisions = contract.PendingDecisions && peer.PendingDecisions
+		contract.WriteCounts = contract.WriteCounts && peer.WriteCounts
+	}
+	if len(answers) > 1 && len(revisions) > 0 || len(countRevisions) > 0 || contract != nil {
+		if out == nil {
+			out = make(map[string]json.RawMessage)
+		}
+		if len(answers) > 1 && len(revisions) > 0 {
+			out["settings_revisions_by_manager"], _ = json.Marshal(revisions)
+		}
+		if complete {
+			out["todo_contract"], _ = json.Marshal(contract)
+		} else if contract != nil {
+			out["todo_contract"] = json.RawMessage("null")
+		}
+		if len(countRevisions) > 0 {
+			out["count_revision"] = json.RawMessage("null")
+			out["count_revisions_by_manager"], _ = json.Marshal(countRevisions)
+		}
 	}
 	return out
 }
@@ -176,6 +250,8 @@ func mergeTodoBoards(all []json.RawMessage) (json.RawMessage, bool) {
 	out := map[string]json.RawMessage{}
 	var counts []json.RawMessage
 	sidebar := []json.RawMessage{}
+	pending := []json.RawMessage{}
+	projectGroupsComplete, pendingComplete := true, true
 	for _, raw := range all {
 		var board map[string]json.RawMessage
 		if json.Unmarshal(raw, &board) != nil {
@@ -188,6 +264,12 @@ func mergeTodoBoards(all []json.RawMessage) (json.RawMessage, bool) {
 			}
 		}
 		counts = append(counts, board["counts"])
+		projectGroupsComplete = projectGroupsComplete && board["project_groups"] != nil
+		var decisions []json.RawMessage
+		if json.Unmarshal(board["pending_decisions"], &decisions) != nil {
+			pendingComplete = false
+		}
+		pending = append(pending, decisions...)
 		var nodes []json.RawMessage
 		if json.Unmarshal(board["sidebar_tree"], &nodes) == nil {
 			sidebar = append(sidebar, nodes...)
@@ -196,6 +278,16 @@ func mergeTodoBoards(all []json.RawMessage) (json.RawMessage, bool) {
 	out["sidebar_tree"], _ = json.Marshal(sidebar)
 	out["status_groups"] = mergeTodoBoardGroups(boards, "status_groups", "key", "entries", "total_count", "visible_count")
 	out["direction_groups"] = mergeTodoBoardGroups(boards, "direction_groups", "direction_id", "todo_ids", "counts")
+	if projectGroupsComplete {
+		out["project_groups"] = mergeTodoBoardGroups(boards, "project_groups", "key", "todo_ids", "counts")
+	} else {
+		delete(out, "project_groups")
+	}
+	if pendingComplete {
+		out["pending_decisions"], _ = json.Marshal(pending)
+	} else {
+		delete(out, "pending_decisions")
+	}
 	if sum, ok := sumTodoCounts(counts); ok {
 		out["counts"] = sum
 	}

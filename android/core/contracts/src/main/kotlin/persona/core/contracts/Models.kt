@@ -910,7 +910,11 @@ data class Session(
     val isHealth: Boolean get() = space == persona.core.contracts.api.AssistantSpace.HEALTH
     /** A chat of any space ([space]: health or a domain space, #13500), which the assistant's own lists leave out. */
     val isSpace: Boolean get() = !space.isNullOrEmpty()
-    val agentState: AgentState get() = AgentState.of(state, status)
+    /**
+     * The host vocabulary read receipts, notifications, terminal controls and the composer use: an older manager's
+     * `state` / `status`, else what the manager's [view] says (agentView, #15397). Lists, counts and badges read the view.
+     */
+    val agentState: AgentState get() = activityFromView()
     /**
      * The list state of this session and its folded children; its own wire state stays intact. A side session's result
      * not looked at yet makes it unread (`sides_unread`, #7944: sides only; Codex children and workers do not), unless it
@@ -1204,7 +1208,20 @@ data class ModelPick(
     val launcher: String = "",
     val model: String? = null,
     val effort: String? = null,
-)
+    val runtime: String? = null,
+    val channel: String? = null,
+) {
+    override fun toString(): String = buildString {
+        append("ModelPick(launcher=").append(launcher)
+        append(", model=").append(model)
+        append(", effort=").append(effort)
+        if (runtime != null || channel != null) {
+            append(", runtime=").append(runtime)
+            append(", channel=").append(channel)
+        }
+        append(')')
+    }
+}
 
 object ModelPickSerializer : WireSerializer<ModelPick>(ModelPick.generatedSerializer())
 
@@ -1571,7 +1588,11 @@ data class Interaction(
             // Another agent's card that can't name it says only that it asks (DESIGN_SYSTEM.md 5.6), never "Claude".
             "question" -> questions?.firstOrNull()?.question?.let(CoreText::plain)
                 ?: agentDisplayName?.let { CoreText.of(Key.HeadlineQuestion, it) }
-                ?: if (fromOtherAgent) CoreText.of(Key.AskQuestion) else CoreText.of(Key.HeadlineQuestion, "Claude")
+                ?: when {
+                    fromOtherAgent -> CoreText.of(Key.AskQuestion)
+                    agent == "claude" -> CoreText.of(Key.HeadlineQuestion, "Claude")
+                    else -> CoreText.of(Key.HeadlineQuestion, "Persona")
+                }
             "elicitation" -> CoreText.of(Key.HeadlineElicitation)
             "plan" -> CoreText.of(Key.FleetPlanWaiting)
             // A hand-off's unknown input is never a headline; a password card names its computer.

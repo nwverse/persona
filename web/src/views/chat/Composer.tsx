@@ -41,6 +41,7 @@ import { cx, EASE, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ContextChips, ContextChipList } from "../link/ContextChips";
 import { ForwardBars } from "./ForwardCard";
+import { ComposerDictation } from "./ComposerDictation";
 import { ComposerField, preloadInlineField } from "./ComposerField";
 import type { ComposerImageStageHandle } from "./ComposerImageStage";
 import type { InlineMentionInputHandle } from "./InlineMentionInput";
@@ -79,7 +80,7 @@ export interface Outgoing {
   /** A real Quote action, not typed Markdown, a comment or an edit's restored quote (#10346): keep an earlier reader's
    *  place; already at the end, the send follows as usual. UI-only, never part of the hub's wire body. */
   quoteReply?: boolean;
-  /** Confirmed refusals return a message with comment images to the composer. UI-only. */
+  /** A confirmed refusal restores comments that target or carry an image to the composer. UI-only. */
   restoreCommentDraft?: boolean;
   /** An edit of the last message, sent after its rewind (#4605): the old prompt, which Claude may have put back in its
    *  box, cleared exactly before typing. A refusal leaves the edit in the box unsent, not as a failed bubble. */
@@ -292,6 +293,7 @@ export const Composer = memo(function Composer({
   const box = useRef<HTMLDivElement>(null);
   // The box grows to six lines, then scrolls; the dock's CSS cap protects exceptionally short viewports.
   // Cache only the measured height cap and overflow, shared by both widths; phones also offer Expand.
+  const [dictating, setDictating] = useState(false);
   const compact = useMedia(COMPACT_COMPOSER);
   const [grow, setGrow] = useState({ cap: 0, over: false });
   const [expanded, setExpanded] = useState(false);
@@ -830,7 +832,7 @@ export const Composer = memo(function Composer({
   };
   useImperativeHandle(commentImagesRef, () => addCommentImages);
 
-  const canSend = (draft.trim().length > 0 || pastedBlocks.length > 0 || atts.length > 0 || filesReady || contexts.length > 0 || quote) && !uploading && !disabled && !loadingDraft;
+  const canSend = !dictating && (draft.trim().length > 0 || pastedBlocks.length > 0 || atts.length > 0 || filesReady || contexts.length > 0 || quote) && !uploading && !disabled && !loadingDraft;
   // Claude's suggested next message (iOS SuggestionPill): while the box is empty and the agent waits for a message
   // (not working, not on a card); a tap fills it
   // in, "Send now" sends it as it is (the node drops it once the agent works again)
@@ -864,6 +866,7 @@ export const Composer = memo(function Composer({
   };
 
   const submit = async (value = doc, now = false) => {
+    if (dictating) return;
     if (!canWriteDraft() || ime.tracker.current.active) return;
     const text = editorText(value);
     if (pickerCommand(text)) return;
@@ -950,7 +953,7 @@ export const Composer = memo(function Composer({
     const liveFiles = selected.filter((r) => r.kind === "file");
     const wire = withContexts(leading, body, images.length > 0) + (liveFiles.length ? `\n\n${liveFiles.map(contextXML).join("\n")}` : "");
     const ok = await onSend({ text: wire, images,
-      ...(commentImages.length ? { restoreCommentDraft: true } : {}),
+      ...(commentImages.length || q.some((quote) => quote.comment?.image) ? { restoreCommentDraft: true } : {}),
       ...(now && queues ? { sendNow: true } : {}),
       ...(quoteReply ? { quoteReply: true } : {}), ...(committed ? { edit: committed } : {}) }).catch((error) => {
       settleImages(false);
@@ -1171,7 +1174,7 @@ export const Composer = memo(function Composer({
           value={doc}
           disabled={disabled}
           {...ime.handlers}
-          readOnly={loadingDraft}
+          readOnly={loadingDraft || dictating}
           onFocus={() => {
             if (!editor) activateComposer(handle);
             setFocused(true);
@@ -1346,7 +1349,7 @@ export const Composer = memo(function Composer({
             <span className="min-w-0 truncate">{t("chat-composer.blocked_hint", { label: blocked.label })}</span>
           </div>
         )}
-        <div className="flex items-center gap-1 [@media(pointer:coarse)]:gap-2">
+        <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input ref={fileInput} type="file" multiple hidden onChange={(e) => e.target.files && void addFiles(e.target.files).finally(() => (e.target.value = ""))} />
           {/* cindy's +: bare until hover, as the model pill; it opens the + / @ panel (files, Plan mode, sessions…) */}
           <button
@@ -1381,6 +1384,27 @@ export const Composer = memo(function Composer({
             >
               <Icon name={action.icon} size={15} stroke={2} />
             </button>
+          )}
+          {!compact && !editor && !disabled && !blocked && !loadingDraft && (
+            <ComposerDictation
+              key={draftKey}
+              className={TOOL}
+              onActive={setDictating}
+              draft={{
+                key: draftKey,
+                keyNow,
+                docNow: draftNow,
+                input,
+                canWrite: canWriteDraft,
+                apply: (next) => {
+                  draftNow.current = next;
+                  setDraft(next);
+                  const text = writeInlineDraft(next);
+                  unsaved.current = { key: draftKey, text, current: canWriteDraft };
+                  storeDraft(draftKey, skillDraft(getContexts(draftKey), text));
+                },
+              }}
+            />
           )}
           {editor ? null : roundAction ? (
             <button

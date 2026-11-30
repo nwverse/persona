@@ -146,13 +146,14 @@ type historyParams struct {
 }
 
 type historyPage struct {
-	Items     []proto.Item `json:"items"`
-	History   string       `json:"history"`
-	FromSeq   *int         `json:"from_seq,omitempty"`
-	ToSeq     *int         `json:"to_seq,omitempty"`
-	HasMore   *bool        `json:"has_more,omitempty"`
-	MoreAfter bool         `json:"more_after,omitempty"`
-	More      bool         `json:"more,omitempty"`
+	Items          []proto.Item `json:"items"`
+	History        string       `json:"history"`
+	FromSeq        *int         `json:"from_seq,omitempty"`
+	ToSeq          *int         `json:"to_seq,omitempty"`
+	CommittedToSeq *int         `json:"committed_to_seq,omitempty"`
+	HasMore        *bool        `json:"has_more,omitempty"`
+	MoreAfter      bool         `json:"more_after,omitempty"`
+	More           bool         `json:"more,omitempty"`
 	// Partial marks missing coverage, incomplete payloads or an uncertain offline end.
 	Partial bool `json:"partial,omitempty"`
 }
@@ -780,7 +781,14 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 					continue
 				}
 			}
-			if err := s.historySync(ctx, st, source, c); err != nil && !errors.Is(err, db.ErrConversationHistoryChanged) && ctx.Err() == nil {
+			err := s.historySync(ctx, st, source, c)
+			// A concurrent switch can hold the logical row briefly. Observation keeps
+			// its NOWAIT fence; contention is not a durable-history failure and needs
+			// neither an error log nor a one-minute backoff before the normal sweep.
+			if errors.Is(err, db.ErrConversationSwitchBusy) {
+				continue
+			}
+			if err != nil && !errors.Is(err, db.ErrConversationHistoryChanged) && ctx.Err() == nil {
 				k := searchKey{source, c.SessionID}
 				now := s.historyNow()
 				s.history.mu.Lock()

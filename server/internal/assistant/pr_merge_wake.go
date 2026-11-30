@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -181,6 +182,13 @@ func (s *Service) prMergeWakeRecorded(ctx context.Context, todoID, prURL string,
 	if key == "" {
 		return false, nil
 	}
+	if box, ok := s.todoOutbox(); ok {
+		g := superviseSignal{Todo: todoID, Kind: sigPRMerged, Key: prMergeSignalKeyFor(prURL, gen)}
+		e, found, err := box.Lookup(ctx, wakeDeliveryKey(g))
+		if err != nil || found {
+			return found && e.State() == todoruntime.Acked(), err
+		}
+	}
 	b := &s.todos
 	b.prMergeWakeMu.Lock()
 	defer b.prMergeWakeMu.Unlock()
@@ -227,23 +235,9 @@ func (s *Service) recordPRMergeWakes(ctx context.Context, merged []superviseSign
 		changed = true
 	}
 	for _, g := range merged {
-		generation := g.GenerationKey
-		if generation == "" {
-			if t, ok := s.todoNow(g.Todo); ok {
-				generation = concernGeneration(t)
-			}
-		}
-		mark(g.Todo, g.PRURL, generation)
-		// Also mark any already-merged sibling delivery PRs covered by this same multi-PR closeout wake,
-		// so re-polling the current PR on a later sweep never emits a duplicate wake.
-		if t, ok := s.todoNow(g.Todo); ok {
-			if delivery, err := s.todoDeliveryPRs(ctx, t); err == nil {
-				for _, u := range delivery {
-					if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
-						mark(g.Todo, u, generation)
-					}
-				}
-			}
+		mark(g.Todo, g.PRURL, g.GenerationKey)
+		for _, u := range g.MergedPRs {
+			mark(g.Todo, u, g.GenerationKey)
 		}
 	}
 	if !changed {
@@ -258,47 +252,25 @@ func (s *Service) recordPRMergeWakes(ctx context.Context, merged []superviseSign
 	b.prMergeWakes = next
 }
 
-// prMergeWakeTold persists idempotent (todo_id, pr_url, merged) wake markers for delivered or durably queued
-// sigPRMerged signals so repeated sweeps or restarts never re-emit duplicate wakes. For concerns, any already-complete
-// part_of child set at delivery time is also recorded so parent_closeout does not emit a duplicate wake for the same
-// state, while newly added/completed children later still wake cleanly.
+// prMergeWakeTold records the PRs and child sets carried by delivered closeout signals.
 func (s *Service) prMergeWakeTold(ctx context.Context, list []superviseSignal) {
 	var merged []superviseSignal
-	for _, g := range list {
-		if g.Kind == sigPRMerged && g.Todo != "" && g.PRURL != "" {
+	var coveredParents []superviseSignal
+	for _, g := range legacyTodoSignals(list) {
+		switch g.Kind {
+		case sigParentCloseout:
+			if len(g.MergedPRs) > 0 {
+				merged = append(merged, g)
+			}
+		case sigPRMerged:
 			merged = append(merged, g)
+			if g.ClosedChildren != nil {
+				coveredParents = append(coveredParents, superviseSignal{Todo: g.Todo, Kind: sigParentCloseout, Key: g.ClosedChildren.Key, To: g.To})
+			}
 		}
-	}
-	if len(merged) == 0 {
-		return
 	}
 	s.recordPRMergeWakes(ctx, merged)
-
-	var coveredParents []superviseSignal
-	seen := map[string]bool{}
-	for _, g := range merged {
-		if seen[g.Todo] {
-			continue
-		}
-		seen[g.Todo] = true
-		t, ok := s.todoNow(g.Todo)
-		if !ok || !t.isConcern() {
-			continue
-		}
-		children, _, ready, err := s.checkParentCloseoutReady(ctx, t)
-		if err != nil || !ready {
-			continue
-		}
-		coveredParents = append(coveredParents, superviseSignal{
-			Todo: t.ID,
-			Kind: sigParentCloseout,
-			Key:  parentCloseoutKey(t, children),
-			To:   g.To,
-		})
-	}
-	if len(coveredParents) > 0 {
-		s.recordParentCloseoutWakes(ctx, coveredParents)
-	}
+	s.recordParentCloseoutWakes(ctx, coveredParents)
 }
 
 // prunePRMergeWakes removes wake markers for closed or deleted to-dos so the stored map stays bounded by open tasks.
@@ -364,61 +336,67 @@ func (s *Service) hasPendingReviewSignal(todoID string) bool {
 // delivery PR transitions to merged (or is observed merged while sitting in stage: merge / waiting supervision) and no
 // other delivery PR of the task remains open. Parked tasks (including unrelated active parks) and tasks already
 // carrying a PR-park or pending sigReview wake are left untouched.
-func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL string, held *TaskReview, parkWoke, wasOpen bool, preStage string) {
+func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL string, held *TaskReview, parkWoke, wasOpen bool, preStage string) error {
 	if parkWoke || parkWaitsOnPR(held, prURL) {
-		return
+		return nil
 	}
 	cur, ok := s.todoNow(todoID)
 	if !ok {
-		return
+		return nil
 	}
-	if cur.isConcern() {
-		if s.pendingSignalKind(cur.ID, sigParentCloseout) {
-			return // a children-complete wake is already queued and will cover already-merged PRs on delivery
-		}
-	} else {
+	if !cur.isConcern() {
 		if cur.Supervision == nil || parkWaitsOnPR(cur.Supervision.parking(), prURL) || cur.Supervision.externalPRWake() != nil {
-			return
+			return nil
 		}
 		if s.hasPendingReviewSignal(cur.ID) {
-			return
+			return nil
 		}
 		st := cur.Supervision.state(cur)
 		if st == reviewPending && !wasOpen {
-			return
+			return nil
 		}
 		// A parked task's supervisor is not watching its PRs: a delivery PR first read merged while it waits (one only in
 		// its repository links, polled since #14049) is news too, once per PR (the marker below).
 		if !wasOpen && preStage != "merge" && st != reviewNeedsUser && st != reviewTimedOut && st != reviewRework && st != reviewParked {
-			return
+			return nil
 		}
 	}
-	if _, ready, err := s.checkUnparkedPRMerged(ctx, cur, prURL); err != nil || !ready {
-		return
+	otherMerged, ready, err := s.checkUnparkedPRMerged(ctx, cur, prURL)
+	if err != nil || !ready {
+		return err
 	}
 	generation := concernGeneration(cur)
 	recorded, err := s.prMergeWakeRecorded(ctx, cur.ID, prURL, generation)
 	if err != nil {
-		s.logf("pr_merged: check wake marker for %s (%s): %v", cur.ID, prURL, err)
-		return
+		return err
 	}
 	if recorded {
-		return
+		return nil
 	}
-	s.signal(superviseSignal{
+	g := superviseSignal{
 		Todo:          cur.ID,
 		Kind:          sigPRMerged,
 		PRURL:         prURL,
+		MergedPRs:     append([]string{}, otherMerged...),
 		Key:           prMergeSignalKeyFor(prURL, generation),
 		GenerationKey: generation,
-	})
+	}
+	if cur.isConcern() {
+		if children, evidence, ready, err := s.checkParentCloseoutReady(ctx, cur); err == nil && ready {
+			key := parentCloseoutKey(cur, children)
+			if !s.pendingConcernCloseout(cur.ID, func(g superviseSignal) bool { return g.Kind == sigParentCloseout && g.Key == key }) {
+				g.ClosedChildren = &concernClosedChildren{Key: key, Children: evidence}
+			}
+		}
+	}
+	return s.enqueueTodoWake(ctx, g)
 }
 
 // prMergedDigestEntry builds and revalidates a sigPRMerged supervision entry at delivery time, returning retry=true on
 // transient repository-store read failures.
 func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.DoneAt != nil || t.Supervision == nil && !t.isConcern() {
+	if !ok || t.DoneAt != nil || !t.isConcern() && (t.Supervision == nil || g.ClosedChildren != nil) {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	otherMerged, ready, err := s.checkUnparkedPRMerged(ctx, t, g.PRURL)
@@ -434,11 +412,18 @@ func (s *Service) prMergedDigestEntry(ctx context.Context, g superviseSignal, we
 		lang = "English"
 	}
 	v := t.Supervision
+	if g.MergedPRs != nil {
+		otherMerged = g.MergedPRs // legacy queued relays render as before, with receipts only for their primary PR
+	}
+	wake := prompts.PRMergedWake{Language: lang, PRURL: g.PRURL, OtherPRs: otherMerged, Parked: parkedReason(v), Concern: t.isConcern()}
+	if g.ClosedChildren != nil {
+		wake.Children = g.ClosedChildren.Children
+	}
 	e := prompts.SuperviseEntry{
 		ID:     t.ID,
 		Title:  t.Title,
 		Kind:   sigPRMerged,
-		Detail: prompts.RenderPRMergedWake(prompts.PRMergedWake{Language: lang, PRURL: g.PRURL, OtherPRs: otherMerged, Parked: parkedReason(v), Concern: t.isConcern()}),
+		Detail: prompts.RenderPRMergedWake(wake),
 		Link:   todoLink(web, t.ID),
 		Quiet:  t.Quiet,
 	}

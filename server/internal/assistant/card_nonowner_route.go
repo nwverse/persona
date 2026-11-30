@@ -92,6 +92,13 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 			return true
 		}
 	}
+	// A private ("Just me") internal ask_user cannot be sent to a supervisor and must never fall through
+	// to an owner push as an untagged category-0 ask_user.
+	if ix.Private && ix.ToolName == "ask_user" && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
+		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": cardAskUser, "reason": "private_turn"})
+		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_private_unavailable"}, false)
+		return true
+	}
 	if !s.internalCard(ix) {
 		return false
 	}
@@ -99,16 +106,20 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cfg := s.settings(ctx)
+	unattended, turnErr := s.unattendedAssistantPermission(ctx, ix)
+	if turnErr != nil && !cfg.supervisorConversation(ix.SessionID) {
+		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src, "reason": "turn_unavailable"})
+		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_turn_unavailable"}, false)
+		return true
+	}
 	// Keep the explicit bot write-approval route; supervising read-only approvals
 	// use the same accountable internal route as every other internal source.
-	if src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
+	if src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
 		return false
 	}
-	// The owner's own side conversation is the owner talking to the Assistant: its ordinary permission is the
-	// owner's to answer. Routing it to a reviewer cannot work, because interaction_answer refuses any card of an
-	// assistant conversation that is not that conversation's designated supervisor, and it stays unanswerable
-	// until the standalone hold runs out (#17771).
-	if src == cardAgentPermission && ix.Kind == proto.IxPermission && !cfg.supervisorConversation(ix.SessionID) {
+	// Keep interactive side-chat approvals immediately answerable by the owner (#17771).
+	// Unattended Assistant runs instead use the same reviewer authority as activeInternalCard.
+	if src == cardAgentPermission && ix.Kind == proto.IxPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended {
 		if c, err := s.assistantConversation(ctx, ix.SessionID); err == nil && c.Assistant {
 			return false
 		}
@@ -145,7 +156,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	}
 	now := time.Now()
 	until := ix.ExpiresAt
-	if standalone && src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) {
+	if standalone && src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended {
 		remaining := ix.ExpiresAt.Sub(now)
 		if remaining <= 2*superviseTick {
 			p.ix.Delegating = false
@@ -170,30 +181,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	s.fleet.mu.Unlock()
 	s.show(shown)
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "Non-owner card (%s) routed to you instead of pushing to the user.\n", src)
-	fmt.Fprintf(&b, "interaction_id=%s kind=%s", ix.ID, ix.Kind)
-	if ix.MachineID != "" {
-		fmt.Fprintf(&b, " machine=%s", ix.MachineID)
-	}
-	if ix.SessionID != "" {
-		fmt.Fprintf(&b, " session_id=%s", ix.SessionID)
-	}
-	if ix.ToolName != "" {
-		fmt.Fprintf(&b, " tool=%s", ix.ToolName)
-	}
-	if ask := clip(oneLine(noticeAsk(ix)), 300); ask != "" {
-		fmt.Fprintf(&b, "\n%s", ask)
-	}
-	msg := relayMsg{
-		From:      src,
-		FromTitle: cmp.Or(ix.SessionTitle, ix.ToolName, src),
-		Tool:      src,
-		Text:      b.String(),
-		At:        now.UTC(),
-		Internal:  true,
-	}
-	msg.Card = ix.ID
+	msg := routedCardRelay(ix, src, now, false)
 	if _, err := s.queueRelayDurable(to, msg); err == nil {
 		s.drainAfter(home, to, 0)
 		s.publish(ctx)
@@ -210,6 +198,38 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	return true
 }
 
+func routedCardRelay(ix proto.Interaction, src string, now time.Time, supervisory bool) relayMsg {
+	var b strings.Builder
+	if supervisory {
+		fmt.Fprintf(&b, "Card (%s) routed to you for a decision.\n", src)
+	} else {
+		fmt.Fprintf(&b, "Non-owner card (%s) routed to you instead of pushing to the user.\n", src)
+	}
+	fmt.Fprintf(&b, "interaction_id=%s kind=%s", ix.ID, ix.Kind)
+	if ix.MachineID != "" {
+		fmt.Fprintf(&b, " machine=%s", ix.MachineID)
+	}
+	if ix.SessionID != "" {
+		fmt.Fprintf(&b, " session_id=%s", ix.SessionID)
+	}
+	if ix.ToolName != "" {
+		fmt.Fprintf(&b, " tool=%s", ix.ToolName)
+	}
+	if ask := clip(oneLine(noticeAsk(ix)), 300); ask != "" {
+		fmt.Fprintf(&b, "\n%s", ask)
+	}
+	return relayMsg{
+		From:       src,
+		FromTitle:  cmp.Or(ix.SessionTitle, ix.ToolName, src),
+		Tool:       src,
+		Text:       b.String(),
+		At:         now.UTC(),
+		Internal:   true,
+		Card:       ix.ID,
+		CardRouted: supervisory,
+	}
+}
+
 var errStandalonePermissionStale = errors.New("the main conversation no longer holds this permission")
 
 func (msg relayMsg) standalonePermission() bool {
@@ -221,9 +241,20 @@ func (s *Service) pendingStandalonePermission(to string, msg relayMsg, now time.
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[msg.Card]
-	if p == nil || p.claimed || p.route == nil || p.route.at() != to || !p.route.routedAt.Equal(msg.At) ||
-		!now.Before(p.route.standaloneUntil) || !now.Before(p.ix.ExpiresAt) {
+	if !msg.pendingCardWakeAt(p, to, now) {
 		return proto.Interaction{}, false
 	}
 	return p.ix, true
+}
+
+// pendingCardWakeAt checks the original occurrence and the current reviewer
+// while holding fleet.mu. Moving a card to another rung invalidates old wakes.
+func (msg relayMsg) pendingCardWakeAt(p *pending, to string, now time.Time) bool {
+	if p == nil || p.claimed || p.told || p.route == nil || p.route.at() != to || !now.Before(p.ix.ExpiresAt) {
+		return false
+	}
+	if msg.CardRouted {
+		return p.route.held.Equal(msg.At)
+	}
+	return p.route.routedAt.Equal(msg.At) && now.Before(p.route.standaloneUntil)
 }

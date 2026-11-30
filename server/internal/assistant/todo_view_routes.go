@@ -19,14 +19,16 @@ import (
 // The To-dos view on the wire (#10226, docs/assistant/todo-status-sop.md "The hub's view"): every row of
 // GET /api/v1/todos carries its view and the list its counts, GET /api/v1/todos/{id} answers one row the same way, and
 // GET /api/v1/todos/places the sidebar's places. Each read works the view out once, over the whole list, through the
-// adapter (todo_projection.go): a row's rank, its steps and a superseded failed start are read against the rest of the
-// list, so a row reads the same in the list and on its own. Every time in a view is absolute, so the same state gives
+// adapter (todo_projection.go). A single item's read uses the same placement and its indexed neighborhood.
+// Rank orders rows within a list. Every time in a view is absolute, so the same state gives
 // the same bytes and the list's ETag (#9590) holds while nothing changes. The manager names CapabilityTodoView and
 // CapabilityTodoPlaces in its hello; the hub adds the counts and places of several managers up.
 
 // todosList is GET /api/v1/todos's answer: the rows, each with its view, the list's counts, optional todos_v2 shared
 // blockers and board projection, and the cursor for closed rows beyond the bounded default window.
 type todosList struct {
+	assistantwire.TodoReadMetadata
+	CountRevision  string                            `json:"count_revision,omitempty"`
 	Todos          []listedTodo                      `json:"todos"`
 	Counts         assistantwire.TodoCounts          `json:"counts"`
 	SharedBlockers []assistantwire.TodoSharedBlocker `json:"shared_blockers,omitempty"`
@@ -50,25 +52,33 @@ func (s *Service) listedTodos(ctx context.Context, briefs bool) ([]listedTodo, e
 
 // listedTodosOf is listedTodos of the to-dos whose ids are in ids alone; nil is every to-do.
 func (s *Service) listedTodosOf(ctx context.Context, briefs bool, ids map[string]bool) ([]listedTodo, error) {
+	return s.collectTodoRows(ctx, briefs, ids, s.location(ctx))
+}
+
+func (s *Service) collectTodoRows(ctx context.Context, briefs bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
 	s.todos.mu.RLock()
-	n := len(s.todos.todos)
-	if ids != nil {
-		n = len(ids)
-	}
-	list := make([]listedTodo, 0, n)
-	for _, t := range s.todos.todos {
-		if ids == nil || ids[t.ID] {
+	var list []listedTodo
+	if ids == nil {
+		list = make([]listedTodo, 0, len(s.todos.todos))
+		for _, t := range s.todos.todos {
 			list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
+		}
+	} else {
+		list = make([]listedTodo, 0, len(ids))
+		for id := range ids {
+			if t := s.todos.todos[id]; t != nil {
+				list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
+			}
 		}
 	}
 	s.todos.mu.RUnlock()
 	if err := s.listDecisionReviews(ctx, list); err != nil {
 		return nil, err
 	}
-	asks := s.todoAsks(ctx) // once the todos are let go: it reads them itself
+	asks := s.todoAsksInZone(ctx, loc, ids) // once the todos are let go: it reads them itself
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
@@ -122,29 +132,57 @@ func (s *Service) listedTodosOf(ctx context.Context, briefs bool, ids map[string
 
 // viewed gives every row of list its view at now and answers the list's projection.
 func (s *Service) viewed(ctx context.Context, list []listedTodo, now time.Time) todoProjection {
-	p := s.todoProjectionOf(ctx, list, now)
-	for i := range list {
-		list[i].View = &p.views[i]
-		list[i].Wait = p.waits[i]
-	}
+	cfg, _ := s.settingsLastGood(ctx)
+	return s.viewedWithSettings(ctx, list, now, cfg)
+}
+
+func (s *Service) viewedWithSettings(ctx context.Context, list []listedTodo, now time.Time, cfg Settings) todoProjection {
+	p := s.projectTodoRows(ctx, list, now, nil, cfg, false)
+	applyTodoProjection(list, p)
 	return p
 }
 
-// todosViewed is every to-do as GET /api/v1/todos lists it, each with its view now (the views' clock,
-// todo_view_push.go), and the list's projection. What each row is filed under is held against what the apps were
-// told, and any that reads differently tells them again (todoViewsSeen, todoViewDiffers).
-func (s *Service) todosViewed(ctx context.Context, briefs bool) ([]listedTodo, todoProjection, error) {
-	gen := s.todoViewGen() // before the to-dos are read: a push from then on makes these views old
-	list, err := s.listedTodos(ctx, briefs)
-	if err != nil {
-		return nil, todoProjection{}, err
+func applyTodoProjection(list []listedTodo, p todoProjection) {
+	if p.err != nil {
+		return
 	}
-	p := s.viewed(ctx, list, s.todoViewNow())
+	for i := range list {
+		list[i].View = &p.views[i]
+		list[i].Wait = p.waits[i]
+		list[i].stateSection = p.sections[i]
+		list[i].PrimaryWait = p.primaryWaits[i]
+	}
+}
+
+func (s *Service) todosViewed(ctx context.Context, briefs bool) ([]listedTodo, todoProjection, error) {
+	snapshot, err := s.readTodoList(ctx, briefs)
+	return snapshot.rows, snapshot.projection, err
+}
+
+type todoListSnapshot struct {
+	rows       []listedTodo
+	projection todoProjection
+	settings   Settings
+}
+
+// readTodoList collects and projects every to-do with one settings snapshot. Keep those settings with the rows for
+// the board and revision. What each row is filed under is held against what the apps were told (todoViewsSeen).
+func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapshot, error) {
+	gen := s.todoViewGen() // before the to-dos are read: a push from then on makes these views old
+	cfg, _ := s.settingsLastGood(ctx)
+	list, err := s.collectTodoRows(ctx, briefs, nil, zoneOf(cfg.Timezone))
+	if err != nil {
+		return todoListSnapshot{}, err
+	}
+	p := s.viewedWithSettings(ctx, list, s.todoViewNow(), cfg)
+	if p.err != nil {
+		return todoListSnapshot{}, p.err
+	}
 	if s.todoViewsSeen(gen, p, nil) {
 		s.todoViewDiffers()
 	}
 	s.todosCounted(gen, p) // the counts view's to-dos (counts_view.go)
-	return list, p, nil
+	return todoListSnapshot{rows: list, projection: p, settings: cfg}, nil
 }
 
 // todoItem is GET /api/v1/todos/{id}'s answer: the to-do's row, and beside it the paper's rounds, results and recap
@@ -165,7 +203,15 @@ func (s *Service) viewedTodo(ctx context.Context, id string) (listedTodo, bool, 
 // viewedTodoRuns is viewedTodo with the sessions of the to-do's active runs as its view read them (todoFactsOf),
 // which its timeline reads rather than ask the computers again (todo_timeline.go).
 func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool) (listedTodo, []proto.Session, bool, error) {
-	list, p, err := s.todosViewed(ctx, false)
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return listedTodo{}, nil, false, err
+	}
+	cfg, _ := s.settingsLastGood(ctx)
+	ids, hierarchy := s.todoDetailNeighborhood(id, cfg.todosV2On())
+	if ids == nil {
+		return listedTodo{}, nil, false, nil
+	}
+	list, err := s.collectTodoRows(ctx, false, ids, zoneOf(cfg.Timezone))
 	if err != nil {
 		return listedTodo{}, nil, false, err
 	}
@@ -173,26 +219,67 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool)
 	if i == -1 {
 		return listedTodo{}, nil, false, nil
 	}
-	sessions := p.facts[i].Sessions
-	if cfg := s.settings(ctx); cfg.todosV2On() {
+	p := s.projectTodoRows(ctx, list, s.todoViewNow(), s.todoSupersededFor(list), cfg, true)
+	if p.err != nil {
+		return listedTodo{}, nil, false, p.err
+	}
+	applyTodoProjection(list, p)
+	t := list[i]
+	t.View.Rank = 0 // A detail response is a one-item list for ordering purposes.
+	if cfg.todosV2On() {
 		if extension {
-			// The requested row passed todoScoped. Its direction can also come from another row, so
-			// apply the extension's list visibility rules to the graph before resolving that field.
-			visible, _, err := s.extensionRows(ctx, list, p)
+			// Direction and parent labels use only visible hierarchy rows.
+			visible, _, err := s.extensionRows(ctx, hierarchy, p)
 			if err != nil {
 				return listedTodo{}, nil, false, err
 			}
-			if vi := slices.IndexFunc(visible, func(t listedTodo) bool { return t.ID == id }); vi != -1 {
-				s.populateTodoEffectiveDirections(visible, s.todoDirectionLabels(ctx, cfg))
-				list, i = visible, vi
-			}
+			hierarchy = visible
 		} else {
-			s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
+			populateTodoParentTitles(hierarchy)
+		}
+		s.populateTodoEffectiveDirections(hierarchy, s.todoDirectionLabels(ctx, cfg))
+		if j := slices.IndexFunc(hierarchy, func(t listedTodo) bool { return t.ID == id }); j >= 0 {
+			row := hierarchy[j]
+			t.ParentTitle = row.ParentTitle
+			t.EffectiveDirectionID, t.EffectiveDirectionName = row.EffectiveDirectionID, row.EffectiveDirectionName
 		}
 	}
-	t := list[i]
 	t.Todo = s.withBrief(t.Todo)
-	return t, sessions, true, nil
+	return t, p.facts[i].Sessions, true, nil
+}
+
+// todoDetailNeighborhood looks up the target and direct hierarchy. Sibling metadata participates only in
+// legacy umbrella direction inheritance. The siblings' execution facts and sessions are never projected.
+func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string]bool, []listedTodo) {
+	b := &s.todos
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	t := b.todos[id]
+	if t == nil {
+		return nil, nil
+	}
+	ids := map[string]bool{id: true}
+	for child := range b.childrenByTodo[id] {
+		ids[child] = true
+	}
+	if t.PartOf != "" && t.PartOf != id && b.todos[t.PartOf] != nil {
+		ids[t.PartOf] = true
+	}
+	if !directions {
+		return ids, nil
+	}
+	hierarchy := make([]listedTodo, 0, len(ids))
+	for member := range ids {
+		hierarchy = append(hierarchy, listedTodo{Todo: copyTodoLocked(b.todos[member])})
+	}
+	if !t.directionStored && t.DirectionID == "" {
+		for sibling := range b.childrenByTodo[t.PartOf] {
+			if !ids[sibling] {
+				hierarchy = append(hierarchy, listedTodo{Todo: copyTodoLocked(b.todos[sibling])})
+			}
+		}
+	}
+	return ids, hierarchy
 }
 
 func (s *Service) todoViewRoutes() {
@@ -209,7 +296,7 @@ func (s *Service) todoViewRoutes() {
 		s.todos.mu.RLock()
 		_, known := s.todos.todos[id]
 		s.todos.mu.RUnlock()
-		if !known { // before the whole list's pass, which only a known id needs
+		if !known {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
 		}

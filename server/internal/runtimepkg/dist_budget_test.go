@@ -128,9 +128,17 @@ import (
 // and cancel the turn's queued tool steps, adds 226 B (330,788 B -> 331,014 B).
 // Marking a turn the runtime ended by cancelling its own queued tool steps as recoverable, with the cancelled tool names, so
 // the manager continues it once, adds 472 B (331,014 B -> 331,486 B, #18239).
+// Recovering the DONE / PLANNER_RESPONSE step-desync variants without naming tools as not run, and never cold-starting an
+// agy acp worker for quota while a conversation runs natively or a turn is busy, add 129 B (331,407 B -> 331,536 B on main).
+// Bounded Antigravity model discovery diagnostics, cross-platform timeout classification, per-channel backoff,
+// and last-known-good catalog retention increase the budget from 331,536 B to 332,459 B.
+// Publishing validated model IDs instead of display names in Antigravity launcher announcements (#18503) adds 62 B (332,459 B -> 332,521 B).
+// Bounded cold-start waits, cancellable single-flight startup and capped Assistant idle retention add
+// 1,033 B of required runtime code on the current discovery/model-ID baseline (332,521 B -> 333,554 B).
+// Returning structured not_found / session_unreadable when Antigravity reload still fails before typing (#17176) adds 53 B (333,554 B -> 333,607 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 331_486
+	const budget = 333_607
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

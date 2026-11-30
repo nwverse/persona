@@ -46,7 +46,7 @@ func todoCarriedByParent(t Todo, parentUnclosed bool) bool {
 // todoTriageFromProjectionView maps a projection TodoSummary into todoTriage so server consumers
 // (direction_tree, leader_reports, tasks_snapshot) follow todo/projection under todos_v2=true.
 func todoTriageFromProjectionView(t listedTodo, v assistantwire.TodoSummary, look triageLookup) todoTriage {
-	last := triageLastActivity(t, look, time.Time{})
+	last := triageLastActivity(t, look, time.Time{}, true)
 	if last.IsZero() && !v.Since.IsZero() {
 		last = v.Since
 	}
@@ -149,6 +149,21 @@ func populateTodoChildSummaries(list []listedTodo, views []assistantwire.TodoSum
 	for i := range list {
 		if sum := byParent[list[i].ID]; sum != nil && sum.Total > 0 {
 			list[i].ChildSummary = sum
+		}
+	}
+}
+
+// populateTodoParentTitles resolves direct parents before pagination can remove their rows. Callers provide the
+// complete device list so the title comes from the same rows as the board and counts.
+func populateTodoParentTitles(list []listedTodo) {
+	titles := make(map[string]string, len(list))
+	for i := range list {
+		titles[list[i].ID] = list[i].Title
+	}
+	for i := range list {
+		row := &list[i]
+		if parentID := strings.TrimSpace(row.PartOf); parentID != "" && parentID != row.ID {
+			row.ParentTitle = strings.TrimSpace(titles[parentID])
 		}
 	}
 }

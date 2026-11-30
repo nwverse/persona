@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import persona.core.contracts.generated.TodoSummary
 import persona.core.contracts.generated.TodoWait
 
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"): the plans the
@@ -240,6 +241,14 @@ data class Todo(
     @SerialName("wait") val wait: TodoWait? = null,
     /** Empty for an ordinary to-do or task; "concern" for one of the owner's concerns. Unknown values stay ordinary. */
     val kind: String = "",
+    /** The parent to-do id this task is a piece of (`part_of` on the wire); null or blank when top-level. */
+    @SerialName("part_of") val partOf: String? = null,
+    /** Prerequisite piece ids this task waits for (`after` on the wire); empty when none. */
+    val after: List<String> = emptyList(),
+    /** Unmet prerequisite piece ids for a strict piece (`prerequisite_blockers` on the wire); null when absent. */
+    @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<String>? = null,
+    /** Server-computed view summary (`view` on GET /api/v1/todos); null from older hubs or without `todo_view`. */
+    val view: TodoSummary? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */

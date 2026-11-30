@@ -78,7 +78,10 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/connectors/sent/chat-rules/{id}
 -                    DELETE /api/v1/connectors/{id}/archive
 -                    DELETE /api/v1/connectors/{id}/data
+agents.control       DELETE /api/v1/entities/links/{id}
+agents.control       DELETE /api/v1/entities/resources/{id}
 -                    DELETE /api/v1/execution/channels/{name}
+-                    DELETE /api/v1/execution/pools/{id}
 -                    DELETE /api/v1/extensions/-/operations/{op}
 -                    DELETE /api/v1/extensions/{id}/-/auth/loopback/{token}
 -                    DELETE /api/v1/extensions/{id}/-/dev
@@ -117,6 +120,7 @@ push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/todos/{id}
 todos.write          DELETE /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    DELETE /api/v1/todos/{id}/blockers/{blockerId}
+todos.write          DELETE /api/v1/todos/{id}/external-run
 -                    DELETE /api/v1/todos/{id}/seen
 -                    DELETE /api/v1/todos/{id}/someday
 todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
@@ -178,6 +182,7 @@ assistant.ask        GET /api/v1/assistant/conversations/{id}/feed
 -                    GET /api/v1/assistant/conversations/{id}/model/last-good
 -                    GET /api/v1/assistant/conversations/{id}/segments
 -                    GET /api/v1/assistant/conversations/{id}/switch/{operation}
+-                    GET /api/v1/assistant/dictation
 -                    GET /api/v1/assistant/directions/offers
 -                    GET /api/v1/assistant/directions/tree
 -                    GET /api/v1/assistant/directions/{id}
@@ -259,8 +264,13 @@ decisions.raise      GET /api/v1/decisions/{id}
 -                    GET /api/v1/devices/{id}/prefs
 -                    GET /api/v1/devices/{id}/sessions
 -                    GET /api/v1/endpoints
+agents.read          GET /api/v1/entities/links
+agents.read          GET /api/v1/entities/resources
 -                    GET /api/v1/execution/catalog
 -                    GET /api/v1/execution/channels
+assistant.start_defaults GET /api/v1/execution/pools
+assistant.start_defaults GET /api/v1/execution/pools/{id}
+machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/extensions
 -                    GET /api/v1/extensions/-/audit
 -                    GET /api/v1/extensions/-/catalog/{mid}/{id}/icon
@@ -283,6 +293,7 @@ decisions.raise      GET /api/v1/decisions/{id}
 -                    GET /api/v1/extensions/{id}/-/dev/logs
 -                    GET /api/v1/extensions/{id}/-/icon
 -                    GET /api/v1/extensions/{id}/-/image/{token}
+-                    GET /api/v1/extensions/{id}/-/nav-icon
 -                    GET /api/v1/extensions/{id}/-/offload/{cid}/inventory
 -                    GET /api/v1/extensions/{id}/-/offload/{cid}/jobs/{job}
 -                    GET /api/v1/extensions/{id}/-/storage/retained
@@ -291,7 +302,9 @@ decisions.raise      GET /api/v1/decisions/{id}
 -                    GET /api/v1/health
 -                    GET /api/v1/hub/recovery
 -                    GET /api/v1/hub/update
+-                    GET /api/v1/hub/update/backup-scope
 -                    GET /api/v1/hub/update/backups
+-                    GET /api/v1/hub/update/backups/{id}/entries
 -                    GET /api/v1/hub/update/history
 -                    GET /api/v1/imessage
 -                    GET /api/v1/imessage/chats
@@ -326,6 +339,7 @@ kb.read              GET /api/v1/kb/{kind}/{id}
 -                    GET /api/v1/launchers/{name}/uses
 -                    GET /api/v1/looks
 machines.read        GET /api/v1/machines
+-                    GET /api/v1/machines/persona-session-filter
 machines.read        GET /api/v1/machines/{id}/metrics
 machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/agent-dirs/hidden
@@ -497,6 +511,8 @@ agents.read          GET /api/v1/workspaces
 -                    GET {link.StreamPath}
 -                    GET {peerPath}
 -                    PATCH /api/v1/agent-shares/{share_id}
+-                    PATCH /api/v1/assistant/extension-trust/{id}
+-                    PATCH /api/v1/assistant/memory/{name}
 inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/looks/uploads/{id}
 -                    PATCH /api/v1/machines/{mid}/files/entry
@@ -562,6 +578,7 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/directions/{id}/start
 -                    POST /api/v1/assistant/entries/{id}/wrong
 -                    POST /api/v1/assistant/external-source-bindings
+-                    POST /api/v1/assistant/external-source-policies/batch
 -                    POST /api/v1/assistant/feed/{id}/dismiss
 -                    POST /api/v1/assistant/feed/{id}/undo-dismiss
 -                    POST /api/v1/assistant/feishu/notices/action
@@ -574,6 +591,7 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/health/tell
 -                    POST /api/v1/assistant/health/water/reminder
 -                    POST /api/v1/assistant/health/workouts
+-                    POST /api/v1/assistant/machine-handoffs
 -                    POST /api/v1/assistant/main/clear
 -                    POST /api/v1/assistant/main/new
 -                    POST /api/v1/assistant/origins/backfill
@@ -634,6 +652,8 @@ decisions.raise      POST /api/v1/decisions/{id}/withdraw
 -                    POST /api/v1/error-reports
 -                    POST /api/v1/execution/channels/rollback
 -                    POST /api/v1/execution/channels/{name}/rotate-key
+agents.control       POST /api/v1/execution/pools/resolve
+-                    POST /api/v1/execution/pools/rollback
 -                    POST /api/v1/execution/validate
 -                    POST /api/v1/extensions/-/dev
 -                    POST /api/v1/extensions/-/install
@@ -836,6 +856,7 @@ todos.write          POST /api/v1/todos
 -                    POST /api/v1/todos/{id}/backend-workspace/prepare
 -                    POST /api/v1/todos/{id}/backend-workspace/start
 -                    POST /api/v1/todos/{id}/blockers
+-                    POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy
 -                    POST /api/v1/todos/{id}/decision-dismiss
 -                    POST /api/v1/todos/{id}/decision-undo-dismiss
 todos.write          POST /api/v1/todos/{id}/decisions
@@ -917,7 +938,12 @@ spaces               PUT /api/v1/assistant/tracks/{slug}/space-md
 -                    PUT /api/v1/connectors/{id}/settings
 -                    PUT /api/v1/devices/{id}/prefs
 -                    PUT /api/v1/devices/{id}/widgets
+agents.control       PUT /api/v1/entities/links/{id}
+agents.control       PUT /api/v1/entities/resources/{id}
 -                    PUT /api/v1/execution/channels/{name}
+-                    PUT /api/v1/execution/pools/slots
+-                    PUT /api/v1/execution/pools/{id}
+-                    PUT /api/v1/execution/topology
 -                    PUT /api/v1/extensions/-/upgrades
 -                    PUT /api/v1/extensions/{id}/-/auto-upgrade
 -                    PUT /api/v1/extensions/{id}/-/config
@@ -936,6 +962,7 @@ inbox.write          PUT /api/v1/inbox/{id}/parent
 kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/launchers/{name}
 -                    PUT /api/v1/looks/current
+-                    PUT /api/v1/machines/persona-session-filter
 -                    PUT /api/v1/machines/{id}/name
 -                    PUT /api/v1/machines/{mid}/agent-dirs/hidden
 -                    PUT /api/v1/machines/{mid}/agy-settings
@@ -977,6 +1004,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/settings/web-fonts
 -                    PUT /api/v1/subscriptions/{id}
 todos.write          PUT /api/v1/todos/{id}/agents/{mid}/{sid}
+todos.write          PUT /api/v1/todos/{id}/external-run
 todos.write          PUT /api/v1/todos/{id}/repositories
 todos.write          PUT /api/v1/todos/{id}/repositories/{repo_id}/links
 -                    PUT /api/v1/todos/{id}/restored

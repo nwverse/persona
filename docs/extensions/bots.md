@@ -192,8 +192,24 @@ missing a scope marks only that binding, and the others and the chat bot carry o
 ### The daily run
 
 Each enabled binding runs once a day, at `schedule_hour` local time (default 3) plus a minute of its own, or at once with
-**Sync now** (`POST /api/v1/bots/feishu/sync/bindings/{key}/run`). The first run reads the last 30 days; later runs read what
-changed since the cursors, with a few minutes of overlap. A run has a 20-minute budget; what is left is read next time.
+**Sync now** (`POST /api/v1/bots/feishu/sync/bindings/{key}/run`). The first run reads the last 30 days of chats; later runs read what
+changed since the cursors, with a few minutes of overlap. Drive and every wiki space are read in full, however old: until
+a walk with no time floor has completed once (`drive:full`, `wiki:<space_id>:full` in `lark_sync_cursors`), each run
+walks the whole tree, and only a complete walk moves the cursor and sets the mark, so a binding whose first run read only
+30 days (hubs before #18432) catches up on its next runs. Documents the dedup index already holds at their revision cost
+only the index's answer, and the per-walk cap (2000) counts documents read, not documents listed.
+
+Drive lists only the owner's own space, so **document search** (`POST /open-apis/search/v2/doc_wiki/search`, an empty
+query with filters, `search:docs:read`) finds everything the owner can read, documents shared with them included:
+the first pass searches each kind on its own (docx, doc, sheet, base, mind note, slides, file, folder, wiki) through to
+the end across runs (its progress is the `docs_search` cursor), and later passes read the newest edits until they reach
+what the last pass saw. Wiki hits resolve to their `obj_token`; folder hits are walked. Each hit records `doc_search` in
+`sources[]`, and one already in the knowledge base (through a message link, Drive or the wiki) at the same revision only
+gains that source. **Minutes** are listed too (`POST /open-apis/minutes/v1/minutes/search`,
+`minutes:minutes.search:read`): the ones the owner owns and the ones they took part in, all of them on the first pass,
+then those made since the last pass began less a day (`minutes_search` cursor, source `minute_search`). A minute that
+cannot be read (no permission on it, a transcript that cannot be exported) is kept as its link or title and the reason
+in `Note` at revision 0, tried again when it is seen next, and named in the hub's log; it is never skipped silently. A run has a 20-minute budget; what is left is read next time.
 For bindings that include chat history (`full_with_im`), a lightweight incremental chat sync also runs every 15 minutes
 (5-minute budget) after the first full run: it reads only new messages since each chat's cursor, discovers newly started
 single chats (`chat_type: "p2p_chat"`), and follows any newly linked cloud documents and meeting minutes without walking
@@ -215,48 +231,63 @@ retry once permissions recover. The scope packs and all three manual setup guide
 
 #### Sync API scope audit
 
-Checked against the official Feishu Open Platform API pages on 2026-11-25. Each row lists a sufficient read
-permission from that endpoint's alternatives, not every possible broader permission or unused response-field scope.
-The API access permission for contacts and its name-field permission are both needed. A document's own sharing,
-export restrictions and the tenant's contact visibility still apply after scopes are granted.
+Checked against the official Feishu Open Platform API pages on 2026-11-30. Each row lists the preferred fine-grained
+read-only scope requested by Persona alongside officially documented read-only equivalents (such as legacy coarse-grained
+read-only scopes) accepted by `larksyncwire.MissingScopes`. The API access permission for contacts and its name-field
+permission are both needed. A document's own sharing, export restrictions and the tenant's contact visibility still
+apply after scopes are granted.
 
-| Reader (official API reference) | Sufficient requested user scope | Tier |
-| --- | --- | --- |
-| [Drive listing](https://open.feishu.cn/document/server-docs/docs/drive-v1/folder/list) | `drive:drive:readonly` | Both |
-| [Linked file metadata](https://open.feishu.cn/document/server-docs/docs/drive-v1/file/batch_query) | `drive:drive.metadata:readonly` | Both |
-| [Readable text download](https://open.feishu.cn/document/server-docs/docs/drive-v1/download/download) | `drive:drive:readonly` or `drive:file:download` | Both |
-| [Docx metadata](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/get) | `docx:document:readonly` | Both |
-| [Docx blocks](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/list) | `docx:document:readonly` | Both |
-| [Docx raw content fallback](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/raw_content) | `docx:document:readonly` | Both |
-| [Sheet list](https://open.feishu.cn/document/server-docs/docs/sheets-v3/spreadsheet-sheet/query) | `sheets:spreadsheet:readonly` or `drive:drive:readonly` | Both |
-| [Sheet values](https://open.feishu.cn/document/server-docs/docs/sheets-v3/data-operation/reading-a-single-range) | `sheets:spreadsheet:readonly` or `drive:drive:readonly` | Both |
-| [Base tables](https://open.feishu.cn/document/server-docs/docs/bitable-v1/app-table/list) | `bitable:app:readonly` | Both |
-| [Base records](https://open.feishu.cn/document/server-docs/docs/bitable-v1/app-table-record/list) | `bitable:app:readonly` | Both |
-| [Wiki spaces](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space/list) | `wiki:wiki:readonly` or `wiki:space:retrieve` | Both |
-| [Wiki children](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/list) | `wiki:wiki:readonly` or `wiki:node:retrieve` | Both |
-| [Wiki link resolution](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/get_node) | `wiki:wiki:readonly` | Both |
-| [Minutes metadata](https://open.feishu.cn/document/server-docs/minutes-v1/minute/get) | `minutes:minutes:readonly` | Both |
-| [Minutes transcript](https://open.feishu.cn/document/minutes-v1/minute-transcript/get) | `minutes:minutes.transcript:export` | Both |
-| [Message search and p2p discovery](https://open.feishu.cn/document/server-docs/search-v2/suite-search/create) | `search:message` | Full |
-| [Chat listing](https://open.feishu.cn/document/server-docs/group/chat/list) | `im:chat:read` or `im:chat:readonly` | Full |
-| [Chat name fallback](https://open.feishu.cn/document/server-docs/group/chat/get) | `im:chat:readonly` | Full |
-| [Chat history](https://open.feishu.cn/document/server-docs/im-v1/message/list) | `im:message:readonly` | Full |
-| [Search hit message](https://open.feishu.cn/document/server-docs/im-v1/message/get) | `im:message:readonly` | Full |
-| [Lazy message attachment](https://open.feishu.cn/document/server-docs/im-v1/message/get-2) | `im:message:readonly` | Full |
-| [Sender name API access](https://open.feishu.cn/document/server-docs/contact-v3/user/get) | `contact:contact.base:readonly` | Full |
-| [Sender name field](https://open.feishu.cn/document/server-docs/contact-v3/user/get) | `contact:user.base:readonly` | Full |
+| Reader (official API reference) | Preferred requested user scope | Officially documented read-only equivalents | Tier |
+| --- | --- | --- | --- |
+| [Drive listing](https://open.feishu.cn/document/server-docs/docs/drive-v1/folder/list) | `space:document:retrieve` | `drive:drive:readonly` | Both |
+| [Linked file metadata](https://open.feishu.cn/document/server-docs/docs/drive-v1/file/batch_query) | `drive:drive.metadata:readonly` | — | Both |
+| [Readable text download](https://open.feishu.cn/document/server-docs/docs/drive-v1/download/download) | `drive:file:download` | `drive:file:readonly`, `drive:drive:readonly` | Both |
+| [Docx metadata](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/get) | `docx:document:readonly` | — | Both |
+| [Docx blocks](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/list) | `docx:document:readonly` | — | Both |
+| [Docx raw content fallback](https://open.feishu.cn/document/server-docs/docs/docs/docx-v1/document/raw_content) | `docx:document:readonly` | — | Both |
+| [Sheet list](https://open.feishu.cn/document/server-docs/docs/sheets-v3/spreadsheet-sheet/query) | `sheets:spreadsheet:readonly` | `drive:drive:readonly` (`sheets:spreadsheet:read` covers list only, not values) | Both |
+| [Sheet values](https://open.feishu.cn/document/server-docs/docs/sheets-v3/data-operation/reading-a-single-range) | `sheets:spreadsheet:readonly` | `drive:drive:readonly` | Both |
+| [Base tables](https://open.feishu.cn/document/server-docs/docs/bitable-v1/app-table/list) | `base:table:read` | `bitable:app:readonly` | Both |
+| [Base records](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/bitable-v1/app-table-record/search) | `base:record:retrieve` | `bitable:app:readonly` | Both |
+| [Wiki spaces](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space/list) | `wiki:space:retrieve` | `wiki:wiki:readonly` | Both |
+| [Wiki children](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/list) | `wiki:node:retrieve` | `wiki:wiki:readonly` | Both |
+| [Wiki link resolution](https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/get_node) | `wiki:node:read` | `wiki:wiki:readonly` | Both |
+| [Minutes metadata](https://open.feishu.cn/document/server-docs/minutes-v1/minute/get) | `minutes:minutes.basic:read` | `minutes:minutes:readonly` | Both |
+| [Minutes transcript](https://open.feishu.cn/document/minutes-v1/minute-transcript/get) | `minutes:minutes.transcript:export` | `minutes:minute:download` | Both |
+| [Document search (shared documents)](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/search-v2/doc_wiki/search) | `search:docs:read` | — | Both |
+| [Minutes search](https://open.feishu.cn/document/minutes-v1/minute/search) | `minutes:minutes.search:read` | — | Both |
+| [Message search and p2p discovery](https://open.feishu.cn/document/server-docs/search-v2/suite-search/create) | `search:message` | — | Full |
+| [Chat listing](https://open.feishu.cn/document/server-docs/group/chat/list) | `im:chat:read` | `im:chat:readonly` | Full |
+| [Chat name fallback](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get) | `im:chat:read` | `im:chat:readonly` | Full |
+| [Chat members fallback](https://open.feishu.cn/document/server-docs/group/chat-member/get) | `im:chat.members:read` | `im:chat:readonly` | Full |
+| [Chat history](https://open.feishu.cn/document/server-docs/im-v1/message/list) | `im:message:readonly` | — | Full |
+| [Search hit message](https://open.feishu.cn/document/server-docs/im-v1/message/get) | `im:message:readonly` | — | Full |
+| [Lazy message attachment](https://open.feishu.cn/document/server-docs/im-v1/message/get-2) | `im:message:readonly` | — | Full |
+| [Sender name API access](https://open.feishu.cn/document/server-docs/contact-v3/user/get) | `contact:contact.base:readonly` | — | Full |
+| [Sender name field](https://open.feishu.cn/document/server-docs/contact-v3/user/get) | `contact:user.base:readonly` | — | Full |
 
 Full also requests `im:message.group_msg:get_as_user` and `im:message.p2p_msg:get_as_user` for the
 [owner's group and direct-message history](https://open.feishu.cn/document/ukTMukTMukTM/uYTM5UjL2ETO14iNxkTN/scope-list).
 Both tiers request `offline_access` for refresh authorization; `docs:document.content:read` remains in the document
-pack for compatibility. Full retains `drive:file:download`; the document tier's existing `drive:drive:readonly`
-already covers the readable-file download endpoint. `wiki:node:retrieve` covers child listing, while
-`wiki:wiki:readonly` covers resolving a wiki link; these are different API requirements.
+pack for compatibility.
+
+Enterprise tenants often disallow legacy coarse-grained read-only scopes (`drive:drive:readonly`, `bitable:app:readonly`,
+`wiki:wiki:readonly`, `minutes:minutes:readonly`, `im:chat:readonly`) in favor of fine-grained read-only scopes. New
+registrations and scope additions (`ScopesFor`) therefore request the fine-grained scopes above, while
+`larksyncwire.MissingScopes` treats both the fine-grained scope and its officially documented legacy coarse equivalent as
+satisfied so existing bindings do not show false missing-permission warnings. When an existing binding re-authorizes,
+`larksyncwire.RequestScopesFor` preserves already-granted legacy coarse equivalents to avoid OAuth `20027` on apps that
+have not enabled the newer fine-grained names, while requesting fine-grained scopes for any missing requirement.
+
+Retained coarse scopes with no official fine-grained read-only alternative for the sync's endpoints:
+- `docx:document:readonly` (`docx/v1/documents/:id{,/blocks,/raw_content}` only list `docx:document` and `docx:document:readonly`).
+- `sheets:spreadsheet:readonly` (`sheets/v2/spreadsheets/:token/values/:range` only lists `sheets:spreadsheet{,:readonly}` and `drive:drive{,:readonly}`; `sheets:spreadsheet:read` covers only `sheets/v3/.../sheets/query`).
+- `im:message:readonly` (`im/v1/messages/:id` has no active finer read-only scope; `im:message.history:readonly` is marked historical/offline and does not cover `messages/:id`).
 
 `drive:drive:readonly` does **not** cover the batch metadata endpoint, which needs
 `drive:drive.metadata:readonly` (or the broader write scope). `contact:user.base:readonly` grants the name field,
-but querying another user's contact record also needs `contact:contact.base:readonly`. The p2p chat-name fallback
-needs `im:chat:readonly`, even though `im:chat:read` is sufficient for listing chats.
+but querying another user's contact record also needs `contact:contact.base:readonly`. `im:chat:read` covers both
+chat listing and `GET /open-apis/im/v1/chats/:chat_id`, while `im:chat.members:read` covers `GET /open-apis/im/v1/chats/:chat_id/members`.
 
 A missing permission appears as **Reauthorize to add missing permissions**, with **Authorize Again** available
 even when the grant is far from expiry. First publish/approve the app permissions, then authorize the expanded
@@ -306,8 +337,11 @@ Requests are rate-limited per binding and per API family, and a 429, `99991400`,
 asks before trying again. **A read that fails leaves its cursor where it was**: the cursors, the dedup index and what the
 knowledge base will collect are committed together after a run, so nothing is skipped and nothing half-read is kept. A failed
 run tries again 15 minutes later; from the third failure in a row it backs off 1, 6 and then 24 hours. A run that ran out of
-budget or into the rate limit goes on an hour later. An authorization lasts at most 365 days; 14, 7 and 1 day before the end
-the owner gets a reminder to authorize again, and the page shows it.
+budget or into the rate limit goes on an hour later. An authorization lasts at most 365 days from when the owner gave it;
+14, 7 and 1 day before that end the owner gets a reminder to authorize again, and the page shows it. The refresh token's
+own expiry (`refresh_expires_at`, about a week) rolls forward at every refresh, so it is not counted as the end: it only
+bounds how long the hub can stay down before the authorization is lost. Reminders are counted against the end they were
+sent for (`reminded_for`), so a new end starts them over.
 
 ### One copy of everything
 
@@ -565,7 +599,7 @@ A teammate in a group can ask the bot a question and get one answer, without eve
 | The mode is `allowlist` and the sender is not on `allowed_users` | refused, `user_not_allowed` |
 | Otherwise | the guest answers |
 
-**The guest.** The assistant runs the question as a guest conversation of its own (`bot_group`, `docs/assistant/assistant.md` "Guest conversations"), one per chat and thread, kept apart from the owner's chats. It lists only `bot_group_reply` and the connector tools the owner named in `guest_tools` (read-only connector tools, at most 8; a name that fails the guest check is dropped, never added). It gets no snapshot, no memory, no skills and none of the owner's files, and it never runs on a work machine. A follow-up in the same thread continues the same conversation; a thread nobody finished is dropped.
+**The guest.** The assistant runs the question as a guest conversation of its own (`bot_group`, `docs/assistant/assistant.md` "Guest conversations"), one per chat and thread, kept apart from the owner's chats. It lists only `bot_group_reply` and the connector tools the owner named in `guest_tools` (read-only connector tools, at most 8; a name that fails the guest check is dropped, never added). It gets no snapshot, no memory, no skills and none of the owner's files. A follow-up in the same thread continues the same conversation; a thread nobody finished is dropped.
 
 **What is posted.** One plain-text reply, anchored under the message that triggered it, in the owner's language, through `feishu.text` with the turn's id so a retry lands once. Paths and private hub links in the answer are replaced before it goes out. While the guest works, the group sees a guest chain of thought whose tool titles are sanitized the same way; the owner's own progress card is never used.
 
@@ -575,7 +609,7 @@ A teammate in a group can ask the bot a question and get one answer, without eve
 
 **What stays the owner's.** Cards, approvals, commands (`/topics`, `/ai`, `/read`, `/stop` and the rest), the private chat, pushes and the workbench are unchanged: a guest cannot reach any of them, and a teammate's tap on a card left in the group does nothing.
 
-**Known limitations.** The reply is one text message; a topic group gets it as a reply in the triggering topic, and a thread the platform does not anchor falls back to the chat. A node too old for guest conversations refuses the start, and the turn ends quietly. A work machine never hosts the guest, so a hub whose only machine is a work machine answers no guest.
+**Known limitations.** The reply is one text message; a topic group gets it as a reply in the triggering topic, and a thread the platform does not anchor falls back to the chat. A node too old for guest conversations refuses the start, and the turn ends quietly.
 
 ## Commands
 

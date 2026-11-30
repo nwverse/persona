@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -23,6 +24,7 @@ type Store struct {
 
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
+	database.UseTodoState(statestore.Machine{})
 	return &Store{DB: database, Store: externalsourcestore.New(database)}
 }
 
@@ -173,26 +175,31 @@ func writeTodoRepositoriesTx(ctx context.Context, tx pgx.Tx, set repository.Task
 }
 
 func (d *Store) CreateTodoWithRepositories(ctx context.Context, t db.TodoRow, in repository.CreateBindings) error {
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		return CreateTodoWithRepositoriesTx(ctx, tx, t, in)
+	})
+}
+
+// CreateTodoWithRepositoriesTx creates a to-do and its repository bindings in the caller's transaction.
+func CreateTodoWithRepositoriesTx(ctx context.Context, tx pgx.Tx, t db.TodoRow, in repository.CreateBindings) error {
 	if !repository.ValidRevision(in.CatalogRevision) || in.Repositories == nil {
 		return repository.Problem("invalid")
 	}
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := db.CreateTodoTx(ctx, tx, t); err != nil {
-			return err
-		}
-		catalog, err := ReadRepositoryCatalogTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if catalog.Revision != *in.CatalogRevision {
-			return repository.Problem("catalog_conflict")
-		}
-		rows, err := repository.Bind(nil, in.Repositories, catalog)
-		if err != nil {
-			return err
-		}
-		return writeTodoRepositoriesTx(ctx, tx, repository.TaskSet{TodoID: t.ID, Revision: 1, Repositories: rows})
-	})
+	if err := db.CreateTodoTx(ctx, tx, t); err != nil {
+		return err
+	}
+	catalog, err := ReadRepositoryCatalogTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if catalog.Revision != *in.CatalogRevision {
+		return repository.Problem("catalog_conflict")
+	}
+	rows, err := repository.Bind(nil, in.Repositories, catalog)
+	if err != nil {
+		return err
+	}
+	return writeTodoRepositoriesTx(ctx, tx, repository.TaskSet{TodoID: t.ID, Revision: 1, Repositories: rows})
 }
 
 func (d *Store) SetTodoRepositories(ctx context.Context, id string, in repository.SetInput) (repository.TaskSet, error) {

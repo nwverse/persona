@@ -139,9 +139,13 @@ type outboundAuditStore interface {
 	SettleSend(context.Context, string, string) error
 }
 
+type outboundAuditResultStore interface {
+	SetSentAsUserResult(context.Context, int64, string, string) error
+}
+
 // Persist the complete attempt before contacting the transport. An unavailable
 // audit store stops an automatic send, rather than silently losing its evidence.
-func (s *Service) auditedMessage(ctx context.Context, source, target, text, sendID string, a outboundApproval, send func() (bool, error)) (bool, error) {
+func (s *Service) auditedMessage(ctx context.Context, source, target, text, sendID string, a outboundApproval, send func() (bool, string, error)) (bool, error) {
 	st, ok := s.store().(outboundAuditStore)
 	if !ok {
 		return false, errOutboundAuditUnrecorded
@@ -169,16 +173,25 @@ func (s *Service) auditedMessage(ctx context.Context, source, target, text, send
 		_ = st.SettleSend(ctx, attempt, "") // no transport call happened
 		return false, fmt.Errorf("%w: %w", errOutboundAuditUnrecorded, err)
 	}
-	already, err := send()
+	already, messageRef, err := send()
 	outcome := "sent"
+	ref := ""
 	if err != nil {
 		outcome = "failed_or_unknown"
 	} else if already {
 		outcome = "already_delivered"
+	} else {
+		ref = proto.CleanMessageRef(messageRef)
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if saveErr := st.SetSentAsUserOutcome(saveCtx, id, outcome); saveErr != nil {
+	var saveErr error
+	if rs, ok := st.(outboundAuditResultStore); ok {
+		saveErr = rs.SetSentAsUserResult(saveCtx, id, outcome, ref)
+	} else {
+		saveErr = st.SetSentAsUserOutcome(saveCtx, id, outcome)
+	}
+	if saveErr != nil {
 		return false, fmt.Errorf("delivery may have occurred; audit %d is pending; inspect before retrying: %w", id, saveErr)
 	}
 	state = db.SendStateDelivered
@@ -284,7 +297,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		now := time.Now().UTC()
 		a.ID, a.Kind = "ix_"+randomHex(6), "card"
 		res, err := s.ask(ctx, proto.Interaction{ID: a.ID, MachineID: machine, SessionID: session,
-			Kind: proto.IxPermission, ToolName: "message_send", Summary: i18n.T(s.lang(ctx), "assistant-outbound.send_confirm",
+			Kind: proto.IxPermission, ToolName: "message_send", SessionTitle: "Persona",
+			OutwardWrite: true, DecisionClass: proto.DecisionOutward,
+			Summary: i18n.T(s.lang(ctx), "assistant-outbound.send_confirm",
 				i18n.Args{"channel": in.Channel, "target": in.Target, "identity": i18n.T(s.lang(ctx), "assistant-outbound."+identity), "text": in.Text}),
 			CreatedAt: now, ExpiresAt: now.Add(settingCardWait)})
 		if err != nil {

@@ -56,6 +56,10 @@ type Node struct {
 	managerInfoOnce       sync.Once
 	sourceSend            atomic.Bool
 	managerToolVisibility atomic.Bool
+	managerNetTunnel      atomic.Bool
+	managerRouteLeases    atomic.Bool
+	routeFences           routeFenceState
+	netTunnels            netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
 	// already merged, and when a merge that failed is tried again.
@@ -131,6 +135,10 @@ type Node struct {
 	exe          string // this program's file, links followed: what an update replaces ("" in tests: bin)
 	bin          string // the spelling of this program handed to the processes it starts (selfprogram.go)
 	uid          string // the computer's own id (machineuid.go); empty when it could not be read or made
+
+	personaStartedSessionsOnly atomic.Bool
+	sessionListingPending      atomic.Bool
+	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
 	Program string
 	// Edition is the edition bin was built as (nodeproto.EditionFull when nothing says), for node.info.
@@ -211,6 +219,7 @@ type Node struct {
 	idAlias             map[string]paneAlias              // fallback row id -> the session the pane turned out to run (pifamily.go)
 	layouts             map[string]layout                 // host kind -> space / slot names from its last snapshot
 	procs               map[string]*assistantProc         // headless assistant conversations (assistant.go)
+	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	titles              map[string]string                 // session id -> title given before its transcript existed (rename.go retitle)
 	spare               *assistantProc                    // warm process waiting for the next new conversation
@@ -245,6 +254,7 @@ type Node struct {
 	cdirs               *claudeDirs                       // Claude Code config directories in use (claudedirs.go)
 	cfiles              claudeFiles                       // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
 	agyParses           *lru[string, *agyParsed]          // agy transcripts as far as agyRead parsed them (agyParse, agypane.go)
+	agyReadLocks        [32]sync.Mutex                    // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
 	ttft                turnTTFTTracker
 	toolViews           toolViewTracker
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
@@ -258,6 +268,7 @@ type Node struct {
 	usageWin      usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
 	machineID     string
 	sends         sentLog           // recent client_msg_ids (sendsafe.go)
+	channelStarts channelStartBook  // receipts for plugin-channel first turns
 	echoes        echoLog           // sends tied to their transcript lines (echo.go)
 	typing        typingLocks       // one send at a time per session (sendsafe_turns.go)
 	recovery      typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
@@ -422,7 +433,13 @@ type Node struct {
 	larkCfg      proto.AssistantLark
 	larkCfgAt    time.Time
 	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
-	larkAllowed  map[string]bool
+	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
+	larkCfgGen           uint64
+	larkCfgInvalid       bool
+	larkCfgTransport     uint64
+	larkCfgTransportLive bool
+	larkCfgTransportSeen bool
+	larkAllowed          map[string]bool
 	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
 	secrets *secretStage
 	// gp is the proxy that adds the gates' credentials, made at its first use (gateproxy.go, #1317).
@@ -590,6 +607,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		n.logger.Printf("write claude config: %v", err)
 	}
 	n.ensureAgyHooks() // agyhooks.go
+	n.sessionConfigReady = make(chan struct{})
+	n.sessionListingPending.Store(true)
 	n.peer = rpc.New("n", w)
 	n.peer.ReadLimit = nodeproto.RPCReadLimit
 	// What the node sends hides the values handed to Agent starts (secretenv.go): every line, as it goes out.
@@ -628,12 +647,14 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	n.peer.Cancels = map[string]bool{"mcp.call": true, "state.load": true}
 	n.peer.OnRequest = n.handle
 	n.streams = streams.New(n.peer.Notify)
+	n.netTunnels.reset()
+	defer n.netTunnels.reset()
 	defer n.streams.CloseAll()
 	defer n.mfUps.abortAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
-		if !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) {
+		if !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) && !n.onRouteFenceEvent(event, params) {
 			n.onTerminalEvent(event, params)
 		}
 	}
@@ -819,13 +840,16 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, stateLoadTimeout)
 	defer cancel()
 	var res struct {
-		Sessions map[string]sessionState `json:"sessions"`
+		Sessions    map[string]sessionState `json:"sessions"`
+		OlderStarts []string                `json:"older_persona_starts"`
 	}
 	if err := n.peer.Call(ctx, "state.load", map[string]any{}, &res); err != nil {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
 	n.state.merge(res.Sessions)
+	n.state.rememberOlderStarts(res.OlderStarts)
+	forgetOfflineScan()
 	n.flushSegmentInputs()
 	// What a launcher switch that outlived the last connection wrote since, over what the hub had (switch_share.go).
 	n.switches().receive(n)
@@ -869,7 +893,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" {
+		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -893,6 +917,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		switch method {
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
+		}
+	}
+	if method == "assistant.send" || method == "session.send" || method == proto.MethodSessionSendUnseen || method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceSessionSendOnce {
+		if err := n.segmentSendRefusal(ctx, params); err != nil {
+			return nil, err
 		}
 	}
 	if verb, ok := strings.CutPrefix(method, methodGitBackendPrefix); ok {
@@ -988,6 +1017,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ModelAliases            proto.ModelAliases `json:"model_aliases"`
 		ExplicitModel           string             `json:"explicit_model"`
 		ModelFingerprint        string             `json:"model_fingerprint"`
+		ProcFingerprint         string             `json:"proc_fingerprint"`
 		SupervisionInstructions *string            `json:"supervision_instructions"`
 		ConfigDir               string             `json:"config_dir"`
 		Prompt                  string             `json:"prompt"`
@@ -1047,6 +1077,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		PlanThen         string                        `json:"plan_then"`     // session.start in plan mode: the mode after its plan (planthen.go)
 		SecretTicket     string                        `json:"secret_ticket"` // session.start: a hand-off's values for this new Claude Code start (secretenv.go)
 		Effort           string                        `json:"effort"`
+		Exec             *proto.ExecTurn               `json:"exec"` // assistant.send / warm: the spec the turn runs (proto.ExecTurn)
 		Speed            string                        `json:"speed"`
 		ServiceTier      string                        `json:"service_tier"`
 		Ultracode        *bool                         `json:"ultracode"`
@@ -1108,6 +1139,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 	}
+	if !routeEpochChecked(ctx) {
+		fenceSID := p.SessionID
+		if fenceSID == "" && devicewire.IsSessionStart(method) {
+			fenceSID = p.ResumeSessionID
+		}
+		if fenceSID != "" {
+			fenceSID = n.resolveSessionAlias(method, fenceSID)
+		}
+		if err := n.checkRouteEpochForCall(fenceSID, params); err != nil {
+			return nil, err
+		}
+		ctx = withRouteEpochChecked(ctx)
+	}
 	if method == "session.a2a.send" {
 		// This path is called by the manager's delivery queue. The separate
 		// method prevents older nodes from ignoring the idle-only guard.
@@ -1122,6 +1166,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		cause := n.stopCause(id)
 		if cause != proto.StopIdle && cause != proto.StopRestart {
 			return nil, refusal("a2a_session_busy", "A2A can resume a session only after an idle stop or restart", nil)
+		}
+		if route, hasRoute := parseRouteParam(params); hasRoute {
+			ctx = withSessionRoute(ctx, route)
 		}
 		params, err := json.Marshal(map[string]any{"resume_automatic": true, "resume_session_id": id,
 			"prompt": p.Text, "client_msg_id": p.ClientMsgID, "message_source": p.MessageSource, "supervision_instructions": p.SupervisionInstructions,
@@ -1285,20 +1332,35 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 	}
+	route, hasRoute := parseRouteParam(params)
+	if !hasRoute {
+		route, hasRoute = sessionRouteFrom(ctx)
+	}
+	if hasRoute {
+		ctx = withSessionRoute(ctx, route)
+		if route.Kind == proto.SessionRouteAppServer {
+			p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+		}
+	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
-	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below.
-	if h, _, _ := n.runtimes.belongs(p.SessionID); h == nil && n.externalCodex(p.SessionID) {
+	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route
+	// explicitly selects an app-server or terminal route (#12604).
+	forceAppServer := hasRoute && route.Kind == proto.SessionRouteAppServer
+	if forceAppServer || (!hasRoute && func() bool { h, _, _ := n.runtimes.belongs(p.SessionID); return h == nil }() && n.externalCodex(p.SessionID)) {
 		switch method {
 		case "session.keys", "session.screen", "session.screen.before", "terminal.watch", "session.close", "session.queue.edit", "session.queue.send_now", "session.rename", "assistant.send":
 			return nil, refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
 		case "session.modes":
 			// Model and effort, on the app-server running it (codex_effort.go), or in the Codex App window that has it
 			// (codex_desktop_effort.go); permission modes remain on the computer.
-			if c, t, driven := n.codexEffortThread(p.SessionID); driven {
+			if c, t, driven := n.codexEffortThreadCtx(ctx, p.SessionID); driven {
 				if p.PermissionMode != "" {
 					return nil, fmt.Errorf("Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改")
 				}
 				return ok(n.setCodexSettings(ctx, p.SessionID, c, t, p.Model, p.Effort))
+			}
+			if forceAppServer {
+				return nil, routeUnavailable(route)
 			}
 			if src, found := n.codexSource(p.SessionID); found && codexDesktopChat(src) {
 				return ok(n.codexDesktopModes(ctx, p.SessionID, src, p.Model, p.PermissionMode, p.Effort))
@@ -1386,6 +1448,23 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	// mode go with each message: assistant_runtime.go); the rest (pages, watch, images) is the runtime's.
 	if assistantCall[method] && n.runtimeAssistant(p.SessionID) {
 		// falls through to the assistant's branches below
+	} else if hasRoute && route.Kind == proto.SessionRouteRuntime {
+		h, targetSID, ok := n.runtimeForRoute(route)
+		if !ok {
+			return nil, routeUnavailable(route)
+		}
+		if hasSelectedSkills {
+			return nil, skillSelectionError(assistantskills.ErrReference)
+		}
+		cleanParams := cleanRuntimeRouteParams(params, targetSID)
+		if err := n.switchNowElsewhere(method, targetSID, cleanParams); err != nil {
+			return nil, err
+		}
+		if res, err, handled := n.runtimeHandle(ctx, h, method, cleanParams); handled {
+			return res, err
+		}
+	} else if hasRoute && (route.Kind == proto.SessionRouteAppServer || route.Kind == proto.SessionRouteTerminal) {
+		// Manager-leased app_server or terminal route bypasses runtime interception (#12604).
 	} else if pane, a, held := n.agyOpenCall(method, p.SessionID); held {
 		// The companion's agy-<conversation> while an agy in a terminal has it open (agypresence.go, #13603): a message
 		// or an interrupt goes to the pane running it; nothing else may drive it from the companion.
@@ -1441,13 +1520,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "ping": // the hub checking a tailcat connection is alive (its userspace TCP has no keepalive)
 		return map[string]any{}, nil
 	case "node.info":
-		n.managerInfoOnce.Do(func() {
-			var p nodeproto.NodeInfoQuery
-			if json.Unmarshal(params, &p) == nil {
-				n.sourceSend.Store(slices.Contains(p.ManagerFeatures, nodeproto.SourcePermissions))
-				n.managerToolVisibility.Store(slices.Contains(p.ManagerFeatures, nodeproto.ToolVisibility))
+		var q nodeproto.NodeInfoQuery
+		if json.Unmarshal(params, &q) == nil {
+			n.managerInfoOnce.Do(func() {
+				n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
+				n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
+				n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
+				n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
+			})
+			if q.RouteEpochPrefix != "" {
+				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
 			}
-		})
+		}
 		return n.info(ctx), nil
 	case "herdr.server.start": // the "Start" button beside "herdr is not running" (herdrstart.go)
 		return n.startHerdrServer(ctx)
@@ -1518,6 +1602,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// Botmux: list botmux's sessions (hub.json machines[].botmux); nil (a call that says nothing of it, an
 			// older hub) leaves it as it is (useBotmux).
 			Botmux *bool `json:"botmux"`
+			// PersonaStartedSessionsOnly is optional in a partial update; a full handoff without it resets to off.
+			PersonaStartedSessionsOnly *bool `json:"persona_started_sessions_only"`
+			// A live enable carries the provenance that state.load omitted while the filter was off.
+			OlderPersonaStarts []string `json:"older_persona_starts"`
 			// ClaudeStartDir: the CLAUDE_CONFIG_DIR plain `claude` starts with (hub.json machines[].claude_start_dir);
 			// nil (an older hub) leaves it as it is, "" clears it.
 			ClaudeStartDir *string `json:"claude_start_dir"`
@@ -1632,6 +1720,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
+		}
+		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
+			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly
+			if len(c.OlderPersonaStarts) > 0 {
+				n.state.rememberOlderStarts(c.OlderPersonaStarts)
+				forgetOfflineScan()
+			}
+			if before := n.personaStartedSessionsOnly.Swap(on); c.MachineID == "" && before != on {
+				n.notifySessionsSoon()
+			}
+		}
+		if c.MachineID != "" {
+			n.sessionConfigReceived()
 		}
 		return map[string]any{"claude_dirs": n.claudeConfigDirs()}, nil
 	case "usage.windows": // subscription rate-limit windows collected on this computer (usagewindows.go, #2432)
@@ -1780,12 +1881,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if handoff.UpdateHandoff != nil {
 			n.reload.SetHeadlessPaused(*handoff.UpdateHandoff)
 		}
-		n.configured()          // a hub that lists without engine.use keeps herdr (engine.go)
-		n.useBotmux(true, true) // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
-		n.sent.answering(ctx)   // the manager may take this list as its own: the next push goes whatever it is
+		n.sessionConfigReceived() // an older manager can list without sending node.configure
+		n.configured()            // a hub that lists without engine.use keeps herdr (engine.go)
+		n.useBotmux(true, true)   // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
+		n.sent.answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
+		if n.personaStartedSessionsOnly.Load() {
+			if err := n.state.loaded(ctx); err != nil {
+				return nil, err
+			}
+		}
 		list := n.sessionList(ctx, true)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		return map[string]any{"sessions": list, "update_busy": updateWouldCut(AssistantsBusy(), list, n.starts.listed(nil))}, nil
+		busy := updateWouldCut(AssistantsBusy(), list, n.starts.listed(nil))
+		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -2170,7 +2278,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		sctx = withSupervisionDelivery(sctx, p.MessageSource)
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
 		send := func() (string, error) {
-			return n.assistantSend(sctx, p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withSupervision(p.SupervisionInstructions))
+			return n.assistantSend(sctx, p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions))
 		}
 		if p.NewSessionID == "" && p.SessionID == "" && opts.ClientMsgID != "" {
 			// A new conversation's first message with its client_msg_id (one a person's own app opened, the manager's
@@ -2258,7 +2366,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.handoff": // what a new main conversation is told about the old one
 		return n.assistantHandoff(ctx, p.SessionID)
 	case "assistant.warm":
-		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withSupervision(p.SupervisionInstructions)))
+		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions)))
 	case "assistant.memory":
 		var a memoryOp
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -2321,7 +2429,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					if !syntheticSegment {
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 					}
-					_, err := n.assistantSend(withSkillOwner(msgCtx, p.SkillOwner), p.SessionID, "", p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withSupervision(p.SupervisionInstructions))
+					_, err := n.assistantSend(withSkillOwner(msgCtx, p.SkillOwner), p.SessionID, "", p.Launcher, p.Text, p.Images, "", "", (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions))
 					return err
 				}
 				callOpts := opts
@@ -2454,14 +2562,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.rewind(ctx, p.SessionID, o)
 	case "codex.answer": // the phone's answer to a Codex question or approval card (codexask.go)
 		var a struct {
-			ID         string           `json:"id"`
-			CreatedAt  time.Time        `json:"created_at"`
-			Resolution proto.Resolution `json:"resolution"`
+			ID            string           `json:"id"`
+			CreatedAt     time.Time        `json:"created_at"`
+			WaitUntilIdle bool             `json:"wait_until_idle"`
+			Resolution    proto.Resolution `json:"resolution"`
 		}
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		return ok(n.codexAnswerAt(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution))
+		return ok(n.codexAnswerAtMode(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle))
 	case "assistant.permissions.reset":
 		restart, err := n.resetAssistantPermissions(ctx, p.SessionID)
 		return map[string]any{"ok": err == nil, "restart_required": restart}, err

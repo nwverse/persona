@@ -1,5 +1,5 @@
 import { formatDate, t } from "../i18n";
-import { currentHeaders, noteItemManager } from "./manager-choice";
+import { currentHeaders, noteItemManager, stampedHeaders } from "./manager-choice";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
 import type { LineageStep, TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
@@ -82,6 +82,11 @@ export interface TodoImage {
 export interface TodoCreateOptions {
   images?: { id: string; mime: string; data: string; name?: string }[];
   operationId?: string;
+  plan?: {
+    item_type?: "personal" | "task";
+    direction_id?: string;
+    priority?: string;
+  };
 }
 
 /** What the hub last read of a PR on GitHub (pr_status.go). */
@@ -146,6 +151,7 @@ export interface TodoBoardEntry {
   folded_child_ids?: string[];
   surfaced_child_ids?: string[];
   folded_count?: number;
+  child_summary?: TodoChildSummary;
 }
 
 /** One server-computed status group in `board.status_groups` (#15774). */
@@ -185,6 +191,7 @@ export interface TodoBoardSidebarNode {
   folded_count: number;
   needs_you_count: number;
   active_count: number;
+  child_summary?: TodoChildSummary;
 }
 
 /** Global section and open totals in `board.counts` (#15774). */
@@ -231,6 +238,8 @@ export interface Todo {
   /** The to-do whose request this one is a piece of, and the pieces it waits for (docs/assistant/todos.md "Requests in
    *  pieces"); unset for a to-do that is no piece and from hubs without them. */
   part_of?: string;
+  /** Server-resolved parent title, also available when the parent is outside the list window. */
+  parent_title?: string;
   /** The direction (leader conversation) this to-do is grouped under (#14704); unset for none. */
   direction_id?: string;
   /** Server-resolved effective direction ID under todos_v2 (#16939); unset when ungrouped or on older hubs. */
@@ -511,8 +520,8 @@ export const TODO_STATUS_RANK: Record<TodoStatus, number> = {
   done: 8,
 };
 
-/** A status's tone. `attention` is a waiting to-do's that waits on its owner (lib/todo-wait-reason.ts todoLook, #11090):
- *  no status has it of its own. */
+/** A status's tone. `attention` is the accessible amber for items that need the owner (`needs_you` and owner waits
+ *  in lib/todo-wait-reason.ts todoLook, #11090). */
 export type TodoTone = "red" | "green" | "amber" | "idle" | "off" | "attention";
 
 /** The text color of a status's tone (TODO_STATUS_INFO, todoLook), as the Tasks page and the overview draw it. */
@@ -543,7 +552,7 @@ export function todoRank(todo: Todo, status: TodoStatus): number {
  *  are at hand, lib/todo-wait-reason.ts todoLook names what it waits on (#11090). */
 export const TODO_STATUS_INFO: Record<TodoStatus, { label: string; tone: TodoTone }> = {
   done: { label: stateName("done"), tone: "off" },
-  needs_you: { label: stateName("needs_you"), tone: "amber" },
+  needs_you: { label: stateName("needs_you"), tone: "attention" },
   interrupted: { label: stateName("interrupted"), tone: "red" },
   usage_limit: { label: t("lib-usage-limit.short"), tone: "amber" },
   unread: { label: stateName("unread"), tone: "green" },
@@ -631,9 +640,10 @@ export function openMergePRs(todo: Todo, now: number): PRFacts[] {
 
 function prBlockerLook(blockers: readonly string[] | undefined): { label: string; tone: TodoTone } | undefined {
   if (!blockers?.length) return undefined;
+  // Severity aligned with server/internal/assistant/todo_repo_gate.go: ci > conflict > changes.
+  if (blockers.includes("checks_failing") || blockers.includes("checks_failed")) return { label: t("todos.status_pr_checks_failed"), tone: "red" };
   if (blockers.includes("conflicts")) return { label: t("todos.status_pr_conflicts"), tone: "red" };
   if (blockers.includes("changes_requested")) return { label: t("todos.status_pr_changes_requested"), tone: "amber" };
-  if (blockers.includes("checks_failing") || blockers.includes("checks_failed")) return { label: t("todos.status_pr_checks_failed"), tone: "red" };
   if (blockers.includes("review_required")) return { label: t("todos.status_pr_in_review"), tone: "idle" };
   if (blockers.includes("checks_pending")) return { label: t("todos.status_pr_checks_pending"), tone: "idle" };
   return undefined;
@@ -641,9 +651,9 @@ function prBlockerLook(blockers: readonly string[] | undefined): { label: string
 
 function openPRFactsLook(prs: readonly PRFacts[]): { label: string; tone: TodoTone } | undefined {
   if (!prs.length) return undefined;
+  if (prs.some((f) => f.checks === "failure" || (f.checks as string) === "failing")) return { label: t("todos.status_pr_checks_failed"), tone: "red" };
   if (prs.some((f) => f.conflicts)) return { label: t("todos.status_pr_conflicts"), tone: "red" };
   if (prs.some((f) => f.review === "changes_requested")) return { label: t("todos.status_pr_changes_requested"), tone: "amber" };
-  if (prs.some((f) => f.checks === "failure" || (f.checks as string) === "failing")) return { label: t("todos.status_pr_checks_failed"), tone: "red" };
   if (prs.some((f) => f.review === "required" || (f.review as string) === "review_required")) return { label: t("todos.status_pr_in_review"), tone: "idle" };
   if (prs.some((f) => f.checks === "pending")) return { label: t("todos.status_pr_checks_pending"), tone: "idle" };
   return { label: t("todos.status_pr_waiting_merge"), tone: "idle" };
@@ -904,19 +914,24 @@ export function sortTodos(todos: Todo[], lookup?: SessionLookup): Todo[] {
   return [...todos].sort((a, b) => {
     const rA = todoRank(a, todoStatus(a, lookup));
     const rB = todoRank(b, todoStatus(b, lookup));
-    if ((rA <= 2 || rB <= 2) && rA !== rB) return rA - rB;
-    if (!a.done_at && !b.done_at) {
-      const dA = todoDueBy(a);
-      const dB = todoDueBy(b);
-      if (dA !== undefined && dB !== undefined && dA !== dB) return dA - dB;
-      if ((dA === undefined) !== (dB === undefined)) return dA === undefined ? 1 : -1;
-    }
-    if (rA !== rB) return rA - rB;
-
-    const created = byTime(b.created_at, a.created_at);
-    if (created) return created;
-    return a.id.localeCompare(b.id);
+    return compareRankedTodos(a, b, rA, rB);
   });
+}
+
+/** The Tasks page's ordering with ranks already computed for the rows. */
+export function compareRankedTodos(a: Todo, b: Todo, rA: number, rB: number): number {
+  if ((rA <= 2 || rB <= 2) && rA !== rB) return rA - rB;
+  if (!a.done_at && !b.done_at) {
+    const dA = todoDueBy(a);
+    const dB = todoDueBy(b);
+    if (dA !== undefined && dB !== undefined && dA !== dB) return dA - dB;
+    if ((dA === undefined) !== (dB === undefined)) return dA === undefined ? 1 : -1;
+  }
+  if (rA !== rB) return rA - rB;
+
+  const created = byTime(b.created_at, a.created_at);
+  if (created) return created;
+  return a.id.localeCompare(b.id);
 }
 
 /** The local midnight starting a todo's due_date ("YYYY-MM-DD"), in ms; undefined without a readable one. */
@@ -1187,6 +1202,8 @@ export interface TodoDecisionBatchItem {
   todo_id: string;
   option?: string;
   reply?: string;
+  expected_ask_id?: string;
+  expected_asked_at?: string;
 }
 
 /** Per-item result returned by POST /api/v1/todos/decisions/batch (#15698). */
@@ -1364,11 +1381,20 @@ export async function confirmTodoCreate(result: TodoCreateResponse, images: Todo
 export async function createTodo(title: string, notes?: string, due?: { due_at?: string; due_date?: string }, options?: TodoCreateOptions): Promise<Todo> {
   const withImages = Boolean(options?.images?.length);
   const headers = withImages ? { ...currentHeaders(), "X-Persona-Op-Id": options!.operationId! } : currentHeaders();
+  const plan = options?.plan;
   // a to-do made here is the current assistant's (the list shows only its own)
   const r = await api<TodoCreateResponse>("/todos", {
     method: "POST",
     headers,
-    json: { title: title.trim(), notes: notes?.trim() || undefined, ...due, ...(withImages ? { images: options!.images } : {}) },
+    json: {
+      title: title.trim(),
+      notes: notes?.trim() || undefined,
+      ...due,
+      ...(plan?.item_type ? { item_type: plan.item_type } : {}),
+      ...(plan?.direction_id ? { direction_id: plan.direction_id } : {}),
+      ...(plan?.priority ? { priority: plan.priority } : {}),
+      ...(withImages ? { images: options!.images } : {}),
+    },
   });
   return confirmTodoCreate(r, options?.images, { headers });
 }
@@ -1386,13 +1412,17 @@ export interface TodoPatch {
   project?: string;
   /** A responsible party that is not a Persona-started agent (#12712); null clears it. */
   responsible?: TodoResponsible | null;
+  /** Parent goal ID ("" clears it) and prerequisite to-do IDs ([] clears them). */
+  part_of?: string;
+  after?: string[];
   /** Explicit 2-type classification under todos_v2 (#15758, #16100). */
   item_type?: "personal" | "task";
 }
 
-export async function updateTodo(id: string, patch: TodoPatch): Promise<Todo> {
+export async function updateTodo(id: string, patch: TodoPatch, manager?: string): Promise<Todo> {
   const r = await api<{ todo: Todo }>(`/todos/${enc(id)}`, {
     method: "PATCH",
+    ...(manager && { headers: stampedHeaders(manager) }),
     json: patch,
   });
   return r.todo;
@@ -1425,8 +1455,8 @@ export async function cancelTodoBlocker(id: string, blockerId: string): Promise<
   });
 }
 
-export async function deleteTodo(id: string): Promise<void> {
-  await api(`/todos/${enc(id)}`, { method: "DELETE" });
+export async function deleteTodo(id: string, manager?: string): Promise<void> {
+  await api(`/todos/${enc(id)}`, { method: "DELETE", ...(manager && { headers: stampedHeaders(manager) }) });
   noteItemManager(`/todos/${encodeURIComponent(id)}`, undefined);
 }
 

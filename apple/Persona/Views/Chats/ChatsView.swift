@@ -1065,7 +1065,7 @@ private struct AgentsList: View {
 
     private func machine(_ ref: MachineRef) -> Machine? { lookup.machines[ref] }
 
-    private var showsHerdrNotices: Bool { query.isEmpty && model.connection.shown == .online && !herdrStopped.isEmpty }
+    private var showsHerdrNotices: Bool { query.isEmpty && model.connection.shown == .online && (!herdrStopped.isEmpty || !orcaStopped.isEmpty) }
 
     /// Beside the split (the Mac): the 「herdr 没在运行」 rows under the filter bar, not as the list's first section, which
     /// a grouped list pads above for a header (an empty band between the bar and the row; `docs/lessons/macos.md`).
@@ -1077,6 +1077,19 @@ private struct AgentsList: View {
                     .padding(.vertical, Theme.Space.s)
                 Divider().padding(.leading, Theme.Space.page)
             }
+            ForEach(orcaStopped) { machine in
+                OrcaNoticeRow(machine: machine)
+                    .padding(.horizontal, Theme.Space.page)
+                    .padding(.vertical, Theme.Space.s)
+                Divider().padding(.leading, Theme.Space.page)
+            }
+        }
+    }
+
+    private var orcaStopped: [Machine] {
+        machines.filter { machine in
+            OrcaNoticeRow.stopped(machine) && (machineFilter.isEmpty || machine.ref.path == machineFilter) &&
+                (!model.isMultiHub || HubFilter.matches(hubFilter, machine.group))
         }
     }
 
@@ -1373,6 +1386,9 @@ private struct AgentsList: View {
                 ForEach(herdrStopped) { m in
                     Section { HerdrNoticeRow(machine: m, watch: herdr) }
                 }
+                ForEach(orcaStopped) { m in
+                    Section { OrcaNoticeRow(machine: m) }
+                }
             }
             if !needsYou.isEmpty && query.isEmpty {
                 listSection {
@@ -1523,6 +1539,12 @@ private struct AgentsList: View {
             }
         }
         #if os(iOS)
+        // The one sidebar's column (#18438): what runs on down to its foot (the Needs You jump, the usage, New Chat) fades
+        // out into the column's color instead of stopping flush against it, where the jump read as laid over the rows.
+        // Here under the notice below, which floats at the list's foot over it; the fog's room at the list's end lets
+        // the last row scroll clear of it. Elsewhere the list's own margin, as before.
+        .overlay(alignment: .bottom) { if unified != nil { ListEdgeFog(edge: .bottom, color: UnifiedSidebar.columnColor) } }
+        .contentMargins(.bottom, unified != nil ? ListEdgeFog.height : nil, for: .scrollContent)
         // The changed default said once (#12514, PRINCIPLES 1), when a read row first stays, with the way to change it
         // back: floating at the list's foot, not in the list, so no row moves when it comes or goes. A section at the
         // list's top, put in while the chat was open over it, moved the rows ~570 pt on the way back.
@@ -2821,31 +2843,27 @@ private struct AgentsList: View {
     private func rank(_ s: Session) -> Int { order.rank(s) }
     private func ordered(_ list: [Session]) -> [Session] { order.ordered(list) }
 
-    private static let stateTitles: [(key: String, title: String, tint: StatusTone)] = [
-        ("needs", StateName.needsYou.text, StatusPalette.needsYou), ("unread", StateName.unread.text, StatusPalette.unread),
-        ("awaiting", StateName.awaitsReply.text, StatusPalette.awaitingReply),
-        ("working", StateName.working.text, StatusPalette.working),
-        ("background", String(localized: "Waiting in the background"), StatusPalette.backgroundWaiting),
-        ("just_finished", StateName.justFinished.text, StatusPalette.unread),
-        ("waiting", StateName.waiting.text, StatusTone(dot: Theme.loop, text: Theme.loop)),
-        ("muted", String(localized: "Muted [Chats View b66705]"), StatusPalette.idle), ("idle", StateName.seen.text, StatusPalette.idle),
-    ]
+    /// By Status's sections: the five phases (docs/protocol/agent-states.md "Five phases"), in rank order.
+    private static var stateTitles: [(key: String, title: String, tint: StatusTone)] {
+        AgentPhaseSection.allCases.map { (key: $0.key, title: $0.title, tint: $0.tone) }
+    }
 
     /// The fold ids of the sections By Status / By Machine shows now (Collapse All).
     private func sectionIDs(_ sessions: [Session]) -> [String] { order.sectionIDs(sessions, byMachine: grouping == .machine) }
 
     private func stateSectionCount(_ key: String, loaded: Int) -> Int {
-        let filters: [String: AgentFilter] = ["needs": .needsYou, "unread": .unread, "working": .working]
+        let filters: [String: AgentFilter] = ["needs": .needsYou, "working": .working]
         guard model.sessionLists.paged, let filter = filters[key] else { return loaded }
         return model.sessionLists.stateCounts?[filter] ?? 0
     }
 
-    /// A section per rank (`rank`); Seen starts folded, it is the long tail, and its header is its one fold: no
-    /// "N more idle" row inside it as well (2026-10-31: it took two taps where the other states take one). Waiting: nothing new
-    /// yet, but a /loop or background work will bring some.
+    /// A section per phase (`AgentListOrder.section`), its rows by the view's rank; Idle starts folded, it is the long
+    /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
+    /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
+    /// ones need no word, the section says it.
     @ViewBuilder private func stateSections(_ live: [Session]) -> some View {
         let order = self.order
-        let byRank = Dictionary(grouping: live, by: order.rank)
+        let byRank = Dictionary(grouping: live, by: order.section)
         let buckets = Self.stateTitles.enumerated().map { i, t in (key: t.key, title: t.title, rows: byRank[i] ?? [], tint: t.tint) }
         // Rows read during this visit and kept in place, drawn as Seen (#12514): not counted, a section counts what is still
         // in its state, and its Clear Seen lets them go, all but the one whose chat is open (it goes when it is left). With
@@ -2861,11 +2879,10 @@ private struct AgentsList: View {
             if !rows.isEmpty {
                 listSection(foldable: true) {
                     if isFolded(id) {
-                    } else if b.key == "idle" {
-                        cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: true) }
                     } else {
-                        // Muted mixes states: each row says its own. Loops and background work stay off the rows (the chat shows them).
-                        cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: b.key != "muted") }
+                        // A phase with several reasons says each row's; loops and background work stay off the rows (the chat shows them).
+                        let says = b.key == AgentPhaseSection.needsYou.key || b.key == AgentPhaseSection.working.key
+                        cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: says) }
                     }
                 } header: {
                     stateSectionHeader(key: b.key, id: id, title: b.title, count: stateSectionCount(b.key, loaded: counted),
@@ -2887,8 +2904,7 @@ private struct AgentsList: View {
                 FoldButton(title: title, folded: isFolded(id),
                            detail: String(localized: "\(count) [Chats View cb60bd]"),
                            topPadding: topPadding, bottomPadding: bottomPadding) { toggleFold(id) } label: {
-                    SectionHeader(title: title, count: count, tone: tint,
-                                  symbol: key == "background" ? Theme.Icon.backgroundWaiting : nil)
+                    SectionHeader(title: title, count: count, tone: tint, symbol: nil)
                 }
                 .accessibilityIdentifier("agents.section")
             } else {
@@ -2897,15 +2913,14 @@ private struct AgentsList: View {
                            identifier: "agents.section",
                            topPadding: topPadding, bottomPadding: bottomPadding,
                            action: { toggleFold(id) }) {
-                    SectionHeader(title: title, count: count, tone: tint,
-                                  symbol: key == "background" ? Theme.Icon.backgroundWaiting : nil)
+                    SectionHeader(title: title, count: count, tone: tint, symbol: nil)
                 } accessory: {
                     clearSeenButton(seen)
                 }
             }
         }
         .modifier(FoldAnchor(id: id, reader: feed.reader))
-        if key == "just_finished" {
+        if key == AgentPhaseSection.done.key {
             header.contextMenu {
                 if rows.contains(where: { $0.needsSeen() }) {
                     Button { model.markSeen(rows.map(\.key)) } label: {
@@ -4686,7 +4701,7 @@ nonisolated struct SlotRow: View, Equatable {
                         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                             AgentTimeText(time: time, fallback: session.updatedAt, font: Theme.Font.label)
                             sourceLabel
-                            if session.state == .needsYou && !muted && !hideState && !pendingCount { BUIPill(session.state.label, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
+                            if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount { BUIPill(AgentViewWords.needsYou, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
                             if showsReviewWord {
                                 let tone = session.stateTone(muted: muted)
                                 BUIPill(session.stateLabel(muted: muted), tone: .custom(ink: tone.text, fill: tone.tint))
@@ -4735,7 +4750,7 @@ nonisolated struct SlotRow: View, Equatable {
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             // Ultracode's mark right after the title's last word while it is on (#1307).
                             UltracodeMark.after(rowTitle, on: ultracodeMark)
-                                .font(session.state == .unread ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
+                                .font(session.agentView.isUnseen ? Theme.Font.bodyHeavy : Theme.Font.bodyStrong)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -4796,7 +4811,8 @@ nonisolated struct SlotRow: View, Equatable {
     /// Awaiting Reply spelled out (#5096), as Needs You is: a seen agent's gray dot does not say it waits on the user.
     /// Not for a muted one (it folds with the idle ones), nor where the section already says it.
     var showsReviewWord: Bool {
-        !hideState && (session.awaitsYourReply(muted: muted) || session.showsJustFinished(muted: muted))
+        !hideState && (session.awaitsYourReply(muted: muted) || session.showsJustFinished(muted: muted)
+            || session.agentView.phase == .error) // an error says which: Model error, Interrupted, Usage limit…
     }
     /// Waiting in the Background spelled out (#6045): its clock alone is a small mark. Not where the section
     /// already says it waits.
@@ -4808,8 +4824,8 @@ nonisolated struct SlotRow: View, Equatable {
 
     @MainActor private var metaText: Text {
         var parts: [Text] = []
-        if session.state == .needsYou && !muted && !hideState && !pendingCount {
-            parts.append(Text(session.state.label).fontWeight(.semibold).foregroundStyle(session.state.tone.text))
+        if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount {
+            parts.append(Text(AgentViewWords.needsYou).fontWeight(.semibold).foregroundStyle(StatusPalette.needsYou.text))
         }
         if showsReviewWord {
             parts.append(Text(session.stateLabel(muted: muted)).fontWeight(.semibold).foregroundStyle(session.stateTone(muted: muted).text))
@@ -5016,7 +5032,7 @@ nonisolated struct CompactSlotRow: View, Equatable {
             .scaledFrame(width: CompactList.mark)
             HStack(alignment: .firstTextBaseline, spacing: CompactList.gap) {
                 Text(rowTitle)
-                    .font(session.state == .unread ? CompactList.titleUnread : CompactList.title)
+                    .font(session.agentView.isUnseen ? CompactList.titleUnread : CompactList.title)
                     .lineLimit(1)
                     .layoutPriority(1)
                 // Claude Code's ultracode on (#1307): its mark right after the title, never cut.

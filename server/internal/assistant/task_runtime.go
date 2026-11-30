@@ -22,6 +22,7 @@ func (st todoStage) hasTaskRuntime() bool { return st.Phase != "" || st.WaitStat
 func (st todoStage) applyRuntime(t *Todo) {
 	t.Phase, t.WaitState, t.runtimeAt = st.Phase, st.WaitState, st.RuntimeAt
 	t.runtimeObservedWait = st.ObservedWait
+	t.mergeTrain = st.MergeTrain
 }
 
 func sameTaskWait(a, b *assistantwire.TaskWaitState) bool {
@@ -276,9 +277,6 @@ func (st *todoStage) refreshRuntimeDelivery(at time.Time, mode assistantwire.Com
 	if prev := st.Delivery; prev == nil || prev.State != d.State || prev.Gate != d.Gate || prev.Unblock != d.Unblock {
 		st.Delivery = &d
 	}
-	if stage := deliveryStage(d.State); stageIndex(stage) > stageIndex(st.Stage) {
-		st.Stage = stage
-	}
 }
 
 func prNeedsWork(p TodoPRStatus) bool {
@@ -287,8 +285,12 @@ func prNeedsWork(p TodoPRStatus) bool {
 
 // Structured waits for other people, dates and dependencies live independently
 // of delivery. Only evidence about the exact observed dependency can clear it.
-func (st *todoStage) refreshRuntimeFromProviders(at time.Time, checksReason string, mode assistantwire.CompletionMode) {
-	st.refreshRuntimeDelivery(at, mode)
+func (st *todoStage) refreshRuntimeFromProviders(at time.Time, checksReason string, mode assistantwire.CompletionMode, deliveryPending bool) {
+	if !deliveryPending {
+		st.refreshRuntimeDelivery(at, mode)
+	} else if st.Delivery == nil || st.Delivery.State != deliveryPR {
+		st.Delivery = &TodoDelivery{State: deliveryPR, At: at.UTC()}
+	}
 	if !st.Phase.Valid() || at.Before(st.RuntimeAt) {
 		return
 	}
@@ -392,10 +394,20 @@ func (s *Service) updateTaskRuntime(ctx context.Context, id string, update func(
 }
 
 func (s *Service) keepTodoStageLocked(ctx context.Context, id string, st todoStage) error {
+	return s.keepTodoStageWithClaimLocked(ctx, id, st, nil)
+}
+
+func (s *Service) keepTodoStageWithClaimLocked(ctx context.Context, id string, st todoStage, claim *prStatusClaim) error {
 	next := maps.Clone(s.reports.stages)
 	next[id] = st
 	if store := s.store(); store != nil {
-		if err := store.PutSetting(ctx, reportStagesKey, next); err != nil {
+		var err error
+		if claim == nil {
+			err = store.PutSetting(ctx, reportStagesKey, next)
+		} else {
+			err = putPRStatusClaim(ctx, store, *claim, next)
+		}
+		if err != nil {
 			return fmt.Errorf("save task stage: %w", err)
 		}
 	}
@@ -407,8 +419,10 @@ func (s *Service) publishRuntimeStage(id string, st todoStage) {
 	s.todos.mu.Lock()
 	defer s.todos.mu.Unlock()
 	if t := s.todos.todos[id]; t != nil {
+		s.todos.indexTodoLocked(t, false)
 		st.applyRuntime(t)
 		t.Stage, t.StageKind, t.Delivery = st.Stage, st.Kind, st.Delivery
 		t.PRURL, t.PRs, t.PRStatus, t.OtherPRs = st.PR, st.PRs, st.PRStatus, st.otherPRFacts()
+		s.todos.indexTodoLocked(t, true)
 	}
 }

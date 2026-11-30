@@ -11,12 +11,12 @@ import { OwnerMark } from "./OwnerMark";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
 import { safeLink } from "../../lib/extension-auth";
-import { ownedSub, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
+import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
 import {
-  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
+  canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorStartPollMode, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
   deleteConnectorData, deletedLine, feedsFooter, fieldInput, githubAuth, githubInboxFooter, githubMachineLine, githubMachineWarns, githubOptions, larkcliOptions,
-  githubScopeAdvice, isEnabled, isPolledStep, isSignedIn, isStarting, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
+  githubScopeAdvice, isCalmConnectorNotice, isEnabled, isPolledStep, isSignedIn, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
   signInFooter, signsInHere, stepView, storesData, switchFooter, switchLabel, undescribed,
   type ConnectorPrompt, type ConnectorTone, type GitHubAuth, type GitHubInboxOptions, type LarkCLIInboxOptions, type HubConnector, type IMessageStatus,
 } from "../../lib/connectors";
@@ -38,6 +38,52 @@ import { ConnectorExternalSourceSettings } from "../../features/external-sources
 
 const DOT: Record<ConnectorTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red", idle: "bg-line-strong" };
 const fieldClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+
+/** Optional host context from an owning extension view, used as fallback when an older hub omits `config_source` / `auth_mode`. */
+export interface ConnectorPresentationContext {
+  authManagedByHost?: boolean;
+  hostHasAuth?: boolean;
+  hostExtensionSource?: string;
+  hostReadOnly?: boolean;
+}
+
+function normalizePresentationContext(ctx?: boolean | ConnectorPresentationContext): ConnectorPresentationContext {
+  if (typeof ctx === "boolean") return { authManagedByHost: ctx };
+  return ctx ?? {};
+}
+
+/** Whether `c` has an account/sign-in authentication model (versus running accountless). */
+export function connectorHasAccountAuth(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): boolean {
+  const host = normalizePresentationContext(ctx);
+  if (c.account?.trim()) return true;
+  if (signsInHere(c)) return true;
+  if (host.authManagedByHost || host.hostHasAuth) return true;
+  if (c.status === "not_signed_in") return true;
+  if (c.auth_mode === "account") return true;
+  if (c.auth_mode === "none") return false;
+  return false;
+}
+
+/** Row label for `c.via`: "Signed in via" in an account/sign-in context, else a neutral connection label. */
+export function connectorViaLabel(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): string {
+  return connectorHasAccountAuth(c, ctx)
+    ? t("settings-hubconnector.signed_in_via")
+    : t("settings-hubconnector.connection_via");
+}
+
+/** Whether to show the hub-side `manager.json` sign-in hint (`settings-hubconnector.hub_side_note`). */
+export function showConnectorHubSideNote(c: HubConnector, ctx?: boolean | ConnectorPresentationContext): boolean {
+  const host = normalizePresentationContext(ctx);
+  if (host.authManagedByHost || c.id === "imessage" || signsInHere(c) || undescribed(c)) {
+    return false;
+  }
+  if (c.config_source) {
+    if (c.config_source !== "hub_config") return false;
+  } else if ((host.hostExtensionSource === "installed" || host.hostExtensionSource === "builtin") && !host.hostReadOnly) {
+    return false;
+  }
+  return connectorHasAccountAuth(c, host);
+}
 
 function Mark({ id, size }: { id: string; size: number }) {
   const brand = connectorBrand(id);
@@ -63,8 +109,9 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside, manager }: { onOp
   const [all, setAll] = useState<HubConnector[] | null>(null);
   const [error, setError] = useState("");
   const lark = useLarkOn();
-  const chosen = useChosenManager();
-  const picked = manager ?? chosen;
+  const currentManager = useShownManager();
+  const picked = manager ?? currentManager;
+  const routeOwner = manager === currentManager ? undefined : manager;
   useEffect(() => {
     listConnectors()
       .then((l) => {
@@ -107,7 +154,7 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside, manager }: { onOp
         );
         const name = <span className={cx("min-w-0 truncate text-[13px] text-ink", openBeside !== undefined ? "block" : "flex-1")}>{c.name}</span>;
         return (
-          <button key={`${c.manager ?? ""}:${c.id}`} type="button" data-connector-row={c.id} data-manager={c.manager ?? ""} aria-current={current || undefined} onClick={() => onOpen(ownedSub(c.id, c.manager))}
+          <button key={`${c.manager ?? ""}:${c.id}`} type="button" data-connector-row={c.id} data-manager={c.manager ?? ""} aria-current={current || undefined} onClick={() => onOpen(routeOwner ? `${c.id}@${routeOwner}` : c.id)}
             className={cx("flex w-full items-center gap-3 px-4 py-2.5 text-left whitespace-nowrap transition-colors", current ? "bg-accent-tint" : "hover:bg-hover")}>
             <Mark id={c.id} size={32} />
             {openBeside !== undefined ? (
@@ -183,23 +230,26 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
     };
   }, [id, client, load]);
 
-  // Switched on, its program takes a moment to start and say it signs in: asked again every second (15 s at most),
-  // a tick skipped while the last read hasn't answered.
-  const starting = isStarting(c);
+  // Switched on, its program takes a moment to start (1 s while undescribed, 3 s while reporting starting),
+  // skipping a tick while the last read hasn't answered.
+  const pollMode = connectorStartPollMode(c);
   useEffect(() => {
-    if (!starting) return;
+    if (!pollMode) return;
+    const every = pollMode === "undescribed" ? 1000 : 3000;
+    const maxTicks = pollMode === "undescribed" ? 15 : 60;
     let n = 0;
     const timer = setInterval(() => {
-      if (++n > 15) clearInterval(timer);
+      if (document.visibilityState === "hidden") return;
+      if (++n > maxTicks) clearInterval(timer);
       else if (!reads.current?.pending) void load(true);
-    }, 1000);
+    }, every);
     return () => clearInterval(timer);
-  }, [starting, load]);
+  }, [pollMode, load]);
 
   const reload = () => load(true);
   const title = c?.name ?? (id === "github" ? "GitHub" : id);
-  const rateLimited = c?.status === "rate_limited";
-  const err = c?.error || failure;
+  const calmNotice = isCalmConnectorNotice(c);
+  const startingState = c?.status === "starting";
 
   return (
     <div>
@@ -222,23 +272,24 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
           </div>
           {loading && <Spinner />}
         </div>
-        {c?.via && <InfoRow k={t("settings-hubconnector.signed_in_via")} v={c.via} />}
+        {c?.via && <InfoRow k={connectorViaLabel(c)} v={c.via} />}
         {c?.last_sync && <InfoRow k={t("settings-hubconnector.last_sync")} v={ago(c.last_sync)} />}
-        {err && <p className={cx("border-t border-line px-4 py-2.5 text-[12px] break-words select-text", rateLimited ? "text-ink-2" : "text-red")}>{err}</p>}
+        {c?.error && <p role={calmNotice ? "status" : "alert"} className={cx("border-t border-line px-4 py-2.5 text-label break-words select-text", calmNotice ? "text-ink-2" : "text-red")}>{c.error}</p>}
+        {failure && <p role="alert" className="border-t border-line px-4 py-2.5 text-label break-words select-text text-red">{failure}</p>}
       </section>
       {onChannel && <ChannelLink id={id} manager={manager} onOpen={onChannel} />}
       {/* source subscriptions (#2041) are the default manager's */}
       {c && !manager && <SubscriptionsEntry pick={(l) => l.connector === id} scope={{ c: id }} />}
       {c && <ConnectorExternalSourceSettings ids={[id]} manager={manager} />}
-      {c && id !== "imessage" && !signsInHere(c) && !undescribed(c) && (
+      {c && showConnectorHubSideNote(c) && (
         <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.hub_side_note")}</p>
       )}
       {c && id === "imessage" && <IMessageSections client={client} />}
 
-      {c && id === "github" && signsInHere(c) && <GitHubSections c={c} client={client} reload={reload} />}
-      {c && id !== "github" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} client={client} reload={reload} />}
+      {c && id === "github" && !startingState && signsInHere(c) && <GitHubSections c={c} client={client} reload={reload} />}
+      {c && id !== "github" && id !== "imessage" && (signsInHere(c) || undescribed(c)) && <SignInSections c={c} client={client} reload={reload} />}
 
-      {c && c.status !== "ok" && !!c.guide?.length && (
+      {c && c.status !== "ok" && !startingState && !!c.guide?.length && (
         <Group title={t("settings-hubconnector.fix_title")}>
           {c.guide.map((step, i) => (
             <div key={i} className="flex items-baseline gap-3 px-4 py-2.5">
@@ -462,21 +513,43 @@ export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote 
   hideDelete?: boolean;
   hideReadOnlyNote?: boolean;
 } = {}) {
+  const settings = useIMessageSettings(client);
+  return <IMessageGroups {...settings} hideDelete={hideDelete} hideReadOnlyNote={hideReadOnlyNote} />;
+}
+
+/** Both Settings hosts use the same status, deletion precondition, and Messages-specific operations. */
+export function useIMessageSettings(client?: ScopedAssistantClient, enabled = true, onChanged?: () => void) {
   const [st, setSt] = useState<IMessageStatus | null>(null);
   const [busy, setBusy] = useState<"" | "ai" | "delete">("");
   const [confirm, setConfirm] = useState(false);
   const [deleted, setDeleted] = useState("");
   const [error, setError] = useState("");
+  const reads = useRef(0);
+  const load = useCallback((fresh = false) => {
+    if (!enabled) return;
+    const read = ++reads.current;
+    void imessageStatus(client, fresh).then(
+      (next) => { if (read === reads.current) setSt(next); },
+      () => { if (read === reads.current) setSt(null); },
+    );
+  }, [client, enabled]);
   useEffect(() => {
-    imessageStatus(client).then(setSt, () => setSt(null));
-  }, [client]);
+    load();
+    return () => { reads.current++; };
+  }, [load]);
+
+  const ai = enabled ? st?.ai : undefined;
+  const canDelete = ai === false && !busy;
 
   const setAI = async (on: boolean) => {
+    if (ai === undefined || busy) return;
+    reads.current++;
     setBusy("ai");
     try {
       setSt(await setIMessageAI(on, client));
       setDeleted("");
       setError("");
+      onChanged?.();
     } catch (e) {
       setError(t("settings-hubconnector.imessage_ai_failed", { error: errorText(e) }));
     } finally {
@@ -484,11 +557,13 @@ export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote 
     }
   };
   const remove = async () => {
+    if (!canDelete) return;
     setBusy("delete");
     try {
       setDeleted(deletedLine(await deleteIMessageData(client)));
       setError("");
       setConfirm(false);
+      onChanged?.();
     } catch (e) {
       setError(t("settings-hubconnector.imessage_delete_failed", { error: errorText(e) }));
       setConfirm(false);
@@ -497,21 +572,12 @@ export function IMessageSections({ client, hideDelete = false, hideReadOnlyNote 
     }
   };
 
-  return (
-    <IMessageGroups
-      ai={st?.ai}
-      busy={busy}
-      deleted={deleted}
-      error={error}
-      confirm={confirm}
-      hideDelete={hideDelete}
-      hideReadOnlyNote={hideReadOnlyNote}
-      onAI={(on) => void setAI(on)}
-      onDelete={() => setConfirm(true)}
-      onCancel={() => setConfirm(false)}
-      onConfirm={() => void remove()}
-    />
-  );
+  return { ai, busy, deleted, error, confirm, canDelete, load,
+    onAI: (on: boolean) => void setAI(on),
+    onDelete: () => { if (canDelete) setConfirm(true); },
+    onCancel: () => { if (busy !== "delete") setConfirm(false); },
+    onConfirm: () => void remove(),
+  };
 }
 
 /** The groups as drawn, apart from loading them (for the tests). */
@@ -549,6 +615,7 @@ export function IMessageGroups({ ai, busy, deleted, error, confirm, hideDelete =
               >
                 {t("settings-hubconnector.imessage_delete")}
               </button>
+              {ai && <p className="mt-1 text-submeta text-ink-3">{t("settings-hubconnector.imessage_delete_blocked")}</p>}
             </div>
           )}
           {deleted && <p className="px-4 py-2.5 text-[12px] text-ink-2">{deleted}</p>}
@@ -578,14 +645,19 @@ export function IMessageGroups({ ai, busy, deleted, error, confirm, hideDelete =
 /** A connector the user signs in to here (Telegram, an extension's): switch, sign-in, feeds, sign-out and delete. */
 function SignInSections({ c, reload, client }: { c: HubConnector; reload: () => Promise<void>; client: ScopedAssistantClient }) {
   const a = useActions(c.id, reload, client);
+  const startingState = c.status === "starting";
   return (
     <>
       <SwitchGroup c={c} a={a} />
-      {isEnabled(c) && !isSignedIn(c) && (signsInHere(c) ? (
+      {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+        !c.error && (
+          <Group><p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
+        )
+      ) : signsInHere(c) ? (
         <SignInSteps c={c} reload={reload} footer={signInFooter(c)} client={client} />
       ) : (
         // Just switched on: its program has not started yet (the page asks again every second).
-        <Group><p className="px-4 py-3 text-[12.5px] text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
+        <Group><p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
       ))}
       <FeedsGroup c={c} a={a} />
       <DataGroup c={c} a={a} logout />

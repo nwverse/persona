@@ -308,10 +308,25 @@ private fun ChatPage(
     var clearingPane by clearingPaneState
     val timelineFollow = flags.timelineFollow
     val submittedContextState = flags.submittedContexts
+    val sendFlight = rememberChatSendFlightController(key)
+    val onUserSendStarted = remember(sendFlight) {
+        { id: String, draft: ChatComposerDraft, contexts: List<ChatLinkContext>, wireText: String ->
+            sendFlight.beginSend(
+                clientMessageId = id,
+                displayText = draft.text,
+                wireText = wireText,
+                hasAttachments = draft.attachments.isNotEmpty(),
+                hasLinkContexts = contexts.isNotEmpty(),
+            )
+            Unit
+        }
+    }
+    val onUserSendCancelled = remember(sendFlight) { { id: String -> sendFlight.cancelSend(id) } }
     val interactionController = rememberChatInteractionController(key, sender, interactions, sessions, composer,
         composerService, scope, res, feedback, haptics, pageRequests, pageTrays, rememberUpdatedState(canSend),
         rememberUpdatedState(readOnly), statusSheetState,
-        deliveryActions, clearingPaneState, pageCloseout.drawnSwitch, switchSession, tasks, timelineFollow, submittedContextState)
+        deliveryActions, clearingPaneState, pageCloseout.drawnSwitch, switchSession, tasks, timelineFollow, submittedContextState,
+        onUserSendStarted = onUserSendStarted, onUserSendCancelled = onUserSendCancelled)
     var notice by interactionController.notice
     val takeoverClient = remember(chrome.takeoverActions, chrome.hubScope) {
         chrome.takeoverActions?.let { CodexTakeoverClient.of(it, chrome.hubScope) }
@@ -540,11 +555,12 @@ private fun ChatPage(
         if (!chatList.followsEnd) scope.launch { chatList.scrollToRecord(line.contentKey) }
     } }, modifier) } }
     /** Whether the message was taken (false: nothing went, the box or another send stands); [onFailed] if it then fails. */
+    val persistModelPick = session != null && persona.core.domain.models.PersonaModelPanel.MODEL_PICK in persona.core.designsystem.LocalHubFeatures.current
     fun send(command: String? = null, onFailed: () -> Unit = {}): Boolean = interactionController.send(command,
         draft = composer.draft, contexts = linkContexts, hasContent = composer.hasContent, ready = composer.ready,
         wireText = command ?: linkMessage(composer.message(), linkContexts, context.resources), paneId = session?.paneId,
-        conversationLauncher = conversationLauncher, conversationModel = conversationModel, glassAgent = glass && agentChat,
-        onFailed = onFailed, onCleared = { refs -> linkContexts = linkContexts.filterNot { ref -> refs.any { it.id == ref.id } } })
+        conversationLauncher = conversationLauncher.takeUnless { persistModelPick }, conversationModel = conversationModel.takeUnless { persistModelPick },
+        glassAgent = glass && agentChat, onFailed = onFailed, onCleared = { refs -> linkContexts = linkContexts.filterNot { ref -> refs.any { it.id == ref.id } } })
     // Chat content (group A): the message menu, quote and context actions.
     // A swipe to the left quotes (iOS #1058) wherever the long-press menu's "Quote" is offered.
     val quoteTarget: (MessageTarget) -> Unit = { target ->
@@ -637,7 +653,7 @@ private fun ChatPage(
             } },
             onDismiss = { backgroundOpen = false })
     }
-    val modelActions = rememberChatPageModelActions(chrome, session, switchSession != null, glass, readOnly, canSend, turnFix,
+    val modelActions = rememberChatPageModelActions(chrome, session, switchSession != null, glass, renderStyle == ChatRenderStyle.Assistant, readOnly, canSend, turnFix,
         flags, interactionController.notice, res, scope, sessions)
     val fixModel = modelActions.fixModel
     val turnModelActions = modelActions.turnModelActions
@@ -692,8 +708,9 @@ private fun ChatPage(
         LocalContentColor provides PersonaTheme.palette.ink, LocalChatPorts provides chatPorts,
         persona.core.designsystem.LocalAssistantCards provides cardsHost, LocalChatSubagents provides subagentLinks, LocalSubagentFolds provides subagentFolds, LocalChatWorkflows provides workflowCards,
         LocalChatTaskIndex provides projection.tasks, LocalChatJumpToCall provides callJumps::jump, LocalToolNames provides toolNames,
-        LocalReplyUsage provides replyUsage, LocalChatChildren provides childCards,
+        LocalReplyUsage provides replyUsage, LocalLiveAnswerId provides liveAnswerId, LocalChatChildren provides childCards,
         LocalStarredChatContext provides starredChat,
+        LocalChatSendFlight provides sendFlight,
         LocalSubagentHarness provides session?.let { subagentHarness(it, res) }) {
         // Under the files pane or the terminal's cover: hidden from screen readers too.
         val isListScrolling = remember(list) { { list.isScrollInProgress } }
@@ -879,9 +896,10 @@ private fun ChatPage(
                             return@footer
                         }
                         ChatFooterColumn(trayFooterBudget, Modifier.onSizeChanged { footerHeight = it.height }) {
-                            if (renderStyle == ChatRenderStyle.Assistant && (status.submitting ||
-                                    (status.processing && keptMessages.none { it.hasDeliveryReason }) ||
-                                    (status.unconfirmed && sendReceipts.isNotEmpty()))) StatusLine(status)
+                            if (renderStyle == ChatRenderStyle.Assistant) {
+                                assistantChatFooterStatus(status, messages, composerDeliveries, sendReceipts, keptMessages, glass)
+                                    ?.let { StatusLine(it) }
+                            }
                             if (renderStyle != ChatRenderStyle.Assistant) ChatSessionStatusLine(status, session, snapshot.turnDurationSeconds, projection.turns.lastOrNull()?.toolCount ?: 0,
                                 onDetails = { statusSheet = true }, terminal = terminal, draftSaveError = statusBindings.draftSaveError,
                                 activityInHeader = activityInHeader)
@@ -1096,12 +1114,11 @@ private fun ChatPage(
                                     // Brief and Board share one wrapping row for the launcher and mode chips; Glass's pill does its work (#5055).
                                     hintChips = if (!glass && renderStyle == ChatRenderStyle.Assistant && chrome.assistantManagement != null &&
                                         !readOnly && (canSend || turnFix == TurnErrorFix.ModelRoute)) ({
-                                        ConversationLauncherChip(chrome.assistantManagement, key.machineId, key.sessionId, session?.launcher,
-                                            conversationLauncher, conversationModel, openRequested = openModes || openModelRoutePicker,
-                                            onOpenHandled = { openModes = false; openModelRoutePicker = false }) { launcher, model ->
-                                            conversationLauncher = launcher
-                                            conversationModel = model
-                                        }
+                                        ChatAssistantLauncherChip(chrome.assistantManagement, chrome.execution, session, key.machineId, key.sessionId,
+                                            conversationLauncher, conversationModel, connection == null || connection == ConnectionState.Online,
+                                            openModes || openModelRoutePicker, { openModes = false; openModelRoutePicker = false },
+                                            clearModelPick, { clearModelPick = false }, { modeOverlay = it }, { notice = it },
+                                            { scope.launch { try { sessions.refresh() } catch (e: CancellationException) { throw e } catch (_: Exception) { } } }) { l, m -> conversationLauncher = l; conversationModel = m }
                                     }) else null,
                                     // The model pill (#5055, the web's ModelPill): Glass's, in an Agent's chat and a Persona chat.
                                     modelPill = if (!glass || switchSession == null) null else ({ width ->
@@ -1129,6 +1146,7 @@ private fun ChatPage(
                                             onOpenHandled = { openModes = false; openModelRoutePicker = false },
                                             clearRequested = clearModelPick, onClearHandled = { clearModelPick = false },
                                             leaderConversations = chrome.leaderConversations,
+                                            execution = chrome.execution,
                                             onSwitched = {
                                                 scope.launch {
                                                     try { sessions.refresh() }
@@ -1183,6 +1201,7 @@ private fun ChatPage(
                         messageMenu = messageMenu, turnLauncher = session?.launcher,
                         hasPendingCards = requests.isNotEmpty())
                 }
+                ChatSendFlightOverlay(sendFlight)
             }
             ChatPageOverlays(pushedDetail, taskHost, search, searchableItems, projection.turns.size, snapshot.hasOlder,
                 repository, key, snapshot.history, terminalHelpState, activitySheetState, session, readOnly, canSend,

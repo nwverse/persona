@@ -64,6 +64,7 @@ type (
 	Grouper             = connectorwire.Grouper
 	EventWriter         = connectorwire.EventWriter
 	Inbox               = connectorwire.Inbox
+	RefInbox            = connectorwire.RefInbox
 	InboxSettler        = connectorwire.InboxSettler
 	Catalog             = connectorwire.Catalog
 	CatalogSource       = connectorwire.CatalogSource
@@ -80,6 +81,7 @@ type (
 
 const (
 	StateOK                              = connectorwire.StateOK
+	StateStarting                        = connectorwire.StateStarting
 	StateNotConfigured                   = connectorwire.StateNotConfigured
 	StateNotSignedIn                     = connectorwire.StateNotSignedIn
 	StateNoPermission                    = connectorwire.StateNoPermission

@@ -77,7 +77,7 @@ nonisolated enum IntentText {
 /// Shortcut wording. The provider spells the same sentences out as `AppShortcutPhrase` interpolations (the system
 /// needs the `\(.applicationName)` token there); these templates keep the readable version testable.
 nonisolated enum IntentPhrases {
-    static let askClaude = "用 %@ 问 Claude" // i18n-ignore
+    static let askClaude = "用 %@ 问 Agent" // i18n-ignore
     static let status = "%@ 状态" // i18n-ignore
     static let approve = "用 %@ 批准第一个" // i18n-ignore
     static let addTodo = "用 %@ 新建待办" // i18n-ignore
@@ -260,7 +260,7 @@ nonisolated enum IntentPicker {
     /// left out, by the same rule as the waiting cards (`TabBadges.place`).
     static func working(_ sessions: [Session], mutes: [String: Pins]) -> Int {
         sessions.filter { s in
-            s.state == .working && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
+            s.agentView.phase == .working && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
         }.count
     }
 
