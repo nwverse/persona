@@ -70,6 +70,19 @@ test('hubUserMessage prefers localized hub explanations and attaches HTTP status
     transport.hubUserMessage(503,JSON.stringify({code:'node_unreachable',error:'offline',user_message:msg}),''),
     `${msg} (HTTP 503)`,
   );
+  const reconnectingBody=JSON.stringify({
+    code:'node_reconnecting',
+    delivered:'none',
+    retryable:true,
+    machine_name:'Studio',
+    error:'The connection to this computer just dropped and is reconnecting.',
+    user_message:'The connection to Studio just dropped and is reconnecting, so this request wasn’t sent. Wait a few seconds and try again.',
+  });
+  assert.equal(
+    transport.hubUserMessage(503,reconnectingBody,'84907326'),
+    'The connection to Studio just dropped and is reconnecting, so this request wasn’t sent. Wait a few seconds and try again. (HTTP 503, 84907326)',
+  );
+  assert.equal(transport.writeResultUnknown(503,reconnectingBody),false);
   assert.equal(
     transport.hubUserMessage(409,JSON.stringify({code:'modes_not_running',error:'not running',user_message:'Studio 上这个 Agent 已退出，请先恢复后再切换。'}),'req-9'),
     'Studio 上这个 Agent 已退出，请先恢复后再切换。',
