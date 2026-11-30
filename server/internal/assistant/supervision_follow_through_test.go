@@ -18,7 +18,8 @@ func TestReviewAdvisesOnUntrackedNextSteps(t *testing.T) {
 		name, reply, field, text, disposition, want, absent string
 	}{
 		{name: "note", field: "note", text: "Next step: " + shadow, want: shadow},
-		{name: "reason", field: "reason", text: "建议下一步：" + batches, want: batches}, // i18n-ignore: captured report wording
+		{name: "inline agent recommendation", reply: "**结论有条件通过。** 建议先跑只读影子。", want: "先跑只读影子"}, // i18n-ignore: captured report form
+		{name: "reason", field: "reason", text: "建议下一步：" + batches, want: batches},             // i18n-ignore: captured report wording
 		{name: "agent final with unrelated follow-up", reply: "## Suggested next steps\n- " + shadow + "\n- " + batches, disposition: "link", want: batches, absent: shadow},
 		{name: "closed follow-up", field: "note", text: "Next step: " + shadow, disposition: "closed", want: shadow},
 		{name: "explicit decline", reply: "Next step: " + shadow, field: "note", text: "No follow-up: " + shadow, absent: "Follow-up needed"},
