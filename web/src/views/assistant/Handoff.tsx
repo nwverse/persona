@@ -17,6 +17,7 @@ import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { t } from "../../i18n";
+import { TaskResultStatus } from "./TaskResultStatus";
 
 // Loaded only when 3+ hand-off cards or a consecutive hand-off run renders, keeping the summary UI and its copy
 // off the cold first screen (src/startup-preload.ts FIRST_SCREEN_BUDGET).
@@ -144,6 +145,7 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
   const todoItem = useStore((s) => (todo ? s.todos.find((x) => x.id === todo) : undefined));
+  const result = todoItem?.result_report;
   const closed = Boolean(todoItem?.done_at);
   const linkedAgent = agent ? todoItem?.agents?.find((a) => a.machine_id === agent.mid && a.session_id === agent.sid) : undefined;
   useNow(60_000, Boolean(agent)); // "last active" moves on by the minute
@@ -226,7 +228,7 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
             </span>
           )}
         </span>
-        <span className="flex min-w-0 items-center gap-1.5">{meta}</span>
+        {!result && <span className="flex min-w-0 items-center gap-1.5">{meta}</span>}
         {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
       </span>
       {interactive && (
@@ -240,16 +242,23 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
   const look = "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
   const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
-  return (
+  const card = (
     <button
       type="button"
       {...data}
       title={agent ? `${title} · ${shortSessionId(agent.sid)}` : title}
       onClick={open}
-      className={cx(look, "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
+      className={cx(look, result && "shadow-none", "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
     >
       {body}
     </button>
+  );
+  if (!result || !todoItem) return card;
+  return (
+    <div data-task-result-surface="card" className="min-w-0 rounded-card bg-surface shadow-card">
+      {card}
+      <div className="px-3 pb-3 pl-14 sm:pl-16"><TaskResultStatus todo={todoItem} /></div>
+    </div>
   );
 }
 
