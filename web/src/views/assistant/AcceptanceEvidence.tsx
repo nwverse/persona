@@ -1,5 +1,6 @@
 import { formatDate, t } from "../../i18n";
 import { fileThumbURL } from "../../lib/api";
+import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { openPanel } from "../../lib/panel";
 import type { ChecklistEntry } from "../../lib/supervision";
 import { useTodoMinute } from "../../lib/todo-owner-needs";
@@ -33,7 +34,7 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
     <div className="flex min-w-0 flex-col gap-2 text-meta text-ink-2 select-text [overflow-wrap:anywhere]">
       {entry.evidence && <Markdown text={entry.evidence} small />}
       {agent && entry.evidence && <ReplyFiles text={entry.evidence} mid={agent.machine_id} cwd={agent.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: agent.machine_id, path: file.path, readOnly: true })} />}
-      {entry.by && <span>{t(entry.by === "user" ? "criterion-review.acceptance_user" : entry.by.startsWith("agent:") ? "criterion-review.acceptance_agent" : entry.by.startsWith("supervisor:") ? "criterion-review.acceptance_supervisor" : "criterion-review.acceptance_unchecked")}</span>}
+      {entry.by && <span>{entry.by.startsWith("agent:") ? t("criterion-review.acceptance_agent") : entry.by.startsWith("supervisor:") ? t("criterion-review.acceptance_supervisor") : evidenceAuthorLabel(entry.by)}</span>}
       {facts.map((p) => {
         if (!p) return null;
         const known = freshObservation(p.checked_at);
