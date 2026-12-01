@@ -848,6 +848,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if id != "" && (onRuntime == nil || !runs) && !(runs && launcher == "") { // another kind of agent than its own
 			return "", errors.New("换到另一种 Agent 需要新建对话")
 		}
+		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
+			return "", err
+		}
 		skillCwd := n.runtimeAssistantCwd(id, cwd, st)
 		fileLauncher := rl
 		if fileLauncher == "" && fileRuntime != nil {

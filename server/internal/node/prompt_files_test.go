@@ -716,11 +716,11 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 		n.state.put(claudeID, sessionState{Cwd: cwd, Launcher: "claude"})
 
 		for _, tc := range []struct {
-			name             string
-			sessionID        string
-			launcher         string
-			strictCheck      bool // strict task_execution rejects cross-engine mismatch at checkTaskDirectory before prompt files
-			sendUnavailable  bool // non-strict resume keeps the conversation's own built-in agy launcher, so mismatched ref.Launcher returns selected_file_unavailable
+			name            string
+			sessionID       string
+			launcher        string
+			strictCheck     bool // strict task_execution rejects cross-engine mismatch at checkTaskDirectory before prompt files
+			sendUnavailable bool // non-strict resume keeps the conversation's own built-in agy launcher, so mismatched ref.Launcher returns selected_file_unavailable
 		}{
 			{"new dsh runtime", "", "dsh", false, false},
 			{"dsh session with agy launcher", "session-dsh-1", "agy", true, false},
@@ -764,6 +764,178 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 					t.Fatalf("%s unexpectedly sent to runtime", tc.name)
 				}
 			})
+		}
+	})
+}
+
+func TestPromptFilesManagedAgyStrictMultiTurnAndCwdDriftAndSecrets(t *testing.T) {
+	wantUnavailable := i18n.T(i18n.Default, "assistant-schedule.selected_file_unavailable")
+	assertUnavailable := func(t *testing.T, label string, err error) {
+		t.Helper()
+		r := assertFileRefusalDelivery(t, err)
+		if !strings.Contains(r.Message, wantUnavailable) {
+			t.Fatalf("%s: got %q, want %q", label, r.Message, wantUnavailable)
+		}
+	}
+
+	t.Run("managed agy multi-turn strict task_execution resume succeeds and enforces launcher and cwd", func(t *testing.T) {
+		n, hub := runtimeNode(t)
+		n.machineID = "box"
+		assistantHub(hub)
+		n.managed.mu.Lock()
+		n.managed.byID = map[string]proto.ManagedLauncher{"my-agy": {Name: "my-agy", Agent: agyAgent}}
+		n.managed.mu.Unlock()
+		host, _ := dialBuiltinAgyForPromptFiles(t, n, "managed-strict-inst", nil)
+
+		cwdA := resolved(t, t.TempDir())
+		cwdB := resolved(t, t.TempDir())
+		writeFile(t, filepath.Join(cwdA, "notes.txt"), "managed-a")
+		writeFile(t, filepath.Join(cwdB, "other.txt"), "managed-b")
+
+		host.answer = func(method string, raw json.RawMessage) (any, error) {
+			if method == "session.start" {
+				return map[string]any{"session": proto.Session{
+					SessionID: "agy-managed-strict-1",
+					Agent:     agyAgent,
+					Cwd:       cwdA,
+					Status:    proto.StatusIdle,
+				}}, nil
+			}
+			return map[string]any{}, nil
+		}
+
+		selA := fmt.Sprintf(`<persona-context kind="file" path="notes.txt" machine="%s" cwd="%s" launcher="my-agy" runtime="">Notes</persona-context>`+"\n\nTurn 1", n.machineID, cwdA)
+		res, err := nodeCall(t, n, "assistant.send", map[string]any{
+			"cwd": cwdA, "launcher": "my-agy", "text": selA, "task_input": true, "task_execution": true,
+		})
+		if err != nil {
+			t.Fatalf("turn 1 managed agy strict send failed: %v", err)
+		}
+		var startOut struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(res, &startOut); err != nil || startOut.SessionID != "agy-managed-strict-1" {
+			t.Fatalf("unexpected start output: %s %v", res, err)
+		}
+
+		// Companion reports row.Launcher == "" (only owner.hello.Launcher == "agy"), while st.Launcher == "my-agy".
+		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+			{"session_id": "agy-managed-strict-1", "cwd": cwdA, "agent": agyAgent, "started_by_persona": true, "status": "idle"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "managed agy session listed", func() bool {
+			_, _, ok := n.runtimes.rowOf("agy-managed-strict-1")
+			return ok
+		})
+
+		// Turn 2 with explicit launcher="my-agy" and task_execution=true must pass both assistant.content and assistant.send.
+		for _, launcherArg := range []string{"my-agy", ""} {
+			if _, err := nodeCall(t, n, "assistant.content", map[string]any{
+				"session_id": "agy-managed-strict-1", "cwd": cwdA, "launcher": launcherArg, "text": selA, "task_execution": true,
+			}); err != nil {
+				t.Fatalf("turn 2 assistant.content (launcher=%q) failed: %v", launcherArg, err)
+			}
+			if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+				"session_id": "agy-managed-strict-1", "cwd": cwdA, "launcher": launcherArg, "text": selA,
+				"task_input": true, "task_execution": true, "resume_only": true,
+			}); err != nil {
+				t.Fatalf("turn 2 strict assistant.send (launcher=%q) failed: %v", launcherArg, err)
+			}
+		}
+		if got := len(host.got("session.send")); got != 3 {
+			t.Fatalf("expected 3 session.send deliveries (turn 1 + 2 strict resumes), got %d", got)
+		}
+
+		// Switching from managed "my-agy" to plain "agy" on strict task_execution resume must still be refused.
+		selPlain := fmt.Sprintf(`<persona-context kind="file" path="notes.txt" machine="%s" cwd="%s" launcher="agy" runtime="">Notes</persona-context>`, n.machineID, cwdA)
+		if _, err := nodeCall(t, n, "assistant.send", map[string]any{
+			"session_id": "agy-managed-strict-1", "cwd": cwdA, "launcher": "agy", "text": selPlain,
+			"task_input": true, "task_execution": true, "resume_only": true,
+		}); err == nil || !strings.Contains(err.Error(), "context differs") {
+			t.Fatalf("switching managed my-agy to plain agy on strict resume was not refused: %v", err)
+		}
+
+		// Non-strict RPC attempting cwdB != assistantDir drift on a local built-in agy assistant session
+		// must be refused with selected_file_unavailable in both assistant.content and assistant.send.
+		asstDir := identity.AssistantDir(n.home)
+		if err := os.MkdirAll(asstDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		asstDir = resolved(t, asstDir)
+		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+			{"session_id": "agy-managed-strict-1", "cwd": cwdA, "agent": agyAgent, "started_by_persona": true, "status": "idle"},
+			{"session_id": "agy-asst-drift-1", "cwd": asstDir, "agent": agyAgent, "started_by_persona": true, "status": "idle"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "drift assistant session listed", func() bool {
+			_, _, ok := n.runtimes.rowOf("agy-asst-drift-1")
+			return ok
+		})
+		n.state.put("agy-asst-drift-1", sessionState{Cwd: asstDir, Launcher: "my-agy", RuntimeAssistant: true})
+
+		selDrift := fmt.Sprintf(`<persona-context kind="file" path="other.txt" machine="%s" cwd="%s" launcher="my-agy" runtime="">Other</persona-context>`+"\n\nDrift", n.machineID, cwdB)
+		_, err = nodeCall(t, n, "assistant.content", map[string]any{
+			"session_id": "agy-asst-drift-1", "cwd": cwdB, "launcher": "my-agy", "text": selDrift,
+		})
+		assertUnavailable(t, "non-strict cwd drift assistant.content", err)
+		_, err = nodeCall(t, n, "assistant.send", map[string]any{
+			"session_id": "agy-asst-drift-1", "cwd": cwdB, "launcher": "my-agy", "text": selDrift, "task_input": true,
+		})
+		assertUnavailable(t, "non-strict cwd drift assistant.send", err)
+		if got := len(host.got("session.send")); got != 3 {
+			t.Fatalf("cwd drift unexpectedly delivered to runtime: sends=%d", got)
+		}
+	})
+
+	t.Run("antigravity credentials refused via offLimits and >16 file count cap refused", func(t *testing.T) {
+		n, hub := runtimeNode(t)
+		n.machineID = "box"
+		assistantHub(hub)
+		host, _ := dialBuiltinAgyForPromptFiles(t, n, "agy-secrets-inst", nil)
+
+		home := resolved(t, n.home)
+		n.home = home
+		agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+		writeFile(t, filepath.Join(agyDir, "antigravity-oauth-token"), "secret-oauth-token")
+		writeFile(t, filepath.Join(agyDir, "settings.json"), `{"apiKey":"secret"}`)
+
+		customAgyDir := filepath.Join(home, "custom-agy-dir")
+		writeFile(t, filepath.Join(customAgyDir, "antigravity-oauth-token"), "custom-secret-token")
+		writeFile(t, filepath.Join(customAgyDir, "settings.json"), `{"apiKey":"custom-secret"}`)
+		t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", customAgyDir)
+
+		for _, relPath := range []string{
+			filepath.ToSlash(filepath.Join(".gemini", "antigravity-cli", "antigravity-oauth-token")),
+			filepath.ToSlash(filepath.Join(".gemini", "antigravity-cli", "settings.json")),
+			filepath.ToSlash(filepath.Join("custom-agy-dir", "antigravity-oauth-token")),
+			filepath.ToSlash(filepath.Join("custom-agy-dir", "settings.json")),
+		} {
+			sel := fmt.Sprintf(`<persona-context kind="file" path="%s" machine="%s" cwd="%s" launcher="agy" runtime="">Secret</persona-context>`, relPath, n.machineID, home)
+			_, err := nodeCall(t, n, "assistant.content", map[string]any{"cwd": home, "launcher": "agy", "text": sel})
+			assertUnavailable(t, "agy secret content "+relPath, err)
+			_, err = nodeCall(t, n, "assistant.send", map[string]any{"cwd": home, "launcher": "agy", "text": sel, "task_input": true})
+			assertUnavailable(t, "agy secret send "+relPath, err)
+		}
+
+		// >16 file references exceed promptcontent.Files cap (16) and must be refused before delivery.
+		cwd := resolved(t, t.TempDir())
+		var tags strings.Builder
+		for i := range 17 {
+			name := fmt.Sprintf("f%02d.txt", i)
+			writeFile(t, filepath.Join(cwd, name), "ok")
+			fmt.Fprintf(&tags, `<persona-context kind="file" path="%s" machine="%s" cwd="%s" launcher="agy" runtime="">%s</persona-context>`+"\n", name, n.machineID, cwd, name)
+		}
+		overCap := tags.String() + "\nRead all 17"
+		_, err := nodeCall(t, n, "assistant.content", map[string]any{"cwd": cwd, "launcher": "agy", "text": overCap})
+		assertUnavailable(t, ">16 files content", err)
+		_, err = nodeCall(t, n, "assistant.send", map[string]any{"cwd": cwd, "launcher": "agy", "text": overCap, "task_input": true})
+		assertUnavailable(t, ">16 files send", err)
+
+		if len(host.got("session.start")) != 0 || len(host.got("session.send")) != 0 {
+			t.Fatalf("refused secret or over-cap selections reached runtime: starts=%d sends=%d",
+				len(host.got("session.start")), len(host.got("session.send")))
 		}
 	})
 }

@@ -147,6 +147,46 @@ func (n *Node) isManagedAgyLauncher(launcher string) bool {
 	return ok && m.AgentType() == agyAgent
 }
 
+func (n *Node) sessionKnownCwd(id string, st sessionState) string {
+	if st.Cwd != "" {
+		return st.Cwd
+	}
+	if id != "" && n.runtimes != nil {
+		if row, _, ok := n.runtimes.rowOf(id); ok && row.Cwd != "" {
+			return row.Cwd
+		}
+	}
+	return ""
+}
+
+// checkSessionFileCwd verifies that a resumed conversation with file references does not drift from its known
+// working directory when the caller passes an explicit cwd (including non-strict RPCs).
+func (n *Node) checkSessionFileCwd(ctx context.Context, id, cwd, text string, st sessionState) error {
+	if id == "" || cwd == "" {
+		return nil
+	}
+	refs, err := promptcontent.Files(text)
+	if err != nil {
+		return fileSelectionUnavailable(ctx)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	known := n.sessionKnownCwd(id, st)
+	if known == "" {
+		return nil
+	}
+	if filepath.Clean(cwd) == filepath.Clean(known) {
+		return nil
+	}
+	realCwd, _, err1 := n.statSafe(cwd)
+	realKnown, _, err2 := n.statSafe(known)
+	if err1 != nil || err2 != nil || realCwd != realKnown {
+		return fileSelectionUnavailable(ctx)
+	}
+	return nil
+}
+
 func (n *Node) validatePromptContent(ctx context.Context, id, cwd, launcher, text string, execution modelExecution) error {
 	st, _ := n.state.get(id)
 	origin, _ := assistantInputOrigin(st, execution, id != "")
@@ -156,6 +196,7 @@ func (n *Node) validatePromptContent(ctx context.Context, id, cwd, launcher, tex
 	strictRuntime := n.strictRuntimeSession(id, execution.Strict)
 	rl := launcherOr(launcher, st.Launcher)
 	fileLauncher := launcher
+	fileCwd := cwd
 	if onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime); onRuntime != nil || runs {
 		// The picker also checks this with no prompt, before it offers selections.
 		rt, ok := n.promptFileRuntimeFor(id, launcher, onRuntime, runs)
@@ -165,10 +206,16 @@ func (n *Node) validatePromptContent(ctx context.Context, id, cwd, launcher, tex
 		if fileLauncher == "" {
 			fileLauncher = cmp.Or(rl, rt.id())
 		}
+		if fileCwd == "" {
+			fileCwd = n.sessionKnownCwd(id, st)
+		}
 	} else if rl != "" && (n.runtimeOf(rl) != nil || rl == agyRuntimeID || n.isManagedAgyLauncher(rl)) {
 		return fileRuntimeUnsupported(ctx)
 	}
-	if _, err := n.selectedFiles(ctx, text, cwd, fileLauncher, execution.Runtime); err != nil {
+	if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
+		return err
+	}
+	if _, err := n.selectedFiles(ctx, text, fileCwd, fileLauncher, execution.Runtime); err != nil {
 		return err
 	}
 	_, err := n.selectedSkills(ctx, id, cwd, launcher, text, execution)
