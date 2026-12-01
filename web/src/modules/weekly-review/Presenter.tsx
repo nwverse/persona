@@ -127,7 +127,8 @@ function Numbers({ measures }: { measures: WeeklyReviewMeasure[] }) {
   return (
     <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
       {measures.map((m, i) => (
-        <div key={i} className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-5 sm:p-6">
+        // On a phone (two to a row) a lone last card takes the whole row, so no row leaves a hole.
+        <div key={i} className={`flex flex-col gap-2 rounded-2xl border border-line bg-surface p-5 sm:p-6 ${measures.length % 2 === 1 && i === measures.length - 1 ? "col-span-2 sm:col-span-1" : ""}`}>
           <dd className="text-4xl font-semibold tabular-nums text-ink sm:text-5xl">{m.value}</dd>
           <dt className="text-base text-ink-2">{m.label}</dt>
         </div>

@@ -108,10 +108,10 @@ nonisolated enum WeeklyReviewSample {
         let all = (m.slots ?? []) + [m.at].compactMap { $0 }
         switch pick.choice {
         case .slot:
-            m.state, m.at, m.todoId = .booked, pick.at, TodoID("todo_sample")
+            (m.state, m.at, m.todoId) = (.booked, pick.at, TodoID("todo_sample"))
             m.slots = all.filter { $0 != pick.at }.sorted()
-        case .document: m.state, m.at, m.todoId, m.slots = .document, nil, nil, all.sorted()
-        case .skip: m.state, m.at, m.todoId, m.slots = .skipped, nil, nil, all.sorted()
+        case .document: (m.state, m.at, m.todoId, m.slots) = (.document, nil, nil, all.sorted())
+        case .skip: (m.state, m.at, m.todoId, m.slots) = (.skipped, nil, nil, all.sorted())
         case .unknown: return review
         }
         review.meeting = m
