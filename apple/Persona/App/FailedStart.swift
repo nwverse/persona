@@ -40,6 +40,13 @@ final class FailedStart {
     func fail(_ m: Message) { set(messages.filter { !$0.samePage(m) } + [m]) }
     func clear(where gone: (Message) -> Bool) { if messages.contains(where: gone) { set(messages.filter { !gone($0) }) } }
 
+    /// The failed first message of a space's page (Health's, a domain space's, #19500): its own, whichever manager was
+    /// shown. The page draws it over its composer, and only it, or a start under way, holds that composer; another page's
+    /// never does.
+    func own(space: String) -> Message? { Self.own(messages, space: space) }
+
+    nonisolated static func own(_ messages: [Message], space: String) -> Message? { messages.last { $0.space == space } }
+
     private func set(_ ms: [Message]) {
         messages = ms
         StateCache.save(Self.name, ms) // saved, not removed: two writes stay in order of arrival

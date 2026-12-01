@@ -82,6 +82,74 @@ final class FirstMessageFailedTests: XCTestCase {
         try mock("n=0&delay=0")
     }
 
+    /// Health, launched onto its home (`-openShellPage health`); the scheme for its screenshots from PERSONA_SHOTS_APPEARANCE.
+    @MainActor private func launchHealth(_ hub: String) -> XCUIApplication {
+        let app = XCUIApplication()
+        let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
+        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-demo.on", "NO", "-dev.openChat", "",
+                               "-openShellPage", "health",
+                               "-ui.scheme", ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] ?? "light"]
+        app.launchPinned()
+        return app
+    }
+
+    /// Health's own first message whose start failed (#19500). Sent from Health it is shown coming on Persona's page,
+    /// which keeps it when the start fails; it is kept across launches, and back on Health it is drawn over Health's
+    /// composer with the reason and the failed mark's Resend and Delete, and holds Send (the draft typed meanwhile stays).
+    /// Delete frees the composer. Before #19500 Health drew nothing and Send never came back. Looked up inside Health's
+    /// `failed-first-message`: Persona's page under it draws the same message.
+    @MainActor func testHealthShowsItsOwnFailedFirstMessage() throws {
+        guard let hub else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
+        try mock("n=0&delay=0")
+        app = launchHealth(hub)
+        XCTAssertTrue(composerField.waitForExistence(timeout: 40), "no composer on Health's page:\n\(app.debugDescription)")
+        if healthFailed.waitForExistence(timeout: 3) { // what an earlier run left
+            healthFailedMark.tap()
+            XCTAssertTrue(deleteItem.waitForExistence(timeout: 5))
+            deleteItem.tap()
+            XCTAssertTrue(healthFailed.waitForNonExistence(timeout: 5))
+        }
+        try mock("n=1&delay=0")
+        type(words, into: composerField)
+        app.buttons["shell-composer-send"].tap()
+        XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
+        app.terminate()
+
+        app = launchHealth(hub)
+        XCTAssertTrue(app.descendants(matching: .any)["health-today"].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(healthFailed.waitForExistence(timeout: 10), "Health draws its own failed first message:\n\(app.debugDescription)")
+        XCTAssertTrue(healthFailedMark.exists, "with the failed mark's Resend and Delete")
+        XCTAssertTrue(healthFailed.staticTexts[words].exists, "its words")
+        XCTAssertTrue(healthFailed.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "可能已经发出去了")).firstMatch.exists, // i18n-ignore
+                      "the reason")
+        type("再问一句", into: composerField) // i18n-ignore
+        XCTAssertFalse(app.buttons["shell-composer-send"].waitForExistence(timeout: 2), "Send waits for Resend or Delete")
+        shot("health-failed")
+
+        healthFailedMark.tap()
+        XCTAssertTrue(deleteItem.waitForExistence(timeout: 5))
+        deleteItem.tap()
+        XCTAssertTrue(healthFailed.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["shell-composer-send"].waitForExistence(timeout: 5), "the composer sends again, its draft kept")
+        shot("health-deleted")
+    }
+
+    /// Health's own failed first message (`FailedFirstMessage`), its failed mark, the mark's Delete and the page's composer,
+    /// read from the app launched last.
+    private var healthFailed: XCUIElement { app.descendants(matching: .any)["failed-first-message"].firstMatch }
+    private var healthFailedMark: XCUIElement { healthFailed.buttons["发送失败，重发或删除"].firstMatch } // i18n-ignore
+    private var deleteItem: XCUIElement { app.buttons["删除"].firstMatch } // i18n-ignore
+    private var composerField: XCUIElement { app.descendants(matching: .any)["shell-composer-field"].firstMatch }
+
+    /// Types into the composer once it has the keyboard (the page may still be settling).
+    @MainActor private func type(_ text: String, into field: XCUIElement) {
+        for _ in 0..<3 where !app.keyboards.firstMatch.exists {
+            field.tap()
+            _ = app.keyboards.firstMatch.waitForExistence(timeout: 4)
+        }
+        field.typeText(text)
+    }
+
     @MainActor func testDeleteLeavesAnEmptyNewConversation() throws {
         try sendAndFail()
         failedMark.tap()
