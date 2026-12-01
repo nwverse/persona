@@ -493,3 +493,65 @@ func TestMissingDeliveryPRSignalsReviewAndDeploy(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskRepositoryOwnershipContinuesAfterCandidateFailure(t *testing.T) {
+	const rejected = "https://github.com/example/other/pull/91"
+	const secondRejected = "https://github.com/example/other/pull/92"
+	for _, name := range []string{"rejected first", "owned first", "all rejected", "incomplete second proof"} {
+		t.Run(name, func(t *testing.T) {
+			st := repositorystore.New(todoTestDB(t))
+			s, f := newQuietServiceOn(t, st)
+			todo := artifactTask(t, s, f)
+			urls := []string{rejected, artifactPR}
+			if name == "owned first" {
+				urls = []string{artifactPR, rejected}
+			}
+			if name == "all rejected" {
+				urls = []string{rejected, secondRejected}
+			}
+			var called []string
+			f.answerNode("git.pr", func(_ string, args json.RawMessage) (any, error) {
+				var in struct {
+					URL string `json:"pr_url"`
+				}
+				if err := json.Unmarshal(args, &in); err != nil {
+					return nil, err
+				}
+				called = append(called, in.URL)
+				if name == "incomplete second proof" {
+					if in.URL == rejected {
+						return map[string]any{"branch": "fix/parser", "head_oid": "abc", "viewer": "contributor", "pr": map[string]string{"url": rejected, "author": "someone-else", "head": "fix/parser", "head_oid": "abc"}}, nil
+					}
+					return map[string]any{"pr": map[string]string{"url": artifactPR, "author": "contributor", "head": "fix/parser", "head_oid": "abc"}}, nil
+				}
+				if in.URL != artifactPR {
+					return nil, errors.New("head repository does not match checkout remote: " + in.URL)
+				}
+				return map[string]any{"branch": "fix/parser", "head_oid": "abc", "viewer": "contributor", "pr": map[string]string{"url": artifactPR, "author": "contributor", "head": "fix/parser", "head_oid": "abc"}}, nil
+			})
+			inputs := make([]repository.LinkInput, 0, len(urls))
+			for _, u := range urls {
+				inputs = append(inputs, repository.LinkInput{URL: u})
+			}
+			a := todo.Agents[0]
+			owned, err := s.ownedTaskRepositoryLinkInputs(t.Context(), todo, a.MachineID, a.SessionID, inputs, "", time.Time{})
+			if !slices.Equal(called, urls) {
+				t.Fatalf("did not inspect every candidate: called=%v want=%v err=%v", called, urls, err)
+			}
+			switch name {
+			case "all rejected":
+				if err == nil || !strings.Contains(err.Error(), rejected) || len(owned) != 0 {
+					t.Fatalf("first error not retained: owned=%v err=%v", owned, err)
+				}
+			case "incomplete second proof":
+				if err != nil || len(owned) != 0 {
+					t.Fatalf("incomplete proof borrowed prior candidate fields: owned=%v err=%v", owned, err)
+				}
+			default:
+				if err != nil || len(owned) != 1 || owned[0].URL != artifactPR {
+					t.Fatalf("verifiable delivery was lost: owned=%v err=%v", owned, err)
+				}
+			}
+		})
+	}
+}

@@ -2012,3 +2012,7 @@ An explicit delivery PR URL must reach the node ownership lookup unchanged. Reso
 heads with each configured remote owner. Verify the returned PR head repository against the checkout remotes and
 retain author or observed-push, branch, exact commit and active-task checks. A rejected association must leave a
 supervisor-visible report with the candidate URL and a repair action; the tool error alone is not a handoff.
+
+- In a report with several candidate PR URLs, inspect every candidate before returning an ownership read error.
+  Keep independently verified deliveries even if another candidate fails, and decode each candidate into a fresh
+  result so a partial response cannot borrow a previous candidate's viewer, branch or head SHA (#19603).
