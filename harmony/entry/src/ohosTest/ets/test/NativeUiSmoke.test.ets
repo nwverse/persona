@@ -6,6 +6,12 @@ const PERMISSION_DIALOG_IDS: readonly string[] = [
   'Paf.Permission.button_confirm'
 ];
 
+const SYSTEM_DIALOG_BUNDLES: readonly string[] = [
+  'com.ohos.permissionmanager',
+  'com.huawei.hmos.permissioncontroller',
+  'com.huawei.hmos.inputmethod'
+];
+
 const SYSTEM_DIALOG_LABELS: readonly string[] = [
   '允许',
   '始终允许',
@@ -39,33 +45,67 @@ function assertPresent<T>(found: T | undefined | null, step: string, target: str
   throw new Error(detail);
 }
 
-async function dismissSystemDialogs(driver: Driver): Promise<void> {
-  for (let round = 0; round < 5; round++) {
+async function dismissPermissionDialogIds(driver: Driver): Promise<boolean> {
+  let dismissedAny = false;
+  for (let round = 0; round < 3; round++) {
     let dismissed = false;
     for (const id of PERMISSION_DIALOG_IDS) {
       try {
         const button = await driver.findComponent(ON.id(id));
         if (button) {
-          logSmoke('dismissing dialog by id=' + id);
+          logSmoke('dismissing permission dialog by id=' + id);
           await button.click();
           await driver.delayMs(350);
           dismissed = true;
+          dismissedAny = true;
           break;
         }
       } catch (_) {}
     }
-    if (dismissed) continue;
-    for (const label of SYSTEM_DIALOG_LABELS) {
-      try {
-        const button = await driver.findComponent(ON.text(label));
-        if (button) {
-          logSmoke('dismissing dialog by text=' + label);
-          await button.click();
-          await driver.delayMs(350);
+    if (!dismissed) break;
+  }
+  return dismissedAny;
+}
+
+async function clickSystemWindowLabel(driver: Driver, windowBundle: string, label: string): Promise<boolean> {
+  const matchers: readonly On[] = [
+    ON.inWindow(windowBundle).type('Button').text(label),
+    ON.inWindow(windowBundle).text(label)
+  ];
+  for (const matcher of matchers) {
+    try {
+      const button = await driver.findComponent(matcher);
+      if (button) {
+        logSmoke('dismissing system dialog bundle=' + windowBundle + ' text=' + label);
+        await button.click();
+        await driver.delayMs(350);
+        return true;
+      }
+    } catch (_) {}
+  }
+  return false;
+}
+
+async function dismissSystemDialogs(driver: Driver, appBundleName: string): Promise<void> {
+  for (let round = 0; round < 5; round++) {
+    if (await dismissPermissionDialogIds(driver)) continue;
+    const candidateBundles: string[] = SYSTEM_DIALOG_BUNDLES.slice();
+    try {
+      const focusedWindow = await driver.findWindow({ focused: true });
+      const focusedBundle = focusedWindow ? await focusedWindow.getBundleName() : '';
+      if (focusedBundle && focusedBundle !== appBundleName && !candidateBundles.includes(focusedBundle)) {
+        candidateBundles.unshift(focusedBundle);
+      }
+    } catch (_) {}
+    let dismissed = false;
+    for (const sysBundle of candidateBundles) {
+      for (const label of SYSTEM_DIALOG_LABELS) {
+        if (await clickSystemWindowLabel(driver, sysBundle, label)) {
           dismissed = true;
           break;
         }
-      } catch (_) {}
+      }
+      if (dismissed) break;
     }
     if (!dismissed) break;
   }
@@ -216,7 +256,7 @@ async function launchEntryAbilityAndEnterDemo(
 
   await startEntry();
   await driver.delayMs(1200);
-  await dismissSystemDialogs(driver);
+  await dismissSystemDialogs(driver, bundleName);
 
   let demoBtn: Component | undefined = undefined;
   let shellBtn: Component | undefined = undefined;
@@ -239,10 +279,10 @@ async function launchEntryAbilityAndEnterDemo(
       topInfo = 'topAbilityError:' + String(err);
     }
     logSmoke('welcome.demo and shell.quick.palette not found after 5s; topAbility=' + topInfo + '; retrying dialogs + startAbility');
-    await dismissSystemDialogs(driver);
+    await dismissSystemDialogs(driver, bundleName);
     await startEntry();
     await driver.delayMs(1500);
-    await dismissSystemDialogs(driver);
+    await dismissSystemDialogs(driver, bundleName);
     try {
       demoBtn = await driver.waitForComponent(ON.id('welcome.demo'), 5000);
     } catch (_) {}
@@ -252,7 +292,7 @@ async function launchEntryAbilityAndEnterDemo(
     logSmoke('clicking welcome.demo');
     await demoBtn.click();
     await driver.delayMs(1000);
-    await dismissSystemDialogs(driver);
+    await dismissSystemDialogs(driver, bundleName);
   }
 
   await waitForId(driver, 'shell.quick.palette', 10000, 'launch_demo_shell');
@@ -273,7 +313,7 @@ async function openQuickPaletteWithQuery(driver: Driver, query: string, step: st
   } catch (_) {}
   if (!sheet) {
     logSmoke(step + ' quick.palette.sheet did not appear on first tap; retrying shell.quick.palette click');
-    await dismissSystemDialogs(driver);
+    await dismissPermissionDialogIds(driver);
     const retryTrigger = await waitForId(driver, 'shell.quick.palette', 4000, step + ':retry_trigger');
     await retryTrigger.click();
   }
