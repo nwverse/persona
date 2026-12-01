@@ -24,6 +24,7 @@ import { TodoDialogs } from "../features/todos/dialogs/TodoDialogs";
 import { useTodoDialogs } from "../features/todos/dialogs/useTodoDialogs";
 import { applyDetailReorganize, useTodoReorganize } from "../features/todos/dialogs/useTodoReorganize";
 import { TodoList } from "../features/todos/list/TodoList";
+import { useTodoBulk } from "../features/todos/list/useTodoBulk";
 import { useTodoList } from "../features/todos/list/useTodoList";
 import { clearOnlyTodos, useOnlyTodos } from "../lib/todo-only";
 import { moveTodo, useTodoCompletion } from "../features/todos/todo-actions";
@@ -330,6 +331,26 @@ function TodosWorkspace({
   });
   const toggleDone = useTodoCompletion(owner, dialogs.setReportingConcern);
   const { sectionOf, todosById, resolveDirection, reorganizeDirections, mergeTrainByTodo } = projection;
+  // Several to-dos picked and acted on at once (2026-12-01): each through its own call, as a row or the detail sends it
+  const { reorganizeMode, exitReorganizeMode } = reorganize;
+  const bulk = useTodoBulk({
+    todos, owner, listBox,
+    isOpen: (td) => checksAsOpen(td, sectionOf.get(td.id)),
+    onEnter: () => {
+      if (reorganizeMode) exitReorganizeMode();
+    },
+    onDeleted: (ids) => {
+      if (!ids.some((id) => id === activeTodo?.id || id === selectedId)) return;
+      setActiveId(undefined);
+      pushedId.current = undefined;
+      navigate(boardOn ? boardRoute() : listRoute(), true);
+    },
+  });
+  // selecting is the list's: the calendar, the board, the request graph and Organize end it
+  const { exit: exitBulk } = bulk;
+  useEffect(() => {
+    if (calendarOn || boardOn || requestMode || reorganizeMode) exitBulk();
+  }, [calendarOn, boardOn, requestMode, reorganizeMode, exitBulk]);
   const openNew = () => dialogs.openNew(calendarOn ? { day: anchor } : undefined);
 
   function renderDetail(todo: Todo, onOpenTodo: (id: string) => void) {
@@ -465,6 +486,15 @@ function TodosWorkspace({
               <div data-todos-only className="flex items-center gap-2 border-b border-line px-4 py-2 text-meta text-ink-2">
                 <span className="min-w-0 flex-1 truncate">{t("todos.only_from_overview", { count: only.count })}</span>
                 <button type="button" onClick={clearOnlyTodos} className="shrink-0 font-medium text-accent-ink hover:underline">{t("todos.show_all")}</button>
+                {/* one click picks every one of them for the bar's actions */}
+                <button
+                  type="button"
+                  data-testid="todos-only-select-all"
+                  onClick={() => bulk.enter(list.filteredUncompleted.map((td) => td.id))}
+                  className="shrink-0 font-medium text-accent-ink hover:underline"
+                >
+                  {t("todos.bulk_select_all_only")}
+                </button>
               </div>
             )}
             <TodoList
@@ -493,6 +523,7 @@ function TodosWorkspace({
               openRowMenu={dialogs.openRowMenu}
               toggleDone={toggleDone}
               onNew={() => dialogs.setNewOpen(true)}
+              bulk={bulk}
             />
           </div>
 

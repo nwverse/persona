@@ -823,6 +823,7 @@ export function TodoDetail({
             type="button"
             data-testid="todo-detail-done"
             aria-label={open ? completeLabel : t("todos.reopen_todo")}
+            title={open ? (todo.kind === "concern" ? completeLabel : t("todos.mark_done_tip")) : t("todos.reopen_todo")}
             onClick={() => onToggleDone(open)}
             className={cx(
               "touch-hit mt-1 flex size-5 shrink-0 items-center justify-center rounded-full border-2 transition-colors focus-visible:outline-2 focus-visible:outline-accent",

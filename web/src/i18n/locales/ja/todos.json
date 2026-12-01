@@ -602,5 +602,22 @@
   "v2_new_type_auto": "種類：自動",
   "v2_new_direction_none": "方向：なし",
   "only_from_overview_other": "概要の期限切れ {count} 件",
-  "show_all": "すべて表示"
+  "show_all": "すべて表示",
+  "mark_done_tip": "完了にする",
+  "bulk_select": "選択",
+  "bulk_bar": "選択したToDo",
+  "bulk_selected_other": "{count} 件を選択",
+  "bulk_progress": "処理中 {done}/{total}…",
+  "bulk_failed_other": "{count} 件失敗",
+  "bulk_complete": "完了にする",
+  "bulk_due": "期限を変更",
+  "bulk_exit": "キャンセル",
+  "bulk_section_all": "すべて選択",
+  "bulk_section_none": "選択を解除",
+  "bulk_select_all_only": "すべて選択して処理",
+  "bulk_completed_other": "{count} 件のToDoを完了しました",
+  "bulk_deleted_other": "{count} 件のToDoを削除しました",
+  "bulk_delete_title_other": "{count} 件のToDoを削除しますか？",
+  "bulk_delete_body_other": "削除すると元に戻せません。関連付けられたエージェントには影響しません。",
+  "bulk_concern": "関心事は開いて報告してください"
 }

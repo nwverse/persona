@@ -1,4 +1,4 @@
-import { memo, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+import { memo, useContext, useLayoutEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { formatDate, t } from "../../../i18n";
 import { useStore } from "../../../lib/store";
 import { reviewBadge } from "../../../lib/supervision";
@@ -43,7 +43,9 @@ import { formatRowRepoGate, formatRowRepoGateTitle, repoGatePRLook, repoGateTone
 
 import { ReorganizeVisibilityContext } from "../dialogs/useTodoReorganize";
 import { mergeTrainBadgeText } from "../merge-train-labels";
+import { TodoBulkContext, useBulkRow } from "./bulk-store";
 import type { TodoRowMenuOpener } from "./list-types";
+import { BulkBox, BulkError } from "./TodoBulkParts";
 import type { TodoRowView } from "./todo-row-view";
 import { OwnerMark } from "./TodoRowMarks";
 
@@ -148,8 +150,33 @@ export const TodoListItem = memo(function TodoListItem({
   const open = checksAsOpen(todo, effectiveSection);
   const completeLabel = todo.kind === "concern" ? t("todos.report_concern_action") : t("todos.complete_todo");
   const failedOpen = open && Boolean(todo.start_error);
+  // Selecting several (2026-12-01): a check box in place of the tick ring, and a click, Space or Shift+click picks the
+  // row instead of opening it; its menu waits until selecting ends
+  const bulk = useBulkRow(todo.id);
+  const bulkStore = useContext(TodoBulkContext);
+  const highlighted = bulk ? bulk.selected : selected;
+  const activate = (e: MouseEvent) => (bulk ? bulkStore?.toggle(todo.id, e.shiftKey) : onSelect(todo.id));
+  const onRowClick = (e: MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
+    activate(e);
+  };
+  // the row's own button: opens the to-do, or while selecting is the row's checkbox
+  const openButton = (
+    <button
+      type="button"
+      data-testid="todo-row-open"
+      aria-label={todo.title}
+      role={bulk ? "checkbox" : undefined}
+      aria-checked={bulk ? bulk.selected : undefined}
+      aria-current={!bulk && selected ? "true" : undefined}
+      // a Shift+click picks a range, not the page's text
+      onMouseDown={bulk ? (e) => e.shiftKey && e.preventDefault() : undefined}
+      onClick={activate}
+      className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
+    />
+  );
   // Its menu (#4429): a right click opens it at the pointer, the menu key and Shift+F10 on the row
-  const menu = onMenu ? contextMenuProps((at) => onMenu(todo, at, open)) : undefined;
+  const menu = onMenu && !bulk ? contextMenuProps((at) => onMenu(todo, at, open)) : undefined;
   const reorganizeRegistry = useContext(ReorganizeVisibilityContext);
   useLayoutEffect(() => {
     if (!onToggleReorganize || !reorganizeRegistry) return;
@@ -185,10 +212,7 @@ export const TodoListItem = memo(function TodoListItem({
         <div
           data-todo={todo.id}
           data-todo-row-layout="personal-slim"
-          onClick={(e) => {
-            if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
-            onSelect(todo.id);
-          }}
+          onClick={onRowClick}
           onContextMenu={menu && ((e) => {
             if (!(e.target as HTMLElement).closest("a[href]")) menu.onContextMenu(e);
           })}
@@ -197,8 +221,9 @@ export const TodoListItem = memo(function TodoListItem({
           }}
           className={cx(
             "group/item relative flex cursor-pointer items-center gap-2 rounded-control px-2.5 py-2 transition-colors",
-            selected ? "bg-accent-tint/70" : "hover:bg-hover",
+            highlighted ? "bg-accent-tint/70" : "hover:bg-hover",
           )}
+          title={bulk?.error}
         >
           {onToggleReorganize && (
             <input
@@ -213,30 +238,25 @@ export const TodoListItem = memo(function TodoListItem({
               className="relative z-10 size-4 shrink-0 cursor-pointer accent-accent"
             />
           )}
-          <button
-            type="button"
-            aria-label={open ? completeLabel : t("todos.reopen_todo")}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleDone(todo, open);
-            }}
-            className={cx(
-              "touch-hit relative z-10 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-              !open
-                ? "border-accent-ink bg-accent-ink text-surface"
-                : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
-            )}
-          >
-            <Icon name="check" size={10} stroke={2.6} />
-          </button>
-          <button
-            type="button"
-            data-testid="todo-row-open"
-            aria-label={todo.title}
-            aria-current={selected ? "true" : undefined}
-            onClick={() => onSelect(todo.id)}
-            className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
-          />
+          {bulk ? <BulkBox checked={bulk.selected} failed={Boolean(bulk.error)} /> : (
+            <button
+              type="button"
+              aria-label={open ? completeLabel : t("todos.reopen_todo")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleDone(todo, open);
+              }}
+              className={cx(
+                "touch-hit relative z-10 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                !open
+                  ? "border-accent-ink bg-accent-ink text-surface"
+                  : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
+              )}
+            >
+              <Icon name="check" size={10} stroke={2.6} />
+            </button>
+          )}
+          {openButton}
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
               title={todo.title}
@@ -298,7 +318,7 @@ export const TodoListItem = memo(function TodoListItem({
                 <SeenButton onClick={() => onSeen(todo.id)} />
               </span>
             )}
-            {onMenu && (
+            {onMenu && !bulk && (
               <button
                 type="button"
                 data-testid="todo-row-menu-btn"
@@ -460,10 +480,7 @@ export const TodoListItem = memo(function TodoListItem({
       <div
         data-todo={todo.id}
         data-todo-row-layout="task-slim"
-        onClick={(e) => {
-          if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
-          onSelect(todo.id);
-        }}
+        onClick={onRowClick}
         onContextMenu={menu && ((e) => {
           if (!(e.target as HTMLElement).closest("a[href]")) menu.onContextMenu(e);
         })}
@@ -472,8 +489,9 @@ export const TodoListItem = memo(function TodoListItem({
         }}
         className={cx(
           "group/item relative flex cursor-pointer gap-2 rounded-control px-2.5 py-2 transition-colors",
-          selected ? "bg-accent-tint/70" : "hover:bg-hover",
+          highlighted ? "bg-accent-tint/70" : "hover:bg-hover",
         )}
+        title={bulk?.error}
       >
         {onToggleReorganize && (
           <input
@@ -488,30 +506,25 @@ export const TodoListItem = memo(function TodoListItem({
             className="relative z-10 mt-0.5 size-4 shrink-0 cursor-pointer accent-accent"
           />
         )}
-        <button
-          type="button"
-          aria-label={open ? completeLabel : t("todos.reopen_todo")}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleDone(todo, open);
-          }}
-          className={cx(
-            "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-            !open
-              ? "border-accent-ink bg-accent-ink text-surface"
-              : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
-          )}
-        >
-          <Icon name="check" size={10} stroke={2.6} />
-        </button>
-        <button
-          type="button"
-          data-testid="todo-row-open"
-          aria-label={todo.title}
-          aria-current={selected ? "true" : undefined}
-          onClick={() => onSelect(todo.id)}
-          className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
-        />
+        {bulk ? <BulkBox checked={bulk.selected} failed={Boolean(bulk.error)} className="mt-0.5" /> : (
+          <button
+            type="button"
+            aria-label={open ? completeLabel : t("todos.reopen_todo")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleDone(todo, open);
+            }}
+            className={cx(
+              "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+              !open
+                ? "border-accent-ink bg-accent-ink text-surface"
+                : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
+            )}
+          >
+            <Icon name="check" size={10} stroke={2.6} />
+          </button>
+        )}
+        {openButton}
 
         <div className="min-w-0 flex-1">
           {/* Line 1: status dot + truncated title + compact right anchor */}
@@ -587,7 +600,7 @@ export const TodoListItem = memo(function TodoListItem({
                   {view.age}
                 </span>
               )}
-              {onMenu && (
+              {onMenu && !bulk && (
                 <button
                   type="button"
                   data-testid="todo-row-menu-btn"
@@ -644,6 +657,7 @@ export const TodoListItem = memo(function TodoListItem({
               )}
             </div>
           )}
+          {bulk?.error && <BulkError error={bulk.error} />}
         </div>
       </div>
     );
@@ -717,10 +731,7 @@ export const TodoListItem = memo(function TodoListItem({
   return (
     <div
       data-todo={todo.id}
-      onClick={(e) => {
-        if ((e.target as HTMLElement).closest("button, a, input, select, textarea, summary")) return;
-        onSelect(todo.id);
-      }}
+      onClick={onRowClick}
       // a right click on its PR link keeps the browser's menu (Copy link, open in a new tab)
       onContextMenu={menu && ((e) => {
         if (!(e.target as HTMLElement).closest("a[href]")) menu.onContextMenu(e);
@@ -731,8 +742,9 @@ export const TodoListItem = memo(function TodoListItem({
       }}
       className={cx(
         "group/item relative flex cursor-pointer gap-2.5 rounded-control px-2.5 pt-1.5 transition-colors",
-        selected ? "bg-accent/10" : "hover:bg-hover",
+        highlighted ? "bg-accent/10" : "hover:bg-hover",
       )}
+      title={bulk?.error}
     >
       {/* Batch reorganize selection checkbox under todos_v2 (#14758) */}
       {onToggleReorganize && (
@@ -750,34 +762,29 @@ export const TodoListItem = memo(function TodoListItem({
       )}
       {/* Checkbox button: touch-hit makes the 16px circle a 44px target on touch, its own (no row underneath); its ring
           is red while the to-do is overdue */}
-      <button
-        type="button"
-        aria-label={open ? completeLabel : t("todos.reopen_todo")}
-        data-overdue={overdue || undefined}
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleDone(todo, open);
-        }}
-        className={cx(
-          "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
-          !open
-            ? "border-accent-ink bg-accent-ink text-surface"
-            : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
-        )}
-      >
-        <Icon name="check" size={10} stroke={2.6} />
-      </button>
-      <button
-        type="button"
-        data-testid="todo-row-open"
-        aria-label={todo.title}
-        aria-current={selected ? "true" : undefined}
-        onClick={() => onSelect(todo.id)}
-        className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-accent"
-      />
+      {bulk ? <BulkBox checked={bulk.selected} failed={Boolean(bulk.error)} className="mt-0.5" /> : (
+        <button
+          type="button"
+          aria-label={open ? completeLabel : t("todos.reopen_todo")}
+          data-overdue={overdue || undefined}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleDone(todo, open);
+          }}
+          className={cx(
+            "touch-hit relative z-10 mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+            !open
+              ? "border-accent-ink bg-accent-ink text-surface"
+              : cx(overdue ? "border-red" : "border-line-strong", "text-transparent hover:border-accent-ink hover:text-accent-ink"),
+          )}
+        >
+          <Icon name="check" size={10} stroke={2.6} />
+        </button>
+      )}
+      {openButton}
 
       {/* Body: a hairline under it, inset to the text, between this row and the next */}
-      <div className={cx("min-w-0 flex-1 border-b pb-1.5", selected ? "border-transparent" : "border-line")}>
+      <div className={cx("min-w-0 flex-1 border-b pb-1.5", highlighted ? "border-transparent" : "border-line")}>
         <div className="flex min-w-0 items-center gap-1.5">
           <span
             title={todo.title}
@@ -824,6 +831,9 @@ export const TodoListItem = memo(function TodoListItem({
             !todo.done_at && <ReviewBadge todo={todo} className="ml-auto" />
           )}
         </div>
+
+        {/* Why its last call failed while several were acted on at once */}
+        {bulk?.error && <BulkError error={bulk.error} />}
 
         {/* Surfaced blocker parent goal context under todos_v2 (#14661) */}
         {parentGoalTitle && (

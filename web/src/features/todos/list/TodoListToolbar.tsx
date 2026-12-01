@@ -10,15 +10,19 @@ import type { useTodoReorganize } from "../dialogs/useTodoReorganize";
 import { filterLabel, kindFilterLabel, sortLabel } from "./list-labels";
 import type { TodoGrouping } from "./list-types";
 import { GROUPING_KEY } from "./list-types";
+import { BulkModeButton } from "./TodoBulkParts";
+import type { TodoBulk } from "./useTodoBulk";
 import type { useTodoList } from "./useTodoList";
 
 export function TodoListToolbar({
-  model, todosV2, todosLoaded, reorganize,
+  model, todosV2, todosLoaded, reorganize, bulk,
 }: {
   model: ReturnType<typeof useTodoList>;
   todosV2: boolean;
   todosLoaded: boolean;
   reorganize: Pick<ReturnType<typeof useTodoReorganize>, "reorganizeMode" | "toggleReorganizeMode">;
+  /** Selecting several to-dos (2026-12-01): its Select sits after the grouping. */
+  bulk?: TodoBulk;
 }) {
   const {
     requestMode, search, setSearch, listFilter, listSort, filterCounts, chooseFilter, chooseSort,
@@ -119,6 +123,7 @@ export function TodoListToolbar({
             onChange={chooseGrouping}
           />
         </div>
+        {bulk && !requestMode && <BulkModeButton bulk={bulk} />}
       </div>
     </div>
   ) : (
@@ -145,6 +150,7 @@ export function TodoListToolbar({
           onChange={chooseGrouping}
         />
       </div>
+      {bulk && !requestMode && <BulkModeButton bulk={bulk} />}
     </div>
   );
 }

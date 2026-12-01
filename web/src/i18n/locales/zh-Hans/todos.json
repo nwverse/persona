@@ -602,5 +602,22 @@
   "v2_new_type_auto": "类型：自动",
   "v2_new_direction_none": "方向：无",
   "only_from_overview_other": "总览里的 {count} 件过期待办",
-  "show_all": "显示全部"
+  "show_all": "显示全部",
+  "mark_done_tip": "标记完成",
+  "bulk_select": "选择",
+  "bulk_bar": "已选的待办",
+  "bulk_selected_other": "已选 {count} 项",
+  "bulk_progress": "正在处理 {done}/{total}…",
+  "bulk_failed_other": "{count} 项失败",
+  "bulk_complete": "完成",
+  "bulk_due": "改日期",
+  "bulk_exit": "取消",
+  "bulk_section_all": "全选",
+  "bulk_section_none": "取消全选",
+  "bulk_select_all_only": "全选处理",
+  "bulk_completed_other": "已完成 {count} 项待办",
+  "bulk_deleted_other": "已删除 {count} 项待办",
+  "bulk_delete_title_other": "删除 {count} 项待办？",
+  "bulk_delete_body_other": "删除后无法恢复，已关联的 Agent 不受影响。",
+  "bulk_concern": "关注点要打开后汇报"
 }
