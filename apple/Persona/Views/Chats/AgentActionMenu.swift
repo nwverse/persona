@@ -48,8 +48,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     var terminalResume: TerminalResume
     var autoRename: Bool
     var phone: Bool
-    /// The node items its pane's host does (`NodeMenu.PaneItems`).
-    var paneActions: NodeMenu.PaneItems
+    var paneActions: Bool
     /// Move To…'s choices (#11516, `DirectionFilings.offers`): none, no Move To… (no `direction_sessions`, another
     /// manager's page, an Agent that follows its supervised task).
     var moveChoices: [DirectionFilings.Choice]
@@ -73,18 +72,15 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
                   terminalResume: session.status == .offline || session.status == .unknown
                     ? session.terminalResume(on: model.machine(session.key.machineRef)) : .hidden,
                   autoRename: model.features(session.group).contains(APIClient.agentAutonameFeature),
-                  phone: AgentMenuFacts.supportsTakeover, moveChoices: moveChoices,
-                  abilities: HostAbilityMemory.shared.abilities(for: session))
+                  phone: AgentMenuFacts.supportsTakeover, moveChoices: moveChoices)
     }
 
-    /// Test and preview construction needs no live hub. Production uses the model initializer above. `abilities`: what
-    /// the pane's host does; nil is what a node that does not say did (`HostAbilities.fallback`).
+    /// Test and preview construction needs no live hub. Production uses the model initializer above.
     init(session: Session, pinned: Bool = false, muted: Bool = false, panes: [SessionPane]? = nil,
          paneBadges: [SessionPane: String] = [:], currentPane: SessionPane = .chat, review: Bool = false,
          preview: Bool = false, screen: Bool = false, todoHub: Bool = false, sideCount: Int = 0,
          hosted: Bool = false, showsSpace: Bool = true, terminalResume: TerminalResume = .hidden,
-         autoRename: Bool = false, phone: Bool = false, git: GitStatus? = nil, moveChoices: [DirectionFilings.Choice] = [],
-         abilities: HostAbilities? = nil) {
+         autoRename: Bool = false, phone: Bool = false, git: GitStatus? = nil, moveChoices: [DirectionFilings.Choice] = []) {
         key = session.key
         self.session = session
         self.pinned = pinned
@@ -104,7 +100,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         self.terminalResume = terminalResume
         self.autoRename = autoRename && !session.assistant
         self.phone = phone
-        paneActions = NodeMenu.paneItems(session, abilities: abilities ?? .fallback(HostAbilities.host(of: session)))
+        paneActions = NodeMenu.offersPaneActions(session)
         self.moveChoices = moveChoices
     }
 
@@ -173,19 +169,15 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
             add(.copyResume, .utilities)
         }
         if terminalResume != .hidden { add(.resume, .utilities) }
-        // Each where the pane's host does it (`NodeMenu.PaneItems`, #17056): herdr all three, Orca Git and what its
-        // node reports.
-        if paneActions.split {
+        if paneActions {
             add(.splitPane, .node)
             for direction in NodeMenu.Direction.allCases { add(direction == .right ? .splitRight : .splitDown, .node) }
-        }
-        if paneActions.git {
             add(.nodeGit, .node)
             for operation in NodeMenu.GitOp.allCases {
                 add(operation == .pull ? .gitPull : operation == .push ? .gitPush : .gitFetch, .node)
             }
+            add(.closeTab, .node)
         }
-        if paneActions.closeTab { add(.closeTab, .node) }
         if session.state.isLive, session.canClose { add(.close, .destructive) }
         if session.canDelete { add(.delete, .destructive) }
         return out
