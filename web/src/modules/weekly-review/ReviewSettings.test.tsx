@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hub = vi.hoisted(() => ({
-  settings: { enabled: false, weekday: 5, time: "17:00", sources: { todos: true, assistant: true } },
+  settings: { enabled: false, weekday: 5, time: "17:00", sources: { todos: true, assistant: true, conversations: true, agents: true, chats: true, knowledge: true } },
   puts: [] as unknown[],
   refuse: false,
   reviews: [] as unknown[],
@@ -70,11 +70,15 @@ describe("weekly review settings", () => {
     expect(host.querySelector<HTMLSelectElement>("select")!.disabled).toBe(true);
     act(() => toggle(t("weekly-review.enabled")).click());
     await flush();
-    expect(hub.puts).toEqual([{ enabled: true, weekday: 5, time: "17:00", sources: { todos: true, assistant: true } }]);
+    expect(hub.puts).toEqual([{ enabled: true, weekday: 5, time: "17:00", sources: { todos: true, assistant: true, conversations: true, agents: true, chats: true, knowledge: true } }]);
     expect(host.querySelector<HTMLSelectElement>("select")!.disabled).toBe(false);
     act(() => toggle(t("weekly-review.source_assistant")).click());
     await flush();
-    expect(hub.puts[1]).toEqual({ enabled: true, weekday: 5, time: "17:00", sources: { todos: true, assistant: false } });
+    expect(hub.puts[1]).toEqual({ enabled: true, weekday: 5, time: "17:00", sources: { ...hub.settings.sources, assistant: false } });
+    // the sources the day digests read, each its own switch
+    act(() => toggle(t("weekly-review.source_chats")).click());
+    await flush();
+    expect(hub.puts[2]).toEqual({ enabled: true, weekday: 5, time: "17:00", sources: { ...hub.settings.sources, assistant: false, chats: false } });
   });
 
   it("puts back a change the hub refuses", async () => {

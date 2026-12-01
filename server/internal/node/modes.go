@@ -958,9 +958,9 @@ func (n *Node) probedBox(ctx context.Context, pane, text string) (boxState, erro
 		return boxState{text: text, draft: true, plain: true}, nil
 	case err != nil:
 		return boxState{text: text, draft: true, unclear: true}, err
-	case v == boxSuggestion:
+	case v == boxSuggestion():
 		return boxState{text: text}, nil
-	case v == boxDraft:
+	case v == boxDraft():
 		return boxState{text: text, draft: true}, nil
 	}
 	return boxState{text: text, draft: true, unclear: true}, nil

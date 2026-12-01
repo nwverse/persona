@@ -2,6 +2,7 @@ package weeklyreview
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -18,14 +19,23 @@ type facts struct {
 	todosErr             error
 	messages             []time.Time
 	messagesErr          error
+	// content is the switches of the sources the day digests read; digests are the days digested, digestErr why the
+	// last day that could not be was not.
+	content   contentOn
+	digests   []digest
+	digestErr error
 }
 
 func (f facts) todosRead() bool    { return f.todosOn && f.todosErr == nil }
 func (f facts) messagesRead() bool { return f.assistantOn && f.messagesErr == nil }
+func (f facts) digestsRead() bool  { return f.content.any() && len(f.digests) > 0 }
+
+// narrate: some day was digested and the model did not fail on any (it would fail on the narrative too).
+func (f facts) narrate() bool { return f.digestsRead() && !errors.Is(f.digestErr, errSummarize) }
 
 // nothingRead: some source was on and none of those could be read.
 func (f facts) nothingRead() bool {
-	return (f.todosOn || f.assistantOn) && !f.todosRead() && !f.messagesRead()
+	return (f.todosOn || f.assistantOn || f.content.any()) && !f.todosRead() && !f.messagesRead() && !f.digestsRead()
 }
 
 // The bounds of the pages.
@@ -72,6 +82,8 @@ func pagesOf(l i18n.Lang, loc *time.Location, from, to time.Time, f facts) ([]as
 			assistantwire.WeeklyReviewMeasure{Label: t("measure_new"), Value: len(created), Unit: assistantwire.WeeklyReviewUnitTodos})
 	case f.messagesRead():
 		summary.Lead = t("lead_summary_messages", i18n.Args{"count": len(f.messages)})
+	case f.digestsRead():
+		summary.Lead = t("lead_summary_days", i18n.Args{"count": len(f.digests)})
 	default:
 		summary.Lead = t("lead_summary_empty")
 	}
@@ -238,11 +250,37 @@ func sourcesOf(t func(string, ...i18n.Args) string, loc *time.Location, from, to
 		p.Items = append(p.Items, item)
 		return u
 	}
+	// The digests' sources share their days: read when any day was digested, and counted over the days.
+	var sum digest
+	for _, d := range f.digests {
+		sum.Words, sum.Agents, sum.ChatDays = sum.Words+d.Words, sum.Agents+d.Agents, sum.ChatDays+d.ChatDays
+		sum.Lines, sum.Meetings = sum.Lines+d.Lines, sum.Meetings+d.Meetings
+	}
+	var digestErr error
+	if len(f.digests) == 0 {
+		digestErr = f.digestErr
+	}
+	content := func(source assistantwire.WeeklyReviewSource, on bool, n int, name, detail string) assistantwire.WeeklyReviewSourceUse {
+		u := use(source, on, digestErr, n, name, detail)
+		if on && errors.Is(f.digestErr, errSummarize) { // some day was read but not condensed
+			u.Note = t("source_unsummarized")
+			p.Items[len(p.Items)-1].Detail = u.Note
+		}
+		return u
+	}
 	uses := []assistantwire.WeeklyReviewSourceUse{
 		use(assistantwire.WeeklyReviewSourceTodos, f.todosOn, f.todosErr, len(f.todos),
 			t("source_todos"), t("source_todos_detail", i18n.Args{"count": len(f.todos)})),
 		use(assistantwire.WeeklyReviewSourceAssistant, f.assistantOn, f.messagesErr, len(f.messages),
 			t("source_assistant"), t("source_assistant_detail")),
+		content(assistantwire.WeeklyReviewSourceConversations, f.content.conversations, sum.Words,
+			t("source_conversations"), t("source_conversations_detail", i18n.Args{"count": sum.Words})),
+		content(assistantwire.WeeklyReviewSourceAgents, f.content.agents, sum.Agents,
+			t("source_agents"), t("source_agents_detail", i18n.Args{"count": sum.Agents})),
+		content(assistantwire.WeeklyReviewSourceChats, f.content.chats, sum.ChatDays,
+			t("source_chats"), t("source_chats_detail", i18n.Args{"count": sum.ChatDays})),
+		content(assistantwire.WeeklyReviewSourceKnowledge, f.content.knowledge, sum.Lines+sum.Meetings,
+			t("source_knowledge"), t("source_knowledge_detail", i18n.Args{"lines": sum.Lines, "meetings": sum.Meetings})),
 	}
 	return p, uses
 }

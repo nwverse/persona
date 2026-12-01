@@ -116,14 +116,14 @@ func TestProbeBox(t *testing.T) {
 		keys          string // what the probe typed, joined by |
 		cursorFromEnd int
 	}{
-		{name: "suggestion", sim: newBoxSim("run the tests", ""), want: boxSuggestion, keys: "z|\x7f"},
-		{name: "suggestion starting with the sentinel", sim: newBoxSim("zip the logs", ""), want: boxSuggestion, keys: "z|\x7f"},
-		{name: "draft", sim: newBoxSim("run the tests", "fix the flaky test"), want: boxDraft, keys: "z|\x7f"},
-		{name: "draft ending in spaces", sim: newBoxSim("", "fix the test   "), want: boxDraft, keys: "z|\x7f"},
-		{name: "draft of two lines", sim: newBoxSim("", "line one\nline two"), want: boxDraft, keys: "z|\x7f"},
-		{name: "draft with the cursor inside", sim: newBoxSim("", "abc"), want: boxDraft, keys: "z|\x7f", cursorFromEnd: 2},
-		{name: "draft of the sentinel's letter", sim: newBoxSim("", "zz"), want: boxDraft, keys: "z|\x7f"},
-		{name: "suggestion taken with Tab", sim: newBoxSim("run the tests", "run the tests"), want: boxDraft, keys: "z|\x7f"},
+		{name: "suggestion", sim: newBoxSim("run the tests", ""), want: boxSuggestion(), keys: "z|\x7f"},
+		{name: "suggestion starting with the sentinel", sim: newBoxSim("zip the logs", ""), want: boxSuggestion(), keys: "z|\x7f"},
+		{name: "draft", sim: newBoxSim("run the tests", "fix the flaky test"), want: boxDraft(), keys: "z|\x7f"},
+		{name: "draft ending in spaces", sim: newBoxSim("", "fix the test   "), want: boxDraft(), keys: "z|\x7f"},
+		{name: "draft of two lines", sim: newBoxSim("", "line one\nline two"), want: boxDraft(), keys: "z|\x7f"},
+		{name: "draft with the cursor inside", sim: newBoxSim("", "abc"), want: boxDraft(), keys: "z|\x7f", cursorFromEnd: 2},
+		{name: "draft of the sentinel's letter", sim: newBoxSim("", "zz"), want: boxDraft(), keys: "z|\x7f"},
+		{name: "suggestion taken with Tab", sim: newBoxSim("run the tests", "run the tests"), want: boxDraft(), keys: "z|\x7f"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.sim.cursor -= c.cursorFromEnd
@@ -145,18 +145,18 @@ func TestProbeBox(t *testing.T) {
 	// vim mode's NORMAL state ignores the key: nothing changes, so nothing is erased.
 	s := newBoxSim("", "fix it")
 	s.normal = true
-	if v, why := probeBox(ctx, s, text(s)); v != boxUnclear || strings.Join(s.typedKeys, "|") != "z" {
+	if v, why := probeBox(ctx, s, text(s)); v != boxUnclear() || strings.Join(s.typedKeys, "|") != "z" {
 		t.Fatalf("NORMAL state: %v (%s), typed %q", v, why, s.typedKeys)
 	}
 	// The box changed between the caller's read and the probe's (someone typing at the computer): nothing typed.
 	s = newBoxSim("run the tests", "")
-	if v, _ := probeBox(ctx, s, "run the test"); v != boxUnclear || len(s.typedKeys) != 0 {
+	if v, _ := probeBox(ctx, s, "run the test"); v != boxUnclear() || len(s.typedKeys) != 0 {
 		t.Fatalf("changed box: %v, typed %q", v, s.typedKeys)
 	}
 	// The key showed as something else (someone typed with it): the sentinel is not erased on a guess.
 	s = newBoxSim("run the tests", "")
 	s.onType = func(s *claudeBoxSim, text string) { s.typed = []rune("hz") }
-	if v, _ := probeBox(ctx, s, text(s)); v != boxUnclear || strings.Join(s.typedKeys, "|") != "z" {
+	if v, _ := probeBox(ctx, s, text(s)); v != boxUnclear() || strings.Join(s.typedKeys, "|") != "z" {
 		t.Fatalf("other change: %v, typed %q", v, s.typedKeys)
 	}
 	// The backspace did not bring the box back: cannot tell, whatever the sentinel showed.
@@ -168,13 +168,13 @@ func TestProbeBox(t *testing.T) {
 			s.typed = []rune("fix i")
 		}
 	}
-	if v, _ := probeBox(ctx, s, text(s)); v != boxUnclear {
+	if v, _ := probeBox(ctx, s, text(s)); v != boxUnclear() {
 		t.Fatalf("backspace that took more: %v", v)
 	}
 	// A screen that cannot be read stops the probe before anything is typed.
 	s = newBoxSim("run the tests", "")
 	s.readErr = errors.New("terminal_handle_stale")
-	if v, _ := probeBox(ctx, s, "run the tests"); v != boxUnclear || len(s.typedKeys) != 0 {
+	if v, _ := probeBox(ctx, s, "run the tests"); v != boxUnclear() || len(s.typedKeys) != 0 {
 		t.Fatalf("unreadable: %v, typed %q", v, s.typedKeys)
 	}
 }
@@ -240,14 +240,14 @@ func TestClearBox(t *testing.T) {
 		want          boxVerdict
 		left, keys    string
 	}{
-		{name: "draft over a suggestion", sim: newBoxSim("run the tests", "fix the flaky test"), want: boxSuggestion,
+		{name: "draft over a suggestion", sim: newBoxSim("run the tests", "fix the flaky test"), want: boxSuggestion(),
 			keys: probe + "|" + clear + "|" + probe},
-		{name: "draft, the cursor inside", sim: newBoxSim("run the tests", "abcdef"), cursorFromEnd: 3, want: boxSuggestion,
+		{name: "draft, the cursor inside", sim: newBoxSim("run the tests", "abcdef"), cursorFromEnd: 3, want: boxSuggestion(),
 			keys: probe + "|" + clear + "|" + probe},
-		{name: "draft, no suggestion after", sim: newBoxSim("", "fix the test   "), want: boxSuggestion, keys: probe + "|" + clear},
-		{name: "the suggestion after all", sim: newBoxSim("run the tests", ""), want: boxSuggestion, keys: probe},
+		{name: "draft, no suggestion after", sim: newBoxSim("", "fix the test   "), want: boxSuggestion(), keys: probe + "|" + clear},
+		{name: "the suggestion after all", sim: newBoxSim("run the tests", ""), want: boxSuggestion(), keys: probe},
 		// Never handed in (boxOneRow), but should it be: the confirmation finds the first row left.
-		{name: "draft of two rows", sim: newBoxSim("run the tests", "line one\nline two"), want: boxDraft, left: "line one",
+		{name: "draft of two rows", sim: newBoxSim("run the tests", "line one\nline two"), want: boxDraft(), left: "line one",
 			keys: probe + "|" + clear + "|" + probe},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -259,7 +259,7 @@ func TestClearBox(t *testing.T) {
 			if got := strings.Join(c.sim.typedKeys, "|"); got != c.keys {
 				t.Fatalf("typed %q, want %q", got, c.keys)
 			}
-			if c.want == boxSuggestion && strings.TrimSpace(string(c.sim.typed)) != "" {
+			if c.want == boxSuggestion() && strings.TrimSpace(string(c.sim.typed)) != "" {
 				t.Fatalf("left typed %q", string(c.sim.typed))
 			}
 		})
@@ -267,7 +267,7 @@ func TestClearBox(t *testing.T) {
 
 	// The box shows other text than the draft the user chose to clear: nothing typed, nothing cleared.
 	s := newBoxSim("", "fix the flaky test, then run it")
-	if v, left, _ := clearBox(ctx, s, "fix the flaky test"); v != boxUnclear || left != "fix the flaky test" || len(s.typedKeys) != 0 {
+	if v, left, _ := clearBox(ctx, s, "fix the flaky test"); v != boxUnclear() || left != "fix the flaky test" || len(s.typedKeys) != 0 {
 		t.Fatalf("other text: %v %q, typed %q", v, left, s.typedKeys)
 	}
 	// The clear's keys change nothing (a box that ignores them): the box does not settle into anything else.
@@ -280,7 +280,7 @@ func TestClearBox(t *testing.T) {
 			s.typed = s.typed[:len(s.typed)-1]
 		}
 	}
-	if v, left, _ := clearBox(ctx, s, "fix it"); v != boxUnclear || left != "fix it" || strings.Join(s.typedKeys, "|") != probe+"|"+clear {
+	if v, left, _ := clearBox(ctx, s, "fix it"); v != boxUnclear() || left != "fix it" || strings.Join(s.typedKeys, "|") != probe+"|"+clear {
 		t.Fatalf("ignored clear: %v %q, typed %q", v, left, s.typedKeys)
 	}
 	if string(s.typed) != "fix it" {
@@ -299,7 +299,7 @@ func TestClearBox(t *testing.T) {
 			cleared, s.typed = true, []rune("new words")
 		}
 	}
-	if v, left, _ := clearBox(ctx, s, "fix it"); v == boxSuggestion || left != "new words" {
+	if v, left, _ := clearBox(ctx, s, "fix it"); v == boxSuggestion() || left != "new words" {
 		t.Fatalf("typed after the clear: %v %q", v, left)
 	}
 }

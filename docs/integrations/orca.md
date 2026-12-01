@@ -128,11 +128,15 @@ box answers a key in about 35 ms; `/effort` typed after the probe opens its pick
 Code gives a leading `z` no meaning (unlike `/ ! # @ ? &` and space) and its vim keys leave it alone in the NORMAL
 state, where the probe then sees no change and refuses. The at-rest check before a task's terminal is closed probes
 the box too (#19352): a terminal whose box shows only Claude's suggestion is at rest and closes; a draft, or a box the
-probe cannot tell, keeps it open. The effort and speed changes read the box themselves after the send check, in words of
-their own (`sendOpts.boxByCaller`), so it is probed once.
+probe cannot tell, keeps it open. The effort and speed changes read the box themselves after the send check, in words
+of their own (`sendOpts.boxByCaller`), so it is probed once.
 
 The probe costs only execution time, and only while the box shows text: the hub shows Processing when it receives
-the message, before the node checks anything (#19340, measured on the isolated runtime below: LATENCY_PLACEHOLDER).
+the message, before the node checks anything (#19340). Measured on isolated Orca 1.4.284 and 1.4.277 with Claude Code
+2.1.331 (`TestOrcaIsolatedClaudeSend`, median of five): the send check takes about 1 ms over an empty box and about
+355 ms over Claude's suggestion, so a whole send (check, paste, Enter) goes from about 185 ms to about 530 ms; a draft
+is refused in about 355 ms the first time and in about 1 ms when remembered; Clear and Send's check (probe, clear,
+probe again) takes about 0.95 s.
 
 ### Clearing a draft (#19340)
 

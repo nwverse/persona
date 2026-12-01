@@ -1,18 +1,13 @@
-// The sidebar's bottom (#2432, docs/server/usage-windows.md): while remaining headroom is below the alert level (20 by
-// default, lib/sidebar-usage.ts), the accounts or pinned windows that need attention as thin bars. A click opens a popover
-// with every window of every account, its reset countdown, protection reserve, unified reset timeline, and adaptive
-// multi-column layout. Above that level it stays hidden unless the user chose to always show it; Settings keeps every
-// account reachable.
-import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
-import { useRef, useState } from "react";
+// The sidebar's bottom (#2432, #19348, docs/server/usage-windows.md): a compact strip showing the tightest live
+// accounts or pinned windows (without appending unconnected rows once live data exists, so the sidebar never clips).
+// Clicking toggles Persona's native right-hand SidePanel (`{ kind: "usage" }`), keeping the chat unobstructed on desktop.
+import { useState } from "react";
 import { t as tr } from "../i18n";
+import { togglePanel, usePanel } from "../lib/panel";
+import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
 import { isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usePinnedUsageAccounts, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount } from "../lib/usage-windows";
 import { cx } from "../ui/atoms";
-import { useEscapeClose } from "../ui/overlay";
-import { lazyDialog } from "./LazyOverlay";
 import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
-
-const UsagePopover = lazyDialog<{ open: boolean; accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; anchor?: HTMLElement | null; onClose: () => void }>(() => import("./UsagePopover").then((m) => m.UsagePopover));
 
 const percent = (p: number) => Math.min(100, Math.max(0, p));
 const shown = (p: number) => `${Math.round(p)}%`;
@@ -22,43 +17,42 @@ export const TONE_TEXT: Record<RemainingTone, string> = { green: "text-green", o
 const ROW_NAME = "min-w-0 flex-1 truncate text-submeta text-ink-2";
 const ROW_VALUE = "shrink-0 text-submeta tabular-nums";
 
-/** Compact remaining-quota progress bar for the collapsed sidebar strip. Popover-only overlays (protection zone/line/flag
- *  and expected-pace tick) live inside the lazy UsagePopover chunk so they add zero bytes to FIRST_SCREEN_BUDGET. */
+/** Inline compact remaining-quota progress bar for the collapsed sidebar strip. Popover/panel overlays (protection
+ *  zone/line/flag and expected-pace tick) live inside the lazy UsagePopover chunk so they add zero bytes to FIRST_SCREEN_BUDGET. */
 function StripMeter({ remaining, barClass, label }: { remaining: number; barClass: string; label: string }) {
   const r = percent(remaining);
   return (
-    <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(r)} className="relative h-1 w-full rounded-full bg-inset">
-      <div className={cx("h-full rounded-full transition-[width] duration-300", barClass)} style={{ width: `${r}%` }} />
-    </div>
+    <span role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(r)} className="relative block h-1 w-10 shrink-0 rounded-full bg-inset">
+      <span className={cx("block h-full rounded-full transition-[width] duration-300", barClass)} style={{ width: `${r}%` }} />
+    </span>
   );
 }
 
 const EMPTY_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
-/** The sidebar's strip. `accounts` as the hub gave them; `unconnected` lists active providers without usage data yet. */
+/** The sidebar's compact bottom strip. `accounts` as the hub gave them; `unconnected` only renders here when no live
+ *  readings, notices, or historical samples exist so the sidebar stays compact and never clips. */
 export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Date.now(), attentionOnly = false }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  useEscapeClose(open, () => setOpen(false)); // a press outside: the popover's own
+  const open = usePanel()?.kind === "usage";
   const pinnedIds = usePinnedUsageAccounts();
   const live = liveAccounts(accounts, now);
   const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly);
   const notices = live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2);
 
   const showHistorical = !items.length && live.some(isHistoricalCodexReading);
-  if (!items.length && !notices.length && !unconnected.length && !showHistorical) return null;
-  const barCount = items.reduce((n, item) => n + (item.kind === "balance" ? 0 : 1), 0);
+  const showUnconnected = !items.length && !notices.length && !showHistorical && unconnected.length > 0;
+  if (!items.length && !notices.length && !showUnconnected && !showHistorical) return null;
   return (
-    <div className="relative shrink-0 px-2.5 pb-2.5 pt-1" data-usage-bars>
-      <UsagePopover open={open} accounts={live} unconnected={unconnected} anchor={triggerRef.current} onClose={() => setOpen(false)} />
+    <div className="relative shrink-0 px-2.5 pb-2 pt-1" data-usage-bars>
       <button
-        ref={triggerRef}
         type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-haspopup="dialog"
+        onClick={() => togglePanel({ kind: "usage" })}
         aria-expanded={open}
         title={tr("usage.title")}
-        className="touch-hit flex w-full flex-col gap-1.5 rounded-control px-2.5 py-2 text-left shadow-hairline transition-colors hover:bg-hover"
+        className={cx(
+          "touch-hit flex w-full flex-col gap-1 rounded-control px-2.5 py-1.5 text-left shadow-hairline transition-colors hover:bg-hover",
+          open ? "bg-hover/80 ring-1 ring-accent" : "bg-surface",
+        )}
       >
         {items.map((item) => {
           if (item.kind === "balance") return <BalanceRow key={item.key} a={item.account} />;
@@ -73,25 +67,23 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
           const from = sourceNames(a);
           const title = [w ? fullName : "", from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
           return (
-            <span key={item.key} data-usage-window={w ? item.key : undefined} className={cx("flex flex-col gap-1", a.stale && "opacity-60")} title={title || undefined}>
-              <span className="flex items-baseline gap-2">
-                <span className={ROW_NAME}>{name}</span>
-                {w && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{w.label}</span>}
-                <span className={cx(ROW_VALUE, a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{tr("usage.left_short", { percent: shown(remaining) })}</span>
-              </span>
+            <span key={item.key} data-usage-window={w ? item.key : undefined} className={cx("flex items-center gap-1.5", a.stale && "opacity-60")} title={title || undefined}>
+              <span className={ROW_NAME}>{name}</span>
+              {w && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{w.label}</span>}
               <StripMeter remaining={remaining} barClass={TONE_BG[tone]} label={tr("usage.remaining_label", { name: fullName, percent: shown(remaining) })} />
+              <span className={cx(ROW_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{tr("usage.left_short", { percent: shown(remaining) })}</span>
             </span>
           );
         })}
-        {showHistorical && <span className="text-left text-xs text-ink-2">{tr("usage.codex_local_reading")}</span>}
+        {showHistorical && <span className="truncate text-left text-submeta text-ink-2">{tr("usage.codex_local_reading")}</span>}
         {notices.map((a) => (
           <span key={a.id} data-usage-notice-strip={a.id} className={cx("flex items-baseline gap-2", a.stale && "opacity-60")}>
             <span className={ROW_NAME}>{a.name}</span>
             <span className="min-w-0 max-w-[55%] truncate text-submeta text-ink-3">{a.notice?.trim() || a.headline?.trim()}</span>
           </span>
         ))}
-        {unconnected.slice(0, Math.max(0, 4 - barCount)).map((p) => (
-          <span key={`_${p.id}`} data-usage-unconnected={p.id} className="flex items-baseline gap-2 text-xs">
+        {showUnconnected && unconnected.slice(0, 2).map((p) => (
+          <span key={`_${p.id}`} data-usage-unconnected={p.id} className="flex items-baseline gap-2 text-submeta">
             <span className="min-w-0 flex-1 truncate text-ink-2">{p.title}</span>
             <span className="shrink-0 text-ink-3">{tr("usage.not_connected")}</span>
           </span>
