@@ -291,6 +291,10 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 			return "", "", err
 		}
 		s.originSet(ctx, machine, res.SessionID, OriginMeeting, string(r.ID), "")
+		// Drop the placeholder origin so meetingRoomsSweep tracks only the adopted runtime session and never
+		// misclassifies sid as an orphan to delete. Keep the sid guest mapping until roomDelete so node-side
+		// GuestRoomID MCP lookups keep resolving for the room's lifetime.
+		s.originDrop(ctx, sid)
 		s.titleFixed(machine, res.SessionID, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
 		return res.SessionID, "", nil
 	}
@@ -597,6 +601,12 @@ func (s *Recordings) roomDelete(ctx context.Context, e *kb.Engine, recording, ma
 		s.logf("meeting %s: forget its room: %v", short(recording), err)
 	}
 	s.originDrop(ctx, session)
+	if placeholder := meetingSessionID(recording, partRoom); placeholder != "" && placeholder != session {
+		if err := s.guestDrop(ctx, placeholder); err != nil {
+			s.logf("meeting %s: forget room placeholder: %v", short(recording), err)
+		}
+		s.originDrop(ctx, placeholder)
+	}
 	s.sessionsChanged(machine)
 	return true
 }

@@ -577,6 +577,48 @@ func TestMeetingRoomAdoptsGuestRuntimeSessionID(t *testing.T) {
 		if !r.s.isRoom(runtimeSID) {
 			t.Fatalf("isRoom(%s) = false, want true", runtimeSID)
 		}
+		placeholder := meetingSessionID(meetingRec, partRoom)
+		if rec, ok, err := r.s.roomOf(context.Background(), "server", placeholder); err != nil || !ok || rec != meetingRec {
+			t.Fatalf("roomOf(placeholder %s) = (%s, %v, %v), want %s", placeholder, rec, ok, err, meetingRec)
+		}
+
+		// A retention sweep while the room is live MUST NOT treat the deterministic placeholder sid as an orphan
+		// or delete the live room directory.
+		var deleted []string
+		r.f.mu.Lock()
+		r.f.nodes[DeviceAssistantGuestDelete] = func(_ string, raw json.RawMessage) (any, error) {
+			var p struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			deleted = append(deleted, p.SessionID)
+			return map[string]any{"deleted": true}, nil
+		}
+		r.f.mu.Unlock()
+		r.s.meetingRoomsSweep(context.Background(), r.engine())
+		if len(deleted) != 0 {
+			t.Fatalf("meetingRoomsSweep deleted live guest-runtime room sessions: %v", deleted)
+		}
+		if origins := r.s.originsOf(context.Background(), OriginMeeting); len(origins) != 1 || origins[0].session != runtimeSID {
+			t.Fatalf("originsOf(OriginMeeting) = %+v, want only %s", origins, runtimeSID)
+		}
+		if m := r.meeting(meetingRec); m.Room == nil || m.Room.State != recordingwire.RoomReady || m.Room.SessionID != runtimeSID {
+			t.Fatalf("live room after sweep = %+v, want ready/%s", m.Room, runtimeSID)
+		}
+
+		// Deleting the room cleans up both the adopted runtime session and the deterministic placeholder guest mapping.
+		if !r.s.roomDelete(context.Background(), r.engine(), meetingRec, "server", runtimeSID) {
+			t.Fatal("roomDelete returned false")
+		}
+		if !slices.Equal(deleted, []string{runtimeSID}) {
+			t.Fatalf("deleted sessions = %v, want [%s]", deleted, runtimeSID)
+		}
+		if _, ok, _ := r.s.roomOf(context.Background(), "server", runtimeSID); ok {
+			t.Fatalf("roomOf(%s) still registered after roomDelete", runtimeSID)
+		}
+		if _, ok, _ := r.s.roomOf(context.Background(), "server", placeholder); ok {
+			t.Fatalf("roomOf(placeholder %s) still registered after roomDelete", placeholder)
+		}
 	})
 
 	t.Run("mismatched session_id without guest_runtime stays node_too_old", func(t *testing.T) {
