@@ -19,8 +19,8 @@ registerHooks({
 const { viewPhase, viewStatusKey } = await import('../entry/src/main/ets/models/AgentViews.ets');
 // The rows below carry the manager's view (Session.view); a row written without one reads as the hub's simplest
 // translation of its state, standing in for the core fallback these source-level tests do not load.
-const stubViews = { needs_you: { phase: 'needs_you', reason: { kind: 'terminal_dialog' }, counted: true, rank: 0 },
-  working: { phase: 'working', reason: { kind: 'turn' }, rank: 20 }, idle: { phase: 'idle', reason: { kind: 'seen' }, rank: 40 } };
+const stubViews = { needs_you: { phase: 'needs_you', reason: { kind: 'terminal_dialog' }, counted: true, rank: 10 },
+  working: { phase: 'working', reason: { kind: 'turn' }, rank: 30 }, idle: { phase: 'idle', reason: { kind: 'seen' }, rank: 40 } };
 const displayView = (row) => {
   const data = JSON.parse(row.raw);
   return data.view || stubViews[row.state || data.state || data.status] || stubViews.idle;

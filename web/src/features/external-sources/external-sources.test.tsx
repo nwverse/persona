@@ -248,6 +248,24 @@ describe("external sources in work and Inbox", () => {
       policy: { action_role: "owner", pre_filter: { keywords: ["release"] } } });
   });
 
+  it("draws a to-do's empty source list as a \"+\" chip on the classic page that opens the binding dialog, its linked work as a section", async () => {
+    bindings = [directionBinding];
+    await render(<TodosView selectedId={todo.id} />);
+    const chip = await vi.waitFor(() => {
+      const chip = host.querySelector<HTMLButtonElement>("[data-testid=todo-add-chip-source]");
+      expect(chip).toBeTruthy();
+      return chip!;
+    });
+    expect(chip.textContent).toBe("Source");
+    expect(chip.closest("[data-testid=todo-detail-add-chips]")).toBeTruthy();
+    expect(document.getElementById(chip.getAttribute("aria-describedby")!)?.textContent).toBe("Connect external source");
+    const section = host.querySelector<HTMLElement>('section[aria-label="External sources"]')!;
+    await wait(() => expect(section.querySelector("[data-todo-repositories]")?.textContent).toContain("Improve the sign-in flow"));
+    expect(section.textContent).not.toContain("No source connections yet");
+    await act(async () => chip.click());
+    await wait(() => expect(dialog().textContent).toContain("Connect external source"));
+  });
+
   it("keeps blank manual-source fields visible and opens the source ID only when its scope needs it", async () => {
     const drafts: ReferenceDraft[] = [];
     await render(<ManualReference onChange={(draft) => drafts.push(draft)} />);
@@ -290,6 +308,8 @@ describe("external sources in work and Inbox", () => {
     await click("Cancel", dialog());
 
     await render(<InboxDetail loaded item={inboxItem} />);
+    // a row of the item's ⋯ since the Inbox quick actions (2026-12)
+    await click("More");
     await click("Connect source to direction or to-do");
     await wait(() => expect(dialog().textContent).toContain("Channel default"));
     expect(policyOptions()).toEqual(workOptions);

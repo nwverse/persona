@@ -1322,6 +1322,7 @@ final class AppModel {
         InboxStore.shared.forget()
         TodoStore.shared.forget()
         TasksStore.shared.forget()
+        ConversationTopicsStore.shared.forget()
         forgetDemoChats()
         chats = [:]
         assistantCurrent = DemoHub.shared.mainConversation // Persona opens on a conversation, not a blank new one
@@ -1369,6 +1370,7 @@ final class AppModel {
         InboxStore.shared.forget()
         TodoStore.shared.forget()
         TasksStore.shared.forget()
+        ConversationTopicsStore.shared.forget()
         forgetDemoChats()
         chats = [:]
         subscribers = [:]
@@ -3649,6 +3651,7 @@ final class AppModel {
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
             // `assistant_pages` sent while the socket was down is gone: a hub with Dashboards has its places read again.
             if isHub, hubHellos > 1, hello.features.contains(DashboardsUI.feature) { extensionPlacesChanged() }
+            ConversationTopicsStore.shared.reconnect(group: group, features: Set(hello.features), api: api(group))
             #if os(iOS)
             if isHub { HomeWidgetData.shared.intakeChanged() }
             // `meeting_live` events sent while the socket was down are gone: the meetings on screen are read again (#3862).
@@ -3768,6 +3771,14 @@ final class AppModel {
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
             #endif
+        case .conversationTopics(let conversation, let version):
+            ConversationTopicsStore.shared.invalidate(
+                conversation: conversation,
+                version: version,
+                group: group,
+                features: features(group),
+                api: api(group)
+            )
         case .assistantSettings(let manager):
             if isHub { assistantSettingsChanged(manager: manager) }
         case .textLookupChanged:
@@ -3995,6 +4006,7 @@ final class AppModel {
         case .todos: "todos"
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
+        case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"
         case .textLookupChanged: "text_lookup_changed"
         case .personas: "personas"
@@ -5692,6 +5704,7 @@ final class AppModel {
         TodoStore.shared.reload()
         SavedPromptStore.shared.forget()
         SavedPromptStore.shared.reload()
+        ConversationTopicsStore.shared.forget()
         #if os(iOS)
         refreshStarred(reset: true)
         refreshPageVisibility()
@@ -5750,6 +5763,7 @@ final class AppModel {
             // the "/" list offers the new assistant's saved prompts, never the one before's (#9436)
             SavedPromptStore.shared.forget()
             SavedPromptStore.shared.reload()
+            ConversationTopicsStore.shared.forget()
         }
         let newChat = assistantNewChat
         Task {
