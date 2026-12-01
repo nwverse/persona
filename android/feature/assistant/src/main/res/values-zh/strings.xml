@@ -323,4 +323,7 @@
     <plurals name="assistant_undelivered_expired">
         <item quantity="other">%1$d 条消息未送达，需要你处理</item>
     </plurals>
+    <string name="assistant_sidebar_more_pages">更多</string>
+    <string name="assistant_sidebar_more_expand">展开更多页面</string>
+    <string name="assistant_sidebar_more_collapse">收起更多页面</string>
 </resources>

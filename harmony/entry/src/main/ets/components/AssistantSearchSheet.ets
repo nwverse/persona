@@ -269,6 +269,7 @@ export struct AssistantSearchSheet {
         .backgroundColor(Color.Transparent)
         .padding({ left: 0, right: 0 })
         .enterKeyType(EnterKeyType.Search)
+        .defaultFocus(true)
         .onChange((value: string) => {
           this.query = value;
           this.scheduleRemoteSearch();

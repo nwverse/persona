@@ -334,6 +334,40 @@ async function openQuickPaletteWithQuery(driver: Driver, query: string, step: st
   }
 }
 
+async function scrollHorizontalForId(
+  driver: Driver,
+  scrollerId: string,
+  targetId: string,
+  timeoutMs: number = 8000,
+  step: string = 'scrollHorizontalForId'
+): Promise<Component> {
+  await waitForId(driver, targetId, timeoutMs, step);
+  try {
+    const displaySize = await driver.getDisplaySize();
+    const scroller = await driver.findComponent(ON.id(scrollerId));
+    if (scroller) {
+      const sBounds = await scroller.getBounds();
+      const y = Math.floor((sBounds.top + sBounds.bottom) / 2);
+      const startX = Math.max(40, Math.min(displaySize.x - 40, sBounds.right - 24));
+      const endX = Math.max(20, sBounds.left + 24);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const current = await driver.findComponent(ON.id(targetId));
+        if (current) {
+          const b = await current.getBounds();
+          if (b.left >= 0 && b.right <= displaySize.x - 16) return current;
+        }
+        if (startX > endX + 40) {
+          await driver.swipe(startX, y, endX, y, 1200);
+          await driver.delayMs(250);
+        } else break;
+      }
+    }
+  } catch (err) {
+    logSmoke(step + ' horizontal swipe err=' + String(err));
+  }
+  return await waitForId(driver, targetId, 4000, step);
+}
+
 export default function nativeUiSmokeTests(): void {
   describe('NativeUiSmoke', (): void => {
     it('launches_demo_and_exercises_core_flagship_ui_journeys', 0, async (): Promise<void> => {
@@ -401,7 +435,7 @@ export default function nativeUiSmokeTests(): void {
       const kbItem = await waitOrScrollForId(driver, 'quick.palette.item.workspace:knowledge', 5000, 'knowledge:item');
       await kbItem.click();
       await waitForGone(driver, 'quick.palette.sheet', 4000, 'knowledge:palette_gone');
-      const recordingsTab = await waitForId(driver, 'knowledge.kind.recordings', 8000, 'knowledge:recordings_tab');
+      const recordingsTab = await scrollHorizontalForId(driver, 'knowledge.kinds', 'knowledge.kind.recordings', 8000, 'knowledge:recordings_tab');
       await recordingsTab.click();
       const recordingEntry = await waitOrScrollForId(driver, 'knowledge.entry.recordings.demo-recording-notes', 8000, 'knowledge:recording_entry');
       await recordingEntry.click();
