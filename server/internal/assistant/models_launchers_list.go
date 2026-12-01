@@ -484,7 +484,9 @@ func (s *Service) purposeProviders(ctx context.Context, machine, purposeID strin
 	stored := s.storedLaunchers(ctx)
 	current := slices.Clone(picker)
 	agyAssistant := picker == nil || slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool { return cmp.Or(l.AgentType, l.Agent) == "agy" && l.Assistant })
-	agyBuiltin := picker != nil && slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool { return cmp.Or(l.AgentType, l.Agent) == "agy" && l.Assistant && l.BuiltinCompanion })
+	agyBuiltin := picker != nil && slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool {
+		return cmp.Or(l.AgentType, l.Agent) == "agy" && l.Assistant && l.BuiltinCompanion
+	})
 	agyInboxPolicy := picker != nil && slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool {
 		return cmp.Or(l.AgentType, l.Agent) == "agy" && l.Assistant && l.BuiltinCompanion && l.InboxPolicy
 	})
@@ -688,13 +690,22 @@ func (s *Service) launcherModelResolution(ctx context.Context, machine, launcher
 }
 
 // askLauncherModels is machine's node's /model list of launcher name (node/launcher_models.go), with the models of
-// the plugin gateway behind it, one row per model (oneRowPerModel).
+// the plugin gateway behind it, one row per model (oneRowPerModel). A Claude Code row no one gave levels (not Claude
+// Code, not the provider's saved models) takes the catalog's for its model (catalogClaudeEfforts), unless the provider
+// explicitly declared it takes no effort (NoEffort); a typed one keeps none, as the apps offer every level for it.
 func (s *Service) askLauncherModels(ctx context.Context, machine, name string, refresh bool) (proto.LauncherModels, error) {
 	res, err := s.launcherModelRows(ctx, machine, name, refresh)
 	if err != nil {
 		return res, err
 	}
 	res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res))
+	claude := res.Agent == "" || res.Agent == "claude"
+	var saved map[string]proto.ProviderModel
+	if claude && !proto.IsExternalLauncher(name) {
+		if l, ok := s.managedNamed(ctx, name); ok && (l.Kind != "api" || messagesAPI(l.API)) {
+			saved = savedProviderModels(l)
+		}
+	}
 	for i, m := range res.Models {
 		res.Models[i].ResolvedOffered = false // only used with the node's original rows for legacy sessions
 		id := m.ID
@@ -704,6 +715,9 @@ func (s *Service) askLauncherModels(ctx context.Context, machine, name string, r
 		res.Models[i].Price = nil
 		if c, ok := catalogModel(id); ok && c.InheritedFrom == "" {
 			res.Models[i].Price = c.Price
+		}
+		if claude && len(m.Efforts) == 0 && !m.Custom && !savedModelForEffort(saved, m).NoEffort {
+			res.Models[i].Efforts = catalogClaudeEfforts(id)
 		}
 	}
 	s.cacheLauncherModelRows(ctx, machine, name, res.Models)
