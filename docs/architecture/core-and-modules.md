@@ -36,13 +36,14 @@ No code is renamed for the term. The names that already say "core" mean somethin
 ## The module contract
 
 One manifest concept, with the same field names on every platform: `schema/module.schema.json`. A module's manifest says
-who it is (`id`, `api`, `origin`: `builtin` or `extension`, `title`), what it depends on (`needs`: must be loaded; `wants`:
-used when loaded), and one list per kind of slot it adds to: `feature` (a wire feature flag), `hub_routes`, `mcp_tools`,
-`prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories`,
-`background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers` and
-`push_categories`. A module adds nothing it does not declare, and a host refuses a contribution the manifest does not
-name. Where an extension point exists or is filed, the slot uses its name (#13400 to #13403), so built-in modules and
-extensions share one registry shape and a module can later become an extension.
+who it is (`id`, `api`, `origin`: `builtin` or `extension`, `default`: `on` or `off`, omitted means `on`, `title`), what
+it depends on (`needs`: must be loaded; `wants`: used when loaded), and one list per kind of slot it adds to: `feature`
+(a wire feature flag), `hub_routes`, `mcp_tools`, `prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`,
+`composer_actions`, `chat_accessories`, `background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`,
+`node_programs`, `channel_kinds`, `frame_handlers` and `push_categories`. A module adds nothing it does not declare, and
+a host refuses a contribution the manifest does not name. Where an extension point exists or is filed, the slot uses its
+name (#13400 to #13403), so built-in modules and extensions share one registry shape and a module can later become an
+extension.
 
 **A disabled or excluded module is absent.** That is the contract: its routes answer 404, its tools and feature flags
 are not announced, it runs no loop, its settings keys stay stored but are hidden, and its tables stay. The core without
@@ -91,8 +92,8 @@ package. A module may later keep its own prompts in its own tree, under the same
 
 The manager loads modules once, in `assistant.New`, before `New` returns. Core routes are registered first so their real
 patterns reserve the core namespace. Module registration finishes during construction; background jobs start only with
-`Service.Run`. The kernel leaves out a module that is
-switched off, is written for another `api`, is not `builtin`, declares a slot the host does not serve yet, has a feature
+`Service.Run`. The kernel leaves out a module that is switched off, is written for another `api`, is not `builtin`,
+has a `default` other than omitted/`on`/`off`, declares a slot the host does not serve yet, has a feature
 that is not exactly `module.<its own id>`, has a route or tool that conflicts with the core or an already accepted
 module, needs a module that does not load (wherever it stands in the list; a cycle of needs loads none of them), or whose
 `Register` fails. A module registers after the modules it needs and after those it wants that load; otherwise list order
@@ -182,9 +183,12 @@ Because a missing flag means off, every flag a client gates on has to be announc
   or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules`, the opt-in ones
   of `modapi.OptInModules` and the ones installed extensions may supply, `modapi.ExtensionModules`, on any build) before
   showing the existing owner approval card; `null` or empty lists restore the default. Every module is on until
-  `disabled` names it, except an **opt-in** module (`modapi.OptInModules`: `execution-pools`), which is off until
-  `enabled` names it; `enabled` takes only opt-in ids, and an id in both lists is refused. A hub that saved execution
-  pools before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
+  `disabled` names it, except an **opt-in** module (whose manifest declares `"default": "off"`, kept in sync with
+  `modapi.OptInModules`: `execution-pools` so core-only builds know the opt-in ids too — checked by
+  `TestManifestDefaultMatchesOptInModules` in `server/internal/modules/all` and `scripts/test/test_module_schema.py`),
+  which is off until `enabled` names it; `enabled` takes only opt-in ids (from `modapi.OptInModules` or any module
+  handed to the kernel with `"default": "off"`), and an id in both lists is refused. A hub that saved execution pools
+  before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
   `disabled` names it. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
   next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
