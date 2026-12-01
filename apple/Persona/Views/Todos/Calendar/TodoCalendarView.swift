@@ -402,7 +402,9 @@ struct TodoCalendarView: View {
     /// Each to-do's state from its Agents' sessions (every session read, so only without `state`).
     private var sessionState: (TodoItem) -> TaskState {
         let lookup = TodosLogic.makeSessionLookup(AppModel.shared.allSessions(inFront: inFront))
-        return { TodosLogic.todoStatus($0, lookup: lookup) }
+        let all = todos
+        let views = TodoStore.shared.views
+        return { TodosLogic.resolvedTodoStatus($0, in: all, lookup: lookup, views: views) }
     }
 
     @ViewBuilder private func content(wide: Bool) -> some View {
