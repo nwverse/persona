@@ -323,4 +323,7 @@
     <plurals name="assistant_undelivered_expired">
         <item quantity="other">%1$d 件のメッセージが届いていません。確認が必要です</item>
     </plurals>
+    <string name="assistant_sidebar_more_pages">その他</string>
+    <string name="assistant_sidebar_more_expand">その他のページを表示</string>
+    <string name="assistant_sidebar_more_collapse">その他のページを閉じる</string>
 </resources>

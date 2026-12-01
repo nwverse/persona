@@ -1490,3 +1490,22 @@ A reconnect handler can run before the deployment worker resumes. Never send an 
 confirmation before reading the persisted hot-update intent: a replacement that omits its capability
 must not fall through to legacy confirmation. Let the active worker own confirmation; after a hub
 restart, resume the saved transaction and check its instance and complete Runner counts first.
+
+## A page opened by a launch argument comes back over Persona's page (2026-12-01, #19500)
+
+`-openShellPage <page>` and `-openAssistantPage <page>` are read by a debug `.task` on the Persona page's root, which
+runs again each time that root appears: a page sent back to the root (a first message from Health or a space starts
+there) is pushed back over it a moment later, over whatever the test waits for on the root. A test that has to see the
+root after leaving the page opens the page from the sidebar, as a person does (`FirstMessageFailedTests`); a launch
+argument is fine for a page the test never leaves. In the phone's sidebar drawer, New Chat and Settings float over the
+list's last rows and the list cannot scroll them clear: pick a row higher up, and scroll by one of the list's rows, since
+those foot buttons carry the sidebar's `assistant-sidebar` identifier too.
+
+## A `.combine` element's text is listed twice (2026-12-01, #19633)
+
+XCUITest (iOS 27.2) lists BeautifulUI's start error line over Persona's composer (`ShellErrorNote`: an icon and a `Text`
+in an `HStack` with `.accessibilityElement(children: .combine)`) as one static text labeled with the line's words. Its
+parts are still listed under it: the icon's image, and the `Text` as a static text with the same label. A query for
+that label finds two elements for one line, so a count of the matches said the words twice where the page draws them
+once (`FirstMessageFailedTests`, which checks that Persona's page says why once). To count the places a text is drawn,
+count the matches that have no match inside them (`places(saying:)`); to find one, any match does.
