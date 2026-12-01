@@ -2143,6 +2143,10 @@ struct Index {
       this.tokenUsageOpen = true;
       return;
     }
+    if (dest === 'search') {
+      this.fullSearchSheetShown = true;
+      return;
+    }
     if (dest === 'assistant') {
       this.openSpace('persona');
       return;

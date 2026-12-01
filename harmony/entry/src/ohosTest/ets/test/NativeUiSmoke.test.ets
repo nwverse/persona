@@ -412,6 +412,64 @@ export default function nativeUiSmokeTests(): void {
       await closeStarred.click();
       await waitForGone(driver, 'starred.sheet', 4000, 'starred:gone');
 
+      // 5b. ChatExportSheet (Markdown -> Card mode -> dark theme toggle -> close)
+      await openQuickPaletteWithQuery(driver, 'Export', 'chat_export');
+      const exportItem = await waitOrScrollForId(driver, 'quick.palette.item.action:export_chat', 5000, 'chat_export:item');
+      await exportItem.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'chat_export:palette_gone');
+      await waitForId(driver, 'export.sheet', 6000, 'chat_export:sheet');
+      const cardModeBtn = await waitForId(driver, 'export.mode.card', 4000, 'chat_export:card_mode');
+      await cardModeBtn.click();
+      await waitForId(driver, 'chat.export.card.canvas', 6000, 'chat_export:card_canvas');
+      const cardDarkBtn = await waitForId(driver, 'export.card.theme.dark', 4000, 'chat_export:card_dark');
+      await cardDarkBtn.click();
+      const closeExport = await waitForId(driver, 'export.close', 4000, 'chat_export:close');
+      await closeExport.click();
+      await waitForGone(driver, 'export.sheet', 4000, 'chat_export:gone');
+
+      // 5c. SpacesSheet (open -> release-ops -> verify spaces.md.edit -> back/close)
+      await openQuickPaletteWithQuery(driver, 'Spaces', 'spaces');
+      const spacesItem = await waitOrScrollForId(driver, 'quick.palette.item.action:open_spaces', 5000, 'spaces:item');
+      await spacesItem.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'spaces:palette_gone');
+      await waitForId(driver, 'spaces.sheet', 6000, 'spaces:sheet');
+      const releaseOps = await waitOrScrollForId(driver, 'spaces.item.release-ops', 8000, 'spaces:release_ops');
+      await releaseOps.click();
+      await waitOrScrollForId(driver, 'spaces.md.edit', 6000, 'spaces:md_edit');
+      const backSpaces = await waitForId(driver, 'spaces.sheet.close', 4000, 'spaces:back');
+      await backSpaces.click();
+      await driver.delayMs(250);
+      const closeSpaces = await waitForId(driver, 'spaces.sheet.close', 4000, 'spaces:close');
+      await closeSpaces.click();
+      await waitForGone(driver, 'spaces.sheet', 4000, 'spaces:gone');
+
+      // 5d. DirectionsSheet (open -> tap row -> verify detail -> back/close)
+      await openQuickPaletteWithQuery(driver, 'Directions', 'directions');
+      const directionsItem = await waitOrScrollForId(driver, 'quick.palette.item.action:open_directions', 5000, 'directions:item');
+      await directionsItem.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'directions:palette_gone');
+      await waitForId(driver, 'directions.sheet', 6000, 'directions:sheet');
+      const releaseDir = await waitOrScrollForId(driver, 'directions.row.demo-dir-release', 8000, 'directions:row');
+      await releaseDir.click();
+      await waitOrScrollForId(driver, 'directions.filed.demo-agent-review', 6000, 'directions:filed');
+      const backDirections = await waitForId(driver, 'directions.sheet.close', 4000, 'directions:back');
+      await backDirections.click();
+      await driver.delayMs(250);
+      const closeDirections = await waitForId(driver, 'directions.sheet.close', 4000, 'directions:close');
+      await closeDirections.click();
+      await waitForGone(driver, 'directions.sheet', 4000, 'directions:gone');
+
+      // 5e. StorageUsageSheet (open -> verify storage.map.volume -> close)
+      await openQuickPaletteWithQuery(driver, 'Storage', 'storage_map');
+      const storageItem = await waitOrScrollForId(driver, 'quick.palette.item.action:open_storage_map', 5000, 'storage_map:item');
+      await storageItem.click();
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'storage_map:palette_gone');
+      await waitForId(driver, 'storage.map.sheet', 6000, 'storage_map:sheet');
+      await waitOrScrollForId(driver, 'storage.map.volume', 8000, 'storage_map:volume');
+      const closeStorage = await waitForId(driver, 'storage.map.close', 4000, 'storage_map:close');
+      await closeStorage.click();
+      await waitForGone(driver, 'storage.map.sheet', 4000, 'storage_map:gone');
+
       // 6. Plan Card controls in demo-agent-review ("Review release checks")
       await openQuickPaletteWithQuery(driver, 'Review release checks', 'plan_card');
       const reviewAgent = await waitForPrefix(driver, 'quick.palette.item.agent:', 5000, 'plan_card:agent_item');

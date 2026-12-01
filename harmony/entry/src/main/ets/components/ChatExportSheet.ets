@@ -29,6 +29,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { ChatMessage, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { buildFileSharedData, buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { MarkdownText } from './MarkdownText';
 
 /**
@@ -47,14 +48,60 @@ export struct ChatExportSheet {
   @Local private sharing: boolean = false;
   @Local private mounted: boolean = true;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  private harmonyShareId: string = 'chat-export:' + util.generateRandomUUID();
 
   aboutToAppear(): void {
     this.mounted = true;
+    const winId = nativeHarmonyShare.resolveWindowId(this.getUIContext());
+    if (winId > 0) {
+      nativeHarmonyShare.register(this.harmonyShareId, winId, async () => {
+        if (!this.mounted) return { clarifyMessage: tr('harmony_share_empty') };
+        if (this.mode === 'card') {
+          if (this.cardModel.messages.length === 0) {
+            return { clarifyMessage: tr('harmony_share_empty') };
+          }
+          const pngUri = await this.captureCardPngUri();
+          const fileData = pngUri
+            ? buildFileSharedData(uniformTypeDescriptor.UniformDataType.PNG, pngUri, this.chatTitle)
+            : undefined;
+          if (fileData) return { data: fileData };
+        }
+        const textData = buildTextSharedData(this.chatTitle, this.exported.markdown);
+        if (!textData) return { clarifyMessage: tr('harmony_share_empty') };
+        return { data: textData };
+      });
+    }
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
     this.sharing = false;
+    nativeHarmonyShare.unregister(this.harmonyShareId);
+  }
+
+  private async captureCardPngUri(): Promise<string> {
+    let pixelMap: image.PixelMap | undefined = undefined;
+    let packer: image.ImagePacker | undefined = undefined;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!context || !context.cacheDir) return '';
+      pixelMap = await this.getUIContext().getComponentSnapshot().get('chat.export.card.canvas');
+      packer = image.createImagePacker();
+      const pngBuffer = await packer.packToData(pixelMap, { format: 'image/png', quality: 100 });
+      const filePath = this.prepareExportDir(context, '.png');
+      const file = fileIo.openSync(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(file.fd, pngBuffer);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      return fileUri.getUriFromPath(filePath);
+    } catch (_) {
+      return '';
+    } finally {
+      try { await packer?.release(); } catch (_) {}
+      try { await pixelMap?.release(); } catch (_) {}
+    }
   }
 
   @Computed get chatTitle(): string {

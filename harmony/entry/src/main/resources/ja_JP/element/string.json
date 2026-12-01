@@ -11779,6 +11779,118 @@
     {
       "name": "inbox_reply_policy_blocked",
       "value": "返信ポリシーによりこの項目の自動再試行が制限されています。"
+    },
+    {
+      "name": "shortcut_ask_persona",
+      "value": "Persona に聞く"
+    },
+    {
+      "name": "shortcut_pending_approvals",
+      "value": "承認待ち"
+    },
+    {
+      "name": "shortcut_quick_search",
+      "value": "クイック検索"
+    },
+    {
+      "name": "shortcut_voice_recording",
+      "value": "音声録音"
+    },
+    {
+      "name": "create_todo",
+      "value": "ToDo を作成"
+    },
+    {
+      "name": "todo_created_toast",
+      "value": "ToDo を作成しました"
+    },
+    {
+      "name": "read_aloud",
+      "value": "読み上げ"
+    },
+    {
+      "name": "read_aloud_stop",
+      "value": "読み上げを停止"
+    },
+    {
+      "name": "read_aloud_unavailable",
+      "value": "この端末では音声読み上げを利用できません。"
+    },
+    {
+      "name": "harmony_share_empty",
+      "value": "共有できるコンテンツがありません。"
+    },
+    {
+      "name": "harmony_share_demo_blocked",
+      "value": "デモモードの内容は外部共有できません。"
+    },
+    {
+      "name": "harmony_share_select_space",
+      "value": "共有するスペースを先に開いてください。"
+    },
+    {
+      "name": "image_inspector_title",
+      "value": "画像インスペクタ"
+    },
+    {
+      "name": "image_inspector_ocr",
+      "value": "テキスト抽出"
+    },
+    {
+      "name": "image_inspector_no_text",
+      "value": "画像から文字を検出できませんでした。"
+    },
+    {
+      "name": "vision_ocr_extract",
+      "value": "画像から文字を抽出 (OCR)"
+    },
+    {
+      "name": "vision_scan_document",
+      "value": "書類・表をスキャン"
+    },
+    {
+      "name": "vision_unavailable",
+      "value": "この端末では画像認識を利用できません。"
+    },
+    {
+      "name": "vision_ocr_inserted",
+      "value": "抽出したテキストを下書きに追加しました"
+    },
+    {
+      "name": "phone_look_hand_title",
+      "value": "片手操作レイアウト"
+    },
+    {
+      "name": "phone_look_hand_note",
+      "value": "エッジスクラブや最新ジャンプ、読み上げバーを利き手側に配置します。"
+    },
+    {
+      "name": "phone_look_hand_auto",
+      "value": "自動"
+    },
+    {
+      "name": "phone_look_hand_left",
+      "value": "左手"
+    },
+    {
+      "name": "phone_look_hand_right",
+      "value": "右手"
+    },
+    {
+      "name": "xiaoyi_section_widget",
+      "value": "ホーム画面ウィジェット"
+    },
+    {
+      "name": "xiaoyi_pin_widget_action",
+      "value": "Fleet Pulse ウィジェットを追加"
+    },
+    {
+      "name": "xiaoyi_pin_widget_note",
+      "value": "稼働状況と未完了タスクをホーム画面に固定します。"
+    },
+    {
+      "name": "xiaoyi_pin_widget_added",
+      "value": "ウィジェットをホーム画面に追加しました"
     }
   ]
 }

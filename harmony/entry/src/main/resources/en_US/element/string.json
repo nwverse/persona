@@ -11779,6 +11779,118 @@
     {
       "name": "inbox_reply_policy_blocked",
       "value": "Reply policy blocked automatic retry for this item."
+    },
+    {
+      "name": "shortcut_ask_persona",
+      "value": "Ask Persona"
+    },
+    {
+      "name": "shortcut_pending_approvals",
+      "value": "Pending Approvals"
+    },
+    {
+      "name": "shortcut_quick_search",
+      "value": "Quick Search"
+    },
+    {
+      "name": "shortcut_voice_recording",
+      "value": "Voice Recording"
+    },
+    {
+      "name": "create_todo",
+      "value": "Create To-do"
+    },
+    {
+      "name": "todo_created_toast",
+      "value": "To-do created"
+    },
+    {
+      "name": "read_aloud",
+      "value": "Read Aloud"
+    },
+    {
+      "name": "read_aloud_stop",
+      "value": "Stop Reading"
+    },
+    {
+      "name": "read_aloud_unavailable",
+      "value": "On-device speech engine is unavailable on this device."
+    },
+    {
+      "name": "harmony_share_empty",
+      "value": "No shareable content on this screen yet."
+    },
+    {
+      "name": "harmony_share_demo_blocked",
+      "value": "Demo mode content cannot be shared externally."
+    },
+    {
+      "name": "harmony_share_select_space",
+      "value": "Open a Space first to share it."
+    },
+    {
+      "name": "image_inspector_title",
+      "value": "Image Inspector"
+    },
+    {
+      "name": "image_inspector_ocr",
+      "value": "Extract Text"
+    },
+    {
+      "name": "image_inspector_no_text",
+      "value": "No readable text detected in this image."
+    },
+    {
+      "name": "vision_ocr_extract",
+      "value": "Extract Text (OCR)"
+    },
+    {
+      "name": "vision_scan_document",
+      "value": "Scan Document / Table"
+    },
+    {
+      "name": "vision_unavailable",
+      "value": "Vision recognition is unavailable on this device."
+    },
+    {
+      "name": "vision_ocr_inserted",
+      "value": "Extracted text added to draft"
+    },
+    {
+      "name": "phone_look_hand_title",
+      "value": "One-Handed Reach"
+    },
+    {
+      "name": "phone_look_hand_note",
+      "value": "Moves edge scrubber, jump button, and audio minibar to your active hand."
+    },
+    {
+      "name": "phone_look_hand_auto",
+      "value": "Auto"
+    },
+    {
+      "name": "phone_look_hand_left",
+      "value": "Left"
+    },
+    {
+      "name": "phone_look_hand_right",
+      "value": "Right"
+    },
+    {
+      "name": "xiaoyi_section_widget",
+      "value": "Home Screen Widget"
+    },
+    {
+      "name": "xiaoyi_pin_widget_action",
+      "value": "Pin Fleet Pulse Widget"
+    },
+    {
+      "name": "xiaoyi_pin_widget_note",
+      "value": "Pin live agent counts and open to-dos directly to your home screen."
+    },
+    {
+      "name": "xiaoyi_pin_widget_added",
+      "value": "Widget pinned to home screen"
     }
   ]
 }

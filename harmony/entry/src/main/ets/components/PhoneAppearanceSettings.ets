@@ -15,6 +15,8 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
+import { HAND_PREFERENCE_MODES, HandPreferenceMode } from '../core/HandPreference';
+import { nativeHandPreference, NativeHandPreference } from '../platform/NativeHandPreference';
 
 const NAVIGATION: string[] = ['merged','separate'];
 const DISPLAY: string[] = ['avatar','compact','cards','list'];
@@ -43,6 +45,7 @@ export struct PhoneAppearanceSettings {
   aboutToDisappear(): void { this.owner = undefined; }
   @Local textSize: PhoneTextSizePreference = phoneTextSize;
   @Local environment: NativeEnvironment = nativeEnvironment;
+  @Local handPreference: NativeHandPreference = nativeHandPreference;
 
   private selected(page: string): string {
     if (page === 'phone_look_color') return this.look.accentId;
@@ -265,6 +268,70 @@ export struct PhoneAppearanceSettings {
       .width('100%')
       .margin({ top: 16 })
     }
+  }
+  @Builder handPreferenceCard() {
+    Column({ space: Tokens.spaceS }) {
+      Row({ space: Tokens.spaceM }) {
+        SymbolGlyph($r('sys.symbol.hand_point_up_tap'))
+          .fontSize('22vp')
+          .fontColor([Colors.iconAccent])
+          .width(32)
+          .accessibilityLevel('no')
+        Column({ space: Tokens.spaceXxs }) {
+          Text(tr('phone_look_hand_title'))
+            .fontSize(Tokens.typeBody)
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+            .fontColor(Colors.ink)
+          Text(tr('phone_look_hand_note'))
+            .fontSize(Tokens.typeCaption)
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontColor(Colors.secondary)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+
+      Row({ space: Tokens.spaceXxs }) {
+        ForEach(HAND_PREFERENCE_MODES.slice(), (key: HandPreferenceMode) => {
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr('phone_look_hand_' + key))
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .maxFontScale(Tokens.interfaceScaleFor(14))
+              .fontColor(this.handPreference.mode === key ? $r('app.color.phone_filter_segment_ink') : Colors.ink)
+              .maxLines(1)
+          }
+          .layoutWeight(1)
+          .height(32)
+          .padding({ left: 6, right: 6 })
+          .borderRadius(Tokens.radiusCapsule)
+          .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+          .backgroundColor(this.handPreference.mode === key ? $r('app.color.phone_filter_segment_fill') : Color.Transparent)
+          .animation(Motion.state(this.environment.reduceMotion))
+          .accessibilityText(tr('phone_look_hand_title') + ' · ' + tr('phone_look_hand_' + key))
+          .accessibilitySelected(this.handPreference.mode === key)
+          .onClick(() => {
+            if (this.active && this.route === 'appearance') {
+              Haptics.selection();
+              void this.handPreference.setMode(key);
+            }
+          })
+          .id('settings.appearance.hand.' + key)
+        }, (key: HandPreferenceMode) => key)
+      }
+      .width('100%')
+      .padding(2)
+      .backgroundColor(Colors.control)
+      .borderRadius(Tokens.capsule)
+    }
+    .width('100%')
+    .padding({ left: 14, right: 16, top: 12, bottom: 12 })
+    .backgroundColor(Colors.card(true))
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(this.environment.dark))
+    .margin({ top: 16 })
   }
   @Builder caption(value: string) {
     Text(tr(value)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
@@ -490,6 +557,7 @@ export struct PhoneAppearanceSettings {
             Text(tr('phone_look_section')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
               .width('100%').height(PhoneStyle.formSize(40.3,47.5,this.environment.fontScale)).padding({left:20}).id('settings.appearance.section')
             this.overview()
+            this.handPreferenceCard()
             this.nextSuggestionsSwitch()
             if (this.model.agentsDisplaySupported) this.herdrTabSwitch()
             if (this.model.keepSeenUnreadSupported) this.keepSeenUnreadSwitch()

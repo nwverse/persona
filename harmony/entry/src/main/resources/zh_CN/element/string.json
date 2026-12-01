@@ -11779,6 +11779,118 @@
     {
       "name": "inbox_reply_policy_blocked",
       "value": "回复策略限制了该条目的自动重试。"
+    },
+    {
+      "name": "shortcut_ask_persona",
+      "value": "询问 Persona"
+    },
+    {
+      "name": "shortcut_pending_approvals",
+      "value": "待处理审批"
+    },
+    {
+      "name": "shortcut_quick_search",
+      "value": "快速搜索"
+    },
+    {
+      "name": "shortcut_voice_recording",
+      "value": "语音记录"
+    },
+    {
+      "name": "create_todo",
+      "value": "创建待办"
+    },
+    {
+      "name": "todo_created_toast",
+      "value": "已创建待办"
+    },
+    {
+      "name": "read_aloud",
+      "value": "朗读"
+    },
+    {
+      "name": "read_aloud_stop",
+      "value": "停止朗读"
+    },
+    {
+      "name": "read_aloud_unavailable",
+      "value": "当前设备暂不支持离线语音朗读。"
+    },
+    {
+      "name": "harmony_share_empty",
+      "value": "当前页面暂无可分享内容。"
+    },
+    {
+      "name": "harmony_share_demo_blocked",
+      "value": "演示模式内容不支持跨设备分享。"
+    },
+    {
+      "name": "harmony_share_select_space",
+      "value": "请先打开一个空间再进行分享。"
+    },
+    {
+      "name": "image_inspector_title",
+      "value": "图片查看"
+    },
+    {
+      "name": "image_inspector_ocr",
+      "value": "提取文字"
+    },
+    {
+      "name": "image_inspector_no_text",
+      "value": "未在图片中识别到文字。"
+    },
+    {
+      "name": "vision_ocr_extract",
+      "value": "图片文字识别 (OCR)"
+    },
+    {
+      "name": "vision_scan_document",
+      "value": "扫描文档 / 表格"
+    },
+    {
+      "name": "vision_unavailable",
+      "value": "当前设备暂不支持视觉识别。"
+    },
+    {
+      "name": "vision_ocr_inserted",
+      "value": "已提取文字到输入框"
+    },
+    {
+      "name": "phone_look_hand_title",
+      "value": "单手操作适配"
+    },
+    {
+      "name": "phone_look_hand_note",
+      "value": "自动或手动将边缘进度条、回到底部按钮与朗读浮窗贴合惯用手。"
+    },
+    {
+      "name": "phone_look_hand_auto",
+      "value": "自动"
+    },
+    {
+      "name": "phone_look_hand_left",
+      "value": "左手"
+    },
+    {
+      "name": "phone_look_hand_right",
+      "value": "右手"
+    },
+    {
+      "name": "xiaoyi_section_widget",
+      "value": "桌面服务卡片"
+    },
+    {
+      "name": "xiaoyi_pin_widget_action",
+      "value": "添加 Fleet Pulse 卡片到桌面"
+    },
+    {
+      "name": "xiaoyi_pin_widget_note",
+      "value": "将实时任务状态与待办统计直接固定到系统桌面。"
+    },
+    {
+      "name": "xiaoyi_pin_widget_added",
+      "value": "服务卡片已添加到桌面"
     }
   ]
 }
