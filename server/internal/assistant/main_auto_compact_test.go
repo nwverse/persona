@@ -298,6 +298,10 @@ func TestMainAutoCompactFallbackStepsBytesAndCompactionBoundary(t *testing.T) {
 		row.Rev = 350
 		f.setSessions("server", row)
 		f.setItems(makeMainAutoCompactStepItems(181, 350, time.Time{})...)
+		read, ok := s.readMainSession(ctx, "server", mainID)
+		if !ok || !read.ContextSampleTime().Equal(row.ContextSampleTime()) {
+			t.Fatalf("sample readback: ok=%v got=%v want=%v", ok, read.ContextSampleTime(), row.ContextSampleTime())
+		}
 		s.noteMainAutoCompactTurnEnded(ctx, "server", mainID)
 		s.mainAutoCompactTurnSettled(ctx, "server", mainID)
 		if compacts.Load() != 1 {
@@ -1108,5 +1112,57 @@ func TestMainAutoCompactRequestSampleFreshness(t *testing.T) {
 				t.Fatalf("got %q probe=%v stale=%v", reason, probe, stale)
 			}
 		})
+	}
+}
+
+func TestMainAutoCompactFreshContextAfterProbeSuppressesFallback(t *testing.T) {
+	ctx := context.Background()
+	id := "claude-refreshed-after-probe"
+	s, f, _, _ := newMainAutoCompactTestFixture(t, id)
+	var compacts atomic.Int32
+	f.answerNode(DeviceAssistantCompact, func(string, json.RawMessage) (any, error) {
+		compacts.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+	row := proto.Session{SessionID: id, Assistant: true, Agent: "claude", Status: proto.StatusDone, Rev: 10, ContextWindow: 1000000}
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{row}})
+	row.Rev = 20
+	row.SetOutputTokens(145948)
+	f.setSessions("server", row)
+	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
+		row.ContextTokens = 197618
+		row.SetContextSampleTime(time.Date(2026, 11, 24, 12, 0, 1, 0, time.UTC))
+		// fakeHub holds its mutex while answering a node call.
+		f.sessions["server"] = []proto.Session{row}
+		return map[string]any{"items": makeMainAutoCompactStepItems(1, 170, time.Time{})}, nil
+	})
+	s.noteMainAutoCompactTurnEnded(ctx, "server", id)
+	s.mainAutoCompactTurnSettled(ctx, "server", id)
+	if compacts.Load() != 0 {
+		t.Fatalf("fresh below-threshold context after probe compacted %d times", compacts.Load())
+	}
+}
+
+func TestMainAutoCompactRPCPreservesAutomaticOrigin(t *testing.T) {
+	ctx := context.Background()
+	id := "claude-automatic-origin"
+	s, f, _, _ := newMainAutoCompactTestFixture(t, id)
+	var called bool
+	f.answerNode(DeviceAssistantCompact, func(_ string, raw json.RawMessage) (any, error) {
+		var args map[string]any
+		if err := json.Unmarshal(raw, &args); err != nil {
+			t.Fatal(err)
+		}
+		if args["compact_origin"] != "auto" {
+			t.Errorf("origin = %v, want auto", args["compact_origin"])
+		}
+		called = true
+		return map[string]any{"ok": true}, nil
+	})
+	f.setSessions("server", proto.Session{SessionID: id, Assistant: true, Agent: "claude", Status: proto.StatusDone, Rev: 10, ContextTokens: 350000, ContextWindow: 1000000})
+	s.noteMainAutoCompactTurnEnded(ctx, "server", id)
+	s.mainAutoCompactTurnSettled(ctx, "server", id)
+	if !called {
+		t.Fatal("automatic compaction not called")
 	}
 }

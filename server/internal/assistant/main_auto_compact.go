@@ -662,7 +662,7 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 	b.mu.Unlock()
 
 	cctx, cancel := context.WithTimeout(ctx, b.callTimeoutPeriod())
-	err := s.call(cctx, machine, DeviceAssistantCompact, map[string]any{"session_id": sid}, nil)
+	err := s.call(cctx, machine, DeviceAssistantCompact, map[string]any{"session_id": sid, "compact_origin": "auto"}, nil)
 	cancel()
 
 	b.mu.Lock()
