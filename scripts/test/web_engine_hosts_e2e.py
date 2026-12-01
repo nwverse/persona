@@ -110,7 +110,8 @@ def run(browser, base, hub, token, size, theme, shots, part="all"):
     # New Agent on the studio: "Open in" lists the enabled hosts that can start sessions, Orca the default now.
     page.evaluate("localStorage.setItem('new.machine', 'studio')")
     page.goto(base + "/overview")
-    page.get_by_text("Mac Studio").first.wait_for()  # the app is up and listens for openNewAgent
+    page.wait_for_selector("main")  # the app is up and listens for openNewAgent (a phone shows no computer names here)
+    page.wait_for_timeout(500)
     page.evaluate("import('/src/lib/new-agent.ts').then(m => m.openNewAgent())")
     hosts = page.locator('[data-testid="start-host"]')
     expect(hosts).to_have_count(1)
