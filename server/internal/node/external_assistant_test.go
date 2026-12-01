@@ -58,18 +58,11 @@ esac
 
 func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, modelExecution, func(string)) {
 	t.Helper()
-	trustRoot, err := os.MkdirTemp("", "external-assistant-")
+	// The CLI fixture uses this test's TempDir for its files and fake home.
+	trustRoot, err := filepath.EvalSymlinks(filepath.Dir(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(trustRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	trustRoot, err = filepath.EvalSymlinks(trustRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(trustRoot) })
 	previousRoot := externalAdapterTrustRoot
 	externalAdapterTrustRoot = trustRoot
 	t.Cleanup(func() { externalAdapterTrustRoot = previousRoot })
