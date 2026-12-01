@@ -21,7 +21,7 @@ describe("criterion evidence", () => {
   });
   it("does not present old observations as current", () => {
     const html = renderToStaticMarkup(<AcceptanceEvidence todo={{ ...todo, pr_status: {
-      url: "https://github.com/example/demo/pull/12", state: "merged", draft: false,
+      url: "https://github.com/example/demo/pull/12", state: "open", draft: false,
       review: "approved", checks: "success", conflicts: false, checked_at: "2000-01-01T00:00:00Z",
     } }} entry={{ criterion: "PR delivered", mark: "met", evidence: "https://github.com/example/demo/pull/12" }} />);
     expect(html).toContain("状态未知");
@@ -56,4 +56,10 @@ it("renders drive and share evidence from linked Windows nodes", () => {
   expect(html).toContain("<img");
   expect(html).toContain('alt="preview.png"');
  }
+});
+
+it("keeps an old confirmed merge visible", () => {
+ const html=renderToStaticMarkup(<AcceptanceEvidence todo={{...todo,pr_status:{url:"https://github.com/example/demo/pull/12",state:"merged",draft:false,review:"approved",checks:"success",conflicts:false,checked_at:"2000-01-01T00:00:00Z"}}} entry={{criterion:"Delivery",mark:"met",evidence:"https://github.com/example/demo/pull/12"}} />);
+ expect(html).toContain("已合入");
+ expect(html).not.toContain("状态未知");
 });
