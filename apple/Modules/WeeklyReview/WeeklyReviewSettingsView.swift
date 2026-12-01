@@ -126,11 +126,32 @@ private struct WeeklyReviewSourcesSection: View {
                                   next.sources.assistant = on
                                   save(next)
                               }))
+            row(String(localized: "What You Wrote to Persona"),
+                String(localized: "Your messages in Persona's conversations, except health ones"),
+                Theme.Icon.conversation, "conversations", \.conversations)
+            row(String(localized: "What the Agents Concluded"), String(localized: "The one line each Agent turn ends with"),
+                Theme.Icon.agents, "agents", \.agents)
+            row(String(localized: "Chats and Mail"), String(localized: "What your knowledge base keeps of them"),
+                Theme.Icon.messages, "chats", \.chats)
+            row(String(localized: "Projects and Meetings"),
+                String(localized: "Project timelines and meeting minutes in your knowledge base"),
+                Theme.Icon.knowledge, "knowledge", \.knowledge)
         } header: {
             Text("What the Review Reads")
         } footer: {
-            Text("A source that is off is left out, and the review says so on its last page.")
+            Text("A source that is off is left out, and the review says so on its last page. What Persona reads is condensed each day into a few points by your model, and the review keeps only those points. Health data is never read.")
         }
+    }
+
+    /// One of the sources the day digests read.
+    private func row(_ title: String, _ detail: String, _ symbol: String, _ id: String,
+                     _ source: WritableKeyPath<WeeklyReviewSettingsSources, Bool>) -> some View {
+        SettingsSwitchRow(title: title, detail: detail, symbol: symbol, titleLines: 2, accessibilityID: "weekly-review-source-\(id)",
+                          isOn: Binding(get: { settings.sources[keyPath: source] }, set: { on in
+                              var next = settings
+                              next.sources[keyPath: source] = on
+                              save(next)
+                          }))
     }
 }
 
