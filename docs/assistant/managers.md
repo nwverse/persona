@@ -9,11 +9,12 @@ A manager is the assistant's process, `personad assistant` (`docs/assistant/assi
 
 ## Repository references
 
-Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`, not a hub-wide catalog.
-The document uses Settings CAS and a revision; at most 200 active records contain a stable ID, provider, HTTP(S)
-instance, full namespace path, canonical URL, optional name/aliases/purpose and `verified_at`. No credentials,
-computer or checkout are stored. HTTP(S), `git@host:path.git` and `ssh://git@host/path.git` normalize to the same
-identity. GitHub Enterprise and self-hosted GitLab require an explicit provider; nested GitLab groups are preserved.
+Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`. The document uses
+Settings CAS and one revision for its at most 200 active records. Each record has a stable ID, provider, HTTP(S)
+instance, full namespace path, canonical URL, and optional name, aliases and purpose. Only a successful provider check
+sets `verified_at`. The catalog stores addresses and metadata without credentials, computers or checkout locations.
+In the default save mode, GitHub Enterprise and self-hosted GitLab require an explicit provider. Nested GitLab groups
+are preserved.
 A provider extension (#10330, `docs/extensions/repository-providers.md`) is the source of the hosts it claims: an
 address on one of them with no provider chosen goes to it (`repo.parse`, then `repo.check` when saving), its provider
 is `ext:<extension>/<contribution>`, and its name is kept as `provider_name`. An explicit `github` / `gitlab` still wins.
@@ -33,8 +34,8 @@ GitLab paths without `/-/` keep every namespace segment; ambiguous old page URLs
 segments. Explicit credential-bearing URLs and credential query parameters remain invalid. Only exact known
 aliases (`www.github.com`, `api.github.com/repos/...`, SSH `ssh.github.com` and `altssh.gitlab.com`) map to public
 providers; lookalike subdomains never imply trust. Public HTTP/SSH references become HTTPS web roots. Custom
-instances keep their web scheme/port, while an unknown SSH port cannot imply a web port. No `.git`, page suffix,
-query, fragment or clone form is stored. Static parsing never claims remote existence.
+instances keep their web scheme and port. SSH ports never imply web ports. Canonical URLs omit the `.git` suffix,
+page suffix, query and fragment. Static parsing never claims remote existence.
 
 The checker makes one anonymous GitHub REST or GitLab projects metadata GET, never a Git subprocess, clone, content
 fetch or model call. Its total budget stays eight seconds (including DNS/body), with three-second TCP/TLS limits,
@@ -54,16 +55,33 @@ also require the HTTP proxy to permit CONNECT to their port. A rate limit is not
 The shared server routes serve every caller; repository binding UI currently exists only on the web, not Apple or
 Android. Browser fixtures cover synthetic saves, while Go route and isolated database tests cover persistence.
 
-The manager-owned `/api/v1/assistant/repositories` routes list/create; `/{id}` reads/updates/unbinds;
-`/preview` parses without contacting a remote (a provider extension's address is read by that extension, answering
-`provider_name` beside the identity); `GET /providers` lists the sources (`docs/protocol/protocol.md`). Mutations require full access. `/{id}/restore` accepts the unbind
-receipt once within ten minutes and restores the original ID and verification evidence, without a new probe.
-The latest 20 removed references are retained for undo. A failed persistence acknowledgement is not success.
+The manager-owned `/api/v1/assistant/repositories` routes list and create bindings. `/{id}` reads, updates and unbinds
+one binding. `/preview` parses an address, and an extension's preview includes its `provider_name` beside the identity.
+`GET /providers` lists the sources (`docs/protocol/protocol.md`). Preview and mutations require full access.
+`/{id}/restore` accepts the unbind receipt once within ten minutes and restores the original ID and verification
+evidence. The latest 20 removed references are retained for undo.
 
-Creation and remote-identity changes require positive, matching provider repository metadata (including empty
-repositories). Descriptive edits and reads do not probe or synchronize. Checks are anonymous and establish only
-existence, never identity, membership, ownership, roles or push permission. Hidden/private 404, login HTML,
-authentication failures, rate limits, timeouts and ambiguous metadata cannot pass verification.
+For an offline save (#19417), send `save_mode: "reference"` to `POST /preview`, `POST /api/v1/assistant/repositories`
+or `PUT /api/v1/assistant/repositories/{id}` with a bare HTTPS or Git SSH repository root. Leave `provider` unset or
+send `"reference"`. The server parses the address locally and rejects credentials, query strings and fragments.
+HTTPS and SSH forms with the same host and path share one canonical HTTPS root. The root drops default ports and a
+trailing `.git`, preserves path case on custom hosts and retains only a nondefault port supplied on an HTTPS address.
+An optional `clone_url` must resolve to the same root. Preview returns the canonical URL in `identity` and the proposed
+`name` (derived from the last path component when omitted) so the owner can confirm before saving. Preview leaves the
+catalog and its revision untouched.
+
+Catalog HTTP responses derive `verification_status` from `verified_at`. Offline rows are `"unverified"` and omit
+`verified_at`. Checked rows with a saved timestamp are `"verified"`. The list advertises
+`supports_repository_references: true`. Append `?include_references=true` to the list or detail GET to read unverified
+rows. Older clients receive the verified rows with the same catalog revision. Updates target a single ID, so editing
+the older view preserves hidden rows.
+
+Omit `save_mode` to use the provider-checked path. Creation and remote identity changes require positive, matching
+provider metadata, including for empty repositories. To check an offline row, send a provider-checked `PUT /{id}` with
+its address, the provider selection used for a checked save, and the details to keep. A successful check keeps the ID
+and records `verified_at`. A failed check leaves the row and revision intact. Descriptive edits of verified rows retain
+their timestamp. Checks establish existence only. Hidden/private 404, login HTML, authentication failures, rate limits,
+timeouts and ambiguous metadata cannot pass verification.
 
 Checks retain a self-hosted instance's HTTP(S) scheme and web port, reject redirects, use no repository
 cookies/credentials, cap body/headers/time, validate all DNS answers and dial pinned numeric destinations with
