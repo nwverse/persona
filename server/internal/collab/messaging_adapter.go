@@ -490,7 +490,7 @@ func (a *MessagingAdapter) visibleGroups(ctx context.Context, pinnedOnly bool) (
 }
 
 func (a *MessagingAdapter) projectConversation(ctx context.Context, g collabwire.Group) (wire.MessagingConversation, error) {
-	msgs, _, _, err := a.engine.ListGroupMessages(ctx, g.ID, 0, 0, 100)
+	msgs, err := a.engine.listAllMessages(ctx, g.ID)
 	if err != nil {
 		return wire.MessagingConversation{}, err
 	}

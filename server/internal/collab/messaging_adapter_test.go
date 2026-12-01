@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -334,5 +335,67 @@ func TestMessagingCollabAdapterInlineMentionPartsNoDuplication(t *testing.T) {
 				t.Fatalf("mention user_ids mismatch: want %v, got %v", tc.wantMentionIDs, gotMentionIDs)
 			}
 		})
+	}
+}
+
+func TestMessagingCollabAdapterUnreadAndMentionBeyond100Messages(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{Mode: collabwire.RunPolicyModeLinear})
+
+	// Append 125 messages from p_coder, with an @p_owner mention early at position 5 (outside the latest 100 messages).
+	const totalMsgs = 125
+	for i := 1; i <= totalMsgs; i++ {
+		clock.Advance(time.Second)
+		req := collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_coder",
+			Text:     fmt.Sprintf("status update #%d", i),
+		}
+		if i == 5 {
+			req.Text = "@p_owner early escalation at message 5"
+			req.Mentions = []collabwire.ParticipantID{"p_owner"}
+		}
+		if _, err := eng.PostMessage(ctx, req); err != nil {
+			t.Fatalf("PostMessage(#%d): %v", i, err)
+		}
+	}
+
+	// Owner read up to position 2 -> positions 3..125 (123 messages) are unread, including the @mention at position 5.
+	if err := eng.MarkGroupRead(ctx, g.ID, "p_owner", 2); err != nil {
+		t.Fatalf("MarkGroupRead(2): %v", err)
+	}
+
+	adapter := collab.NewMessagingAdapter(eng, collab.WithOwnerParticipant("p_owner", "Owner"))
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/messaging/collab/", adapter.Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var convs wire.MessagingConversationPage
+	doValidatedMessagingRequest(t, srv, http.MethodGet, "/api/v1/messaging/collab/conversations", nil, "MessagingConversationPage", &convs)
+	if len(convs.Conversations) != 1 {
+		t.Fatalf("expected 1 conversation, got %d", len(convs.Conversations))
+	}
+	c := convs.Conversations[0]
+	if c.Unread != 123 {
+		t.Fatalf("expected Unread=123 beyond 100-message window, got %d", c.Unread)
+	}
+	if !c.Mentioned || c.MentionPosition != "5" {
+		t.Fatalf("expected Mentioned=true at position 5, got mentioned=%v pos=%q", c.Mentioned, c.MentionPosition)
+	}
+	if c.Preview != "status update #125" {
+		t.Fatalf("expected latest message preview %q, got %q", "status update #125", c.Preview)
+	}
+
+	// Advance read position past message 5 -> unread drops to 120 and mention badge clears.
+	doValidatedMessagingRequest(t, srv, http.MethodPost, "/api/v1/messaging/collab/conversations/grp_core/read",
+		wire.MessagingReadReport{Position: "5"}, "", nil)
+	var convsAfter wire.MessagingConversationPage
+	doValidatedMessagingRequest(t, srv, http.MethodGet, "/api/v1/messaging/collab/conversations", nil, "MessagingConversationPage", &convsAfter)
+	c = convsAfter.Conversations[0]
+	if c.Unread != 120 || c.Mentioned || c.MentionPosition != "" {
+		t.Fatalf("expected Unread=120 with mention cleared after reading pos 5, got unread=%d mentioned=%v pos=%q",
+			c.Unread, c.Mentioned, c.MentionPosition)
 	}
 }

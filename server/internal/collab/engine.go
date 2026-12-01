@@ -52,7 +52,7 @@ func WithMessagingChangedSink(fn MessagingChangedSink) EngineOption {
 // Engine coordinates virtual collaboration groups, Run.policy state machines (linear and roundtable), single-turn
 // TurnPermit tokens, owner takeover epochs, and the formal OrgNode / ReportingEdge / OKR graph.
 type Engine struct {
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	store          Store
 	clock          func() time.Time
 	seq            atomic.Uint64
@@ -134,6 +134,12 @@ func (e *Engine) RegisterPolicyKernel(kernel PolicyKernel) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.policies[kernel.Mode()] = kernel
+}
+
+func (e *Engine) policyKernel(mode collabwire.RunPolicyMode) PolicyKernel {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.policies[mode]
 }
 
 // CreateGroup initializes a new virtual collaboration group with Epoch=1 and normalized DefaultPolicy.
@@ -1687,7 +1693,7 @@ func (e *Engine) BuildTurnContext(ctx context.Context, permit collabwire.TurnPer
 	if err != nil {
 		return collabwire.TurnContextPack{}, err
 	}
-	kernel := e.policies[run.Policy.Mode]
+	kernel := e.policyKernel(run.Policy.Mode)
 	if kernel == nil {
 		return buildScopedTurnContext(g, run, permit, msgs), nil
 	}
@@ -1702,6 +1708,33 @@ func (e *Engine) ListGroupMessages(ctx context.Context, groupID collabwire.Group
 		return nil, false, false, fmt.Errorf("%w: group %s", ErrNotFound, groupID)
 	}
 	return e.store.ListMessages(ctx, groupID, beforePos, afterPos, limit)
+}
+
+func (e *Engine) listAllMessages(ctx context.Context, groupID collabwire.GroupID) ([]collabwire.GroupMessage, error) {
+	const pageSize = 256
+	var chunks [][]collabwire.GroupMessage
+	var beforePos int64
+	total := 0
+	for {
+		page, hasOlder, _, err := e.store.ListMessages(ctx, groupID, beforePos, 0, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		chunks = append(chunks, page)
+		total += len(page)
+		if !hasOlder || (beforePos > 0 && page[0].Position >= beforePos) {
+			break
+		}
+		beforePos = page[0].Position
+	}
+	all := make([]collabwire.GroupMessage, 0, total)
+	for i := len(chunks) - 1; i >= 0; i-- {
+		all = append(all, chunks[i]...)
+	}
+	return all, nil
 }
 
 func (e *Engine) issuePermitLocked(groupID collabwire.GroupID, runID collabwire.GroupRunID, epoch int, speakerID collabwire.ParticipantID, round int, now, deadline time.Time) collabwire.TurnPermit {
@@ -1767,7 +1800,7 @@ func (e *Engine) partitionMentionTargetsLocked(
 }
 
 func (e *Engine) listRunMessagesLocked(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID) ([]collabwire.GroupMessage, error) {
-	all, _, _, err := e.store.ListMessages(ctx, groupID, 0, 0, 10_000)
+	all, err := e.listAllMessages(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}

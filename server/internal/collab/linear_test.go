@@ -771,3 +771,85 @@ func TestAddMemberUpdatePreservesJoinedAtOrderAndDoesNotReemitJoin(t *testing.T)
 		t.Fatalf("expected ListMembers order [p_owner p_coder p_reviewer] preserved, got %+v", members)
 	}
 }
+
+type testLinearPolicyKernel struct{}
+
+func (testLinearPolicyKernel) Mode() collabwire.RunPolicyMode { return collabwire.RunPolicyModeLinear }
+
+func (testLinearPolicyKernel) Eligible(_ collabwire.RunPolicy, members []collabwire.GroupMember) []collabwire.ParticipantID {
+	var out []collabwire.ParticipantID
+	for _, m := range members {
+		if m.Kind != collabwire.ParticipantKindHuman && m.Role != collabwire.GroupMemberRoleObserver {
+			out = append(out, m.ParticipantID)
+		}
+	}
+	return out
+}
+
+func (testLinearPolicyKernel) Schedule(_ collabwire.GroupRun, _ []collabwire.GroupMember, requested []collabwire.ParticipantID) []collabwire.ParticipantID {
+	return requested
+}
+
+func (testLinearPolicyKernel) BuildContext(group collabwire.Group, run collabwire.GroupRun, permit collabwire.TurnPermit, messages []collabwire.GroupMessage) collabwire.TurnContextPack {
+	return collabwire.TurnContextPack{
+		Permit:         permit,
+		GroupName:      group.Name,
+		Topic:          run.Topic,
+		RecentMessages: messages,
+	}
+}
+
+func (testLinearPolicyKernel) Reduce(run collabwire.GroupRun, _ collabwire.GroupMessage, _ []collabwire.GroupMember) collabwire.GroupRun {
+	return run
+}
+
+func (testLinearPolicyKernel) ShouldStop(_ collabwire.GroupRun, _ []collabwire.GroupMessage, _ time.Time) (bool, collabwire.RunStopReason) {
+	return false, ""
+}
+
+func TestBuildTurnContextConcurrentWithRegisterPolicyKernel(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{
+		Mode: collabwire.RunPolicyModeLinear,
+	})
+
+	start, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder concurrent context build check",
+	})
+	if err != nil || start.Run == nil || start.Run.ActiveTurn == nil {
+		t.Fatalf("PostMessage: %+v (%v)", start, err)
+	}
+	permit := *start.Run.ActiveTurn
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				eng.RegisterPolicyKernel(testLinearPolicyKernel{})
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				pack, err := eng.BuildTurnContext(ctx, permit)
+				if err != nil {
+					t.Errorf("BuildTurnContext: %v", err)
+					return
+				}
+				if pack.GroupName != g.Name {
+					t.Errorf("unexpected GroupName %q", pack.GroupName)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
