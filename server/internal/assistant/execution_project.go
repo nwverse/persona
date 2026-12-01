@@ -300,8 +300,14 @@ func (d execDecl) verdicts(machine string, lang i18n.Lang) []proto.CombinationVe
 			continue
 		}
 		for _, m := range models {
+			if m.EffortWire != nil && m.EffortWire.Via == proto.EffortNone {
+				spec := base
+				spec.Model = m.Canonical
+				judge(spec)
+				continue
+			}
 			efforts := m.Efforts
-			if len(efforts) == 0 && (m.EffortWire == nil || m.EffortWire.Via != proto.EffortNone) {
+			if len(efforts) == 0 {
 				efforts = d.catalogEfforts(p.runtime, m.Canonical)
 			}
 			if len(efforts) == 0 {

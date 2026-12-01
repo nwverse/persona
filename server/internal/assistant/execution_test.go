@@ -207,6 +207,68 @@ func TestVerdictsOfferTheCatalogsLevelsForAModelWithoutItsOwn(t *testing.T) {
 	}
 }
 
+// A managed provider model saved with NoEffort: true carries EffortWire{Via: EffortNone} into ChannelModel so verdicts
+// judge it once without catalog effort backfill and explicit effort requests warn as ignored. The reverse projection
+// (storedChannel.providerModels) preserves EffortNone as ProviderModel.NoEffort.
+func TestChannelModelsAndVerdictsHonorNoEffort(t *testing.T) {
+	models := channelModels([]proto.ProviderModel{
+		{ID: "claude-opus-5-5", NoEffort: true},
+		{ID: "claude-sonnet-5", NoEffort: true, Efforts: []string{"low"}, DefaultEffort: "low"},
+		{ID: "claude-opus-5"},
+	}, proto.ProtocolAnthropicMessages)
+	if len(models) != 3 {
+		t.Fatalf("models = %+v", models)
+	}
+	for _, idx := range []int{0, 1} {
+		m := models[idx]
+		if m.EffortWire == nil || m.EffortWire.Via != proto.EffortNone || len(m.Efforts) != 0 || m.DefaultEffort != "" {
+			t.Errorf("channelModels[%d] (%s) = %+v, want EffortWire{Via: none} and empty efforts", idx, m.Canonical, m)
+		}
+	}
+	if m := models[2]; m.EffortWire != nil || len(m.Efforts) != 0 {
+		t.Errorf("channelModels[2] (%s) = %+v, want unknown efforts (nil EffortWire)", m.Canonical, m)
+	}
+
+	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
+		machines: map[string]proto.MachineReadiness{}}
+	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
+		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: models}
+	d.machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude"},
+		Channels: []string{"gw"}}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
+
+	got := map[string][]string{}
+	for _, v := range d.verdicts("m1", i18n.Lang("en")) {
+		key := v.Spec.Channel + " " + v.Spec.Model
+		got[key] = append(got[key], v.Spec.Effort)
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5": {""},
+		"gw claude-sonnet-5": {""},
+		"gw claude-opus-5":   all,
+	} {
+		if !slices.Equal(got[key], want) {
+			t.Errorf("%s: verdicts efforts %q, want %q", key, got[key], want)
+		}
+	}
+	if v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "claude-opus-5-5", Effort: "high"}, "m1"); v.wireEffort != "" || !slices.Contains(reasonCodes(v), proto.ReasonEffortIgnored) {
+		t.Errorf("judge explicit effort on NoEffort model = %+v, want ReasonEffortIgnored and empty wireEffort", v)
+	}
+
+	ch := storedChannel{
+		Name: "ch",
+		Models: []proto.ChannelModel{
+			{Canonical: "claude-opus-5-5", EffortWire: &proto.EffortWire{Via: proto.EffortNone}},
+			{Canonical: "claude-opus-5"},
+		},
+	}
+	pms := ch.providerModels()
+	if len(pms) != 2 || !pms[0].NoEffort || len(pms[0].Efforts) != 0 || pms[1].NoEffort {
+		t.Errorf("storedChannel.providerModels() = %+v, want [0].NoEffort=true and [1].NoEffort=false", pms)
+	}
+}
+
 const testChannel = `{"base_url":"https://gw.example.com","api_key":"` + fakeKey + `",
 	"endpoints":["anthropic_messages","openai_responses"],
 	"models":[{"canonical":"m1","efforts":["low","high"]}],

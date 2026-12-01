@@ -587,6 +587,112 @@ func TestClaudeCodeRowsWithoutLevelsTakeTheCatalogs(t *testing.T) {
 	}
 }
 
+// A Claude provider model explicitly declared without thinking levels (ProviderModel.NoEffort or a channel model's
+// EffortWire{Via: EffortNone}) keeps empty Efforts in the launcher model list and a single empty-effort verdict in the
+// execution catalog, instead of being overwritten by the built-in catalog's levels.
+func TestClaudeCodeRowsHonorSavedNoEffort(t *testing.T) {
+	s, f, _ := modelService(t)
+	putLaunchers(t, s, storedLauncher{
+		DisplayName: "NoEffort Gateway",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "gw",
+			BaseURL: "https://gw.example.com",
+			Model:   "claude-opus-5-5",
+			Models: []proto.ProviderModel{
+				{ID: "claude-opus-5-5", NoEffort: true},
+				{ID: "claude-sonnet-5[1m]", NoEffort: true},
+				{ID: "claude-sonnet-5", Efforts: []string{"low", "high"}},
+				{ID: "claude-opus-5"},
+				{ID: "vendor/claude-opus-5-5", NoEffort: true},
+			},
+		},
+	})
+	chanBody := `{"base_url":"https://ch.example.com","api_key":"` + fakeKey + `",
+		"endpoints":["anthropic_messages"],
+		"models":[{"canonical":"claude-opus-5-5","effort_wire":{"via":"none"}}],
+		"bindings":[{"runtime":"claude","alias":"ch-claude"}]}`
+	if code, raw := launcherCall(t, s, http.MethodPut, "/api/v1/execution/channels/ch", chanBody); code != http.StatusOK {
+		t.Fatalf("PUT channel: %d %s", code, raw)
+	}
+	f.agentModels = map[string][]proto.AgentModel{
+		"gw": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5[1m]"},
+			{ID: "claude-opus-5-5", Description: "From gateway"},
+			{ID: "claude-opus-5-5[1m]", Description: "From gateway"},
+			{ID: "claude-sonnet-5[1m]", Description: "From gateway"},
+			{ID: "claude-sonnet-5", Description: "From gateway"},
+			{ID: "claude-opus-5", Description: "From gateway"},
+		},
+		"ch-claude": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5"},
+			{ID: "claude-opus-5-5", Description: "From channel"},
+		},
+	}
+
+	levels := func(launcher string) map[string][]string {
+		t.Helper()
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+launcher+"/models?purpose=assistant", "")
+		var got proto.LauncherModels
+		if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+			t.Fatalf("%s model list: %d %s", launcher, r.Code, r.Body.String())
+		}
+		out := map[string][]string{}
+		for _, m := range got.Models {
+			out[m.ID] = m.Efforts
+		}
+		return out
+	}
+
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	gwRows := levels("gw")
+	for id, want := range map[string][]string{
+		"default":                nil,
+		"claude-opus-5-5":        nil,
+		"claude-opus-5-5[1m]":    nil,
+		"claude-sonnet-5[1m]":    nil,
+		"vendor/claude-opus-5-5": nil,
+		"claude-sonnet-5":        {"low", "high"},
+		"claude-opus-5":          all,
+	} {
+		if !slices.Equal(gwRows[id], want) {
+			t.Errorf("gw %s: levels %v, want %v", id, gwRows[id], want)
+		}
+	}
+
+	chRows := levels("ch-claude")
+	for id, want := range map[string][]string{
+		"default":         nil,
+		"claude-opus-5-5": nil,
+	} {
+		if !slices.Equal(chRows[id], want) {
+			t.Errorf("ch-claude %s: levels %v, want %v", id, chRows[id], want)
+		}
+	}
+
+	code, body := launcherCall(t, s, http.MethodGet, "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil || code != http.StatusOK {
+		t.Fatalf("catalog: %d %s", code, body)
+	}
+	verdictEfforts := map[string][]string{}
+	for _, v := range cat.Verdicts {
+		key := v.Spec.Channel + " " + v.Spec.Model
+		verdictEfforts[key] = append(verdictEfforts[key], v.Spec.Effort)
+	}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5":        {""},
+		"gw claude-sonnet-5[1m]":    {""},
+		"gw vendor/claude-opus-5-5": {""},
+		"gw claude-sonnet-5":        {"low", "high"},
+		"gw claude-opus-5":          all,
+		"ch claude-opus-5-5":        {""},
+	} {
+		if !slices.Equal(verdictEfforts[key], want) {
+			t.Errorf("catalog verdict %s: efforts %q, want %q", key, verdictEfforts[key], want)
+		}
+	}
+}
+
 func keptOf(t *testing.T, out map[string]json.RawMessage) ([]string, []keptPurpose) {
 	t.Helper()
 	var assigned []string
