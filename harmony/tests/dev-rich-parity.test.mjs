@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
+import { stopClientTimers, testFixture } from './support/test-resources.mjs';
 
 const stubs = new Map([
   ['dev-rich-stub:transport', `
@@ -143,7 +144,9 @@ const {
 const { CHAT_EXPORT_DEFAULT_LIMIT } = await import('../entry/src/main/ets/core/ChatExport.ts');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const createClient = testFixture(ClientModel, stopClientTimers);
 const { InboxWorkspace } = await import('../entry/src/main/ets/models/InboxWorkspace.ets');
+const createInboxWorkspace = testFixture(InboxWorkspace, workspace => workspace.close());
 const { SessionComposerModes } = await import('../entry/src/main/ets/models/SessionComposerModes.ets');
 const { sessionModeAvailable, sessionModeSettingsPage } = await import('../entry/src/main/ets/models/SessionModes.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
@@ -212,7 +215,7 @@ test('ConnectorThread parses pages, formats GitHub quotes & references, and merg
 
 test('InboxWorkspace connector thread enforces owns(generation, scope) across load, pagination, and reply', async () => {
   const repo = new DemoRepository();
-  const ws = new InboxWorkspace();
+  const ws = createInboxWorkspace();
   let generation = 1;
   let scope = 'demo-scope';
   const calls = [];
@@ -446,6 +449,19 @@ test('ChatExportCard builds truncated share card model and ChatExportSheet wires
   assert.ok(card.messages[1].text.includes('150 characters truncated'));
   assert.equal(card.subtitle, '2026-11-27 · Persona');
 
+  // Omit assistantSpeaker from subtitle when it duplicates the card title
+  const sameTitleCard = buildChatExportCard(
+    [{ id: '1', role: 'assistant', text: 'Hello', at: Date.UTC(2026, 10, 27, 8, 30) }],
+    { title: 'Persona', assistantSpeaker: 'Persona', includeTimestamps: true }
+  );
+  assert.equal(sameTitleCard.subtitle, '2026-11-27');
+
+  const noDateSameTitle = buildChatExportCard(
+    [{ id: '1', role: 'assistant', text: 'Hello' }],
+    { title: 'Persona', assistantSpeaker: 'Persona' }
+  );
+  assert.equal(noDateSameTitle.subtitle, '');
+
   // Verify maxMessages cap
   const many = Array.from({ length: CHAT_EXPORT_CARD_MAX_MESSAGES + 5 }, (_, idx) => ({
     id: String(idx),
@@ -470,7 +486,7 @@ test('ChatExportCard builds truncated share card model and ChatExportSheet wires
 
 test('InboxWorkspace connector thread resets busy flags on disconnect/reconnect and rejects stale (connector, thread) / sequence responses', async () => {
   const repo = new DemoRepository();
-  const ws = new InboxWorkspace();
+  const ws = createInboxWorkspace();
   let generation = 1;
   let scope = 'demo-scope';
   const gates = [];
@@ -552,7 +568,7 @@ test('InboxWorkspace connector thread resets busy flags on disconnect/reconnect 
 });
 
 test('ClientModel.refreshDemo syncs selected conversation service_tier', async () => {
-  const model = new ClientModel();
+  const model = createClient();
   model.useDemo();
   const mainRow = model.conversations.find((r) => r.id === 'demo-main');
   assert.ok(mainRow, 'demo-main conversation must exist');

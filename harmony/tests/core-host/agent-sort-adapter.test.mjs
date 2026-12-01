@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import './agent-sort-loader.mjs';
-import { HostCore, helperPath } from './host.mjs';
+import { startCore } from './host.mjs';
 
 const {CoreAgentListAdapter, coreAgentSortInput} = await import('../../entry/src/main/ets/core/AgentListAdapter.ts');
 const {ResourceRow} = await import('../../entry/src/main/ets/models/Wire.ets');
@@ -36,7 +36,7 @@ function nativeInput(c) {
 }
 
 test('the production core adapter matches every fixture through real NAPI-shaped JSON', async () => {
-  const host = new HostCore(helperPath);
+  const host = startCore();
   const adapter = new CoreAgentListAdapter();
   try {
     for (const c of cases) {
@@ -55,7 +55,7 @@ test('the production core adapter matches every fixture through real NAPI-shaped
 });
 
 test('production adapter handles invalid input and has no release fallback', async () => {
-  const host = new HostCore(helperPath);
+  const host = startCore();
   try {
     const adapter = new CoreAgentListAdapter();
     globalThis.coreProjectSort = () => '';
@@ -65,7 +65,7 @@ test('production adapter handles invalid input and has no release fallback', asy
 });
 
 test('phone source chips count and filter the same search-scoped native inventory across hubs', async () => {
-  const host = new HostCore(helperPath);
+  const host = startCore();
   const adapter = new CoreAgentListAdapter();
   const row = (hub, id, pane, title = 'weather') => ({
     app_hub_group: hub, manager: 'owner', machine_id: 'm', session_id: id, pane_id: pane, title,

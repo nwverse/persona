@@ -105,15 +105,8 @@ func contentMediaType(h gomessage.Header) string {
 // hasParam reports whether a raw header value carries a non-empty key parameter in any form (key=, or the RFC 2231
 // key*= and key*0=), including values in a syntax or charset Go's mime package rejects.
 func hasParam(value, key string) bool {
-	_, params, _ := strings.Cut(value, ";")
-	for _, param := range strings.Split(params, ";") {
-		name, v, ok := strings.Cut(param, "=")
-		name = strings.ToLower(strings.TrimSpace(name))
-		if ok && (name == key || strings.HasPrefix(name, key+"*")) && strings.Trim(strings.TrimSpace(v), `"`) != "" {
-			return true
-		}
-	}
-	return false
+	params, _ := mediaParams(value)
+	return params[key] != ""
 }
 
 // cappedSpool stores at most left bytes but consumes the full stream. Hashing and MIME parsing therefore see

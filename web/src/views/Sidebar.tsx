@@ -4,7 +4,6 @@ import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowSt
 import { useBotmuxMode } from "../lib/botmux-mode";
 import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
 import { useSpaceOrder } from "../lib/space-order";
-import { useSidebarPrefs } from "../lib/sidebar-pages";
 import { arrangePageList, SidebarPageList } from "./SidebarPageList";
 import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../lib/agents-snapshot";
 import { useSidebarEngaged } from "../lib/sidebar-engaged";
@@ -85,7 +84,7 @@ import type { HeldSeenGroups } from "./agents/GroupedSessions";
 import { ListError } from "../ui/ListError";
 import { SESSION_LIST_STYLE } from "../ui/list-metrics";
 import { RUNTIME_AGENTS_PATH, supportsPagedAgents, runtimeActiveAt, runtimeAgents, runtimeIdentity, runtimeNeedsYou, runtimeOrder, runtimeParentIdentity, runtimePlace, runtimeRemoval } from "../lib/runtime-list";
-import { JUST_FINISHED_KEY, SESSIONS_CATALOG_FEATURE, SESSIONS_JUST_FINISHED_FEATURE, SESSIONS_QUICK_FILTERS_FEATURE, SESSIONS_TODO_FEATURE, type GroupDimension, type TodoNames } from "../lib/session-groups";
+import { heldGroupForSession, JUST_FINISHED_KEY, SESSIONS_CATALOG_FEATURE, SESSIONS_JUST_FINISHED_FEATURE, SESSIONS_QUICK_FILTERS_FEATURE, SESSIONS_TODO_FEATURE, type GroupDimension, type TodoNames } from "../lib/session-groups";
 import { filterQuery, SESSIONS_LIST_FEATURE, type ListCounts, type ListFilters } from "../lib/session-list";
 import { followHinted } from "../lib/hinted-read";
 import { heldCounts } from "../lib/seen-outbox";
@@ -352,8 +351,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
-  const pagePrefs = useSidebarPrefs();
-  const pageList = useMemo(() => arrangePageList(sections, gridPages, gridMore, pagePrefs), [sections, gridPages, gridMore, pagePrefs]);
+  const pageList = useMemo(() => arrangePageList(sections, gridMore), [sections, gridMore]);
   const pageNotice = useMemo(() => (active ? <HubNoticeLine /> : null), [active]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   // a phone's drawer has the pages as two rows of icons, so its first screen reaches the Agents (#1996)
@@ -1205,9 +1203,14 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
       const place = heldPlace(s, heldOrder);
       return place === "just_finished" ? JUST_FINISHED_KEY : place;
     },
+    groupOf: (s, dim) => heldGroupForSession(dim, runtimePlace(s), {
+      spaceName: s.space_name,
+      todoTitle: s.todo?.id ? (todoNames.title(s.todo.id) || s.todo.title) : undefined,
+      catalog,
+    }),
     onClear: (rows) => { releaseSeen(rows.map(agentKey)); hover(null); },
     onRows: onPagedSectionRows,
-  }), [pagedHeldRows, heldOrder, hover, onPagedSectionRows]);
+  }), [pagedHeldRows, heldOrder, todoNames, catalog, hover, onPagedSectionRows]);
   const pagedGrouping = useMemo(() => ({
     dimension: PAGED_DIMENSION[grouping],
     label: AGENT_GROUPINGS.find((g) => g.key === grouping)?.label ?? "",

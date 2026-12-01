@@ -126,7 +126,7 @@ export struct SessionSpaceTabs {
     }.width('100%').height('100%').backgroundColor(Colors.surface).padding({top:12}).id('session.siblings.picker')
   }
   build() {
-    if (this.space.tabs.length || this.space.key || this.permission.visible) Row({space:12}) {
+    if (this.space.tabs.length > 0) Row({space:12}) {
       if (this.space.tabs.length) {
         List({space:6,scroller:this.scroller}) {
           ForEach(this.space.tabs,(tab:SessionSpaceTab) => {

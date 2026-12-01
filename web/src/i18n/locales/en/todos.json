@@ -633,6 +633,8 @@
   "acceptance_progress": "{count} satisfied",
   "acceptance_stale": "Evidence expired; check again",
   "acceptance_recorded_build": "Checked build",
+  "v2_header_needs_you_jump": "Jump to items that need you",
+  "global_needs_you_view_all": "View all",
   "only_from_overview_one": "1 overdue to-do from Overview",
   "only_from_overview_other": "{count} overdue to-dos from Overview",
   "show_all": "Show all",

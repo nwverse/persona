@@ -451,11 +451,9 @@ func bodyStructureHasAttachments(bs imap.BodyStructure) bool {
 // hasNamedParam reports whether BODYSTRUCTURE parameters carry a non-empty key in any form: servers may pass the
 // RFC 2231 key*= and key*0= forms through undecoded.
 func hasNamedParam(params map[string]string, key string) bool {
-	for name, v := range params {
-		name = strings.ToLower(name)
-		if v != "" && (name == key || strings.HasPrefix(name, key+"*")) {
-			return true
-		}
+	if len(params) == 0 {
+		return false
 	}
-	return false
+	resolved, _ := mapParams(params)
+	return resolved[key] != ""
 }

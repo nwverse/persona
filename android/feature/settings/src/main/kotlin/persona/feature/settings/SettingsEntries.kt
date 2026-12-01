@@ -13,6 +13,7 @@ import dagger.hilt.components.SingletonComponent
 import persona.core.contracts.api.*
 import persona.core.navigation.Navigator
 import persona.core.navigation.SettingsRoute
+import persona.core.designsystem.icons.PhIcon
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
@@ -25,6 +26,15 @@ interface SettingsDependencies {
 }
 
 data class SettingsBinding(val identity: String, val deviceSettings: DeviceSettings?, val hubAddress: String?)
+
+/** One sidebar page shown in Settings › Organize sidebar. */
+data class SidebarOrganizerPage(
+    val key: String,
+    val label: String,
+    val icon: PhIcon,
+    val group: SidebarPageGroup? = null,
+    val locked: Boolean = false,
+)
 
 data class SettingsServices(
     val pairing: PairingService,
@@ -98,6 +108,10 @@ data class SettingsServices(
     val extensionTrust: persona.core.contracts.api.ExtensionTrustSource? = null,
     /** Device-local Developing Persona records; never scoped to or synchronized with a hub. */
     val developing: DevelopingDiagnostics? = null,
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), shared across devices. */
+    val sidebarNavigation: SidebarNavigationStore? = null,
+    /** Sidebar pages available to arrange in Settings › Organize sidebar. */
+    val sidebarOrganizerPages: List<SidebarOrganizerPage> = emptyList(),
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {
