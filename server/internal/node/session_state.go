@@ -111,6 +111,8 @@ type sessionState struct {
 	Tasks []string `json:"tasks,omitempty"`
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
 	Compaction *proto.Compaction `json:"compaction,omitempty"`
+	// AutomaticCompacts binds Persona requests to exact transcript boundary IDs.
+	AutomaticCompacts []automaticCompact `json:"automatic_compacts,omitempty"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
@@ -629,6 +631,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		// Owned by state.update: older process snapshots cannot replace the
 		// idle clock, the latest compaction result, or the unreadable-session latch.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
+		v.AutomaticCompacts = old.AutomaticCompacts
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
 		if v.OrcaTerminal == nil && v.Pane == old.Pane {
 			v.OrcaTerminal = old.OrcaTerminal

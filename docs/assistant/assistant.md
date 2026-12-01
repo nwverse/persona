@@ -1236,6 +1236,10 @@ transcript/usage updates arrive shortly after turn end while the conversation st
   volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
   (`80,000`) since the last compaction. A valid below-threshold context suppresses all fallbacks; a changed opaque
   session revision or an unchanged token count alone does not make the request sample stale.
+- **Attribution**: the manager sends optional `compact_origin: "auto"` with its `assistant.compact` request.
+  The native node persists the resulting boundary's exact history/ID and projects its existing `auto` trigger to
+  transcript readers, so clients reuse their localized Automatic label. User commands and old manual boundaries
+  keep their original attribution; failed automatic requests cannot claim a later manual boundary.
 - **Safety and silence**: the manager triggers `assistant.compact` only for the active main conversation while it is
   confirmed idle (no running turn, background work, queued or undelivered messages, queued relays, pending interactions,
   usage-limit/unrecoverable turn errors, or post-turn input within the quiet window). An in-flight latch prevents
