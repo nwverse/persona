@@ -2479,3 +2479,10 @@ describe("UsagePanel in the right-hand SidePanel (#19348)", () => {
     }
   });
 });
+
+it("offers immediate AGY quota checks in subscription settings even without readings", () => {
+  const withAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[{ id: "agy", title: "Antigravity CLI", agent: "agy" }]} now={NOW} onClose={() => {}} />);
+  expect(withAGY).toContain("data-quota-recheck");
+  const withoutAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[]} now={NOW} onClose={() => {}} />);
+  expect(withoutAGY).not.toContain("data-quota-recheck");
+});

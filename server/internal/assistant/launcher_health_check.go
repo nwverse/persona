@@ -20,7 +20,7 @@ import (
 // ---- checking ----
 
 // probeLauncherHealth runs launchers.check for launcher on machine; false when the machine could not be asked (no result).
-func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher string) (healthResult, bool) {
+func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher string, requested ...string) (healthResult, bool) {
 	if proto.IsExternalLauncher(launcher) || s.launcherScopeErr(ctx, machine, launcher) != nil {
 		return healthResult{}, false
 	}
@@ -28,7 +28,12 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 	defer cancel()
 	observed, _ := s.launcherHealth(ctx, machine, launcher)
 	params := map[string]any{"name": launcher}
-	if observed.agyQuota() {
+	if ctx.Value(manualQuotaProbeKey{}) == true {
+		params["refresh_quota"] = true
+	}
+	if len(requested) > 0 && requested[0] != "" {
+		params["model"] = requested[0]
+	} else if observed.agyQuota() {
 		if model, _ := observed.agyQuotaProbe(time.Now()); model != "" {
 			params["model"] = model
 		}
@@ -49,7 +54,7 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 	if res.Agent == "" {
 		res.Agent = observed.Agent
 	}
-	return healthResult{ok: res.OK, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
+	return healthResult{ok: res.OK, quotaRefreshed: res.QuotaRefreshed, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
 }
 
 // healthLaunchers are the launchers to check on machine: those it can start (its ~/.zshrc's, the managed ones) and

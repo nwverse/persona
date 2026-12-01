@@ -8078,3 +8078,10 @@ fallback for unknown phases. Capability production and Runner retirement are sep
 ### Model-specific quota availability
 
 `GET /api/v1/machines/{mid}/launchers/{name}/models` may additionally return `unavailable_models`, a map from advertised model ID to its known quota reset timestamp (or null when unknown). The hub derives this from exact model failure evidence; clients disable and explain only those models. Reset timestamps are explicitly estimated display hints, not availability deadlines; the hub clears failures on successful calls and schedules recovery with per-model cooldowns. An Antigravity model quota is not a launcher-wide outage. The field is optional for rolling upgrades; the node model inventory protocol is unchanged.
+
+
+### Manual Antigravity quota query
+
+`POST /api/v1/launchers/health/quota/check?machine=<id>&launcher=<name>` accepts optional scope parameters and returns `{records: LauncherHealth[]}`. It queries only reachable, in-scope Antigravity launchers and coalesces requests for 30 seconds after completion. It bypasses automatic cooldown, queries native quota, and probes known failed models (or the default if none is known). The paired-user action reports incomplete quota reads instead of claiming a health-only response refreshed quota.
+
+The node's `launchers.check` optionally accepts `refresh_quota: true`, forwarded to the runtime only for this user action. The runtime response optionally acknowledges `quota_refreshed: true`; absence on older nodes/runtimes does not prove a quota read. An older hub returns 404 for the distinct manual action route. Estimated reset times remain display metadata, and still-exhausted manual checks restart the initial model cooldown.

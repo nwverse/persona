@@ -173,6 +173,7 @@ type healthBook struct {
 	mu          sync.Mutex
 	loaded      bool
 	quotaLimits map[accountQuotaKey]accountQuotaLimit
+	manualQuota map[string]*manualQuotaRead
 	recs        map[string]*LauncherHealth // by healthKey
 	rev         uint64                     // the latest LauncherHealth.rev given
 	repairs     map[string]*machineRepair  // by broken machine
@@ -567,6 +568,7 @@ func (s *Service) healthLoop(ctx context.Context) {
 }
 
 func (s *Service) launcherHealthRoutes() {
+	s.manualQuotaRoutes()
 	s.handle("GET /api/v1/launchers/health", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		apierr.WriteJSON(w, map[string]any{"records": s.healthRecords(r.Context(), q.Get("state"), q.Get("machine"))})
@@ -577,6 +579,7 @@ func (s *Service) launcherHealthRoutes() {
 		defer cancel()
 		q := r.URL.Query()
 		machine, launcher := q.Get("machine"), q.Get("launcher")
+
 		cfg := s.healthConfig(ctx)
 		cfg.interval = 0 // everything is due
 		var out []LauncherHealth

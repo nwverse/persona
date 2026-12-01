@@ -96,13 +96,15 @@ func sameReset(a, b *time.Time) bool { return a == b || a != nil && b != nil && 
 
 // healthResult is one check's or start's outcome.
 type healthResult struct {
-	ok           bool
-	agent, model string
-	scope        string
-	millis       int
-	err          string
-	source       string
-	kind         string // the error's class when the outcome says it (a start's coded refusal); "": classifyLauncherError
+	ok             bool
+	manual         bool
+	quotaRefreshed bool
+	agent, model   string
+	scope          string
+	millis         int
+	err            string
+	source         string
+	kind           string // the error's class when the outcome says it (a start's coded refusal); "": classifyLauncherError
 	// resetsAt: a usage limit's reset as the outcome's source knew it (an agent's own record of the limit); nil: read
 	// off err's words when they name a time zone.
 	resetsAt *time.Time
@@ -243,6 +245,16 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 				merged = old
 			}
 			foldLimit(&merged, families, limitResetOf(r, at))
+			if (r.agent == "agy" || launcher == "agy" || old.Agent == "agy") && r.model != "" && !at.Before(old.CheckedAt) {
+				resets := merged.limitResets()
+				key := "model:" + strings.ToLower(r.model)
+				if reset := limitResetOf(r, at); reset != nil {
+					resets[key] = *reset
+				} else {
+					delete(resets, key)
+				}
+				merged.LimitResets, merged.ResetsAt = resets, familiesReset(merged.LimitModels, resets)
+			}
 			rec.LimitModels, rec.LimitResets, rec.ResetsAt = merged.LimitModels, merged.LimitResets, merged.ResetsAt
 		case rec.State == "" || rec.State == healthOK:
 			rec.State = healthFailing

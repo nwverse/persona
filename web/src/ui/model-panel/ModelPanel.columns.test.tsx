@@ -376,3 +376,15 @@ it("does not disable healthy effort variants when one AGY tier is exhausted", as
   await flush();
   expect(onPick).toHaveBeenCalledWith({ provider: "agy", model: "gemini-4-neon-xhigh" });
 });
+
+it("offers an immediate quota check beside the AGY launcher while a model is exhausted", async () => {
+  const onCheckQuota = vi.fn(async () => {});
+  const provider = { ...agy, models: [{ id: "carbon", name: "Carbon", efforts: [], unavailable: "Quota exhausted" }] };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={state} scope="assistant" onPick={async () => true} onCheckQuota={onCheckQuota} />));
+  await flush();
+  const check = document.body.querySelector<HTMLButtonElement>("[data-quota-recheck] button")!;
+  expect(check).not.toBeNull();
+  await act(async () => check.click());
+  expect(onCheckQuota).toHaveBeenCalledWith("agy");
+  expect(side("agy").disabled).toBe(false);
+});

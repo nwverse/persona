@@ -4,6 +4,7 @@
 // ultracode. A launcher that can't take a pick here says why in its tooltip and once above its models, not as a line
 // under every such launcher. A narrow screen keeps the single launcher-first column (LauncherRow).
 import { t } from "../../i18n";
+import { QuotaRecheckButton } from "../QuotaRecheckButton";
 import { shownEffort, speedLabel, type PanelProvider, type PanelRow, type PanelState } from "../../lib/model-panel";
 import { quotaReset, weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import type { SpeedOption } from "../../lib/session-speed";
@@ -19,7 +20,7 @@ export const SAVED_SIDE = "\nsaved";
 const ENTRY =
   "flex min-h-8 w-full min-w-0 items-center gap-2 rounded-control px-2.5 py-1 text-left text-meta outline-none transition-colors duration-150 enabled:hover:bg-hover-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed";
 
-export function LauncherColumn({ providers, state, quotas, side, saved, frozen, onSide }: {
+export function LauncherColumn({ providers, state, quotas, side, saved, frozen, onSide, onCheckQuota }: {
   providers: PanelProvider[];
   state: PanelState;
   quotas?: Readonly<Record<string, LauncherQuotaAnswer>>;
@@ -29,6 +30,7 @@ export function LauncherColumn({ providers, state, quotas, side, saved, frozen, 
   saved: boolean;
   frozen: boolean;
   onSide: (side: string) => void;
+  onCheckQuota?: (provider: string) => Promise<void>;
 }) {
   return (
     <div role="group" aria-label={t("ui-modelpanel.launchers")} data-panel-launchers className="flex w-[160px] shrink-0 flex-col gap-px overflow-y-auto overscroll-contain border-r border-line p-1.5">
@@ -48,8 +50,8 @@ export function LauncherColumn({ providers, state, quotas, side, saved, frozen, 
         const quota = weeklyQuota(quotas?.[p.id]);
         const chosen = side === p.id;
         return (
+          <div key={p.id} className="min-w-0">
           <button
-            key={p.id}
             type="button"
             data-panel-side={p.id}
             aria-pressed={chosen}
@@ -68,6 +70,8 @@ export function LauncherColumn({ providers, state, quotas, side, saved, frozen, 
             {quota && <span className={cx("shrink-0 text-submeta tabular-nums", quota.tone === "red" ? "text-red" : quota.tone === "orange" ? "text-orange" : "text-ink-3")}>{quota.remaining}%</span>}
             {why && <Icon name="info" size={12} className="shrink-0 text-ink-3" />}
           </button>
+          {onCheckQuota && p.engine === "agy" && <QuotaRecheckButton onCheck={() => onCheckQuota(p.id)} />}
+          </div>
         );
       })}
     </div>

@@ -58,5 +58,9 @@
   "no_levels": "该模型没有可选的思考强度",
   "choose_route": "指定引擎与渠道",
   "back_to_models": "按模型选",
-  "quota_reset_estimate": "预计{reset}"
+  "quota_reset_estimate": "预计{reset}",
+  "quota_check_now": "立即查询/复查",
+  "quota_checking": "正在查询…",
+  "quota_check_done": "结果已刷新",
+  "quota_check_failed": "未能完成查询，请稍后重试。"
 }

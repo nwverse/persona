@@ -58,5 +58,9 @@
   "no_levels": "No thinking effort to choose for this model",
   "choose_route": "Engine & channel",
   "back_to_models": "By model",
-  "quota_reset_estimate": "Estimated: {reset}"
+  "quota_reset_estimate": "Estimated: {reset}",
+  "quota_check_now": "Check quota now",
+  "quota_checking": "Checking…",
+  "quota_check_done": "Results refreshed",
+  "quota_check_failed": "Could not complete the check. Try again shortly."
 }

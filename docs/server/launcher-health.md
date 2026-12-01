@@ -419,3 +419,12 @@ The model-list response optionally supplies `unavailable_models` (model ID to re
 Each failed model has a persisted cooldown: 15 minutes after its first quota failure, then 30, 60 and at most 120 minutes after subsequent failed probes. General health rounds skip it during cooldown and probe the earliest due model after expiry, even when general scans are disabled. The loop wakes at an earlier model cooldown boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests remain available during cooldown.
 
 `resets_at` and per-model reset hints are estimates only: they neither hold a model until that date nor restore it at that date. Even a failure with an already-passed estimate remains evidence until a real success corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
+
+
+### Manual quota query and recheck
+
+`POST /api/v1/launchers/health/quota/check` is the explicit user action in the model selector and Settings subscription panel. Optional `machine` and `launcher` query parameters limit its target. It checks every known failed Antigravity model, or the default if none is known. Only reachable, in-scope Antigravity launchers are queried. The separate route safely returns 404 on an older hub instead of accidentally triggering the legacy whole-fleet health check.
+
+Manual actions bypass the automatic cooldown and share one in-flight operation plus a 30-second debounce after completion across clients and surfaces. Their node request sets `refresh_quota`; ordinary health checks do not. Antigravity explicitly reads its native quota summary before the minimal availability probe, publishes the sample and acknowledges `quota_refreshed`. Older nodes/runtimes that cannot acknowledge a quota read are reported as incomplete, while actual successful health evidence is still kept.
+
+If still exhausted, the latest check may replace an older reset estimate with an earlier or unknown one and restarts the initial 15-minute cooldown for that model. Other models are unaffected. Both surfaces immediately reload readings and availability. A quota query is not a user Agent task.

@@ -117,6 +117,9 @@ func (r *LauncherHealth) recordModelCooldown(result healthResult, at time.Time) 
 		delete(r.ModelCooldowns, key)
 	} else if result.model != "" {
 		cooldown := r.ModelCooldowns[key]
+		if result.manual {
+			cooldown.Failures = 0
+		}
 		cooldown.Failures++
 		cooldown.CheckedAt = at
 		r.ModelCooldowns[key] = cooldown

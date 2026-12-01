@@ -58,5 +58,9 @@
   "no_levels": "このモデルには選べる思考の強さがありません",
   "choose_route": "エンジンとチャネル",
   "back_to_models": "モデル別に選ぶ",
-  "quota_reset_estimate": "予定：{reset}"
+  "quota_reset_estimate": "予定：{reset}",
+  "quota_check_now": "今すぐ利用枠を確認",
+  "quota_checking": "確認中…",
+  "quota_check_done": "結果を更新しました",
+  "quota_check_failed": "確認を完了できませんでした。しばらくしてから再試行してください。"
 }
