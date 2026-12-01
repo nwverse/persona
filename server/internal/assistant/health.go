@@ -156,7 +156,10 @@ func (s *Service) ownedAgentFollowUp(ctx context.Context, machine, self string, 
 		return false
 	}
 	source, known := s.session(ctx, machine, self)
-	if !known || !source.Assistant || runSpace(source) != runSpace(agent) || s.trackPolicy(ctx, runSpace(source)).ConfirmOutbound {
+	if !known || !source.Assistant || runSpace(source) != runSpace(agent) {
+		return false
+	}
+	if policy := s.trackPolicy(ctx, runSpace(source)); policy.ConfirmOutbound || policy.Redact {
 		return false
 	}
 	task, open := s.openTodoOfAgent(target.ID, agent.SessionID)
@@ -169,8 +172,66 @@ func (s *Service) ownedAgentFollowUp(ctx context.Context, machine, self string, 
 	return task.Origin == self
 }
 
-func (s *Service) confirmAgentSend(ctx context.Context, ownedFollowUp bool, machine, self, text, summary string, input json.RawMessage) (bool, string, error) {
-	if ownedFollowUp {
+// sameOwnerInternalAgentSend reports whether an agent_send from (machine, self) to (target, agent)
+// stays strictly inside the owner's own managed workspace on a non-isolated, non-redacting track.
+// Redact/isolated tracks, cross-space sends, guest sessions, private ("Just me") turns, non-supervisor
+// callers, and external non-Persona runtime sessions remain strictly gated by confirmOutbound.
+func (s *Service) sameOwnerInternalAgentSend(ctx context.Context, machine, self string, target Device, agent proto.Session) bool {
+	if !s.supervises(ctx, self) || target.ID == "" || agent.SessionID == "" {
+		return false
+	}
+	home := machine
+	if home == "" {
+		home = s.settings(ctx).MachineID
+	}
+	source, known := s.session(ctx, home, self)
+	if !known || !source.Assistant || source.IsDeleted() || source.HiddenByDirectory() {
+		return false
+	}
+	if source.Manager != "" && source.Manager != s.id {
+		return false
+	}
+	if _, guest, err := s.guestOf(ctx, home, self); err != nil || guest {
+		return false
+	}
+	if s.justMeNow(home, self) {
+		return false
+	}
+	if _, ok := s.device(ctx, target.ID); !ok {
+		return false
+	}
+	liveTarget, targetKnown := s.session(ctx, target.ID, agent.SessionID)
+	if !targetKnown || liveTarget.Assistant || liveTarget.IsDeleted() || liveTarget.HiddenByDirectory() {
+		return false
+	}
+	if liveTarget.Manager != "" && liveTarget.Manager != s.id {
+		return false
+	}
+	if liveTarget.SourceKind == proto.SourceRuntime && !liveTarget.StartedByPersona {
+		return false
+	}
+	if _, guest, err := s.guestOf(ctx, target.ID, liveTarget.SessionID); err != nil || guest {
+		return false
+	}
+	if s.justMeNow(target.ID, liveTarget.SessionID) {
+		return false
+	}
+	sourceSpace := runSpace(source)
+	targetSpace := runSpace(liveTarget)
+	if sourceSpace != targetSpace || spaceOf(source) != spaceOf(liveTarget) {
+		return false
+	}
+	if policy := s.trackPolicy(ctx, sourceSpace); policy.ConfirmOutbound || policy.Redact {
+		return false
+	}
+	if selfPol := s.selfPolicy(ctx, self); selfPol.ConfirmOutbound || selfPol.Redact {
+		return false
+	}
+	return true
+}
+
+func (s *Service) confirmAgentSend(ctx context.Context, internalDelegation bool, machine, self, text, summary string, input json.RawMessage) (bool, string, error) {
+	if internalDelegation {
 		return true, "", nil
 	}
 	return s.confirmOutbound(ctx, machine, self, "agent_send", text, summary, input)

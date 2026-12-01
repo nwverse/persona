@@ -240,3 +240,157 @@ func TestDelegateResultTakesAnOptionWrittenOut(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegateHandlesRoutineAskUserOnAgyAssistantWhenRulesConfigured(t *testing.T) {
+	s, f := workService(t)
+	on := true
+	f.hello.Owner = "Example Owner"
+	f.hello.Agents.Delegate.Enabled = &on
+	f.hello.Agents.Delegate.Rules = "Answer routine reversible technical choices; escalate all P0 actions."
+	f.devices = []Device{{ID: "box", Name: "DevBox", Online: true, Reachable: true}}
+	f.delegate = `{"decision":"answer","answers":{"Which test shard count should we run locally?":"4 shards"},"reason":"Matches local test rule"}`
+	agyLead := proto.Session{
+		SessionID: "agy-lead-1", Agent: "agy", Assistant: true, Cwd: "/home/u/.persona/assistant",
+		Status: proto.StatusWorking, Title: "Direction Lead",
+	}
+	f.setSessions("box", agyLead)
+
+	reversible := true
+	for _, tc := range []struct {
+		name  string
+		input string
+		class proto.DecisionClass
+	}{
+		{"internal ask_user", `{"decision_scope":"internal"}`, ""},
+		{"reversible priority ask_user", `{"why_owner":"priority","reversible":true}`, proto.DecisionDirection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ID: "ix_agy_routine", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion,
+				ToolName: "ask_user", ToolInput: json.RawMessage(tc.input), DecisionClass: tc.class, Reversible: &reversible,
+				Questions: []proto.Question{{
+					Question: "Which test shard count should we run locally?",
+					Options:  []proto.QuestionOption{{Label: "4 shards"}, {Label: "2 shards"}},
+				}},
+				CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(30 * time.Minute).UTC(),
+			}
+			res, err := s.Delegate(context.Background(), DelegateParams{Interaction: ix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.Answer || res.Answers["Which test shard count should we run locally?"] != "4 shards" {
+				t.Fatalf("expected delegated answer, got %+v", res)
+			}
+		})
+	}
+}
+
+func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
+	s, f := workService(t)
+	on := true
+	f.hello.Agents.Delegate.Enabled = &on
+	f.hello.Agents.Delegate.Rules = "Answer routine technical choices only."
+	f.delegate = `{"decision":"answer","answers":{"Proceed?":"Yes"},"reason":"Auto"}`
+
+	agyLead := proto.Session{
+		SessionID: "agy-lead-1", Agent: "agy", Assistant: true, Cwd: "/home/u/.persona/assistant", Status: proto.StatusWorking,
+	}
+	healthLead := proto.Session{
+		SessionID: "agy-health-1", Agent: "agy", Assistant: true, Cwd: "/home/u/.persona/health", Space: SpaceHealth, Status: proto.StatusWorking,
+	}
+	f.setSessions("box", agyLead, healthLead)
+
+	irreversible := false
+	baseAsk := func(q string) proto.Interaction {
+		return proto.Interaction{
+			ID: "ix_p0", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: "ask_user",
+			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
+			Questions: []proto.Question{{Question: q, Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}}}},
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(30 * time.Minute).UTC(),
+		}
+	}
+
+	cases := []struct {
+		name string
+		ix   proto.Interaction
+	}{
+		{name: "IxPermission", ix: func() proto.Interaction { ix := baseAsk("Proceed?"); ix.Kind = proto.IxPermission; return ix }()},
+		{name: "why_owner irreversible", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.ToolInput = json.RawMessage(`{"why_owner":"irreversible"}`)
+			ix.DecisionClass = proto.DecisionIrreversible
+			return ix
+		}()},
+		{name: "why_owner visible_to_others", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.ToolInput = json.RawMessage(`{"why_owner":"visible_to_others"}`)
+			ix.DecisionClass = proto.DecisionOutward
+			return ix
+		}()},
+		{name: "why_owner only_owner_knows", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.ToolInput = json.RawMessage(`{"why_owner":"only_owner_knows"}`)
+			ix.DecisionClass = proto.DecisionOwnerKnows
+			return ix
+		}()},
+		{name: "owner_action spending", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.ToolInput = json.RawMessage(`{"owner_action":"spending"}`)
+			ix.DecisionClass = proto.DecisionMoney
+			return ix
+		}()},
+		{name: "owner_action personal_unlock", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.ToolInput = json.RawMessage(`{"owner_action":"personal_unlock"}`)
+			ix.DecisionClass = proto.DecisionInPerson
+			return ix
+		}()},
+		{name: "reversible false", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.ToolInput = json.RawMessage(`{"why_owner":"priority","reversible":false}`)
+			ix.Reversible = &irreversible
+			return ix
+		}()},
+		{name: "structured sensitive form Fields", ix: func() proto.Interaction {
+			ix := baseAsk("Proceed?")
+			ix.Fields = []proto.Field{{Key: "token", Label: "API token", Secret: true}}
+			return ix
+		}()},
+		{name: "OutwardWrite true", ix: func() proto.Interaction { ix := baseAsk("Proceed?"); ix.OutwardWrite = true; return ix }()},
+		{name: "Private true", ix: func() proto.Interaction { ix := baseAsk("Proceed?"); ix.Private = true; return ix }()},
+		{name: "Secret true", ix: func() proto.Interaction { ix := baseAsk("Proceed?"); ix.Secret = true; return ix }()},
+		{name: "send-as-user English wording", ix: baseAsk("Use send-as-user to reply in the external group?")},
+		{name: "send-as-user Chinese wording", ix: baseAsk("是否以本人身份发送这条消息？")}, // i18n-ignore: P0 regression fixture
+		{name: "credential password wording", ix: baseAsk("Please provide your 1Password passcode to continue?")},
+		{name: "health isolated track", ix: func() proto.Interaction {
+			ix := baseAsk("Which chart layout?")
+			ix.SessionID = "agy-health-1"
+			ix.Cwd = "/home/u/.persona/health"
+			return ix
+		}()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(f.delegateAsked)
+			res, err := s.Delegate(context.Background(), DelegateParams{Interaction: tc.ix})
+			if err != nil || res.Answer || res.Ask != nil || len(f.delegateAsked) != before {
+				t.Fatalf("P0 interaction %q must never be delegated: res=%+v err=%v calls=%d", tc.name, res, err, len(f.delegateAsked)-before)
+			}
+		})
+	}
+
+	// Defense in depth: picksRisky blocks P0 questions even when option labels are generic ("Yes"/"No").
+	now := time.Now()
+	for _, q := range []string{
+		"Delete the production database now?",
+		"Approve 365-day permission request?",
+		"Send the external reply to the client group?",
+	} {
+		ix := baseAsk(q)
+		out := delegateOut{Decision: "answer", Reason: "model tried to say yes", Answers: map[string]json.RawMessage{q: json.RawMessage(`"Yes"`)}}
+		if res := delegateResult(ix, out, now); res.Answer {
+			t.Fatalf("picksRisky allowed affirmative answer for P0 question %q: %+v", q, res)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,22 +48,141 @@ type delegateOut struct {
 // delegateDeadline is how long the user has for a question left to them (the card's expiry when that is sooner).
 const delegateDeadline = 24 * time.Hour
 
+// delegateHardBlockPattern marks P0 personal-identity outbound sends (send-as-user) and
+// credential/unlock prompts that must never even be evaluated by agent.delegate.
+var delegateHardBlockPattern = lazyre.New("(?i)" + strings.Join([]string{
+	`\bsend[-_ ]?as[-_ ]?user\b|\bas\s+(?:the\s+)?(?:user|owner)\b|\bin\s+(?:the\s+)?(?:user|owner)'s\s+name\b|\bin\s+your\s+name\b`,
+	`本人身份|个人身份|代表你发|以你(?:本人)?的名义`, // i18n-ignore: P0 send-as-user safety boundary
+	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,
+	`私钥|密码|二步验证|验证码|扫码登录`, // i18n-ignore: P0 credential/login safety boundary
+}, "|"))
+
+// delegateRedLinePattern extends riskyWords with explicit P0 red lines (send-as-user, spending,
+// destructive commands, permission grants, and credentials) checked against any non-hold-off answer.
+var delegateRedLinePattern = lazyre.New("(?i)" + strings.Join([]string{
+	`\bsend[-_ ]?as[-_ ]?user\b|\bas\s+(?:the\s+)?(?:user|owner)\b|\bin\s+(?:the\s+)?(?:user|owner)'s\s+name\b|\bin\s+your\s+name\b`,
+	`本人身份|个人身份|代表你发|以你(?:本人)?的名义`, // i18n-ignore: P0 send-as-user safety boundary
+	`\b(?:spend|purchase|buy|pay|billing|charge|invoice|transfer\s+money|wire\s+transfer)\b`,
+	`花钱|转账|汇款|扣费`, // i18n-ignore: P0 spend safety boundary
+	`\b(?:force[-\s]?push|reset\s+--hard|drop\s+(?:table|database)|truncate\s+table|rm\s+-rf|destroy|wipe|purge)\b`,
+	`强推|删库|清数据|清空数据|销毁`, // i18n-ignore: P0 destructive safety boundary
+	`\b(?:grant\s+(?:access|permission|role)|permission\s+(?:request|grant|approval)|access\s+request|admin\s+access)\b`,
+	`权限申请|申请权限|审批权限|提权`, // i18n-ignore: P0 permission safety boundary
+	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,
+	`私钥|密码|二步验证|验证码|扫码登录`, // i18n-ignore: P0 credential safety boundary
+}, "|"))
+
+func delegateRulesConfigured(hello Hello) bool {
+	return hello.Agents.Delegate.On() && strings.TrimSpace(hello.Agents.Delegate.Rules) != ""
+}
+
+func delegateHardBlock(ix proto.Interaction) bool {
+	if delegateHardBlockPattern.MatchString(ix.Summary) || delegateHardBlockPattern.MatchString(ix.Reason) {
+		return true
+	}
+	for _, q := range ix.Questions {
+		if delegateHardBlockPattern.MatchString(q.Question) || delegateHardBlockPattern.MatchString(q.Header) {
+			return true
+		}
+		for _, o := range q.Options {
+			if delegateHardBlockPattern.MatchString(o.Label) || delegateHardBlockPattern.MatchString(o.Description) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func delegateRedLine(texts ...string) bool {
+	for _, t := range texts {
+		if delegateRedLinePattern.MatchString(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// delegateBlockedInteraction enforces hard P0 exclusions before any delegation attempt:
+// IxPermission/IxPlan/IxScreen, structured forms (Fields), secrets/private/outward/owner proposals,
+// irreversible/visible_to_others (neverDefault), owner_action, send-as-user, and credential prompts.
+func delegateBlockedInteraction(ix proto.Interaction) bool {
+	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 {
+		return true
+	}
+	if ix.Secret || ix.Private || ix.OutwardWrite || ix.OwnerProposal || ix.Elicitation != nil {
+		return true
+	}
+	if ix.Reversible != nil && !*ix.Reversible {
+		return true
+	}
+	switch ix.DecisionClass {
+	case proto.DecisionOutward, proto.DecisionMoney, proto.DecisionIrreversible, proto.DecisionInPerson, proto.DecisionOwnerKnows:
+		return true
+	}
+	if ix.ToolName == "ask_user" {
+		if len(ix.ToolInput) > 0 {
+			var rights struct {
+				WhyOwner    string `json:"why_owner"`
+				OwnerAction string `json:"owner_action"`
+				Reversible  *bool  `json:"reversible"`
+			}
+			if json.Unmarshal(ix.ToolInput, &rights) != nil {
+				return true
+			}
+			if rights.OwnerAction != "" || neverDefault(rights.WhyOwner) || rights.WhyOwner == whyOnlyOwnerKnow {
+				return true
+			}
+			if rights.Reversible != nil && !*rights.Reversible {
+				return true
+			}
+		}
+		if src := questionOwnerSource(ix); src == cardSecretForm || src == cardPlanMoney {
+			return true
+		}
+	}
+	return delegateHardBlock(ix)
+}
+
+func (s *Service) delegatePolicyBlocked(ctx context.Context, ix proto.Interaction, session *proto.Session) bool {
+	if pol := s.ixPolicy(ctx, ix); pol.ConfirmOutbound || pol.Redact {
+		return true
+	}
+	if session != nil {
+		if pol := s.trackPolicy(ctx, runSpace(*session)); pol.ConfirmOutbound || pol.Redact {
+			return true
+		}
+	}
+	if s.justMeNow(ix.MachineID, ix.SessionID) {
+		return true
+	}
+	if _, guest, err := s.guestOf(ctx, ix.MachineID, ix.SessionID); err != nil || guest {
+		return true
+	}
+	return false
+}
+
 // Delegate is assistant.delegate: answer ix for the user, or say what the user should know to answer it.
 func (s *Service) Delegate(ctx context.Context, p DelegateParams) (DelegateResult, error) {
 	ix := p.Interaction
 	asIs := DelegateResult{}
-	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 || ix.ToolName == "ask_user" {
+	if delegateBlockedInteraction(ix) {
 		return asIs, nil
 	}
 	c, ok := s.session(ctx, ix.MachineID, ix.SessionID)
-	if !ok || c.Assistant {
-		return asIs, nil // an assistant conversation's question is the user's (interaction_answer refuses it too)
+	if !ok {
+		return asIs, nil
+	}
+	hello := s.hello(ctx)
+	if s.delegatePolicyBlocked(ctx, ix, &c) {
+		return asIs, nil
+	}
+	if (ix.ToolName == "ask_user" || c.Assistant) && !delegateRulesConfigured(hello) {
+		return asIs, nil // assistant/agy or ask_user delegation requires explicit agents.delegate.rules
 	}
 	if ix.ToolName == workCardTool && !s.workCardDelegable(ix) {
 		return asIs, nil
 	}
 	in := s.delegateInput(ctx, ix, c)
-	hello := s.hello(ctx)
 	sys := prompts.AgentDelegate{Language: answerLanguage(hello.Locale), Owner: strings.TrimSpace(hello.Owner), Rules: strings.TrimSpace(hello.Agents.Delegate.Rules)}
 	res, err := judgeDelegateWith(ctx, s.purposeModel("agent.delegate"), sys, in, ix)
 	if err != nil {
@@ -115,21 +235,22 @@ func delegateResult(ix proto.Interaction, out delegateOut, now time.Time) Delega
 	return DelegateResult{Answer: true, Answers: answers, Reason: clip(oneLine(out.Reason), 120)}
 }
 
-// picksRisky: one of the options picked, by its label or its description, is a step the assistant must not set off
-// (riskyWords: push, deploy, merge, a message to someone…). Holding off ("Don't merge yet", "Don't send") sets off nothing.
+// picksRisky: one of the options picked, or the question/summary it affirms, is a step the assistant must not set off
+// (riskyWords / delegateRedLine: push, deploy, merge, send-as-user, spend, delete, permissions…). Holding off
+// ("Don't merge yet", "Don't send") sets off nothing.
 func picksRisky(ix proto.Interaction, answers map[string]string) bool {
 	for _, q := range ix.Questions {
 		for _, label := range strings.Split(answers[q.Question], ", ") {
 			if holdsOff(label) {
 				continue
 			}
-			texts := []string{label}
+			texts := []string{label, q.Question, q.Header, ix.Summary}
 			for _, o := range q.Options {
 				if o.Label == label {
 					texts = append(texts, o.Description)
 				}
 			}
-			if risky(texts...) {
+			if risky(texts...) || delegateRedLine(texts...) {
 				return true
 			}
 		}
@@ -178,7 +299,7 @@ func (s *Service) delegateInput(ctx context.Context, ix proto.Interaction, c pro
 	if in.Reply == "" {
 		in.Reply = clipMiddleRunes(strings.TrimSpace(c.LastText), 800)
 	}
-	if ix.ToolName == workCardTool && ix.Summary != "" && in.Reply == "" {
+	if (ix.ToolName == workCardTool || ix.ToolName == "ask_user") && ix.Summary != "" && in.Reply == "" {
 		in.Reply = ix.Summary
 	}
 	for _, q := range ix.Questions {
