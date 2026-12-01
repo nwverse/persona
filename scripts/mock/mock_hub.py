@@ -54,7 +54,7 @@ def features():
     base = ["error_codes", "client_hello", "heartbeat", "app_ping", "client_msg_id", "send_refusals",
             "screen_dialog", "resumable_interactions", "secret_prompts", "request_id", "file_upload", "upload_attachment",
             "tls", "endpoints", "connectors", "lark_attachments", "file_stream", "file_thumb", "git_blob", "task_push", "task_inbox",
-            "machine_rename"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
+            "machine_rename"] + ([] if os.environ.get("MOCK_TOKENS") == "none" else ["usage_day"]) + ["kb_stats", "sessions_space_order"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
                 ["terminal_control", "terminal_scroll", "terminal_click", "terminal_mouse"] if TERMINAL_CONTROL else []) + (
                 ["terminal_panes", "pane_new_space"] if os.environ.get("MOCK_TERMINAL_PANES") else []) + (["herdr_client"] + ([] if os.environ.get("MOCK_TERMINAL_FULL_NOFOCUS") else ["herdr_focus"]) if TERMINAL_FULL else []) + (
                 ["assistant_compact", "assistant_main_new", "assistant_main_clear"] if os.environ.get("MOCK_MAIN_ACTIONS") == "1" else []) + (
@@ -63,7 +63,8 @@ def features():
                 (["sessions_list", "sessions_lookup"] + (["sessions_hierarchy"] if NET["hierarchy"] else []) + ["sessions_todo", "sessions_quick_filters", "sessions_just_finished", "sessions_agents_only"]) if os.environ.get("MOCK_SESSIONS_LIST") == "1" else []) + (
                 ["sessions_catalog"] if CATALOG else []) + (
                 ["sessions_side_fold"] if SIDE_FOLD else []) + (
-                ["session_side"] if SIDE_FOLD and os.environ.get("MOCK_SIDE_CHAT") != "0" else []) + (
+                # `session_side` (MOCK_SIDE_CHAT=0) is added by guard_switches_mock.py's domain feature with the same
+                # SIDE_FOLD condition; the switch itself moved out under the mock switch freeze (#12737, #19405).
                 mock_preview.features() if globals().get("preview_route") else (["preview"] if os.environ.get("MOCK_PREVIEW") else [])) + (
                 ["task_cron"] if os.environ.get("MOCK_CRON") == "1" else []) + (
                 [] if os.environ.get("MOCK_TODO_SEEN") == "off" else ["todo_seen"]) + (
@@ -1368,22 +1369,8 @@ if os.environ.get("MOCK_QUIET"):
         SESSIONS.append(sess("macbook", "e4f6a8c0-0000-4000-8000-%012d" % (i + 1), title, "/Users/me/code/news",
                              "idle", "idle", "news-dev", 9, slot, i + 1, minutes, last, seen_at=ago(minutes=60 * 24)))
 
-# MOCK_LOOSE=1 (#19119): on Mac Studio, a quiet herdr space "course" (one seen agent) and Agents outside any terminal
-# (no space, workspace or pane, as a hub lists them): one in the space's folder (By Project lists it in that space)
-# and two in folders of their own (a group each, named after it).
-if os.environ.get("MOCK_LOOSE"):
-    SESSIONS.append(sess("studio", "e4f6a8c1-0000-4000-8000-000000000001", "整理课程项目的目录结构", "/Users/me/code/course",
-                         "idle", "idle", "course", 31, "setup", 1, 60 * 24, "目录整理好了。", seen_at=ago(minutes=60 * 23)))
-    for i, (cwd, title, last, minutes) in enumerate((
-            ("/Users/me/code/course", "删掉 GUIDE.md 并检查作业", "作业检查完了。", 60 * 26),
-            ("/Users/me/notes", "把会议记录整理成要点", "要点列好了。", 60 * 30),
-            ("/Users/me/code/drafts", "检查文章里的坏链接", "没有坏链接。", 60 * 34))):
-        _row = sess("studio", "e4f6a8c1-0000-4000-8000-%012d" % (i + 2), title, cwd, "idle", "idle", "", 0, "", 0,
-                    minutes, last, seen_at=ago(minutes=60 * 23))
-        for _k in ("space_kind", "space_id", "space_name", "space_index", "slot_id", "slot_name", "slot_index", "pane_id",
-                   "tab_id", "workspace_id"):
-            _row.pop(_k, None)
-        SESSIONS.append(_row)
+# MOCK_LOOSE=1 (#19119) moved to scripts/mock/guard_switches_mock.py: its Mac Studio "course" space and the three
+# Agents outside any terminal workspace are appended to SESSIONS when the domain registers, after these fixtures.
 
 # MOCK_AGENTS=<n> (n > 1, #5766): the same list n times over (n=3: ~400 agents in 15 spaces), for the cost of a very long list.
 if os.environ.get("MOCK_AGENTS"):
@@ -2865,6 +2852,7 @@ def assistant_state(space="", archived=False):
     if not os.environ.get("MOCK_LEGACY_HUB"):
         out.update(dictation_transcription_mode=cfg["dictation_transcription_mode"], dictation_transcription_extension=cfg["dictation_transcription_extension"], dictation_transcription_ready=True)
         out["work_guide"] = MANAGER_WORK_GUIDES.get(MANAGERS["default"], WORK_GUIDE_DEFAULT)
+        out["todos_v2"] = MANAGER_TODOS_V2.get(MANAGERS["default"], TODOS_V2_DEFAULT)
         out["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(MANAGERS["default"], INTEGRATIONS_V2_DEFAULT)
         out.update(agent_tasks=cfg["agent_tasks"], task_lessons=cfg["task_lessons"], memory_dreaming=cfg["memory_dreaming"], orchestration_policy=cfg["orchestration_policy"], close_ended_terminals=cfg["close_ended_terminals"], inbox_signals=cfg["inbox_signals"], archive_closed_days=cfg["archive_closed_days"],
                    idle_close_hours=cfg["idle_close_hours"], kb_topics=cfg["kb_topics"],
@@ -3321,6 +3309,27 @@ if os.environ.get("MOCK_TODO_BADGE") == "1":
                     agents=[_badge_agent(2, "设置页深色配色", "在核对深色模式下的对比度。")]),
         _badge_todo("tb_errand", "给家里的 NAS 换硬盘", 90),
     ]
+
+# MOCK_TODO_FOLLOW=1 (Overview's To follow up, 2026-12-01 feedback): the default to-dos plus open ones overdue for weeks
+# (counted apart, not listed), this week's overdue ones (at most three listed, the latest first), two of one title in
+# different projects (the owner's own data: both listed, told apart by their project) and one due in two days.
+if os.environ.get("MOCK_TODO_FOLLOW") == "1":
+    def _follow_todo(tid, title, due_in, made_days, **kw):
+        t = {"id": tid, "title": title, "notes": "", "done_at": None, "created_at": ago(days=made_days), "updated_at": ago(days=made_days),
+             "origin": "", "spaces": [], "agents": [], "priority": "", "due_date": (NOW + timedelta(days=due_in)).date().isoformat()}
+        t.update(kw)
+        return t
+
+    TODOS_INIT.extend([  # i18n-ignore: mock data
+        _follow_todo("tf_old1", "交上个月的报销单", -16, 30),
+        _follow_todo("tf_old2", "回复审稿意见", -14, 25),
+        _follow_todo("tf_old3", "续费域名", -10, 20),
+        _follow_todo("tf_mail1", "Outlook 邮件", -1, 3, project="thesis"),
+        _follow_todo("tf_mail2", "Outlook 邮件", -2, 4, project="lab-admin"),
+        _follow_todo("tf_week", "整理组会纪要", -5, 8),
+        _follow_todo("tf_week2", "交实验记录", -6, 9),
+        _follow_todo("tf_soon", "准备周四的分享", 2, 2),
+    ])
 
 # MOCK_TODO_STEPS=1 (#11858, docs/web/web.md "A to-do's steps"): only these to-dos, each with the `view` a hub with the
 # To-dos view sends, as far as the row's steps go (`view.steps`). A goal whose three steps are all closed with nothing
@@ -4927,6 +4936,7 @@ def assistant_for_manager(h):
                                                            "dictation_transcription_mode", "dictation_transcription_extension", "dictation_transcription_ready")}
     if "work_guide" in st:
         st["work_guide"] = MANAGER_WORK_GUIDES.get(mid, WORK_GUIDE_DEFAULT)
+        st["todos_v2"] = MANAGER_TODOS_V2.get(mid, TODOS_V2_DEFAULT)
         st["integrations_v2"] = MANAGER_INTEGRATIONS_V2.get(mid, INTEGRATIONS_V2_DEFAULT)
     if "memory_dreaming" in st:
         st["memory_dreaming"] = MANAGER_MEMORY_DREAMING.get(mid, False)
@@ -4940,6 +4950,7 @@ def update_labs(h, body):
         return None
     labs = [(key, state, default) for key, state, default in (
         ("work_guide", MANAGER_WORK_GUIDES, WORK_GUIDE_DEFAULT),
+        ("todos_v2", MANAGER_TODOS_V2, TODOS_V2_DEFAULT),
         ("integrations_v2", MANAGER_INTEGRATIONS_V2, INTEGRATIONS_V2_DEFAULT),
     ) if body.get(key) is not None]
     if labs:
@@ -4976,6 +4987,8 @@ def other_manager(h):
 # Each other manager's own 说明 (设置 › 助手 with its X-Persona-Manager): a whole assistant has its own.
 MANAGER_WORK_GUIDES = {}
 WORK_GUIDE_DEFAULT = True
+MANAGER_TODOS_V2 = {}
+TODOS_V2_DEFAULT = True
 MANAGER_INTEGRATIONS_V2 = {}
 INTEGRATIONS_V2_DEFAULT = True
 MANAGER_LABS_LOCK = threading.Lock()
@@ -13046,10 +13059,51 @@ def inbox_done_days(query):
 
 def inbox_for(query):
     """The list as the hub gives it: connectors' items only with ?sources=all."""
-    if MOCK_INBOX_SHOWCASE:
+    if MOCK_INBOX_SHOWCASE:  # the shared showcase as written (spec/fixtures), nothing added
         return copy.deepcopy(INBOX)
     all_sources = (query.get("sources") or [""])[0] == "all"
-    return [dict({k: v for k, v in x.items() if k != "context"}, version=inbox_version(x)) for x in INBOX if all_sources or "connector" not in x]
+    return [inbox_offers(dict({k: v for k, v in x.items() if k != "context"}, version=inbox_version(x))) for x in INBOX if all_sources or "connector" not in x]
+
+
+# What an item offers (#19151, docs/protocol/protocol.md "Item offers"; assistant/inboxoffer): can_reply / can_draft on every
+# listed item, and on its page (GET /api/v1/inbox/{id}) `handoff`: the one-tap asks in the request's language and the three
+# Agents that changed last and can take it (live, on a computer that is online), with how many more. A rough copy of the
+# manager's rules. MOCK_INBOX_OFFERS=old: a manager from before them, which sends none of these.
+INBOX_OFFERS_OLD = os.environ.get("MOCK_INBOX_OFFERS") == "old"
+HANDOFF_PRESET_WORDS = {  # server/internal/i18n/locales/*/assistant-inbox_handoff.json
+    "zh-Hans": [("summarize", "总结并建议回复", "总结一下，告诉我要做什么，给出建议的回复"), ("background", "查背景", "查清楚背景再告诉我"),
+                ("handle", "帮我处理", "直接帮我处理，回复前先问我")],
+    "en": [("summarize", "Summarize & suggest reply", "Summarize it, tell me what to do, and suggest a reply"),
+           ("background", "Look into it", "Look into the background, then tell me"), ("handle", "Handle it", "Handle it for me, but ask before replying")],
+    "ja": [("summarize", "要約して返信案", "要約して、やるべきことと返信案を教えてください"), ("background", "背景を調べる", "背景を調べてから教えてください"),
+           ("handle", "代わりに対応", "代わりに対応してください。返信前に確認してください")],
+}
+
+
+def inbox_offers(x):
+    """can_reply: a way back to its source; can_draft: that, open, and no suggested reply waiting."""
+    if INBOX_OFFERS_OLD or not isinstance(x, dict): return x
+    c, s = x.get("connector") or {}, x.get("suggestion") or {}
+    reply = bool(x.get("lark") or x.get("mail") or x.get("doc") or x.get("moment") or c.get("can_reply"))
+    waiting = s.get("kind") == "reply" and not s.get("handback")
+    return dict(x, can_reply=reply, can_draft=reply and not x.get("done_at") and not waiting)
+
+
+def inbox_handoff_offers(lang):
+    agents = [r for r in all_sessions() if not r.get("assistant") and not r.get("archived") and machine_online(r["machine_id"])
+              and r.get("status") != "offline" and r.get("state") != "offline"]
+    agents.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    names = {m["id"]: m.get("name") or m["id"] for m in MACHINES}
+    targets = [{"machine_id": r["machine_id"], "session_id": r["session_id"], "title": r.get("title") or os.path.basename((r.get("cwd") or "").rstrip("/")),
+                "machine": names.get(r["machine_id"], r["machine_id"]), "active_at": r.get("updated_at") or ago()} for r in agents[:3]]
+    return {"presets": [{"id": i, "title": title, "ask": ask} for i, title, ask in HANDOFF_PRESET_WORDS[lang]],
+            "targets": targets, "more": max(0, len(agents) - 3)}
+
+
+def inbox_page(x, lang):
+    """GET /api/v1/inbox/{id}: the item with its offers and, from a manager that sends them, its hand-off."""
+    out = inbox_offers(x)
+    return out if INBOX_OFFERS_OLD else dict(out, handoff=inbox_handoff_offers(lang))
 
 
 # New items waiting for triage (GET /api/v1/inbox `triage`, #1773; the hub's inbox_admit.go). Unset: no `triage` at all,
@@ -14204,13 +14258,12 @@ def inbox_suggestion(iid, body):
 
 # POST /api/v1/inbox/{id}/retry (MOCK_INBOX_EVENTS; docs/assistant/inbox.md "Retry failed handling"), as the hub's: an
 # open item whose handling failed goes back to looking with "请 AI 分身再试一次" in its chain; any other is 409
-# inbox_retry_stale with the item as it is. Each request is kept at /mock/inbox_retry. MOCK_INBOX_RETRY=old: a hub from
-# before the route (404, as an unknown route answers).
+# inbox_retry_stale with the item as it is. Each request is kept at /mock/inbox_retry. The pre-route 404 variant
+# (MOCK_INBOX_RETRY=old) moved to scripts/mock/guard_switches_mock.py, whose route answers first.
 INBOX_RETRIES = []
 
 
 def inbox_retry(iid):
-    if os.environ.get("MOCK_INBOX_RETRY") == "old": return {"error": "404 page not found", "code": "not_found"}, 404
     x = next((x for x in INBOX if x["id"] == iid), None)
     if x is None: return {"error": "收件箱里没有这一条", "code": "not_found"}, 404
     INBOX_RETRIES.append({"id": iid})
@@ -19619,7 +19672,8 @@ def paged_sessions(query):
             return {"error": "no such manager: %r" % named, "code": "no_manager"}, 404
         rows = [s for s in rows if s.get("manager") == named]
     if os.environ.get("MOCK_SESSIONS_LIST") != "1" or not (set(query) - {"manager", "include_hidden"}):
-        return {"sessions": rows}, 200
+        # the spaces' order (#19150) is asked for on its own too, by a client that lists the whole list
+        return ({"sessions": rows, "space_order": mock_space_order(all_sessions())} if query.get("with_space_order", [""])[0] == "1" else {"sessions": rows}), 200
     # The exact lookup (one session_id with its machine_id) answers a directory-hidden row too, as the hub's
     # (sessionlist Options.ID); every other read leaves hidden rows out unless include_hidden=1.
     exact = len(query.get("session_id", [])) == 1 and bool(query.get("machine_id", [""])[0])
@@ -19758,7 +19812,29 @@ def paged_sessions(query):
     result["added"] = [LIST_TUPLE(s) for s in selected if LIST_TUPLE(s) in created]
     if more:
         result["next_cursor"] = revision + ":" + str(offset + limit)
+    if query.get("with_space_order", [""])[0] == "1":  # the spaces' order (#19150), over every row, not the page
+        result["space_order"] = mock_space_order(all_sessions())
     return result, 200
+
+
+def mock_space_order(sessions):
+    """The Agents list's space order by the iPhone's rule (docs/protocol/agent-states.md "Space order"): a space by its most
+    urgent live Agent (needs you, unread, working, the rest; waiting in the background is the rest), then the newest."""
+    def level(s):
+        st = s.get("state")
+        return 0 if st == "needs_you" else 1 if st == "unread" else 2 if st == "working" and not s.get("background_waiting") else 3
+    spaces = {}
+    for s in sessions:
+        if s.get("state") == "offline" or s.get("assistant"):
+            continue
+        key = (s.get("machine_id", ""), s.get("space_id") or s.get("workspace_id") or "")
+        when = (s.get("state_since") if s.get("state") == "working" else None) or s.get("updated_at") or ""
+        got = spaces.setdefault(key, [9, ""])
+        got[0], got[1] = min(got[0], level(s)), max(got[1], when)
+    ordered = sorted(spaces.items(), key=lambda kv: kv[0][1])
+    ordered = sorted(ordered, key=lambda kv: kv[1][1], reverse=True)
+    ordered = sorted(ordered, key=lambda kv: kv[1][0])
+    return [{"machine_id": m, "id": i} for (m, i), _ in ordered]
 
 
 def find_items(sid):
@@ -27682,6 +27758,19 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/usage/projects/detail":
             detail = usage_project_detail(q.get("key", [""])[0])
             return self.send_json({"usage": detail} if detail else {"error": "no such project"}, 200 if detail else 404)
+        if p == "/api/v1/usage/day":  # one day by computer and model (#19084): yesterday unless ?date=, out of the days above
+            days = usage_history_days(30)["days"]
+            want = q.get("date", [""])[0] or (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            day = next((d for d in days if d["date"] == want), {"date": want})
+            counts = {k: int(day.get(k, 0)) for k in ("in", "cache_write", "cache_read", "out", "req")}
+            split = lambda share: {k: int(v * share) for k, v in counts.items()}
+            return self.send_json({"usage": {"date": want, "zone": "Asia/Shanghai", "stored": True, "total": counts,
+                                             "machines": [{"key": "studio", "name": "Mac Studio", "tokens": split(.62)}, {"key": "server", "name": "服务器", "tokens": split(.38)}],
+                                             "models": [{"key": "claude-opus-5-5", "tokens": split(.71)}, {"key": "gpt-5.5", "tokens": split(.24)}, {"key": "claude-haiku-5-5", "tokens": split(.05)}]}})
+        if p == "/api/v1/kb/stats":  # the knowledge base's size (#19084)
+            return self.send_json({"entries": {"projects": 12, "topics": 4, "chats": 230, "people": 85, "docs": 40, "meetings": 18, "events": 9, "recordings": 6, "total": 404},
+                                   "disk": {"bytes": 734003200, "index_bytes": 155189248, "measured_at": datetime.now(timezone.utc).isoformat()},
+                                   "search_index": {"ready": True, "updated_at": (datetime.now(timezone.utc) - timedelta(minutes=42)).isoformat()}})
         if p == "/api/v1/usage/days":  # the token calendar's days (#9480, #9506); MOCK_TOKENS=empty has no usage
             return self.send_json({"usage": usage_history_days(int(q.get("days", ["140"])[0]))})
         if p == "/api/v1/usage/hours":
@@ -28217,7 +28306,7 @@ class H(BaseHTTPRequestHandler):
                 x = next((x for x in INBOX if x["id"] == iid), None)
                 if x is not None: return self.send_json(x)
             for x in INBOX + INBOX_HISTORY:  # an item done long ago: the history's (#2200)
-                if x["id"] == iid: return self.send_json(dict(x, context=x.get("context") or x["preview"]))
+                if x["id"] == iid: return self.send_json(inbox_page(dict(x, context=x.get("context") or x["preview"]), cron_lang(self.headers.get("Accept-Language"))))
         if p.startswith("/api/v1/mail/messages/") and p.count("/") == 6:  # …/{aid}/{uid}
             uid = int(p.rsplit("/", 1)[1]) if p.rsplit("/", 1)[1].isdigit() else -1
             if uid in MAIL_MESSAGES: return self.send_json({"message": MAIL_MESSAGES[uid]})
@@ -28373,9 +28462,9 @@ class H(BaseHTTPRequestHandler):
         if text_lookup_mock.route(self, "GET", p, q, b"", broadcast): return
         if p.startswith("/api/v1/machines/") and p.endswith("/launchers"):
             mid = p.split("/")[4]
-            if ENGINE_SETS and q.get("host", [""])[0] == "paseo":  # #19313: what a start in Paseo runs
-                time.sleep(float(os.environ.get("MOCK_HOST_LAUNCHERS_SECONDS", "1")))
-                return self.send_json({"launchers": launcher_health_list([dict(l) for l in PASEO_HOST_LAUNCHERS])})
+            # The ?host=paseo answer with its MOCK_HOST_LAUNCHERS_SECONDS wait moved to
+            # guard_switches_mock.py's domain route (#19313, #19405); it answers first under the same
+            # ENGINE_SETS + host=paseo condition. The branch below is the built-in machine list.
             return self.send_json(with_own_service_unavailable({"launchers": machine_launchers(mid)}, mid, self.headers.get("Accept-Language")))
         if p.startswith("/api/v1/machines/") and p.endswith("/claude-settings"):
             return self.send_json({"settings": CLAUDE_SETTINGS.setdefault(p.split("/")[4], _claude_settings())})
@@ -33988,91 +34077,13 @@ def agent_archive_busy(s):
                 or s.get("background") or any(x.get("running") for x in s.get("subagents") or []))
 
 
-# Close a space (#19146 hub, #19202 app; docs/protocol/protocol.md "Close a space"), with MOCK_AGENT_ARCHIVES: preview,
-# confirm and undo on one route. A herdr workspace closes, others stay; MOCK_SPACE_DIRTY=<n> files with uncommitted
-# changes in it (they stay). Closed Agents go to ARCHIVED_AGENTS as an archive and close does; undo puts them back as
-# they were (the hub leaves them closed).
-SPACE_CLOSE_DIRTY = int(os.environ.get("MOCK_SPACE_DIRTY", "0") or 0)
-SPACE_CLOSE_PLANS: dict = {}
-SPACE_CLOSE_UNDOS: dict = {}
-
-
-def space_close_route(h, mid, body):
-    req = json.loads(body or b"{}") if isinstance(body, (bytes, str)) else (body or {})
-    if is_read_only(h): return h.send_json({"error": "This device cannot close spaces"}, 403) or True
-    live = lambda sid: next((x for x in SESSIONS if x["machine_id"] == mid and x["session_id"] == sid), None)
-    if req.get("preview"):
-        agents, acting, ready = [], [], True
-        for sid in req.get("sessions") or []:
-            s = live(sid)
-            if s is None:
-                agents.append({"session_id": sid, "outcome": "gone"})
-            elif agent_archive_busy(s) or s.get("loop") or s.get("queued") or s.get("ports"):
-                ready = False
-                agents.append({"session_id": sid, "title": s.get("title", ""), "outcome": "blocked",
-                               "reason": "正在工作，等它做完或先停掉它" if s.get("state") == "working" else "在等你回复，先回复它或停掉它"})
-            else:
-                acting.append(sid)
-                agents.append({"session_id": sid, "title": s.get("title", ""), "outcome": "close" if s.get("status") != "offline" else "archive"})
-        reply = {"ready": ready, "agents": agents}
-        ws = req.get("workspace_id") or ""
-        if ws:
-            kind = req.get("kind") or next((x.get("space_kind") for x in SESSIONS if x.get("workspace_id") == ws), "")
-            if kind == "herdr":
-                reply["workspace"] = {"workspace_id": ws, "kind": kind, "action": "close", "worktree": True, "branch": "main", "dirty": SPACE_CLOSE_DIRTY}
-            else:
-                reply["workspace"] = {"workspace_id": ws, "kind": kind, "action": "keep", "reason": "这个引擎的工作区会保留，只关闭其中的 Agent"}
-        if ready and acting:
-            token = uuid.uuid4().hex
-            SPACE_CLOSE_PLANS[token] = (mid, acting, reply.get("workspace"))
-            reply.update(token=token, expires_at=(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"))
-        else:
-            reply["ready"] = False
-        return h.send_json(reply) or True
-    if req.get("token"):
-        plan = SPACE_CLOSE_PLANS.pop(req["token"], None)
-        if plan is None or plan[0] != mid: return h.send_json({"error": "确认已过期，请重新关闭空间", "code": "preview_expired"}, 410) or True
-        _, acting, ws = plan
-        if any(live(sid) and agent_archive_busy(live(sid)) for sid in acting):
-            return h.send_json({"error": "空间里有 Agent 开始工作了，没有关闭任何东西", "code": "agent_busy"}, 409) or True
-        agents, archived = [], []
-        for sid in acting:
-            s = live(sid)
-            if s is None:
-                agents.append({"session_id": sid, "outcome": "gone"}); continue
-            SESSIONS.remove(s)
-            ARCHIVE_ORIGINALS.setdefault((mid, sid), copy.deepcopy(s))
-            running = s.get("status") != "offline"
-            ARCHIVED_AGENTS.append(dict(s, archived=True, status="offline", state="offline", pane_id=""))
-            archived.append(sid)
-            agents.append({"session_id": sid, "title": s.get("title", ""), "archived": True, "outcome": "closed" if running else "not_running"})
-        reply = {"agents": agents}
-        if ws: reply["workspace"] = dict(ws, action="closed" if ws.get("action") == "close" else "keep")
-        if archived:
-            undo = uuid.uuid4().hex
-            SPACE_CLOSE_UNDOS[undo] = (mid, archived)
-            reply.update(undo_token=undo, undo_expires_at=(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"))
-        push_machine(mid)
-        return h.send_json(reply) or True
-    if req.get("undo_token"):
-        undo = SPACE_CLOSE_UNDOS.pop(req["undo_token"], None)
-        if undo is None or undo[0] != mid: return h.send_json({"error": "已经不能撤销了", "code": "undo_expired"}, 410) or True
-        restored = []
-        for sid in undo[1]:
-            s = next((x for x in ARCHIVED_AGENTS if x["machine_id"] == mid and x["session_id"] == sid), None)
-            if s is None: continue
-            ARCHIVED_AGENTS.remove(s)
-            SESSIONS.append(copy.deepcopy(ARCHIVE_ORIGINALS.pop((mid, sid), {k: v for k, v in s.items() if k != "archived"})))
-            restored.append(sid)
-        push_machine(mid)
-        return h.send_json({"restored": restored}) or True
-    return h.send_json({"error": "bad request"}, 400) or True
+# Close a space (#19146 hub, #19202 app; docs/protocol/protocol.md "Close a space") moved to
+# scripts/mock/guard_switches_mock.py: POST /api/v1/machines/{mid}/spaces/close with its preview/confirm/undo
+# plans and the MOCK_SPACE_DIRTY count, registered as a domain route that gates on AGENT_ARCHIVES.
 
 
 def agent_archives_route(h, p, body):
     if not AGENT_ARCHIVES: return False
-    m = re.fullmatch(r"/api/v1/machines/([^/]+)/spaces/close", p)
-    if m and h.command == "POST": return space_close_route(h, m.group(1), body)
     if p == "/api/v1/sessions/archived" and h.command == "GET":
         return h.send_json({"sessions": sorted(ARCHIVED_AGENTS, key=lambda s: s.get("updated_at", ""), reverse=True)}) or True
     m = re.fullmatch(r"/api/v1/sessions/([^/]+)/([^/]+)/(archive|unarchive)", p)
@@ -34142,10 +34153,7 @@ def features():
 
 MOCK_HELP.append("MOCK_AGENT_ARCHIVES=1|archive  Agent 归档：features 带 agent_session_archives 和 agent_session_archive_close（archive：只有归档，像旧管理器）；"
                  "先有两个已归档的 Agent；忙的 Agent 回 409 agent_busy；?close=1 关闭开着的 Claude Agent。MOCK_ARCHIVE_CLOSE=refuse|offline：电脑没关它")
-MOCK_HELP.append("MOCK_SPACE_DIRTY=<n>  With MOCK_AGENT_ARCHIVES: POST /api/v1/machines/{mid}/spaces/close (#19202) previews, confirms and "
-                 "undoes a space close; a herdr workspace's preview names <n> files with uncommitted changes (they stay)")
-MOCK_HELP.append("MOCK_LOOSE=1  On Mac Studio an idle herdr space \"course\", an Agent with no space in its folder and two in folders of "
-                 "their own (#19119: By Project lists one course with 2 Agents, and notes and drafts)")
+# MOCK_SPACE_DIRTY=<n> and MOCK_LOOSE=1 help lines moved with their blocks to guard_switches_mock.py (DOMAINS help).
 MOCK_HELP.append("MOCK_CLOSEOUT=1  Four stopped agents on the server that ended their turn with a closeout (#3612): done with merged and deployed confirmed by the hub; "
                  "done saying merged where the hub found it is not; blocked on someone, nothing checked; not done, its reply only the block. Each last reply carries the raw block. "
                  "With MOCK_WORKFLOWS=1 the blocked one also runs a background workflow (the header with both sections)")

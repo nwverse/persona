@@ -11,10 +11,12 @@ import (
 )
 
 // The module's records, kept through the port (WeeklyReviewPort.Load and Save): an index of the reviews, newest
-// first; each review whole under its own key; and the week the schedule last prepared one for.
+// first; each review whole under its own key; the week the schedule last prepared one for; and the week the owner was
+// last pushed about.
 const (
 	indexKey    = "index"
 	scheduleKey = "schedule"
+	pushedKey   = "pushed"
 	reviewKey   = "review."
 	// keptReviews is how many reviews the index keeps; an older one's record is cleared when it leaves.
 	keptReviews = 26
@@ -93,10 +95,25 @@ func (s records) put(ctx context.Context, r assistantwire.WeeklyReview) error {
 
 // scheduled is the week the schedule last prepared a review for ("" for none).
 func (s records) scheduled(ctx context.Context) (assistantwire.WeeklyReviewID, error) {
+	return s.week(ctx, scheduleKey)
+}
+
+func (s records) markScheduled(ctx context.Context, id assistantwire.WeeklyReviewID) error {
+	return s.markWeek(ctx, scheduleKey, id)
+}
+
+// pushed is the week whose ready review the owner was last pushed about (announce), so it is pushed once.
+func (s records) pushed(ctx context.Context) (assistantwire.WeeklyReviewID, error) { return s.week(ctx, pushedKey) }
+
+func (s records) markPushed(ctx context.Context, id assistantwire.WeeklyReviewID) error {
+	return s.markWeek(ctx, pushedKey, id)
+}
+
+func (s records) week(ctx context.Context, key string) (assistantwire.WeeklyReviewID, error) {
 	var v struct {
 		Week assistantwire.WeeklyReviewID `json:"week"`
 	}
-	raw, err := s.port.Load(ctx, scheduleKey)
+	raw, err := s.port.Load(ctx, key)
 	if err != nil || len(raw) == 0 {
 		return "", err
 	}
@@ -106,11 +123,11 @@ func (s records) scheduled(ctx context.Context) (assistantwire.WeeklyReviewID, e
 	return v.Week, nil
 }
 
-func (s records) markScheduled(ctx context.Context, id assistantwire.WeeklyReviewID) error {
+func (s records) markWeek(ctx context.Context, key string, id assistantwire.WeeklyReviewID) error {
 	raw, _ := json.Marshal(struct {
 		Week assistantwire.WeeklyReviewID `json:"week"`
 	}{id})
-	return s.port.Save(ctx, scheduleKey, raw)
+	return s.port.Save(ctx, key, raw)
 }
 
 func summaryOf(r assistantwire.WeeklyReview) assistantwire.WeeklyReviewSummary {
