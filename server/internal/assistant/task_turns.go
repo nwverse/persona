@@ -1480,13 +1480,13 @@ func (s *Service) resumeTurn(ctx context.Context, t Todo, e taskTurn) (looked bo
 // taskStartMissed is taskWorking for a start nobody heard, found by its turn's end (recoverTurn): the open task is
 // taken to work from now. It never reopens a closed task: a turn found in a transcript is no word that someone asked
 // for more. False when the task is closed or gone.
-func (s *Service) taskStartMissed(ctx context.Context, id string, nativeLoop bool) bool {
+func (s *Service) taskStartMissed(ctx context.Context, id string, nativeLoop bool, items []proto.Item) bool {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.todoNow(id)
 	if !ok || t.DoneAt != nil {
 		return false
 	}
-	s.taskWorks(ctx, t, nativeLoop)
+	s.taskWorks(ctx, t, nativeLoop, t.waitReportedInTurn(items))
 	return true
 }

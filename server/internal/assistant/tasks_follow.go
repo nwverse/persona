@@ -253,12 +253,12 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 		s.logf("task %s: reopened: its agent works again", t.ID)
 	}
 	s.clearDoneProgress(ctx, t.ID)
-	s.taskWorks(ctx, t, row.NativeLoop)
+	s.taskWorks(ctx, t, row.NativeLoop, false)
 }
 
 // taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
-func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop bool) {
+func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
 	if st, ok := s.store().(interface {
 		StartTodoWork(context.Context, string) error
 	}); ok {
@@ -274,8 +274,9 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop bool) {
 		s.logf("task %s: clearing close decline: %v", t.ID, err)
 	}
 	// A native loop can wake itself. Keep the park until its completed
-	// transcript establishes that its turn advanced the work.
-	if nativeLoop && t.Supervision.state(t) == reviewParked {
+	// transcript establishes that its turn advanced the work. Recovering a missed start
+	// is retrospective: it must not erase a wait already reported by this very turn.
+	if keepReportedWait || nativeLoop && t.Supervision.state(t) == reviewParked {
 		return
 	}
 	s.interruptsSoon()          // an interrupted receipt of it reads resumed now (interruptions.go)
@@ -673,7 +674,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || nativeLoopStart(items).NativeLoopID != "") {
+		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || nativeLoopStart(items).NativeLoopID != "", items) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
@@ -996,7 +997,7 @@ func (s *Service) successorOpens(ctx context.Context, t Todo, started proto.Sess
 	}
 	s.logf("task %s: reopened: the owner's message started a new agent for it", t.ID)
 	if cur, ok := s.taskOf(ctx, started.MachineID, started.SessionID); ok && cur.ID == t.ID {
-		s.taskWorks(ctx, cur, false)
+		s.taskWorks(ctx, cur, false, false)
 	}
 }
 

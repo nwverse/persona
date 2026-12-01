@@ -1312,6 +1312,11 @@ This changes neither acceptance nor deployment, and needs no new feature switch.
 Missing or conflicting evidence, owner decisions, working/queued/errored Agents, interactions,
 independent reviews, multi-Agent ambiguity and existing scheduled wakes retain ordinary supervision.
 
+- A stopped turn whose start hook was missed can already have reported a wait and entered automatic parking.
+  Recovering that start is retrospective: preserve a wait recorded after this turn's prompt, rather than treating
+  recovery as a real new Agent turn. Older transcripts without timestamps must reaffirm the same wait in the
+  current closeout. A real new turn still ends the previous parking. `todo_get` exposes `phase`, `wait_state`,
+  `supervision.state` and the current `supervision.parked` receipt for direct supervisor readback.
 - Terminal Agent reports (`blocked` or `done`) can declare a deadline in their wait text without a
   separate `wait_state`. Structured waits remain preferred. A supervisor handoff with an explicit `until`
   becomes a date wait: the supervisor's required action is retained as the reason, and the stopped current

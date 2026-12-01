@@ -109,3 +109,8 @@ record evidence and a deadline rather than a guessed schedule.
 A reported deployment commit is observable only when its local environment, supported repository and full commit
 are unambiguous. Bind it to the existing serving-build observer; a generic blocked timeout or a build artifact
 is not proof that the serving hub contains that commit.
+
+A missed-start repair is a retrospective observation, not new work. If the current turn already reported a wait,
+repair its work receipt without clearing that declaration or its park. Test report → stopped transcript → settlement
+with a missing start → watch/due delivery, including both parking/recovery orders; calling only the backfill helper
+misses this race. Keep an older turn's wait distinguishable so actual new work still invalidates it.
