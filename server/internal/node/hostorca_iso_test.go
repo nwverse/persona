@@ -7,14 +7,16 @@ package node
 //	PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v
 //
 // PERSONA_ORCA_ISO_SERVER is an Orca server install: the directory holding orcad/orcad-server.js and
-// runtimes/node-*/bin/node (Orca 1.4.277 checked). Each test starts its own headless Orca server with a temporary HOME,
-// profile and loopback port, and drives Persona's own Orca host and client against it: a terminal opened for a start,
-// a program started in it, text typed and keys pressed, the terminal closed; a pane split and the new one closed, a tab
-// renamed, a tab closed whole, the worktree renamed; a worktree made and removed. Nothing reaches the user's Orca: the
-// client is pinned to the temporary runtime's metadata, nothing is written unless that metadata, the runtime that
-// answers and the process it names are the temporary ones, the process scan keeps only processes with the temporary
-// HOME, and at the end only processes with that HOME are stopped, each by PID after checking its environment, never by
-// name. docs/operations/testing.md, "Isolated Orca runtime (#17058)".
+// runtimes/node-*/bin/node (Orca 1.4.277 and 1.4.284 checked). Each test starts its own headless Orca server with a
+// temporary HOME, profile and loopback port, and drives Persona's own Orca host and client against it: a terminal opened
+// for a start, a program started in it, text typed and keys pressed, the terminal closed; a pane split and the new one
+// closed, a tab renamed, a tab closed whole, the worktree renamed; a worktree made and removed; an agy in a terminal
+// found with its conversation and a message for that conversation sent to it (when agy is installed). Nothing reaches
+// the user's Orca or agy: the client is pinned to the temporary runtime's metadata, nothing is written unless that
+// metadata, the runtime that answers and the process it names are the temporary ones, the process scan keeps only
+// processes with the temporary HOME (agy's data directory is under it), and at the end only processes with that HOME
+// are stopped, each by PID after checking its environment, never by name. docs/operations/testing.md, "Isolated Orca
+// runtime (#17058)".
 
 import (
 	"bytes"
@@ -555,7 +557,8 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 	}
 	pane, paneID := created.Pane, created.Pane.String()
 	o.inFront(t, pane, "cat", false) // the shell is up
-	if err := o.h.Run(ctx, pane, holding(shellQuote(agy))); err != nil {
+	// With its self-update off, so it never replaces the installed binary.
+	if err := o.h.Run(ctx, pane, holding("env AGY_CLI_DISABLE_AUTO_UPDATE=true "+shellQuote(agy))); err != nil {
 		t.Fatalf("start agy: %v", err)
 	}
 	waitWithin(t, 90*time.Second, "agy's first screen", func() bool {
@@ -564,10 +567,13 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 	})
 	waitWithin(t, 20*time.Second, "agy in front in the terminal, by the process scan", func() bool { return len(agyIn(pane)) > 0 })
 	pids := agyIn(pane)
+	bin, err := filepath.EvalSymlinks(agy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, pid := range pids {
-		cmd, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-		if progName(strings.Split(string(cmd), "\x00")[0]) != agyAgent {
-			t.Fatalf("the scan took pid %d (%q) for the pane's agy", pid, cmd)
+		if exe, _ := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe")); exe != bin {
+			t.Fatalf("the scan took pid %d (%s) for the pane's agy, not the agy binary", pid, exe)
 		}
 	}
 	agents, err := o.h.Agents(ctx)
@@ -585,13 +591,6 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 		err := o.c.Call(ctx, orcart.CallTimeout, "terminal.agentStatus", map[string]any{"terminal": term.Handle}, &st)
 		t.Logf("Orca's own reading: identity %q, terminal.agentStatus %s (%v)", term.AgentIdentity, st, err)
 	}
-	if trees, err := o.c.AllWorktrees(ctx); err == nil {
-		for _, w := range trees {
-			for _, r := range w.Agents {
-				t.Logf("Orca's agent row: %+v", r)
-			}
-		}
-	}
 	for _, pid := range pids {
 		if got := agyPresenceOf(pid); got != conv {
 			t.Fatalf("pid %d's open presence lock reads %q, want %s", pid, got, conv)
@@ -607,8 +606,23 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 	if id, a, held := n.agyOpenCall("session.send", row); !held || id != paneRow || a.PaneID != paneID {
 		t.Fatalf("a send to %s goes to %q (pane %q, held %v), want the Orca pane's row", row, id, a.PaneID, held)
 	}
-	if _, err := o.h.front(ctx, pane.ID, true); err != nil {
-		t.Fatalf("a message for the pane's agy would not be typed: %v", err)
+	// Signed out, agy shows a choice (its sign-in), which Orca (1.4.277 and later know agy) reads as waiting on the
+	// user: a message goes to the pane and is refused there as a dialog, with nothing typed, never as agy_in_terminal.
+	// An Orca that does not read it so would let the message in and its enter pick a sign-in: not sent then.
+	if agents[i].AgentStatus != proto.StatusBlocked {
+		t.Logf("Orca does not read agy's sign-in as waiting on the user (%q): no message sent to it", agents[i].AgentStatus)
+	} else {
+		const early = "persona-iso-agy-early"
+		if _, err := request(t, n, "session.send", map[string]any{"session_id": row, "text": early}); err == nil {
+			t.Fatalf("agy's sign-in took a message")
+		} else if code, data := refusalOf(t, err); code == codeAgyInTerminal || data["delivered"] != "none" {
+			t.Fatalf("a send while agy shows its sign-in = %v (%s, %v), want refused at the pane with nothing typed", err, code, data)
+		} else {
+			t.Logf("a send while agy shows its sign-in: refused as %s, delivered %v", code, data["delivered"])
+		}
+		if s, err := o.h.Read(ctx, pane, host.ReadOpts{Source: "visible", Lines: 60}); err != nil || strings.Contains(s, early) {
+			t.Fatalf("the refused message reached agy's screen (%v)", err)
+		}
 	}
 
 	// The terminal closes: agy exits with it, the lock is free, and the companion has the conversation again.
@@ -666,6 +680,7 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 	if err := <-recorded; err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("the message was typed into the second terminal and the send confirmed")
 	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": row}); err != nil {
 		t.Fatalf("interrupt %s: %v", row, err)
 	}
