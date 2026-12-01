@@ -2003,7 +2003,7 @@ passing once capacity is available.
 
 ## Keep unavailable launchers visible without making them startable
 
-Assistant model selection distinguishes an installed launcher that is temporarily unavailable from one that is missing. Reuse the unavailable catalog and carry the known subscription reset as data; do not restore it to the pickable list or clear health to make it visible. Before changing a browser setting whose old default used an absent key, store an explicit value for that mode so selecting it does not silently select the new default.
+Assistant model selection distinguishes an installed launcher that is temporarily unavailable from one that is missing. Reuse the unavailable catalog and carry the known subscription reset as data; do not restore it to the pickable list or clear health to make it visible.
 
 ## Quota reset estimates must not prevent recovery checks
 
