@@ -68,3 +68,35 @@ func TestInboxParkedEventWakesSupervisorWithoutStartingWorker(t *testing.T) {
 		t.Fatal("notification itself ended parking")
 	}
 }
+
+func TestInboxNotificationOnlyCurrentSourceContentWakes(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	object := "https://release.example.org/tickets/42"
+	task := Todo{ID: "task-current", Supervision: &Supervision{State: reviewParked, Reviews: []TaskReview{{At: at.Add(-time.Minute), Verdict: reviewParked, WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Kind: parkExternalEvent, URL: object}}}}}
+	currentHeader := "[" + at.Format(time.RFC3339) + "] Release bot: "
+	oldHeader := "[" + at.Add(-2*time.Minute).Format(time.RFC3339) + "] Release bot: "
+	for _, tc := range []struct {
+		name, source, context, bodyOf string
+		mail, want                    bool
+	}{
+		{name: "current bot notification", source: "larkcli", context: "Source context" + larkCurrentMessages + currentHeader + object, want: true},
+		{name: "background URL only", source: "larkcli", context: "Source context" + larkCurrentMessages + currentHeader + "Unrelated update" + larkBackground + oldHeader + object},
+		{name: "earlier current message only", source: "larkcli", context: "Source context" + larkCurrentMessages + oldHeader + object + "\n" + currentHeader + "Unrelated update"},
+		{name: "unframed bot context", source: "larkcli", context: object},
+		{name: "verified newest mail body", source: "mail", context: object, bodyOf: "event-current", mail: true, want: true},
+		{name: "old mail body", source: "mail", context: object, bodyOf: "previous-event", mail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := newInboxForwardTodoIndex()
+			idx.add(task, nil)
+			item := &InboxItem{Source: tc.source, Kind: KindBot, Context: tc.context, UpdatedAt: at, Last: "event-current", BodyOf: tc.bodyOf}
+			if tc.mail {
+				item.Mail = &InboxMail{}
+			}
+			_, ok := idx.match(item)
+			if ok != tc.want {
+				t.Fatalf("current source match=%v want=%v", ok, tc.want)
+			}
+		})
+	}
+}

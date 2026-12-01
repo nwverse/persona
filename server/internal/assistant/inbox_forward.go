@@ -477,7 +477,32 @@ func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) 
 	// A platform notification may carry the exact awaited object link only in its text. Use those links solely
 	// for explicit waits, never as a general inferred task assignment or as proof that the event succeeded.
 	waitLinks := slices.Clone(links)
-	for _, text := range []string{it.Title, it.Preview, it.Body, it.Context} {
+	texts := []string{it.Title, it.Preview, it.Body}
+	if it.Source == "larkcli" {
+		// CLI context includes older chat history. Only the newest source messages may wake an explicit wait.
+		_, current, ok := strings.Cut(it.Context, larkCurrentMessages)
+		if ok {
+			current, _, _ = strings.Cut(current, larkBackground)
+			positions := larkContextMessageLine.FindAllStringIndex(current, -1)
+			for i, pos := range positions {
+				end := len(current)
+				if i+1 < len(positions) {
+					end = positions[i+1][0]
+				}
+				message := current[pos[0]:end]
+				if strings.HasPrefix(message, "["+it.UpdatedAt.UTC().Format(time.RFC3339)+"] ") {
+					texts = append(texts, message)
+				}
+			}
+		}
+	} else if it.Mail != nil {
+		if it.BodyOf == it.Last && it.Last != "" {
+			texts = append(texts, it.Context) // readMailBody pins this context to the newest message
+		}
+	} else if it.Lark == nil && !strings.HasPrefix(it.Source, "lark") {
+		texts = append(texts, it.Context)
+	}
+	for _, text := range texts {
 		for _, raw := range inboxTaskURL.FindAllString(text, -1) {
 			if key := inboxForwardLink(raw); key != "" && !slices.Contains(waitLinks, key) {
 				waitLinks = append(waitLinks, key)
