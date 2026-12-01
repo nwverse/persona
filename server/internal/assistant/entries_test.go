@@ -61,7 +61,7 @@ func TestEntriesHTTPRPCAndWrongEvent(t *testing.T) {
 	h := &entriesHub{fakeHub: e.f}
 	e.s.hub = h
 	status, _ := serveJSON(t, e.s, "POST", "/api/v1/assistant/entries/entry-example/wrong", "", "")
-	if status != 200 || len(h.events) != 1 || h.events[0].ID != fixture.ID || h.events[0].Status != "wrong" {
+	if status != 200 || len(h.events) != 1 || h.events[0].ID != string(fixture.ID) || h.events[0].Status != "wrong" {
 		t.Fatalf("wrong: %d %+v", status, h.events)
 	}
 	before := h.events[0].RecordID
@@ -148,7 +148,7 @@ func TestEntriesCardAnswerStructuredAndDefaultsExcluded(t *testing.T) {
 		t.Fatalf("card result: %+v %v", out, err)
 	}
 	got := out.Entries[0]
-	if got.Source.Card != ix.ID || got.Source.Machine != "box" || got.Quote != "Stage" || got.Decision == nil || !reflect.DeepEqual(got.Decision.Rejected, []string{"Release"}) || got.Decision.Reversible == nil || !*got.Decision.Reversible {
+	if got.Source.Card != proto.AssistantEntryCardID(ix.ID) || got.Source.Machine != "box" || got.Quote != "Stage" || got.Decision == nil || !reflect.DeepEqual(got.Decision.Rejected, []string{"Release"}) || got.Decision.Reversible == nil || !*got.Decision.Reversible {
 		t.Fatalf("structured card: %+v", got)
 	}
 	if err := e.s.ledgerCardDecisions(ctx, ix, answer, "resolved"); err != nil {
@@ -175,7 +175,7 @@ func TestEntriesAskUserAnswerIsQueryableAndModelQuotesStayInferred(t *testing.T)
 	e.mustEnd(ix.ID, `{"answers":{"Merge the release PR now?":"Wait"}}`)
 	raw, err := e.s.toolEntries(ctx, "server", "c1x1x1", "decisions_query", json.RawMessage(`{"by":"user"}`))
 	var out proto.AssistantEntriesResult
-	if err != nil || json.Unmarshal([]byte(raw), &out) != nil || len(out.Entries) != 1 || out.Entries[0].Source.Card != ix.ID {
+	if err != nil || json.Unmarshal([]byte(raw), &out) != nil || len(out.Entries) != 1 || out.Entries[0].Source.Card != proto.AssistantEntryCardID(ix.ID) {
 		t.Fatalf("query after ask_user: %s %v", raw, err)
 	}
 	input := json.RawMessage(`{"entry":{"text":"Stage the example release.","decision":{"options":["Stage","Release"],"selected":["Stage"],"rejected":["Release"],"reason":"Retain rollback.","reversible":true}},"user_quotes":[{"quote":"Use the example workflow.","source":{"machine":"server","session":"c1x1x1","msg_uuid":"message-example"},"trust":"user_verbatim"}]}`)
@@ -216,7 +216,7 @@ func TestEntriesHTTPPersonalGrantRevocationAndCategories(t *testing.T) {
 		return []byte(`{"ok":true,"machine_id":"a-different-computer"}`), nil
 	}
 	for _, space := range []string{"", "health", "finance", "relationship"} {
-		item := proto.AssistantEntry{ID: "entry-space-" + space, Type: "decision", Text: "Keep the example choice.", Quote: "Stage", OriginSpace: space, Category: []string{"health", "finance"}, Source: proto.AssistantEntrySource{Machine: "computer-example", Session: "session-example", Message: "message-example"}, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}, By: "user", Trust: "user_verbatim", Status: "active", Decision: &proto.AssistantEntryDecision{Options: []string{"Stage", "Release"}, Selected: []string{"Stage"}, Rejected: []string{"Release"}, Reason: "Example rationale."}}
+		item := proto.AssistantEntry{ID: proto.AssistantEntryID("entry-space-" + space), Type: "decision", Text: "Keep the example choice.", Quote: "Stage", OriginSpace: space, Category: []string{"health", "finance"}, Source: proto.AssistantEntrySource{Machine: "computer-example", Session: "session-example", Message: "message-example"}, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}, By: "user", Trust: "user_verbatim", Status: "active", Decision: &proto.AssistantEntryDecision{Options: []string{"Stage", "Release"}, Selected: []string{"Stage"}, Rejected: []string{"Release"}, Reason: "Example rationale."}}
 		if _, err := database.AppendAssistantEntry(ctx, item); err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +288,7 @@ func TestEntriesExtensionCategoryFilteringPaginationAndUnknowns(t *testing.T) {
 	}
 	appendRule := func(id, space string, cats []string, personal bool) {
 		t.Helper()
-		item := proto.AssistantEntry{ID: id, Type: "rule", Text: "Example entry " + id, OriginSpace: space, Category: cats, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: personal}, By: "agent", Trust: "agent", Status: "active"}
+		item := proto.AssistantEntry{ID: proto.AssistantEntryID(id), Type: "rule", Text: "Example entry " + id, OriginSpace: space, Category: cats, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: personal}, By: "agent", Trust: "agent", Status: "active"}
 		if _, err := database.AppendAssistantEntry(ctx, item); err != nil {
 			t.Fatal(err)
 		}

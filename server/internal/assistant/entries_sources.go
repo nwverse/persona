@@ -47,8 +47,8 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 				}
 			}
 		}
-		e := proto.AssistantEntry{ID: entrySourceID("card", ix.MachineID, ix.ID, q.Question), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
-			OriginSpace: s.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: ix.ID}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Personal: true},
+		e := proto.AssistantEntry{ID: proto.AssistantEntryID(entrySourceID("card", ix.MachineID, ix.ID, q.Question)), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
+			OriginSpace: s.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: proto.AssistantEntryCardID(ix.ID)}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Personal: true},
 			Trust: "user_verbatim", By: "user", Status: "active", Decision: &proto.AssistantEntryDecision{Options: options, Selected: selected, Rejected: rejected, Reason: r.Reason, Reversible: ix.Reversible}}
 		if _, err := st.AppendAssistantEntry(ctx, e); err != nil {
 			return err
@@ -148,7 +148,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 	}
 	for i := range in.UserQuotes {
 		q := &in.UserQuotes[i]
-		q.ID = entrySourceID("quote", q.Source.Machine, q.Source.Session, q.Source.Message, q.Quote)
+		q.ID = proto.AssistantEntryID(entrySourceID("quote", q.Source.Machine, q.Source.Session, q.Source.Message, q.Quote))
 		q.By = "user"
 		q.Trust = "inferred"
 		q.Status = "active"
@@ -187,7 +187,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 	// Bind replays to the complete normalized request, before the server assigns at.
 	db.NormalizeAssistantEntry(&e)
 	rawEntry, _ := json.Marshal(e)
-	e.ID = entrySourceID("decision", machine, session, string(rawEntry))
+	e.ID = proto.AssistantEntryID(entrySourceID("decision", machine, session, string(rawEntry)))
 	e, err = st.AppendAssistantEntry(ctx, e)
 	if err != nil {
 		return "", err
