@@ -41,6 +41,9 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
     /// A terminal space its page lists (`SpaceView` finds agents by their space): not By Project's workspace or folder
     /// groups, nor the agents in no space.
     var opensAsSpace: Bool { workspaceGroupID == nil && looseFolder == nil && spaceID != "-" && !spaceID.isEmpty }
+    /// The space the hub's space order names this group by (`SpaceOrder`, #19150): the rows' group attribute
+    /// (`space_id`, else `workspace_id`); "" for the computer's agents in no space, By Project's folder groups too.
+    var orderID: String { workspaceGroupID ?? (looseFolder == nil && spaceID != "-" ? spaceID : "") }
 
     static func withProjectFolders(_ groups: [Self], machines: [MachineRef: Machine]) -> [Self] {
         let sharedNames = Dictionary(grouping: groups, by: \.machineRef).mapValues { sameComputer in
@@ -1188,7 +1191,7 @@ private struct AgentsList: View {
                      pinnedOnly: pinnedOnly, showEmptyWorkspaces: showEmptyWorkspaces, hub: hubFilter, multiHub: model.isMultiHub, kept: kept,
                      held: model.heldInList, heldJustFinished: model.heldJustFinished, heldSeen: heldSeen, preferences: preferences,
                      pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
-                     listQuery: listQuery, sideFold: model.sideFoldGroups)
+                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders)
     }
 
     private func listProjection() -> AgentListProjection {

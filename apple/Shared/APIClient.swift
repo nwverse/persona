@@ -229,6 +229,9 @@ nonisolated struct APIClient: Sendable {
     var sessionList = false
     /// The hub's hello has `sessions_page_counts`: a windowed row answer can carry its own aggregates.
     var sessionsPageCounts = false
+    /// The Agents list's own pages ask for the hub's space order (`SpaceOrder.feature`, #19150): set only for that
+    /// list, from the hub's hello; no other page read needs it.
+    var sessionsSpaceOrder = false
     /// The hub's hello has `sessions_hierarchy`: windowed lists and counts send `roots=1`. Older hubs do not, so a
     /// child stays a row of its own. A parent-session page is a separate request and never sends `roots`.
     var sessionsHierarchy = false
