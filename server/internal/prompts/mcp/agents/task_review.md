@@ -34,7 +34,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
               "id":{"type":"string"},
               "follow_up_todo_id":{"type":"string","description":"Single supervised to-do with next action in done_when (legacy)"},
               "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"Split next-action to-dos (part_of/done_when/title/notes ref); exclusive with follow_up_todo_id"},
-              "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user reason is the exact next action"},
+              "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user headline/reason is the exact next action"},
               "wait_target":{"type":"string","description":"Matches one park evidence target"},
               "done_evidence":{"type":"string","description":"Resolution proof (done_when or completed bound follow-up); becomes supervisor check"},
               "owner_drop_decision_id":{"type":"string","description":"Owner manual 'Drop investigation finding <id>?' decision + reason"}
@@ -46,7 +46,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
-      "description": "rework: external_input (skips 2-stalled cap), substantive_new (resets cap), repeated_error/low_roi_edge (default; cap 2/10)"
+      "description": "rework: external_input (review/conflict/owner; skips 2-stalled cap), substantive_new (prior fixed, new defect; resets stalled cap), repeated_error/low_roi_edge (default; cap 2 stalled, 10 total)"
     },
     "checks": {
       "type": "array",
@@ -104,7 +104,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     "why_owner": {
       "type": "string",
       "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
-      "description": "needs_user (req): irreversible, visible_to_others, priority, acceptance, only_owner_knows; else decide yourself"
+      "description": "needs_user (req): irreversible (delete/prod/spend), visible_to_others (external msg/comment/review), priority (whether/order), acceptance (visual), only_owner_knows (private fact); else decide yourself"
     },
     "options": {
       "type": "array",
@@ -162,7 +162,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "reversible": {
       "type": "boolean",
-      "description": "with deadline: whether recommend is undoable; required false for irreversible/visible_to_others"
+      "description": "with deadline: whether recommend is undoable; false for delete/external/spend/prod (never auto-taken; required false for irreversible/visible_to_others)"
     },
     "evidence": {
       "type": "object",
@@ -175,7 +175,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
         },
         "target": {"type": "string", "maxLength": 200, "description": "Person or external object"},
         "wake": {"type": "string", "maxLength": 600, "description": "Observable change ending wait"},
-        "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party/system/time; owner: use needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party/system/time, no prior owner step; owner: use needs_user"},
         "url": {"type": "string", "maxLength": 2000, "description": "Req for merge_review (ready PR/MR); external_event unless deploy_contains"},
         "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event only: worker pending owner request ID from agents_list"},
         "pr_event": {
@@ -198,9 +198,9 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
           "required": ["channel", "url", "sender", "sent_at", "request", "status"],
           "properties": {
             "channel": {"type": "string", "maxLength": 100},
-            "url": {"type": "string", "maxLength": 2000, "description": "sent-message/receipt URL"},
+            "url": {"type": "string", "maxLength": 2000, "description": "sent-message/receipt URL, not channel homepage"},
             "sender": {"type": "string", "maxLength": 200},
-            "sent_at": {"type": "string", "format": "date-time", "description": "actual sent time"},
+            "sent_at": {"type": "string", "format": "date-time", "description": "actual sent time, not future"},
             "request": {"type": "string", "maxLength": 600},
             "status": {"type": "string", "enum": ["sent"]}
           },
@@ -215,15 +215,15 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
             "brand": {"type": "string", "enum": ["feishu", "lark"]},
             "app_id": {"type": "string"},
             "account_open_id": {"type": "string"},
-            "person_open_id": {"type": "string", "description": "expected human OpenID, not self"},
+            "person_open_id": {"type": "string", "description": "expected human OpenID in this app, not self"},
             "chat_id": {"type": "string"},
-            "thread_id": {"type": "string", "description": "provider topic ID"},
+            "thread_id": {"type": "string", "description": "provider topic ID, not root-message ID"},
             "request_message_id": {"type": "string"}
           },
-          "description": "person_reply: exact lark-cli IDs; contact.url matches topic AppLink; verified reply wakes supervisor"
+          "description": "person_reply: exact IDs from configured lark-cli reader (never names); contact.url must match topic AppLink. Verified reply requests supervisor review, not direct Agent delivery"
         }
       },
-      "description": "Req for parked; inspect source. recorded_by is output-only"
+      "description": "Required for parked; inspect source. recorded_by is output-only; missing legacy evidence is unverified"
     }
   }
 }

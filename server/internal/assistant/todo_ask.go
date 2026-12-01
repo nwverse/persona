@@ -170,7 +170,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			}
 			a.Question, a.Responses, a.Response = decisionFullQuestion(&w.ask), ownerResponses, w.ask.Response
 			a.ForBriefing = w.ask.ForBriefing
-			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, w.ask.Options, w.ask.CostOfWaiting
+			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
 			a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
 			if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 				a.Suggestion = decisionAskSuggestion(*suggestion)

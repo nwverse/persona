@@ -58,7 +58,7 @@
                 },
                 "needs_user_todo_id": {
                   "type": "string",
-                  "description": "Child to-do whose needs_user reason is the exact next action"
+                  "description": "Child to-do whose needs_user headline/reason is the exact next action"
                 },
                 "wait_target": {
                   "type": "string",
@@ -85,7 +85,7 @@
           "repeated_error",
           "low_roi_edge"
         ],
-        "description": "rework: external_input (skips 2-stalled cap), substantive_new (resets cap), repeated_error/low_roi_edge (default; cap 2/10)"
+        "description": "rework: external_input (review/conflict/owner; skips 2-stalled cap), substantive_new (prior fixed, new defect; resets stalled cap), repeated_error/low_roi_edge (default; cap 2 stalled, 10 total)"
       },
       "checks": {
         "type": "array",
@@ -167,7 +167,7 @@
           "acceptance",
           "only_owner_knows"
         ],
-        "description": "needs_user (req): irreversible, visible_to_others, priority, acceptance, only_owner_knows; else decide yourself"
+        "description": "needs_user (req): irreversible (delete/prod/spend), visible_to_others (external msg/comment/review), priority (whether/order), acceptance (visual), only_owner_knows (private fact); else decide yourself"
       },
       "options": {
         "type": "array",
@@ -237,7 +237,7 @@
       },
       "reversible": {
         "type": "boolean",
-        "description": "with deadline: whether recommend is undoable; required false for irreversible/visible_to_others"
+        "description": "with deadline: whether recommend is undoable; false for delete/external/spend/prod (never auto-taken; required false for irreversible/visible_to_others)"
       },
       "evidence": {
         "type": "object",
@@ -274,7 +274,7 @@
               "external",
               "owner"
             ],
-            "description": "external: third party/system/time; owner: use needs_user"
+            "description": "external: third party/system/time, no prior owner step; owner: use needs_user"
           },
           "url": {
             "type": "string",
@@ -340,7 +340,7 @@
               "url": {
                 "type": "string",
                 "maxLength": 2000,
-                "description": "sent-message/receipt URL"
+                "description": "sent-message/receipt URL, not channel homepage"
               },
               "sender": {
                 "type": "string",
@@ -349,7 +349,7 @@
               "sent_at": {
                 "type": "string",
                 "format": "date-time",
-                "description": "actual sent time"
+                "description": "actual sent time, not future"
               },
               "request": {
                 "type": "string",
@@ -405,23 +405,23 @@
               },
               "person_open_id": {
                 "type": "string",
-                "description": "expected human OpenID, not self"
+                "description": "expected human OpenID in this app, not self"
               },
               "chat_id": {
                 "type": "string"
               },
               "thread_id": {
                 "type": "string",
-                "description": "provider topic ID"
+                "description": "provider topic ID, not root-message ID"
               },
               "request_message_id": {
                 "type": "string"
               }
             },
-            "description": "person_reply: exact lark-cli IDs; contact.url matches topic AppLink; verified reply wakes supervisor"
+            "description": "person_reply: exact IDs from configured lark-cli reader (never names); contact.url must match topic AppLink. Verified reply requests supervisor review, not direct Agent delivery"
           }
         },
-        "description": "Req for parked; inspect source. recorded_by is output-only"
+        "description": "Required for parked; inspect source. recorded_by is output-only; missing legacy evidence is unverified"
       }
     }
   }

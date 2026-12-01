@@ -234,10 +234,11 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	c.Markdown(botcard.EscapeMarkdown(verdictLine))
 	remaining := decisionCardFirstScreenMaxRunes - utf8.RuneCountInString(verdictLine)
 
-	optionsNeedDetail := false
+	optionsNeedDetail := hasOptionLeadsOverflow(&a)
+	var clippedRecommend string
 	if len(a.Options) > 0 && remaining > 0 {
 		optBlock, trimmed := fitDecisionOptions(l, &a, remaining)
-		optionsNeedDetail = trimmed
+		optionsNeedDetail = optionsNeedDetail || trimmed
 		if optBlock != "" {
 			c.Markdown(botcard.EscapeMarkdown(optBlock))
 			remaining -= utf8.RuneCountInString(optBlock)
@@ -246,6 +247,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		line := r
 		if utf8.RuneCountInString(line) > remaining {
 			line = clipWordSafe(line, remaining)
+			clippedRecommend = r
 		}
 		if line != "" {
 			c.Markdown(botcard.EscapeMarkdown(line))
@@ -254,10 +256,12 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 
 	var deadlineLine string
-	if d := a.deadlineText(l, loc, time.Now(), t.Agents); d != "" && a.AcceptedAt.IsZero() && a.AgentReply == nil {
-		deadlineLine = d
-	} else if (neverDefault(a.WhyOwner) || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
-		deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
+	if a.AcceptedAt.IsZero() {
+		if d := a.deadlineText(l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
+			deadlineLine = d
+		} else if (neverDefault(a.WhyOwner) || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
+			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
+		}
 	}
 	var costLine string
 	if a.CostOfWaiting != "" {
@@ -265,11 +269,10 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	originShort := decisionOriginShort(l, loc, &a)
 
-	var movedMeta []string
 	var metaParts []string
-	tryMeta := func(line string, moveIfOmitted bool) {
+	tryMeta := func(line string) bool {
 		if line == "" {
-			return
+			return false
 		}
 		sep := 0
 		if len(metaParts) > 0 {
@@ -279,49 +282,36 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		if need <= remaining {
 			metaParts = append(metaParts, botcard.EscapeMarkdown(line))
 			remaining -= need
-			return
+			return true
 		}
-		if moveIfOmitted {
-			movedMeta = append(movedMeta, line)
-		}
+		return false
 	}
-	tryMeta(deadlineLine, true)
-	tryMeta(costLine, true)
-	tryMeta(originShort, false)
+	deadlineShownInMeta := tryMeta(deadlineLine)
+	costShownInMeta := tryMeta(costLine)
+	tryMeta(originShort)
 	if len(metaParts) > 0 {
 		c.Meta(metaParts...)
 	}
 
 	var detailSections []string
 	if evidenceDetail != "" {
-		detailSections = append(detailSections, botcard.CardMarkdown(evidenceDetail))
+		detailSections = append(detailSections, closeOpenMarkdown(botcard.CardMarkdown(closeOpenMarkdown(evidenceDetail))))
+	}
+	if clippedRecommend != "" {
+		detailSections = append(detailSections, botcard.EscapeMarkdown(clippedRecommend))
 	}
 	if optionsNeedDetail && len(a.Options) > 0 {
-		optLines := make([]string, 0, len(a.Options)+1)
+		optLines := make([]string, 0, len(a.Options))
 		for i, o := range a.Options {
-			// Skip duplicating an option whose full untruncated text is already included in evidenceDetail.
-			if o.Label != "" && strings.Contains(evidenceDetail, o.Label+": ") {
-				continue
-			}
 			optLines = append(optLines, botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.decision_option",
-				i18n.Args{"n": i + 1, "label": o.Label, "leads_to": o.LeadsTo})))
+				i18n.Args{"n": i + 1, "label": o.Label, "leads_to": fullOptionLeadsTo(&a, i)})))
 		}
-		if len(optLines) > 0 {
-			detailSections = append(detailSections,
-				i18n.T(l, "assistant-reports.decision_detail_options_heading")+"\n"+strings.Join(optLines, "\n"))
-		}
+		detailSections = append(detailSections,
+			i18n.T(l, "assistant-reports.decision_detail_options_heading")+"\n"+strings.Join(optLines, "\n"))
 	}
-	if len(movedMeta) > 0 {
-		escaped := make([]string, 0, len(movedMeta))
-		for _, m := range movedMeta {
-			if m == costLine && a.CostOfWaiting != "" && strings.Contains(evidenceDetail, strings.TrimSuffix(a.CostOfWaiting, "…")) {
-				continue
-			}
-			escaped = append(escaped, botcard.EscapeMarkdown(m))
-		}
-		if len(escaped) > 0 {
-			detailSections = append(detailSections, strings.Join(escaped, "\n"))
-		}
+	if fullCost := fullCostOfWaiting(&a); fullCost != "" && (!costShownInMeta || a.CostOfWaitingFull != "") {
+		detailSections = append(detailSections, botcard.EscapeMarkdown(
+			i18n.T(l, "assistant-reports.decision_cost", i18n.Args{"cost": fullCost})))
 	}
 	if bg := backgroundText(l, loc, &a); bg != "" {
 		detailSections = append(detailSections,
@@ -363,6 +353,9 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		menu = append(menu, botcard.MenuItem{Label: i18n.T(l, "assistant-reports.accept_open"), URL: a.Link})
 	}
 	c.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "accept", "id": t.ID}, menu...))...)
+	if deadlineLine != "" && !deadlineShownInMeta {
+		c.Note(deadlineLine)
+	}
 	if len(detailSections) > 0 {
 		c.Collapsible(i18n.T(l, "assistant-reports.decision_details_title"), strings.Join(detailSections, "\n\n"))
 	}
@@ -531,12 +524,21 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	cleanedReason := clip(oneLine(rawReason), 120)
 	var headline, evidenceDetail string
 	if in.Outcome == outcomeDecide {
-		cleanedReason = clip(cleanDecisionText(rawReason), decisionReasonMaxRunes)
-		if strings.TrimSpace(in.Headline) != "" {
+		cleanHead := cleanDecisionText(in.Headline)
+		rawDecisionReason := strings.TrimSpace(in.Reason)
+		if cleanHead == "" {
+			rawDecisionReason = cmp.Or(rawDecisionReason, note)
+		}
+		cleanedReason = clip(cleanDecisionText(rawDecisionReason), decisionReasonMaxRunes)
+		if cleanHead != "" {
 			var headOverflow string
-			headline, headOverflow = splitDecisionText(in.Headline, decisionHeadlineMaxRunes)
+			headline, headOverflow = splitDecisionText(cleanHead, decisionHeadlineMaxRunes)
 			if cleanedReason == "" {
-				cleanedReason = headline
+				if headOverflow != "" {
+					cleanedReason = clip(cleanHead, decisionReasonMaxRunes)
+				} else {
+					cleanedReason = headline
+				}
 			}
 			evidenceDetail = appendDecisionDetail(headOverflow, in.EvidenceDetail)
 		} else {
@@ -555,7 +557,8 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if in.Check == "" && in.Reviewer != "" {
 			a.ResumeTerminal = s.todos.takeResumeTerminal(t.ID, in.Reviewer, a.AskedAt)
 		}
-		a.WhyOwner, a.Options, a.CostOfWaiting = in.Decision.WhyOwner, in.Decision.Options, in.Decision.CostOfWaiting
+		a.WhyOwner, a.Options, a.OptionLeadsFull = in.Decision.WhyOwner, in.Decision.Options, in.Decision.OptionLeadsFull
+		a.CostOfWaiting, a.CostOfWaitingFull = in.Decision.CostOfWaiting, in.Decision.CostOfWaitingFull
 		a.From, a.Stands = s.decisionBackground(ctx, t) // the hub's, not the model's: where it came from, where it stands
 		a.ForBriefing, a.Check = in.ForBriefing, in.Check
 		if a.ForBriefing {
@@ -739,7 +742,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		}
 		leadsTo := ""
 		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == a.Recommend }); option >= 0 {
-			leadsTo = a.Options[option].LeadsTo
+			leadsTo = fullOptionLeadsTo(&a, option)
 		}
 		if _, err := s.recordFindingDropDecision(ctx, id, &a, a.Recommend, leadsTo); err != nil {
 			return acceptResult{}, err

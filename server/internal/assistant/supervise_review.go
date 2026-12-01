@@ -362,7 +362,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	// use that durable receipt to release their dependents. user_check likewise persists the owner's personal verification.
 	// Dispatch-time topology is decided where the task is created, and nonterminal reviews still require an existing
 	// supervised task. Cancellation needs no such receipt ledger.
-	decisionPiece := verdict == reviewNeedsUser && t.Supervision == nil && s.investigationDecisionPiece(ctx, self, t, cmp.Or(decision.Headline, decision.Reason))
+	decisionPiece := verdict == reviewNeedsUser && t.Supervision == nil &&
+		(s.investigationDecisionPiece(ctx, self, t, decision.Reason) ||
+			decision.Headline != "" && decision.Headline != decision.Reason && s.investigationDecisionPiece(ctx, self, t, decision.Headline))
 	ledger := t.Supervision != nil || isMain && verdict == reviewAccepted || a.UserCheck || decisionPiece || ownerDelivery != nil
 	if err := deferredScopeLedgerError(ledger, a.DeferredScope); err != nil {
 		return "", err
@@ -388,7 +390,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	reworkOverPre, _, _ := t.Supervision.reworkBlockedForPolicy(a.ReworkKind, modelLed)
 	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
 	if mayRaiseDecision && scheduledCheckOf(ctx) == "" {
-		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(strings.TrimSpace(a.QuestionQuote), decision.Headline, decision.Reason))
+		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(
+			strings.TrimSpace(a.QuestionQuote),
+			strings.TrimSpace(a.Reason),
+			strings.TrimSpace(a.Headline),
+			decision.Reason,
+			strings.TrimSuffix(decision.Headline, "…"),
+		))
 	}
 	decisionDeadline := deadline
 	reversible := false
@@ -1475,7 +1483,13 @@ func restated(t Todo, verdict string, d reviewDecision) error {
 		}
 		return nil
 	}
-	if strings.EqualFold(cmp.Or(d.Headline, d.Reason), cmp.Or(prev.Headline, prev.Reason)) {
+	prevHead := prev.Headline
+	if prevHead == "" && prev.Reason != "" {
+		prevHead, _ = splitDecisionText(prev.Reason, decisionHeadlineMaxRunes)
+	}
+	sameQuestion := (d.Headline != "" && prevHead != "" && strings.EqualFold(d.Headline, prevHead)) ||
+		(d.Reason != "" && prev.Reason != "" && strings.EqualFold(d.Reason, prev.Reason))
+	if sameQuestion {
 		return errors.New("the user answered this decision \"You decide\": don't ask them the same thing again. Decide it, tell the " +
 			"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
 	}

@@ -220,11 +220,19 @@ func isSafeCutPoint(runes []rune, i int) bool {
 		return true
 	}
 	prev, next := runes[i-1], runes[i]
+	// Never cut right after a numbered list marker (e.g. "7." or "7. ") so we don't leave an orphaned "7.…".
+	k := i - 1
+	for k > 0 && unicode.IsSpace(runes[k]) {
+		k--
+	}
+	if runes[k] == '.' && isNumberedListDot(runes, k) {
+		return false
+	}
 	if unicode.IsSpace(prev) || unicode.IsSpace(next) {
 		return true
 	}
 	// Never split inside an active URL token (e.g., https://example.com/a/b).
-	if insideURLToken(runes, i) {
+	if gapInsideURL(runes, i) {
 		return false
 	}
 	// Never split inside a Latin/digit/identifier token (e.g. service-alpha, 1.0.0.29, tmp_*, v2/api).
@@ -249,12 +257,15 @@ func isSentenceEndRune(runes []rune, i int) bool {
 	case '。', '？', '！': // i18n-ignore: CJK sentence punctuation
 		return true
 	case '?', '!':
-		if insideURLToken(runes, i) {
+		if charInsideURL(runes, i) {
 			return false
 		}
 		return i+1 == len(runes) || unicode.IsSpace(runes[i+1]) || isTrailingSentenceClose(runes[i+1]) || isCJKRune(runes[i+1])
 	case '.':
-		if insideURLToken(runes, i) {
+		if charInsideURL(runes, i) {
+			return false
+		}
+		if isNumberedListDot(runes, i) {
 			return false
 		}
 		if i > 0 && unicode.IsDigit(runes[i-1]) && i+1 < len(runes) && unicode.IsDigit(runes[i+1]) {
@@ -269,15 +280,46 @@ func isSentenceEndRune(runes []rune, i int) bool {
 	}
 }
 
+// isNumberedListDot reports whether runes[i] == '.' is a numbered list marker (1. .. 99.) preceded by
+// start-of-string, whitespace, or a list-introducing delimiter and followed by whitespace or CJK text.
+func isNumberedListDot(runes []rune, i int) bool {
+	if i == 0 || i+1 >= len(runes) || (!unicode.IsSpace(runes[i+1]) && !isCJKRune(runes[i+1])) {
+		return false
+	}
+	dStart := i
+	for dStart > 0 && runes[dStart-1] >= '0' && runes[dStart-1] <= '9' {
+		dStart--
+	}
+	digits := i - dStart
+	if digits < 1 || digits > 2 || runes[dStart] == '0' {
+		return false
+	}
+	if dStart == 0 {
+		return true
+	}
+	prev := runes[dStart-1]
+	if unicode.IsSpace(prev) || isOpenDelim(prev) {
+		return true
+	}
+	switch prev {
+	case ':':
+		// Do not mistake a time like "13:17." for a numbered list item "17.".
+		return dStart < 2 || !unicode.IsDigit(runes[dStart-2])
+	case ';', ',', '：', '；', '，', '、': // i18n-ignore: list-introducing punctuation
+		return true
+	}
+	return false
+}
+
 func isClauseEndRune(runes []rune, i int) bool {
 	r := runes[i]
 	switch r {
 	case '；', '，', '、', '：': // i18n-ignore: CJK clause punctuation
 		return true
 	case ';':
-		return !insideURLToken(runes, i)
+		return !charInsideURL(runes, i)
 	case ',':
-		if insideURLToken(runes, i) {
+		if charInsideURL(runes, i) {
 			return false
 		}
 		if i > 0 && unicode.IsDigit(runes[i-1]) && i+1 < len(runes) && unicode.IsDigit(runes[i+1]) {
@@ -285,32 +327,89 @@ func isClauseEndRune(runes []rune, i int) bool {
 		}
 		return true
 	case ':':
-		if insideURLToken(runes, i) {
+		if charInsideURL(runes, i) {
 			return false
 		}
 		// Only break after ASCII ':' when followed by space or CJK (not 13:17 or https://).
 		return i+1 < len(runes) && (unicode.IsSpace(runes[i+1]) || isCJKRune(runes[i+1]))
 	case '—', '–', '·':
-		return !insideURLToken(runes, i)
+		return !charInsideURL(runes, i)
 	default:
 		return false
 	}
 }
 
-func insideURLToken(runes []rune, i int) bool {
-	start := i
-	for start > 0 && !unicode.IsSpace(runes[start-1]) && !isCJKRune(runes[start-1]) && !isOpenDelim(runes[start-1]) && !isCloseDelim(runes[start-1]) {
-		start--
-	}
-	end := i
-	for end < len(runes) && !unicode.IsSpace(runes[end]) && !isCJKRune(runes[end]) && !isCloseDelim(runes[end]) {
-		end++
-	}
-	if end-start < 8 {
+func isURLChar(r rune) bool {
+	if r <= 0x20 || r >= 0x7f {
 		return false
 	}
+	switch r {
+	case '<', '>', '"', '\'', '(', ')', '[', ']', '{', '}':
+		return false
+	}
+	return true
+}
+
+// urlTokenSpan finds the [start, end) rune span of an http(s):// URL containing pos (if any),
+// excluding surrounding delimiters, CJK characters, and trailing sentence punctuation.
+func urlTokenSpan(runes []rune, pos int) (start, end int, ok bool) {
+	if pos < 0 || pos >= len(runes) || !isURLChar(runes[pos]) {
+		return 0, 0, false
+	}
+	start = pos
+	for start > 0 && isURLChar(runes[start-1]) {
+		start--
+	}
+	end = pos + 1
+	for end < len(runes) && isURLChar(runes[end]) {
+		end++
+	}
+	for end > start {
+		switch runes[end-1] {
+		case '.', ',', ';', ':', '!', '?':
+			end--
+			continue
+		}
+		break
+	}
+	if end-start < 8 {
+		return 0, 0, false
+	}
 	tok := string(runes[start:end])
-	return strings.Contains(tok, "http://") || strings.Contains(tok, "https://")
+	scheme := strings.Index(tok, "https://")
+	if httpIdx := strings.Index(tok, "http://"); httpIdx >= 0 && (scheme < 0 || httpIdx < scheme) {
+		scheme = httpIdx
+	}
+	if scheme < 0 {
+		return 0, 0, false
+	}
+	// All characters in tok are ASCII (isURLChar), so byte offset equals rune offset.
+	start += scheme
+	if end-start < 8 {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+// gapInsideURL reports whether cutting at the boundary between runes[gap-1] and runes[gap] would
+// slice inside an http(s):// URL token. Cuts immediately before or after a URL are allowed.
+func gapInsideURL(runes []rune, gap int) bool {
+	if gap <= 0 || gap >= len(runes) {
+		return false
+	}
+	if start, end, ok := urlTokenSpan(runes, gap); ok && start < gap && gap < end {
+		return true
+	}
+	if start, end, ok := urlTokenSpan(runes, gap-1); ok && start < gap && gap < end {
+		return true
+	}
+	return false
+}
+
+// charInsideURL reports whether runes[idx] belongs to an http(s):// URL token.
+func charInsideURL(runes []rune, idx int) bool {
+	start, end, ok := urlTokenSpan(runes, idx)
+	return ok && start <= idx && idx < end
 }
 
 func isTokenRune(r rune) bool {
@@ -396,8 +495,9 @@ func appendDecisionDetail(parts ...string) string {
 	return clipMultilineWordSafe(joined, decisionEvidenceMaxRunes)
 }
 
-// clipMultilineWordSafe clips multi-paragraph text to at most maxRunes runes while preserving
-// existing paragraph breaks (\n\n) and never cutting mid-word.
+// clipMultilineWordSafe clips multiline text to at most maxRunes runes while preserving single and
+// double newlines (\n and \n\n), never cutting mid-word, and closing any Markdown fences or inline
+// formatting delimiters that truncation left open.
 func clipMultilineWordSafe(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
@@ -405,35 +505,188 @@ func clipMultilineWordSafe(s string, maxRunes int) string {
 	if utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	paras := strings.Split(s, "\n\n")
+	clipped := clipMultilineRaw(s, maxRunes)
+	closed := closeOpenMarkdown(clipped)
+	for pass := 0; pass < 2; pass++ {
+		extra := utf8.RuneCountInString(closed) - maxRunes
+		if extra <= 0 {
+			break
+		}
+		budget := maxRunes - extra
+		if budget <= 0 {
+			return clipWordSafe(s, maxRunes)
+		}
+		closed = closeOpenMarkdown(clipMultilineRaw(s, budget))
+	}
+	return closed
+}
+
+func clipMultilineRaw(s string, maxRunes int) string {
+	lines := strings.Split(s, "\n")
 	var out []string
 	used := 0
-	for _, p := range paras {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
+	for _, line := range lines {
 		sep := 0
 		if len(out) > 0 {
-			sep = 2 // "\n\n"
+			sep = 1 // "\n"
 		}
 		rem := maxRunes - used - sep
 		if rem <= 0 {
 			break
 		}
-		if n := utf8.RuneCountInString(p); n <= rem {
-			out = append(out, p)
+		if n := utf8.RuneCountInString(line); n <= rem {
+			out = append(out, line)
 			used += sep + n
 			continue
 		}
 		if rem >= 16 || len(out) == 0 {
-			if clipped := clipWordSafe(p, rem); clipped != "" {
-				out = append(out, clipped)
+			if _, _, isFence := parseMarkdownFenceOpen(line); !isFence {
+				if clipped := clipWordSafe(line, rem); clipped != "" {
+					out = append(out, clipped)
+				}
 			}
 		}
 		break
 	}
-	return strings.Join(out, "\n\n")
+	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	return strings.Join(out, "\n")
+}
+
+func parseMarkdownFenceOpen(line string) (ch byte, length int, ok bool) {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, false
+	}
+	ch = line[i]
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	length = j - i
+	if length < 3 {
+		return 0, 0, false
+	}
+	// Backtick fence info strings cannot contain backticks (CommonMark).
+	if ch == '`' && strings.IndexByte(line[j:], '`') >= 0 {
+		return 0, 0, false
+	}
+	return ch, length, true
+}
+
+func isMarkdownFenceClose(line string, ch byte, minLen int) bool {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	if j-i < minLen {
+		return false
+	}
+	return strings.Trim(line[j:], " \t\r") == ""
+}
+
+// closeOpenMarkdown closes any unclosed Markdown fenced code blocks (``` / ~~~), inline code spans (`),
+// bold spans (**), and strikethrough spans (~~) so untrusted or truncated evidence_detail can never
+// swallow subsequent sections inside a Feishu CardKit collapsible panel.
+func closeOpenMarkdown(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	var fenceChar byte
+	fenceLen := 0
+	inlineTicks := 0
+	openBold := false
+	openStrike := false
+
+	closeInline := func(idx int) {
+		if idx < 0 || (inlineTicks == 0 && !openBold && !openStrike) {
+			return
+		}
+		var suffix strings.Builder
+		if inlineTicks > 0 {
+			suffix.WriteString(strings.Repeat("`", inlineTicks))
+			inlineTicks = 0
+		}
+		if openBold {
+			suffix.WriteString("**")
+			openBold = false
+		}
+		if openStrike {
+			suffix.WriteString("~~")
+			openStrike = false
+		}
+		lines[idx] += suffix.String()
+	}
+
+	lastContentLine := -1
+	for i, line := range lines {
+		if fenceLen > 0 {
+			if isMarkdownFenceClose(line, fenceChar, fenceLen) {
+				fenceChar, fenceLen = 0, 0
+			}
+			continue
+		}
+		if ch, n, ok := parseMarkdownFenceOpen(line); ok {
+			closeInline(lastContentLine)
+			fenceChar, fenceLen = ch, n
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			closeInline(lastContentLine)
+			continue
+		}
+		lastContentLine = i
+		for j := 0; j < len(line); {
+			if line[j] == '\\' && j+1 < len(line) && inlineTicks == 0 {
+				j += 2
+				continue
+			}
+			if line[j] == '`' {
+				k := j
+				for k < len(line) && line[k] == '`' {
+					k++
+				}
+				run := k - j
+				switch {
+				case inlineTicks == 0:
+					inlineTicks = run
+				case inlineTicks == run:
+					inlineTicks = 0
+				}
+				j = k
+				continue
+			}
+			if inlineTicks == 0 && j+1 < len(line) {
+				if line[j] == '*' && line[j+1] == '*' {
+					openBold = !openBold
+					j += 2
+					continue
+				}
+				if line[j] == '~' && line[j+1] == '~' {
+					openStrike = !openStrike
+					j += 2
+					continue
+				}
+			}
+			j++
+		}
+	}
+
+	if fenceLen > 0 {
+		lines = append(lines, strings.Repeat(string(fenceChar), fenceLen))
+	} else {
+		closeInline(lastContentLine)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // decisionHeadlineAndDetail resolves a decision ask's concise first-screen headline (<= 120 runes) and
@@ -450,22 +703,99 @@ func decisionHeadlineAndDetail(a *acceptAsk) (headline, detail string) {
 	return head, appendDecisionDetail(overflow, a.EvidenceDetail)
 }
 
-// decisionFullQuestion returns the full question text for API/Web/mobile clients (which already support
-// inline expand/collapse), preserving multi-paragraph legacy reasons and combining headline + evidence_detail
-// for new split decisions without losing information.
+// decisionFullQuestion returns the full question text for API/Web/mobile clients and supervisor signals
+// without losing explicit evidence_detail or duplicating headline/reason overflow.
 func decisionFullQuestion(a *acceptAsk) string {
 	if a == nil {
 		return ""
 	}
-	if strings.TrimSpace(a.Headline) == "" {
-		return a.Reason
+	reason := strings.TrimSpace(a.Reason)
+	headline := strings.TrimSpace(a.Headline)
+	base := cmp.Or(reason, headline)
+	detail := strings.TrimSpace(a.EvidenceDetail)
+	if detail == "" {
+		return base
 	}
-	// Legacy reason-only asks already keep the complete multi-paragraph rationale in a.Reason.
-	if a.Reason != "" && a.Reason != a.Headline {
-		return a.Reason
+	paras := strings.Split(detail, "\n\n")
+	start := 0
+	if headline != "" && (reason == "" || reason == headline) && strings.HasSuffix(headline, "…") && len(paras) > 0 {
+		first := strings.TrimSpace(paras[0])
+		prefix := strings.TrimSpace(strings.TrimSuffix(headline, "…"))
+		if prefix != "" && strings.Contains(first, prefix) && utf8.RuneCountInString(first) >= utf8.RuneCountInString(prefix) {
+			base = first
+			start = 1
+		}
 	}
-	if strings.TrimSpace(a.EvidenceDetail) == "" {
-		return cmp.Or(a.Reason, a.Headline)
+	var out []string
+	if base != "" {
+		out = append(out, base)
 	}
-	return a.Headline + "\n\n" + a.EvidenceDetail
+	for _, raw := range paras[start:] {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if base != "" && (p == base || strings.Contains(base, p)) {
+			continue
+		}
+		if base != "" && strings.HasSuffix(p, "…") {
+			trimmed := strings.TrimSpace(strings.TrimSuffix(p, "…"))
+			if utf8.RuneCountInString(trimmed) >= 12 && strings.Contains(base, trimmed) {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return strings.Join(out, "\n\n")
+}
+
+func fullOptionLeadsToSlice(options []DecisionOption, full []string, idx int) string {
+	if idx >= 0 && idx < len(full) && full[idx] != "" {
+		return full[idx]
+	}
+	if idx >= 0 && idx < len(options) {
+		return options[idx].LeadsTo
+	}
+	return ""
+}
+
+func fullOptionLeadsTo(a *acceptAsk, idx int) string {
+	if a == nil {
+		return ""
+	}
+	return fullOptionLeadsToSlice(a.Options, a.OptionLeadsFull, idx)
+}
+
+func hasOptionLeadsOverflow(a *acceptAsk) bool {
+	if a == nil {
+		return false
+	}
+	for _, f := range a.OptionLeadsFull {
+		if f != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func fullDecisionOptions(a *acceptAsk) []DecisionOption {
+	if a == nil || len(a.Options) == 0 {
+		return nil
+	}
+	if !hasOptionLeadsOverflow(a) {
+		return a.Options
+	}
+	out := make([]DecisionOption, len(a.Options))
+	for i, o := range a.Options {
+		o.LeadsTo = fullOptionLeadsTo(a, i)
+		out[i] = o
+	}
+	return out
+}
+
+func fullCostOfWaiting(a *acceptAsk) string {
+	if a == nil {
+		return ""
+	}
+	return cmp.Or(a.CostOfWaitingFull, a.CostOfWaiting)
 }

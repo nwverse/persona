@@ -884,18 +884,26 @@ func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	if len(a.Options) < 1 || utf8.RuneCountInString(a.Options[0].LeadsTo) > decisionOptionLeadsToMaxRunes {
 		t.Fatalf("option[0].LeadsTo len=%d, want <= %d (%q)", utf8.RuneCountInString(a.Options[0].LeadsTo), decisionOptionLeadsToMaxRunes, a.Options[0].LeadsTo)
 	}
-	// Overflow from long reason, leads_to, and cost_of_waiting is preserved in EvidenceDetail for the collapsible panel.
-	for _, want := range []string{para2, longLeads, longCost} {
-		if !strings.Contains(a.EvidenceDetail, want) {
-			t.Errorf("EvidenceDetail missing overflow %q:\n%s", want, a.EvidenceDetail)
-		}
+	// Overflow from long reason stays in EvidenceDetail, while long leads_to and cost_of_waiting keep their full
+	// untruncated text in OptionLeadsFull/CostOfWaitingFull for the collapsible panel and Web/API clients.
+	if !strings.Contains(a.EvidenceDetail, para2) {
+		t.Errorf("EvidenceDetail missing reason overflow %q:\n%s", para2, a.EvidenceDetail)
+	}
+	if fullOptionLeadsTo(a, 0) != longLeads {
+		t.Errorf("fullOptionLeadsTo(0) = %q, want %q", fullOptionLeadsTo(a, 0), longLeads)
+	}
+	if fullCostOfWaiting(a) != longCost {
+		t.Errorf("fullCostOfWaiting = %q, want %q", fullCostOfWaiting(a), longCost)
 	}
 	ask := listedAsk(t, s, todo.ID)
 	if ask == nil || ask["question"] != wantReason {
 		t.Fatalf("listed ask.question = %v, want multi-paragraph full reason", ask["question"])
 	}
-	if ask["cost_of_waiting"] != a.CostOfWaiting {
-		t.Fatalf("listed ask.cost_of_waiting = %v, want %q", ask["cost_of_waiting"], a.CostOfWaiting)
+	if ask["cost_of_waiting"] != longCost {
+		t.Fatalf("listed ask.cost_of_waiting = %v, want full %q", ask["cost_of_waiting"], longCost)
+	}
+	if opts, _ := ask["options"].([]any); len(opts) < 1 || opts[0].(map[string]any)["leads_to"] != longLeads {
+		t.Fatalf("listed ask.options[0].leads_to = %v, want full %q", ask["options"], longLeads)
 	}
 	// Single-line summary / push fallback stays compact and free of newlines.
 	summary := askSummary(i18n.En, a)
