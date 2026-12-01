@@ -252,10 +252,7 @@ private fun PersonaRootContent(
 internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((Router) -> ResolvedRoute?)?>, shellServices: SettingsServices, shell: ShellHost) {
     // Extension page badges live on the sidebar's Settings entry, never on a third home tab.
     val extensionSlots = persona.feature.settings.rememberExtensionSlots(shellServices.extensions?.takeUnless { shellServices.demo }, session.connection.state)
-    val services = remember(shellServices, extensionSlots, session.preferences) {
-        // The Agents list's display, as its ⋯ › Display sets it: Settings › Appearance offers the same choice.
-        shellServices.copy(extensionSlots = extensionSlots, agentsDisplay = session.preferences)
-    }
+    val services = rememberShellSettingsServices(shellServices, extensionSlots, session)
     val slotsState = extensionSlots?.state?.collectAsStateWithLifecycle()?.value
     val slotBadge = slotsState?.tabBadge ?: persona.feature.settings.SlotBadge()
     val context = LocalContext.current
@@ -789,6 +786,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             hasMetrics = session.metrics != null,
             extensionPages = extensionPages,
         )
+        val organizerPages = shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null)
         // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
         // free-form windows, rotation and folding all just recompose this.
         val windowSize = LocalWindowInfo.current.containerSize
@@ -1058,6 +1056,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         onFoldColumn = onFoldColumn,
                         merged = mergedContent,
                         onSchedule = if (merged) ({ sidebarDestination(SidebarScheduleRoute) }) else null,
+                        sidebarNavigation = session.sidebarNavigation,
                         management = sidebarManagement)
                 }
                 if (merged) AssistantAppHost(navigator, sidebarContent) else sidebarContent()
@@ -1242,13 +1241,13 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             entry<LarkChatRoute> { InboxLink(it, session.inbox, navigator, ::replace) }
             entry<InboxItemUiRoute> { InboxItemUi(it, session.inbox, services.extensionSlots, navigator, ::replace, itemPageFailures) }
             entry<SettingsRoute> {
-                SettingsWithTools(if (shell.automation) null else tools, navigator) { ShellSettings(services, navigator, shell) }
+                SettingsWithTools(if (shell.automation) null else tools, navigator) { ShellSettings(services.withSidebarOrganizerPages(organizerPages), navigator, shell) }
             }
             entry<SettingsPageRoute> { route ->
                 if (route.page == SettingsPage.PhoneData && session.phone != null) PhoneToolsScreen(session.phone, navigator)
-                else ShellSettings(services, navigator, shell, route.page.toInitialPage())
+                else ShellSettings(services.withSidebarOrganizerPages(organizerPages), navigator, shell, route.page.toInitialPage())
             }
-            entry<PairingRoute> { ShellSettings(services, navigator, shell, "pair") }
+            entry<PairingRoute> { ShellSettings(services.withSidebarOrganizerPages(organizerPages), navigator, shell, "pair") }
             entry<PhoneToolsRoute> { session.phone?.let { PhoneToolsScreen(it, navigator) }
                 ?: UnavailablePage(stringResource(R.string.app_unavailable_phone_tools), navigator) }
             session.terminal?.let { terminalEntries(navigator, it, { key -> sessions.firstOrNull { s -> s.key == key }?.displayTitle },
@@ -1561,12 +1560,12 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
               JSettingsSheet(onDismiss = { settingsOpened = false }) {
                 CompositionLocalProvider(LocalAssistantWaiting provides waiting) {
                   val settingsEntries = entryProvider<NavKey> {
-                      entry<SettingsRoute> { ShellSettings(services, settingsNavigator, shell, onClose = { settingsOpened = false }) }
+                      entry<SettingsRoute> { ShellSettings(services.withSidebarOrganizerPages(organizerPages), settingsNavigator, shell, onClose = { settingsOpened = false }) }
                       entry<SettingsPageRoute> { route ->
                           if (route.page == SettingsPage.PhoneData && session.phone != null) PhoneToolsScreen(session.phone, settingsNavigator)
-                          else ShellSettings(services, settingsNavigator, shell, route.page.toInitialPage())
+                          else ShellSettings(services.withSidebarOrganizerPages(organizerPages), settingsNavigator, shell, route.page.toInitialPage())
                       }
-                      entry<PairingRoute> { ShellSettings(services, settingsNavigator, shell, "pair") }
+                      entry<PairingRoute> { ShellSettings(services.withSidebarOrganizerPages(organizerPages), settingsNavigator, shell, "pair") }
                       entry<PhoneToolsRoute> { session.phone?.let { PhoneToolsScreen(it, settingsNavigator) }
                           ?: UnavailablePage(stringResource(R.string.app_unavailable_phone_tools), settingsNavigator) }
                       assistantEntries(settingsNavigator)
@@ -1619,7 +1618,9 @@ private fun ShellTopNavigationPages(
     ) + extensionPages.map { page ->
         NavItem(extensionRailKey(page.extension, page.id), page.title.ifBlank { page.id }, extensionNavIcon(page.icon),
             badge = page.badge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-            dot = page.badge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true)
+            dot = page.badge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true,
+            groupId = page.group?.id?.takeIf(String::isNotBlank),
+            groupTitle = page.group?.title?.takeIf(String::isNotBlank))
     }
 }
 
