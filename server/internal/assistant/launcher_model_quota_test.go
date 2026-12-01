@@ -87,8 +87,8 @@ func TestAGYModelQuotaAdmissionAndSettledReply(t *testing.T) {
 	reset := time.Now().Add(time.Hour)
 	s.recordHealth(ctx, "l4", "agy", healthResult{agent: "agy", model: "gemini-4-carbon", kind: errKindUsageLimit, err: "usage limit reached", resetsAt: &reset, source: healthSourceSession})
 	avail := s.availabilityOn("l4")
-	if got := avail.checkQuota(ctx, "agy", "gemini-4-carbon"); got.available {
-		t.Fatal("exhausted model admitted")
+	if got := avail.checkQuota(ctx, "agy", "gemini-4-carbon"); got.available || !got.reset.IsZero() {
+		t.Fatal("exhausted model admitted or estimate leaked into dispatch decisions")
 	}
 	if got := avail.checkQuota(ctx, "agy", "gemini-4-neon-high"); !got.available {
 		t.Fatalf("healthy model refused: %+v", got)

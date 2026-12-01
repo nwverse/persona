@@ -166,11 +166,16 @@ func (a *launcherAvailability) checkQuota(ctx context.Context, launcher string, 
 		if r.Kind == errKindUsageLimit {
 			reason += " (usage_limit"
 			if note := r.resetNote(); note != "" {
+				if r.agyQuota() {
+					note = "estimated " + note
+				}
 				reason += "; " + note
 			}
 			reason += ")"
 		}
-		result.reset, _ = r.limitReset()
+		if !r.agyQuota() {
+			result.reset, _ = r.limitReset()
+		} // AGY estimates must not drive dispatch decisions.
 		result.reason = reason
 		return result
 	}
