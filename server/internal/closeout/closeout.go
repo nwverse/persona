@@ -36,7 +36,7 @@ next: <optional on done: one short reply naming the proposed action in the owner
 // of done, not_done and blocked: a block that does not say where the work stands is no closeout.
 func Parse(reply string) (c proto.Closeout, artifacts []proto.WorkArtifact, ok bool) {
 	if report, ok := textfmt.FinalWorkReport(reply); ok {
-		c.Status, c.Merged, c.Deployed = report.Status, yesNo(report.Merged), yesNo(report.Deployed)
+		c.Status, c.Merged, c.Deployed = proto.CloseoutStatus(report.Status), yesNo(report.Merged), yesNo(report.Deployed)
 		return readFields(c, report.Body)
 	}
 	blocks := closeoutBlocks(reply)
@@ -48,7 +48,7 @@ func Parse(reply string) (c proto.Closeout, artifacts []proto.WorkArtifact, ok b
 		v := strings.ToLower(strings.TrimSpace(a[2]))
 		switch a[1] {
 		case "status":
-			c.Status = strings.ReplaceAll(v, "-", "_")
+			c.Status = proto.CloseoutStatus(strings.ReplaceAll(v, "-", "_"))
 		case "merged":
 			c.Merged = yesNo(v)
 		case "deployed":
@@ -98,7 +98,7 @@ func readFields(c proto.Closeout, body string) (proto.Closeout, []proto.WorkArti
 			kind, ref, _ := strings.Cut(val, " ")
 			kind, ref = strings.ToLower(strings.TrimSuffix(kind, ":")), strings.TrimSpace(ref)
 			if len(artifacts) < 5 && ref != "" && isKind(kind) {
-				artifacts = append(artifacts, proto.WorkArtifact{Kind: kind, Ref: clip(ref, 300)})
+				artifacts = append(artifacts, proto.WorkArtifact{Kind: proto.WorkArtifactKind(kind), Ref: clip(ref, 300)})
 			}
 		case "delivery":
 			val = strings.ToLower(val)

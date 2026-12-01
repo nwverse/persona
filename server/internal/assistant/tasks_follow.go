@@ -607,7 +607,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 				return settleLater
 			}
 		}
-		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.WakeAt != nil {
+		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			return settleLater // "Continue" goes by itself (agents_work.go): the receipt waits for how that ends
 		}
 		if now := time.Now(); limitTakenUp(c, now) {

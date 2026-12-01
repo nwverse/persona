@@ -36,7 +36,7 @@ func deferredCardFixture(t *testing.T, store *failingDeferredWorkStore, options 
 	}
 	f.triage = `{"phase":"blocked","on":"user","line":"Choose when to continue","questions":[{"question":"Continue now?","options":[{"label":"Continue"},{"label":"Later","action":"defer"}]}]}`
 	if len(options) > 0 {
-		out := triageOut{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "Choose when to continue",
+		out := triageOut{Phase: string(proto.WorkBlocked), On: proto.WaitUser, Line: "Choose when to continue",
 			Questions: []proto.Question{{Question: "Continue now?", Options: []proto.QuestionOption{{Label: "Continue"}, options[0]}}}}
 		encoded, err := json.Marshal(out)
 		if err != nil {

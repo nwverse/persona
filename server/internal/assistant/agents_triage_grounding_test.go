@@ -30,7 +30,7 @@ func TestTriageRequiresAnActualRequest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := workService(t)
-			out := triageOut{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: tc.reply}
+			out := triageOut{Phase: string(proto.WorkBlocked), On: proto.WaitUser, Line: tc.reply}
 			if tc.question != "" {
 				out.Questions = []proto.Question{{Question: tc.question, Options: []proto.QuestionOption{{Label: "Continue"}, {Label: "Wait"}}}}
 			}
@@ -56,7 +56,7 @@ func TestTriageRequiresAnActualRequest(t *testing.T) {
 			for _, event := range events {
 				if event.Kind == "triaged" {
 					recorded = true
-					if event.Detail["phase"] != e.Work.Phase {
+					if event.Detail["phase"] != string(e.Work.Phase) {
 						t.Fatalf("triaged phase=%v, stored phase=%q", event.Detail["phase"], e.Work.Phase)
 					}
 				}

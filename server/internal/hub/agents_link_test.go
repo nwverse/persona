@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The Agents business is the manager's (internal/assistant, agents_*.go); these are the hub's ends: the lists show its
@@ -164,7 +165,7 @@ func TestAgentWorkOverTheBus(t *testing.T) {
 	}
 	eventually(t, 10*time.Second, "the work on the list", func() bool {
 		s := workSession(t, h, m, "s1")
-		return s.State == proto.StateNeedsYou && s.Work != nil && s.Work.InteractionID == card.ID
+		return s.State == proto.StateNeedsYou && s.Work != nil && s.Work.InteractionID == wireids.InteractionID(card.ID)
 	})
 	if err := h.resolve(card.ID, proto.Resolution{Answers: map[string]string{"用哪个方案？": "用 D4"}}); err != nil {
 		t.Fatal(err)

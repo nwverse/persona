@@ -24,7 +24,7 @@ func TestTriageKeepsGroundedNaturalRequests(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/todos_v2=%t", tc.lang, todosV2), func(t *testing.T) {
 				s, f := workService(t)
 				setSettings(t, s, func(cfg *Settings) { cfg.TodosV2 = boolPtr(todosV2) })
-				out, err := json.Marshal(triageOut{Phase: proto.WorkBlocked, On: proto.WaitUser,
+				out, err := json.Marshal(triageOut{Phase: string(proto.WorkBlocked), On: proto.WaitUser,
 					Questions: []proto.Question{{Question: tc.request}}})
 				if err != nil {
 					t.Fatal(err)
@@ -72,7 +72,9 @@ func TestTriageStructuredInteractionSkipsModel(t *testing.T) {
 func TestTriageNonUserClassificationsDoNotCreateQuestionCards(t *testing.T) {
 	const reply = "The preview is ready."
 	for _, tc := range []struct {
-		name, answer, phase, on string
+		name, answer string
+		phase        proto.WorkPhase
+		on           string
 	}{
 		{"done", `{"phase":"done","on":"user","questions":[{"question":"The preview is ready."}]}`, proto.WorkDone, ""},
 		{"external", `{"phase":"blocked","on":"external","questions":[{"question":"The preview is ready."}]}`, proto.WorkBlocked, proto.WaitExternal},
