@@ -332,4 +332,7 @@
         <item quantity="one">%1$d message not delivered: needs you</item>
         <item quantity="other">%1$d messages not delivered: needs you</item>
     </plurals>
+    <string name="assistant_sidebar_more_pages">More</string>
+    <string name="assistant_sidebar_more_expand">Show more pages</string>
+    <string name="assistant_sidebar_more_collapse">Hide more pages</string>
 </resources>

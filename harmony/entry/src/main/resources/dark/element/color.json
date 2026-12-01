@@ -499,6 +499,66 @@
     {
       "name": "export_card_dark_border",
       "value": "#28FFFFFF"
+    },
+    {
+      "name": "persona_sheet_transparent",
+      "value": "#001C1C1E"
+    },
+    {
+      "name": "persona_code_surface_transparent",
+      "value": "#001C1C1E"
+    },
+    {
+      "name": "persona_code_canvas_transparent",
+      "value": "#001C1D21"
+    },
+    {
+      "name": "export_card_light_bg_transparent",
+      "value": "#00F5F6FA"
+    },
+    {
+      "name": "export_card_light_surface_transparent",
+      "value": "#00FFFFFF"
+    },
+    {
+      "name": "export_card_light_press",
+      "value": "#0E000000"
+    },
+    {
+      "name": "export_card_light_selection",
+      "value": "#E5EEFC"
+    },
+    {
+      "name": "export_card_light_positive",
+      "value": "#237337"
+    },
+    {
+      "name": "export_card_light_positive_wash",
+      "value": "#161D7A4C"
+    },
+    {
+      "name": "export_card_dark_bg_transparent",
+      "value": "#00101012"
+    },
+    {
+      "name": "export_card_dark_surface_transparent",
+      "value": "#001C1C1E"
+    },
+    {
+      "name": "export_card_dark_press",
+      "value": "#1FFFFFFF"
+    },
+    {
+      "name": "export_card_dark_selection",
+      "value": "#1F3551"
+    },
+    {
+      "name": "export_card_dark_positive",
+      "value": "#30D158"
+    },
+    {
+      "name": "export_card_dark_positive_wash",
+      "value": "#244CC38A"
     }
   ]
 }

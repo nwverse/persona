@@ -449,6 +449,19 @@ test('ChatExportCard builds truncated share card model and ChatExportSheet wires
   assert.ok(card.messages[1].text.includes('150 characters truncated'));
   assert.equal(card.subtitle, '2026-11-27 · Persona');
 
+  // Omit assistantSpeaker from subtitle when it duplicates the card title
+  const sameTitleCard = buildChatExportCard(
+    [{ id: '1', role: 'assistant', text: 'Hello', at: Date.UTC(2026, 10, 27, 8, 30) }],
+    { title: 'Persona', assistantSpeaker: 'Persona', includeTimestamps: true }
+  );
+  assert.equal(sameTitleCard.subtitle, '2026-11-27');
+
+  const noDateSameTitle = buildChatExportCard(
+    [{ id: '1', role: 'assistant', text: 'Hello' }],
+    { title: 'Persona', assistantSpeaker: 'Persona' }
+  );
+  assert.equal(noDateSameTitle.subtitle, '');
+
   // Verify maxMessages cap
   const many = Array.from({ length: CHAT_EXPORT_CARD_MAX_MESSAGES + 5 }, (_, idx) => ({
     id: String(idx),

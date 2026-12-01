@@ -32,6 +32,7 @@ export struct QuickCommandSheet {
   @Param showWorkbench: boolean = false;
   @Param showLiveView: boolean = true;
   @Param showExportChat: boolean = false;
+  @Param showShortcuts: boolean = false;
   @Param autoFocus: boolean = false;
   @Event onSelectEntry: (entry: QuickCommandEntry) => void = () => {};
   @Event onClose: () => void = () => {};
@@ -132,6 +133,7 @@ export struct QuickCommandSheet {
       showPushIntercepts: this.model.connected,
       showOwnerApproval: this.model.connected,
       showStorageMap: this.model.connected || this.model.machines.length > 0,
+      showShortcuts: this.showShortcuts,
       isDark: this.env.dark,
       labels: this.paletteLabels()
     });
@@ -216,7 +218,7 @@ export struct QuickCommandSheet {
         if (entry.tone === 'working') {
           WorkingArcSpinner({ diameter: 16, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
         } else if (entry.tone === 'needs_you') {
-          NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.surface, bordered: false })
+          NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.sheetCard, bordered: false })
         } else {
           SymbolGlyph(this.entrySymbol(entry))
             .fontSize('15vp')
@@ -283,7 +285,7 @@ export struct QuickCommandSheet {
     Column({ space: Tokens.spaceM }) {
       PersonaSheetHeader({
         title: tr('quick_palette_title'),
-        trailingShortcut: '⌘K',
+        trailingShortcut: this.showShortcuts ? '⌘K' : '',
         closeIdentity: 'quick.palette.close',
         onClose: () => this.onClose()
       })
@@ -328,9 +330,13 @@ export struct QuickCommandSheet {
       }
       .width('calc(100% - 32vp)')
       .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-      .backgroundColor(Colors.surface)
+      .backgroundColor(Colors.sheetCard)
       .borderRadius(Tokens.radiusSheetCard)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusSheetCard })
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: this.env.dark ? Colors.hairlineGlass : PhoneStyle.cardBorder(this.env.dark),
+        radius: Tokens.radiusSheetCard
+      })
       .shadow(PhoneStyle.cardElevation(this.env.dark))
 
       if (this.groups.length === 0) {
@@ -362,16 +368,20 @@ export struct QuickCommandSheet {
                   }, (entry: QuickCommandEntry) => entry.id + ':' + entry.title + ':' + entry.subtitle + ':' + entry.badge + ':' + entry.iconKey)
                 }
                 .width('100%')
-                .backgroundColor(Colors.surface)
+                .backgroundColor(Colors.sheetCard)
                 .borderRadius(PhoneStyle.cardRadius)
-                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+                .border({
+                  width: PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: this.env.dark ? Colors.hairlineGlass : PhoneStyle.cardBorder(this.env.dark),
+                  radius: PhoneStyle.cardRadius
+                })
                 .shadow(PhoneStyle.cardElevation(this.env.dark))
                 .clip(true)
               }.width('100%').alignItems(HorizontalAlign.Start)
             }, (group: QuickCommandGroup) => group.category + ':' + group.entries.map((entry: QuickCommandEntry) => entry.id + '|' + entry.title + '|' + entry.badge).join(','))
           }
           .width('100%')
-          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: 28 })
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: 40 })
         }
         .width('100%')
         .layoutWeight(1)

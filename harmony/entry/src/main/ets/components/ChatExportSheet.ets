@@ -18,6 +18,7 @@ import {
   ChatExportMode
 } from '../core/ChatExportCard';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
 import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
@@ -28,6 +29,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { ChatMessage, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { MarkdownText } from './MarkdownText';
 
 /**
  * Conversation export preview & share/copy sheet (Markdown + PNG Share Card `#9468`)
@@ -140,6 +142,42 @@ export struct ChatExportSheet {
 
   private cardBorderColor(): ResourceColor {
     return this.cardDark ? Colors.exportCardDarkBorder : Colors.exportCardLightBorder;
+  }
+
+  private cardMarkdownTheme(dark: boolean): CustomTheme {
+    const ink = dark ? Colors.exportCardDarkInk : Colors.exportCardLightInk;
+    const secondary = dark ? Colors.exportCardDarkSecondary : Colors.exportCardLightSecondary;
+    const bubble = dark ? Colors.exportCardDarkBubble : Colors.exportCardLightBubble;
+    const bg = dark ? Colors.exportCardDarkBg : Colors.exportCardLightBg;
+    return {
+      colors: {
+        fontPrimary: ink,
+        fontSecondary: secondary,
+        fontEmphasize: bubble,
+        compBackgroundTertiary: bg
+      },
+      darkColors: {
+        fontPrimary: Colors.exportCardDarkInk,
+        fontSecondary: Colors.exportCardDarkSecondary,
+        fontEmphasize: Colors.exportCardDarkBubble,
+        compBackgroundTertiary: Colors.exportCardDarkBg
+      }
+    };
+  }
+
+  @Builder bottomScrollFade(fadeStart: ResourceColor, fadeEnd: ResourceColor) {
+    Row()
+      .width('100%')
+      .height(20)
+      .linearGradient({
+        direction: GradientDirection.Bottom,
+        colors: [
+          [fadeStart, 0],
+          [fadeEnd, 1]
+        ]
+      })
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no')
   }
 
   private copyMarkdown(toastKey: string = 'export_copied_toast'): void {
@@ -280,7 +318,7 @@ export struct ChatExportSheet {
     Button({ type: ButtonType.Capsule }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph(symbol)
-          .fontSize(Tokens.interfaceFontVp(14, this.env.fontScale))
+          .fontSize(Tokens.interfaceFontVp(13, this.env.fontScale))
           .fontColor([this.cardDark === dark ? Colors.onAction : Colors.ink])
         Text(label)
           .fontSize(Tokens.typeCaption)
@@ -290,9 +328,10 @@ export struct ChatExportSheet {
           .maxLines(1)
       }
     }
-    .layoutWeight(1)
-    .height(Tokens.controlBar)
-    .backgroundColor(this.cardDark === dark ? Colors.action : Colors.control)
+    .height(Tokens.controlCompact)
+    .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+    .backgroundColor(this.cardDark === dark ? Colors.action : Color.Transparent)
+    .responseRegion(ButtonStyles.touchRegion(Tokens.controlCompact))
     .enabled(!this.sharing)
     .onClick(() => {
       if (!this.sharing && this.cardDark !== dark) {
@@ -405,11 +444,19 @@ export struct ChatExportSheet {
               }
               .width('100%')
 
-              Text(msg.text)
-                .fontSize(Tokens.typeSecondary)
-                .lineHeight(Tokens.lineHeightSecondary)
-                .fontColor(this.cardInkColor())
-                .width('100%')
+              ForEach([this.cardDark], (dark: boolean) => {
+                WithTheme({
+                  colorMode: dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
+                  theme: this.cardMarkdownTheme(dark)
+                }) {
+                  MarkdownText({
+                    text: msg.text,
+                    chatReply: true,
+                    nativeTextSelection: false,
+                    forceTheme: dark ? 'dark' : 'light'
+                  })
+                }
+              }, (dark: boolean) => String(dark))
             }
             .width('100%')
             .padding(Tokens.spaceM)
@@ -472,32 +519,46 @@ export struct ChatExportSheet {
         .backgroundColor(Colors.control)
         .borderRadius(Tokens.radiusCapsule)
 
-        Column({ space: 0 }) {
-          this.optionRow(tr('export_include_timestamps'), this.includeTimestamps, 'export.toggle.timestamps', (v: boolean) => {
-            this.includeTimestamps = v;
-          })
-          if (this.mode === 'markdown') {
-            Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
-            this.optionRow(tr('export_include_work_steps'), this.includeWorkSteps, 'export.toggle.work', (v: boolean) => {
-              this.includeWorkSteps = v;
-            })
-          }
-        }
-        .width('100%')
-        .backgroundColor(Colors.sheetCard)
-        .borderRadius(Tokens.radiusCard)
-        .border({
-          width: PhoneStyle.surfaceEdgeWidth(0.5),
-          color: Colors.hairlineGlass,
-          radius: Tokens.radiusCard
-        })
-
         if (this.mode === 'card') {
           Row({ space: Tokens.spaceS }) {
-            this.cardThemeButton(false, tr('export_card_theme_light'), $r('sys.symbol.sun_max'), 'export.card.theme.light')
-            this.cardThemeButton(true, tr('export_card_theme_dark'), $r('sys.symbol.moon'), 'export.card.theme.dark')
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('export_include_timestamps'))
+                .fontSize(Tokens.typeSecondary)
+                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                .fontColor(Colors.ink)
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Toggle({ type: ToggleType.Switch, isOn: this.includeTimestamps })
+                .selectedColor(Colors.action)
+                .onChange((isOn: boolean) => {
+                  Haptics.tap();
+                  this.includeTimestamps = isOn;
+                })
+                .id('export.toggle.timestamps')
+            }
+            .layoutWeight(1)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: Tokens.spaceXxs }) {
+              this.cardThemeButton(false, tr('export_card_theme_light'), $r('sys.symbol.sun_max'), 'export.card.theme.light')
+              this.cardThemeButton(true, tr('export_card_theme_dark'), $r('sys.symbol.moon'), 'export.card.theme.dark')
+            }
+            .padding(Tokens.spaceXxs)
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
           }
           .width('100%')
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+          .backgroundColor(Colors.sheetCard)
+          .borderRadius(Tokens.radiusCard)
+          .border({
+            width: PhoneStyle.surfaceEdgeWidth(0.5),
+            color: Colors.hairlineGlass,
+            radius: Tokens.radiusCard
+          })
+          .alignItems(VerticalAlign.Center)
 
           if (this.cardModel.omittedMessagesCount > 0) {
             Text(tr('export_card_omitted_notice').replace('{count}', String(this.cardModel.messages.length)))
@@ -513,6 +574,7 @@ export struct ChatExportSheet {
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Auto)
+          .overlay(this.bottomScrollFade(Colors.sheetBackgroundTransparent, Colors.sheetBackground), { align: Alignment.Bottom })
 
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Tokens.spaceXs }) {
@@ -538,19 +600,34 @@ export struct ChatExportSheet {
           .onClick(() => { void this.shareCardImage(); })
           .id('export.card.share')
         } else {
+          Column({ space: 0 }) {
+            this.optionRow(tr('export_include_timestamps'), this.includeTimestamps, 'export.toggle.timestamps', (v: boolean) => {
+              this.includeTimestamps = v;
+            })
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+            this.optionRow(tr('export_include_work_steps'), this.includeWorkSteps, 'export.toggle.work', (v: boolean) => {
+              this.includeWorkSteps = v;
+            })
+          }
+          .width('100%')
+          .backgroundColor(Colors.sheetCard)
+          .borderRadius(Tokens.radiusCard)
+          .border({
+            width: PhoneStyle.surfaceEdgeWidth(0.5),
+            color: Colors.hairlineGlass,
+            radius: Tokens.radiusCard
+          })
+
           Row({ space: Tokens.spaceS }) {
             Text(tr('export_preview_count').replace('{count}', String(this.exported.messageCount)))
               .fontSize(Tokens.typeCaption)
               .fontColor(Colors.secondary)
               .layoutWeight(1)
             if (this.exported.truncatedCount > 0) {
-              Text(tr('export_truncated_badge').replace('{count}', String(this.exported.truncatedCount)))
-                .fontSize(Tokens.typeLabel)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.working)
-                .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: 2, bottom: 2 })
-                .backgroundColor(Colors.workingWash)
-                .borderRadius(Tokens.radiusCapsule)
+              PersonaStatusPill({
+                tone: 'working',
+                label: tr('export_truncated_badge').replace('{count}', String(this.exported.truncatedCount))
+              })
             }
           }
           .width('100%')
@@ -577,6 +654,7 @@ export struct ChatExportSheet {
             radius: Tokens.radiusCard
           })
           .scrollBar(BarState.Auto)
+          .overlay(this.bottomScrollFade(Colors.codeSurfaceTransparent, Colors.codeSurface), { align: Alignment.Bottom })
 
           Row({ space: Tokens.spaceS }) {
             Button({ type: ButtonType.Capsule }) {

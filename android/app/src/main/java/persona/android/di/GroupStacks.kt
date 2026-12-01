@@ -12,6 +12,7 @@ import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.data.ChatDataRepositories
 import persona.core.data.ScopedHubData
+import persona.core.data.SidebarNavigationRepository
 import persona.core.hub.*
 import persona.feature.chat.ChatAppBindings
 import persona.platform.phonetools.AndroidPhoneTools
@@ -34,6 +35,8 @@ class GroupStack internal constructor(
     val bindings: ChatAppBindings,
     /** The same services with the group's plain ids. */
     val plainBindings: ChatAppBindings,
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), cached per hub group. */
+    val sidebarNavigation: SidebarNavigationRepository? = null,
 ) {
     val id: String get() = group.id
     internal val names = GroupNames(group.namespace)
@@ -121,7 +124,13 @@ class GroupStacks @Inject constructor(application: Application, private val runt
             // delete, so it is not a tool call that would ask the user to confirm again. The current group's phone is the
             // only phone these cards can undo on: a card made on another phone has no event here and says so.
             quickResults = persona.core.contracts.api.PhoneQuickResults { id -> AndroidPhoneTools(app) { true }.removeCalendarEvent(id) })
-        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain)
+        val sidebarNavigation = SidebarNavigationRepository(
+            api = HttpNavigationApi(connection) { current() },
+            connection = view,
+            scope = data.coroutineScope,
+            snapshots = repositories.snapshots,
+        )
+        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation)
     }
 
     private fun closeStack(stack: GroupStack) {

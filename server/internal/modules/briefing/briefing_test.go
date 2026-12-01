@@ -62,6 +62,45 @@ func TestRules(t *testing.T) {
 	}
 }
 
+func TestWaitsOfDefaultsAndFoldBounds(t *testing.T) {
+	def := Defaults()
+	if got := waitsOf(json.RawMessage(`{"stalled_minutes":30}`)); got != (Waits{
+		StalledMinutes: 30,
+		SilentMinutes:  def.SilentMinutes,
+		OrphanMinutes:  def.OrphanMinutes,
+		CardMinutes:    def.CardMinutes,
+		MaxRows:        def.MaxRows,
+	}) {
+		t.Errorf("partial stored waits = %+v", got)
+	}
+	for _, raw := range []string{`{}`, ` null `} {
+		if got := waitsOf(json.RawMessage(raw)); got != def {
+			t.Errorf("waitsOf(%s) = %+v, want defaults %+v", raw, got, def)
+		}
+	}
+	if got := waitsOf(json.RawMessage(`{"stalled_minutes":0,"silent_minutes":10081,"orphan_minutes":-5,"card_minutes":4,"max_rows":-3}`)); got != (Waits{
+		StalledMinutes: def.StalledMinutes,
+		SilentMinutes:  def.SilentMinutes,
+		OrphanMinutes:  def.OrphanMinutes,
+		CardMinutes:    4,
+		MaxRows:        def.MaxRows,
+	}) {
+		t.Errorf("out-of-range stored waits = %+v", got)
+	}
+
+	now := time.Unix(1700000000, 0).UTC()
+	d := modapi.BriefDirection{
+		Waits: []modapi.BriefWait{
+			{Kind: "stalled", Since: now, TodoID: "other-1"},
+			{Kind: "stalled", Since: now.Add(time.Minute), TodoID: "other-2"},
+		},
+	}
+	(Waits{MaxRows: -1}).FoldDirection(&d)
+	if len(d.Waits) != 0 || d.More != 2 {
+		t.Errorf("negative MaxRows fold: kept=%d more=%d, want 0 and 2", len(d.Waits), d.More)
+	}
+}
+
 // Owner waits come first and are never folded; the others are ordered by age, then key, and bounded by MaxRows.
 func TestFoldKeepsEveryOwnerWait(t *testing.T) {
 	now := time.Now()
