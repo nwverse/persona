@@ -96,9 +96,9 @@ func (h *Manager) pageLegacy(ctx context.Context, p *extension.Extension, hp *hu
 		s.expires = time.Time{}
 		ps.mu.Unlock()
 		defer h.pageLegacyFinish(s)
-		cctx, cancel := context.WithTimeout(ctx, uiTimeout)
 		var native pageNative
-		native, err = buswire.Call(cctx, hp.proc, uiPageResumeMethod, extwire.UIPageSessionParams{Session: s.id})
+		cctx, cancel := context.WithTimeout(ctx, uiTimeout)
+		err = hp.proc.Call(cctx, "ui.page.resume", map[string]any{"session": s.id}, &native)
 		cancel()
 		ps.mu.Lock()
 		s.busy, s.recovering = false, false
