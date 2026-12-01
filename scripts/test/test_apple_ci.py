@@ -203,6 +203,27 @@ class AppleCIPreparationTests(unittest.TestCase):
         self.assertIn('-openWelcome YES -demo.on YES', script)
         self.assertIn('read -r vision_runtime vision_device <<< "$vision_selection"', script)
 
+    def test_vision_install_retries_once_and_preserves_failure(self):
+        script = SCRIPT.read_text()
+        install = script[script.index("  if ! ci_run 'Install PersonaVision'"):script.index("  bundle_id=")]
+        stub = """set -eu
+SIM=device app=Persona.app attempts=0
+ci_run() {
+  attempts=$((attempts + 1))
+  [[ "$2 $3 $4 $5 $6 $7" == "300 xcrun simctl install device Persona.app" ]] || exit 99
+  echo "$attempts"
+  [[ "$attempts" -gt "$failures" ]] || return 124
+}
+"""
+        for failures, attempts, code in ((0, 1, 0), (1, 2, 0), (2, 2, 124)):
+            with self.subTest(failures=failures):
+                result = subprocess.run(["bash", "-c", stub + f"failures={failures}\n" + install],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(len(result.stdout.splitlines()), attempts)
+        self.assertIn("'Launch PersonaVision in demo mode' 300 xcrun simctl launch", script)
+        self.assertIn("'Capture Vision Pro framebuffer' 120 xcrun simctl io", script)
+
     def test_explicit_unsigned_build_lane_preserves_the_real_build_and_skips_devices(self):
         script = SCRIPT.read_text()
         workflow = (ROOT / '.github/workflows/apple-test.yml').read_text()

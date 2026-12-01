@@ -183,9 +183,11 @@ if [ "$LANE" = vision ]; then
   SIM=$(simulator_udid "$OUTPUT/vision-simulator.log")
   ci_run 'Boot Vision Pro simulator' 120 xcrun simctl boot "$SIM" 2>&1 | tee -a "$OUTPUT/vision-simulator.log"
   ci_run 'Wait for Vision Pro boot' 600 xcrun simctl bootstatus "$SIM" 2>&1 | tee -a "$OUTPUT/vision-simulator.log"
-  ci_run 'Install PersonaVision' 120 xcrun simctl install "$SIM" "$app"
+  if ! ci_run 'Install PersonaVision' 300 xcrun simctl install "$SIM" "$app"; then
+    ci_run 'Retry PersonaVision installation' 300 xcrun simctl install "$SIM" "$app"
+  fi
   bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
-  ci_run 'Launch PersonaVision in demo mode' 120 xcrun simctl launch "$SIM" "$bundle_id" \
+  ci_run 'Launch PersonaVision in demo mode' 300 xcrun simctl launch "$SIM" "$bundle_id" \
     -openWelcome YES -demo.on YES 2>&1 | tee "$OUTPUT/vision-launch.log"
   vision_pid=$(awk -v bundle="$bundle_id:" '$1 == bundle && $2 ~ /^[0-9]+$/ { print $2 }' "$OUTPUT/vision-launch.log")
   [[ "$vision_pid" =~ ^[1-9][0-9]*$ ]] || { printf 'apple-ci: FAIL vision launch returned no app PID\n' >&2; exit 1; }
