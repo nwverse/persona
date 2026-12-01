@@ -154,8 +154,8 @@ func (h *orcaHost) createWorktree(ctx context.Context, space, branch, path, pare
 // when Orca does not say (an Orca without repo.show, or one that cannot be asked): worktree.create then answers, and
 // orcaDirectoryWorkspace tells a directory-level workspace apart.
 func (h *orcaHost) folderProject(ctx context.Context, repoID string) bool {
-	r, err := h.c.RepoShow(ctx, repoID)
-	return err == nil && r.Folder()
+	_, folder, err := h.c.RepoShow(ctx, repoID)
+	return err == nil && folder
 }
 
 // folderProjectWorktree is the worktree of a folder project's repository (folderProject), made the way herdr's Git

@@ -137,8 +137,8 @@ func (h *orcaHost) orcaProjectRootAt(ctx context.Context, w *orcart.Worktree) st
 	if id == "" {
 		return ""
 	}
-	r, err := h.c.RepoShow(ctx, id)
-	if err != nil || r.Path == "" || r.Folder() || realPath(filepath.Clean(r.Path)) != realPath(filepath.Clean(w.Path)) {
+	root, folder, err := h.c.RepoShow(ctx, id)
+	if err != nil || root == "" || folder || realPath(filepath.Clean(root)) != realPath(filepath.Clean(w.Path)) {
 		return ""
 	}
 	return id

@@ -804,27 +804,21 @@ func (c *Client) RepoAdd(ctx context.Context, path, kind string) error {
 	return c.Call(ctx, CallTimeout, "repo.add", map[string]any{"path": path, "kind": kind}, nil)
 }
 
-// Repo is one of Orca's projects as repo.show tells it: its folder and its kind, "git" or "folder" (Orca reads a
-// missing kind as git). A folder project holds a Git repository's checkout as plain folders: its worktree.create makes
-// a directory-level workspace in that checkout, never a Git worktree (Orca 1.4.277 and 1.4.284, #13363).
-type Repo struct {
-	ID   string `json:"id"`
-	Path string `json:"path"`
-	Kind string `json:"kind"`
-}
-
-// Folder: Orca holds the project as a folder project.
-func (r Repo) Folder() bool { return r.Kind == "folder" }
-
-// RepoShow is repo.show of the project whose id is id.
-func (c *Client) RepoShow(ctx context.Context, id string) (*Repo, error) {
+// RepoShow is repo.show of the project whose id is id: its folder, and whether Orca holds it as a folder project
+// (kind "folder"; Orca reads a missing kind as git). A folder project holds a Git repository's checkout as plain
+// folders: its worktree.create makes a directory-level workspace in that checkout, never a Git worktree (Orca 1.4.277
+// and 1.4.284, #13363).
+func (c *Client) RepoShow(ctx context.Context, id string) (path string, folder bool, err error) {
 	var res struct {
-		Repo Repo `json:"repo"`
+		Repo struct {
+			Path string `json:"path"`
+			Kind string `json:"kind"`
+		} `json:"repo"`
 	}
 	if err := c.Call(ctx, CallTimeout, "repo.show", map[string]any{"repo": "id:" + id}, &res); err != nil {
-		return nil, err
+		return "", false, err
 	}
-	return &res.Repo, nil
+	return res.Repo.Path, res.Repo.Kind == "folder", nil
 }
 
 // RepoRemove is repo.rm: Orca forgets the project (its sidebar drops it and its workspaces). Its folder and files stay
