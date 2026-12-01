@@ -17,7 +17,13 @@ where new sessions started from the phone go. A retired session resumes in its p
 an explicit host selection overrides it. Other offline sessions use the default host. Each single choice above is a special case of a set: herdr is `{herdr}`, and
 "herdr + Herdr App" is `{herdr, herdr-core}` with herdr the default. API and storage: `docs/protocol/protocol.md` "Engines" ("Host sets").
 The web is wired: the machine page's Engine section is a checklist with "Make default", New Agent has "Open in", and a session live in
-two hosts shows "Also open in …" above the composer. iOS and Android still pick one engine, and the single engine picked keeps working;
+two hosts shows "Also open in …" above the composer. New Agent's launchers are the chosen host's (#19313): picking another engine in
+Open in, or a workspace of another engine (the web and Android), reads `GET /api/v1/machines/{mid}/launchers?host=<host>` once per
+computer and host while the form is open, with the current choice shown but waiting meanwhile. A terminal host answers the computer's
+own list (the login shell's launchers and every runtime's), an exclusive engine runtime such as Paseo its own providers and what starts
+elsewhere (`docs/integrations/paseo.md` "A launcher Paseo does not have"). A launcher picked that the new list lacks gives way to that
+host's default, said under the first message (over Start on Android), and comes back on a host that has it; the start's own fit
+(`agents.start_params`) goes by the same host. iOS and Android still pick one engine, and the single engine picked keeps working;
 iOS and Android also offer "No Terminal Engine", the empty set, last in Choose Engine when the hub reports `engine_hosts` (#3302).
 A phone's pick never shrinks a set it can't show (#17052): on a computer with several engines set up on the web, picking one already in the
 set only makes it the default (the hub keeps the others even for an older app's `{"engine"}`, `docs/protocol/protocol.md` "Engines").
@@ -129,7 +135,8 @@ no supported Agent is in front: the node then types the text and Enter itself), 
 names a pane (`HERDR_PANE_ID`, `ORCA_PANE_KEY`…). Everything else is an optional capability, asked for with a Go interface assertion, so a host
 that lacks one is refused as `unsupported` and the apps hide what it cannot do (`host.go` lists them: `Watcher` for pushed changes,
 `Launcher` / `EnvLauncher` to start sessions, `Organizer` to rename and close, `Splitter` and `SlotCloser`, `Worktreer`, `ForegroundNamer`,
-`PlainScreen`, `Scrollbacker`, `QuickScreen`, `TextTyper`, `Streamer` / `Controller` for the live terminal, and more).
+`PlainScreen`, `Scrollbacker`, `QuickScreen`, `TextTyper`, `Streamer` / `Controller` for the live terminal, `Fitter` for the phone's size on a terminal that
+cannot stream (Orca, #19324), and more).
 
 - **Pane reference `PaneRef`**: host kind + host-local ID. Stored and transmitted as `<kind>:<id>`; herdr panes have no prefix (herdr IDs already
   contain colons, such as `w1:p2`). A prefix not in `host.Kinds` (the fixed known kinds, independent of local registrations) is treated as herdr. A
@@ -153,7 +160,7 @@ that lacks one is refused as `unsupported` and the apps hide what it cannot do (
 | --- | --- |
 | Session recognition | Prefer a session ID supplied by the host; otherwise scan claude / codex process environments, find the pane via each host's `PaneEnv()`, then read `sessions/<pid>.json` (Codex uses thread names, TRAE CLI uses an owner file). `personad hook` reads pane variables for every host |
 | State detection | Use host-reported state when available; otherwise infer from the screen (as for TRAE CLI), keep corrections such as `codexTurnOver`, then let the hub map to unified states (`docs/protocol/agent-states.md`) |
-| Pre-send checks | If the host reads colored screens: full draft / gray-text detection and extra Enter (`checkPane`, `ensureSubmitted`); plain text only (`host.PlainScreen`): dialogs, and drafts where the host hands back the input box (Orca) |
+| Pre-send checks | If the host reads colored screens: full draft / gray-text detection and extra Enter (`checkPane`, `ensureSubmitted`); plain text only (`host.PlainScreen`): dialogs, and drafts where the host hands back the input box (Orca, where the box probe tells Claude's grey suggestion from a draft before a message or one of Persona's own slash commands, and Clear and Send clears a one-row draft, #19340) |
 | Capability reporting | Each session carries what its host and runtime can do, and the terminal browser gets each host's `abilities` (#17053); the apps hide what is not offered |
 
 Space ids carry no host kind, so a session's row names its host (`space_kind`), and a space rename goes to the enabled host that lists it
@@ -169,14 +176,17 @@ Space ids carry no host kind, so a session's row names its host (`space_kind`), 
 | Answer dialogs (permissions, options) | Yes | Yes (screen-based) | Yes (screen-based) | Yes (screen-based) | Yes (screen-based) | Yes (cards, also answerable in Paseo app) |
 | Close sessions from phone | Yes | Yes | Yes | Yes | Yes (`block.close` / `session.close_window`) | Backend supports archiving in Paseo; app button currently only for terminal sessions |
 | Create sessions from phone; Resume a stopped one from its terminal page (a message does not, #4754) | Yes | Yes (a new tab in the Herdr App space for the directory, #2532) | Yes (create; resume a stopped Claude Code, Codex, TRAE CLI or pi session in a new terminal, #17044; not omp) | Yes | Yes (`session.create` / `session.new_window` with `focus: false`) | Yes (each Paseo provider is a launcher; a message continues a Paseo session) |
-| Create a worktree from a workspace ([terminal.md](terminal.md), "23. New worktree…") | Yes (herdr 0.9 creates it; older versions fall back to git) | Yes (Persona falls back to git and opens a Herdr App space) | Yes (Orca creates it under the original workspace and owns the checkout directory; on the web and Android, which also rename and delete one after a preview, #17054) | No | No (git fallback) | Yes on the web (Paseo creates it in its own worktrees folder as a Paseo workspace, #6295, and deletes one it made, #6297; `docs/integrations/paseo.md` ("Spaces and workspaces")) |
+| Create a worktree from a workspace ([terminal.md](terminal.md), "23. New worktree…") | Yes (herdr 0.9 creates it; older versions fall back to git) | Yes (Persona falls back to git and opens a Herdr App space) | Yes (Orca creates it under the original workspace and owns the checkout directory; on the web and Android, which also rename and delete one after a preview, #17054; a repository Orca holds as a folder project gets a Git worktree Persona makes and Orca takes in, #13363) | No | No (git fallback) | Yes on the web (Paseo creates it in its own worktrees folder as a Paseo workspace, #6295, and deletes one it made, #6297; `docs/integrations/paseo.md` ("Spaces and workspaces")) |
 | Rename spaces / tabs | Yes | Yes (written into Herdr App's layout) | Yes (`worktree.set` display name; `terminal.rename` for tabs, the assistant's guarded tab rename and the bulk rename included, #17043; on the web also a native chat's space, #17053) | Yes | Yes (`session.set_label` / `session.set_window_label`) | Spaces (Paseo's projects) and workspace titles on the web, #6297; no tabs (backend supports session names; app button currently only for terminal sessions) |
+| Native workspace pins first in the Agents workspace tree | No | No | Yes (Orca's own Pin, `isPinned` on a local worktree, in Orca's order; read only, #19323; [orca.md](orca.md), "Mapping") | No | No | Yes (Paseo's Pin, newest first, #9300; `docs/integrations/paseo.md` ("Pinned workspaces")) |
 | Split a pane, close a whole tab ([terminal.md](terminal.md), "21. Node menus") | Yes | No | Yes (`terminal.split`, `terminal.closeTab`; an Orca without them is refused and its `abilities` say so, #17043) | No | Yes | No (no terminal) |
-| Live terminal, phone takeover | Yes | No | No | No | No | No (no terminal) |
-| Colored screen reads, draft detection | Yes | No (plain text, dialogs only) | No colors; drafts seen (Orca 1.4.277 hands back the input box's text, which a plain read puts back in its row), and Claude's grey suggestion reads as text too (#17042) | Yes | Yes (`rex capture --format=vt`) | No (no terminal) |
-| Change permission mode / thinking effort | Yes | Supported, untested | Yes (fake-runtime tests; checked on an isolated Orca 1.4.277 with Claude Code 2.1.331): the mode by shift+tab; effort and speed only while the input box shows no text, so also not while Claude's grey suggestion shows (#17042) | Supported, untested | Supported, untested | Yes (end-to-end tested) |
+| Live terminal, phone takeover | Yes | No | No live terminal; taking control fits the terminal to the phone's size, read by screen and given back when control ends (Android; Orca's `terminal.resizeForClient`, #19324, [terminal.md](terminal.md) "32. Orca terminals at the phone's size") | No | No | No (no terminal) |
+| Colored screen reads, draft detection | Yes | No (plain text, dialogs only) | No colors; drafts seen (Orca 1.4.277 hands back the input box's text, which a plain read puts back in its row); before a message or one of Persona's own slash commands, Claude's grey suggestion is told from a draft by typing one character into the box and erasing it, so a draft refuses a message with `input_draft` as on herdr and Clear and Send (`clear_draft`) clears a one-row draft ([orca.md](orca.md), "The box probe (#17042)" and "Clearing a draft (#19340)") | Yes | Yes (`rex capture --format=vt`) | No (no terminal) |
+| Change permission mode / thinking effort | Yes | Supported, untested | Yes (fake-runtime tests; checked on isolated Orca 1.4.277 and 1.4.284 with Claude Code 2.1.331): the mode by shift+tab; effort, speed and the model while the input box is empty or shows only Claude's grey suggestion (the box probe, #17042); a draft refuses them | Supported, untested | Supported, untested | Yes (end-to-end tested) |
 
 Windows: herdr has native Windows support since 0.9.5; except live terminal, capabilities match above. Orca works too. See [windows.md](../operations/windows.md), "herdr."
+
+**Sessions another one started** fold into that session's chat as side sessions (`parent_agent_id`, [protocol.md](../protocol/protocol.md) "Session hierarchy"), with nothing to set up, where the engine says which pane started which: in Herdr App a terminal another terminal started (#11221), in Orca a worker its orchestration dispatched, under the coordinator Orca names for it (#4575, [orca.md](orca.md) "Mapping"). A worker keeps its own state, unread and sends and is reached from the coordinator's Side sessions; while its coordinator is not listed it is a row of its own.
 
 **Fresh TRAE CLI conversations in Herdr and Herdr App** use the terminal's own lifecycle state. A plain start can be matched by its exact conversation title and a same-thread log from its own foreground client. The [TRAE CLI integration](codex.md#trae-cli) describes the process-start and ambiguity checks.
 

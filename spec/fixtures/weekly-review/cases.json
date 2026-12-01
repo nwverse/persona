@@ -36,7 +36,17 @@
                 {"label": "Done", "value": 12, "unit": "todos"},
                 {"label": "New", "value": 8, "unit": "todos"},
                 {"label": "Messages to Persona", "value": 64, "unit": "messages"}
-              ]
+              ],
+              "script": "Here is your week: twelve to-dos done and eight new."
+            },
+            {
+              "kind": "highlights",
+              "title": "What mattered",
+              "items": [
+                {"text": "The sign-in redesign shipped", "detail": "Tests pass; it goes out on Monday"},
+                {"text": "The billing proposal has its outline"}
+              ],
+              "script": "Two things stood out. The sign-in redesign shipped, and the billing proposal has its outline."
             },
             {
               "kind": "done",
@@ -74,19 +84,39 @@
               ]
             },
             {
+              "kind": "next",
+              "title": "First up next week",
+              "items": [
+                {"text": "Send the billing proposal", "detail": "Due next week, decided in the weekly sync"}
+              ]
+            },
+            {
               "kind": "sources",
               "title": "What this review read",
               "lead": "Nov 28, 00:00 to Dec 4, 17:00.",
               "items": [
                 {"text": "To-dos", "detail": "20 to-dos"},
-                {"text": "When you wrote to Persona", "detail": "Times only, no text"}
+                {"text": "When you wrote to Persona", "detail": "Times only, no text"},
+                {"text": "What you wrote to Persona", "detail": "64 messages"},
+                {"text": "What the Agents concluded", "detail": "31 turns"},
+                {"text": "Chats and mail", "detail": "Switched off in the review's settings"},
+                {"text": "Projects and meetings", "detail": "Read, but the summary could not be written. Check that a model is set up."}
               ]
             }
           ],
           "sources": [
             {"source": "todos", "used": true, "count": 20},
-            {"source": "assistant", "used": false, "note": "Switched off in the review's settings"}
-          ]
+            {"source": "assistant", "used": false, "note": "Switched off in the review's settings"},
+            {"source": "conversations", "used": true, "count": 64},
+            {"source": "agents", "used": true, "count": 31},
+            {"source": "chats", "used": false, "note": "Switched off in the review's settings"},
+            {"source": "knowledge", "used": true, "count": 5, "note": "Read, but the summary could not be written. Check that a model is set up."}
+          ],
+          "meeting": {
+            "state": "offered",
+            "slots": ["2026-12-05T10:00:00+08:00", "2026-12-06T10:00:00+08:00", "2026-12-07T14:00:00+08:00"],
+            "minutes": 30
+          }
         }
       }
     },
@@ -126,8 +156,33 @@
       "name": "settings: the defaults",
       "expected": {
         "definition": "WeeklyReviewSettings",
-        "value": {"enabled": false, "weekday": 5, "time": "17:00", "sources": {"todos": true, "assistant": true}}
+        "value": {"enabled": false, "weekday": 5, "time": "17:00", "sources": {"todos": true, "assistant": true, "conversations": true, "agents": true, "chats": true, "knowledge": true}}
       }
+    },
+    {
+      "name": "the meeting booked: its time as its to-do says",
+      "expected": {
+        "definition": "WeeklyReview",
+        "value": {
+          "id": "2026-W49",
+          "state": "ready",
+          "from": "2026-11-28T00:00:00+08:00",
+          "to": "2026-12-04T17:00:00+08:00",
+          "version": 2,
+          "title": "Week 49 review",
+          "updated_at": "2026-12-04T17:00:02+08:00",
+          "pages": [{"kind": "summary", "title": "The week in numbers", "lead": "12 done, 8 new."}],
+          "meeting": {"state": "booked", "at": "2026-12-07T15:30:00+08:00", "todo_id": "todo_0a1b2c3d4e5f6a7b", "minutes": 30}
+        }
+      }
+    },
+    {
+      "name": "the owner picks one of the offered times",
+      "expected": {"definition": "WeeklyReviewMeetingPick", "value": {"choice": "slot", "at": "2026-12-05T10:00:00+08:00"}}
+    },
+    {
+      "name": "the owner wants the document only",
+      "expected": {"definition": "WeeklyReviewMeetingPick", "value": {"choice": "document"}}
     }
   ]
 }

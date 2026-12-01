@@ -1,6 +1,102 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@ · %lld / %lld": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@ – %@": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@: %lld messages, most at %@": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@: %2$lld messages, most at %3$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@：メッセージ %2$lld 件、最多は %3$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@：%2$lld 条消息，最多在 %3$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@: no messages": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: no messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：メッセージなし"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：没有消息"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld files have uncommitted changes. They stay in the folder.": {
       "extractionState": "manual",
       "localizations": {
@@ -24,6 +120,66 @@
         }
       }
     },
+    "%lld to-dos [Weekly Review]": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-do"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-dos"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ToDo %lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件待办"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "A source that is off is left out, and the review says so on its last page. What Persona reads is condensed each day into a few points by your model, and the review keeps only those points. Health data is never read.": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A source that is off is left out, and the review says so on its last page. What Persona reads is condensed each day into a few points by your model, and the review keeps only those points. Health data is never read."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフにしたソースは読まれず、レビューの最後のページにそう書かれます。読んだ内容は毎日あなたのモデルが要点にまとめ、レビューにはその要点だけが残ります。健康データは読みません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关掉的来源不会被读，回顾最后一页会写明。读到的内容每天由你的模型整理成几条要点，回顾只保留这些要点。健康数据从不读。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Also show chat app sessions (BotMux)": {
       "extractionState": "manual",
       "localizations": {
@@ -46,6 +202,30 @@
           }
         }
       }
+    },
+    "And %lld more": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "And %lld more"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか %lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %lld 项"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "archivedAgents.empty": {
       "extractionState": "manual",
@@ -230,6 +410,54 @@
           }
         }
       }
+    },
+    "Change Time": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間を変える"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改时间"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Chats and Mail": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chats and Mail"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットとメール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聊天和邮件"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Close “%@”?": {
       "extractionState": "manual",
@@ -622,6 +850,30 @@
         }
       }
     },
+    "Day [Weekly Review]": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Day"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "曜日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "星期"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Decoded [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -714,6 +966,54 @@
         }
       }
     },
+    "Every Week": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "毎週"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Failed [Weekly Review]": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未作成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未生成"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Final reply sent to Lark [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -736,6 +1036,30 @@
           }
         }
       }
+    },
+    "Go through it with Persona? Pick a time:": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go through it with Persona? Pick a time:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona と一緒に振り返りますか？時間を選んでください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要不要和 Persona 一起过一遍？挑个时间："
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "In a topic [BotMux]": {
       "extractionState": "manual",
@@ -806,6 +1130,78 @@
         }
       }
     },
+    "Just the Document": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just the Document"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料だけ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只要文档"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Just the document this week. Changed your mind? Pick a time:": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just the document this week. Changed your mind? Pick a time:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週は資料だけにしました。気が変わったら時間を選んでください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周只看文档。改主意了？挑个时间："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Keep the Time": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep the Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このままにする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不改了"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Loading original transcript [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -829,6 +1225,30 @@
         }
       }
     },
+    "Meeting %@, on your to-do calendar.": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting %@, on your to-do calendar."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミーティングは %@。ToDo カレンダーに入れました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会议定在 %@，已放进你的待办日历。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Message truncated [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -851,6 +1271,126 @@
           }
         }
       }
+    },
+    "Next Page": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next Page"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次のページ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一页"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No free time in the next few days.": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No free time in the next few days."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この数日は空いている時間がありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接下来几天没有空闲时间。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No meeting this week. Changed your mind? Pick a time:": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No meeting this week. Changed your mind? Pick a time:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週はミーティングなし。気が変わったら時間を選んでください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周不开会。改主意了？挑个时间："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No reviews yet.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No reviews yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだレビューはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有回顾。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Off by default. You can always review your week now, below.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off by default. You can always review your week now, below."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "初期設定はオフです。下の「今週を振り返る」でいつでも作成できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。随时可以在下面「回顾这一周」。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Open Orca on that computer to reconnect.": {
       "extractionState": "manual",
@@ -920,6 +1460,198 @@
           }
         }
       }
+    },
+    "Persona is looking back over your last seven days. This page updates by itself.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona is looking back over your last seven days. This page updates by itself."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が直近 7 日間を振り返っています。このページは自動で更新されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 正在回看你最近七天。这一页会自己更新。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Persona looks back over your last seven days: what got done, what hasn’t moved, where the work went and when you were busy.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona looks back over your last seven days: what got done, what hasn’t moved, where the work went and when you were busy."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が直近 7 日間を振り返ります：できたこと、止まっていること、力を注いだところ、忙しかった時間帯。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 回看你最近七天：做成了什么、卡在哪、精力花在哪、什么时候在忙。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Prepare a Review Every Week": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prepare a Review Every Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "毎週レビューを作成する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周自动生成回顾"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Preparing": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "整理中"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Preparing your review…": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing your review…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューを準備しています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在整理你的回顾…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Previous Page": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous Page"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前のページ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一页"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Project timelines and meeting minutes in your knowledge base": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Project timelines and meeting minutes in your knowledge base"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナレッジベースのプロジェクトの動きと議事録"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "知识库里的项目动态和会议纪要"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Projects and Meetings": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Projects and Meetings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトと会議"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目和会议"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Quoted message [BotMux]": {
       "extractionState": "manual",
@@ -1013,6 +1745,30 @@
         }
       }
     },
+    "Review My Week": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review My Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週を振り返る"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾这一周"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Review what Persona remembers here or correct it in a chat.": {
       "extractionState": "manual",
       "localizations": {
@@ -1035,6 +1791,30 @@
           }
         }
       }
+    },
+    "Reviews": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reviews"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Sent to Lark [BotMux]": {
       "extractionState": "manual",
@@ -1059,6 +1839,30 @@
         }
       }
     },
+    "settings.search.weekly_review": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "weekly review, retrospective, look back, week summary"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週次レビュー 振り返り 1週間のまとめ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周回顾 周回顾 复盘 回顾一周"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Shows the name of the tab the agent runs in. Syncs across your devices.": {
       "extractionState": "manual",
       "localizations": {
@@ -1081,6 +1885,30 @@
           }
         }
       }
+    },
+    "Skip This Week": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip This Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週はスキップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周跳过"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Space closed. %@": {
       "extractionState": "manual",
@@ -1243,6 +2071,30 @@
         }
       }
     },
+    "The one line each Agent turn ends with": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The one line each Agent turn ends with"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent の各ターンの最後の一行"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每个 Agent 每轮结束时的那一句总结"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "The voice connection dropped. Your message wasn't sent.": {
       "extractionState": "manual",
       "localizations": {
@@ -1288,6 +2140,78 @@
           }
         }
       }
+    },
+    "This review couldn’t be prepared.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This review couldn’t be prepared."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このレビューを作成できませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这份回顾没能生成。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Times only, never what you wrote": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Times only, never what you wrote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時刻のみ。内容は読みません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只看时间，从不读内容"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Titles, projects, and when each was made, changed and finished": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Titles, projects, and when each was made, changed and finished"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タイトル、プロジェクト、作成・変更・完了の日時"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标题、所属项目，以及新建、改动和完成的时间"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Triggered message [BotMux]": {
       "extractionState": "manual",
@@ -28533,51 +29457,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已经屏蔽了"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Already connected to %@. To switch hubs, disconnect in Settings › Hub › Devices & Pairing first.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Already connected to %1$@. To switch hubs, disconnect in Settings › Hub › Devices & Pairing first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すでに%1$@に接続しています。ハブを切り替えるには、先に「設定 › Hub › デバイスとペアリング」で接続を解除してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已经连着 %1$@：要换 hub，先在 设置 › Hub › 设备与配对 里断开"
-          }
-        }
-      }
-    },
-    "Already connected to %@. To switch hubs, disconnect in Settings › Server first.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Already connected to %1$@. To switch hubs, disconnect in Settings › Server first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すでに%1$@に接続しています。ハブを切り替えるには、先に「設定 › サーバー」で接続を解除してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已经连着 %1$@：要换 hub，先在 设置 › 服务器 里断开"
           }
         }
       },
@@ -57637,29 +58516,6 @@
       },
       "extractionState": "manual"
     },
-    "Copy the pairing link (given when the hub was set up, or from Settings › Devices › Connect a new device on a connected device), then click Paste pairing link.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy the pairing link (given when the hub was set up, or from Settings › Devices › Connect a new device on a connected device), then click Paste pairing link."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ペアリングリンク（hub のセットアップ時、または接続済みのデバイスの「設定 › デバイス › 新しいデバイスを接続」で表示）をコピーして、「ペアリングリンクを貼り付け」をクリックしてください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "拷贝配对链接（hub 装好时给出，或者已经连上的设备里 设置 › 设备 › 连接新设备），再点「粘贴配对链接」。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Copy the pairing link printed by `personad hub pair` (persona://pair?…), then click “Paste Pairing Link”.": {
       "localizations": {
         "en": {
@@ -63548,28 +64404,28 @@
       },
       "extractionState": "manual"
     },
-    "Couldn't sign out of %@. Revoke this device in Settings › Devices on another device.": {
+    "Couldn't sign out of %@. Revoke this device in Devices settings on another device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't sign out of %1$@. Revoke this device in Settings › Devices on another device."
+            "value": "Couldn't sign out of %1$@. Revoke this device in Devices settings on another device (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$@ のサインアウトに失敗しました。別のデバイスの「設定 › デバイス」で取り消してください。"
+            "value": "%1$@ のサインアウトに失敗しました。別のデバイスのデバイス設定で本機を取り消してください（Apple デバイスでは「設定 › 詳細設定 › デバイスとペアリング › デバイス」、Web では「設定 › 詳細 › デバイス」、Android では「設定 › デバイス」）。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没能退出 %1$@。请在另一台设备的「设置 › 设备」里撤销本机。"
+            "value": "没能退出 %1$@。请在另一台设备的设备设置里撤销本机（Apple 设备在「设置 › 高级 › 设备与配对 › 设备」，网页端在「设置 › 高级 › 设备」，Android 在「设置 › 设备」）。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Couldn't start %@: %@": {
       "localizations": {
@@ -86456,28 +87312,28 @@
       },
       "extractionState": "manual"
     },
-    "Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.": {
+    "Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device."
+            "value": "Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub のセットアップ画面、または接続済みのデバイスの「設定 › デバイス › 新しいデバイスを接続」で、新しいコードを出してください。"
+            "value": "hub のセットアップ画面、または接続済みデバイスの設定で「デバイス › 新しいデバイスを接続」（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）から新しいコードを出してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 hub 装好时的屏幕上，或者已经连上的设备里打开 设置 › 设备 › 连接新设备，再出一个码。"
+            "value": "在 hub 装好时的屏幕上，或在已连接设备的设置里打开「设备 › 连接新设备」（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」）再生成一个码。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Get started": {
       "localizations": {
@@ -167256,28 +168112,28 @@
       },
       "extractionState": "manual"
     },
-    "Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.": {
+    "Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device."
+            "value": "Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub のセットアップ時に表示された QR コード、または接続済みのデバイスの「設定 › デバイス › 新しいデバイスを接続」のコードを読み取ってください。"
+            "value": "hub のセットアップ時に表示された QR コード、または接続済みデバイスの設定の「デバイス › 新しいデバイスを接続」（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）のコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "扫 hub 装好时屏幕上的二维码，或者已经连上的设备里 设置 › 设备 › 连接新设备 出的码。"
+            "value": "扫 hub 装好时屏幕上的二维码，或已连接设备设置里「设备 › 连接新设备」出的码（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」）。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Scan the code on the browser's sign-in page.": {
       "localizations": {
@@ -173746,51 +174602,28 @@
       },
       "extractionState": "manual"
     },
-    "Setting up the hub gives you a pairing link; or, on a device that's already connected, open Settings › Devices › Connect a new device and copy the link there": {
+    "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setting up the hub gives you a pairing link; or, on a device that's already connected, open Settings › Devices › Connect a new device and copy the link there"
+            "value": "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub をセットアップするとペアリングリンクが表示されます。接続済みのデバイスで「設定 › デバイス › 新しいデバイスを接続」を開いて、そのリンクをコピーすることもできます"
+            "value": "hub をセットアップすると画面に QR コードが出ます。接続済みのデバイスで設定からデバイスを開き（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）、「新しいデバイスを接続」を選ぶこともできます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "装好 hub 时会给出配对链接；也可以在已经连上的设备里打开 设置 › 设备 › 连接新设备，拷贝那里的链接"
+            "value": "装好 hub 时屏幕上会出二维码；也可以在已连接的设备上打开设置中的设备页（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」），选择「连接新设备」。"
           }
         }
-      },
-      "extractionState": "manual"
-    },
-    "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "hub をセットアップすると画面に QR コードが出ます。接続済みのデバイスで「設定 › デバイス › 新しいデバイスを接続」を開くこともできます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "装好 hub 时屏幕上会出二维码；也可以在已经连上的设备里打开 设置 › 设备 › 连接新设备"
-          }
-        }
-      },
-      "extractionState": "manual"
+      }
     },
     "Setting up the phone screen on %@…": {
       "extractionState": "manual",
@@ -196979,51 +197812,28 @@
         }
       }
     },
-    "The hub no longer accepts this Mac's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Paste the pairing link again to fix it.": {
+    "The hub no longer accepts this device's credentials. They may have been revoked in Devices settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web), or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The hub no longer accepts this Mac's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Paste the pairing link again to fix it."
+            "value": "The hub no longer accepts this device's credentials. They may have been revoked in Devices settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web), or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ハブはこのMacの認証情報を受け付けなくなりました。「設定 › デバイス」で取り消されたか、前回のペアリングが完了していない可能性があります。ペアリングリンクをもう一度貼り付けると復旧します。"
+            "value": "ハブはこのデバイスの認証情報を受け付けなくなりました。デバイス設定（Apple デバイスでは「設定 › 詳細設定 › デバイスとペアリング › デバイス」、Web では「設定 › 詳細 › デバイス」、Android では「設定 › デバイス」）で取り消されたか、前回のペアリングが完了していない可能性があります。ハブのマシンで新しいペアリングコードを生成し、もう一度スキャンすると復旧します。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub 不再认这台 Mac 的凭据：它可能在「设置 › 设备」里被撤销了，或者上次配对没有完成。重新粘贴配对链接就能恢复。"
+            "value": "hub 不再认这台设备的凭据：它可能在设备设置里被撤销了（Apple 设备在「设置 › 高级 › 设备与配对 › 设备」，网页端在「设置 › 高级 › 设备」，Android 在「设置 › 设备」），或者上次配对没有完成。在 hub 所在的机器上生成新的配对码，重新扫码就能恢复。"
           }
         }
-      },
-      "extractionState": "manual"
-    },
-    "The hub no longer accepts this device's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The hub no longer accepts this device's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ハブはこのデバイスの認証情報を受け付けなくなりました。「設定 › デバイス」で取り消されたか、前回のペアリングが完了していない可能性があります。ハブのマシンで新しいペアリングコードを生成し、もう一度スキャンすると復旧します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "hub 不再认这台设备的凭据：它可能在「设置 › 设备」里被撤销了，或者上次配对没有完成。在 hub 所在的机器上生成新的配对码，重新扫码就能恢复。"
-          }
-        }
-      },
-      "extractionState": "manual"
+      }
     },
     "The hub no longer accepts this device; pair again and retry": {
       "localizations": {
@@ -213045,28 +213855,28 @@
       },
       "extractionState": "manual"
     },
-    "To sign in a browser, scan its code in Settings › Devices › Scan Browser Sign-in Code.": {
+    "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "To sign in a browser, scan its code in Settings › Devices › Scan Browser Sign-in Code."
+            "value": "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ブラウザでログインするには、設定 › デバイス › ブラウザのログインコードを読み取る でコードを読み取ってください。"
+            "value": "ブラウザでログインするには、「設定 › 詳細設定 › デバイスとペアリング › デバイス › ブラウザのログインコードを読み取る」でコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "要让浏览器登录，请在 设置 › 设备 › 扫描网页登录码 里扫它的码。"
+            "value": "要让浏览器登录，请在「设置 › 高级 › 设备与配对 › 设备 › 扫描网页登录码」里扫它的码。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "To talk to Persona in this meeting, tap Talk on the meeting’s page while it records.": {
       "extractionState": "manual",
@@ -229397,6 +230207,30 @@
       },
       "extractionState": "manual"
     },
+    "Weekly Review": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekly Review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週次レビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周回顾"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Weight [Health Home]": {
       "extractionState": "manual",
       "localizations": {
@@ -229625,6 +230459,54 @@
           }
         }
       }
+    },
+    "What the Agents Concluded": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What the Agents Concluded"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent の結論"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 的结论"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "What the Review Reads": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What the Review Reads"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューが読むもの"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾读哪些内容"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "What This Computer Can Do": {
       "localizations": {
@@ -230517,6 +231399,54 @@
         }
       }
     },
+    "What You Wrote to Persona": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What You Wrote to Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona に書いたこと"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你对 Persona 说的话"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "What your knowledge base keeps of them": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What your knowledge base keeps of them"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナレッジベースに保存されたもの"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "知识库里存下的聊天和邮件"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "What's noted in health chats is read only by health chats; Persona's other chats can't see it. Fix anything wrong right here, or tell it in a health chat.": {
       "localizations": {
         "en": {
@@ -230673,6 +231603,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "Persona 和飞书里驱动的 Agent 要你回答、批准时，在飞书里发卡片，点一下就行"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "When You Wrote to Persona": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When You Wrote to Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona にメッセージを送った時刻"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你给 Persona 发消息的时间"
           }
         }
       },
@@ -235161,28 +236115,28 @@
         }
       }
     },
-    "You can revoke it any time in Settings › Devices": {
+    "You can revoke it any time in Settings › Advanced › Devices & Pairing › Devices": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You can revoke it any time in Settings › Devices"
+            "value": "You can revoke it any time in Settings › Advanced › Devices & Pairing › Devices"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "設定 › デバイス でいつでも取り消せます"
+            "value": "「設定 › 詳細設定 › デバイスとペアリング › デバイス」でいつでも取り消せます"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可随时在「设置 › 设备」撤销"
+            "value": "可随时在「设置 › 高级 › 设备与配对 › 设备」撤销"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "You can say: %@.": {
       "localizations": {
@@ -236118,6 +237072,30 @@
           }
         }
       }
+    },
+    "Your messages in Persona's conversations, except health ones": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your messages in Persona's conversations, except health ones"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona の会話で送ったメッセージ（健康に関するものを除く）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在 Persona 对话里发的消息，健康相关的除外"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Your Picture": {
       "extractionState": "manual",
@@ -245308,28 +246286,28 @@
       },
       "extractionState": "manual"
     },
-    "“%@” is now in Settings › Devices.": {
+    "“%@” is now in Settings › Advanced › Devices & Pairing › Devices.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "“%@” is now in Settings › Devices."
+            "value": "“%@” is now in Settings › Advanced › Devices & Pairing › Devices."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「%@」が 設定 › デバイス に追加されました。"
+            "value": "「%@」が「設定 › 詳細設定 › デバイスとペアリング › デバイス」に追加されました。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "「%@」已加入「设置 › 设备」。"
+            "value": "「%@」已加入「设置 › 高级 › 设备与配对 › 设备」。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "“%@” is over %lld MB and wasn't uploaded": {
       "localizations": {
@@ -252343,6 +253321,305 @@
           "stringUnit": {
             "state": "translated",
             "value": "config.toml に保存されたモデル「%1$@」は無効な形式のため Codex で送信できません。代わりに「%2$@」を使うかデフォルトに戻してください。"
+          }
+        }
+      }
+    },
+    "Double-tap to dictate, or switch back to the keyboard.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Double-tap to dictate, or switch back to the keyboard."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轻点两下开始听写，或切换回键盘输入。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダブルタップして音声入力を開始するか、キーボードに戻ります。"
+          }
+        }
+      }
+    },
+    "Hold to Add Note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to Add Note"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 补充说明"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しして補足を追加"
+          }
+        }
+      }
+    },
+    "Hold to speak": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to speak"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按住说话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しして話してください"
+          }
+        }
+      }
+    },
+    "Hold to Transcribe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to Transcribe"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 转文字"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しして文字入力"
+          }
+        }
+      }
+    },
+    "Release to Cancel": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release to Cancel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "松开 取消"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "離してキャンセル"
+          }
+        }
+      }
+    },
+    "Release to Edit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release to Edit"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "松开 回填编辑"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "離して編集"
+          }
+        }
+      }
+    },
+    "Release to Queue": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release to Queue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "松开 排队发送"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "離してキューに追加"
+          }
+        }
+      }
+    },
+    "Release to Send": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release to Send"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "松开 发送"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "離して送信"
+          }
+        }
+      }
+    },
+    "Slide right to edit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slide right to edit"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "右上滑编辑"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "右上にスライドで編集"
+          }
+        }
+      }
+    },
+    "Slide up to cancel": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slide up to cancel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上滑取消"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上にスライドでキャンセル"
+          }
+        }
+      }
+    },
+    "Speak now…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speak now…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请说话，正在实时转文字…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "話してください…"
+          }
+        }
+      }
+    },
+    "Switch to Hold to Talk": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Hold to Talk"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换为按住转文字"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押し音声入力に切り替え"
+          }
+        }
+      }
+    },
+    "Switch to Keyboard": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Keyboard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换为键盘输入"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーボード入力に切り替え"
           }
         }
       }

@@ -25,6 +25,10 @@ type service struct {
 	// mu serializes the changes to the records (a route's and the loop's), so the index never loses a line.
 	mu   sync.Mutex
 	wake chan struct{}
+	// digested is the last date the daily digest kept, digestRetryAt when it tries again after a failure; only the
+	// loop reads and writes them.
+	digested      string
+	digestRetryAt time.Time
 }
 
 func newService(port modapi.WeeklyReviewPort, logf func(format string, args ...any)) *service {
@@ -56,7 +60,7 @@ func (s *service) begin(ctx context.Context, end time.Time) (assistantwire.Weekl
 	r := assistantwire.WeeklyReview{
 		ID: id, State: assistantwire.WeeklyReviewStatePreparing, From: stamp(from, loc), To: stamp(to, loc),
 		Version: old.Version + 1, Title: i18n.T(s.lang(ctx), "weekly-review.title", i18n.Args{"week": week}),
-		UpdatedAt: stamp(s.now(), loc),
+		UpdatedAt: stamp(s.now(), loc), Meeting: old.Meeting, // a meeting booked stays booked
 	}
 	if err := s.records().put(ctx, r); err != nil {
 		return r, err
@@ -81,6 +85,7 @@ func (s *service) run(ctx context.Context) error {
 	for {
 		s.schedule(ctx)
 		s.prepareWaiting(ctx)
+		s.digestDaily(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -172,9 +177,12 @@ func (s *service) prepare(ctx context.Context, id assistantwire.WeeklyReviewID) 
 	if err := errors.Join(err1, err2); err != nil {
 		out.State, out.Problem = assistantwire.WeeklyReviewStateFailed, i18n.T(l, "weekly-review.problem_window")
 	} else {
-		in := s.gather(ctx, from, to)
+		in := s.gather(ctx, l, loc, from, to)
 		out.Pages, out.Sources = pagesOf(l, loc, from, to, in)
 		out.State = assistantwire.WeeklyReviewStateReady
+		if in.narrate() {
+			out.Pages = s.narrate(ctx, l, out.Pages, in.digests)
+		}
 		if in.nothingRead() {
 			out.State, out.Problem, out.Pages = assistantwire.WeeklyReviewStateFailed, i18n.T(l, "weekly-review.problem_unreadable"), nil
 		}
@@ -190,10 +198,18 @@ func (s *service) prepare(ctx context.Context, id assistantwire.WeeklyReviewID) 
 	}
 }
 
-// gather reads what the settings let the review read over [from, to).
-func (s *service) gather(ctx context.Context, from, to time.Time) facts {
+// gather reads what the settings let the review read over [from, to): the to-dos and message times as they are, the
+// rest through the days' digests (up to now, for a window that has not ended).
+func (s *service) gather(ctx context.Context, l i18n.Lang, loc *time.Location, from, to time.Time) facts {
 	set := settingsOf(s.port.Setting(ctx))
-	in := facts{todosOn: set.Sources.Todos, assistantOn: set.Sources.Assistant}
+	in := facts{todosOn: set.Sources.Todos, assistantOn: set.Sources.Assistant, content: contentOf(set.Sources)}
+	if in.content.any() {
+		until := to
+		if now := s.now(); now.Before(until) {
+			until = now
+		}
+		in.digests, in.digestErr = s.weekDigests(ctx, in.content, l, loc, from, until)
+	}
 	if in.todosOn {
 		in.todos, in.todosErr = s.port.Todos(ctx)
 		if in.todosErr != nil {
