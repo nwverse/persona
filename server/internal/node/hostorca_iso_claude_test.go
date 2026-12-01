@@ -33,34 +33,11 @@ import (
 )
 
 // claudeStandIn is a stand-in Anthropic Messages API: each turn is answered with one sentence, Claude Code's
-// prompt-suggestion request (its last message starts "[SUGGESTION MODE") with suggestion. turns counts the other
-// requests (the turns), texts keeps the text of each one's last message (what was submitted, after Claude Code's own
-// reminders).
+// prompt-suggestion request (its last message starts "[SUGGESTION MODE") with suggestion. turns counts the turns.
 type claudeStandIn struct {
 	*httptest.Server
 	mu    sync.Mutex
 	turns int
-	texts []string
-}
-
-// messageText is the text of a Messages API message's content: a string, or its text blocks joined by newlines.
-func messageText(content json.RawMessage) string {
-	var s string
-	if json.Unmarshal(content, &s) == nil {
-		return s
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal(content, &blocks)
-	var texts []string
-	for _, b := range blocks {
-		if b.Type == "text" {
-			texts = append(texts, b.Text)
-		}
-	}
-	return strings.Join(texts, "\n")
 }
 
 func newClaudeStandIn(t *testing.T, suggestion string) *claudeStandIn {
@@ -90,9 +67,6 @@ func newClaudeStandIn(t *testing.T, suggestion string) *claudeStandIn {
 		} else {
 			s.mu.Lock()
 			s.turns++
-			if n := len(body.Messages); n > 0 {
-				s.texts = append(s.texts, messageText(body.Messages[n-1].Content))
-			}
 			s.mu.Unlock()
 		}
 		usage := map[string]any{"input_tokens": 12, "output_tokens": 6, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
@@ -125,10 +99,35 @@ func (s *claudeStandIn) turnCount() int {
 	return s.turns
 }
 
-func (s *claudeStandIn) turnTexts() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.texts)
+// typedMessages are the messages typed into the Claude Code session in o's temporary HOME, as its transcript records
+// them (each user record whose content is plain text, Claude Code's own notes left out), in order.
+func (o *orcaIso) typedMessages(t *testing.T) []string {
+	t.Helper()
+	paths, _ := filepath.Glob(filepath.Join(o.home, ".claude", "projects", "*", "*.jsonl"))
+	var out []string
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, line := range bytes.Split(b, []byte("\n")) {
+			var rec struct {
+				Type    string `json:"type"`
+				IsMeta  bool   `json:"isMeta"`
+				Message struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+			}
+			var text string
+			if json.Unmarshal(line, &rec) != nil || rec.Type != "user" || rec.IsMeta || json.Unmarshal(rec.Message.Content, &text) != nil {
+				continue
+			}
+			if !strings.HasPrefix(strings.TrimSpace(text), "<") {
+				out = append(out, text)
+			}
+		}
+	}
+	return out
 }
 
 // isoClaude is a real Claude Code in a terminal of an isolated Orca runtime (startOrcaIso), answered by the stand-in.
@@ -299,6 +298,7 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 	sent := 0
 	send := func(msg string, opts sendOpts) (checked, total time.Duration) {
 		t.Helper()
+		before := api.turnCount()
 		checked, err := check(opts)
 		if err != nil {
 			t.Fatalf("send check before %q: %v", msg, err)
@@ -309,9 +309,8 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 		}
 		total = checked + time.Since(start)
 		sent++
-		waitWithin(t, 60*time.Second, "the turn for "+msg, func() bool {
-			return slices.ContainsFunc(api.turnTexts(), func(s string) bool { return strings.HasSuffix(strings.TrimSpace(s), msg) })
-		})
+		waitWithin(t, 60*time.Second, "the turn for "+msg, func() bool { return api.turnCount() > before })
+		waitWithin(t, 20*time.Second, msg+" in the transcript", func() bool { return slices.Contains(o.typedMessages(t), msg) })
 		return checked, total
 	}
 	refused := func(opts sendOpts, draft string, clearable bool) time.Duration {
@@ -416,25 +415,10 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 		}
 		erase(strings.ReplaceAll(shown, "\n", ""))
 	}
-	// The model got each message once, alone: no draft in front of it, no probe's or clear's key.
-	for _, msg := range []string{"say hello", "again", "check the logs", "summarize the change"} {
-		got := 0
-		for _, s := range api.turnTexts() {
-			if strings.HasSuffix(strings.TrimSpace(s), msg) {
-				got++
-			}
-		}
-		if got != 1 {
-			t.Errorf("the model got %q %d times", msg, got)
-		}
-	}
-	for _, s := range api.turnTexts() {
-		if strings.Contains(s, draft) || strings.Contains(s, "line one") || strings.Contains(s, "www") {
-			t.Errorf("a draft reached the model: %q", s[max(0, len(s)-200):])
-		}
-	}
-	if sent != 4 {
-		t.Fatalf("%d messages sent", sent)
+	// Claude got each message once and alone, as the transcript records them: no draft in front of one, no probe's or
+	// clear's key in one, nothing else submitted.
+	if got, want := o.typedMessages(t), []string{"say hello", "again", "check the logs", "summarize the change"}; !slices.Equal(got, want) || sent != len(want) {
+		t.Fatalf("Claude got %q, want %q", got, want)
 	}
 	t.Logf("latency: send check, box empty (tip): median %v of %v", median(tip), tip)
 	t.Logf("latency: send check, Claude's suggestion (probed): median %v of %v", median(sug), sug)
