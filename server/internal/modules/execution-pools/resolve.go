@@ -1,10 +1,9 @@
-package assistant
+package executionpools
 
 import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,10 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Cross-machine execution pool resolver (docs/assistant/execution-pools.md):
-// given a pool id (or alias), optional sticky machine, optional allowed machine filter, and optional spec override,
-// picks the best runnable (machine, candidate) pair using execDecl combination checks, online readiness, sticky
-// affinity, quota headroom, and concurrency saturation accounting.
+// Cross-machine execution pool resolver, concurrency reservations, task routing and admission cap
+// (docs/assistant/execution-pools.md): given a pool id (or alias), optional sticky machine, optional allowed machine
+// filter, and optional spec override, picks the best runnable (machine, candidate) pair using the core's execution
+// matrix, online readiness, sticky affinity, quota headroom, and concurrency saturation accounting.
 
 const (
 	poolReasonAPI            = "api"
@@ -28,13 +27,244 @@ const (
 	poolReasonNoReadyMachine = "no_ready_machine"
 )
 
+// defaultPoolReservationTTL bounds how long an HTTP session start may hold an unlinked pool slot before the module
+// automatically reclaims it (for example if the hub crashes before calling execution.pool_release).
+const defaultPoolReservationTTL = 4 * time.Minute
+
+type poolReservation struct {
+	groupName string
+	expiresAt time.Time
+	release   func()
+	timer     *time.Timer
+}
+
+func poolAdmissionGroupName(id proto.ExecutionPoolID) string {
+	return "pool:" + id.String()
+}
+
+func (s *Service) sweepExpiredReservations(now time.Time) {
+	var expired []*poolReservation
+	s.resMu.Lock()
+	for id, r := range s.reservations {
+		if !now.Before(r.expiresAt) {
+			delete(s.reservations, id)
+			expired = append(expired, r)
+		}
+	}
+	s.resMu.Unlock()
+	for _, r := range expired {
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+		if r.release != nil {
+			r.release()
+		}
+	}
+}
+
+func (s *Service) expireReservation(id assistantwire.ExecutionPoolReservationID) {
+	s.resMu.Lock()
+	r, ok := s.reservations[id]
+	if ok {
+		delete(s.reservations, id)
+	}
+	s.resMu.Unlock()
+	if ok && r.release != nil {
+		r.release()
+	}
+}
+
+func (s *Service) poolGroupClaims(groupName string) int {
+	s.sweepExpiredReservations(time.Now())
+	return s.h.GroupClaims(groupName)
+}
+
+// reservePoolGroupSlot atomically checks workingActive plus in-flight claims for poolID against maxConcurrent and,
+// when capacity remains, increments the core's launcher-group claim counter and records a TTL-bounded reservation.
+func (s *Service) reservePoolGroupSlot(poolID proto.ExecutionPoolID, workingActive, maxConcurrent int) (assistantwire.ExecutionPoolReservationID, int, bool) {
+	group := poolAdmissionGroupName(poolID)
+	now := time.Now()
+	s.sweepExpiredReservations(now)
+	release, inFlight, ok := s.h.TryClaimGroup(group, workingActive, maxConcurrent)
+	if !ok {
+		return "", inFlight, false
+	}
+	id := assistantwire.ExecutionPoolReservationID("res-" + randomHex(12))
+	s.resMu.Lock()
+	ttl := s.reservationTTL
+	if ttl <= 0 {
+		ttl = defaultPoolReservationTTL
+	}
+	if s.reservations == nil {
+		s.reservations = map[assistantwire.ExecutionPoolReservationID]*poolReservation{}
+	}
+	r := &poolReservation{
+		groupName: group,
+		expiresAt: now.Add(ttl),
+		release:   release,
+	}
+	r.timer = time.AfterFunc(ttl, func() { s.expireReservation(id) })
+	s.reservations[id] = r
+	s.resMu.Unlock()
+	return id, inFlight, true
+}
+
+// releaseExecutionPoolSlot releases an HTTP pool slot reservation by id; repeating it or calling after TTL expiry is a no-op.
+func (s *Service) releaseExecutionPoolSlot(id assistantwire.ExecutionPoolReservationID) bool {
+	if id == "" {
+		return false
+	}
+	s.sweepExpiredReservations(time.Now())
+	s.resMu.Lock()
+	r, ok := s.reservations[id]
+	if ok {
+		delete(s.reservations, id)
+	}
+	s.resMu.Unlock()
+	if !ok {
+		return false
+	}
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	if r.release != nil {
+		r.release()
+	}
+	return true
+}
+
+// AdmissionLimit returns the synthetic admission launcher group (name, launchers, cap) for poolID when it is a capped
+// node pool, or ok=false when no pool cap applies.
+func (s *Service) AdmissionLimit(ctx context.Context, poolID, launcher string) (string, []string, int, bool) {
+	s.sweepExpiredReservations(time.Now())
+	if strings.TrimSpace(poolID) == "" {
+		return "", nil, 0, false
+	}
+	ep, ok := s.lookupEffectivePool(ctx, poolID)
+	if !ok || ep.config.Kind != proto.ExecutionPoolNode || ep.config.MaxConcurrentTasks <= 0 {
+		return "", nil, 0, false
+	}
+	var launchers []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.Contains(name, " ") && !slices.Contains(launchers, name) {
+			launchers = append(launchers, name)
+		}
+	}
+	for _, c := range poolCandidates(ep.config) {
+		add(c.Launcher)
+		if c.Launcher == "" {
+			add(c.Spec.Runtime)
+		}
+	}
+	add(launcher)
+	if len(launchers) == 0 {
+		return "", nil, 0, false
+	}
+	return poolAdmissionGroupName(ep.config.ID), launchers, ep.config.MaxConcurrentTasks, true
+}
+
+// HandleBus serves execution.pool_resolve, execution.pool_reserve and execution.pool_release.
+func (s *Service) HandleBus(ctx context.Context, method string, decode func(any) error) (any, error) {
+	switch method {
+	case assistantwire.MethodExecutionPoolResolve:
+		var p assistantwire.ExecutionPoolResolveParams
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		lang := s.h.AppLang(ctx, p.Lang)
+		res, err := s.resolveExecutionPool(ctx, p.Request, lang)
+		if err != nil {
+			return nil, badRequest(err, lang)
+		}
+		return res, nil
+	case assistantwire.MethodExecutionPoolReserve:
+		var p assistantwire.ExecutionPoolResolveParams
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		lang := s.h.AppLang(ctx, p.Lang)
+		res, reservationID, err := s.reserveExecutionPool(ctx, p.Request, lang)
+		if err != nil {
+			return nil, badRequest(err, lang)
+		}
+		return assistantwire.ExecutionPoolReserveResult{Result: res, ReservationID: reservationID}, nil
+	case assistantwire.MethodExecutionPoolRelease:
+		var p assistantwire.ExecutionPoolReleaseParams
+		if err := decode(&p); err != nil {
+			return nil, err
+		}
+		return assistantwire.ExecutionPoolReleaseResult{Released: s.releaseExecutionPoolSlot(p.ReservationID)}, nil
+	}
+	return nil, fmt.Errorf("unknown execution pool bus method %q", method)
+}
+
+// candidateVerdict wraps either a core ExecVerdict (possibly with launcher overridden to the candidate's named
+// launcher) or a local blocked verdict when a candidate names a launcher that is no longer declared.
+type candidateVerdict struct {
+	base           execVerdict
+	spec           proto.ExecutionSpec
+	launcher       string
+	missingChannel bool
+}
+
+func (v candidateVerdict) blocked() bool {
+	if v.missingChannel {
+		return true
+	}
+	return v.base.Blocked()
+}
+
+func (v candidateVerdict) level() proto.CombinationLevel {
+	if v.missingChannel {
+		return proto.CombinationBlocked
+	}
+	return v.base.Level()
+}
+
+func (v candidateVerdict) rank() int {
+	if v.missingChannel {
+		return 0
+	}
+	return v.base.Rank()
+}
+
+func (v candidateVerdict) resolvedSpec() proto.ExecutionSpec {
+	if v.missingChannel {
+		return v.spec
+	}
+	return v.base.Spec()
+}
+
+func (v candidateVerdict) wireModel() string {
+	if v.missingChannel {
+		return ""
+	}
+	return v.base.WireModel()
+}
+
+func (v candidateVerdict) wire(lang i18n.Lang) proto.CombinationVerdict {
+	if v.missingChannel {
+		return proto.CombinationVerdict{
+			Spec:  v.spec,
+			Level: proto.CombinationBlocked,
+			Reasons: []proto.CombinationReason{{
+				Code:      proto.ReasonChannelUnknown,
+				Dimension: "channel",
+				Text:      i18n.T(lang, "assistant-execution.reason_channel_unknown", i18n.Args{"channel": v.launcher}),
+			}},
+		}
+	}
+	return v.base.Format(lang)
+}
+
 // poolCandidateMachines returns the ordered list of computers eligible for pool p, narrowed by allowed when non-empty.
 func poolCandidateMachines(p proto.ExecutionPoolConfig, decl execDecl, allowed []string) []string {
 	var base []string
 	if p.MemberMode == proto.PoolMembersExplicit {
 		base = slices.Clone(p.Machines)
 	} else {
-		base = slices.Sorted(maps.Keys(decl.machines))
+		base = decl.MachineIDs()
 	}
 	if len(allowed) == 0 {
 		return base
@@ -58,24 +288,22 @@ func poolCandidateMachines(p proto.ExecutionPoolConfig, decl execDecl, allowed [
 }
 
 // resolvePoolCandidateVerdict evaluates one pool candidate on machine using the four-dimension matrix.
-func resolvePoolCandidateVerdict(decl execDecl, cand proto.ExecutionPoolCandidate, machine string, override proto.ExecutionSpec) execVerdict {
+func resolvePoolCandidateVerdict(decl execDecl, cand proto.ExecutionPoolCandidate, machine string, override proto.ExecutionSpec) candidateVerdict {
 	spec := override.Trimmed().Inherit(cand.Spec.Trimmed())
 	if cand.Launcher == "" {
-		return decl.resolve(spec, machine)
+		v := decl.Resolve(spec, machine)
+		return candidateVerdict{base: v, launcher: v.Launcher()}
 	}
 	// A candidate that names its launcher runs under that launcher and nothing else: the runtime and channel it leaves
 	// out are the launcher's, and the start keeps its name even where another launcher runs the same pair. One that is
 	// gone blocks the candidate, so the pool's next one is tried instead of whatever else happens to run.
-	a, ok := decl.alias(cand.Launcher)
-	if !ok || !launcherAgrees(a, spec) { // gone, or no longer what the candidate says beside it (a save refuses that)
-		v := execVerdict{spec: spec, launcher: cand.Launcher}
-		v.add(proto.ReasonChannelUnknown, "channel", i18n.Args{"channel": cand.Launcher})
-		return v
+	aliasSpec, ok := decl.Alias(cand.Launcher)
+	if !ok || !launcherAgrees(aliasSpec, spec) { // gone, or no longer what the candidate says beside it (a save refuses that)
+		return candidateVerdict{spec: spec, launcher: cand.Launcher, missingChannel: true}
 	}
-	spec.Runtime, spec.Channel = cmp.Or(spec.Runtime, a.spec.Runtime), cmp.Or(spec.Channel, a.spec.Channel)
-	v := decl.resolve(spec, machine)
-	v.launcher = cand.Launcher
-	return v
+	spec.Runtime, spec.Channel = cmp.Or(spec.Runtime, aliasSpec.Runtime), cmp.Or(spec.Channel, aliasSpec.Channel)
+	v := decl.Resolve(spec, machine)
+	return candidateVerdict{base: v, launcher: cand.Launcher}
 }
 
 // countPoolActiveTasks counts currently working sessions across the pool's member scope and launchers.
@@ -87,7 +315,7 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 	launchers := map[string]bool{}
 	runtimes := map[string]bool{}
 	models := map[string]bool{}
-	var decl *execDecl
+	var decl execDecl
 	for _, c := range cands {
 		if c.Launcher != "" {
 			launchers[c.Launcher] = true
@@ -101,13 +329,10 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 			}
 			if c.Spec.Channel != "" {
 				if decl == nil {
-					d := s.execDecl(ctx)
-					decl = &d
+					decl = s.h.ExecDecl(ctx)
 				}
-				for _, a := range decl.aliases {
-					if a.spec.Channel == c.Spec.Channel {
-						launchers[a.name] = true
-					}
+				for _, name := range decl.LaunchersForChannel(c.Spec.Channel) {
+					launchers[name] = true
 				}
 			}
 		}
@@ -116,13 +341,11 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 	if p.MemberMode == proto.PoolMembersExplicit {
 		machineIDs = p.Machines
 	} else {
-		for _, dev := range s.devices(ctx) {
-			machineIDs = append(machineIDs, dev.ID)
-		}
+		machineIDs = s.h.DeviceIDs(ctx)
 	}
 	count := 0
 	for _, mID := range machineIDs {
-		sessions, err := s.sessions(ctx, mID)
+		sessions, err := s.h.Sessions(ctx, mID)
 		if err != nil {
 			continue
 		}
@@ -160,8 +383,8 @@ func (s *Service) resolveExecutionPool(ctx context.Context, req proto.ExecutionP
 	return out, nil
 }
 
-// reserveExecutionPool resolves a pool request and, for runnable capped node pools, atomically claims one slot in
-// admission.groupClaims under admission.mu so concurrent HTTP starts cannot oversubscribe max_concurrent_tasks.
+// reserveExecutionPool resolves a pool request and, for runnable capped node pools, atomically claims one slot
+// so concurrent HTTP starts cannot oversubscribe max_concurrent_tasks.
 func (s *Service) reserveExecutionPool(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, assistantwire.ExecutionPoolReservationID, error) {
 	out, workingActive, err := s.resolveExecutionPoolWorking(ctx, req, lang)
 	if err != nil {
@@ -180,6 +403,12 @@ func (s *Service) reserveExecutionPool(ctx context.Context, req proto.ExecutionP
 	out.ActiveTasks = inFlight
 	out.Saturated = !ok
 	return out, id, nil
+}
+
+type poolHeadroom struct {
+	known   bool
+	h       float64
+	percent float64
 }
 
 func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, int, error) {
@@ -213,7 +442,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 		return out, 0, nil
 	}
 
-	decl := s.execDecl(ctx)
+	decl := s.h.ExecDecl(ctx)
 	active := s.countPoolActiveTasks(ctx, p)
 	out.ActiveTasks = active
 	if p.MaxConcurrentTasks > 0 && active >= p.MaxConcurrentTasks {
@@ -222,8 +451,8 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 
 	sticky := strings.TrimSpace(req.StickyMachine)
 	if sticky != "" {
-		if m, ok := s.machineByName(ctx, sticky); ok {
-			sticky = m.ID
+		if mID, ok := s.h.MachineIDByName(ctx, sticky); ok {
+			sticky = mID
 		}
 	}
 	allowed := cleanUniqueStrings(req.AllowedMachines)
@@ -252,7 +481,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	} else {
 		machines = poolCandidateMachines(p, decl, allowed)
 	}
-	accounts := s.usageAccounts(ctx)
+	checkHeadroom := s.h.HeadroomChecker(ctx)
 	now := time.Now()
 
 	type option struct {
@@ -261,8 +490,8 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 		stickyHit bool
 		candIdx   int
 		cand      proto.ExecutionPoolCandidate
-		verdict   execVerdict
-		headroom  candidateHeadroom
+		verdict   candidateVerdict
+		headroom  poolHeadroom
 		check     proto.ExecutionPoolCandidateCheck
 	}
 
@@ -270,35 +499,39 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	var firstBlocked *option
 
 	for _, mID := range machines {
-		mr := decl.machines[mID]
+		online := decl.MachineOnline(mID)
 		for ci, cand := range cands {
 			v := resolvePoolCandidateVerdict(decl, cand, mID, override)
-			h := s.candidateHeadroomAt(ctx, accounts, mID, v.launcher, cmp.Or(v.wireModel, v.spec.Model), now)
+			vSpec := v.resolvedSpec()
+			var h poolHeadroom
+			if checkHeadroom != nil {
+				h.known, h.h, h.percent = checkHeadroom(mID, v.launcher, cmp.Or(v.wireModel(), vSpec.Model), now)
+			}
 			chk := proto.ExecutionPoolCandidateCheck{
 				Machine:         mID,
-				Online:          mr.Online,
+				Online:          online,
 				Candidate:       ci,
 				Launcher:        v.launcher,
-				Spec:            v.spec,
+				Spec:            vSpec,
 				Level:           v.level(),
-				HeadroomKnown:   h.Known,
-				HeadroomPercent: h.Percent,
+				HeadroomKnown:   h.known,
+				HeadroomPercent: h.percent,
 			}
 			if v.blocked() {
 				w := v.wire(lang)
 				if len(w.Reasons) > 0 {
 					chk.Reason = w.Reasons[0].Text
 				}
-			} else if !mr.Online {
+			} else if !online {
 				chk.Reason = "offline"
-			} else if h.Known && h.H <= 0 {
+			} else if h.known && h.h <= 0 {
 				chk.Reason = "quota_exhausted"
 			}
 			out.Checks = append(out.Checks, chk)
 
 			opt := option{
 				machine:   mID,
-				online:    mr.Online,
+				online:    online,
 				stickyHit: sticky != "" && mID == sticky,
 				candIdx:   ci,
 				cand:      cand,
@@ -322,7 +555,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 		if firstBlocked != nil {
 			out.Machine = firstBlocked.machine
 			out.Candidate = firstBlocked.candIdx
-			out.Spec = firstBlocked.verdict.spec
+			out.Spec = firstBlocked.verdict.resolvedSpec()
 			out.Launcher = firstBlocked.verdict.launcher
 			out.Verdict = firstBlocked.verdict.wire(lang)
 		} else {
@@ -348,8 +581,8 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	// 6. Known headroom before unknown, and higher known H first
 	// 7. Machine ID (stable deterministic tie-break)
 	slices.SortStableFunc(viable, func(a, b option) int {
-		aExhausted := a.headroom.Known && a.headroom.H <= 0
-		bExhausted := b.headroom.Known && b.headroom.H <= 0
+		aExhausted := a.headroom.known && a.headroom.h <= 0
+		bExhausted := b.headroom.known && b.headroom.h <= 0
 		if a.online != b.online {
 			if a.online {
 				return -1
@@ -374,14 +607,14 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 		if c := cmp.Compare(a.candIdx, b.candIdx); c != 0 {
 			return c
 		}
-		if a.headroom.Known != b.headroom.Known {
-			if a.headroom.Known {
+		if a.headroom.known != b.headroom.known {
+			if a.headroom.known {
 				return -1
 			}
 			return 1
 		}
-		if a.headroom.Known {
-			if c := cmp.Compare(b.headroom.H, a.headroom.H); c != 0 {
+		if a.headroom.known {
+			if c := cmp.Compare(b.headroom.h, a.headroom.h); c != 0 {
 				return c
 			}
 		}
@@ -395,7 +628,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	}
 	out.StickyHit = best.stickyHit
 	out.Candidate = best.candIdx
-	out.Spec = best.verdict.spec
+	out.Spec = best.verdict.resolvedSpec()
 	out.Launcher = best.verdict.launcher
 	out.Speed = best.cand.Speed
 	out.PermissionMode = best.cand.PermissionMode
@@ -414,85 +647,50 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	return out, active, nil
 }
 
-// applyTaskPool resolves an optional PlanTask.Pool into machine and launch defaults.
-// Explicit task fields (model, effort, speed, permission, launcher) always win over pool defaults.
-func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
-	poolID := strings.TrimSpace(t.Pool)
+// ResolveTask resolves a task's pool reference into machine and launch defaults.
+func (s *Service) ResolveTask(ctx context.Context, pool, project, cwd, machine, stickyMachine, model, effort string) (
+	resolvedMachine, resolvedCwd, launcher, resolvedModel, resolvedEffort, speed, permissionMode string, err error,
+) {
+	poolID := strings.TrimSpace(pool)
 	if poolID == "" {
-		return nil
+		return "", "", "", "", "", "", "", nil
 	}
-	if !s.poolsOn() {
-		return errPoolsOff
-	}
-	t.Pool = poolID
 	req := proto.ExecutionPoolResolveRequest{
 		Pool:    poolID,
-		Project: cmp.Or(strings.TrimSpace(t.Project), strings.TrimSpace(t.Cwd)),
+		Project: cmp.Or(strings.TrimSpace(project), strings.TrimSpace(cwd)),
 		SpecOverride: proto.ExecutionSpec{
-			Model:  strings.TrimSpace(t.Model),
-			Effort: strings.TrimSpace(t.Effort),
+			Model:  strings.TrimSpace(model),
+			Effort: strings.TrimSpace(effort),
 		},
 	}
 	explicit := ""
-	if m := strings.TrimSpace(t.Machine); m != "" && m != "auto" {
+	if m := strings.TrimSpace(machine); m != "" && m != "auto" {
 		// A computer the task names is where it runs, as POST /api/v1/sessions holds machine_id: the pool chooses
 		// what runs there, and refuses a computer that is not one of its own.
 		explicit = m
-		if named, ok := s.machineByName(ctx, m); ok {
-			explicit = named.ID
+		if named, ok := s.h.MachineIDByName(ctx, m); ok {
+			explicit = named
 		}
 		req.StickyMachine, req.AllowedMachines = explicit, []string{explicit}
-	} else if cont := strings.TrimSpace(t.Continues); cont != "" {
-		if prevTodo, ok := s.todoNow(cont); ok {
-			for i := len(prevTodo.Agents) - 1; i >= 0; i-- {
-				if mid := strings.TrimSpace(prevTodo.Agents[i].MachineID); mid != "" {
-					req.StickyMachine = mid
-					break
-				}
-			}
-		}
+	} else if st := strings.TrimSpace(stickyMachine); st != "" {
+		req.StickyMachine = st
 	}
 	res, err := s.resolveExecutionPool(ctx, req, i18n.Lang("en"))
 	if err != nil {
-		return fmt.Errorf("pool %q: %w", poolID, poolErr(err))
+		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %w", poolID, poolErr(err))
 	}
 	if res.Kind != proto.ExecutionPoolNode {
-		return fmt.Errorf("pool %q: %w", poolID, i18n.Err("assistant-execution.err_pool_not_node", i18n.Args{"pool": poolID}))
+		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %w", poolID, i18n.Err("assistant-execution.err_pool_not_node", i18n.Args{"pool": poolID}))
 	}
 	if res.Verdict.Level == proto.CombinationBlocked || res.Machine == "" {
 		msg := i18n.T(i18n.Lang("en"), "assistant-execution.err_pool_no_ready_machine", i18n.Args{"pool": poolID})
 		if len(res.Verdict.Reasons) > 0 && res.Verdict.Reasons[0].Text != "" {
 			msg = res.Verdict.Reasons[0].Text
 		}
-		return fmt.Errorf("pool %q: %s", poolID, msg)
+		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %s", poolID, msg)
 	}
 	if explicit != "" && res.Machine != explicit {
-		return fmt.Errorf("pool %q: %s", poolID, i18n.T(i18n.Lang("en"), "assistant-execution.err_pool_no_ready_machine", i18n.Args{"pool": poolID}))
+		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %s", poolID, i18n.T(i18n.Lang("en"), "assistant-execution.err_pool_no_ready_machine", i18n.Args{"pool": poolID}))
 	}
-	t.Machine = res.Machine
-	// The pool chose the computer among its own; the load and health detours choose among every computer, so they
-	// leave a pool's task where it is (a full computer queues it, admission.go).
-	t.MachinePolicy = machineFixed
-	if res.ResolvedCwd != "" {
-		t.Cwd = res.ResolvedCwd
-	}
-	if t.Launcher == "" && res.Launcher != "" {
-		t.Launcher = res.Launcher
-	}
-	if t.Model == "" && res.Spec.Model != "" {
-		t.Model = res.Spec.Model
-	}
-	if t.Effort == "" && res.Spec.Effort != "" {
-		t.Effort = res.Spec.Effort
-	}
-	if t.Speed == "" && res.Speed != "" {
-		t.Speed = res.Speed
-	}
-	if t.Permission == "" && !t.Readonly && res.PermissionMode != "" {
-		// The pool's mode is the one this start asks for, as if the caller had named it: a start settles its mode from
-		// CallerPermission, and from an empty one a runtime that allows everything starts wider than the plan showed.
-		mode := res.PermissionMode
-		t.Permission, t.CallerPermission = mode, &mode
-	}
-	return nil
+	return res.Machine, res.ResolvedCwd, res.Launcher, res.Spec.Model, res.Spec.Effort, res.Speed, res.PermissionMode, nil
 }
