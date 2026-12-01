@@ -2,8 +2,6 @@ package db
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +21,11 @@ import (
 
 // TestMain runs the tests on a database of their own (dbtest, #583): other runs on the same machine do not touch it.
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+
+// The external test fixture binds the same machine as the assistant without adding a DB import cycle.
+var testTodoState TodoStateMachine
+
+func SetTestTodoStateMachine(machine TodoStateMachine) { testTodoState = machine }
 
 // open connects to PERSONA_TEST_DATABASE_URL (a throwaway database; scripts/test/test-server.sh creates it on the hub machine)
 // and wipes every table so each test starts clean.
@@ -46,6 +49,7 @@ func connectTestDB(t testing.TB) *DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.UseTodoState(testTodoState)
 	t.Cleanup(d.Close)
 	return d
 }
@@ -85,9 +89,7 @@ func migratedDatabase(t *testing.T, sets Sets) string {
 		templates.dbs[sets] = tpl
 	}
 	templates.Unlock()
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	name := "persona_split_t_" + hex.EncodeToString(b)
+	name := dbtest.Scratch(base) // under the run's name: swept with it when the run is killed (#18958)
 	url, err := dbtest.Clone(ctx, base, tpl, name)
 	if err != nil {
 		t.Fatal(err)
@@ -854,6 +856,92 @@ func TestNodeSessions(t *testing.T) {
 	_ = d.PutNodeSession(ctx, "server", "s1", NodeSession{Launcher: "cc_ds", Cwd: "/x", StartedAt: start, Tasks: []string{"tail log", "sleep"}})
 	if got, _ = d.NodeSessions(ctx, "server"); len(got["s1"].Tasks) != 2 || got["s1"].Tasks[0] != "tail log" {
 		t.Fatalf("tasks = %v", got["s1"].Tasks)
+	}
+}
+
+func TestNodeSessionPartialPutPreservesLaunchMetadata(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine, id = "machine-1", "conv-1"
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	put := func(state NodeSession) {
+		t.Helper()
+		if err := d.PutNodeSession(ctx, machine, id, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() NodeSession {
+		t.Helper()
+		rows, err := d.NodeSessions(ctx, machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows[id]
+	}
+
+	put(NodeSession{Pane: "pane-1", Launcher: "codex", Cwd: "/path/to/assistant", StartedAt: start})
+	put(NodeSession{Tasks: []string{"watch a build"}, UltracodeProcess: json.RawMessage(`{}`)})
+	row := read()
+	if row.Cwd != "/path/to/assistant" || row.Launcher != "codex" || !row.StartedAt.Equal(start) {
+		t.Fatalf("partial put changed launch metadata: %+v", row)
+	}
+	if row.Pane != "" || !slices.Equal(row.Tasks, []string{"watch a build"}) {
+		t.Fatalf("partial put did not clear pane and set tasks: %+v", row)
+	}
+
+	nextStart := start.Add(time.Minute)
+	put(NodeSession{Pane: "pane-2", Launcher: "claude", Cwd: "/path/to/project", StartedAt: nextStart})
+	row = read()
+	if row.Cwd != "/path/to/project" || row.Launcher != "claude" || !row.StartedAt.Equal(nextStart) ||
+		row.Pane != "pane-2" || len(row.Tasks) != 0 {
+		t.Fatalf("explicit replacement did not take effect: %+v", row)
+	}
+}
+
+func TestNodeSessionPartialPutKeepsLegacyStartUnknown(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine, id = "machine-1", "conv-1"
+	observation := NodeSession{UltracodeProcess: json.RawMessage(`{}`)}
+	for range 2 {
+		if err := d.PutNodeSession(ctx, machine, id, observation); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := d.NodeSessions(ctx, machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row, ok := rows[id]; !ok || !row.StartedAt.IsZero() {
+			t.Fatalf("observation's start should still be unknown: %+v", rows)
+		}
+	}
+}
+
+func TestNodeSessionLaunchProvenance(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const machine = "server"
+	old := time.Now().Add(-61 * 24 * time.Hour)
+	resumed := NodeSession{Launcher: "claude", ExternalResume: true}
+	put := func(machine, id string, s NodeSession) {
+		t.Helper()
+		if err := d.PutNodeSession(ctx, machine, id, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(machine, "external", resumed)
+	resumed.ExternalResume = false // a later writer that omits the origin
+	put(machine, "external", resumed)
+	got, err := d.NodeSessions(ctx, machine)
+	if err != nil || !got["external"].ExternalResume {
+		t.Fatalf("reloaded external resume = %+v, %v", got["external"], err)
+	}
+	put(machine, "external", NodeSession{Launcher: "claude", StartedAt: old})
+	put(machine, "runtime", NodeSession{Launcher: "claude", StartedAt: old, LaunchTranscript: "transcript"})
+	put(machine, "runtime", NodeSession{Launcher: "claude", StartedAt: old})
+	put(machine, "creation", NodeSession{Launcher: "claude", StartedAt: old, CreationID: "creation"})
+	put("another-machine", "other", NodeSession{Launcher: "claude", StartedAt: old})
+	ids, err := d.OlderPersonaStarts(ctx, machine)
+	slices.Sort(ids)
+	if err != nil || !slices.Equal(ids, []string{"runtime", "transcript"}) {
+		t.Fatalf("older starts = %v, %v", ids, err)
 	}
 }
 
@@ -1783,7 +1871,7 @@ func TestInteractionsNotCached(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer one.Close()
-	d = &DB{pool: one}
+	d = &DB{pool: wrapPool(one)}
 	for range 7 {
 		if _, err := d.Interactions(ctx, "m1", "", 10); err != nil {
 			t.Fatal(err)

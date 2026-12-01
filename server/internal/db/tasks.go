@@ -89,6 +89,16 @@ func (d *DB) OpenTaskPlans(ctx context.Context) ([]TaskPlanRow, error) {
 	return scanTaskPlans(rows)
 }
 
+// TaskPlansForAutomaticRelease finds the conversation's undecided plans and failures before a to-do was created.
+func (d *DB) TaskPlansForAutomaticRelease(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE conversation = $1 AND (state = 'open' OR (state = 'started' AND tasks @> '[{"automatic_start_failed":true}]'::jsonb))`, conversation)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 // TaskPlansMadeSince lists the plans made at or after since that were started or dismissed, oldest first: what the
 // owner did with the plan cards lately, counted when a standing rule is suggested (assistant/rule_suggest.go, #4929).
 func (d *DB) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]TaskPlanRow, error) {
@@ -124,6 +134,22 @@ func (d *DB) TaskPlansQueuedForTodo(ctx context.Context, todoID string) ([]TaskP
 	return scanTaskPlans(rows)
 }
 
+// TaskPlansWithOpenWriteScopes reads started plans that declare a scope for an open to-do.
+func (d *DB) TaskPlansWithOpenWriteScopes(ctx context.Context) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans p
+		WHERE p.state = 'started' AND EXISTS (
+			SELECT 1 FROM jsonb_array_elements(
+				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
+			) task
+			JOIN todos t ON t.id = task->>'todo_id'
+			WHERE t.done_at IS NULL AND jsonb_typeof(task->'write_scope') = 'object'
+		)`)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 func scanTaskPlans(rows pgx.Rows) ([]TaskPlanRow, error) {
 	defer rows.Close()
 	var out []TaskPlanRow
@@ -148,6 +174,13 @@ func (d *DB) UpdateTaskPlan(ctx context.Context, id, from, to string, tasks json
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// UpdateTaskPlanIfUnchanged also checks the observed version when an automatic retry replaces a settled failure.
+func (d *DB) UpdateTaskPlanIfUnchanged(ctx context.Context, id, from, to string, tasks json.RawMessage, at, previous time.Time) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE task_plans SET state = $3, tasks = $4, updated_at = $5
+		WHERE id = $1 AND state = $2 AND updated_at = $6`, id, from, to, []byte(tasks), at, previous)
+	return tag.RowsAffected() == 1, err
 }
 
 // EditStartedPlanTask applies edit to the current task while holding the database row lock.
@@ -182,9 +215,11 @@ const compareTaskQueueSQL = `UPDATE task_plans SET tasks = jsonb_set(tasks, ARRA
 	CASE WHEN $7::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('placement',$7::jsonb) END), updated_at = $6
 	WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $3 AND tasks->$2::integer->'queue' = $4::jsonb`
 
-// CompareTaskQueue changes one authorized start's queue only if it is still the entry the dispatcher read.
-func (d *DB) CompareTaskQueue(ctx context.Context, id string, index int, todoID string, before, after, placement json.RawMessage, at time.Time) (bool, error) {
-	tag, err := d.pool.Exec(ctx, compareTaskQueueSQL, id, index, todoID, []byte(before), []byte(after), at, []byte(placement))
+// CompareTaskQueue changes a queued start only if both its queue and run still match.
+func (d *DB) CompareTaskQueue(ctx context.Context, id string, index int, todoID string, before, after, placement json.RawMessage, run *TodoRun, at time.Time) (bool, error) {
+	observed, _ := json.Marshal(run)
+	tag, err := d.pool.Exec(ctx, compareTaskQueueSQL+` AND COALESCE(tasks->$2::integer->'todo_run', 'null'::jsonb) = $8::jsonb`,
+		id, index, todoID, []byte(before), []byte(after), at, []byte(placement), observed)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -280,8 +315,7 @@ func insertFeed(ctx context.Context, tx pgx.Tx, f FeedRow) error {
 }
 
 // Feed lists a conversation's items after since (zero: from the start), oldest first, at most limit, and the
-// message cards put in before since but sent after it (their body changed, not their time). Each half reads its own
-// index (assistant_feed_conversation, assistant_feed_sent): one OR over both read every row of the conversation.
+// older message, plan, and machine handoff cards that changed after since, at their original positions.
 func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, limit int) ([]FeedRow, error) {
 	q := `SELECT id, conversation, at, kind, ref, body FROM assistant_feed
 		WHERE conversation = $1 AND at > $2 ORDER BY at, id LIMIT $3`
@@ -295,6 +329,13 @@ func (d *DB) Feed(ctx context.Context, conversation string, since time.Time, lim
 		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
 			WHERE conversation = $1 AND kind = 'message' AND updated_at > $2 AND at <= $2
 			AND (sent_at IS NULL OR sent_at <= $2))
+		UNION ALL
+		(SELECT f.id, f.conversation, f.at, f.kind, f.ref, f.body FROM task_plans p
+			JOIN assistant_feed f ON f.ref = p.id AND f.conversation = p.conversation
+			WHERE p.conversation = $1 AND f.kind = 'plan' AND f.at <= $2 AND p.updated_at > $2)
+		UNION ALL
+		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+			WHERE conversation = $1 AND kind = 'machine_handoff' AND updated_at > $2 AND at <= $2)
 		ORDER BY at, id LIMIT $3`
 	}
 	rows, err := d.pool.Query(ctx, q, conversation, since, limit)

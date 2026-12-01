@@ -41,6 +41,8 @@ func (s *Service) modelsRequest(ctx context.Context, method string, params json.
 		return handleAssistantRequest(ctx, assistantwire.ModelsUsableMethod, decode, s.purposeModelUsability)
 	case assistantwire.MethodModelsLaunchers:
 		return handleAssistantRequest(ctx, assistantwire.ModelsLaunchersMethod, nil, s.gatewayLaunchers)
+	case assistantwire.MethodModelsExtensionChannelsChanged:
+		return handleAssistantRequest(ctx, assistantwire.ModelsExtensionChannelsChangedMethod, decode, s.syncExtensionChannels)
 	case assistantwire.MethodModelsExtensionComplete: // an extension's model.complete (model_rpc.go)
 		return handleAssistantRequest(ctx, assistantwire.ModelsExtensionCompleteMethod, func(out any) error {
 			if err := json.Unmarshal(params, out); err != nil {
@@ -143,7 +145,7 @@ func (s *Service) launcherHTTP(ctx context.Context, name, machine string, r *quo
 				}
 				return map[string]any{"base_url": l.BaseURL, "machine": local}, nil
 			}
-			key, err := s.openLauncherKey(ctx, l.KeySealed, l.Name, "")
+			key, err := s.openManagedKey(ctx, l, l.KeySealed, "")
 			if err != nil {
 				return nil, errors.New(i18n.Localize(err, s.lang(ctx)))
 			}

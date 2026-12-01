@@ -651,7 +651,17 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
 // SidebarRail.tsx, preloaded root counts in PagedSessionList.tsx) adds 140 B to the ja first screen, measured in
 // one environment against main at 2443320510 (ja 488,035 B to 488,175 B; en 485,565 B to 485,705 B, zh-Hans
 // 486,567 B to 486,707 B). That main already measured over budget (tracked in #17695); the budget moves by these 140 B only.
-export const FIRST_SCREEN_BUDGET = 487_867;
+// #18618: the source label on Assistant task rows opened by another conversation (ProgressTaskRow's row-width container,
+// the lazy TaskSourceLabel and lib/task-source.ts's rule) adds 360 B to the ja first screen, measured in one environment
+// against main at b77bee8111 (ja 488,068 B to 488,428 B; en 485,685 B to 486,045 B, zh-Hans 486,728 B to 487,088 B). The
+// label itself and its words load with the trays. That main already measured over the budget there; the budget moves by
+// these 360 B only.
+// #18753–#18756: Model pickers, scheme profiles, local CLI default hints, and Antigravity Orchestrator role pickers live
+// in lazy Settings/NewAgent views (`OrchestratorPickers.tsx`, `orchestrator-models.ts`, `model-id-input.ts`) with zero
+// eager UI or startup i18n strings; origin/main left 15 B under 488,227 B, and the new lazy chunk preload entry in App's
+// `__vite__mapDeps` plus brotli chunk-hash shifts measure en 485,943 B, ja 488,295 B, zh-Hans 486,930 B. Raise the budget
+// by 68 B to the measured ja size plus 10 B of room.
+export const FIRST_SCREEN_BUDGET = 488_305;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
@@ -890,7 +900,16 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And 33 B for Dashboards phase 2 watch rendering (#13020): the idle renderer (ViewBody.tsx) wraps a lone metric's
 // label and detail instead of truncating and caps a row's value at max-w-[45%]. Core-only build on main 9760656350
 // with #13020 sends 46,124 B at idle (23 B over); 10 B of room on top.
-export const IDLE_TIER_BUDGET = 46_134;
+// And 37 B of chunk-hash gzip drift (#18345): no idle-tier source or raw byte size changed (Todos stays intent-loaded;
+// updating lazy locale catalogs changes the modules-standalone chunk hash imported by the 13 idle chunks, measuring
+// 46,135–46,140 B at idle vs 46,134 B). 31 B of room on top of the measured 46,140 B so the next main does not tip it.
+// And +4 B of chunk-hash gzip drift (#18455): adding the connector `starting` state (lazy settings views and locale
+// catalogs only, zero idle-tier source changes) shifted shared chunk hashes to 46,175 B at idle vs 46,171 B; 31 B of
+// room on top of the measured 46,175 B.
+// And +124 B in the core-only build (#18508): zero idle-tier source changes (normal build sends 46,186 B <= 46,206 B),
+// while PERSONA_WEB_MODULES=none splits modules-standalone's shared imports across idle chunks, measuring 46,330 B;
+// 31 B of room on top of the measured 46,330 B.
+export const IDLE_TIER_BUDGET = 46_361;
 
 const gzip = promisify(gzipCompress);
 

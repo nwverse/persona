@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -23,13 +24,15 @@ type Store struct {
 
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
+	database.UseTodoState(statestore.Machine{})
 	return &Store{DB: database, Store: externalsourcestore.New(database)}
 }
 
-// The database carries link provenance alongside the existing wire fields.
+// The database carries binding and link provenance alongside the existing wire fields.
 type storedTodoRepository struct {
 	repository.TaskRepository
-	Links []storedTodoRepositoryLink `json:"links"`
+	Links         []storedTodoRepositoryLink         `json:"links"`
+	BindingOrigin repository.RepositoryBindingOrigin `json:"binding_origin,omitempty"`
 }
 
 type storedTodoRepositoryLink struct {
@@ -52,6 +55,10 @@ func decodeTodoRepositories(id string, revision int64, raw []byte) (repository.T
 	out.Repositories = make([]repository.TaskRepository, len(rows))
 	for i, row := range rows {
 		out.Repositories[i] = row.TaskRepository
+		switch row.BindingOrigin {
+		case repository.RepositoryBindingExplicit, repository.RepositoryBindingLink:
+			out.Repositories[i].BindingOrigin = row.BindingOrigin
+		}
 		if row.Links != nil {
 			out.Repositories[i].Links = make([]repository.TaskLink, len(row.Links))
 		}
@@ -157,6 +164,7 @@ func writeTodoRepositoriesTx(ctx context.Context, tx pgx.Tx, set repository.Task
 	rows := make([]storedTodoRepository, len(set.Repositories))
 	for i, row := range set.Repositories {
 		rows[i].TaskRepository = row
+		rows[i].BindingOrigin = row.BindingOrigin
 		if row.Links != nil {
 			rows[i].Links = make([]storedTodoRepositoryLink, len(row.Links))
 		}
@@ -173,26 +181,31 @@ func writeTodoRepositoriesTx(ctx context.Context, tx pgx.Tx, set repository.Task
 }
 
 func (d *Store) CreateTodoWithRepositories(ctx context.Context, t db.TodoRow, in repository.CreateBindings) error {
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		return CreateTodoWithRepositoriesTx(ctx, tx, t, in)
+	})
+}
+
+// CreateTodoWithRepositoriesTx creates a to-do and its repository bindings in the caller's transaction.
+func CreateTodoWithRepositoriesTx(ctx context.Context, tx pgx.Tx, t db.TodoRow, in repository.CreateBindings) error {
 	if !repository.ValidRevision(in.CatalogRevision) || in.Repositories == nil {
 		return repository.Problem("invalid")
 	}
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := db.CreateTodoTx(ctx, tx, t); err != nil {
-			return err
-		}
-		catalog, err := ReadRepositoryCatalogTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if catalog.Revision != *in.CatalogRevision {
-			return repository.Problem("catalog_conflict")
-		}
-		rows, err := repository.Bind(nil, in.Repositories, catalog)
-		if err != nil {
-			return err
-		}
-		return writeTodoRepositoriesTx(ctx, tx, repository.TaskSet{TodoID: t.ID, Revision: 1, Repositories: rows})
-	})
+	if err := db.CreateTodoTx(ctx, tx, t); err != nil {
+		return err
+	}
+	catalog, err := ReadRepositoryCatalogTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if catalog.Revision != *in.CatalogRevision {
+		return repository.Problem("catalog_conflict")
+	}
+	rows, err := repository.Bind(nil, in.Repositories, catalog)
+	if err != nil {
+		return err
+	}
+	return writeTodoRepositoriesTx(ctx, tx, repository.TaskSet{TodoID: t.ID, Revision: 1, Repositories: rows})
 }
 
 func (d *Store) SetTodoRepositories(ctx context.Context, id string, in repository.SetInput) (repository.TaskSet, error) {
@@ -264,7 +277,7 @@ func (d *Store) SetTodoRepositoryLinkRole(ctx context.Context, id, canonicalURL,
 	if perr != "" {
 		return repository.TaskSet{}, perr
 	}
-	// NormalizeLink stores the default delivery role as an empty string.
+	// Delivery keeps the historical empty storage representation.
 	storedRole, provenance := "", repository.LinkProvenanceExplicit
 	if normalized == repository.LinkRoleReference {
 		storedRole, provenance = normalized, repository.LinkProvenanceUnbound
@@ -323,6 +336,18 @@ func repositoryURLs(rows []repository.TaskRepository) []string {
 	}
 	return urls
 }
+
+// TodoRepositoryLinkReceipts returns every URL previously imported or edited on the to-do. No receipt row is legacy
+// state with no removal evidence, not a storage failure.
+func (d *Store) TodoRepositoryLinkReceipts(ctx context.Context, id string) ([]string, error) {
+	var urls []string
+	err := d.QueryRow(ctx, `SELECT seen_urls FROM todo_repository_link_receipts WHERE todo_id=$1`, id).Scan(&urls)
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, db.ErrTodoNotFound) {
+		return nil, nil
+	}
+	return urls, err
+}
+
 func rememberTodoRepositoryLinksTx(ctx context.Context, tx pgx.Tx, id string, urls []string, legacy bool) error {
 	if urls == nil {
 		urls = []string{}
@@ -355,17 +380,24 @@ func (d *Store) ImportTodoRepositoryLinkDetails(ctx context.Context, id string, 
 	return out, changed && err == nil, err
 }
 
+// VerifiedReportSource is for reports whose PR ownership the assistant has checked against the active task.
+const VerifiedReportSource = "verified_report"
+
 // ImportTodoRepositoryLinkDetailsTx imports saved links and their receipts in a caller's transaction.
 func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string, input []repository.LinkInput, source string) (repository.TaskSet, bool, error) {
 	var out repository.TaskSet
 	var changed bool
-	if source != "legacy" && source != "report" && source != "explicit" {
+	verified := source == VerifiedReportSource
+	report := verified || source == "report"
+	if source != "legacy" && !report && source != "explicit" {
 		return out, false, repository.Problem("invalid")
 	}
 	if len(input) > repository.MaxTaskRepositories*repository.MaxRepositoryLinks {
 		return out, false, repository.Problem("limit")
 	}
-	if source == "report" {
+	if report && slices.ContainsFunc(input, func(in repository.LinkInput) bool {
+		return in.Role == repository.LinkRoleDelivery || verified && in.Role == ""
+	}) {
 		// Serialize automatic claims across to-dos (and manager instances), not
 		// just writes to one row. Explicit user associations remain deliberate.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('persona.todo_repository_reports'))`); err != nil {
@@ -377,7 +409,7 @@ func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string
 		return out, false, err
 	}
 	out = cur
-	if source == "report" {
+	if report {
 		var open bool
 		if err := tx.QueryRow(ctx, `SELECT done_at IS NULL AND done_by <> $2 FROM todos WHERE id=$1`,
 			id, db.DoneByCancelled).Scan(&open); err != nil {
@@ -405,16 +437,17 @@ func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string
 		if err != nil {
 			return out, false, err
 		}
-		if source == "report" && link.Kind == "pull_request" {
-			match, err := json.Marshal([]any{map[string]any{"links": []any{map[string]string{"canonical_url": link.CanonicalURL}}}})
-			if err != nil {
-				return out, false, err
+		alreadySaved := slices.Contains(saved, link.CanonicalURL)
+		if link.Kind == "pull_request" && in.Role == "" && !verified && source != "explicit" {
+			if alreadySaved {
+				canonical = append(canonical, link.CanonicalURL)
+				continue // an import without proof leaves existing roles and metadata alone
 			}
-			var claimed bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM todo_repository_sets r JOIN todos t ON t.id=r.todo_id
-				WHERE r.todo_id<>$1 AND t.done_at IS NULL AND t.done_by<>$3 AND r.repositories @> $2::jsonb
-			)`, id, match, db.DoneByCancelled).Scan(&claimed); err != nil {
+			in.Role = repository.LinkRoleReference
+		}
+		if report && link.Kind == "pull_request" && in.Role != repository.LinkRoleReference {
+			claimed, err := reportedDeliveryPRClaimed(ctx, tx, id, link.CanonicalURL)
+			if err != nil {
 				return out, false, err
 			}
 			if claimed {
@@ -422,7 +455,7 @@ func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string
 				// Fail closed without deleting deliberate associations.
 				for _, row := range cur.Repositories {
 					for _, existing := range row.Links {
-						if existing.CanonicalURL == link.CanonicalURL {
+						if role, _ := repository.NormalizeLinkRole(existing.Role); existing.CanonicalURL == link.CanonicalURL && role == repository.LinkRoleDelivery {
 							return out, false, errors.New("reported PR is already linked to multiple open to-dos")
 						}
 					}
@@ -433,7 +466,7 @@ func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string
 		canonical = append(canonical, link.CanonicalURL)
 		// A delivery role can promote a saved mirror even when its URL has already been seen.
 		// Keep the receipt's protection for deleted links.
-		bindSaved := in.Role == repository.LinkRoleDelivery && slices.Contains(saved, link.CanonicalURL)
+		bindSaved := in.Role == repository.LinkRoleDelivery && alreadySaved
 		if source == "explicit" || bindSaved || !legacyReplay && !slices.Contains(seen, link.CanonicalURL) {
 			pending = append(pending, repository.LinkInput{URL: link.CanonicalURL, Title: link.Title, Role: in.Role, Resolved: in.Resolved})
 		}
@@ -470,4 +503,25 @@ func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string
 	out = cur
 	err = rememberTodoRepositoryLinksTx(ctx, tx, id, canonical, source == "legacy")
 	return out, changed && err == nil, err
+}
+
+func reportedDeliveryPRClaimed(ctx context.Context, tx pgx.Tx, id, canonicalURL string) (bool, error) {
+	match, err := json.Marshal([]any{map[string]any{"links": []any{map[string]string{"canonical_url": canonicalURL}}}})
+	if err != nil {
+		return false, err
+	}
+	var claimed bool
+	// Use the GIN index for URL candidates, then require the delivery role on the same link.
+	// Old records omit role for delivery. Older empty repository rows can have null links.
+	err = tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM todo_repository_sets r JOIN todos t ON t.id=r.todo_id
+		WHERE r.todo_id<>$1 AND t.done_at IS NULL AND t.done_by<>$3 AND r.repositories @> $2::jsonb
+		AND EXISTS (
+			SELECT 1 FROM jsonb_array_elements(r.repositories) AS repo
+			CROSS JOIN LATERAL jsonb_array_elements(NULLIF(repo->'links', 'null'::jsonb)) AS link
+			WHERE link->>'canonical_url'=$4 AND link->>'kind'='pull_request'
+			AND COALESCE(link->>'role', '') IN ('', 'delivery')
+		)
+	)`, id, match, db.DoneByCancelled, canonicalURL).Scan(&claimed)
+	return claimed, err
 }

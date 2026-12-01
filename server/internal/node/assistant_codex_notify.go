@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"time"
@@ -129,12 +130,14 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		p.mu.Lock()
 		had := p.partial.Len() > 0
 		p.partial.Reset()
+		p.turnInterrupted = false
 		p.turnError = ""
 		p.turnErrorKind = ""
 		resumed := !p.busy
 		p.busy = true
 		p.lastActive = time.Now()
 		p.mu.Unlock()
+		n.clearAssistantExitError(p.id)
 		if resumed {
 			n.notifySessions()
 		}
@@ -246,11 +249,13 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		}
 		p.turnError = failure
 		p.turnErrorKind = failureKind
+		p.turnInterrupted = false
 		p.lastActive = time.Now()
 		p.partial.Reset()
 		manual := p.manual
 		p.manual, p.compacting = false, false
 		p.mu.Unlock()
+		n.clearAssistantExitError(p.id)
 		if manual { // the turn the compaction ran in ended before its item came: done, unless it failed
 			n.compactionEnded(p.id, snippet(failure))
 		}
@@ -261,7 +266,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		if !recovering {
 			n.notifySessions()
 		}
-		go c.syncTasks()
+		go c.syncTasks(context.Background())
 	case "error":
 		if !ev.WillRetry {
 			n.logger.Printf("assistant codex %s: %s", short(p.id), ev.Error.Message)

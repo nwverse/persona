@@ -152,7 +152,7 @@ describe("another manager's extension page", () => {
     expect(onOpen).toHaveBeenLastCalledWith("example-wechat@m-1");
   });
 
-  it("names the default on trust reads and stamps its external source bindings with the default owner", async () => {
+  it("names the default on all scoped reads and stamps its external source bindings with the default owner", async () => {
     setRoster(ROSTER);
     await import("../../features/external-sources/ExternalSourceSettings");
     act(() => root.render(<Extensions open="example-wechat" onOpen={() => {}} onChannel={() => {}} onConnector={() => {}} />));
@@ -162,9 +162,9 @@ describe("another manager's extension page", () => {
     await act(async () => { await vi.dynamicImportSettled(); });
     const sw = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="加入收件箱"]')!;
     expect(sw.getAttribute("aria-checked")).toBe("false");
-    expect(calls.some((c) => c.url.includes("/external-source-bindings/summary") && c.header === null)).toBe(true);
-    expect(calls.some((c) => c.url.includes("/assistant/external-source-policies") && c.header === null)).toBe(true);
-    expect(calls.some((c) => c.url.endsWith("/assistant/leaders") && c.header === null)).toBe(true);
+    expect(calls.some((c) => c.url.includes("/external-source-bindings/summary") && c.header === "assistant")).toBe(true);
+    expect(calls.some((c) => c.url.includes("/assistant/external-source-policies") && c.header === "assistant")).toBe(true);
+    expect(calls.some((c) => c.url.endsWith("/assistant/leaders") && c.header === "assistant")).toBe(true);
     expect(calls.filter((c) => c.url.endsWith("/assistant/extension-trust")).map((c) => c.header)).toEqual(["assistant"]);
     const detail = calls.find((c) => /example-wechat\/-\/\?entry_lists=1$/.test(c.url));
     expect(detail?.header).toBe("assistant");
@@ -322,13 +322,13 @@ describe("Settings › Connectors' rows", () => {
     expect(host.textContent).not.toContain("助手");
     act(() => rows()[0].click());
     expect(onOpen).toHaveBeenLastCalledWith("wechat");
-    // 工作 made current: its copy, opened by its name
+    // 工作 made current: the same unqualified route opens its copy.
     act(() => chooseManager("m-1"));
     await flush();
     expect(rows()).toHaveLength(1);
     expect(host.textContent).not.toContain("工作");
     act(() => rows()[0].click());
-    expect(onOpen).toHaveBeenLastCalledWith("wechat@m-1");
+    expect(onOpen).toHaveBeenLastCalledWith("wechat");
   });
 
   it("says the current assistant is offline rather than listing nothing", async () => {
@@ -374,14 +374,38 @@ describe("Settings › Extensions' rows", () => {
 
   it("lists the current assistant's copies only, each source with its word and none with an empty tag", async () => {
     setRoster(ROSTER);
-    act(() => root.render(<Extensions open={null} onOpen={() => {}} />));
+    const onOpen = vi.fn();
+    act(() => root.render(<Extensions open={null} onOpen={onOpen} />));
     await flush();
     expect(rows().map((r) => `${r.dataset.extensionRow}@${r.dataset.manager}`).sort()).toEqual(["example-gateway@assistant", "example-wechat@assistant"]);
     const byId = (id: string) => rows().find((r) => r.dataset.extensionRow === id)!;
     expect(tags(byId("example-wechat"))).toEqual([t("lib-extensions.source_builtin")]);
     expect(tags(byId("example-gateway"))).toEqual([]);
+    act(() => byId("example-wechat").click());
+    expect(onOpen).toHaveBeenLastCalledWith("example-wechat");
     act(() => chooseManager("m-1"));
     await flush();
     expect(rows().map((r) => [r.dataset.extensionRow, r.dataset.manager])).toEqual([["example-wechat", "m-1"]]);
+    act(() => byId("example-wechat").click());
+    expect(onOpen).toHaveBeenLastCalledWith("example-wechat");
   });
+});
+
+it.each(["assistant", "m-1"])("keeps an explicit legacy list owner only when it differs from the current assistant (%s)", async (manager) => {
+  setRoster(ROSTER);
+  chooseManager("m-1");
+  const openExtension = vi.fn();
+  const openConnector = vi.fn();
+  await act(async () => root.render(<>
+    <Extensions open={null} manager={manager} onOpen={openExtension} />
+    <ConnectorList manager={manager} onOpen={openConnector} />
+  </>));
+  await flush();
+  const suffix = manager === "m-1" ? "" : "@assistant";
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('[data-extension-row="example-wechat"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-connector-row="wechat"]')!.click();
+  });
+  expect(openExtension).toHaveBeenCalledWith(`example-wechat${suffix}`);
+  expect(openConnector).toHaveBeenCalledWith(`wechat${suffix}`);
 });

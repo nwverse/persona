@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -37,6 +38,9 @@ const (
 	shownProfileEvents  = 20
 	modelProfileRolling = "rollback" // not an id: POST /api/v1/model-profiles/rollback
 	legacyRollbackID    = "previous" // fallback rollback id for legacy single-slot Previous images
+
+	candidatePolicyPace    = "pace"    // the default: linear weekly/short-window pacing
+	candidatePolicyOrdered = "ordered" // strict declared order until a window reaches its reserve
 )
 
 var (
@@ -102,20 +106,24 @@ func profileValue(v string) *string { return &v }
 // older names the tier still answers to (strong for core, standard for dev): a stored plan task, a start-defaults
 // preset or an older client naming one resolves to this tier.
 type ModelTier struct {
-	Launcher       string          `json:"launcher"`
-	Model          string          `json:"model,omitempty"`
-	Effort         string          `json:"effort,omitempty"`
-	Speed          string          `json:"speed,omitempty"`
-	PermissionMode string          `json:"permission_mode,omitempty"`
-	Host           *string         `json:"host,omitempty"` // tier-wide start host. A profile edit can omit it to keep it or send "" to clear it.
-	Description    string          `json:"description,omitempty"`
-	Candidates     []TierCandidate `json:"candidates,omitempty"`
-	Aliases        []string        `json:"aliases,omitempty"`
+	Launcher       string `json:"launcher"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	Speed          string `json:"speed,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+	// CandidatePolicy is "ordered" to prefer this tier's candidates strictly in declared order while every
+	// applicable window remains above its reserve. The default pace policy is stored as "".
+	CandidatePolicy string          `json:"candidate_policy,omitempty"`
+	Host            *string         `json:"host,omitempty"` // tier-wide start host. A profile edit can omit it to keep it or send "" to clear it.
+	Description     string          `json:"description,omitempty"`
+	Candidates      []TierCandidate `json:"candidates,omitempty"`
+	Aliases         []string        `json:"aliases,omitempty"`
 	// Runtime and Channel are candidate 0's runtime and channel (docs/assistant/execution-spec.md): given with no
 	// launcher, a save fills the launcher alias that runs them. The launcher is what runs.
 	Runtime string `json:"runtime,omitempty"`
 	// Channel: see Runtime.
-	Channel string `json:"channel,omitempty"`
+	Channel      string                   `json:"channel,omitempty"`
+	Orchestrator proto.OrchestratorConfig `json:"orchestrator,omitzero"`
 }
 
 // TierCandidate is one launcher a tier may run on, with its model, effort, start speed and permission mode.
@@ -128,13 +136,14 @@ type TierCandidate struct {
 	// Runtime and Channel are the candidate's runtime and channel, as ModelTier's.
 	Runtime string `json:"runtime,omitempty"`
 	// Channel: see Runtime.
-	Channel string `json:"channel,omitempty"`
+	Channel      string                   `json:"channel,omitempty"`
+	Orchestrator proto.OrchestratorConfig `json:"orchestrator,omitzero"`
 }
 
 // first is candidate 0: the flat fields.
 func (t ModelTier) first() TierCandidate {
 	return TierCandidate{Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, Speed: t.Speed, PermissionMode: t.PermissionMode,
-		Runtime: t.Runtime, Channel: t.Channel}
+		Runtime: t.Runtime, Channel: t.Channel, Orchestrator: t.Orchestrator}
 }
 
 // list is every candidate in the user's order; one (the flat fields) for a tier that lists none.
@@ -149,13 +158,13 @@ func (t ModelTier) list() []TierCandidate {
 // so the code after the pick sees the one-candidate tier it always did.
 func (t ModelTier) on(c TierCandidate) ModelTier {
 	return ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: c.Speed, PermissionMode: c.PermissionMode, Host: t.Host, Description: t.Description,
-		Runtime: c.Runtime, Channel: c.Channel}
+		Runtime: c.Runtime, Channel: c.Channel, Orchestrator: c.Orchestrator}
 }
 
 // setFirst replaces candidate 0 with c and keeps the others.
 func (t *ModelTier) setFirst(c TierCandidate) {
 	t.Launcher, t.Model, t.Effort, t.Speed, t.PermissionMode = c.Launcher, c.Model, c.Effort, c.Speed, c.PermissionMode
-	t.Runtime, t.Channel = c.Runtime, c.Channel
+	t.Runtime, t.Channel, t.Orchestrator = c.Runtime, c.Channel, c.Orchestrator
 	if len(t.Candidates) > 0 {
 		t.Candidates = slices.Clone(t.Candidates)
 		t.Candidates[0] = c
@@ -165,6 +174,10 @@ func (t *ModelTier) setFirst(c TierCandidate) {
 // normalize makes the flat fields candidate 0 and drops a list of one (the flat fields say it all), so a tier with
 // one candidate is stored exactly as before. Aliases are trimmed, in order, without repeats.
 func (t *ModelTier) normalize() {
+	t.Orchestrator = t.Orchestrator.Value()
+	if policy, ok := canonicalCandidatePolicy(t.CandidatePolicy); ok {
+		t.CandidatePolicy = policy
+	}
 	if t.Host != nil {
 		if host := strings.TrimSpace(*t.Host); host != "" {
 			t.Host = &host
@@ -177,10 +190,14 @@ func (t *ModelTier) normalize() {
 		t.Candidates = nil
 	case 1:
 		c := t.Candidates[0]
+		c.Orchestrator = c.Orchestrator.Value()
 		t.Candidates = nil
 		t.setFirst(c)
 	default:
 		t.Candidates = slices.Clone(t.Candidates)
+		for i := range t.Candidates {
+			t.Candidates[i].Orchestrator = t.Candidates[i].Orchestrator.Value()
+		}
 		t.setFirst(t.Candidates[0])
 	}
 	var aliases []string
@@ -192,10 +209,31 @@ func (t *ModelTier) normalize() {
 	t.Aliases = aliases
 }
 
-// equal: the same candidates, description and aliases.
+// equal: the same candidates, policy, description and aliases.
 func (t ModelTier) equal(o ModelTier) bool {
 	return t.first() == o.first() && t.startHost() == o.startHost() && t.Description == o.Description && slices.Equal(t.Candidates, o.Candidates) &&
-		slices.Equal(t.Aliases, o.Aliases)
+		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy
+}
+
+// canonicalCandidatePolicy is the stored spelling: "pace" and "" are the default and stored as "". Ordered is the
+// only opt-in policy.
+func canonicalCandidatePolicy(v string) (string, bool) {
+	switch strings.TrimSpace(v) {
+	case "", candidatePolicyPace:
+		return "", true
+	case candidatePolicyOrdered:
+		return candidatePolicyOrdered, true
+	default:
+		return "", false
+	}
+}
+
+// policy is the behaviour the tier asks for; an absent value is the default pace policy.
+func (t ModelTier) policy() string {
+	if t.CandidatePolicy == candidatePolicyOrdered {
+		return candidatePolicyOrdered
+	}
+	return candidatePolicyPace
 }
 
 func (t ModelTier) startHost() string {
@@ -722,11 +760,19 @@ func (s *Service) modelProfilesLocked(ctx context.Context) (modelProfiles, error
 // choice, for core design and implementation; dev: the Agents', for development, debugging and research), each
 // answering to its older name too (strong, standard), as a migrated one does.
 func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, map[string]LauncherModels, map[string]ModelTier, error) {
+	return s.captureModelsWithOptions(ctx, false)
+}
+
+func (s *Service) captureModelsWithOptions(ctx context.Context, pinResolved bool) (map[string]ModelBinding, map[string]LauncherModels, map[string]ModelTier, error) {
 	stored, err := s.readStoredLaunchers(ctx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	ctx = withManagedSnapshot(ctx, stored)
+	var providers []ModelProvider
+	if pinResolved {
+		providers = s.modelProviders(ctx)
+	}
 	purposes := map[string]ModelBinding{}
 	used := map[string]bool{}
 	tiers := map[string]ModelTier{}
@@ -747,6 +793,44 @@ func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, m
 				b.Provider = provider
 			}
 		}
+		var resolvedModel, resolvedEffort string
+		if pinResolved {
+			resolvedModel, resolvedEffort = s.resolveConcreteModelAndEffort(ctx, effective, true, stored)
+			if b.Provider == "" && effective.Provider != "" {
+				b.Provider = effective.Provider
+			}
+			if b.Model == "" && resolvedModel != "" {
+				b.Model = resolvedModel
+			}
+			kind := ""
+			for _, purpose := range modelPurposes {
+				if purpose.ID == id {
+					kind = purpose.Kind
+					break
+				}
+			}
+			var effProv *ModelProvider
+			for i := range providers {
+				if providers[i].ID == effective.Provider {
+					effProv = &providers[i]
+					break
+				}
+			}
+			allowedEfforts := effortLevelsForPurpose(kind, effProv, "")
+			if b.Effort == "" && resolvedEffort != "" && slices.Contains(allowedEfforts, resolvedEffort) {
+				b.Effort = resolvedEffort
+			}
+			if proto.IsOrchestratorModelID(b.Model) {
+				b.Effort = ""
+				if p, err := s.modelPurposeDef(ctx, id); err == nil {
+					if rb := s.resolveBindingFacts(ctx, l, p.ID, p.Name, p.Kind, p.Parent, p.MachineID, b, effective, "", false, providers, stored); rb != nil && rb.Orchestrator != nil {
+						b.Orchestrator = rb.Orchestrator.Value()
+					}
+				}
+			} else {
+				b.Orchestrator = proto.OrchestratorConfig{}
+			}
+		}
 		purposes[id] = b
 		name, ok := strings.CutPrefix(effective.Provider, "launcher.")
 		if !ok {
@@ -756,10 +840,21 @@ func (s *Service) captureModels(ctx context.Context) (map[string]ModelBinding, m
 		tier := map[string]string{"assistant": "core", "agent.new": "dev"}[id]
 		if tier != "" {
 			model := effective.Model
-			if !proto.ValidModelID(model) {
+			effort := effective.Effort
+			orch := effective.Orchestrator
+			if pinResolved {
+				model = resolvedModel
+				effort = cmp.Or(effective.Effort, resolvedEffort)
+				orch = b.Orchestrator
+			} else if !proto.ValidModelID(model) {
 				model = "" // configured before #1644 held models to the rule: the launcher's default, as applyModel runs it
 			}
-			tiers[tier] = ModelTier{Launcher: name, Model: model, Effort: effective.Effort,
+			if proto.IsOrchestratorModelID(model) {
+				effort = ""
+			} else if model != "" {
+				orch = proto.OrchestratorConfig{}
+			}
+			tiers[tier] = ModelTier{Launcher: name, Model: model, Effort: effort, Orchestrator: orch,
 				Description: i18n.T(l, "assistant-model_profiles.tier_"+tier), Aliases: seededTierAliases(tier)}
 		}
 	}

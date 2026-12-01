@@ -95,6 +95,9 @@ type DoctorOptions struct {
 	// Orca says what this machine has of Orca (orcaEngine); nil leaves the orca check out, and so does an Orca that
 	// is not installed.
 	Orca func(context.Context) proto.Engine
+	// SessionRoutes reports sessions reachable through more than one Persona-side route on this computer
+	// (session_routes.go, #12604); nil or returning ok=false leaves the session-routes check out.
+	SessionRoutes func(context.Context, i18n.Lang) (DoctorCheck, bool)
 	// Fix writes the generated files again when they are stale or missing, and (outside the node) writes
 	// ProcessType=Interactive into the LaunchAgent and loads it again.
 	Fix bool
@@ -117,7 +120,8 @@ func DefaultDoctorOptions() (DoctorOptions, error) {
 		Dir: dir, Bin: bin,
 		NodeSock: nodeclient.SocketPath(), RuntimeSock: RuntimeSocketPath(), HerdrSock: herdr.SocketPath(),
 		ClaudeConfigDir: claudeDirOf(home), ClaudeVersion: claudeVersion, ClaudeProbe: claudeProbe,
-		Orca: doctorOrca,
+		Orca:          doctorOrca,
+		SessionRoutes: sessionRoutesCheckFromNode(nodeclient.SocketPath()),
 	}
 	if an := (&Node{home: home, dir: dir, bin: bin}); an.agyInstalled() {
 		opts.AgyHooksFile = an.agyHooksFile()
@@ -147,7 +151,12 @@ func (o *DoctorOptions) withLaunchd(home string) {
 func (o *DoctorOptions) withLaunchAgent(ctx context.Context, home, domain, self string,
 	launchctl func(context.Context, ...string) (string, error)) {
 	label := pickNodeLaunchdLabel(ctx, home, domain, self, launchctl)
-	o.LaunchAgent, o.LaunchdTarget, o.Launchctl = NodeLaunchAgentPath(home, label), domain+"/"+label, launchctl
+	o.LaunchdTarget, o.Launchctl = domain+"/"+label, launchctl
+	if isSMAppServiceNodeLabel(label) {
+		o.LaunchAgent = label
+		return
+	}
+	o.LaunchAgent = NodeLaunchAgentPath(home, label)
 }
 
 // RunDoctor runs the checks. With opts.Fix it first puts right what it may (the generated files; outside the node, the
@@ -254,6 +263,11 @@ func doctorChecks(ctx context.Context, opts DoctorOptions) DoctorReport {
 	add(checkAgentSandboxIn(opts.Dir, opts.Lang))
 	if opts.LaunchAgent != "" {
 		add(checkLaunchAgent(inspectLaunchAgent(ctx, opts), opts))
+	}
+	if opts.SessionRoutes != nil {
+		if c, ok := opts.SessionRoutes(ctx, opts.Lang); ok {
+			add(c)
+		}
 	}
 	if pre != nil {
 		add(<-pre)

@@ -103,6 +103,7 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 		}
 	}
 	st.lastErr = nil
+	r.reads++
 	var body, note string
 	var err error
 	switch c.objType {
@@ -368,7 +369,14 @@ func (r *run) bitableBody(ctx context.Context, token string) (string, error) {
 			if tok != "" {
 				q["page_token"] = tok
 			}
-			if err := r.sess.getJSON(ctx, request{family: famBitable, op: "list records", path: base + "/" + pathEsc(t.TableID) + "/records", query: q}, &data); err != nil {
+			if err := r.sess.getJSON(ctx, request{
+				family: famBitable,
+				op:     "search records",
+				method: "POST",
+				path:   base + "/" + pathEsc(t.TableID) + "/records/search",
+				query:  q,
+				body:   map[string]any{},
+			}, &data); err != nil {
 				return "", err
 			}
 			for _, it := range data.Items {
@@ -435,11 +443,18 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 		r.docs[key] = st
 		r.docOrder = append(r.docOrder, key)
 	}
-	if known := r.known[key]; known.ok {
-		// A minute does not change once made: the index's revision stands, only the source is new.
+	if st.fetched {
+		// Read already in this run (listed and linked, say): one more source.
+		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: st.doc.Revision})
+		return nil
+	}
+	if known := r.known[key]; known.ok && (known.rec.Revision > 0 || known.rec.BodyHash != "") {
+		// A minute does not change once made: the index's revision stands, only the source is new. One kept only as
+		// its reason (revision 0, no body) is tried again.
 		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: known.rec.Revision})
 		return nil
 	}
+	r.reads++
 	var data struct {
 		Minute struct {
 			Title      string `json:"title"`
@@ -452,7 +467,15 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 		if passing(err) {
 			return err
 		}
-		return nil // not the owner's to read: skipped
+		// Not the owner's to read (no permission on this one, deleted): kept as its link and the reason at revision
+		// 0, never skipped silently, so the knowledge base and the hub's log say why; a readable read replaces it.
+		st.lastErr = err
+		if st.doc.Title == "" {
+			st.doc.Title = cmpString(l.url, l.token)
+		}
+		st.setContent(0, "", unreadableReason(err), 0)
+		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: 0})
+		return nil
 	}
 	created := parseUnix(data.Minute.CreateTime)
 	rev := created / 1000
@@ -465,16 +488,17 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 		st.doc.At = time.Unix(rev, 0).UTC()
 	}
 	raw, _, err := r.sess.download(ctx, request{family: famMinutes, op: "minute transcript", path: "/open-apis/minutes/v1/minutes/" + pathEsc(l.token) + "/transcript", query: map[string]string{"need_speaker": "true", "file_format": "txt"}}, transcriptMost)
-	body := ""
+	body, note := "", ""
 	switch {
 	case err == nil:
 		body = strings.TrimSpace(string(raw))
 	case passing(err):
 		return err
 	default:
-		rev = 0 // the title only; a readable transcript replaces it later
+		st.lastErr = err
+		rev, note = 0, unreadableReason(err) // the title and why only; a readable transcript replaces it later
 	}
-	st.setContent(rev, body, "", 0)
+	st.setContent(rev, body, note, 0)
 	st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: rev})
 	return nil
 }

@@ -4,6 +4,7 @@
 // take a screenshot into the message box, or pick an element and comment on it for the agent. Logic in lib/preview.ts.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, enc, errorText } from "../../lib/api";
+import { readElementBounds, sameBounds, type PaneBounds } from "../../lib/comment-marks";
 import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
 import {
@@ -521,6 +522,24 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const authRetriesRef = useRef(0);
   const pendingActionRef = useRef<PendingAction | null>(null);
   const key = commentKey(mid, sid);
+  const [previewBounds, setPreviewBounds] = useState<PaneBounds | null>(null);
+
+  useEffect(() => {
+    if (!picked || !key) return;
+    const sync = () => {
+      const next = readElementBounds(box.current);
+      setPreviewBounds((prev) => (sameBounds(prev, next) ? prev : next));
+    };
+    sync();
+    const el = box.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    if (ro && el) ro.observe(el);
+    window.addEventListener("resize", sync);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", sync);
+    };
+  }, [picked, key]);
 
   // A pick or screenshot borrows the stream without changing the server's preferred view.
   const returnToDirect = () => {
@@ -1423,6 +1442,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       {picked && key && (
         <LineBox
           where={`${picked.selector} · ${addressOf(picked.url, port)}`}
+          bounds={previewBounds}
           onCancel={closeComment}
           onAdd={(body) => {
             addCodeComment(key, elementQuote(picked, { mid, sid, cwd, port }), body);

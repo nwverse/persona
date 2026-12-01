@@ -7,6 +7,7 @@ import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
 import { healthReadOnlyRoute } from "./health-archive";
+import { resetSeenVisit } from "./seen-rows";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -70,7 +71,7 @@ export type Route =
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
   | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month"; date?: string }
-  | { name: "extension"; extension: string; ui: string }
+  | { name: "extension"; extension: string; ui: string; state?: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
   // where Feishu / Lark sends the owner back after allowing a bot's app to read as them (`?code=&state=`, the daily sync's
@@ -163,7 +164,9 @@ export function parse(path: string, search = ""): Route {
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
   if ((p[0] === "extension" || p[0] === "plugin") && p[1] && p[2]) {
     // a reserved id a feature module draws is unknown while the module is off (core/module-host.ts)
-    return moduleExtensionAt(p[1]) === "absent" ? notFound(path, search) : { name: "extension", extension: p[1], ui: p[2] };
+    if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
+    const state = new URLSearchParams(search).get("state");
+    return state ? { name: "extension", extension: p[1], ui: p[2], state } : { name: "extension", extension: p[1], ui: p[2] };
   }
   if (p[0] === "todos") {
     // the link's own query (#9930): reading the page's made routeAt() on a /todos?id= link open the to-do on screen
@@ -288,7 +291,7 @@ export function routePath(r: Route): string {
       return s ? `/todos?${s}` : "/todos";
     }
     case "extension":
-      return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}`;
+      return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}${r.state ? `?state=${encodeURIComponent(r.state)}` : ""}`;
     case "subscriptions":
       return "/subscriptions";
     case "lark-oauth":
@@ -317,14 +320,36 @@ export function withWorkView(r: Route, work: boolean): Route {
 const listeners = new Set<() => void>();
 // A replace can change a page's history state without changing its address (#12055): route readers still draw again.
 let revision = 0;
+function visitPage(): string {
+  if (typeof location === "undefined") return "";
+  const path = stripBase(location.pathname);
+  if (!path.startsWith("/s/") && !path.startsWith("/t/")) return path;
+  const route = parse(path);
+  // A sidebar session opens at /s and can resolve to a pane at /t. Both show the same Agent.
+  return (route.name === "session" || route.name === "tab") && route.sid
+    ? routePath({ name: "session", mid: route.mid, sid: route.sid })
+    : path;
+}
+let lastVisitPage = visitPage();
+
+function routeChanged() {
+  // Opening a panel or changing a view within a page keeps the reading order.
+  const page = visitPage();
+  if (page !== lastVisitPage) {
+    lastVisitPage = page;
+    resetSeenVisit(true);
+  }
+  revision++;
+  listeners.forEach((l) => l());
+}
+
 // The address Back / Forward last landed on, until a page takes it (takeReturn) or the app navigates on: a page that
 // remembers where it was scrolled puts it back only on a return, and a fresh visit starts at the top (#5133).
 let returnedTo = "";
 if (typeof addEventListener !== "undefined") {
   addEventListener("popstate", () => {
     returnedTo = location.pathname + location.search;
-    revision++;
-    listeners.forEach((l) => l());
+    routeChanged();
   });
 }
 
@@ -356,8 +381,16 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   if (replace) history.replaceState(state ?? history.state, "", to);
   else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
-  revision++;
-  listeners.forEach((l) => l());
+  routeChanged();
+}
+
+/** Returns the app-relative path without `?state=` when present, or null if `state` is absent. */
+export function stripExtensionState(pathname = location.pathname, search = location.search): string | null {
+  const q = new URLSearchParams(search);
+  if (!q.has("state")) return null;
+  q.delete("state");
+  const rest = q.toString();
+  return `${stripBase(pathname)}${rest ? `?${rest}` : ""}`;
 }
 
 /** The route shows this agent's chat: its own address (/s/…) or its tab's (/t/…/<sid>). */

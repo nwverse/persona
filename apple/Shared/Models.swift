@@ -284,7 +284,7 @@ nonisolated struct MachineEngine: RawRepresentable, Codable, Hashable, CaseItera
         case .herdr: String(localized: "herdr in a terminal")
         case .herdrApp: String(localized: "Terminals in the desktop app")
         case .herdrBoth: String(localized: "Sessions from both the terminal and the desktop app")
-        case .orca: String(localized: "Terminals in Orca")
+        case .orca: String(localized: "Terminals and chats in Orca")
         case .tern: String(localized: "Terminals in Tern")
         case .rex: String(localized: "Terminals in Rex")
         case .paseo: String(localized: "Agents in Paseo")
@@ -293,6 +293,22 @@ nonisolated struct MachineEngine: RawRepresentable, Codable, Hashable, CaseItera
         case .noEngine: String(localized: "Sessions of the desktop apps only")
         default: nil
         }
+    }
+
+    /// The hosts a single engine stands for, as the hub's `EngineHostsOf`: herdr and Herdr App for herdr + Herdr App,
+    /// else itself.
+    static func hosts(of engine: Self) -> [String] {
+        engine == .herdrBoth ? [Self.herdr.rawValue, Self.herdrApp.rawValue] : [engine.rawValue]
+    }
+
+    /// The default host a single engine stands for: herdr for herdr + Herdr App, else itself.
+    static func defaultHost(of engine: Self) -> String { engine == .herdrBoth ? Self.herdr.rawValue : engine.rawValue }
+
+    /// An engine's or a terminal host's name as people see it ("Orca", "Herdr App"), never its raw id: host badges and
+    /// the words that name a session's engine (#17056, the web's `engineName`). A host this app does not know keeps its id.
+    static func displayName(_ id: String) -> String {
+        guard !id.isEmpty, id != Self.noEngine.rawValue else { return id }
+        return Self(rawValue: id).name
     }
 
     init(from decoder: Decoder) throws {
@@ -311,6 +327,7 @@ nonisolated struct DetectedEngine: Codable, Hashable, Identifiable, Sendable {
     var available: Bool
     var version: String?
     var note: String?
+    var state: String? = nil
 }
 
 /// What a Mac can do for the live-screen hardware video channel (#3954, docs/extensions/computer-use.md "Live screen
@@ -658,8 +675,47 @@ nonisolated struct ComputerJob: Codable, Hashable, Sendable {
 }
 
 extension Machine {
-    var engineName: String {
+    nonisolated var engineName: String {
         engineHosts?.isEmpty == true ? MachineEngine.noEngine.name : engines.first { $0.id == engine.rawValue }?.name ?? engine.name
+    }
+
+    /// An engine's name on this computer: the node's own words, else this app's (`MachineEngine.displayName`).
+    nonisolated func engineName(_ id: String) -> String {
+        if let named = engines.first(where: { $0.id == id })?.name, !named.isEmpty { return named }
+        return MachineEngine.displayName(id)
+    }
+
+    /// The computer enables several engines that no single choice stands for (herdr, Orca and Paseo checked on the web,
+    /// #17052): Choose Engine can show only one, so it names the set, points to the web to edit it, and a pick inside it
+    /// only moves the default (`EngineSelectionModel.saveOf`). herdr with Herdr App and herdr the default is the
+    /// herdr + Herdr App choice, not a set. The same rule as Android's `Engines.isSet`.
+    nonisolated var isEngineSet: Bool {
+        guard let hosts = engineHosts, hosts.count >= 2 else { return false }
+        let fallback = engine.rawValue
+        let chosen = engineDefault.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        return Set(hosts) != Set(MachineEngine.hosts(of: engine)) || chosen != MachineEngine.defaultHost(of: engine)
+    }
+
+    /// A set's default engine, where new sessions from the phone start; the computer's engine from a hub that sent none.
+    nonisolated var engineSetDefault: String {
+        if let engineDefault, !engineDefault.isEmpty, engineHosts?.contains(engineDefault) == true { return engineDefault }
+        return engine.rawValue.isEmpty ? MachineEngine.herdr.rawValue : engine.rawValue
+    }
+
+    /// A set's engines by name, in the hub's order: "herdr + Orca + Paseo".
+    nonisolated var engineSetNames: String { (engineHosts ?? []).map { engineName($0) }.joined(separator: " + ") }
+
+    /// What the machine page says the computer runs: the whole set when no single choice stands for it, else its engine.
+    nonisolated var engineSummary: String { isEngineSet ? engineSetNames : engineName }
+
+    /// The engines the computer enables: its host set, else the set its single engine stands for (an older hub).
+    nonisolated var enabledHosts: [String] { engineHosts ?? MachineEngine.hosts(of: engine) }
+
+    /// The engine its new sessions start in, by name, for words that say where to start one ("in Orca on this machine");
+    /// herdr for a computer with no terminal engine, as Android says it.
+    nonisolated var startEngineName: String {
+        guard engineHosts?.isEmpty != true else { return MachineEngine.herdr.name }
+        return engineName(isEngineSet ? engineSetDefault : (defaultStartHost ?? engine.rawValue))
     }
 
     /// The host a new session uses without a workspace. Older hubs report only the legacy engine.
@@ -776,9 +832,6 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     var runtimeAgent: String? { agentType?.isEmpty == false ? agentType : agent }
     /// Starting it needs a first message: a Codex on a computer that cannot open it without one.
     var needsFirstMessage: Bool { isCodex && promptOptional != true }
-    /// It runs omp (docs/integrations/omp.md): omp's own config.yml picks its model and thinking level, so a start on it
-    /// takes no permission mode, effort, ultracode or model, and its first message goes with the start.
-    var isOmp: Bool { runtimeAgent == "omp" }
 
     enum CodingKeys: String, CodingKey {
         case name, model, agent, assistant, health, source
@@ -880,6 +933,74 @@ nonisolated struct UnavailableLauncher: Codable, Identifiable, Hashable, Sendabl
     }
 }
 
+/// Server catalog defaults for an Antigravity Orchestrator model (`orchestrator` on `AgentModel`).
+nonisolated struct OrchestratorSpec: Codable, Hashable, Sendable {
+    var defaultPlanner: String? = nil
+    var defaultExecutor: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case defaultPlanner = "default_planner"
+        case defaultExecutor = "default_executor"
+    }
+}
+
+/// Selected planner and executor sub-models for an Antigravity Orchestrator model (`orchestrator` wire object).
+nonisolated struct OrchestratorConfig: Codable, Hashable, Sendable {
+    var planner: String? = nil
+    var executor: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case planner, executor
+    }
+
+    init(planner: String? = nil, executor: String? = nil) {
+        self.planner = planner
+        self.executor = executor
+    }
+
+    var isEmpty: Bool { Self.clean(planner) == nil && Self.clean(executor) == nil }
+
+    func normalized() -> OrchestratorConfig? {
+        let p = Self.clean(planner)
+        let e = Self.clean(executor)
+        guard p != nil || e != nil else { return nil }
+        return OrchestratorConfig(planner: p, executor: e)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let planner = Self.clean(planner) { try c.encode(planner, forKey: .planner) }
+        if let executor = Self.clean(executor) { try c.encode(executor, forKey: .executor) }
+    }
+
+    private static func clean(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+}
+
+/// Local CLI configuration defaults reported for an unmanaged launcher without exposing host paths.
+nonisolated struct LocalCLIDefault: Codable, Hashable, Sendable {
+    var model: String?
+    var modelName: String?
+    var effort: String?
+    var orchestrator: OrchestratorConfig? = nil
+    var originFile: String?
+    var settingsTarget: String?
+    var warning: String?
+    var ignoredModel: String?
+    var suggestedModel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case model, effort, orchestrator, warning
+        case modelName = "model_name"
+        case originFile = "origin_file"
+        case settingsTarget = "settings_target"
+        case ignoredModel = "ignored_model"
+        case suggestedModel = "suggested_model"
+    }
+}
+
 /// What a launcher's agent offers in its own /model menu (`GET /api/v1/machines/{id}/launchers/{name}/models`,
 /// docs/assistant/model-config.md「Choosing a model for a new Agent」): Claude Code's aliases and its gateway's models, or Codex's model/list.
 nonisolated struct LauncherModels: Codable, Hashable, Sendable {
@@ -894,10 +1015,12 @@ nonisolated struct LauncherModels: Codable, Hashable, Sendable {
 
     /// The node confirms this launcher and host can honor a model for this start. Absent on older nodes.
     var supportsStartModel: Bool? = nil
+    var localDefault: LocalCLIDefault? = nil
 
     enum CodingKeys: String, CodingKey {
         case agent, models, locked, machine
         case supportsStartModel = "supports_start_model"
+        case localDefault = "local_default"
     }
 
     /// The agent takes a model ID typed by hand (#1644): Claude Code's `--model` / `/model` and Codex's `--model` take any
@@ -929,14 +1052,19 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
     /// Other spellings the hub folded into this row because they run the same model and context window (#10365).
     /// Absent from an older hub, which lists every spelling as its own row.
     var aliases: [String]?
+    /// Map of effort level -> effort-suffixed model ID for launchers like Antigravity.
+    var effortModels: [String: String]? = nil
+    /// Default planner/executor role models reported for Antigravity Orchestrator catalog entries.
+    var orchestrator: OrchestratorSpec? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, description, resolved, efforts, custom, aliases
-        case isDefault = "default", defaultEffort = "default_effort"
+        case id, name, description, resolved, efforts, custom, aliases, orchestrator
+        case isDefault = "default", defaultEffort = "default_effort", effortModels = "effort_models"
     }
 
     init(id: String, name: String, description: String? = nil, resolved: String? = nil, isDefault: Bool = false,
-         efforts: [String]? = nil, defaultEffort: String? = nil, custom: Bool = false, aliases: [String]? = nil) {
+         efforts: [String]? = nil, defaultEffort: String? = nil, custom: Bool = false, aliases: [String]? = nil,
+         effortModels: [String: String]? = nil, orchestrator: OrchestratorSpec? = nil) {
         self.id = id
         self.name = name
         self.description = description
@@ -946,6 +1074,8 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         self.defaultEffort = defaultEffort
         self.custom = custom
         self.aliases = aliases
+        self.effortModels = effortModels
+        self.orchestrator = orchestrator
     }
 
     init(from decoder: Decoder) throws {
@@ -959,6 +1089,8 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
         custom = try c.decodeIfPresent(Bool.self, forKey: .custom) ?? false
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases)
+        effortModels = try c.decodeIfPresent([String: String].self, forKey: .effortModels)
+        orchestrator = try c.decodeIfPresent(OrchestratorSpec.self, forKey: .orchestrator)
     }
 }
 
@@ -1023,6 +1155,9 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     var rewind: Bool?
     /// Rewind Code and Chat as well (`rewind_code`).
     var rewindCode: Bool?
+    /// In-place message editing (`edit_in_place`, #18238): server supports `target_item_id`, `edit_group_id`,
+    /// `reuse_images_from_item_id`, and historical branch endpoints.
+    var editInPlace: Bool?
     /// The permission modes an agent that is not Claude Code's takes (#8261, `permission_modes`: Paseo's Grok, OpenCode
     /// or Codex): `default`, its own approval, and `bypassPermissions` where it has an Allow Everything
     /// (`Session.listedModes`). Nil from an older node, on any other row, or a value this app cannot read.
@@ -1031,6 +1166,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case read, send, interrupt, approve, terminal, attach, modes, takeover, close, rename, model, rewind
         case rewindCode = "rewind_code"
+        case editInPlace = "edit_in_place"
         case permissionModes = "permission_modes"
     }
 
@@ -1049,6 +1185,7 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
         model = try? c.decodeIfPresent(Bool.self, forKey: .model)
         rewind = try? c.decodeIfPresent(Bool.self, forKey: .rewind)
         rewindCode = try? c.decodeIfPresent(Bool.self, forKey: .rewindCode)
+        editInPlace = try? c.decodeIfPresent(Bool.self, forKey: .editInPlace)
         permissionModes = try? c.decodeIfPresent([String].self, forKey: .permissionModes)
     }
 }
@@ -1238,6 +1375,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
     var contextWindow: Int? = nil
+    /// When this Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes
+    /// to it again (#18249, `prompt_cache`, `PromptCacheText`); nil for a smaller context, other agents, an older node.
+    var promptCache: PromptCache? = nil
     /// Claude Code's session-only ultracode switch (#3427, docs/protocol/protocol.md "Claude Code ultracode"): what the
     /// node last saw, nil while unknown (no evidence yet, an older node, not Claude); never what was asked for.
     var ultracode: Bool? = nil
@@ -1253,6 +1393,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var assistant: Bool
     /// An assistant conversation moved out of the sidebar (listed under Archived; nothing is deleted).
     var archived: Bool? = nil
+    /// Guest conversation flag (`guest`, #18238); guest sessions do not support rewind or in-place editing.
+    var guest: Bool? = nil
+    /// Runtime/model switch currently in flight (`switching`, #18238); transiently blocks rewind/edit.
+    var switching: Bool? = nil
+    /// Server-reported pending input awaiting delivery (`pending_input`, #18238); transiently blocks rewind/edit.
+    var pendingInput: Bool? = nil
     /// Manager-owned visibility; active supervised tasks are exempt.
     var hiddenByDirectory: Bool? = nil
     /// The assistant's space it belongs to (the hub's `space`, docs/assistant/health.md): `healthSpace` for a health conversation,
@@ -1261,6 +1407,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var spaceKind: String?
     /// Terminal host reported by the hub ("herdr", "herdr-core", "orca", "tern", "rex", "botmux"); optional on older hubs.
     var host: String? = nil
+    /// The other engine hosts that have this session open too (docs/integrations/engines.md "Host sets"): this row's host
+    /// owns it and takes its messages; nil when none, and from older nodes.
+    var alsoOpenIn: [String]? = nil
     var spaceID: String?
     var spaceName: String?
     var spaceIndex: Int?
@@ -1281,7 +1430,12 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// project → branch → agents with them (`RepoPlace`).
     var worktree: String? = nil
     var branch: String? = nil
+    /// The legacy state the hub still sends (`state`, frozen): read only by `AgentViewFallback` and the screens not yet
+    /// moved to `agentView` (docs/plans/plan-typed-core.md, P5b).
     var state: AgentState
+    /// Its five-phase view as the hub's manager computed it (`view`, docs/protocol/agent-states.md "Five phases"): nil
+    /// from a hub without `agent_view`. Read through `agentView`, which falls back to `AgentViewFallback`.
+    var view: AgentView? = nil
     var seenAt: Date?
     /// When the hub saw it enter its current state (`state_since`).
     var stateSince: Date? = nil
@@ -1416,24 +1570,20 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// Awaiting Reply (#5096): seen, stopped on a question to the user nobody answered yet, and not muted. The one rule
     /// for the lists' order and folds (`AgentListOrder.awaitsReply`) and for every word, color and question a row shows:
     /// a muted one is plain Seen everywhere, so callers say whether it is muted.
-    func awaitsYourReply(muted: Bool) -> Bool { state == .idle && awaitsReply && !muted }
-    func isJustFinished(muted: Bool) -> Bool { state == .idle && work?.justFinished == true && !muted }
+    func awaitsYourReply(muted: Bool) -> Bool { agentView.asksSeen && !muted }
+    func isJustFinished(muted: Bool) -> Bool { agentView.isJustFinished && !muted }
 
-    /// Group actions check mute preferences only for flagged idle rows.
+    /// Group actions check mute preferences only for flagged idle rows. Marking it seen changes nothing here: the hub's
+    /// next list says it is seen (an optimistic update never invents a state, docs/plans/plan-typed-core.md 2.4).
     func needsSeen(muted: @autoclosure () -> Bool = false) -> Bool {
-        state == .unread || (isJustFinished(muted: false) && !muted())
-    }
-
-    mutating func markLocallySeen() {
-        if state == .unread { state = .idle }
-        if work?.justFinished == true { work?.justFinished = nil }
+        agentView.isUnseen || (isJustFinished(muted: false) && !muted())
     }
 
     /// Waiting in the background (#6045): working, but all it runs is waiting. Shown apart from Working and lighter, and
     /// left out of Working's counts and filter; whatever acts on a working agent (stop, queue) still treats it as one.
     /// A list copy whose state was rewritten to working because a child is working is not waiting in the background.
     var waitsInBackground: Bool {
-        state == .working && backgroundWaiting && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
+        agentView.waitsInBackground && (children?.working ?? 0) == 0 && (children?.needsYou ?? 0) == 0
     }
     /// How many subagents the row says are running: its own reported count and its working folded children, once.
     var shownRunningChildren: Int { ChildSessions.shownRunning(self) }
@@ -1455,12 +1605,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
     /// The state counts and the quick filters go by: one that only waits in the background is counted with the quiet
     /// ones, not as Working (#6045).
-    var countedState: AgentState { waitsInBackground ? .idle : state }
+    /// Read off its view (`AgentView.legacyState`) for the screens that still take a legacy state.
+    var countedState: AgentState { waitsInBackground ? .idle : agentView.legacyState }
     /// Unique across groups; for the default group exactly what it always was.
     var id: String { (hubGroup.map { $0 + "|" } ?? "") + machineID + "/" + sessionID }
     /// What lists sort by, newest first: a working agent's updated_at moves on every step, so working ones keep
     /// the time they started working and stay put.
-    var sortDate: Date { (state == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
+    var sortDate: Date { (agentView.phase == .working ? stateSince : nil) ?? updatedAt ?? .distantPast }
     var key: SessionKey { SessionKey(group: group, machineID: machineID, sessionID: sessionID) }
     var machineRef: MachineRef { MachineRef(group: group, id: machineID) }
     /// The group it came from ("" = the default group).
@@ -1561,20 +1712,41 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The host tool it lives in, from its pane ref: `botmux:…`, `orca:…`, `herdr-core:…`, `tern:…`; any other pane is
     /// herdr's (its ids go bare and may hold a colon); nil without a pane. Keep the kinds in step with Kinds in
     /// server/internal/host/host.go.
-    var hostKind: String? {
-        guard let paneID, !paneID.isEmpty else { return nil }
+    var hostKind: String? { paneID.flatMap(Self.hostKind(pane:)) }
+
+    /// `hostKind` of a pane id; nil for an empty one.
+    static func hostKind(pane paneID: String) -> String? {
+        guard !paneID.isEmpty else { return nil }
         let kind = paneID.firstIndex(of: ":").map { String(paneID[..<$0]) } ?? ""
         return ["orca", "herdr-core", "botmux", "tern", "rex"].contains(kind) ? kind : "herdr"
     }
 
-    /// Where it was opened (#2526): a botmux session is a Feishu group's topic, a herdr, Tern or Rex pane a terminal; nil
-    /// for the rest (Orca, runtimes, apps), which carry no source label.
+    /// Where it was opened (#2526): a botmux session is a Feishu group's topic, a terminal engine's pane (herdr, Herdr
+    /// App, Orca, Tern, Rex) a terminal, an Orca chat (Orca's own conversation, no terminal) a desktop app (#17056, the
+    /// web's `sessionSource`); nil for the rest (other runtimes and apps), which carry no source label.
     var source: SessionSource? {
+        if isOrcaChat { return .desktop }
         switch hostKind {
-        case "botmux": .feishu
-        case "herdr", "herdr-core", "tern", "rex": .terminal
-        default: nil
+        case "botmux": return .feishu
+        case "herdr", "herdr-core", "orca", "tern", "rex": return .terminal
+        default: return nil
         }
+    }
+
+    /// An Orca chat: Orca's own conversation around an agent, listed by the node's Orca bridge with no terminal (#17056,
+    /// Android's `isOrcaChat`).
+    var isOrcaChat: Bool { sourceKind == "runtime" && sourceInstanceID == MachineEngine.orca.rawValue }
+
+    /// The engine its terminal or its workspace is in, by name, for the words that say where its tab or workspace is
+    /// renamed or that it isn't running there (#17056, the web's `sessionEngineName`): its pane's host, else its space's
+    /// kind when that is an engine (an Orca chat has no pane), else herdr.
+    var engineName: String { Self.engineName(host: hostKind, spaceKind: spaceKind) }
+
+    /// `engineName` for a pane's host or a space's kind, either of which may be missing.
+    static func engineName(host: String?, spaceKind: String?) -> String {
+        let kind = host ?? spaceKind ?? ""
+        let known = MachineEngine.allCases.contains(MachineEngine(rawValue: kind))
+        return MachineEngine.displayName(known ? kind : MachineEngine.herdr.rawValue)
     }
 
     var isCodex: Bool { agent == "codex" || sourceKind == "codex_app_server" || sourceKind == "codex_history" }
@@ -1681,13 +1853,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case agentLabelHint = "agent_label"
         case agentSurface = "agent_surface"
         case permissionMode = "permission_mode", bypassAvailable = "bypass_available", bypassPending = "bypass_pending"
-        case contextTokens = "context_tokens", contextWindow = "context_window"
+        case contextTokens = "context_tokens", contextWindow = "context_window", promptCache = "prompt_cache"
         case ultracode, ultracodeNote = "ultracode_note", ultracodePending = "ultracode_pending", ultracodeLostAt = "ultracode_lost_at"
         case repoRoot = "repo_root", worktree, branch
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
-             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, state,
+             workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
-             spaceKind = "space_kind", host, spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
+             spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
              updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
@@ -1759,6 +1931,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         modelPick = (try? c.decodeIfPresent(ModelPick.self, forKey: .modelPick)).flatMap { $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
+        promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
         // An odd ultracode field never drops the session; omitted is unknown (an older hub or node), not off.
         ultracode = (try? c.decodeIfPresent(Bool.self, forKey: .ultracode)).flatMap { $0 }
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
@@ -1769,10 +1942,14 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
             ?? legacy.decodeIfPresent(Bool.self, forKey: HubNaming.Field(LegacyNames.startedByField)) ?? false
         assistant = try c.decodeIfPresent(Bool.self, forKey: .assistant) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
+        guest = try? c.decodeIfPresent(Bool.self, forKey: .guest)
+        switching = try? c.decodeIfPresent(Bool.self, forKey: .switching)
+        pendingInput = try? c.decodeIfPresent(Bool.self, forKey: .pendingInput)
         hiddenByDirectory = try c.decodeIfPresent(Bool.self, forKey: .hiddenByDirectory)
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
+        alsoOpenIn = (try? c.decodeIfPresent([String].self, forKey: .alsoOpenIn)).flatMap { $0.isEmpty ? nil : $0 }
         spaceID = try c.decodeIfPresent(String.self, forKey: .spaceID)
         spaceName = try c.decodeIfPresent(String.self, forKey: .spaceName)
         spaceIndex = try c.decodeIfPresent(Int.self, forKey: .spaceIndex)
@@ -1803,6 +1980,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         workflows = (try? c.decodeIfPresent([Lossy<WorkflowRun>].self, forKey: .workflows))?.compactMap(\.value)
         ports = try c.decodeIfPresent([ListeningPort].self, forKey: .ports)
         state = try c.decodeIfPresent(AgentState.self, forKey: .state) ?? AgentState(status: status)
+        // An odd view never drops the session: the row falls back to `AgentViewFallback`.
+        view = (try? c.decodeIfPresent(AgentView.self, forKey: .view)).flatMap { $0 }
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         lastText = try c.decodeIfPresent(String.self, forKey: .lastText)
         asks = (try? c.decodeIfPresent(String.self, forKey: .asks)).flatMap { $0 } // an odd one never drops the session
@@ -1922,6 +2101,8 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
     var resetsAt: Date? = nil
     var attempts: Int? = nil
     var max: Int? = nil
+    /// The owner put off the work-card decision.
+    var deferred: Bool? = nil
     /// A recently finished turn nobody has seen. Hubs predating the flag omit it.
     var justFinished: Bool? = nil
     /// The agent it waits for.
@@ -1933,7 +2114,7 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
     var closeout: Closeout? = nil
 
     enum CodingKeys: String, CodingKey {
-        case phase, on, line, wait, then, attempts, max, agent, artifacts, closeout
+        case phase, on, line, wait, then, attempts, max, deferred, agent, artifacts, closeout
         case wakeAt = "wake_at", resetsAt = "resets_at", justFinished = "just_finished"
     }
 
@@ -1948,6 +2129,7 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
         resetsAt = try c.decodeIfPresent(Date.self, forKey: .resetsAt)
         attempts = try c.decodeIfPresent(Int.self, forKey: .attempts)
         max = try c.decodeIfPresent(Int.self, forKey: .max)
+        deferred = try? c.decodeIfPresent(Bool.self, forKey: .deferred)
         justFinished = try c.decodeIfPresent(Bool.self, forKey: .justFinished)
         agent = try c.decodeIfPresent(WorkAgent.self, forKey: .agent)
         // New (#3612): one that does not decode is as if there were none, never the whole work state failing.
@@ -2415,7 +2597,7 @@ extension Session {
     }
 
     /// Idle or unclassified: folded away in busy spaces (an Awaiting Reply one stays out: `AgentListOrder.stays`).
-    nonisolated var isQuiet: Bool { state == .idle || state == .unknown }
+    nonisolated var isQuiet: Bool { agentView.isQuiet }
 }
 
 /// Unified agent state (docs/protocol/agent-states.md), computed by the hub from herdr status, pending interactions and
@@ -2654,10 +2836,64 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     var botmux: [BotmuxMessage]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case items, tools, thoughts, until, images, tasks, changes, usage, botmux
+        case items, tools, thoughts, until, images, tasks, changes, usage, botmux, calls
         case toolViews = "tool_views"
         case supervisionUser = "supervision_user"
         case throughSeq = "through_seq", throughID = "through_id"
+    }
+
+    init(items: Int, tools: Int, thoughts: Int, until: Date? = nil, throughSeq: Int, throughID: String,
+         images: [FoldImage]? = nil, tasks: [FoldTasks]? = nil, supervisionUser: Bool? = nil,
+         changes: [FoldChange]? = nil, usage: [TokenUsage]? = nil, toolViews: [FoldToolView]? = nil,
+         botmux: [BotmuxMessage]? = nil) {
+        self.items = items
+        self.tools = tools
+        self.thoughts = thoughts
+        self.until = until
+        self.throughSeq = throughSeq
+        self.throughID = throughID
+        self.images = images
+        self.tasks = tasks
+        self.supervisionUser = supervisionUser
+        self.changes = changes
+        self.usage = usage
+        self.toolViews = toolViews
+        self.botmux = botmux
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let calls = (try? c.decodeIfPresent(Int.self, forKey: .calls)) ?? 0
+        items = (try? c.decodeIfPresent(Int.self, forKey: .items)) ?? calls
+        tools = (try? c.decodeIfPresent(Int.self, forKey: .tools)) ?? calls
+        thoughts = (try? c.decodeIfPresent(Int.self, forKey: .thoughts)) ?? 0
+        until = try? c.decodeIfPresent(Date.self, forKey: .until)
+        throughSeq = (try? c.decodeIfPresent(Int.self, forKey: .throughSeq)) ?? 0
+        throughID = (try? c.decodeIfPresent(String.self, forKey: .throughID)) ?? ""
+        images = try? c.decodeIfPresent([FoldImage].self, forKey: .images)
+        tasks = try? c.decodeIfPresent([FoldTasks].self, forKey: .tasks)
+        supervisionUser = try? c.decodeIfPresent(Bool.self, forKey: .supervisionUser)
+        changes = try? c.decodeIfPresent([FoldChange].self, forKey: .changes)
+        usage = try? c.decodeIfPresent([TokenUsage].self, forKey: .usage)
+        toolViews = try? c.decodeIfPresent([FoldToolView].self, forKey: .toolViews)
+        botmux = try? c.decodeIfPresent([BotmuxMessage].self, forKey: .botmux)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(items, forKey: .items)
+        try c.encode(tools, forKey: .tools)
+        try c.encode(thoughts, forKey: .thoughts)
+        try c.encodeIfPresent(until, forKey: .until)
+        try c.encode(throughSeq, forKey: .throughSeq)
+        try c.encode(throughID, forKey: .throughID)
+        try c.encodeIfPresent(images, forKey: .images)
+        try c.encodeIfPresent(tasks, forKey: .tasks)
+        try c.encodeIfPresent(supervisionUser, forKey: .supervisionUser)
+        try c.encodeIfPresent(changes, forKey: .changes)
+        try c.encodeIfPresent(usage, forKey: .usage)
+        try c.encodeIfPresent(toolViews, forKey: .toolViews)
+        try c.encodeIfPresent(botmux, forKey: .botmux)
     }
 }
 
@@ -2912,6 +3148,14 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var toolViews: [ExtensionView]? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
     var botmux: BotmuxMessage? = nil
+    /// True when this item precedes the last compaction boundary (`before_compact`, #18238).
+    var beforeCompact: Bool? = nil
+    /// True when this item belongs to a retired engine/host segment (`retired_segment`, #18238).
+    var retiredSegment: Bool? = nil
+    /// Version switcher metadata attached by the server on messages replaced by in-place edit (`branch_group`, #18238).
+    var branchGroup: BranchGroup? = nil
+    /// Present on `GET .../items/{iid}/full` when the requested item lives in an archived branch (`branch_ref`, #18238).
+    var branchRef: BranchRef? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
@@ -2920,6 +3164,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"
+        case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
     }
 
     /// The text without the line the hub adds where it cut it (the app offers the whole text itself).
@@ -3926,10 +4171,17 @@ nonisolated enum DeleteSessionText {
     }
 }
 
-/// Where an agent was opened (`Session.source`, #2526).
+/// Where an agent was opened (`Session.source`, #2526): a Lark group, a terminal's tab, or a desktop app's own chat (an
+/// Orca chat, #17056). Only the first two are filters of the Agents list.
 nonisolated enum SessionSource: String, Sendable {
-    case feishu, terminal
-    var label: String { self == .feishu ? String(localized: "Lark Group [Models e86099]") : String(localized: "In a Tab") }
+    case feishu, terminal, desktop
+    var label: String {
+        switch self {
+        case .feishu: String(localized: "Lark Group [Models e86099]")
+        case .terminal: String(localized: "In a Tab")
+        case .desktop: String(localized: "Desktop App [Session Source]", comment: "Where an Agent was opened: a desktop app's own chat, such as Orca's")
+        }
+    }
 }
 
 nonisolated extension Int64 {

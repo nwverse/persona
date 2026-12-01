@@ -48,9 +48,9 @@ func TestHealthDenyRules(t *testing.T) {
 	}
 }
 
-// Retained Claude roots contribute their project-specific Read and Edit denies to the actual launch flags; an
-// expired temporary root filtered by discovery contributes none. The default remains isolated as before.
-func TestHealthDenyRulesSkipExpiredTemporaryClaudeRoots(t *testing.T) {
+// Every known Claude root contributes its project-specific Read and Edit denies, including a temporary root that
+// discovery expires. Hiding it from session discovery must not make its health transcript or memory readable.
+func TestHealthDenyRulesRetainExpiredTemporaryClaudeRoots(t *testing.T) {
 	n, home := testNode(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	tempRoot := filepath.Join(home, "tmp")
@@ -75,16 +75,16 @@ func TestHealthDenyRulesSkipExpiredTemporaryClaudeRoots(t *testing.T) {
 	project := func(root string) string {
 		return filepath.Join(root, "projects", nonAlnum.ReplaceAllString(health, "-"))
 	}
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); slices.Contains(got, expired) {
+		t.Fatalf("expired temporary root retained in discovery: %v", got)
+	}
 	rules := n.healthDenyRules(assistant)
-	for _, root := range []string{explicit, nonTemporary} {
+	for _, root := range []string{expired, explicit, nonTemporary} {
 		for _, tool := range []string{"Read", "Edit"} {
 			if want := tool + "(/" + project(root) + "/**)"; !slices.Contains(rules, want) {
-				t.Fatalf("retained root's rule %s missing from %q", want, rules)
+				t.Fatalf("root's rule %s missing from %q", want, rules)
 			}
 		}
-	}
-	if slices.ContainsFunc(rules, func(rule string) bool { return strings.Contains(rule, filepath.Base(expired)) }) {
-		t.Fatalf("expired root contributes a rule: %q", rules)
 	}
 
 	flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
@@ -93,16 +93,11 @@ func TestHealthDenyRulesSkipExpiredTemporaryClaudeRoots(t *testing.T) {
 		t.Fatalf("no --disallowedTools in %q", flags)
 	}
 	denied := flags[i+1:]
-	for _, root := range []string{explicit, nonTemporary} {
+	for _, root := range []string{expired, explicit, nonTemporary} {
 		for _, tool := range []string{"Read", "Edit"} {
 			if want := tool + "(/" + project(root) + "/**)"; !slices.Contains(denied, want) {
 				t.Fatalf("launch denies miss %s: %q", want, denied)
 			}
-		}
-	}
-	for _, rule := range denied {
-		if strings.Contains(rule, filepath.Base(expired)) {
-			t.Fatalf("launch denies an expired root: %q", denied)
 		}
 	}
 }

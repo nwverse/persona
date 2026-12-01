@@ -6,6 +6,7 @@ export interface AgentListRow {
   /** Scoped directory ID of the owning top-level row. Explicitly pinned children keep their own entry. */
   familyRoot?: string;
   familyState?: string;
+  familyView?: Record<string, Object>;
 }
 export interface AgentListPreferences {
   pinsSpaces: string[];
@@ -29,6 +30,8 @@ export interface AgentListInput {
   preferencesFor(row: AgentListRow): AgentListPreferences;
   machineIdentity(row: AgentListRow): string;
   machineName(row: AgentListRow): string;
+  /** Pending cards, read only by the core's AgentView fallback for sessions from an older manager. */
+  interactions?: Record<string, Object>[];
 }
 export interface CoreAgentListGroup {
   id: string;
@@ -69,5 +72,6 @@ export interface CoreSortInput {
   hub_preferences?: Record<string, Object>;
   /** Manager-qualified preferences override the Hub default only for that manager. */
   manager_preferences?: Record<string, Object>;
+  interactions?: Record<string, Object>[];
 }
 export type CoreProjectSort = (input: string) => string;

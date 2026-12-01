@@ -10,7 +10,9 @@ const { autoUpdater } = electronUpdater;
  * The feed comes from the `app-update.yml` the package was built with. Nothing at run time (an environment variable,
  * a setting or the hub's page) can point a packaged app at another feed; the one switch here only turns checks off.
  *
- * Returns nothing where updates do not exist (development runs, Linux), so the tray shows no update entries there.
+ * Returns nothing in development; only packages with the existing platform feed have updates.
+ *
+ * The test-only AppImage exercises this same installation lifecycle; no runtime feed override is added.
  */
 export function installAutoUpdate(deps: {
   /** Called on every state change; the tray redraws its update section from it. */
@@ -48,6 +50,18 @@ export function installAutoUpdate(deps: {
     console.warn("Desktop update failed:", error.message);
     controller.dispatch({ type: "failed" });
   });
+  if (process.platform !== "darwin") {
+    // electron-updater waits for Electron's final `quit` event. AppImage can remain at `will-quit` under its
+    // extract-and-run runtime, so its installer never runs. Install synchronously before quitting; BaseUpdater's
+    // quitAndInstallCalled guard keeps its own later quit handler from installing a second time.
+    app.once("before-quit", () => {
+      if (controller.state.phase !== "ready") return;
+      // BaseUpdater exposes this synchronous operation on the Linux/Windows runtime subclass, but not on the
+      // electron-updater package's broad AppUpdater declaration.
+      const installer = autoUpdater as typeof autoUpdater & { install?: (silent: boolean, runAfter: boolean) => boolean };
+      if (typeof installer.install === "function") installer.install(true, false);
+    });
+  }
   controller.start();
   return controller;
 }

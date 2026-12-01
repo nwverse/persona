@@ -81,6 +81,16 @@ class FakePage {
     await new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  async waitForEvent(event) {
+    if (event === "download") {
+      return {
+        suggestedFilename: "fixture.txt",
+        page: () => new FakePage("download"),
+      };
+    }
+    return null;
+  }
+
   async evaluate() {
     return null;
   }
@@ -98,11 +108,14 @@ const first = new FakePage();
 const task = {
   page: () => first,
   pages: async () => [first],
-  tabs: async () => [{ targetId: "one", url: first.current }],
+  tabs: async () => [{ targetId: "one", url: first.current, label: "Main", active: true, openedBy: "persona", page: first }],
   newPage: async () => new FakePage("p2"),
-  adopt: async (page) => page,
+  adopt: async (page) => {
+    if (!(page instanceof FakePage)) throw new Error("adopt needs an UnmanagedPage");
+    return page;
+  },
   userPage: () => null,
-  cdp: async () => ({}),
+  cdp: async (method, params = {}) => ({ method, wire: JSON.stringify(params) }),
   finish: async () => ({}),
 };
 

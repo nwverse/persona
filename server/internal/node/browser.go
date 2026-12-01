@@ -667,7 +667,10 @@ function __personaBrowserSiteInit(policy, sites, session) {
   const nativeMapGet = Map.prototype.get;
   const nativeMapHas = Map.prototype.has;
   const nativeMapSet = Map.prototype.set;
+  const nativeObjectCreate = Object.create;
+  const nativeObjectKeys = Object.keys;
   const nativeObjectPrototype = Object.prototype;
+  const nativePromise = Promise;
   const nativeProxy = Proxy;
   const nativeSet = Set;
   const nativeSetAdd = Set.prototype.add;
@@ -690,6 +693,7 @@ function __personaBrowserSiteInit(policy, sites, session) {
   const allowed = new nativeSet(nativeArrayIsArray(sites) ? sites : []);
   const pages = new nativeWeakMap();
   const pageProxies = new nativeWeakMap();
+  const pageRaw = new nativeWeakMap();
   const nestedProxies = new nativeWeakMap();
   const taskProxies = new nativeWeakMap();
   const states = [];
@@ -708,7 +712,8 @@ function __personaBrowserSiteInit(policy, sites, session) {
   const startsWith = (value, prefix) => apply(nativeStartsWith, nativeString(value), [prefix]);
   const urlPart = (url, getter) => apply(getter, url, []);
   const leaksRaw = (prop) => prop === "valueOf" || prop === "toJSON" || prop === "__proto__" ||
-    prop === nativeSymbolToPrimitive;
+    prop === "__defineGetter__" || prop === "__defineSetter__" || prop === "__lookupGetter__" ||
+    prop === "__lookupSetter__" || prop === nativeSymbolToPrimitive;
   const guardRequired = (message) => {
     const error = new nativeError("browser_site_guard_required: " + message);
     error.code = "browser_site_guard_required";
@@ -887,6 +892,7 @@ function __personaBrowserSiteInit(policy, sites, session) {
             const state = await pageState(rawPage);
             await state.ready;
             const result = await rawPage.waitForEvent(event, options);
+            if (event === "download") return guardResultWithPage(result);
             if (event !== "popup") return result;
             const popupState = await pageState(result);
             await popupState.ready;
@@ -907,7 +913,22 @@ function __personaBrowserSiteInit(policy, sites, session) {
       getPrototypeOf() { return nativeObjectPrototype; },
     });
     weakSet(pageProxies, rawPage, proxy);
+    weakSet(pageRaw, proxy, rawPage);
     return proxy;
+  }
+
+  function guardResultWithPage(raw) {
+    return new nativeProxy({}, {
+      get(_facade, prop) {
+        if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        const value = nativeGet(raw, prop, raw);
+        if (prop === "page") {
+          if (typeof value === "function") return (...args) => guardPage(apply(value, raw, args));
+          if (value && typeof value === "object") return guardPage(value);
+        }
+        return typeof value === "function" ? (...args) => apply(value, raw, args) : value;
+      },
+    });
   }
 
   function guardTask(rawTask) {
@@ -936,7 +957,34 @@ function __personaBrowserSiteInit(policy, sites, session) {
             return guarded;
           };
         }
-        if (prop === "adopt") return async (page, options) => guardPage(await rawTask.adopt(page, options));
+        if (prop === "tabs") {
+          return async () => {
+            const tabs = await rawTask.tabs();
+            const guarded = [];
+            for (let i = 0; i < tabs.length; i++) {
+              const tab = tabs[i];
+              const copy = nativeObjectCreate(null);
+              const keys = nativeObjectKeys(tab);
+              for (let k = 0; k < keys.length; k++) {
+                const key = keys[k];
+                if (key === "page" || leaksRaw(key)) continue;
+                const value = nativeGet(tab, key, tab);
+                if (value !== undefined) copy[key] = value;
+              }
+              const page = nativeGet(tab, "page", tab);
+              copy.page = typeof page === "function" ? () => guardPage(apply(page, tab, [])) :
+                page && typeof page === "object" ? guardPage(page) : page;
+              guarded[guarded.length] = copy;
+            }
+            return guarded;
+          };
+        }
+        if (prop === "adopt") {
+          return async (page, options) => {
+            const rawPage = weakGet(pageRaw, page) || page;
+            return guardPage(await rawTask.adopt(rawPage, options));
+          };
+        }
         if (prop === "userPage") {
           return () => {
             const page = rawTask.userPage();
@@ -949,9 +997,22 @@ function __personaBrowserSiteInit(policy, sites, session) {
             if (name === "Target.sendMessageToTarget") {
               throw guardRequired("Target.sendMessageToTarget is reserved while permissions.browser.sites is declared");
             }
-            if (name === "Target.createTarget" && params && trimmed(params.url) && trimmed(params.url) !== "about:blank") {
-              if (!navigationAllowed(params.url)) throw refused(params.url);
-              throw guardRequired("use task.newPage() and page.goto() so allowlist navigation is guarded");
+            if (name === "Target.createTarget") {
+              const targetURL = trimmed(params && params.url);
+              if (targetURL && targetURL !== "about:blank") {
+                if (!navigationAllowed(targetURL)) throw refused(targetURL);
+                throw guardRequired("use task.newPage() and page.goto() so allowlist navigation is guarded");
+              }
+              const safe = nativeObjectCreate(null);
+              safe.url = targetURL;
+              const keys = nativeObjectKeys(params || {});
+              for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (key === "url" || leaksRaw(key)) continue;
+                const value = nativeGet(params || {}, key, params || {});
+                if (value !== undefined) safe[key] = value;
+              }
+              return rawTask.cdp(name, safe, options);
             }
             return rawTask.cdp(method, params, options);
           };
@@ -993,7 +1054,7 @@ function __personaBrowserSiteInit(policy, sites, session) {
         try {
           await drain(state, await state.rawPage.events());
         } catch (_) {}
-        await new Promise((resolve) => nativeSetTimeout(resolve, 10));
+        await new nativePromise((resolve) => nativeSetTimeout(resolve, 10));
       }
       try {
         await state.rawPage.cdp("Fetch.disable", {});

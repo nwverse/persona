@@ -16,11 +16,32 @@ import (
 // task; expect_minutes is only an optional override. A continuation takes its brief instead and says why.
 // The refusal names what is missing.
 func briefRequired(t *PlanTask) error {
+	_, err := briefRequiredForPolicy(t, false)
+	return err
+}
+
+func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
 	if t.Continues != "" {
 		if t.ContinuesWhy == "" {
-			return errors.New("continues needs continues_why: one line on why the earlier task stopped and this one takes over")
+			if modelLed {
+				t.ContinuesWhy = "continuation"
+				return "", nil
+			}
+			return "", errors.New("continues needs continues_why: one line on why the earlier task stopped and this one takes over")
 		}
-		return nil
+		return "", nil
+	}
+	if modelLed {
+		if t.Readonly {
+			if t.Goal == "" {
+				t.Goal = clip(oneLine(t.Title), 200)
+			}
+			return "", nil
+		}
+		if len(t.DoneWhen) == 0 {
+			return fmt.Sprintf("Task %q was planned without done_when criteria (open acceptance); verify results against the prompt before accepting.", t.Title), nil
+		}
+		return "", nil
 	}
 	var missing []string
 	if t.Readonly {
@@ -31,13 +52,13 @@ func briefRequired(t *PlanTask) error {
 		missing = append(missing, "done_when (at least one result that can be checked)")
 	}
 	if len(missing) == 0 {
-		return nil
+		return "", nil
 	}
 	kind := "a writable task"
 	if t.Readonly {
 		kind = "a read-only task"
 	}
-	return fmt.Errorf("%s needs %s; nothing was planned. Add them and call task_plan again (a task that takes over from another "+
+	return "", fmt.Errorf("%s needs %s; nothing was planned. Add them and call task_plan again (a task that takes over from another "+
 		"gives continues and continues_why instead and keeps that task's brief)", kind, strings.Join(missing, " and "))
 }
 
@@ -101,7 +122,10 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 // that task's brief, with its criteria and expected time as they stand. The optional contracts from task_plan
 // are in task order.
 func (s *Service) planBriefs(ctx context.Context, machine, conversation string, tasks []PlanTask, contracts ...taskContract) error {
-	var origin *briefRecord
+	return s.planBriefsFromOrigin(ctx, machine, conversation, tasks, nil, contracts...)
+}
+
+func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversation string, tasks []PlanTask, origin *briefRecord, contracts ...taskContract) error {
 	for i := range tasks {
 		t := &tasks[i]
 		var contract taskContract
@@ -165,6 +189,7 @@ func (s *Service) planBriefs(ctx context.Context, machine, conversation string, 
 		rec.ID, rec.CreatedAt = "brief_"+randomHex(8), time.Now().UTC()
 		rec.EstimateEvidence = t.EstimateEvidence
 		rec.DistinctFrom = slices.Clone(t.DistinctFrom)
+		rec.RepositoryDuplicateWarnings = slices.Clone(t.RepositoryDuplicateWarnings)
 		rec.Goal, rec.DoneWhen, rec.ExpectMinutes, rec.EstimateSource, rec.OutOfBounds = firstNonEmpty(t.Goal, t.Title), t.DoneWhen, t.ExpectMinutes, t.EstimateSource, t.OutOfBounds
 		if rec.StartedBy != briefByOwner {
 			rec.Reason = t.StartedWhy
@@ -183,13 +208,17 @@ func (s *Service) checkContinuationScope(t *PlanTask) error {
 	}
 	current, ok := s.briefOfTodo(t.Continues)
 	if !ok || t.Brief == nil || current.ID != t.Brief.ID || !current.scopeRevision().Equal(t.Brief.scopeRevision()) {
-		return fmt.Errorf("the scope of %s changed or is unavailable; read its brief and plan the continuation again", t.Continues)
+		return continuationScopeChanged(t.Continues)
 	}
 	if !current.ClockAt.Equal(t.Brief.ClockAt) {
 		t.ExpectMinutes, t.EstimateSource = automaticEstimate(current.ExpectNow, current.EstimateSourceNow)
 		t.EstimateEvidence, t.Brief = current.EstimateEvidenceNow, &current
 	}
 	return nil
+}
+
+func continuationScopeChanged(todoID string) error {
+	return fmt.Errorf("the scope of %s changed or is unavailable; read its brief and plan the continuation again", todoID)
 }
 
 // briefStarted keeps the brief of plan p's task t and appends one dispatch round: the card's brief, dated from the
@@ -219,7 +248,7 @@ func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, to
 	if briefID == "" {
 		rec := briefRecord{StartedBy: briefByUnknown, Conversation: p.Conversation, Goal: firstNonEmpty(t.Goal, t.Title),
 			DoneWhen: t.DoneWhen, ExpectMinutes: t.ExpectMinutes, EstimateSource: t.EstimateSource,
-			EstimateEvidence: t.EstimateEvidence, OutOfBounds: t.OutOfBounds, DistinctFrom: slices.Clone(t.DistinctFrom)}
+			EstimateEvidence: t.EstimateEvidence, OutOfBounds: t.OutOfBounds, DistinctFrom: slices.Clone(t.DistinctFrom), RepositoryDuplicateWarnings: slices.Clone(t.RepositoryDuplicateWarnings)}
 		if t.Brief != nil && !t.Brief.Reconstructed && t.Continues == "" {
 			rec = t.Brief.briefRecord
 		}

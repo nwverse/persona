@@ -87,7 +87,7 @@ func TestLogicalNavigationProjectsCompactIndexAndScopedPreviews(t *testing.T) {
 	raw, _, err = s.logicalCall(ctx, "server", DeviceSessionItems, json.RawMessage(`{"session_id":"side-chat","user_inputs":true,"meta_only":true}`))
 	var index proto.UserInputIndex
 	wantKeys := []proto.UserInputPosition{{ID: "question#0", Seq: 5}, {ID: secondID, Seq: 7}}
-	if err != nil || json.Unmarshal(raw, &index) != nil || index.Total != 2 || index.History != c.History || !slices.Equal(index.Inputs, wantKeys) {
+	if err != nil || json.Unmarshal(raw, &index) != nil || index.Total != 2 || index.History != c.History || !slices.EqualFunc(index.Inputs, wantKeys, proto.UserInputPosition.Equal) {
 		t.Fatalf("logical compact index %s, %v", raw, err)
 	}
 	got := preview(c.History)
@@ -95,7 +95,7 @@ func TestLogicalNavigationProjectsCompactIndexAndScopedPreviews(t *testing.T) {
 		{ID: "question#0", Seq: 5, Preview: "First question", Answer: "Visible reply"},
 		{ID: secondID, Seq: 7, Attachments: 1, Answer: "I can see the photo."},
 	}
-	if !slices.Equal(got.Inputs, want) || !slices.Equal(previewed, []string{"side-chat", "target-chat"}) {
+	if !slices.EqualFunc(got.Inputs, want, proto.UserInputPosition.Equal) || !slices.Equal(previewed, []string{"side-chat", "target-chat"}) {
 		t.Fatalf("previewed %v, got %+v, want %+v", previewed, got, want)
 	}
 }
@@ -244,7 +244,7 @@ func TestLogicalNavigationRejectsReadThatRacesPreparingFreeze(t *testing.T) {
 		if json.Unmarshal(raw, &req) != nil || req.BeforeSeq != 0 {
 			t.Fatalf("source was already frozen: %s", raw)
 		}
-		if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "switch", logicalFixtureTarget("pi"), 6); err != nil {
+		if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "switch", logicalFixtureTarget("pi"), db.SegmentRoute{}, 6); err != nil {
 			t.Fatal(err)
 		}
 		return proto.InputPreviews{History: "h1", Inputs: []proto.UserInputPosition{{ID: "question", Seq: 5, Answer: "After the freeze"}}}, nil

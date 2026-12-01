@@ -3,38 +3,17 @@
 // directly without re-running client-side triage, goal folding, or direction derivation rules.
 
 import type { Direction } from "../../lib/direction-tree";
+import type { TodoBoardProjection, TodoBoardSectionKey } from "../../lib/todo-board-wire";
 import type { GoalChildEntry, GoalFoldResult, GoalSummary } from "../../lib/todo-goal-fold";
 import type { ResolvedDirectionSection } from "../../lib/todo-reorganize";
 import { ALL_TRIAGE_SECTIONS, viewWaitsOnOwner, type OwnerNeed, type TriageGroup, type TriageResult, type TriageRule, type TriageSection } from "../../lib/todo-triage";
 import {
   isCancelled, isClosedForHistory,
   type Todo,
-  type TodoBoardProjection,
-  type TodoBoardSectionKey,
 } from "../../lib/todos";
+import { boardSectionToTriageSection } from "./board-row-status";
 
-/** Maps a server `board.status_groups[*].key` to the Web To-dos section identifier. */
-export function boardSectionToTriageSection(key: TodoBoardSectionKey): TriageSection {
-  switch (key) {
-    case "can_wait": return "can_wait";
-    case "todo": return "todo";
-    case "cancelled": return "cancelled";
-    case "needs_you":
-      return "waiting";
-    case "in_progress":
-      return "working";
-    case "pending_review":
-      return "just_done";
-    case "waiting":
-      return "parked";
-    case "someday":
-      return "shelved";
-    case "done":
-      return "done";
-    default:
-      return "other";
-  }
-}
+export { boardSectionToTriageSection } from "./board-row-status";
 
 function boardSectionDefaultRule(key: TodoBoardSectionKey): TriageRule {
   switch (key) {
@@ -71,19 +50,22 @@ function statusRow(todo: Todo, section: TriageSection, rule: TriageRule): Triage
 }
 
 function closedSection(todo: Todo): "done" | "cancelled" {
-  return isCancelled(todo) || todo.view?.reason === "canceled" ? "cancelled" : "done";
+  return (todo.view ? todo.view.reason === "canceled" : isCancelled(todo)) ? "cancelled" : "done";
 }
 
 function foldedSection(todo: Todo | undefined, parent: TriageSection): TriageSection {
   if (!todo) return parent;
-  if (isClosedForHistory(todo) || todo.view?.phase === "done" || todo.view?.section === "done" || closedSection(todo) === "cancelled") return closedSection(todo);
-  switch (todo.view?.section) {
+  if (!todo.view) return isClosedForHistory(todo) ? closedSection(todo) : parent;
+  if (todo.view.phase === "done") return closedSection(todo);
+  switch (todo.view.section) {
+    case "needs_you": return "waiting";
     case "working": return "working";
     case "just_finished": return "just_done";
     case "can_wait": return "can_wait";
     case "waiting": return "parked";
     case "todo": return "todo";
     case "someday": return "shelved";
+    case "done": return closedSection(todo);
     default: return parent;
   }
 }
@@ -194,17 +176,19 @@ export function consumeBoardStatusGroups(
         surfacedParent.set(sc.id, todo);
       }
 
-      const serverFoldedCount = entry.folded_count ?? 0;
+      const serverFoldedCount = entry.folded_count ?? entry.folded_child_ids?.length ?? 0;
+      // A full child summary is also present when the server leaves the children unfolded.
       if (folded.length > 0 || surfaced.length > 0 || (!matchesFilter && serverFoldedCount > 0)) {
+        const summary = matchesFilter ? undefined : entry.child_summary ?? todo.child_summary;
         const child = (todo: Todo, blocker: boolean): GoalChildEntry => {
           const section = placement.get(todo.id) ?? (blocker ? "waiting" : sec);
           return { todo, section, done: section === "done" || section === "cancelled", blocker };
         };
         const children = [...surfaced.map((c) => child(c, true)), ...folded.map((c) => child(c, false))];
-        const done = children.reduce((n, c) => n + (c.done ? 1 : 0), 0);
-        const total = matchesFilter
+        const done = summary?.done ?? children.filter((c) => c.done).length;
+        const total = summary?.total ?? (matchesFilter
           ? children.length
-          : Math.max(children.length, serverFoldedCount + surfaced.length);
+          : Math.max(children.length, serverFoldedCount + surfaced.length));
         goals.set(todo.id, {
           parentId: todo.id,
           done,
@@ -237,7 +221,7 @@ export function consumeBoardStatusGroups(
     open: matchesFilter ? sectionOrder.reduce((count, sec) => count + (isBoardOpen(sec) ? sectionCounts[sec] : 0), 0) : board.counts.open_total,
     shelved: matchesFilter ? sectionCounts.shelved : board.counts.someday,
     finished: matchesFilter ? sectionCounts.done : board.counts.done,
-    cancelled: matchesFilter ? sectionCounts.cancelled : board.counts.cancelled ?? sectionCounts.cancelled,
+    cancelled: matchesFilter ? sectionCounts.cancelled : board.counts.cancelled,
     todoCounts: sectionCounts,
   };
 
@@ -283,7 +267,7 @@ export function consumeBoardDirectionGroups({
       const td = byId.get(id);
       if (!td) continue;
       const section = sectionByTodo.get(id);
-      if (!includeDone && (section === "done" || section === "cancelled")) continue;
+      if (!includeDone && (section === "done" || section === "cancelled" || section === "shelved")) continue;
       if (matchesFilter && !matchesFilter(td)) continue;
       members.push(td);
     }
@@ -294,17 +278,32 @@ export function consumeBoardDirectionGroups({
       ? (group.label?.trim() || ungroupedLabel)
       : (group.label?.trim() || resolveFallbackName?.(group.direction_id)?.trim() || group.direction_id);
 
+    let working = group.counts.in_progress;
+    let needsYou = group.counts.needs_you;
+    let review = group.counts.pending_review;
+    if (matchesFilter) {
+      working = 0;
+      needsYou = 0;
+      review = 0;
+      for (const td of members) {
+        const sec = sectionByTodo.get(td.id);
+        if (sec === "waiting") needsYou += 1;
+        else if (sec === "working") working += 1;
+        else if (sec === "just_done") review += 1;
+      }
+    }
+
     const d: Direction = {
       id: isUngrouped ? "__ungrouped__" : group.direction_id,
       name: title,
       ...(isUngrouped ? { secretary: true } : {}),
       counts: {
-        working: group.counts.in_progress,
-        needs_you: group.counts.needs_you,
+        working,
+        needs_you: needsYou,
         stuck: 0,
-        review: group.counts.pending_review,
+        review,
       },
-      running: group.counts.in_progress > 0,
+      running: working > 0,
     };
 
     out.push({ d, todos: members, title });

@@ -5,7 +5,7 @@ import { storedValue, storeValue } from "../lib/compatibility";
 import { lazyPage } from "../lib/lazy-page";
 import { useScrollMemory } from "../lib/scroll-memory";
 import { openUsageMap, takeUsageFocus } from "../lib/usage-map-link";
-import { alertLabel, concernOf, launcherFailing, loadDefinition, machineAlerts, orderMachines, type AlertKind, type LauncherHealthRecord } from "../lib/machine-alerts";
+import { alertLabel, concernOf, healthRecordKey, launcherFailing, loadDefinition, machineAlerts, orderMachines, type AlertKind, type LauncherHealthRecord } from "../lib/machine-alerts";
 import { t as tr } from "../i18n";
 import { canAddComputer, isPending, machineErrorText, neverConnected } from "../lib/add-computer";
 import { api, enc, errorText } from "../lib/api";
@@ -23,11 +23,13 @@ import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
 import { hostedManagerAttention, hostedManagersForMachine, offlineManagerOf, useRoster, type Manager } from "../lib/managers";
 import { useMachineMetrics } from "../lib/machine-metrics";
+import { offlineHandoffAgents } from "../lib/machine-handoff";
 import { onHubEvent, useStore } from "../lib/store";
 import { useFullAgentSessions } from "../lib/sessions";
 import { documentPage, visiblePoll } from "../lib/visible-poll";
 import type { Machine, MachineMetrics, Session } from "../lib/types";
 import { Button, cx, EASE, IconButton, Loading, Pill, toast } from "../ui/atoms";
+import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { Empty } from "./assistant/parts";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
@@ -38,7 +40,7 @@ import { MachineAlertSheet } from "./machines/MachineAlertSheet";
 import { MachineCapabilities } from "./machines/MachineCapabilities";
 import { Segmented } from "./assistant/parts";
 export { Spark } from "./machines/MachineMetricsSummary";
-import { useScopedMachines } from "../lib/current-assistant";
+import { useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { t } from "../i18n";
 import { addTokens, formatTokens, hitRate, percentText, totalTokens, type UsageTokens } from "../lib/tokens";
 
@@ -143,7 +145,9 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   }, []);
 
   // It is mine / Not mine for a computer waiting to be confirmed; the hub's next machines push shows the result.
+  // Not mine / Remove asks first in the app's dialog (#18014, HIG-058): it ends the pairing at once, with no Undo.
   const answer = useCallback(async (m: { id: string; name: string }, what: "confirm" | "reject") => {
+    if (what === "reject" && !(await askConfirm({ title: t("machines.reject_title", { name: m.name }), message: t("machines.reject_body"), confirmLabel: t("machines.remove"), destructive: true }))) return;
     setAnswering(m.id);
     try {
       await api(`/machines/${enc(m.id)}/${what}`, { method: "POST" });
@@ -417,10 +421,11 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
         <div className="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-[8px] bg-orange-tint px-2.5 py-2 text-[12px] text-ink" data-trust="pending">
           <Icon name="shield" size={14} className="shrink-0 text-orange" />
           <span className="min-w-0 flex-1 basis-48">{m.online ? t("machines.pending_joined", { name: m.name }) : t("machines.pending_waiting")}</span>
-          <span className="flex shrink-0 gap-1.5">
+          {/* Not mine / Remove: quiet and set apart from the primary answer, so a slip doesn't hit it (HIG-058) */}
+          <span className="flex shrink-0 items-center gap-4">
             {m.online ? (
               <>
-                <Button tone="secondary" disabled={answering} onClick={() => void onAnswer(m, "reject")}>
+                <Button tone="quiet" disabled={answering} onClick={() => void onAnswer(m, "reject")}>
                   {t("machines.reject")}
                 </Button>
                 <Button tone="primary" busy={answering} onClick={() => void onAnswer(m, "confirm")}>
@@ -429,7 +434,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
               </>
             ) : (
               <>
-                <Button tone="secondary" disabled={answering} onClick={() => void onAnswer(m, "reject")}>
+                <Button tone="quiet" disabled={answering} onClick={() => void onAnswer(m, "reject")}>
                   {t("machines.remove")}
                 </Button>
                 {canAdd && (
@@ -555,9 +560,8 @@ function useLauncherHealth(): { list: LauncherHealthRecord[]; merge: (records: L
   const merge = useCallback((records: LauncherHealthRecord[]) => {
     if (!records.length) return;
     setList((now) => {
-      const key = (r: LauncherHealthRecord) => `${r.machine}\u0000${r.launcher}`;
-      const next = new Map(now.map((r) => [key(r), r]));
-      for (const r of records) next.set(key(r), r);
+      const next = new Map(now.map((r) => [healthRecordKey(r), r]));
+      for (const r of records) next.set(healthRecordKey(r), r);
       return [...next.values()];
     });
   }, []);
@@ -573,7 +577,7 @@ function useLauncherHealth(): { list: LauncherHealthRecord[]; merge: (records: L
     const stop = visiblePoll(load, 60_000, documentPage);
     const off = onHubEvent("launcher_health", (msg) => {
       const record = (msg as { record?: LauncherHealthRecord }).record;
-      if (record?.machine && record.launcher) merge([record]);
+      if (record?.machine && (record.channel || record.launcher)) merge([record]);
     });
     return () => {
       dead = true;
@@ -601,7 +605,12 @@ function AlertSheetHost({ sheet, machines, metrics, sessions, known, records, la
 }) {
   const m = sheet ? machines.find((x) => x.id === sheet.mid) : undefined;
   const mm = m ? metrics?.find((x) => x.machine_id === m.id) : undefined;
-  const agents = useMemo(() => (m ? sessions.filter((s) => s.machine_id === m.id && !s.assistant && activityOf(s) !== "offline") : []), [m, sessions]);
+  const todos = useScopedTodos();
+  const agents = useMemo(() => {
+    if (!m) return [];
+    const rows = sessions.filter((s) => s.machine_id === m.id && !s.assistant);
+    return m.online ? rows.filter((s) => activityOf(s) !== "offline") : offlineHandoffAgents(m, rows, todos);
+  }, [m, sessions, todos]);
   const alerts = m ? machineAlerts({ machine: m, metrics: mm, launchers: launcherIssues(m.id), managerOffline: !!offlineManagerOf(roster, m) }) : [];
   return (
     <MachineAlertSheet

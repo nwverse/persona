@@ -59,29 +59,35 @@ type quickMeta struct {
 	// session's first when no nearer one is).
 	lastPromptAt time.Time
 	// doing / doingAt: what the agent's latest tool call does, when no text came after it (transcript.Activity).
-	doing       string
-	doingAt     time.Time
-	tool        string // the name of that call (transcript.Meta.LastTool)
-	wake        bool   // the latest turn was a background task waking the agent
-	readAt      time.Time
-	mode        string
-	modeAt      time.Time
-	effort      string
-	effortAt    time.Time
-	modelAt     time.Time
-	version     string
-	versionAt   time.Time // when the line that said version was written: a resumed process has written none yet
-	ultracode   *bool
-	ultracodeAt time.Time
-	speed       transcript.SpeedObservation
-	sandbox     string // Codex: the turn's sandbox, which with mode (its approval policy) gives the app's mode back
+	doing        string
+	doingAt      time.Time
+	tool         string // the name of that call (transcript.Meta.LastTool)
+	wake         bool   // the latest turn was a background task waking the agent
+	readAt       time.Time
+	mode         string
+	modeAt       time.Time
+	modeFromHead bool
+	effort       string
+	effortAt     time.Time
+	modelAt      time.Time
+	version      string
+	versionAt    time.Time // when the line that said version was written: a resumed process has written none yet
+	ultracode    *bool
+	ultracodeAt  time.Time
+	speed        transcript.SpeedObservation
+	sandbox      string // Codex: the turn's sandbox, which with mode (its approval policy) gives the app's mode back
 	// contextTokens / contextWindow: the latest reply's input tokens and, for Codex, the window its rollout records
 	// (transcript.Meta; Session.ContextTokens / ContextWindow, #2430). Carried over from the last read when the tail
 	// holds no reply (one huge line can fill it).
 	contextTokens, contextWindow int
-	contextStats                 transcript.ContextStats
-	contextFullWindow            bool
-	contextRestartRecommended    bool
+	// contextAt / cacheTTL: when the Claude reply behind contextTokens was written, and the prompt cache lifetime the
+	// latest reply that wrote to the cache reported (transcript.Meta.ContextAt / CacheTTL; Session.PromptCache, #18249).
+	// contextAt is carried over with contextTokens; cacheTTL on its own, when the tail's replies only read the cache.
+	contextAt                 time.Time
+	cacheTTL                  proto.PromptCacheTTL
+	contextStats              transcript.ContextStats
+	contextFullWindow         bool
+	contextRestartRecommended bool
 	// turnClosed: the tail ends with a turn finished (transcript.Meta.TurnClosed): a Codex rollout's, a Claude
 	// transcript's (turn_duration, an interrupt)
 	turnClosed        bool
@@ -170,12 +176,19 @@ func (n *Node) meta(path string, st os.FileInfo) quickMeta {
 	n.mu.Lock()
 	m, ok := n.metas[path]
 	n.mu.Unlock()
+	if len(m.rewound) == 0 {
+		if rw := n.persistedRewindLines(path); len(rw) > 0 {
+			m.rewound = rw
+			ok = false
+		}
+	}
 	// A working agent's transcript grows all the time and every list rebuild (each herdr event) would re-read its
 	// 384 KB tail and scan the new bytes: a dozen busy agents with large transcripts kept a node reading ~20 MB/s.
 	// A growing file's meta is re-read at most every metaMinInterval; the list's rev comes from stat, so it stays exact.
 	if ok && (m.size == st.Size() && m.mtime.Equal(st.ModTime()) || time.Since(m.readAt) < metaMinInterval) {
 		// Retention advances even when the transcript does not. The scan itself stays cached.
 		m.bgEnded = recentBackgroundEnded(m.bgEnded)
+		m.loop = activeLoop(m.loop, time.Now())
 		if m.bgWait { // the background read may be done now
 			m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
 			m.wf, m.wfScript = n.bgWorkflows(path)
@@ -452,16 +465,20 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// The tail names no mode: the latest one before it, the session's first when none nearer is known.
 		if m.mode, m.modeAt, m.sandbox = before.mode, before.modeAt, before.sandbox; m.mode == "" && m.sandbox == "" {
 			m.mode, m.modeAt, m.sandbox = head.PermissionMode, head.ModeAt, head.CodexSandbox
+			m.modeFromHead = m.mode != ""
 		}
 	}
 	m.speed = tm.Speed
 	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
-	m.contextTokens, m.contextWindow = tm.ContextTokens, tm.ContextWindow
+	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
 	m.contextStats = tm.ContextStats
 	m.contextFullWindow = off == 0 || tm.ContextStats.CompactedInWindow
 	if m.contextTokens == 0 && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
 		// No reply in the tail: the last read's stands, unless the tail compacted it away (unknown until a reply, #9207).
-		m.contextTokens, m.contextWindow = prev.contextTokens, prev.contextWindow
+		m.contextTokens, m.contextWindow, m.contextAt = prev.contextTokens, prev.contextWindow, prev.contextAt
+	}
+	if m.cacheTTL == "" && prev.size > 0 && prev.size <= st.Size() {
+		m.cacheTTL = prev.cacheTTL // the tail's replies only read the cache: the lifetime of the last write stands
 	}
 	if m.contextTokens > 0 && m.contextStats.Empty() && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
 		m.contextStats, m.contextFullWindow = prev.contextStats, prev.contextFullWindow
@@ -524,6 +541,7 @@ func transcriptHead(f *os.File) (head transcript.Meta, start string) {
 	for {
 		for _, line := range bytes.Split(buf[:nr], []byte("\n")) {
 			if bytes.Contains(line, []byte(`"cwd"`)) || bytes.Contains(line, []byte(`"type":"user"`)) ||
+				bytes.Contains(line, []byte(`"type":"permission-mode"`)) ||
 				bytes.Contains(line, []byte(`"type":"UserMessage"`)) { // Codex rollouts: session_meta, then the first prompt
 				transcript.ParseLine(0, line, &head)
 				if start == "" {
@@ -555,6 +573,16 @@ func quickLine(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 		ts := lineTime(line)
 		if ts.After(tm.LastActivity) {
 			tm.LastActivity = ts
+		}
+		if mode, modeTS, ok := transcript.TopLevelPermissionMode(line); ok {
+			tm.PermissionMode = mode
+			if !modeTS.IsZero() {
+				tm.ModeAt = modeTS
+			} else if !ts.IsZero() {
+				tm.ModeAt = ts
+			} else {
+				tm.ModeAt = tm.Updated
+			}
 		}
 		if !bytes.Contains(line, []byte(`"tool_result"`)) {
 			tm.LastTool = nil // a long prompt: a new turn
@@ -715,4 +743,65 @@ func promptTitle(first string) string {
 		r = append(r[:40], '…')
 	}
 	return string(r)
+}
+
+const (
+	permissionModeScanReach int64 = 64 << 20
+	permissionModeScanChunk int64 = 512 << 10
+	permissionModeMaxLine         = 16 << 20
+)
+
+// lastTranscriptPermissionMode scans backwards from EOF (bounded by permissionModeScanReach)
+// for the newest non-sidechain user or permission-mode record carrying a top-level permissionMode.
+// Used when long turns (e.g. ultracode workflows / request blobs) push the last prompt past lookBackReach.
+func lastTranscriptPermissionMode(path string, size int64) (string, time.Time) {
+	if path == "" || size <= 0 {
+		return "", time.Time{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", time.Time{}
+	}
+	defer f.Close()
+	floor := max(size-permissionModeScanReach, 0)
+	buf := make([]byte, permissionModeScanChunk)
+	var carry []byte
+	for end := size; end > floor; {
+		start := max(end-permissionModeScanChunk, floor)
+		chunk := buf[:end-start]
+		n, err := f.ReadAt(chunk, start)
+		if err != nil && n < len(chunk) {
+			break
+		}
+		chunk = chunk[:n]
+		lines := bytes.Split(chunk, []byte("\n"))
+		if len(carry) > 0 && len(lines) > 0 {
+			last := len(lines) - 1
+			if len(lines[last])+len(carry) <= permissionModeMaxLine {
+				joined := make([]byte, len(lines[last])+len(carry))
+				copy(joined, lines[last])
+				copy(joined[len(lines[last]):], carry)
+				lines[last] = joined
+			} else {
+				lines[last] = nil
+			}
+			carry = nil
+		}
+		firstComplete := 0
+		if start > 0 {
+			firstComplete = 1
+		}
+		for i := len(lines) - 1; i >= firstComplete; i-- {
+			if mode, ts, ok := transcript.TopLevelPermissionMode(lines[i]); ok {
+				return mode, ts
+			}
+		}
+		if start > 0 && len(lines) > 0 && len(lines[0]) <= permissionModeMaxLine {
+			carry = append(carry[:0], lines[0]...)
+		} else {
+			carry = nil
+		}
+		end = start
+	}
+	return "", time.Time{}
 }

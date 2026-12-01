@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,6 +73,9 @@ type inboxGroup struct {
 	threadID  string
 	chatName  string
 	mentioned bool
+	addressed bool
+	handoff   bool
+	pinned    bool
 	messages  []adapter.Message
 	latest    adapter.Message
 	replied   bool
@@ -137,7 +141,7 @@ func (c *Connector) Poll(ctx context.Context) (bool, error) {
 // pollChat performs the bounded chat Inbox round. Source selection is handled
 // by Poll so the document poller and chat poller share one primary-source rule.
 func (c *Connector) pollChat(ctx context.Context) (bool, error) {
-	auth, err := c.runner.AuthStatus(ctx)
+	auth, err := c.inboxAuth(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -194,6 +198,10 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 		c.inboxMu.Unlock()
 	}
 
+	// The apps whose messages are Persona's own bot talking: the app bound to lark-cli and the bot of Persona's
+	// channel config, which are different apps when the user picked another lark-cli profile.
+	ownApps := c.ownAppIDs(ctx, auth.AppID)
+
 	var found []adapter.Message
 	pageToken := state.PageToken
 	nextPageToken := ""
@@ -216,10 +224,11 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 					c.markSeen(message.MessageID)
 					continue
 				}
-				if !conversationMessage(message) || isBoundAppMessage(message, auth.AppID) {
-					// The app bound to lark-cli is Persona's own bot in the
-					// recommended setup. Consume its messages and non-conversation
-					// events without waking Inbox, but keep cursor/seen progress.
+				if !conversationMessage(message) || isOwnAppMessage(message, ownApps) {
+					// Persona's own bot (the app bound to lark-cli in the
+					// recommended setup, and the channel config's bot). Consume its
+					// messages and non-conversation events without waking Inbox,
+					// but keep cursor/seen progress.
 					c.markSeen(message.MessageID)
 					continue
 				}
@@ -245,7 +254,7 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 			c.markSeen(message.MessageID)
 			continue
 		}
-		if !conversationMessage(message) || isBoundAppMessage(message, auth.AppID) {
+		if !conversationMessage(message) || isOwnAppMessage(message, ownApps) {
 			c.markSeen(message.MessageID)
 			continue
 		}
@@ -257,10 +266,10 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	})
 
 	newMessages := c.dedupMessages(found)
-	groups := c.groupMessages(newMessages, auth.OpenID, topicsBefore)
+	groups := c.groupMessages(newMessages, auth, topicsBefore)
 	changed := promisesMoved
 	for _, group := range groups {
-		thing := c.thingForGroup(ctx, group, auth.OpenID)
+		thing := c.thingForGroup(ctx, group, auth)
 		if thing.Thread == "" {
 			continue
 		}
@@ -446,36 +455,55 @@ func (c *Connector) Collect(context.Context) ([]connectorwire.InboxThing, error)
 	return out, nil
 }
 
+var _ connectorwire.RefInbox = (*Connector)(nil)
+
 // Reply is the existing Inbox Send path: the user's tap is the confirmation,
 // and the CLI write itself is explicitly made as the bot identity decided in
 // the L4 plan. A message id lets us preserve a topic reply; a chat-only thing
 // falls back to messages-send.
 func (c *Connector) Reply(ctx context.Context, r connectorwire.InboxReply) error {
+	_, err := c.ReplyRef(ctx, r)
+	return err
+}
+
+// ReplyRef sends the Inbox reply and returns the created Lark message_id when
+// lark-cli reports one.
+func (c *Connector) ReplyRef(ctx context.Context, r connectorwire.InboxReply) (string, error) {
 	if strings.HasPrefix(r.Thread, "doc:") {
-		return fmt.Errorf("%w: lark-cli document comments are read-only", connectorwire.ErrCannotReply)
+		return "", fmt.Errorf("%w: lark-cli document comments are read-only", connectorwire.ErrCannotReply)
 	}
 	if c == nil || c.runner == nil {
-		return &adapter.Error{Kind: adapter.KindNotInstalled}
+		return "", &adapter.Error{Kind: adapter.KindNotInstalled}
 	}
 	chatID, ok := chatIDFromThread(r.Thread)
 	if !ok {
-		return fmt.Errorf("%w: the thread names no chat", connectorwire.ErrCannotReply) // never the thread: it is a private id
+		return "", fmt.Errorf("%w: the thread names no chat", connectorwire.ErrCannotReply) // never the thread: it is a private id
 	}
-	var err error
+	var (
+		raw       json.RawMessage
+		err       error
+		repliedTo string
+	)
 	identity := connectorwire.SendIdentity(ctx)
 	if identity == "" {
 		identity = "bot"
 	}
 	if identity != "bot" && identity != "user" {
-		return errors.New("unsupported message sender identity")
+		return "", errors.New("unsupported message sender identity")
 	}
-	if strings.TrimSpace(r.Last) != "" && strings.Contains(r.Thread, ":thread:") {
-		_, err = c.runner.ReplyTextAs(ctx, identity, r.Last, r.Text, r.ClientID, strings.Contains(r.Thread, ":thread:"))
+	if strings.TrimSpace(r.Last) != "" && (strings.Contains(r.Thread, ":thread:") || strings.Contains(r.Thread, ":handoff:")) {
+		repliedTo = strings.TrimSpace(r.Last)
+		raw, err = c.runner.ReplyTextAs(ctx, identity, r.Last, r.Text, r.ClientID, true)
 	} else {
-		_, err = c.runner.SendTextAs(ctx, identity, chatID, r.Text, r.ClientID)
+		raw, err = c.runner.SendTextAs(ctx, identity, chatID, r.Text, r.ClientID)
 	}
 	if err != nil {
-		return err
+		return "", err
+	}
+	ref := adapter.SentMessageID(raw)
+	if repliedTo != "" && ref == repliedTo {
+		// Never record the parent message id as the newly created reply's ref.
+		ref = ""
 	}
 	c.inboxMu.Lock()
 	if c.inboxThings != nil {
@@ -485,7 +513,7 @@ func (c *Connector) Reply(ctx context.Context, r connectorwire.InboxReply) error
 		}
 	}
 	c.inboxMu.Unlock()
-	return nil
+	return ref, nil
 }
 
 func (c *Connector) inboxShouldCollect(ctx context.Context) bool {
@@ -670,7 +698,8 @@ func (c *Connector) markSeen(messageID string) {
 	}
 }
 
-func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTopics map[string]struct{}) []*inboxGroup {
+func (c *Connector) groupMessages(messages []adapter.Message, auth adapter.AuthStatus, knownTopics map[string]struct{}) []*inboxGroup {
+	me := auth.OpenID
 	if len(messages) == 0 {
 		return nil
 	}
@@ -687,11 +716,20 @@ func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTo
 	var out []*inboxGroup
 	byKey := map[string]*inboxGroup{}
 	for _, message := range messages {
+		// A selected card can explicitly assign the owner even if its sender is unavailable.
+		if message.Deleted || (!conversationMessage(message) && !cardAssignsOwner(message, auth)) {
+			continue
+		}
 		key := messageKey(message)
 		if key == "" {
 			continue
 		}
 		if message.Sender.ID == me {
+			if mentionsBot(message, auth) {
+				out = append(out, &inboxGroup{key: key, chatID: message.ChatID, threadID: topicID(message),
+					chatName: message.ChatName, messages: []adapter.Message{message}, latest: message, handoff: true})
+				continue
+			}
 			if prior := byKey[key]; prior != nil {
 				prior.replied = after(message, prior.latest)
 			}
@@ -701,7 +739,8 @@ func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTo
 			continue
 		}
 		keep := false
-		mentioned := messageMentions(message, me)
+		addressed := mentionsBot(message, auth) || cardAddressesOwner(message, auth)
+		mentioned := messageMentions(message, me) || addressed
 		if mentioned {
 			if topic := topicID(message); topic != "" {
 				topics[topic] = struct{}{}
@@ -732,22 +771,33 @@ func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTo
 		current.latest = message
 		current.replied = false
 		current.mentioned = current.mentioned || mentioned
+		current.addressed = current.addressed || addressed
 	}
 	return out
 }
 
-func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me string) connectorwire.InboxThing {
+func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth adapter.AuthStatus) connectorwire.InboxThing {
 	if group == nil || len(group.messages) == 0 || c.replyChatExcluded(group.chatID, group.latest.ChatType, group.latest.ChatMode) {
 		return connectorwire.InboxThing{}
 	}
+	me := auth.OpenID
 	latest := group.latest
 	contextMessages := append([]adapter.Message(nil), group.messages...)
+	var rootID string
+	if group.handoff && group.threadID != "" {
+		if root, err := c.runner.ThreadRoot(ctx, latest); err == nil && root.MessageID != "" {
+			rootID = root.MessageID
+			contextMessages = mergeMessages([]adapter.Message{root}, contextMessages)
+		}
+	}
 	if page, err := c.runner.ListMessages(ctx, group.chatID, group.threadID, "", 40); err == nil && len(page.Messages) > 0 {
-		contextMessages = mergeMessages(page.Messages, group.messages)
+		contextMessages = mergeMessages(page.Messages, contextMessages)
 	}
 	visible := contextMessages[:0]
 	for _, message := range contextMessages {
-		if conversationMessage(message) && messageKey(message) == group.key {
+		// A verified topic root can lack a thread ID in the CLI response.
+		isRoot := rootID != "" && message.MessageID == rootID && message.ChatID == group.chatID
+		if conversationMessage(message) && (messageKey(message) == group.key || isRoot) {
 			visible = append(visible, message)
 		}
 	}
@@ -763,6 +813,9 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 	_, allChat := c.inboxAllChats[group.chatID]
 	c.inboxMu.Unlock()
 	for _, message := range contextMessages {
+		if group.handoff || group.pinned {
+			break // explicit handoffs and recoveries keep the selected source activity
+		}
 		if _, incoming := currentIDs[message.MessageID]; incoming {
 			continue // History metadata cannot change an incoming message's identity or freshness.
 		}
@@ -789,13 +842,24 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 		group.mentioned = group.mentioned || messageMentions(message, me)
 	}
 	for _, message := range contextMessages {
-		if !message.Deleted && messageKey(message) == group.key && message.Sender.ID == me && after(message, latest) {
+		if group.handoff {
+			break
+		}
+		// Asking the connected bot for help is a handoff, not an answer to the source request.
+		if !message.Deleted && messageKey(message) == group.key && message.Sender.ID == me &&
+			!mentionsBot(message, auth) && after(message, latest) {
+			if auth.AppID != "" && auth.BotOpenID == "" && len(message.Mentions) > 0 {
+				continue // unresolved bot identity must not silently file a possible handoff
+			}
 			group.replied = true
 		}
 	}
 	thread := "larkcli:chat:" + group.chatID
 	if group.threadID != "" {
 		thread += ":thread:" + group.threadID
+	}
+	if group.handoff {
+		thread += ":handoff:" + latest.MessageID
 	}
 	kind := "group"
 	lang := i18n.From(ctx).Or(i18n.Default)
@@ -824,7 +888,15 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 		name = p2pName(group, contextMessages, me)
 	}
 	tags := []connectorwire.Tag{{Key: connectorwire.TagChat, Value: latest.ChatID, Name: title}}
-	if senderTag, ok := latestSenderTag(contextMessages, me); ok {
+	tagMessages, excludedSender := contextMessages, me
+	if group.handoff || group.pinned {
+		// Context senders do not own an explicit handoff or a selected recovery.
+		tagMessages = []adapter.Message{latest}
+	}
+	if group.handoff {
+		excludedSender = "" // The owner is the sender of this explicit request.
+	}
+	if senderTag, ok := latestSenderTag(tagMessages, excludedSender); ok {
 		tags = append(tags, senderTag)
 	}
 	var history []adapter.Message
@@ -842,19 +914,29 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 		return messageLess(currentMessages[i], currentMessages[j])
 	})
 	thing := connectorwire.InboxThing{
-		Thread:   thread,
-		Kind:     kind,
-		Label:    label,
-		Title:    title,
-		Sender:   latest.Sender.Name,
-		Preview:  firstLine(inboxMessageText(latest, lang)),
-		Context:  contextFor(currentMessages, history, me),
-		At:       messageTime(latest),
-		Last:     latest.MessageID,
-		ReplyTo:  replyTo(lang, name, group.threadID != ""),
-		CanReply: latest.MessageID != "",
-		Rules:    c.rules(),
-		Tags:     tags,
+		Thread:        thread,
+		Kind:          kind,
+		Label:         label,
+		Title:         title,
+		Sender:        latest.Sender.Name,
+		Preview:       firstLine(inboxMessageText(latest, lang)),
+		Context:       contextFor(currentMessages, history, me),
+		At:            messageTime(latest),
+		Last:          latest.MessageID,
+		ReplyTo:       replyTo(lang, name, group.threadID != "" || group.handoff),
+		CanReply:      latest.MessageID != "",
+		Rules:         c.rules(),
+		Tags:          tags,
+		OwnerAssigned: cardAssignsOwner(latest, auth),
+	}
+	if group.addressed || thing.OwnerAssigned {
+		thing.Tier = connectorwire.TierAction
+		thing.Why = i18n.T(lang, "hub-connectors.larkcli_addressed_rule")
+	}
+	if group.handoff {
+		thing.Kind = "bot_handoff"
+		thing.Tier = connectorwire.TierFYI
+		thing.Why = i18n.T(lang, "hub-connectors.larkcli_handoff_rule")
 	}
 	// Keep the CLI's link opaque: it includes the message position and, for a
 	// topic, the source thread. Do not guess a link from a sender or a thread id.
@@ -1025,12 +1107,37 @@ func latestSenderTag(messages []adapter.Message, me string) (connectorwire.Tag, 
 	return connectorwire.Tag{}, false
 }
 
-func isBoundAppMessage(message adapter.Message, appID string) bool {
-	appID = strings.TrimSpace(appID)
-	if appID == "" || strings.TrimSpace(message.Sender.ID) != appID {
+// ownAppIDs are the apps whose messages are Persona's own bot speaking: the app bound to lark-cli and, when the
+// host knows it, the bot of Persona's channel config. They are the same app in the recommended setup; a user who
+// picks another lark-cli profile makes them differ, and the bot's replies in the owner's chat then arrive through
+// the user's own search as a message from a foreign app.
+func (c *Connector) ownAppIDs(ctx context.Context, boundAppID string) []string {
+	var ids []string
+	if id := strings.TrimSpace(boundAppID); id != "" {
+		ids = append(ids, id)
+	}
+	if c.ownBotAppID != nil {
+		if id := strings.TrimSpace(c.ownBotAppID(ctx)); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// isOwnAppMessage reports a message sent by one of Persona's own apps (ownAppIDs). Other apps' bots stay: their
+// messages are real notifications.
+func isOwnAppMessage(message adapter.Message, appIDs []string) bool {
+	if !senderIsBot(message.Sender) {
 		return false
 	}
-	return senderIsBot(message.Sender)
+	id := strings.TrimSpace(message.Sender.ID)
+	appID := strings.TrimSpace(message.Sender.AppID)
+	for _, own := range appIDs {
+		if own != "" && (id == own || appID == own) {
+			return true
+		}
+	}
+	return false
 }
 
 // System events are not new conversation requests. Keep real attachments and bot
@@ -1065,6 +1172,7 @@ func chatIDFromThread(thread string) (string, bool) {
 	if !ok || rest == "" {
 		return "", false
 	}
+	rest, _, _ = strings.Cut(rest, ":handoff:")
 	if i := strings.Index(rest, ":thread:"); i >= 0 {
 		rest = rest[:i]
 	}
@@ -1117,27 +1225,34 @@ func mentionsAll(message adapter.Message) bool {
 }
 
 func messageTime(message adapter.Message) time.Time {
+	at, _ := parseMessageTime(message)
+	return at
+}
+
+// parseMessageTime also reports whether the CLI only identified the containing minute.
+func parseMessageTime(message adapter.Message) (time.Time, bool) {
 	value := strings.TrimSpace(message.CreateTime)
 	if value == "" {
-		return time.Time{}
+		return time.Time{}, false
 	}
 	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return t.UTC()
+		return t.UTC(), false
 	}
 	// lark-cli 1.0.99 prints message times as local wall-clock minutes ("2006-01-02 15:04") in the time zone of the
 	// machine running it, which is the hub's. Without this the Inbox cursor never moved past its first two minutes.
-	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04"} {
+	const wallMinute = "2006-01-02 15:04"
+	for _, layout := range []string{wallMinute + ":05", wallMinute} {
 		if t, err := time.ParseInLocation(layout, value, cliLocation()); err == nil {
-			return t.UTC()
+			return t.UTC(), layout == wallMinute
 		}
 	}
 	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
 		if len(value) >= 13 {
-			return time.UnixMilli(n).UTC()
+			return time.UnixMilli(n).UTC(), false
 		}
-		return time.Unix(n, 0).UTC()
+		return time.Unix(n, 0).UTC(), false
 	}
-	return time.Time{}
+	return time.Time{}, false
 }
 
 func after(message, previous adapter.Message) bool {

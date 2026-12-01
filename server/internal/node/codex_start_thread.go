@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,10 @@ import (
 // Translate only settings that can be preserved on the server that will own the
 // thread. For example, a profile or a provider wrapper can change its identity.
 func codexStartParams(argv []string, cwd string, e modelExecution) (params map[string]any, endpoint string) {
+	argv = withoutCodexDefaultModel(argv)
+	if e.Model == "default" {
+		e.Model = ""
+	}
 	if len(argv) == 0 || filepath.Base(argv[0]) != "codex" {
 		return nil, ""
 	}
@@ -87,6 +92,27 @@ func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
 	return nil
 }
 
+func codexDaemonNeedsStart(ctx context.Context, socket string) bool {
+	path, err := codexSocketPath(socket)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) // the recognized Codex alias has lost its target
+	}
+	if _, err := os.Lstat(path); err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if err := privateSocket(path); err != nil {
+		return false
+	}
+	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
+	if err != nil {
+		// Only try Codex's serialized start on a refused connection. It handles a stale socket
+		// itself or waits for an already-starting daemon; never remove the socket or restart it here.
+		return codexSocketRefused(err)
+	}
+	conn.Close()
+	return false
+}
+
 func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe, cwd string, pane []string) *codexRemote {
 	home = canonicalCodexHome(home, n.home)
 	socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
@@ -101,15 +127,29 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe, cwd s
 	if !local || n.sessionScope != nil || cfg.Discovery != nil && !*cfg.Discovery {
 		return nil
 	}
-	if _, err := os.Stat(socket); os.IsNotExist(err) {
+	if codexDaemonNeedsStart(ctx, socket) {
 		cmd := exec.CommandContext(ctx, exe, "app-server", "daemon", "start")
+		var daemonExtraEnv []string
 		if runtime.GOOS != "windows" {
-			// Load the same proxy, credentials and PATH as the pane on a cold daemon start.
+			// Load the same proxy, credentials and PATH as the pane on a cold daemon start, while keeping the
+			// 1Password CLI guard intact after interactive rc files run.
 			shell := codexStartShellProgram()
-			cmd = exec.CommandContext(ctx, shell, shellFlag(shell), `builtin cd -- "$1" && exec "$2" app-server daemon start`, "persona-codex-daemon", cwd, exe)
+			script := `builtin cd -- "$1" || exit; shift; ` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `exec "$1" app-server daemon start`
+			var restore []string
+			if opGuardActive(n.dir) {
+				restore = append(restore, opGuardEnvList(n.dir)...)
+				restore = append(restore, opGuardBinCarrierEnv+"="+opGuardBinDir(n.dir))
+			}
+			carriers, extraEnv := codexShellEnvCarriers(restore)
+			daemonExtraEnv = extraEnv
+			args := append([]string{shellFlag(shell), script, "persona-codex-daemon", cwd}, carriers...)
+			args = append(args, exe)
+			cmd = exec.CommandContext(ctx, shell, args...)
 		}
 		cmd.Dir = cwd
-		cmd.Env = append(append(cmd.Environ(), pane...), codexStartMarker, "CODEX_HOME="+home)
+		env := append(append(cmd.Environ(), pane...), codexStartMarker, "CODEX_HOME="+home)
+		env = withOpGuardEnv(env, n.dir)
+		cmd.Env = append(env, daemonExtraEnv...)
 		cmd.WaitDelay = time.Second
 		if err := cmd.Run(); err != nil {
 			return nil

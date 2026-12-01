@@ -133,7 +133,7 @@ func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exe
 		script = codexShell(n.launcherForScript(launcher))
 	}
 	cmd := exec.Command(shell, append([]string{shellFlag(shell), script, "persona"}, args...)...)
-	cmd.Env = env
+	cmd.Env = withOpGuardEnv(env, n.dir)
 	return cmd
 }
 
@@ -201,24 +201,41 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	started = true
 	p := &assistantProc{id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}),
-		born: time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution),
-		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: execution.Origin}
+		stderrDone: make(chan struct{}),
+		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution), procKey: n.processKey(launcher, execution),
+		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: execution.Origin,
+		pidStart: assistantPIDStart(cmd)}
 	c := &codexConn{n: n, p: p, key: key, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},
 		nameGates: nameGates}
 	p.cx = c
 	n.mu.Lock()
 	n.akeys[key] = p
 	n.mu.Unlock()
-	go logLines(stderr, func(l string) {
-		if strings.Contains(l, "ERROR") && !strings.Contains(l, "unrecognized configuration") {
-			n.logger.Printf("assistant %s %s: %s", agent, key, l)
-		}
-	})
+	go func() {
+		defer close(p.stderrDone)
+		var tail []string
+		logLines(stderr, func(l string) {
+			if strings.Contains(l, "ERROR") && !strings.Contains(l, "unrecognized configuration") {
+				n.logger.Printf("assistant %s %s: %s", agent, key, l)
+			}
+			if clean := strings.TrimSpace(ansiRe.ReplaceAllString(l, "")); clean != "" {
+				if tail = append(tail, clean); len(tail) > assistantStderrTail {
+					tail = tail[1:]
+				}
+				p.mu.Lock()
+				p.stderrTail = append([]string(nil), tail...)
+				p.mu.Unlock()
+			}
+		})
+	}()
 	p.owner.Store(n)
 	liveAssistants.Store(p, struct{}{})
 	go c.read(stdout)
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		// Out of the tables before anything slower: the pid is free for the system to reuse from here on.
+		// A replaced process's late exit is not confused with the current one (detachReaped checks the table).
+		owner, wasSpare, recovery := n.detachReaped(p, p.id, key, nil)
 		if p.stopped.Load() {
 			osproc.SweepGroup(cmd.Process.Pid, assistantGroupSweep)
 		}
@@ -232,28 +249,17 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		liveAssistants.Delete(p)
 		close(p.exited)
 		if n.keeper != nil {
-			n.keeper.forget(p)
+			n.keeper.forget(p) // kept by a handover while its group was being swept
 		}
-		n := p.ownerOr(n)
-		n.mu.Lock()
-		delete(n.akeys, key)
-		wasSpare := n.spare == p
-		if wasSpare {
-			n.spare = nil
-		}
-		var recovery *assistantTurnRecovery
-		if p.id != "" && n.procs[p.id] == p {
-			delete(n.procs, p.id)
-			recovery = n.recoveries[p.id] // do not confuse a replaced process's late exit with the current one
-		}
-		n.mu.Unlock()
 		if wasSpare || p.id == "" {
 			return
 		}
 		if recovery != nil {
-			n.finishAssistantRecoveryOnExit(p, recovery)
+			owner.finishAssistantRecoveryOnExit(p, recovery)
 			return
 		}
+		n := p.ownerOr(owner)
+		n.recordAssistantExitError(p.id, p, waitErr)
 		n.emitDelta(p.id, "")
 		n.notifySessions()
 	}()

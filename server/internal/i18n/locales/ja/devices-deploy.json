@@ -45,5 +45,6 @@
   "node_no_restart": "常駐ノードにプロセスの再起動手段がありません",
   "node_recovery_pending": "前回の更新がまだ安全に復旧していません：{err}",
   "node_unwritable": "常駐ノードの実行ファイルのディレクトリに書き込めません",
+  "node_mac_app_bundle": "常駐ノードは macOS の .app バンドル内で実行されているため、単一のバイナリをそのまま置き換えることはできません。Persona Link.app バンドル全体を更新または再インストールしてください",
   "node_busy": "node_update_busy: エージェントがまだ作業中か操作を待っています。後で再試行してください"
 }

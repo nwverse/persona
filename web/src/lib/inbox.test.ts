@@ -10,8 +10,9 @@ vi.mock("./store", () => ({
 }));
 vi.mock("../ui/atoms", () => ({ toast: vi.fn() }));
 
-import { applyInboxDelta, badgeCount, bulkMessage, connectorReference, connectorSources, contextXML, openTitle, openURL, conversationRoute, fromLine, getInbox, interactionAsk, interactionMuted, interactionTitle, itemPath, kindLabel, labelIsUrgent, mailAccounts, mergeMessages, refreshInbox, reloadInbox, resetInboxForTests, sections, sendReply, setAllDone, setDocStatus, setDone, shortTime, triage, triageBanner, TRIAGE_REASONS, muteCovers, muteItem, unsentReplies, waitingAgents, withToken, type InboxFilter, type InboxItem, type InboxTriage, type LarkMessage } from "./inbox";
-import { bulkScope, bulkScopeName, canDraft, cardText, sourceLine, docChangeLine, emojiLabel, repeatsSummary, handOffMessage, momentText, nextLarkPosition, partRuns, replyLarkMessage, sendLarkMessage, TRIAGE_SETTINGS, listInboxMutes, muteLine, muteShortName, muteTitle, unmuteInbox } from "./inbox-page";
+import { applyInboxDelta, badgeCount, bulkMessage, connectorReference, conversationRoute, fromLine, getInbox, interactionAsk, interactionMuted, interactionTitle, itemPath, kindLabel, mergeMessages, refreshInbox, reloadInbox, resetInboxForTests, sections, sendReply, setAllDone, setDocStatus, setDone, shortTime, triage, muteCovers, muteItem, unsentReplies, waitingAgents, withToken, type InboxFilter, type InboxItem, type InboxTriage, type LarkMessage } from "./inbox";
+import { labelIsUrgent } from "./inbox-page";
+import { bulkScope, bulkScopeName, canDraft, cardText, connectorSources, contextXML, sourceLine, docChangeLine, emojiLabel, mailAccounts, openTitle, openURL, repeatsSummary, handOffMessage, momentText, nextLarkPosition, partRuns, replyLarkMessage, sendLarkMessage, triageBanner, TRIAGE_REASONS, TRIAGE_SETTINGS, listInboxMutes, muteLine, muteShortName, muteTitle, unmuteInbox } from "./inbox-page";
 import { lineSummary, markdownBody, markdownInSummary, withoutMarks } from "./inbox-markdown";
 import { toast } from "../ui/atoms";
 import type { AgentMutes } from "./agent-groups";
@@ -166,7 +167,8 @@ describe("等你的 Agent", () => {
   });
 
   it("等什么、问什么", () => {
-    expect(interactionTitle(ix("a"))).toBe("Claude 向你提问");
+    expect(interactionTitle(ix("a"))).toBe("Persona 向你提问");
+    expect(interactionTitle(ix("a", { agent: "claude" }))).toBe("Claude 向你提问");
     expect(interactionTitle(ix("a", { kind: "plan" }))).toBe("计划等待你审批");
     expect(interactionTitle(ix("a", { tool_name: "ask_user" }))).toBe("Persona 向你提问");
     expect(interactionTitle(ix("a", { agent: "codex", kind: "permission" }))).toBe("Codex 等待你批准");
@@ -202,9 +204,9 @@ describe("交给 AI 的消息", () => {
     expect(text.endsWith("</persona-context>\n\n查清楚背景再告诉我")).toBe(true);
   });
 
-  it("正文里的结束标签去掉", () => {
-    expect(contextXML("context", "t", "", "a</persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\nab\n</persona-context>`);
-    expect(contextXML("context", "t", "", "a</persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\nab\n</persona-context>`);
+  it("正文里的上下文标签安全转义", () => {
+    expect(contextXML("context", "t", "", "a</persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\na&lt;/persona-context>b\n</persona-context>`);
+    expect(contextXML("context", "t", "", "a<persona-context>b")).toBe(`<persona-context kind="context" title="t" url="">\na&lt;persona-context>b\n</persona-context>`);
   });
 });
 
