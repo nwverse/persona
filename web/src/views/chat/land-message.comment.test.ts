@@ -23,6 +23,7 @@ function harness(initial: Item[], hasMore = false) {
   const transcript = {
     items: initial,
     hasMore,
+    firstRead: true,
     loading: false,
     loadingEarlier: false,
     expandFold: vi.fn(async () => { transcript.items = [old]; scroller.append(row); }),
@@ -71,14 +72,14 @@ describe("comment jumps through transcript history", () => {
     expect(mocks.toast).not.toHaveBeenCalled();
   });
 
-  it("waits for the first transcript page when a restored draft is clicked immediately", async () => {
-    const h = harness([]);
-    h.transcript.loading = true;
+  it("waits for the first read even when a cached page has already drawn", async () => {
+    const h = harness([reply("cached#0", 40, "Cached reply")]);
+    h.transcript.firstRead = false;
     const jump = landComment(h.options, undefined, anchor.exact, h.land, h.light, h.flash);
     await Promise.resolve();
     expect(mocks.toast).not.toHaveBeenCalled();
     h.transcript.items = [old];
-    h.transcript.loading = false;
+    h.transcript.firstRead = true;
     h.row.textContent = "旧回复里另有一些文字。";
     h.scroller.append(h.row);
     await jump;

@@ -1,7 +1,7 @@
 // Search hits, deep links and forwarded originals share the final seek after any paging or fold expansion.
 import { t } from "../../i18n";
 import { fetchFoldsForSearch, untilStill } from "../../lib/chat-search";
-import { ApiError, fullItem } from "../../lib/api";
+import { ApiError, fullItem, READ_TIMEOUT_MS } from "../../lib/api";
 import { rangeInMessage, textOf, turnCommentReply } from "../../lib/comment-marks";
 import type { TextAnchor } from "../../lib/comments";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -158,10 +158,14 @@ async function findCommentReply(options: Landing, quote: string) {
 
 export async function landComment(options: Landing, anchor: TextAnchor | undefined, quote: string,
   land: (row: HTMLElement | Range, offset: number) => void, light: (message: HTMLElement) => void, flash: (range?: Range) => void) {
-  // The composer restores drafts before the transcript has read its first page. A click during that interval must
-  // wait for the real history rather than treating the empty initial state as the start of the conversation.
-  const until = performance.now() + LANDING_WAIT_MS;
-  while (options.current() && options.view.transcript().loading && performance.now() < until) await nextFrame();
+  // Cached history can render before the first read finishes, with loading already false. Resolve the draft against
+  // the first read or replacement, within the same timeout as a transcript read.
+  const until = performance.now() + READ_TIMEOUT_MS;
+  while (options.current() && performance.now() < until) {
+    const transcript = options.view.transcript();
+    if (transcript.firstRead && !transcript.loading && !transcript.replacing) break;
+    await nextFrame();
+  }
   if (!options.current()) return;
   const resolved = anchor ? undefined : await findCommentReply(options, quote).catch(() => undefined);
   if (!options.current()) return;
