@@ -421,6 +421,9 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 	if poolID == "" {
 		return nil
 	}
+	if !s.poolsOn() {
+		return errPoolsOff
+	}
 	t.Pool = poolID
 	req := proto.ExecutionPoolResolveRequest{
 		Pool:    poolID,

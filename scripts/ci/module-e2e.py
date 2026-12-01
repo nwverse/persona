@@ -16,7 +16,7 @@ is read or touched. Then, for every module id in --modules:
   answers like a removed page), and none of its chunks is requested. The exception is data the user already has
   (#13430), which stays listed and readable: a WEB entry with an `off` block is such data, and off it asserts the
   opposite of "gone" (below);
-- back on: the row is deleted and the hub restarted: everything returns;
+- back on: the row switches nothing off (opt-in modules enabled) and the hub restarted: everything returns;
 - what the user already has stays (#13430: a module that is off must not hide or change it), for a module with a
   `kept` row in SERVER. Recording: two recordings a hub with the module wrote (one with its transcript and minutes,
   one whose minutes were still to be written; scripts/ci/core-only-smoke.py seed_recordings) are in the knowledge base
@@ -116,6 +116,8 @@ SERVER = {
     "mail": {"routes": ["/api/v1/mail/accounts"]},
     # its sessions run on the computers (internal/modules/all/node): nothing on the manager but its flag
     "screen-share": {},
+    # opt-in (modapi.OptInModules): the on phase writes the enabled list first; off, the pool routes answer 404
+    "execution-pools": {"routes": ["/api/v1/execution/pools"]},
     # Briefing, Office and iPhone control have no HTTP surface of their own on a hub with no computer: the briefing's
     # setting (`assistant.briefing_waits`) is hidden from persona_settings while the module is off and omitted while it is
     # on until it is set, and its other parts are a scheduled job and the brief feed item; Office and iPhone control are
@@ -268,6 +270,8 @@ WEB = {
         "chunk_when_on": ["test"],
     },
     # briefing, phone-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
+    # execution-pools has none either: the web app shows pools on the execution_pools capability the manager announces
+    # only while the module is loaded, not on its module flag.
     # briefing and knowledge-ui change what the hub returns (a scheduled job, the knowledge history import); phone-extra
     # runs on the computers; volc is a hub-side speech extension. The gate prints a NOTE for each (a missing WEB row is
     # not a failure). A browser assertion would have nothing of the module to look at (#16243).
@@ -568,6 +572,12 @@ def mock_phase(rep, phase, ids, flags, dist, shots, work, schemes, procs):
                     p.wait(5)
 
 
+def set_modules(container, disabled):
+    """Write the modules settings row that switches off exactly disabled ([]: every module on, opt-in ones included)."""
+    psql(container, "INSERT INTO settings (key, value) VALUES ('modules', '%s'::jsonb) ON CONFLICT (key) DO UPDATE "
+                    "SET value = EXCLUDED.value, updated_at = now()" % json.dumps(smoke.modules_row(disabled)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--modules", help="comma-separated module ids, e.g. voice,health,recording (not needed with --core-only)")
@@ -667,12 +677,13 @@ def main():
                         changed = smoke.files_changed(kept["files"], files)
                         rep.add("off", "recording", f"every file under recordings/ is unchanged after the off phase ({len(files)} files)",
                                 not changed, str(changed))
-                if disabled:
-                    psql(container, "INSERT INTO settings (key, value) VALUES ('modules', '%s'::jsonb) ON CONFLICT (key) DO UPDATE "
-                                    "SET value = EXCLUDED.value, updated_at = now()" % json.dumps({"disabled": disabled}))
-                else:
-                    psql(container, "DELETE FROM settings WHERE key = 'modules'")
+                set_modules(container, disabled)
             loaded = hub.start()
+            if phase == "on" and any(i in smoke.opt_in_ids() for i in ids):
+                # an opt-in module is off on a new hub: the enabled list turns it on (modapi.OptInModules)
+                hub.stop()
+                set_modules(container, [])
+                loaded = hub.start()
             row = psql(container, "SELECT value::text FROM settings WHERE key = 'modules'")
             print(f"{phase}: settings row modules = {row or '(none)'}; manager: modules: loaded {loaded}", flush=True)
             on = {id: not disabled for id in ids}
