@@ -372,15 +372,21 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 					HeadOID string `json:"head_oid"`
 				} `json:"pr"`
 			}
-			err := s.call(ctx, machine, "git.pr", map[string]any{"cwd": cwd, "ownership": true}, &result)
-			if err != nil && len(proven) == 0 {
-				return nil, err
-			} else if pr := result.PR; err == nil && pr != nil {
-				pushPath, pushSeen := pushed[pr.Head]
-				ownPush := pushSeen && (pushPath == cwd || pushPath == "" && cwd == sess.Cwd)
-				if result.Viewer != "" && (strings.EqualFold(pr.Author, result.Viewer) || ownPush) &&
-					result.Branch != "" && pr.Head == result.Branch && result.HeadOID != "" && pr.HeadOID == result.HeadOID {
-					markNativePR(pr.URL)
+			for _, candidate := range urls {
+				if proven[canonicalReplyPR(candidate)] || !githubPROwnershipCandidate(candidate) {
+					continue
+				}
+				result.PR = nil
+				err := s.call(ctx, machine, "git.pr", map[string]any{"cwd": cwd, "ownership": true, "pr_url": candidate}, &result)
+				if err != nil && len(proven) == 0 {
+					return nil, err
+				} else if pr := result.PR; err == nil && pr != nil {
+					pushPath, pushSeen := pushed[pr.Head]
+					ownPush := pushSeen && (pushPath == cwd || pushPath == "" && cwd == sess.Cwd)
+					if result.Viewer != "" && (strings.EqualFold(pr.Author, result.Viewer) || ownPush) &&
+						result.Branch != "" && pr.Head == result.Branch && result.HeadOID != "" && pr.HeadOID == result.HeadOID {
+						markNativePR(pr.URL)
+					}
 				}
 			}
 		}

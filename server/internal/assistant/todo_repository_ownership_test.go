@@ -399,3 +399,96 @@ func TestTaskRepositoryOwnershipRechecksAgentAfterNodeRead(t *testing.T) {
 		t.Fatal("a released Agent's late verification still changed associations", links)
 	}
 }
+
+func TestReportedRuntimeDeliveryPRPassesExplicitForkURL(t *testing.T) {
+	ctx := t.Context()
+	st := repositorystore.New(todoTestDB(t))
+	s, f := newQuietServiceOn(t, st)
+	todo := artifactTask(t, s, f)
+	f.answerNode("git.pr", func(_ string, args json.RawMessage) (any, error) {
+		var in struct {
+			URL string `json:"pr_url"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, err
+		}
+		if in.URL != artifactPR {
+			return nil, fmt.Errorf("no pull requests found for branch fix/parser")
+		}
+		return map[string]any{"branch": "fix/parser", "head_oid": "abc", "viewer": "contributor", "pr": map[string]string{"url": artifactPR, "author": "contributor", "head": "fix/parser", "head_oid": "abc"}}, nil
+	})
+	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Fork PR ready", "delivery_pr": artifactPR})
+	receipt, err := s.reportToSupervisor(ctx, todo.Agents[0].MachineID, todo.Agents[0].SessionID, raw, time.Now())
+	if err != nil || !strings.Contains(receipt, `"delivery_pr":"`+artifactPR+`"`) || !strings.Contains(receipt, `"revision":1`) {
+		t.Fatalf("receipt=%q err=%v", receipt, err)
+	}
+	_, urls := savedArtifactURLs(t, st, todo.ID)
+	if !slices.Contains(urls, artifactPR) {
+		t.Fatal(urls)
+	}
+}
+
+func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
+	a := todo.Agents[0]
+	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
+		return nil, errors.New("no pull requests found for branch fix/parser")
+	})
+	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Ready for review", "delivery_pr": artifactPR})
+	if res := s.agentTool(t.Context(), a.MachineID, a.SessionID, "report_to_supervisor", raw); !res.IsError {
+		t.Fatal("expected refusal")
+	}
+	current := todoNow(s, todo.ID)
+	if current.Supervision.Progress == nil || current.Supervision.Progress.Kind != upReportBlocked || !strings.Contains(current.Supervision.Progress.Detail, artifactPR) {
+		t.Fatalf("rejected delivery not visible on task: %+v", current.Supervision.Progress)
+	}
+	s.supervise.mu.Lock()
+	found := false
+	for _, g := range s.supervise.pending {
+		if g.Todo == todo.ID && g.Kind == sigReport && g.Report == upReportBlocked && strings.Contains(g.Detail, artifactPR) {
+			found = true
+		}
+	}
+	s.supervise.mu.Unlock()
+	if !found {
+		t.Fatal("supervisor did not receive rejected delivery URL")
+	}
+
+	durable := storedSupervisePending(t, s)
+	found = false
+	for _, g := range durable {
+		if g.Todo == todo.ID && g.Report == upReportBlocked && strings.Contains(g.Detail, artifactPR) && strings.Contains(g.Detail, "todo_repository_links_add") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("rejected delivery did not survive in durable supervisor outbox")
+	}
+
+	s.sendDigest(t.Context())
+	if notice := strings.Join(f.noticesTo("conv1"), "\n"); !strings.Contains(notice, artifactPR) || !strings.Contains(notice, "todo_repository_links_add") {
+		t.Fatalf("supervisor did not receive repair notice: %s", notice)
+	}
+}
+
+func TestMissingDeliveryPRSignalsReviewAndDeploy(t *testing.T) {
+	for _, stage := range []string{"review", "deploy", "develop"} {
+		t.Run(stage, func(t *testing.T) {
+			s, _, todo := newSupervisedService(t)
+			todo.StageKind, todo.Stage = "code", stage
+			s.watchMissingDeliveryPR(t.Context(), todo, time.Now())
+			s.supervise.mu.Lock()
+			defer s.supervise.mu.Unlock()
+			found := false
+			for _, g := range s.supervise.pending {
+				if g.Todo == todo.ID && g.Key == "missing-delivery-pr:"+stage {
+					found = true
+				}
+			}
+			if found != (stage != "develop") {
+				t.Fatalf("stage=%s signalled=%v", stage, found)
+			}
+		})
+	}
+}
