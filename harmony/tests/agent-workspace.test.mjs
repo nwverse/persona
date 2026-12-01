@@ -144,15 +144,15 @@ test('Needs You leaves out a waiting row whose every card its supervisor holds, 
 test('the Agents list reads the manager\'s view over the frozen state and cards', async () => {
   const view = (phase, reason, rank, counted) => ({ phase, reason, rank, ...(counted ? { counted } : {}) });
   const sessions = [
-    agent('held', { state: 'needs_you', view: view('working', { kind: 'turn' }, 20) }),
-    agent('asks', { state: 'idle', view: view('done', { kind: 'asks', question: 'Tuesday?' }, 31) }),
-    agent('failed', { state: 'unread', view: view('error', { kind: 'restart_interrupted', resumable: true }, 10) }),
-    agent('dialog', { state: 'working', view: view('needs_you', { kind: 'terminal_dialog' }, 0, true) }),
-    agent('muted', { state: 'needs_you', view: view('needs_you', { kind: 'cards', n: 1 }, 1) }),
+    agent('held', { state: 'needs_you', view: view('working', { kind: 'turn' }, 30) }),
+    agent('asks', { state: 'idle', view: view('done', { kind: 'asks', question: 'Tuesday?' }, 21) }),
+    agent('failed', { state: 'unread', view: view('error', { kind: 'restart_interrupted', resumable: true }, 0) }),
+    agent('dialog', { state: 'working', view: view('needs_you', { kind: 'terminal_dialog' }, 10, true) }),
+    agent('muted', { state: 'needs_you', view: view('needs_you', { kind: 'cards', n: 1 }, 11) }),
   ];
   const { workspace } = await opened({ sessions });
   assert.deepEqual(workspace.groups.map((group) => [group.id, group.rows.map((row) => row.id)]), [
-    ['state/needs', ['dialog', 'muted']], ['state/error', ['failed']], ['state/working', ['held']], ['state/done', ['asks']]
+    ['state/error', ['failed']], ['state/needs', ['dialog', 'muted']], ['state/done', ['asks']], ['state/working', ['held']]
   ]);
   assert.equal(workspace.filterCounts.needsYou, 2);
 });
