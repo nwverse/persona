@@ -17,12 +17,13 @@ import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { t } from "../../i18n";
-import { TaskResultStatus } from "./TaskResultStatus";
 
 // Loaded only when 3+ hand-off cards or a consecutive hand-off run renders, keeping the summary UI and its copy
 // off the cold first screen (src/startup-preload.ts FIRST_SCREEN_BUDGET).
 const LazyHandoffGroup = lazy(() => import("./HandoffGroup").then((m) => ({ default: m.HandoffGroup })));
 const LazyHandoffFeedRunImpl = lazy(() => import("./HandoffGroup").then((m) => ({ default: m.HandoffFeedRun })));
+// The action and its strings load only for a task that has a report.
+const LazyTaskResultStatus = lazy(() => import("./TaskResultStatus").then((m) => ({ default: m.TaskResultStatus })));
 
 /** How the Agent came to the task (a `task` feed item's `wake`): started for it (New), running already when the task
  *  took it over (Already active), or closed and resumed by the hand-off's message (Resumed). A plan can start a new Agent (Started)
@@ -257,7 +258,11 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
   return (
     <div data-task-result-surface="card" className="min-w-0 rounded-card bg-surface shadow-card">
       {card}
-      <div className="px-3 pb-3 pl-14 sm:pl-16"><TaskResultStatus todo={todoItem} /></div>
+      <div className="px-3 pb-3 pl-14 sm:pl-16">
+        <Suspense fallback={result.reason && <span className="text-label text-ink-2">{result.reason}</span>}>
+          <LazyTaskResultStatus todo={todoItem} />
+        </Suspense>
+      </div>
     </div>
   );
 }
