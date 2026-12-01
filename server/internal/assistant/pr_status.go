@@ -493,14 +493,6 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 	if t.PRURL != "" && !excluded[normalizePRKey(t.PRURL)] {
 		out = append(out, t.PRURL)
 	}
-	for _, u := range criterionPRs(t) {
-		if len(out) >= prsPolled+1 {
-			break
-		}
-		if !slices.Contains(out, u) {
-			out = append(out, u)
-		}
-	}
 	known := map[string]TodoPRStatus{}
 	for _, f := range t.OtherPRs {
 		known[f.URL] = f
@@ -537,6 +529,30 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 		}) {
 			out = append(out, u)
 		}
+	}
+	return out
+}
+
+// observedPRsExcept adds bounded criterion references only to provider reads. They never become
+// delivery or park prerequisites, and delivery-role exclusions do not suppress evidence observations.
+func observedPRsExcept(t Todo, excluded map[string]bool) []string {
+	out := polledPRsExcept(t, excluded)
+	seen := make(map[string]bool, len(out))
+	for _, u := range out {
+		seen[normalizePRKey(u)] = true
+	}
+	added := 0
+	for _, u := range criterionPRs(t) {
+		key := normalizePRKey(u)
+		if u == "" || seen[key] {
+			continue
+		}
+		if added >= prsPolled {
+			break
+		}
+		out = append(out, u)
+		seen[key] = true
+		added++
 	}
 	return out
 }
@@ -586,7 +602,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 		}
 		held := todoParking(t)
 		source := externalParkPRURL(held)
-		for _, url := range polledPRsExcept(t, excluded) {
+		for _, url := range observedPRsExcept(t, excluded) {
 			m := ciPRURL.FindStringSubmatch(url)
 			var other codeHost
 			switch {
