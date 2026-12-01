@@ -37,6 +37,7 @@ import { stateName, waitSummary, type WaitReason } from "../../lib/state-labels"
 import { statusWord, todoLook } from "../../lib/todo-wait-reason";
 import { DOCK_CAPSULE, MessageCard, NeedsYouPart, PlanCard, progressOf, statusOf, TaskMark, taskAsk, taskInteraction, taskPlacementWait, useTaskNow, useTodo, type TaskNow } from "./Tasks";
 
+const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
 const TaskSourceLabel = lazyPage(() => import("./TaskSourceLabel").then((m) => m.TaskSourceLabel));
 const TaskWaitInfo = lazyPage(() => import("./TaskWaitInfo").then((m) => m.TaskWaitInfo));
@@ -251,6 +252,7 @@ function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: 
   return (
     <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
       {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
+      <div className="w-full"><Suspense fallback={null}><TaskDeliverables todo={todo} /></Suspense></div>
       <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
       <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
     </div>

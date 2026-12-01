@@ -739,6 +739,9 @@ completion mode and saved delivery evidence.
 - **Batch user approvals**: assistant live snapshot lists delivery blockers after each task; open tasks with `unblock = user` get a separate "Waiting for user approval to go live" group (oldest ten). On a supervised task an owner hold no review followed reads `unblock = supervisor` and is not in that group (#13191, `docs/assistant/agent-work.md` "Closeout").
   Assistant CLAUDE.md tells it to present these together in one message; after user approves in one reply, use `agent_send` to notify the corresponding Agents separately, rather than asking anew for every item.
 
+
+Acceptance cards show registered criterion artifacts and the latest supervisor checks as core products. When file or image products are not registered, full devices may read `GET /api/v1/todos/{id}/deliverables`: the manager checks the linked session, task round and ended-turn source before returning final words for the normal file/link previews. It does not read arbitrary sessions or derive a PR merge from prose; PR facts keep their observation date. Reads are bounded and do not change criteria, evidence or acceptance. A request quoted by a legacy check outside the formal brief is excluded from the read projection only when the complete original source matches exactly; formal criteria and stored history remain intact.
+
 ## Spot-check reviews
 
 (#3128, `assistant/supervise_sample.go`; close behavior changed by #5732.) The assistant setting `review_sample_percent` (0–100) controls when the done judge adds its own per-criterion checks. Those checks are delivery evidence only; every finished supervised task still waits for the main conversation's `task_review`.

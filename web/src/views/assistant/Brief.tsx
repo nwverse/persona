@@ -7,9 +7,10 @@ import { EvidenceLink } from "./EvidenceLink";
 import { leaveChat, openAgent, openTask } from "../../lib/handoff";
 import { conversationRoute } from "../../lib/conversation-page";
 import { type ReactNode, Suspense, useRef, useState } from "react";
+import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { lazyPage } from "../../lib/lazy-page";
 import { errorText } from "../../lib/api";
-import { getState, putTodo, refreshTodos } from "../../lib/store";
+import { getState, putTodo, refreshTodos, useStore } from "../../lib/store";
 import { updateTodo, type Todo } from "../../lib/todos";
 import { briefBody } from "../../lib/brief-rows";
 import { acceptBrief, failedKey, handledLater, type BriefBody, type BriefRow, type FeedItem } from "../../lib/feed";
@@ -19,6 +20,7 @@ import { Button, cx, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { TodoStageBar } from "../TodoStageBar";
 
+const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
 const BriefSetupRows = lazyPage(() => import("./BriefSetup").then((m) => m.BriefSetupRows));
 
 /** A section's rows shown at once (the hub cuts the lists as its card does; the totals say how many there were). */
@@ -100,7 +102,7 @@ function acceptLabel(row: BriefRow): { label: string; title: string } {
   return { label: t("assistant-brief.accept"), title: t("assistant-brief.accept_row", { title: row.title }) };
 }
 
-export function AcceptRow({ row, verification, stacked = false, admission, onBusyChange, blocked = false, secondary, hideTitle = false }: { row: BriefRow; verification?: Todo; stacked?: boolean; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; secondary?: ReactNode; hideTitle?: boolean }) {
+export function AcceptRow({ row, verification, stacked = false, admission, onBusyChange, blocked = false, secondary, hideTitle = false, hideDeliverables = false }: { row: BriefRow; verification?: Todo; hideDeliverables?: boolean; stacked?: boolean; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; secondary?: ReactNode; hideTitle?: boolean }) {
   const [state, setState] = useState<Accepting>("idle");
   // Admit either action synchronously, before React disables the other button.
   const ownAdmission = useRef(false);
@@ -165,6 +167,7 @@ export function AcceptRow({ row, verification, stacked = false, admission, onBus
           </div>
         )}
         {row.detail && <div className={cx("text-label text-ink-2 [overflow-wrap:anywhere]", !row.outcome && "line-clamp-4 leading-relaxed")} title={row.detail}>{row.detail}</div>}
+        {verification && !hideDeliverables && <Suspense fallback={null}><TaskDeliverables todo={verification} /></Suspense>}
         {!row.outcome && <EvidenceLink verification link={row.evidence_link} todoId={row.id} />}
         {row.recommend && <div className="text-label text-ink-2 [overflow-wrap:anywhere]" data-brief-recommend>{t("assistant-brief.recommend", { option: row.recommend })}</div>}
         <div className={cx("text-label", stacked ? "text-ink-3" : "text-ink-2")} data-brief-meta>{meta(row)}</div>
@@ -235,6 +238,8 @@ function clock(iso: string): string {
 }
 
 export function BriefCard({ item }: { item: FeedItem }) {
+  const todos = useStore((s) => s.todos);
+  const manager = useShownManager();
   const body: BriefBody | undefined = briefBody(item);
   if (!body) return null;
   const past = body.failed.length + body.done.length;
@@ -283,7 +288,7 @@ export function BriefCard({ item }: { item: FeedItem }) {
       <Section icon="check" tint="bg-green-tint text-green" title={t("assistant-brief.accept_head", { n: body.accept.length })}>
         {body.accept.length === 0 && <div className="py-1 text-meta text-ink-2">{t("assistant-brief.none")}</div>}
         {body.accept.map((r) => (
-          <AcceptRow key={r.id + (r.asked_at ?? "")} row={r} />
+          <AcceptRow key={r.id + (r.asked_at ?? "")} row={r} verification={r.asked_at ? todos.find((todo) => todo.id === r.id && sameManager(todo.manager, manager) && todo.ask?.asked_at === r.asked_at) : undefined} />
         ))}
       </Section>
       {body.later.length > 0 && (

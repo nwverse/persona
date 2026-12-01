@@ -71,6 +71,20 @@ function drawDecision(row: BriefRow) {
 const rows = (kind: string) => [...host.querySelectorAll(`[data-brief-row=${kind}]`)];
 
 describe("a brief item", () => {
+  it("shows core products only for the same manager and current acceptance round", () => {
+    const before=getState().todos;
+    const task:Todo={id:"todo_v1",title:"Report",created_at:ASKED,updated_at:ASKED,ask:{verdict:"Verify",asked_at:ASKED},agents:[{machine_id:"box",session_id:"worker",linked_at:ASKED}],supervision:{supervisor:"main",criteria:[{criterion:"Report opens",state:"met",artifacts:[{kind:"file",machine_id:"box",path:"/tmp/report.html",label:"Report preview"},{kind:"image",machine_id:"box",path:"/tmp/preview.png",label:"Screenshot"}]}]}};
+    try {
+      getState().todos=[task]; draw(item());
+      expect(host.querySelectorAll("[data-task-deliverables]")).toHaveLength(1);
+      expect(host.textContent).toContain("Report preview");
+      draw(item(body({accept:[{id:task.id,title:task.title,asked_at:"older-round",waited_s:0}]})));
+      expect(host.querySelectorAll("[data-task-deliverables]")).toHaveLength(0);
+      getState().todos=[{...task,manager:"another-manager"}];draw(item());
+      expect(host.querySelectorAll("[data-task-deliverables]")).toHaveLength(0);
+    } finally {getState().todos=before;}
+  });
+
   it("shows the provider's facts and report as text and skips unreadable contributions", () => {
     const provider = { extension_id: "example", contribution_id: "library", title: "Library" };
     draw(item(body({ contributions: [

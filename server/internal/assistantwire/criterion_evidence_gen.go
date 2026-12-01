@@ -70,8 +70,24 @@ type CriterionReview struct {
 	Actions  []CriterionAction `json:"actions"`
 }
 
+// TodoDeliverables: read-only task products, with task-bound ended-turn sources to supplement missing file/image
+// registrations. Final words supply preview paths and links, never acceptance or live provider facts.
+type TodoDeliverables struct {
+	Artifacts []CriterionArtifact   `json:"artifacts"`
+	Sources   []TodoClosingProducts `json:"sources,omitempty"`
+}
+
+type TodoClosingProducts struct {
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+	Text      string `json:"text"`
+	Cwd       string `json:"cwd,omitempty"`
+}
+
 // criterionEvidenceDefs makes a value of each definition, for tests that read examples by definition name.
 var criterionEvidenceDefs = map[string]func() any{
-	"CriterionArtifact": func() any { return new(CriterionArtifact) },
-	"CriterionReview":   func() any { return new(CriterionReview) },
+	"CriterionArtifact":   func() any { return new(CriterionArtifact) },
+	"CriterionReview":     func() any { return new(CriterionReview) },
+	"TodoDeliverables":    func() any { return new(TodoDeliverables) },
+	"TodoClosingProducts": func() any { return new(TodoClosingProducts) },
 }

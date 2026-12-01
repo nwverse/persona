@@ -240,7 +240,7 @@ func (s *Service) criterionReviewRoutes() {
 			}
 		}
 		current, _ := s.todoNow(id)
-		apierr.WriteJSON(w, map[string]any{"todo": formatTodo(current), "delivery": delivery})
+		apierr.WriteJSON(w, map[string]any{"todo": s.withBrief(formatTodo(current)), "delivery": delivery})
 	})
 }
 

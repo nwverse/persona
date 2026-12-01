@@ -94,6 +94,51 @@
           }
         }
       }
+    },
+    "TodoDeliverables": {
+      "type": "object",
+      "description": "Read-only task products, with task-bound ended-turn sources to supplement missing file/image registrations. Final words supply preview paths and links, never acceptance or live provider facts.",
+      "required": [
+        "artifacts"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CriterionArtifact"
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TodoClosingProducts"
+          }
+        }
+      }
+    },
+    "TodoClosingProducts": {
+      "type": "object",
+      "required": [
+        "machine_id",
+        "session_id",
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "machine_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        }
+      }
     }
   }
 }

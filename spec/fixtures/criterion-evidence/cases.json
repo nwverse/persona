@@ -68,6 +68,40 @@
           ]
         }
       }
+    },
+    {
+      "name": "task-products-with-closing-source",
+      "expected": {
+        "definition": "TodoDeliverables",
+        "value": {
+          "artifacts": [
+            {
+              "kind": "file",
+              "machine_id": "box",
+              "path": "/tmp/report.html"
+            }
+          ],
+          "sources": [
+            {
+              "machine_id": "box",
+              "session_id": "worker",
+              "text": "file: /tmp/preview.png",
+              "cwd": "/tmp"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "task-closing-source",
+      "expected": {
+        "definition": "TodoClosingProducts",
+        "value": {
+          "machine_id": "box",
+          "session_id": "worker",
+          "text": "https://example.com/report"
+        }
+      }
     }
   ]
 }

@@ -135,7 +135,7 @@ export default function NeedsYouParts(props: NeedsYouPartProps) {
   if ("accept" in props) return (
     <div data-needs-row={props.rowKey} {...props.countsOpenAttr} className="min-w-0 rounded-control bg-field px-3 py-2.5">
       <CriterionSummary todo={props.accept} />
-      <AcceptRow stacked hideTitle={props.hideTitle} key={props.accept.id + props.ask.asked_at} verification={props.accept} row={askRow(props.accept, props.ask)} />
+      <AcceptRow stacked hideDeliverables hideTitle={props.hideTitle} key={props.accept.id + props.ask.asked_at} verification={props.accept} row={askRow(props.accept, props.ask)} />
     </div>
   );
   if ("task" in props) {
@@ -159,7 +159,7 @@ export default function NeedsYouParts(props: NeedsYouPartProps) {
     if (ask) return (
       <div data-needs-row={rowKey} {...countsOpenAttr} className="min-w-0 rounded-control bg-field px-3 py-2.5">
         <CriterionSummary todo={task} />
-        <AcceptRow stacked hideTitle={hideTitle} key={task.id + ask.asked_at} verification={task} row={askRow(task, ask)} />
+        <AcceptRow stacked hideDeliverables hideTitle={hideTitle} key={task.id + ask.asked_at} verification={task} row={askRow(task, ask)} />
       </div>
     );
     if (props.status === "failed") return <FailedTaskRow todo={task} rowKey={rowKey ?? `task:${task.id}`} countsOpenAttr={countsOpenAttr} />;

@@ -58,3 +58,19 @@ export interface CriterionReview {
   revision: string;
   actions: CriterionAction[];
 }
+
+/**
+ * Read-only task products, with task-bound ended-turn sources to supplement missing file/image registrations. Final
+ * words supply preview paths and links, never acceptance or live provider facts.
+ */
+export interface TodoDeliverables {
+  artifacts: CriterionArtifact[];
+  sources?: TodoClosingProducts[];
+}
+
+export interface TodoClosingProducts {
+  machine_id: string;
+  session_id: string;
+  text: string;
+  cwd?: string;
+}
