@@ -569,7 +569,7 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 		taskID:    req.Run.RefID,
 		taskTitle: req.Label,
 		runID:     req.Run.ID,
-		runStatus: runFailed,
+		runStatus: assistantwire.NotificationRunStatusFailed,
 	})
 	s.briefListed(req.Facts)
 }

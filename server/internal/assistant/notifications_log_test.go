@@ -3,15 +3,55 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type notificationsReadFailStore struct {
+	memStore
+	mu       sync.Mutex
+	failRead bool
+	putCount int
+}
+
+func (s *notificationsReadFailStore) setFailRead(v bool) {
+	s.mu.Lock()
+	s.failRead = v
+	s.mu.Unlock()
+}
+
+func (s *notificationsReadFailStore) notifPutCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.putCount
+}
+
+func (s *notificationsReadFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	fail := s.failRead && key == notificationsKey
+	s.mu.Unlock()
+	if fail {
+		return false, errors.New("transient notifications read failure")
+	}
+	return s.memStore.Setting(ctx, key, out)
+}
+
+func (s *notificationsReadFailStore) PutSetting(ctx context.Context, key string, value any) error {
+	if key == notificationsKey {
+		s.mu.Lock()
+		s.putCount++
+		s.mu.Unlock()
+	}
+	return s.memStore.PutSetting(ctx, key, value)
+}
 
 func TestNotificationsLogRecordsNotifyUserAndAcks(t *testing.T) {
 	hub := newFakeHub()
@@ -61,11 +101,18 @@ func TestNotificationsLogRecordsNotifyUserAndAcks(t *testing.T) {
 	if string(got.MachineID) != "mac" || string(got.SessionID) != "chat-1" || got.ConversationTitle != "Release notes" {
 		t.Fatalf("unexpected link metadata: %+v", got)
 	}
-	if got.AckedAt != nil {
-		t.Fatalf("new notification should start unhandled, got acked_at=%v", got.AckedAt)
+	if got.Ack.State != assistantwire.NotificationAckUnhandled || !got.Ack.At.IsZero() {
+		t.Fatalf("new notification should start unhandled, got ack=%+v", got.Ack)
 	}
 
-	// Acknowledge it (default handled=true), verify persistence across a fresh in-memory cache reload.
+	// Reject invalid ack state with 400 Bad Request.
+	badAckRec := httptest.NewRecorder()
+	s.ServeHTTP(badAckRec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/"+string(got.ID)+"/ack", strings.NewReader(`{"state":"bogus"}`)))
+	if badAckRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid ack state status = %d, want 400 body=%s", badAckRec.Code, badAckRec.Body.String())
+	}
+
+	// Acknowledge it (omitted body defaults to state=handled), verify persistence across a fresh in-memory cache reload.
 	ackRec := httptest.NewRecorder()
 	s.ServeHTTP(ackRec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/"+string(got.ID)+"/ack", nil))
 	if ackRec.Code != http.StatusOK {
@@ -75,8 +122,8 @@ func TestNotificationsLogRecordsNotifyUserAndAcks(t *testing.T) {
 	if err := json.Unmarshal(ackRec.Body.Bytes(), &ackResp); err != nil {
 		t.Fatalf("decode ack: %v", err)
 	}
-	if ackResp.Notification.AckedAt == nil {
-		t.Fatal("expected acked_at to be set after ack")
+	if ackResp.Notification.Ack.State != assistantwire.NotificationAckHandled || ackResp.Notification.Ack.At.IsZero() {
+		t.Fatalf("expected ack state=handled with timestamp after ack, got %+v", ackResp.Notification.Ack)
 	}
 
 	// Clear in-memory cache to prove state is loaded from the persistent store.
@@ -94,13 +141,13 @@ func TestNotificationsLogRecordsNotifyUserAndAcks(t *testing.T) {
 	if err := json.Unmarshal(rec2.Body.Bytes(), &list2); err != nil {
 		t.Fatalf("decode reloaded list: %v", err)
 	}
-	if len(list2.Notifications) != 1 || list2.Notifications[0].AckedAt == nil {
+	if len(list2.Notifications) != 1 || list2.Notifications[0].Ack.State != assistantwire.NotificationAckHandled || list2.Notifications[0].Ack.At.IsZero() {
 		t.Fatalf("persisted ack lost after reload: %+v", list2.Notifications)
 	}
 
-	// Reopen (handled=false) clears acked_at.
+	// Reopen (state=unhandled) clears handled state and timestamp.
 	unackRec := httptest.NewRecorder()
-	s.ServeHTTP(unackRec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/"+string(got.ID)+"/ack", strings.NewReader(`{"handled":false}`)))
+	s.ServeHTTP(unackRec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/"+string(got.ID)+"/ack", strings.NewReader(`{"state":"unhandled"}`)))
 	if unackRec.Code != http.StatusOK {
 		t.Fatalf("POST unack status = %d body=%s", unackRec.Code, unackRec.Body.String())
 	}
@@ -108,8 +155,8 @@ func TestNotificationsLogRecordsNotifyUserAndAcks(t *testing.T) {
 	if err := json.Unmarshal(unackRec.Body.Bytes(), &unackResp); err != nil {
 		t.Fatalf("decode unack: %v", err)
 	}
-	if unackResp.Notification.AckedAt != nil {
-		t.Fatalf("expected acked_at nil after handled=false, got %v", unackResp.Notification.AckedAt)
+	if unackResp.Notification.Ack.State != assistantwire.NotificationAckUnhandled || !unackResp.Notification.Ack.At.IsZero() {
+		t.Fatalf("expected unhandled ack after state=unhandled, got %+v", unackResp.Notification.Ack)
 	}
 }
 
@@ -166,13 +213,13 @@ func TestNotificationsLogMergesAndDeduplicatesScheduledRuns(t *testing.T) {
 	if string(list.Notifications[0].ID) != "ntf_morning" || string(list.Notifications[0].TaskID) != "job-1" || list.Notifications[0].TaskTitle != "Morning digest" {
 		t.Fatalf("first item should be newest notify_user enriched with task metadata: %+v", list.Notifications[0])
 	}
-	if string(list.Notifications[1].ID) != "run:r2" || list.Notifications[1].Kind != assistantwire.NotificationKindRoutinePush || list.Notifications[1].Body != "upstream timeout" {
+	if string(list.Notifications[1].ID) != "run:r2" || list.Notifications[1].Kind != assistantwire.NotificationKindRoutinePush || list.Notifications[1].RunStatus != assistantwire.NotificationRunStatusFailed || list.Notifications[1].Body != "upstream timeout" {
 		t.Fatalf("second item should be fallback run:r2: %+v", list.Notifications[1])
 	}
 
 	// Acking a fallback run notification persists and reflects on subsequent reads.
 	ackRec := httptest.NewRecorder()
-	s.ServeHTTP(ackRec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/run:r2/ack", nil))
+	s.ServeHTTP(ackRec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/run:r2/ack", strings.NewReader(`{"state":"handled"}`)))
 	if ackRec.Code != http.StatusOK {
 		t.Fatalf("ack run:r2 status = %d body=%s", ackRec.Code, ackRec.Body.String())
 	}
@@ -182,7 +229,82 @@ func TestNotificationsLogMergesAndDeduplicatesScheduledRuns(t *testing.T) {
 	if err := json.Unmarshal(rec2.Body.Bytes(), &list2); err != nil {
 		t.Fatalf("decode2: %v", err)
 	}
-	if string(list2.Notifications[1].ID) != "run:r2" || list2.Notifications[1].AckedAt == nil {
+	if string(list2.Notifications[1].ID) != "run:r2" || list2.Notifications[1].Ack.State != assistantwire.NotificationAckHandled || list2.Notifications[1].Ack.At.IsZero() {
 		t.Fatalf("expected run:r2 to stay acked: %+v", list2.Notifications[1])
+	}
+}
+
+func TestNotificationsLogFailedLoadDoesNotOverwritePersistedLog(t *testing.T) {
+	hub := newFakeHub()
+	st := &notificationsReadFailStore{}
+	s := withSettings(t, hub, New(Options{Hub: hub, Store: func() Store { return st }, Logf: testLogf(t)}))
+	ctx := context.Background()
+
+	priorAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	ackedAt := priorAt.Add(2 * time.Minute)
+	prior := persistedNotifications{
+		Items: []assistantwire.NotificationRecord{
+			{
+				ID:    "ntf_existing",
+				Kind:  assistantwire.NotificationKindNotifyUser,
+				Title: "Prior alert",
+				Body:  "Must not be dropped",
+				At:    priorAt,
+				Ack:   assistantwire.HandledNotificationAck(ackedAt),
+			},
+		},
+		AckedRuns: map[string]time.Time{"run-old": ackedAt},
+	}
+	if err := st.memStore.PutSetting(ctx, notificationsKey, prior); err != nil {
+		t.Fatalf("seed persisted notifications: %v", err)
+	}
+
+	// Simulate a transient store read failure while writes would still succeed.
+	st.setFailRead(true)
+	s.recordNotification(ctx, notificationEntry{
+		id:    "ntf_during_outage",
+		kind:  assistantwire.NotificationKindNotifyUser,
+		title: "Transient outage alert",
+		at:    time.Now().UTC(),
+	})
+
+	if got := st.notifPutCount(); got != 0 {
+		t.Fatalf("PutSetting called %d time(s) after failed load, want 0", got)
+	}
+	s.notifs.mu.Lock()
+	loaded := s.notifs.loaded
+	memLen := len(s.notifs.items)
+	saveErr := s.saveNotificationsLocked(ctx, time.Now().UTC())
+	s.notifs.mu.Unlock()
+	if loaded || memLen != 0 {
+		t.Fatalf("expected unloaded empty cache after failed load, got loaded=%v len=%d", loaded, memLen)
+	}
+	if !errors.Is(saveErr, errNotificationsUnavailable) {
+		t.Fatalf("saveNotificationsLocked while unloaded err = %v, want %v", saveErr, errNotificationsUnavailable)
+	}
+
+	// Once the read succeeds again, prior history and ack state remain intact and new records append.
+	st.setFailRead(false)
+	s.recordNotification(ctx, notificationEntry{
+		id:    "ntf_after_recovery",
+		kind:  assistantwire.NotificationKindNotifyUser,
+		title: "Recovered alert",
+		at:    time.Now().UTC(),
+	})
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET notifications after recovery status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var list assistantwire.NotificationsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(list.Notifications) != 2 {
+		t.Fatalf("got %d notifications after recovery, want 2: %+v", len(list.Notifications), list.Notifications)
+	}
+	if list.Notifications[0].ID != "ntf_after_recovery" || list.Notifications[1].ID != "ntf_existing" || !list.Notifications[1].Ack.Handled() {
+		t.Fatalf("prior notification or ack state lost after recovery: %+v", list.Notifications)
 	}
 }

@@ -203,7 +203,7 @@ func (s *Service) recoverScheduledLimitRetry(ctx context.Context, w delayedWait)
 			taskID:    run.RefID,
 			taskTitle: name,
 			runID:     run.ID,
-			runStatus: runFailed,
+			runStatus: assistantwire.NotificationRunStatusFailed,
 			space:     space,
 		})
 	}

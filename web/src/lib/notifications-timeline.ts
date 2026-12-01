@@ -12,6 +12,13 @@ import { decisionDismissed, latestReview, reviewState } from "./supervision";
 import { isCancelled, openAsk, type Todo } from "./todos";
 import type { Interaction, Machine, Session } from "./types";
 
+export type AssistantNotificationAckState = "unhandled" | "handled";
+
+export interface AssistantNotificationAck {
+  state: AssistantNotificationAckState | (string & {});
+  at?: string;
+}
+
 export interface AssistantNotification {
   id: string;
   kind: "notify_user" | "routine_push" | (string & {});
@@ -26,11 +33,11 @@ export interface AssistantNotification {
   task_id?: string;
   task_title?: string;
   run_id?: string;
-  run_status?: string;
+  run_status?: "ok" | "failed" | "skipped" | (string & {});
   space?: string;
   held?: boolean;
   held_reason?: string;
-  acked_at?: string | null;
+  ack?: AssistantNotificationAck;
 }
 
 export interface InteractionHistoryResolution {
@@ -135,6 +142,7 @@ export function runsToFallbackNotifications(runs: readonly Run[]): AssistantNoti
       task_title: r.title,
       run_id: r.id,
       run_status: r.status,
+      ack: { state: "unhandled" },
     });
   }
   return out;
@@ -454,7 +462,7 @@ export function buildUnifiedNotifications(input: BuildUnifiedNotificationsInput)
     const todoLink: UnifiedNotificationLink | undefined = rec.todo_id
       ? { kind: "todo", route: { name: "todos", id: rec.todo_id, ...(manager ? { manager } : {}) } }
       : undefined;
-    const handled = Boolean(rec.acked_at);
+    const handled = rec.ack?.state === "handled";
     items.push({
       id: `ntf:${rec.id}`,
       kind,

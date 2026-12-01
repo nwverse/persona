@@ -2594,7 +2594,7 @@ func (s *Service) deliverScheduleFailure(ctx context.Context, t Task, run Schedu
 			taskID:     t.ID,
 			taskTitle:  name,
 			runID:      run.ID,
-			runStatus:  run.Status,
+			runStatus:  assistantwire.NotificationRunStatus(run.Status),
 			space:      t.Space,
 			held:       res.Held,
 			heldReason: res.Reason,
@@ -2704,7 +2704,7 @@ func (s *Service) tellWaitingSkip(ctx context.Context, t Task, m Device) {
 		sessionID: t.RunSessionID,
 		taskID:    t.ID,
 		taskTitle: name,
-		runStatus: runSkipped,
+		runStatus: assistantwire.NotificationRunStatusSkipped,
 		space:     t.Space,
 	})
 }

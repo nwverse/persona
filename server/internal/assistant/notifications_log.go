@@ -32,6 +32,8 @@ const (
 	runNotificationDedupSpan  = 10 * time.Minute
 )
 
+var errNotificationsUnavailable = errors.New("assistant notifications unavailable")
+
 type persistedNotifications struct {
 	Items     []assistantwire.NotificationRecord `json:"items"`
 	AckedRuns map[string]time.Time               `json:"acked_runs,omitempty"`
@@ -58,7 +60,7 @@ type notificationEntry struct {
 	taskID            string
 	taskTitle         string
 	runID             string
-	runStatus         string
+	runStatus         assistantwire.NotificationRunStatus
 	space             string
 	held              bool
 	heldReason        string
@@ -67,6 +69,16 @@ type notificationEntry struct {
 func (s *Service) notificationRoutes() {
 	s.handle("GET /api/v1/assistant/notifications", s.listNotifications)
 	s.handle("POST /api/v1/assistant/notifications/{id}/ack", s.ackNotification)
+}
+
+func normalizeNotificationAck(ack assistantwire.NotificationAck) assistantwire.NotificationAck {
+	if ack.State != "" {
+		return ack
+	}
+	if !ack.At.IsZero() {
+		return assistantwire.HandledNotificationAck(ack.At)
+	}
+	return assistantwire.UnhandledNotificationAck()
 }
 
 // loadNotificationsLocked reads persisted notifications from Postgres once per process (retrying after a failed read).
@@ -84,6 +96,9 @@ func (s *Service) loadNotificationsLocked(ctx context.Context) error {
 		return err
 	}
 	if found {
+		for i := range saved.Items {
+			saved.Items[i].Ack = normalizeNotificationAck(saved.Items[i].Ack)
+		}
 		s.notifs.items = saved.Items
 		if len(saved.AckedRuns) > 0 {
 			s.notifs.ackedRuns = saved.AckedRuns
@@ -94,7 +109,11 @@ func (s *Service) loadNotificationsLocked(ctx context.Context) error {
 }
 
 // saveNotificationsLocked prunes stale entries and persists the bounded notification book.
+// Refuses to write while unloaded so a failed initial read can never overwrite persisted history.
 func (s *Service) saveNotificationsLocked(ctx context.Context, now time.Time) error {
+	if !s.notifs.loaded {
+		return errNotificationsUnavailable
+	}
 	cutoff := now.Add(-maxNotificationAge)
 	s.notifs.items = slices.DeleteFunc(s.notifs.items, func(it assistantwire.NotificationRecord) bool {
 		return !it.At.IsZero() && it.At.Before(cutoff)
@@ -190,13 +209,18 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		Space:             in.space,
 		Held:              in.held,
 		HeldReason:        in.heldReason,
+		Ack:               assistantwire.UnhandledNotificationAck(),
 	}
 
 	s.notifs.mu.Lock()
-	_ = s.loadNotificationsLocked(ctx)
+	if err := s.loadNotificationsLocked(ctx); err != nil {
+		s.notifs.mu.Unlock()
+		s.logf("assistant: load notifications: %v", err)
+		return
+	}
 	if idx := slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == rec.ID }); idx >= 0 {
-		if rec.AckedAt == nil && s.notifs.items[idx].AckedAt != nil {
-			rec.AckedAt = s.notifs.items[idx].AckedAt
+		if !rec.Ack.Handled() && s.notifs.items[idx].Ack.Handled() {
+			rec.Ack = s.notifs.items[idx].Ack
 		}
 		s.notifs.items[idx] = rec
 	} else {
@@ -206,7 +230,7 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		s.logf("assistant: save notifications: %v", err)
 	}
 	s.notifs.mu.Unlock()
-	s.broadcastEvent(ctx, map[string]any{"type": assistantwire.EventNotificationsChanged})
+	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 }
 
 func notificationCoversRun(items []assistantwire.NotificationRecord, run ScheduleRun) bool {
@@ -228,10 +252,9 @@ func notificationCoversRun(items []assistantwire.NotificationRecord, run Schedul
 }
 
 func runToNotification(run ScheduleRun, acked map[string]time.Time) assistantwire.NotificationRecord {
-	var ackedAt *time.Time
+	ack := assistantwire.UnhandledNotificationAck()
 	if at, ok := acked[run.ID]; ok && !at.IsZero() {
-		t := at.UTC()
-		ackedAt = &t
+		ack = assistantwire.HandledNotificationAck(at)
 	}
 	return assistantwire.NotificationRecord{
 		ID:        assistantwire.NotificationID(runNotificationPrefix + run.ID),
@@ -245,8 +268,8 @@ func runToNotification(run ScheduleRun, acked map[string]time.Time) assistantwir
 		TaskID:    assistantwire.ScheduledTaskID(run.RefID),
 		TaskTitle: clip(strings.TrimSpace(run.Title), maxNotificationTitleRunes),
 		RunID:     assistantwire.ScheduleRunID(run.ID),
-		RunStatus: run.Status,
-		AckedAt:   ackedAt,
+		RunStatus: assistantwire.NotificationRunStatus(run.Status),
+		Ack:       ack,
 	}
 }
 
@@ -338,7 +361,7 @@ func (s *Service) ackNotification(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("notification id is required"))
 		return
 	}
-	handled := true
+	state := assistantwire.NotificationAckHandled
 	if r.Body != nil {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 1024))
 		if err != nil {
@@ -351,8 +374,12 @@ func (s *Service) ackNotification(w http.ResponseWriter, r *http.Request) {
 				apierr.Write(w, http.StatusBadRequest, err)
 				return
 			}
-			if in.Handled != nil {
-				handled = *in.Handled
+			if in.State != "" {
+				if !in.State.Valid() {
+					apierr.Write(w, http.StatusBadRequest, errors.New("invalid notification ack state"))
+					return
+				}
+				state = in.State
 			}
 		}
 	}
@@ -390,19 +417,25 @@ func (s *Service) ackNotification(w http.ResponseWriter, r *http.Request) {
 		if s.notifs.ackedRuns == nil {
 			s.notifs.ackedRuns = map[string]time.Time{}
 		}
-		if handled {
+		prevAt, hadPrev := s.notifs.ackedRuns[runID]
+		if state == assistantwire.NotificationAckHandled {
 			s.notifs.ackedRuns[runID] = now
 		} else {
 			delete(s.notifs.ackedRuns, runID)
 		}
 		if err := s.saveNotificationsLocked(ctx, now); err != nil {
+			if hadPrev {
+				s.notifs.ackedRuns[runID] = prevAt
+			} else {
+				delete(s.notifs.ackedRuns, runID)
+			}
 			s.notifs.mu.Unlock()
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		rec := runToNotification(foundRun, s.notifs.ackedRuns)
 		s.notifs.mu.Unlock()
-		s.broadcastEvent(ctx, map[string]any{"type": assistantwire.EventNotificationsChanged})
+		s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 		apierr.WriteJSON(w, assistantwire.NotificationAckResponse{Notification: rec})
 		return
 	}
@@ -420,19 +453,20 @@ func (s *Service) ackNotification(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusNotFound, errors.New("notification not found"))
 		return
 	}
-	if handled {
-		t := now
-		s.notifs.items[idx].AckedAt = &t
+	prevAck := s.notifs.items[idx].Ack
+	if state == assistantwire.NotificationAckHandled {
+		s.notifs.items[idx].Ack = assistantwire.HandledNotificationAck(now)
 	} else {
-		s.notifs.items[idx].AckedAt = nil
+		s.notifs.items[idx].Ack = assistantwire.UnhandledNotificationAck()
 	}
 	rec := s.notifs.items[idx]
 	if err := s.saveNotificationsLocked(ctx, now); err != nil {
+		s.notifs.items[idx].Ack = prevAck
 		s.notifs.mu.Unlock()
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	s.notifs.mu.Unlock()
-	s.broadcastEvent(ctx, map[string]any{"type": assistantwire.EventNotificationsChanged})
+	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 	apierr.WriteJSON(w, assistantwire.NotificationAckResponse{Notification: rec})
 }

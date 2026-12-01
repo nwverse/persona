@@ -34,6 +34,7 @@ describe("buildUnifiedNotifications", () => {
         task_id: "job-ci",
         task_title: "CI Watcher",
         todo_id: "todo_ci",
+        ack: { state: "unhandled" },
       },
       {
         id: "run:r1",
@@ -48,7 +49,7 @@ describe("buildUnifiedNotifications", () => {
         task_title: "Morning digest",
         run_id: "r1",
         run_status: "failed",
-        acked_at: "2026-12-01T09:05:00Z",
+        ack: { state: "handled", at: "2026-12-01T09:05:00Z" },
       },
     ];
 

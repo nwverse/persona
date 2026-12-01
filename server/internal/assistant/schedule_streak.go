@@ -144,7 +144,7 @@ func (s *Service) pushStreak(t Task, count int, last ScheduleRun) bool {
 		taskID:    t.ID,
 		taskTitle: name,
 		runID:     last.ID,
-		runStatus: runFailed,
+		runStatus: assistantwire.NotificationRunStatusFailed,
 		space:     t.Space,
 	})
 	return true

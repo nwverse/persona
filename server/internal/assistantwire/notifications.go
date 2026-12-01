@@ -15,8 +15,16 @@ var notificationRoutes = []string{
 
 func init() { Routes = append(Routes, notificationRoutes...) }
 
+// NotificationsChangedEventType names the WebSocket event telling clients to reload the notification timeline.
+type NotificationsChangedEventType string
+
 // EventNotificationsChanged is broadcast over ws.broadcast whenever a notification is recorded or acknowledged.
-const EventNotificationsChanged = "assistant_notifications"
+const EventNotificationsChanged NotificationsChangedEventType = "assistant_notifications"
+
+// NotificationsChangedEvent tells full-access clients that the assistant notification log changed.
+type NotificationsChangedEvent struct {
+	Type NotificationsChangedEventType `json:"type"`
+}
 
 // NotificationID identifies one notification record in the unified assistant notification log.
 type NotificationID string
@@ -46,27 +54,87 @@ func (k NotificationKind) Valid() bool {
 	}
 }
 
+// NotificationRunStatus classifies the execution status of a scheduled run attached to a notification record.
+// Unknown values from newer peers keep their raw string and report Valid() == false.
+type NotificationRunStatus string
+
+const (
+	NotificationRunStatusOK      NotificationRunStatus = "ok"
+	NotificationRunStatusFailed  NotificationRunStatus = "failed"
+	NotificationRunStatusSkipped NotificationRunStatus = "skipped"
+)
+
+// Valid reports whether s is a known notification run status.
+func (s NotificationRunStatus) Valid() bool {
+	switch s {
+	case NotificationRunStatusOK, NotificationRunStatusFailed, NotificationRunStatusSkipped:
+		return true
+	default:
+		return false
+	}
+}
+
+// NotificationAckState classifies whether a notification record has been handled by the user.
+// Unknown values from newer peers keep their raw string and report Valid() == false.
+type NotificationAckState string
+
+const (
+	NotificationAckUnhandled NotificationAckState = "unhandled"
+	NotificationAckHandled   NotificationAckState = "handled"
+)
+
+// Valid reports whether s is a known notification acknowledgment state.
+func (s NotificationAckState) Valid() bool {
+	switch s {
+	case NotificationAckUnhandled, NotificationAckHandled:
+		return true
+	default:
+		return false
+	}
+}
+
+// NotificationAck holds a notification's acknowledgment state and the UTC timestamp when it was handled.
+type NotificationAck struct {
+	State NotificationAckState `json:"state"`
+	At    time.Time            `json:"at,omitzero"`
+}
+
+// Handled reports whether the notification has been acknowledged as handled.
+func (a NotificationAck) Handled() bool {
+	return a.State == NotificationAckHandled
+}
+
+// UnhandledNotificationAck returns the unhandled acknowledgment state.
+func UnhandledNotificationAck() NotificationAck {
+	return NotificationAck{State: NotificationAckUnhandled}
+}
+
+// HandledNotificationAck returns the handled acknowledgment state stamped at at (UTC).
+func HandledNotificationAck(at time.Time) NotificationAck {
+	return NotificationAck{State: NotificationAckHandled, At: at.UTC()}
+}
+
 // NotificationRecord is one persisted notify_user or scheduled-task push record returned by
 // GET /api/v1/assistant/notifications.
 type NotificationRecord struct {
-	ID                NotificationID    `json:"id"`
-	Kind              NotificationKind  `json:"kind"`
-	Source            string            `json:"source,omitempty"`
-	Title             string            `json:"title"`
-	Body              string            `json:"body,omitempty"`
-	At                time.Time         `json:"at"`
-	MachineID         wireids.MachineID `json:"machine_id,omitempty"`
-	SessionID         wireids.SessionID `json:"session_id,omitempty"`
-	ConversationTitle string            `json:"conversation_title,omitempty"`
-	TodoID            wireids.TodoID    `json:"todo_id,omitempty"`
-	TaskID            ScheduledTaskID   `json:"task_id,omitempty"`
-	TaskTitle         string            `json:"task_title,omitempty"`
-	RunID             ScheduleRunID     `json:"run_id,omitempty"`
-	RunStatus         string            `json:"run_status,omitempty"`
-	Space             string            `json:"space,omitempty"`
-	Held              bool              `json:"held,omitempty"`
-	HeldReason        string            `json:"held_reason,omitempty"`
-	AckedAt           *time.Time        `json:"acked_at,omitempty"`
+	ID                NotificationID        `json:"id"`
+	Kind              NotificationKind      `json:"kind"`
+	Source            string                `json:"source,omitempty"`
+	Title             string                `json:"title"`
+	Body              string                `json:"body,omitempty"`
+	At                time.Time             `json:"at"`
+	MachineID         wireids.MachineID     `json:"machine_id,omitempty"`
+	SessionID         wireids.SessionID     `json:"session_id,omitempty"`
+	ConversationTitle string                `json:"conversation_title,omitempty"`
+	TodoID            wireids.TodoID        `json:"todo_id,omitempty"`
+	TaskID            ScheduledTaskID       `json:"task_id,omitempty"`
+	TaskTitle         string                `json:"task_title,omitempty"`
+	RunID             ScheduleRunID         `json:"run_id,omitempty"`
+	RunStatus         NotificationRunStatus `json:"run_status,omitempty"`
+	Space             string                `json:"space,omitempty"`
+	Held              bool                  `json:"held,omitempty"`
+	HeldReason        string                `json:"held_reason,omitempty"`
+	Ack               NotificationAck       `json:"ack"`
 }
 
 // NotificationsResponse answers GET /api/v1/assistant/notifications, newest first.
@@ -75,9 +143,9 @@ type NotificationsResponse struct {
 }
 
 // NotificationAckRequest is the optional body of POST /api/v1/assistant/notifications/{id}/ack.
-// Omitting Handled defaults to true.
+// Omitting State (or sending an empty string) defaults to NotificationAckHandled.
 type NotificationAckRequest struct {
-	Handled *bool `json:"handled,omitempty"`
+	State NotificationAckState `json:"state,omitempty"`
 }
 
 // NotificationAckResponse answers POST /api/v1/assistant/notifications/{id}/ack.

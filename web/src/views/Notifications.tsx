@@ -351,14 +351,15 @@ function NotificationsPage({ scope, onToggleSidebar }: { scope: number; onToggle
       if (!current() || fallbackMode) return;
       const previous = notifications.find((n) => n.id === id);
       if (!previous) return;
-      const optimisticAck = handled ? new Date().toISOString() : null;
+      const nextState = handled ? "handled" : "unhandled";
+      const optimisticAck = handled ? { state: nextState, at: new Date().toISOString() } : { state: nextState };
       setBusyIds((prev) => ({ ...prev, [id]: true }));
-      setNotifications((list) => list.map((item) => (item.id === id ? { ...item, acked_at: optimisticAck } : item)));
+      setNotifications((list) => list.map((item) => (item.id === id ? { ...item, ack: optimisticAck } : item)));
       try {
         const res = await api<{ notification?: AssistantNotification }>(`/assistant/notifications/${enc(id)}/ack`, {
           ...readOptions,
           method: "POST",
-          json: { handled },
+          json: { state: nextState },
         });
         if (!current()) return;
         if (res.notification) {

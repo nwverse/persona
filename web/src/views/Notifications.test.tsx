@@ -97,6 +97,7 @@ describe("Notifications unified inbox timeline view", () => {
         machine_id: "mac-1",
         session_id: "sched-canary",
         task_title: "Canary Watch",
+        ack: { state: "unhandled" },
       },
       {
         id: "run:r_done",
@@ -106,7 +107,7 @@ describe("Notifications unified inbox timeline view", () => {
         machine_id: "mac-1",
         session_id: "sched-daily",
         run_status: "ok",
-        acked_at: "2026-12-01T08:10:00Z",
+        ack: { state: "handled", at: "2026-12-01T08:10:00Z" },
       },
     ];
     const history: InteractionHistoryRecord[] = [
@@ -148,7 +149,7 @@ describe("Notifications unified inbox timeline view", () => {
       },
     ];
 
-    apiMock.mockImplementation(async (path: string, opts?: { method?: string; json?: { handled?: boolean } }) => {
+    apiMock.mockImplementation(async (path: string, opts?: { method?: string; json?: { state?: "handled" | "unhandled" } }) => {
       if (path.startsWith("/assistant/notifications?") || path === "/assistant/notifications") {
         return { notifications };
       }
@@ -159,7 +160,10 @@ describe("Notifications unified inbox timeline view", () => {
         return {
           notification: {
             ...notifications[0],
-            acked_at: opts.json?.handled === false ? null : "2026-12-01T13:05:00Z",
+            ack:
+              opts.json?.state === "unhandled"
+                ? { state: "unhandled" }
+                : { state: "handled", at: "2026-12-01T13:05:00Z" },
           },
         };
       }
@@ -193,7 +197,7 @@ describe("Notifications unified inbox timeline view", () => {
 
     expect(apiMock).toHaveBeenCalledWith(
       "/assistant/notifications/ntf_alert/ack",
-      expect.objectContaining({ method: "POST", json: { handled: true } }),
+      expect.objectContaining({ method: "POST", json: { state: "handled" } }),
     );
     expect([...host.querySelectorAll<HTMLElement>("[data-notification-row]")].map((el) => el.dataset.notificationRow)).toEqual([
       "ix:ix_live",
