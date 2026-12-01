@@ -1237,6 +1237,7 @@ transcript/usage updates arrive shortly after turn end while the conversation st
   (`80,000`) since the last compaction. A valid below-threshold context suppresses all fallbacks; a changed opaque
   session revision or an unchanged token count alone does not make the request sample stale.
 - **Attribution**: the manager sends optional `compact_origin: "auto"` with its `assistant.compact` request.
+  Node-initiated main-chat compaction before unattended delivery or idle release records the same origin.
   The native node persists the resulting boundary's exact history/ID and projects its existing `auto` trigger to
   transcript readers, so clients reuse their localized Automatic label. User commands and old manual boundaries
   keep their original attribution; failed automatic requests cannot claim a later manual boundary.
