@@ -77,6 +77,24 @@ type askTodo struct {
 	// CardSource preserves the originating ask_user card's ledger source (e.g. decision_irreversible) so overdue
 	// deadline reminders keep the owner decision class instead of falling back to category-0 cardDecisionDeadline.
 	CardSource string `json:"card_source,omitempty"`
+	// AskerClosedAt is when the asking conversation closed the to-do itself with todo_complete, having judged the
+	// question answered in the chat or overtaken by later work (#18759): it is not told the question was dropped, and
+	// no deadline default goes after it, even if the owner reopens the to-do (a decision of theirs still goes).
+	AskerClosedAt time.Time `json:"asker_closed_at,omitzero"`
+}
+
+// irreversible: the question was asked as one that cannot be undone (its deadline said so, or why it needs the owner:
+// irreversible, money spent, something others see). The asking conversation never closes such a to-do on its own
+// judgment; the owner confirms (#18759). A question that said nothing either way is not counted as one.
+func (a askTodo) irreversible() bool {
+	if !a.Deadline.IsZero() && !a.Reversible {
+		return true
+	}
+	switch a.CardSource {
+	case cardDecisionIrreversible, cardPlanMoney, cardDecisionOutward:
+		return true
+	}
+	return false
 }
 
 // held: an answer of a's is being sent.
@@ -318,7 +336,8 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 	i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id })
 	now := time.Now()
 	if i < 0 || !b.list[i].AnsweredAt.IsZero() || b.list[i].held(now) ||
-		answered && b.list[i].ByDefault || (!answered || inline) && !b.list[i].DroppedAt.IsZero() {
+		answered && b.list[i].ByDefault || (!answered || inline) && !b.list[i].DroppedAt.IsZero() ||
+		!answered && !b.list[i].AskerClosedAt.IsZero() {
 		return askTodo{}, false, nil
 	}
 	prev := b.list[i]
@@ -449,6 +468,12 @@ func (s *Service) askTodoDecided(ctx context.Context, row db.TodoDecisionRow) {
 	if !ok || t.DoneAt != nil {
 		return
 	}
+	s.relayAskDecision(ctx, row, t.Title)
+}
+
+// relayAskDecision claims to-do row.TodoID's question for the owner's decision row and sends it to the asking
+// conversation; nothing when the question is claimed or over.
+func (s *Service) relayAskDecision(ctx context.Context, row db.TodoDecisionRow, title string) {
 	a, ok := s.claimAskTodo(ctx, row.TodoID, true)
 	if !ok {
 		return
@@ -457,7 +482,7 @@ func (s *Service) askTodoDecided(ctx context.Context, row db.TodoDecisionRow) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		choice := askChoice{Question: row.Question, Choice: row.Choice, Reason: row.Reason}
-		if err := s.returnAskTodoAnswer(ctx, a, t.Title, []askChoice{choice}); err != nil {
+		if err := s.returnAskTodoAnswer(ctx, a, title, []askChoice{choice}); err != nil {
 			s.logf("ask_user to-do %s: the decision goes nowhere: %v", row.TodoID, err)
 			s.settleAskClaim(ctx, row.TodoID, false)
 		}
@@ -491,8 +516,12 @@ func (s *Service) askTodoTopicAnswer(ctx context.Context, t Todo, text string) (
 }
 
 // askTodoClosed: to-do id was closed or deleted by the owner. When it came from a question not answered, the conversation
-// that asked is told, once, that it was dropped.
+// that asked is told, once, that it was dropped; not when that conversation closed it itself (its claim, askerClosed).
 func (s *Service) askTodoClosed(ctx context.Context, id, title string) {
+	if m, ok := ctx.Value(askerCloseKey{}).(*askerCloseMark); ok && m.id == id {
+		m.closed = true // the asking conversation's own close: nothing to tell it
+		return
+	}
 	a, ok := s.claimAskTodo(ctx, id, false)
 	if !ok {
 		return
@@ -536,6 +565,97 @@ func (s *Service) closeAskTodo(ctx context.Context, id string) {
 	}
 }
 
+// askTodoLookup is askTodoOf that tells a record store it could not read (errAcceptStore) from a to-do with no record.
+func (s *Service) askTodoLookup(ctx context.Context, id string) (askTodo, bool, error) {
+	if !isAskTodo(id) {
+		return askTodo{}, false, nil
+	}
+	b := &s.askTodos
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.loadAskTodosLocked(ctx) {
+		return askTodo{}, false, errAcceptStore
+	}
+	i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id })
+	if i < 0 {
+		return askTodo{}, false, nil
+	}
+	return b.list[i], true, nil
+}
+
+// askerClosed ends the claim the asking conversation took to close to-do id itself (claimAskTodoChecked, as an answer
+// would) once the close was saved: AskerClosedAt is kept, so a later close or deletion tells it nothing and no deadline
+// default follows. A save that fails leaves the claim to run out (askClaimHold) and logs it.
+func (s *Service) askerClosed(ctx context.Context, id string) {
+	b := &s.askTodos
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id })
+	if i < 0 {
+		return
+	}
+	prev := b.list[i]
+	b.list[i].AskerClosedAt, b.list[i].ClaimedAt = time.Now().UTC(), time.Time{}
+	if err := s.saveAskTodosLocked(ctx); err != nil {
+		s.logf("ask_user to-do %s: keep that its asker closed it: %v", id, err)
+		// the save may have dropped records past askTodoKeep from b.list: find it again
+		if j := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id }); j >= 0 {
+			b.list[j] = prev
+		}
+	}
+}
+
+// undeliveredDecision is the last decision the owner recorded on to-do id (the decision form, a topic reply), for a
+// question still unanswered: one a claim held kept from going to the asking conversation (askTodoDecided), whenever
+// its request began. False without one or without the store; an error when the decisions can't be read.
+func (s *Service) undeliveredDecision(ctx context.Context, id string) (db.TodoDecisionRow, bool, error) {
+	st := s.todoDB()
+	if st == nil {
+		return db.TodoDecisionRow{}, false, nil
+	}
+	rows, err := st.ListTodoDecisions(ctx, id, false)
+	if err != nil {
+		return db.TodoDecisionRow{}, false, err
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Source == db.DecisionManual {
+			return rows[i], true, nil
+		}
+	}
+	return db.TodoDecisionRow{}, false, nil
+}
+
+// askerCloseKey marks the context of the asking conversation's own close of a question's to-do: askTodoClosed, which
+// runs exactly when that edit turned the to-do from open to done, records it there instead of telling a drop.
+type askerCloseKey struct{}
+
+// askerCloseMark is what askerCloseKey carries: the to-do, and whether this edit closed it.
+type askerCloseMark struct {
+	id     string
+	closed bool
+}
+
+// userWroteSince: the owner wrote in conversation machine/session (or answered a card there) after at, as the session
+// engagement record keeps it (last_user_msg_at, persisted, so it holds across a restart).
+func (s *Service) userWroteSince(ctx context.Context, machine, session string, at time.Time) bool {
+	if machine == "" || session == "" || at.IsZero() {
+		return false
+	}
+	s.loadEngagement(ctx)
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	return s.fleet.engagement[[2]string{machine, session}].LastUserMsgAt.After(at)
+}
+
+// askerToJudge is the session whose snapshot marks question a its own to judge: none once its asker closed it and the
+// owner reopened it (the owner wants it back; an old answer in the chat no longer closes it on its own).
+func askerToJudge(a askTodo) string {
+	if !a.AskerClosedAt.IsZero() {
+		return ""
+	}
+	return a.SessionID
+}
+
 // snapshotAsked are the open to-dos that came from questions, for the live snapshot, the oldest first.
 func (s *Service) snapshotAsked(ctx context.Context) []prompts.SnapshotAsked {
 	b := &s.askTodos
@@ -550,11 +670,13 @@ func (s *Service) snapshotAsked(ctx context.Context) []prompts.SnapshotAsked {
 	var out []prompts.SnapshotAsked
 	for _, a := range list {
 		t, ok := s.todoNow(a.TodoID)
-		if !ok || t.DoneAt != nil || !a.ClaimedAt.IsZero() || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() {
+		// a claim that ran out (a restart cut its send or close short) no longer hides the question (#18759)
+		if !ok || t.DoneAt != nil || a.held(time.Now()) || a.ByDefault || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() {
 			continue // over, or its answer is on its way (the to-do closes once it went)
 		}
 		out = append(out, prompts.SnapshotAsked{TodoID: a.TodoID, Question: clip(oneLine(strings.Join(a.Questions, " / ")), 160),
-			At: a.AskedAt.In(loc)})
+			At: a.AskedAt.In(loc), AskerMachine: a.MachineID, Asker: askerToJudge(a), UserSince: s.userWroteSince(ctx, a.MachineID, a.SessionID, a.AskedAt),
+			Irreversible: a.irreversible()})
 	}
 	slices.SortStableFunc(out, func(x, y prompts.SnapshotAsked) int { return x.At.Compare(y.At) })
 	if len(out) > askSnapshotMax {

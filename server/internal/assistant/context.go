@@ -45,7 +45,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			}
 			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot = s.contextSnapshot(ctx, s.snapshotScope(ctx, p.SessionID), background, func() string {
+		snapshot = s.contextSnapshotFor(ctx, s.snapshotScope(ctx, p.SessionID), p.MachineID, p.SessionID, background, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		// The memory extension's standing entries this conversation may use, a section of its own (memory_extension_source.go).
@@ -122,6 +122,12 @@ type contextState struct {
 // which tool this one reads the profile's tiers with (tierLookup; asked only when the profile in use has tiers, and
 // nil or "" keeps what each tier is for in the snapshot).
 func (s *Service) contextSnapshot(ctx context.Context, scope string, background bool, lookup func() string) string {
+	return s.contextSnapshotFor(ctx, scope, "", "", background, lookup)
+}
+
+// contextSnapshotFor is contextSnapshot for conversation machine/self ("" for none known): the questions it asked
+// itself are marked its own (askedBy).
+func (s *Service) contextSnapshotFor(ctx context.Context, scope, machine, self string, background bool, lookup func() string) string {
 	cs := &s.live
 	cs.mu.Lock()
 	snap, at, took := cs.snap, cs.at, cs.took
@@ -162,10 +168,21 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 		out.ModelProfile.Lookup = lookup()
 	}
 	out = scopeSnapshot(out, scope)
+	out.Asked = askedBy(out.Asked, machine, self)
 	if background {
 		out = backgroundSnapshot(out)
 	}
 	return fitSnapshot(out)
+}
+
+// askedBy is asked with the questions conversation machine/self asked marked Mine: only those are its to judge and
+// close (#18759). A new list: asked is the cached snapshot's.
+func askedBy(asked []prompts.SnapshotAsked, machine, self string) []prompts.SnapshotAsked {
+	out := slices.Clone(asked)
+	for i := range out {
+		out[i].Mine = self != "" && out[i].Asker == self && out[i].AskerMachine == machine
+	}
+	return out
 }
 
 // backgroundSnapshot is snap for the background supervisor (#7315): without what only the main conversation acts on,

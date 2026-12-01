@@ -344,7 +344,8 @@ func askDeadlineOf(ix proto.Interaction) (askDeadline, bool) {
 // askTodoDeadlineDue: question a's to-do is past its deadline, unanswered and not handled yet, or its default was
 // being sent when the assistant stopped (ByDefault, not answered, no claim held any more).
 func askTodoDeadlineDue(a askTodo, now time.Time) bool {
-	if a.Deadline.IsZero() || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() || a.held(now) || now.Before(a.Deadline) {
+	if a.Deadline.IsZero() || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() || !a.AskerClosedAt.IsZero() || a.held(now) ||
+		now.Before(a.Deadline) {
 		return false
 	}
 	return a.DueAt.IsZero() || a.ByDefault
