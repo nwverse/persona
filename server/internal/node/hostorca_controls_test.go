@@ -90,8 +90,8 @@ func orcaBoxReads(o *orcarttest.Fake, suggestion, typed string, after func(write
 	o.Handle("terminal.read", func(map[string]any) any {
 		w := orcaWritten(o)
 		if after != nil {
-			if screen := after(w); screen != "" {
-				return orcaRead(screen, "")
+			if s := after(w); s != "" {
+				return orcaRead(s, "")
 			}
 		}
 		return orcaRead(orcaClaudeScreen(orcaManualFooter), orcaBoxShown(w, suggestion, typed))

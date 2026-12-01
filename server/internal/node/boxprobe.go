@@ -17,8 +17,8 @@ import (
 // the character added at the cursor. So before a slash command goes into a box that shows text, the probe types one
 // sentinel character, reads the box, and erases the character with one backspace. Enter is never pressed.
 //
-// Checked on an isolated Orca 1.4.284 with Claude Code 2.1.331 (docs/integrations/orca.md, "The box probe
-// (#17042)"): the sentinel replaces the suggestion (also when the suggestion starts with that letter) and the
+// Checked on an isolated Orca 1.4.284 with Claude Code 2.1.331, docs/integrations/orca.md "The box probe (#17042)":
+// the sentinel replaces the suggestion (a typed letter does so also when the suggestion starts with it) and the
 // suggestion comes back after the backspace; a draft (one line, several lines, ending in spaces, the cursor inside it,
 // the suggestion taken with Tab) gets the sentinel at the cursor and is exactly as before after the backspace; nothing
 // is submitted; the box answers a key within about 35 ms. In vim mode's NORMAL state the sentinel does nothing, which
