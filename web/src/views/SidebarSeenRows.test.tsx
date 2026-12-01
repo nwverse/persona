@@ -526,4 +526,96 @@ describe("Web Agents seen rows (paged list / BoundedAgentsBlock)", () => {
     expect(sectionByTitle("Work Mac")?.querySelector('a[href="/s/mac/p1"] .status-mark')?.getAttribute("data-state")).toBe("idle");
   });
 
+
+  it("preserves held Unread rows across remounts and grouping switches, including multi-computer catalog spaces (#19618)", async () => {
+    await loadPages();
+    seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true, keep_seen_unread: true });
+    localStorage.setItem("persona.agentGrouping", "machine");
+    localStorage.setItem("persona.agentFilter", "unread");
+    let serverRows: Session[] = [
+      row("p1", "unread", { space_id: "sp1", space_name: "Alpha" }),
+      row("b1", "idle", { machine_id: "box", space_id: "sp2", space_name: "Beta" }),
+    ];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      if (url.pathname.endsWith("/sessions")) {
+        const st = url.searchParams.get("state");
+        const matched = st ? serverRows.filter((r) => r.state === st) : serverRows;
+        const unreadRows = serverRows.filter((r) => r.state === "unread");
+        if (url.searchParams.has("catalog")) {
+          const spaces = matched.filter((r) => r.space_id).map((r) => ({
+            machine_id: r.machine_id, id: r.space_id!, name: r.space_name ?? r.space_id!, path: r.cwd, total: 1,
+          }));
+          return json({ revision: "r1", total: matched.length, projects: [], spaces });
+        }
+        const counts = {
+          total: matched.length,
+          state: { unread: unreadRows.length, idle: serverRows.filter((r) => r.state === "idle").length },
+          machine: st === "unread"
+            ? (unreadRows.length ? { mac: unreadRows.length } : {})
+            : { mac: 1, box: 1 },
+          project: {},
+          group: st === "unread" ? (unreadRows.length ? { sp1: 1 } : {}) : { sp1: 1, sp2: 1 },
+          revision: "r1",
+        };
+        if (url.searchParams.has("counts") && !url.searchParams.has("since")) return json(counts);
+        return json({ sessions: matched, remove: [], added: [], has_more: false, revision: "r1", total: matched.length, counts });
+      }
+      if (url.pathname.endsWith("/machines")) return json({ machines: [mac, box] });
+      if (url.pathname.endsWith("/pins")) return json({ sessions: [], spaces: [] });
+      if (url.pathname.endsWith("/todos")) return json({ todos: [] });
+      return json({});
+    }));
+
+    act(() => {
+      connect();
+      const sock = FakeSocket.all.at(-1)!;
+      sock.open();
+      sock.push({ type: "hello", features: ["sessions_list", "sessions_lookup", "sessions_todo", "sessions_agents_only", "sessions_page_counts", "sessions_just_finished", "sessions_quick_filters", "sessions_catalog"] });
+    });
+    await flush();
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // Read p1 so the hub drops all unread groups across every grouping.
+    const link = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/p1"]')!;
+    act(() => link.click());
+    const closeP1 = openChat("mac", "p1");
+    await flush();
+    serverRows = [
+      row("p1", "idle", { space_id: "sp1", space_name: "Alpha", seen_at: "2026-01-01T00:02:00Z" }),
+      row("b1", "idle", { machine_id: "box", space_id: "sp2", space_name: "Beta" }),
+    ];
+    act(() => FakeSocket.all.at(-1)!.push({ type: "sessions_list" }));
+    await flush();
+    act(() => navigate({ name: "machines" }));
+    closeP1();
+    await flush();
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // 1. Remount the sidebar (e.g. narrow drawer closing & reopening): Work Mac and Agent p1 still render.
+    act(() => root.render(<div />));
+    await flush();
+    act(() => root.render(<Sidebar route={{ name: "machines" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // 2. Switch grouping to By project (multi-computer catalog byComputer spaces): Work Mac -> Alpha -> Agent p1 renders!
+    const groupingTrigger = [...agentsRoot().querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')]
+      .find((b) => b.getAttribute("title") === t("sidebar.grouping_header"));
+    expect(groupingTrigger).toBeDefined();
+    await act(async () => { groupingTrigger!.click(); });
+    await flush();
+    const spaceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.trim() === t("lib-agent-groups.by_project"));
+    expect(spaceItem).toBeDefined();
+    await act(async () => { spaceItem!.click(); });
+    await flush();
+    expect(agentsRoot().textContent).toContain("Work Mac");
+    expect(agentsRoot().textContent).toContain("Alpha");
+    expect(agentsRoot().textContent).toContain("Agent p1");
+    expect(agentsRoot().textContent).not.toContain(t("sidebar.no_match"));
+  });
+
 });
