@@ -1,8 +1,9 @@
 import XCTest
 
 /// A new conversation's first message whose start failed (#1368) stays on the page as the chat's failed bubble, with the
-/// reason, Resend and Delete, and the composer stays empty. Against scripts/mock/mock_hub.py (TEST_RUNNER_PERSONA_MOCK_HUB),
-/// whose `GET /mock/start-fail` cuts the next start off; screenshots in PERSONA_SHOTS, PERSONA_SHOTS_SUFFIX appended.
+/// reason, Resend and Delete, and the composer stays empty; Health and a domain space draw their own over their composer
+/// (#19500). Against scripts/mock/mock_hub.py (TEST_RUNNER_PERSONA_MOCK_HUB; the domain space needs MOCK_SPACES=1), whose
+/// `GET /mock/start-fail` cuts the next start off; screenshots in PERSONA_SHOTS, PERSONA_SHOTS_SUFFIX appended.
 final class FirstMessageFailedTests: XCTestCase {
     private var app: XCUIApplication!
     private let words = "帮我规划一下周末的行程" // i18n-ignore
@@ -82,13 +83,13 @@ final class FirstMessageFailedTests: XCTestCase {
         try mock("n=0&delay=0")
     }
 
-    /// Health, launched onto its home (`-openShellPage health`); the scheme for its screenshots from PERSONA_SHOTS_APPEARANCE.
-    @MainActor private func launchHealth(_ hub: String) -> XCUIApplication {
+    /// A space's page launched on its own (`page`: Health's `-openShellPage health`, a domain space's
+    /// `-openAssistantPage space:<slug>`); the scheme for its screenshots from PERSONA_SHOTS_APPEARANCE.
+    @MainActor private func launchPage(_ hub: String, _ page: [String]) -> XCUIApplication {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-demo.on", "NO", "-dev.openChat", "",
-                               "-openShellPage", "health",
-                               "-ui.scheme", ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] ?? "light"]
+        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-demo.on", "NO", "-dev.openChat", ""]
+            + page + ["-ui.scheme", ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] ?? "light"]
         app.launchPinned()
         return app
     }
@@ -96,18 +97,31 @@ final class FirstMessageFailedTests: XCTestCase {
     /// Health's own first message whose start failed (#19500). Sent from Health it is shown coming on Persona's page,
     /// which keeps it when the start fails; it is kept across launches, and back on Health it is drawn over Health's
     /// composer with the reason and the failed mark's Resend and Delete, and holds Send (the draft typed meanwhile stays).
-    /// Delete frees the composer. Before #19500 Health drew nothing and Send never came back. Looked up inside Health's
-    /// `failed-first-message`: Persona's page under it draws the same message.
+    /// Delete frees the composer. Before #19500 Health drew nothing and Send never came back.
     @MainActor func testHealthShowsItsOwnFailedFirstMessage() throws {
+        try pageShowsItsOwnFailedFirstMessage(["-openShellPage", "health"], ready: "health-today", shots: "health")
+    }
+
+    /// A domain space's home does the same with its own (#19500). Needs the mock's spaces (MOCK_SPACES=1).
+    @MainActor func testDomainSpaceShowsItsOwnFailedFirstMessage() throws {
+        try pageShowsItsOwnFailedFirstMessage(["-openAssistantPage", "space:qa-plain"], ready: "space-privacy", shots: "space",
+                                              skipWithout: "needs the mock hub's domain spaces (MOCK_SPACES=1)")
+    }
+
+    /// Looked up inside the page's `failed-first-message`: Persona's page under it draws the same message.
+    @MainActor private func pageShowsItsOwnFailedFirstMessage(_ page: [String], ready: String, shots: String,
+                                                               skipWithout: String? = nil) throws {
         guard let hub else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
         try mock("n=0&delay=0")
-        app = launchHealth(hub)
-        XCTAssertTrue(composerField.waitForExistence(timeout: 40), "no composer on Health's page:\n\(app.debugDescription)")
-        if healthFailed.waitForExistence(timeout: 3) { // what an earlier run left
-            healthFailedMark.tap()
+        app = launchPage(hub, page)
+        let home = app.descendants(matching: .any)[ready].firstMatch
+        if let skipWithout, !home.waitForExistence(timeout: 30) { throw XCTSkip(skipWithout) }
+        XCTAssertTrue(composerField.waitForExistence(timeout: 40), "no composer on the page:\n\(app.debugDescription)")
+        if pageFailed.waitForExistence(timeout: 3) { // what an earlier run left
+            pageFailedMark.tap()
             XCTAssertTrue(deleteItem.waitForExistence(timeout: 5))
             deleteItem.tap()
-            XCTAssertTrue(healthFailed.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         }
         try mock("n=1&delay=0")
         type(words, into: composerField)
@@ -115,29 +129,29 @@ final class FirstMessageFailedTests: XCTestCase {
         XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
         app.terminate()
 
-        app = launchHealth(hub)
-        XCTAssertTrue(app.descendants(matching: .any)["health-today"].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
-        XCTAssertTrue(healthFailed.waitForExistence(timeout: 10), "Health draws its own failed first message:\n\(app.debugDescription)")
-        XCTAssertTrue(healthFailedMark.exists, "with the failed mark's Resend and Delete")
-        XCTAssertTrue(healthFailed.staticTexts[words].exists, "its words")
-        XCTAssertTrue(healthFailed.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "可能已经发出去了")).firstMatch.exists, // i18n-ignore
+        app = launchPage(hub, page)
+        XCTAssertTrue(app.descendants(matching: .any)[ready].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(pageFailed.waitForExistence(timeout: 10), "the page draws its own failed first message:\n\(app.debugDescription)")
+        XCTAssertTrue(pageFailedMark.exists, "with the failed mark's Resend and Delete")
+        XCTAssertTrue(pageFailed.staticTexts[words].exists, "its words")
+        XCTAssertTrue(pageFailed.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "可能已经发出去了")).firstMatch.exists, // i18n-ignore
                       "the reason")
         type("再问一句", into: composerField) // i18n-ignore
         XCTAssertFalse(app.buttons["shell-composer-send"].waitForExistence(timeout: 2), "Send waits for Resend or Delete")
-        shot("health-failed")
+        shot("\(shots)-failed")
 
-        healthFailedMark.tap()
+        pageFailedMark.tap()
         XCTAssertTrue(deleteItem.waitForExistence(timeout: 5))
         deleteItem.tap()
-        XCTAssertTrue(healthFailed.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["shell-composer-send"].waitForExistence(timeout: 5), "the composer sends again, its draft kept")
-        shot("health-deleted")
+        shot("\(shots)-deleted")
     }
 
-    /// Health's own failed first message (`FailedFirstMessage`), its failed mark, the mark's Delete and the page's composer,
-    /// read from the app launched last.
-    private var healthFailed: XCUIElement { app.descendants(matching: .any)["failed-first-message"].firstMatch }
-    private var healthFailedMark: XCUIElement { healthFailed.buttons["发送失败，重发或删除"].firstMatch } // i18n-ignore
+    /// A space page's own failed first message (`FailedFirstMessage`), its failed mark, the mark's Delete and the page's
+    /// composer, read from the app launched last.
+    private var pageFailed: XCUIElement { app.descendants(matching: .any)["failed-first-message"].firstMatch }
+    private var pageFailedMark: XCUIElement { pageFailed.buttons["发送失败，重发或删除"].firstMatch } // i18n-ignore
     private var deleteItem: XCUIElement { app.buttons["删除"].firstMatch } // i18n-ignore
     private var composerField: XCUIElement { app.descendants(matching: .any)["shell-composer-field"].firstMatch }
 
