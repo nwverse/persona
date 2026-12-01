@@ -13,7 +13,7 @@ import os
 MODE = os.environ.get("MOCK_SPACE_ORDER", "")
 HELP = ("MOCK_SPACE_ORDER=1|old|reverse  one computer's spaces in each state and a pinned Agent; the hub's space order "
         "(sessions_space_order, with_space_order=1), =old without it, =reverse backwards (#19276)")
-MACHINE = "macbook"
+MACHINE = "studio"
 PINNED = "5a0e0d3c-0000-4000-8000-000000000006"
 
 
