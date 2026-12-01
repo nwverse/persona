@@ -2008,8 +2008,9 @@ passing once capacity is available.
 
 ## A history scan gap is not a live turn transition (#19589)
 
-When the bounded Codex home scan cannot finish, clear the row's controls as before, but ask the unique ready app-server
-owner for its current turn status. Replacing that connected owner's working/done state with unknown made the Web work
-indicator oscillate on each history refresh. Never reuse a cached working status: a disconnected, provisional or
-ambiguous owner still yields unknown. Cover working, blocked, done and idle, plus each ownership refusal, in the
-blocked-index regression.
+When the bounded Codex home scan cannot finish, keep known display metadata (including context and revision), but
+rebuild turn status and operations from the unique ready app-server owner using its current parent/join/turn policy.
+Replacing that owner with an unknown row made both the work indicator and composer controls oscillate. Never copy
+cached permissions: a disconnected, provisional or ambiguous owner still yields unknown with no controls, even when
+the cached row could send or open a terminal. Cover working, blocked, done, idle, ownership refusal, child/unjoined
+restrictions and the single-row invariant in the blocked-index regression.

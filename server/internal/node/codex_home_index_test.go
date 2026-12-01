@@ -661,6 +661,10 @@ func TestCodexUnavailableHomeUsesConnectedOwnerStatus(t *testing.T) {
 		threads: map[string]remoteThread{id: {id: id, status: proto.StatusWorking, turn: "turn", joined: true}}}
 	n.codices.mu.Lock()
 	n.codices.remotes["live"] = owner
+	last := n.codices.lastRows[id]
+	last.Branch, last.ContextTokens, last.ContextWindow, last.Rev = "feature", 321, 1000, 7
+	last.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Terminal: true, Approve: true, Interrupt: true, Attach: true, Model: proto.Bool(true)}
+	n.codices.lastRows[id] = last
 	n.codices.mu.Unlock()
 	n.codices.index.mu.Lock()
 	n.codices.index.homes[home].fresh = time.Time{}
@@ -686,8 +690,25 @@ fillSlots:
 		if len(rows) != 1 || rows[0].Status != want {
 			t.Fatalf("unavailable history with live owner: rows=%+v, want status %s", rows, want)
 		}
-		if rows[0].Capabilities == nil || rows[0].Capabilities.Send || rows[0].Capabilities.Terminal {
-			t.Fatal("history unavailability must not restore cached controls")
+		row := rows[0]
+		if row.Branch != "feature" || row.ContextTokens != 321 || row.ContextWindow != 1000 || row.Rev != 7 {
+			t.Fatal("a scan gap discarded the last observed display metadata")
+		}
+		if row.Capabilities == nil || row.Capabilities.Terminal {
+			t.Fatal("history unavailability must not restore a cached terminal capability")
+		}
+		owner.mu.Lock()
+		thread := owner.threads[id]
+		owner.mu.Unlock()
+		caps := row.Capabilities
+		if want == proto.StatusUnknown {
+			if caps.Read || caps.Send || caps.Approve || caps.Interrupt || caps.Attach || (caps.Model != nil && *caps.Model) {
+				t.Fatal("unconfirmed ownership restored cached controls")
+			}
+		} else if !caps.Read || caps.Send != (thread.parent == "") || caps.Attach != (thread.parent == "") ||
+			caps.Approve != thread.joined || caps.Interrupt != (thread.turn != "" && thread.parent == "") ||
+			row.SourceKind != "codex_app_server" || row.SourceInstanceID != "live" {
+			t.Fatal("a scan gap changed the connected owner's source or live operation policy")
 		}
 	}
 	for _, status := range []string{proto.StatusWorking, proto.StatusBlocked, proto.StatusDone, proto.StatusIdle} {
@@ -698,6 +719,13 @@ fillSlots:
 		owner.mu.Unlock()
 		check(status)
 	}
+	owner.mu.Lock()
+	child := owner.threads[id]
+	child.parent = "parent"
+	child.joined = false
+	owner.threads[id] = child
+	owner.mu.Unlock()
+	check(proto.StatusIdle) // children and unjoined owners keep their actual restrictions
 	owner.mu.Lock()
 	owner.ready = false
 	owner.mu.Unlock()
