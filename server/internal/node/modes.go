@@ -919,13 +919,6 @@ func (n *Node) promptHasDraft(ctx context.Context, pane string) (bool, error) {
 	return b.draft, err
 }
 
-// promptDraft is the box before a command is typed into it, with its text as shown, for telling the user what is
-// there; on a plain screen text in the box is probed (claudeBox).
-func (n *Node) promptDraft(ctx context.Context, pane string) (string, bool, error) {
-	b, err := n.claudeBox(ctx, pane, true)
-	return b.text, b.draft, err
-}
-
 // boxState is Claude's input box before a command goes into it.
 type boxState struct {
 	text  string // the box's text as shown ("" for none)

@@ -214,12 +214,12 @@ func TestOrcaEffortChange(t *testing.T) {
 	n, o, _ = orcaSession(t)
 	orcaEffortScreens(o, "", "")
 	tip := strings.Replace(orcaClaudeScreen(orcaManualFooter), "\n❯\n", "\n❯ Try \"fix typecheck errors\"\n", 1)
-	if text, draft, err := n.promptDraft(context.Background(), "orca:tab1:leaf1"); err != nil || draft || text != "" {
-		t.Fatalf("empty box: %q %v %v", text, draft, err)
+	if b, err := n.claudeBox(context.Background(), "orca:tab1:leaf1", true); err != nil || b.draft || b.text != "" {
+		t.Fatalf("empty box: %+v %v", b, err)
 	}
 	o.Handle("terminal.read", func(map[string]any) any { return orcaRead(tip, "") })
-	if _, draft, err := n.promptDraft(context.Background(), "orca:tab1:leaf1"); err != nil || draft {
-		t.Fatalf("tip read as a draft: %v %v", draft, err)
+	if b, err := n.claudeBox(context.Background(), "orca:tab1:leaf1", true); err != nil || b.draft {
+		t.Fatalf("tip read as a draft: %+v %v", b, err)
 	}
 	if w := orcaWritten(o); len(w) != 0 {
 		t.Fatalf("probed an empty box: %q", w)
