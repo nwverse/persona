@@ -75,7 +75,8 @@ class OrcaWorktreePinsShotsTest {
         rule.waitUntil(5_000) { model.page.value.list.groups.count { it.worktree?.pinned == true } == 2 }
         rule.waitForIdle()
         val groups = model.page.value.list.groups.filter { it.worktree != null }
-        assertEquals(listOf("next-trip", "review-draft", "trip", "budget"), groups.map { it.id.substringAfterLast('/') })
+        // A tree's id is its path, scoped to its repository when the path alone would place it elsewhere.
+        assertEquals(listOf("next-trip", "review-draft", "trip", "budget"), groups.map { it.id.substringBefore('\u0000').substringAfterLast('/') })
         assertEquals(listOf(true, true, false, false), groups.map { it.worktree?.pinned == true })
         assertTrue(groups.first().visibleRows.isEmpty())
         assertEquals(listOf("draft"), groups[1].visibleRows.map { it.session.sessionId })
