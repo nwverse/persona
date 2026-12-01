@@ -22,12 +22,12 @@ func (v *Supervision) applyChecks(checks []ReviewCheck, at time.Time, by string)
 		}
 	}
 	for _, check := range checks {
-		if len(pending) > 0 && !pending[check.Criterion] {
-			continue
-		}
 		for i, text := range v.DoneWhen {
 			if !sameCriterion(check.Criterion, text) {
 				continue
+			}
+			if len(pending) > 0 && !pending[text] {
+				break
 			}
 			state := "not_met"
 			if check.Met {

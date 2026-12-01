@@ -306,3 +306,22 @@ func TestAcceptedReviewUsesCurrentCriteriaAfterScopeChange(t *testing.T) {
 		t.Fatalf("accepted the current criteria: %s, %v", res, err)
 	}
 }
+
+func TestCriteriaReturnedScopeUsesNormalizedMatching(t *testing.T) {
+	for _, text := range []string{"  Check preview  ", "Check\tpreview", "Check   preview", "Check\npreview"} {
+		t.Run(text, func(t *testing.T) {
+			v := Supervision{DoneWhen: []string{"Check preview", "Keep screenshot"}, Criteria: []db.TodoCriterion{
+				{Criterion: "Check preview", State: "not_met", Evidence: "old proof", ReturnPending: true, ReturnReason: "Fix this item"},
+				{Criterion: "Keep screenshot", State: "met", Evidence: "keep this proof"},
+			}}
+			at := time.Now().UTC()
+			v.applyChecks([]ReviewCheck{{Criterion: text, Met: true, Evidence: "rechecked proof"}, {Criterion: "  Keep   screenshot ", Met: false, Evidence: "must not overwrite"}}, at, "supervisor:main")
+			if v.Criteria[0].State != "met" || v.Criteria[0].Evidence != "rechecked proof" || !v.Criteria[0].ReturnPending || v.Criteria[0].ReturnReason != "Fix this item" {
+				t.Fatalf("returned recheck silently dropped or scope cleared: %+v", v.Criteria[0])
+			}
+			if v.Criteria[1].State != "met" || v.Criteria[1].Evidence != "keep this proof" {
+				t.Fatalf("recheck changed an unrelated criterion: %+v", v.Criteria[1])
+			}
+		})
+	}
+}
