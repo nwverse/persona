@@ -3305,9 +3305,10 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
   groups) and **By use** (model profiles, model configuration). A page is drawn, and read from the hub, when it is
   first opened; it is then kept, hidden, while the tab is open, so a pool or a group being edited and the provider
   wizard are as they were left when the person comes back, as on the one long page. Another assistant's pages start over.
-  - Which pages a hub has: Pools once it announces `execution_pools` (and its manager answers the pools route), Computers
-    once it has the execution catalog. Until a hub says it has pools the tab opens on Connections, the provider list first,
-    as before the pages; with pools it opens on Pools. With one page there is no control.
+  - Which pages a hub has: Connections and By use in core, Computers once it has the execution catalog, and Pools from
+    the optional `execution-pools` module (`web/src/modules/execution-pools/`, gated on `module.execution-pools`,
+    #19426; and hidden if its manager answers 404). With `execution-pools` off the tab opens on Connections, the
+    provider list first; with it on the tab opens on Pools. With one page there is no control.
   - Address: `/settings?tab=models&view=<pools|connections|computers|uses>`; the plain tab opens the hub's first page.
     Every link from before the pages opens the page that holds what it names: a section's fragment (`#settings-providers`,
     `#settings-execution-channels`, `#settings-runtimes`, `#settings-model-config`, and the new
@@ -3321,22 +3322,21 @@ runtime, channel, model, effort). A hub without the routes (404) keeps the launc
     keeps `PROVIDERS_PATH` and `MODEL_CONFIG_PATH` for "edit a provider" and "the main chat's model".
   - The tab has no chapters (`SettingsChapter`), so the in-page outline never shows on it: the page control is its
     outline, and a kept page's chapters would list what is not on screen.
-- **Settings › Models › Pools** (`views/settings/ExecutionPoolsCard.tsx`, anchor `#settings-execution-pools`,
-  chapter `execution-pools`; [execution-pools.md](../assistant/execution-pools.md)): two groups. **Defaults**: the three
-  default slots as rows, each with a line saying what it decides and its select; a select sends only its own slot.
-  **Execution pools**: the pools with their ordered routes (a local sign-in or a gateway), computers and concurrency
+- **Settings › Models › Pools** (`modules/execution-pools/ExecutionPoolsCard.tsx`, anchor `#settings-execution-pools`,
+  chapter `execution-pools`; [execution-pools.md](../assistant/execution-pools.md)): registered through `modelsPages`
+  by the `execution-pools` module (#19426). Lists the pools with their ordered routes (a local sign-in or a gateway), computers and concurrency
   cap, **Test routing** and the last 10 rollback points. Saving a pool keeps every field of a
   route the editor does not show (its launcher, effort, speed and permission mode); changing a route's mode, runtime or
   channel drops its launcher, which the hub names again on save, and clicking the mode a route already has changes
   nothing. A new pool gets an ID nothing uses (`-2`, `-3` after a name already taken; never `slots`, `rollback` or
-  `resolve`), and a typed ID that exists is refused before anything is sent. A save is checked against the revision its draft started from, not one a later reload (a default slot's change) brought; a conflict keeps what was typed and the next save is checked against the revision the reload brings. Every request under `/execution` and `/entities` goes to the assistant Settings shows (`views/settings/assistant-prefixes.ts`). With no
+  `resolve`), and a typed ID that exists is refused before anything is sent. A save is checked against the revision its draft started from, not one a later reload brought; a conflict keeps what was typed and the next save is checked against the revision the reload brings. Every request under `/execution` and `/entities` goes to the assistant Settings shows (`views/settings/assistant-prefixes.ts`). With no
   pool at all, the empty state offers **Add a model provider**, which opens Connections.
-- **Settings › Models › Computers › Computer groups** (`views/settings/TopologyZonesCard.tsx`, anchor
-  `#settings-execution-zones`): the topology zones, out of the pools card and always open. A group lists its computers
+- **Settings › Models › Computers › Computer groups** (`modules/execution-pools/TopologyZonesCard.tsx`, anchor
+  `#settings-execution-zones`): registered through `settingsRows` (`models.computers`) by the `execution-pools` module. The topology zones, out of the pools card and always open. A group lists its computers
   by name; a new one gets an ID nothing uses. A save replaces the whole document, so it carries the loaded revision and
-  the project routes unchanged, and nothing can be added or deleted until the topology has loaded. Not drawn on a hub
-  that answers 404.
-- **New Agent's execution pool** (`views/NewAgent.tsx`, `lib/new-agent-delivery.ts`): shown when the hub lists
+  the project routes unchanged, and nothing can be added or deleted until the topology has loaded. Not drawn when the
+  module is off or on a hub that answers 404.
+- **New Agent's execution pool** (`modules/execution-pools/NewAgentPoolChoice.tsx`, `core/NewAgentSlots.tsx`, `lib/new-agent-delivery.ts`): registered through `newAgentSlots` (`advanced.options`) by the `execution-pools` module, shown when the module is on and the hub lists
   computers' pools; **Manual computer & model** stays the default. A start with a pool sends `pool` and the chosen
   computer as `sticky_machine`; once the form names a folder, workspace or project on that computer it also sends
   `allowed_machines` with only that computer, so the pool chooses what runs there and never another computer where

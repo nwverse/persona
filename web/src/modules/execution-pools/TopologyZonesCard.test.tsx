@@ -4,8 +4,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { initI18n, t } from "../../i18n";
-import type { ExecutionTopologyView } from "../../lib/execution-pools";
+import { addCatalogs, initI18n, t } from "../../i18n";
+import type { ExecutionTopologyView } from "./api";
+import { executionPools } from "./module";
 import { TopologyZonesCard } from "./TopologyZonesCard";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -38,6 +39,7 @@ const flush = async () => {
 
 beforeEach(async () => {
   await initI18n("en");
+  await addCatalogs(executionPools.locales!);
   toast.mockClear();
   calls = [];
   readStatus = 200;
@@ -73,7 +75,7 @@ afterEach(() => {
 });
 
 const button = (label: string) => Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(label));
-const nameInput = () => host.querySelector(`input[placeholder="${t("execution.zones_name_placeholder")}"]`) as HTMLInputElement | null;
+const nameInput = () => host.querySelector(`input[placeholder="${t("execution-pools.zones_name_placeholder")}"]`) as HTMLInputElement | null;
 
 async function renderCard() {
   await act(async () => { root.render(<TopologyZonesCard />); });
@@ -101,8 +103,8 @@ describe("TopologyZonesCard", () => {
     await renderCard();
 
     expect(host.textContent).toContain("unavailable");
-    expect(button(t("execution.zones_add"))).toBeUndefined();
-    expect(button(t("execution.pool_delete"))).toBeUndefined();
+    expect(button(t("execution-pools.zones_add"))).toBeUndefined();
+    expect(button(t("execution-pools.pool_delete"))).toBeUndefined();
     expect(nameInput()).toBeNull();
     expect(calls.filter((c) => c.method === "PUT" && c.url.endsWith("/execution/topology"))).toHaveLength(0);
   });
@@ -110,11 +112,11 @@ describe("TopologyZonesCard", () => {
   it("gives a new zone with a non-ASCII name an unused id without dropping topology", async () => {
     await renderCard();
 
-    await act(async () => { button(t("execution.zones_add"))!.click(); });
+    await act(async () => { button(t("execution-pools.zones_add"))!.click(); });
     const input = nameInput()!;
     expect(input).toBeTruthy();
     expect(button(t("common.cancel"))).toBeTruthy();
-    expect(button(t("execution.pool_remove"))).toBeUndefined();
+    expect(button(t("execution-pools.pool_remove"))).toBeUndefined();
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
       setter.call(input, "第二个区域");
@@ -132,17 +134,17 @@ describe("TopologyZonesCard", () => {
       ],
       project_routes: [{ id: "route", match: "repo", zone: "zone" }],
     });
-    expect(toast).toHaveBeenCalledWith(t("execution.pool_topology_saved"));
+    expect(toast).toHaveBeenCalledWith(t("execution-pools.pool_topology_saved"));
   });
 
   it("reloads and reports a revision conflict", async () => {
     writeStatus = 409;
     await renderCard();
 
-    await act(async () => { button(t("execution.pool_delete"))!.click(); });
+    await act(async () => { button(t("execution-pools.pool_delete"))!.click(); });
     await flush();
 
-    expect(toast).toHaveBeenCalledWith(t("execution.pool_conflict"));
+    expect(toast).toHaveBeenCalledWith(t("execution-pools.pool_conflict"));
     expect(calls.filter((c) => c.method === "GET" && c.url.endsWith("/execution/topology"))).toHaveLength(2);
     expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
       revision: 7,

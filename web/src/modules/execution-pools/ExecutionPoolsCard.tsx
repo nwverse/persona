@@ -19,13 +19,13 @@ import {
   type ExecutionPoolMemberMode,
   type ExecutionPoolResolveResult,
   type ExecutionPoolView,
-} from "../../lib/execution-pools";
+} from "./api";
 import { ago } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { Button, Loading, toast } from "../../ui/atoms";
-import { useExecutionCatalog } from "../execution/hooks";
-import { slugify, unusedId } from "./execution-pool-ids";
-import { Group, SettingsHint } from "./SettingsParts";
+import { useExecutionCatalog } from "../../views/execution/hooks";
+import { slugify, unusedId } from "./ids";
+import { Group, SettingsHint } from "../../views/settings/SettingsParts";
 
 const POOL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_POOL_IDS = new Set(["slots", "rollback", "resolve"]);
@@ -196,10 +196,10 @@ function poolSubtitle(p: ExecutionPoolView): string {
   const count = p.ready_machines.length;
   const hostText =
     p.member_mode === "explicit"
-      ? t("execution.pool_short_machines", { ready: count, total: p.machines?.length ?? 0 })
+      ? t("execution-pools.pool_short_machines", { ready: count, total: p.machines?.length ?? 0 })
       : count > 0
-        ? t("execution.pool_short_ready", { count })
-        : t("execution.pool_short_auto");
+        ? t("execution-pools.pool_short_ready", { count })
+        : t("execution-pools.pool_short_auto");
   return `${model} · ${hostText}`;
 }
 
@@ -279,14 +279,14 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
         const rebased = rebaseDraft(draft, shown.current, next);
         setDraft(rebased.draft);
         shown.current = next;
-        toast(t(rebased.clash ? "execution.pool_conflict_clash" : "execution.pool_conflict_kept"));
+        toast(t(rebased.clash ? "execution-pools.pool_conflict_clash" : "execution-pools.pool_conflict_kept"));
       } else if (draft && !draft.isNew) {
         // deleted elsewhere: what was typed stays, and saving it is creating the pool again, as the card says
         setDraft({ ...draft, isNew: true });
         shown.current = null;
-        toast(t("execution.pool_deleted_elsewhere"));
+        toast(t("execution-pools.pool_deleted_elsewhere"));
       } else {
-        toast(t("execution.pool_conflict_kept"));
+        toast(t("execution-pools.pool_conflict_kept"));
       }
     }
     if (!view || dirty) return;
@@ -317,14 +317,14 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
   if (missing) return null;
   if (error) {
     return (
-      <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")} anchor="execution-pools">
+      <Group title={t("execution-pools.pools_title")} footer={t("execution-pools.pools_footer")} anchor="execution-pools">
         <SettingsHint>{error}</SettingsHint>
       </Group>
     );
   }
   if (!view) {
     return (
-      <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")} anchor="execution-pools">
+      <Group title={t("execution-pools.pools_title")} footer={t("execution-pools.pools_footer")} anchor="execution-pools">
         <div className="px-4 py-4">
           <Loading />
         </div>
@@ -344,7 +344,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
       return;
     }
     if (draft.isNew && view.pools.some((p) => p.id === id)) {
-      toast(t("execution.pool_id_taken", { id }));
+      toast(t("execution-pools.pool_id_taken", { id }));
       return;
     }
     const candidates = draft.routes.map((r) => candidateFromRoute(r, draft.kind));
@@ -368,7 +368,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
       await saveExecutionPool(cfg, editBase.current ?? view.revision);
       setDirty(false);
       setSelectedID(id);
-      toast(t("execution.pool_saved", { pool: cfg.name || id }));
+      toast(t("execution-pools.pool_saved", { pool: cfg.name || id }));
       reload();
     } catch (e) {
       if (isRevisionConflict(e)) {
@@ -389,7 +389,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
     try {
       await deleteExecutionPool(draft.id, view.revision);
       setDirty(false);
-      toast(t("execution.pool_deleted", { pool: draft.name || draft.id }));
+      toast(t("execution-pools.pool_deleted", { pool: draft.name || draft.id }));
       setSelectedID(null);
       reload();
     } catch (e) {
@@ -417,7 +417,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
     try {
       await rollbackExecutionPools(rev);
       setDirty(false);
-      toast(t("execution.pool_rolled_back"));
+      toast(t("execution-pools.pool_rolled_back"));
       reload();
     } catch (e) {
       toast(errorText(e));
@@ -428,14 +428,14 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
 
   return (
     <>
-      <Group title={t("execution.pools_title")} footer={t("execution.pools_footer")} anchor="execution-pools">
+      <Group title={t("execution-pools.pools_title")} footer={t("execution-pools.pools_footer")} anchor="execution-pools">
         <div className="flex flex-col divide-y divide-line">
           {/* Two-Column Pool List & Inline Editor */}
           <div className="flex flex-col md:flex-row">
             <div className="flex flex-col border-b border-line md:shrink-0 md:border-r md:border-b-0" style={{ minWidth: 220 }}>
               <div className="flex items-center justify-between px-3 py-2.5">
                 <span className="text-submeta font-medium text-ink-3">
-                  {t("execution.pools_title")} ({allPools.length})
+                  {t("execution-pools.pools_title")} ({allPools.length})
                 </span>
                 <Button
                   size="sm"
@@ -447,7 +447,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                     setResolveResult(null);
                   }}
                 >
-                  + {t("execution.pool_add")}
+                  + {t("execution-pools.pool_add")}
                 </Button>
               </div>
               <div className="flex flex-col gap-1 overflow-y-auto px-2 pb-2" style={{ maxHeight: 340 }}>
@@ -472,7 +472,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                   </button>
                 ))}
                 {allPools.length === 0 && (
-                  <div className="px-2 py-6 text-center text-submeta text-ink-3">{t("execution.pools_empty")}</div>
+                  <div className="px-2 py-6 text-center text-submeta text-ink-3">{t("execution-pools.pools_empty")}</div>
                 )}
               </div>
             </div>
@@ -482,7 +482,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                 <>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label className="flex flex-col gap-1">
-                      <span className="text-submeta text-ink-3">{t("execution.pool_name")}</span>
+                      <span className="text-submeta text-ink-3">{t("execution-pools.pool_name")}</span>
                       <input
                         className={inputCls}
                         value={draft.name}
@@ -494,7 +494,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                       />
                     </label>
                     <label className="flex flex-col gap-1">
-                      <span className="text-submeta text-ink-3">{t("execution.pool_id")}</span>
+                      <span className="text-submeta text-ink-3">{t("execution-pools.pool_id")}</span>
                       <input
                         className={`${inputCls} font-mono`}
                         disabled={!draft.isNew}
@@ -527,7 +527,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                           setDirty(true);
                         }}
                       >
-                        {k === "node" ? t("execution.pool_kind_node") : t("execution.pool_kind_api")}
+                        {k === "node" ? t("execution-pools.pool_kind_node") : t("execution-pools.pool_kind_api")}
                       </Button>
                     ))}
                   </div>
@@ -553,7 +553,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                                     setDirty(true);
                                   }}
                                 >
-                                  {t("execution.pool_mode_local")}
+                                  {t("execution-pools.pool_mode_local")}
                                 </Button>
                                 <Button
                                   size="sm"
@@ -571,7 +571,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                                     setDirty(true);
                                   }}
                                 >
-                                  {t("execution.pool_mode_gateway")}
+                                  {t("execution-pools.pool_mode_gateway")}
                                 </Button>
                               </>
                             )}
@@ -585,7 +585,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                                 setDirty(true);
                               }}
                             >
-                              {t("execution.pool_remove")}
+                              {t("execution-pools.pool_remove")}
                             </Button>
                           )}
                         </div>
@@ -609,7 +609,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                               }}
                             >
                               {row.mode === "gateway" && (
-                                <option value="">{t("execution.pool_runtime_auto")}</option>
+                                <option value="">{t("execution-pools.pool_runtime_auto")}</option>
                               )}
                               {runtimes.map((rt) => (
                                 <option key={rt} value={rt}>
@@ -677,7 +677,7 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                             setDirty(true);
                           }}
                         >
-                          + {t("execution.pool_fallback_add")}
+                          + {t("execution-pools.pool_fallback_add")}
                         </Button>
                       </div>
                     )}
@@ -694,11 +694,11 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                           setDirty(true);
                         }}
                       >
-                        <option value="auto_matching">{t("execution.pool_machines_auto")}</option>
-                        <option value="explicit">{t("execution.pool_machines_explicit")}</option>
+                        <option value="auto_matching">{t("execution-pools.pool_machines_auto")}</option>
+                        <option value="explicit">{t("execution-pools.pool_machines_explicit")}</option>
                       </select>
                       <label className="flex items-center gap-2 text-submeta text-ink-3">
-                        <span>{t("execution.pool_concurrency")}</span>
+                        <span>{t("execution-pools.pool_concurrency")}</span>
                         <input
                           type="number"
                           min={0}
@@ -741,16 +741,16 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                   {/* Actions & Live Routing Test */}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <Button tone="primary" size="sm" disabled={busy || (!dirty && !draft.isNew)} onClick={() => void handleSave()}>
-                      {t("execution.pool_save")}
+                      {t("execution-pools.pool_save")}
                     </Button>
                     {!draft.isNew && (
                       <Button size="sm" tone="quiet" disabled={resolving} onClick={() => void handleTestResolve()}>
-                        {t("execution.pool_test_resolve")}
+                        {t("execution-pools.pool_test_resolve")}
                       </Button>
                     )}
                     {!draft.isNew && (
                       <Button size="sm" tone="quiet" disabled={busy} onClick={() => void handleDelete()}>
-                        {t("execution.pool_delete")}
+                        {t("execution-pools.pool_delete")}
                       </Button>
                     )}
                     {view.rollbacks.length > 0 && (
@@ -763,10 +763,10 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                   {resolveResult && (
                     <div className="rounded-control bg-inset px-3 py-2 text-submeta text-ink-2">
                       {resolveResult.verdict.level === "blocked"
-                        ? t("execution.pool_resolve_blocked", {
+                        ? t("execution-pools.pool_resolve_blocked", {
                             reason: resolveResult.verdict.reasons?.[0]?.text || resolveResult.reason,
                           })
-                        : t("execution.pool_resolve_hit", {
+                        : t("execution-pools.pool_resolve_hit", {
                             machine: resolveResult.machine || "API",
                             model: resolveResult.spec?.model || resolveResult.launcher || "-",
                           })}
@@ -790,10 +790,10 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                 </>
               ) : (
                 <div className="flex flex-col items-center gap-3 py-6 text-center text-meta text-ink-3">
-                  <span>{t("execution.pools_empty")}</span>
+                  <span>{t("execution-pools.pools_empty")}</span>
                   {allPools.length === 0 && onConnections && (
                     <Button size="sm" tone="quiet" onClick={onConnections}>
-                      {t("execution.pool_empty_connections")}
+                      {t("execution-pools.pool_empty_connections")}
                     </Button>
                   )}
                 </div>

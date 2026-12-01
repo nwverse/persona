@@ -4,14 +4,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { initI18n, t } from "../../i18n";
-import type { ExecutionPoolCatalogView } from "../../lib/execution-pools";
+import { addCatalogs, initI18n, t } from "../../i18n";
+import type { ExecutionPoolCatalogView } from "./api";
 import { MANAGER_HEADER, pinManager } from "../../lib/manager-choice";
 import { ExecutionPoolsCard } from "./ExecutionPoolsCard";
+import { executionPools } from "./module";
 
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
-vi.mock("../execution/hooks", () => ({
+vi.mock("../../views/execution/hooks", () => ({
   useExecutionCatalog: () => ({
     catalog: {
       runtimes: [{ runtime: "claude" }, { runtime: "codex" }],
@@ -43,6 +44,7 @@ const flush = async () => {
 
 beforeEach(async () => {
   await initI18n("en");
+  await addCatalogs(executionPools.locales!);
   toast.mockClear();
   calls = [];
   poolsStatus = 200;
@@ -130,7 +132,7 @@ describe("ExecutionPoolsCard", () => {
     expect(host.querySelector('[data-settings-group="execution-pool-defaults"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="execution-pools"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="execution-zones"]')).toBeNull();
-    expect(host.textContent).not.toContain(t("execution.zones_title"));
+    expect(host.textContent).not.toContain(t("execution-pools.zones_title"));
     expect(calls.some((c) => c.url.endsWith("/execution/topology"))).toBe(false);
   });
 
@@ -140,7 +142,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { root.render(<ExecutionPoolsCard onConnections={onConnections} />); });
     await flush();
 
-    const connectBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_empty_connections"));
+    const connectBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_empty_connections"));
     expect(connectBtn).toBeTruthy();
     await act(async () => { connectBtn!.click(); });
     expect(onConnections).toHaveBeenCalledTimes(1);
@@ -152,7 +154,7 @@ describe("ExecutionPoolsCard", () => {
     expect(host.textContent).toContain("Claude Local");
     expect(host.textContent).toContain("Core Tier");
 
-    const testBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_test_resolve")));
+    const testBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution-pools.pool_test_resolve")));
     expect(testBtn).toBeTruthy();
     await act(async () => { testBtn!.click(); });
     await flush();
@@ -203,7 +205,7 @@ describe("ExecutionPoolsCard", () => {
     });
     await flush();
 
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     expect(saveBtn).toBeTruthy();
     expect((saveBtn as HTMLButtonElement).disabled).toBe(false);
     await act(async () => { saveBtn!.click(); });
@@ -245,7 +247,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { root.render(<ExecutionPoolsCard />); });
     await flush();
 
-    const gatewayBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_mode_gateway"));
+    const gatewayBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_mode_gateway"));
     await act(async () => { gatewayBtn!.click(); });
     await flush();
     const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
@@ -255,7 +257,7 @@ describe("ExecutionPoolsCard", () => {
       nameInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await flush();
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     await act(async () => { saveBtn!.click(); });
     await flush();
 
@@ -297,7 +299,7 @@ describe("ExecutionPoolsCard", () => {
     });
     await flush();
 
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     await act(async () => { saveBtn!.click(); });
     await flush();
 
@@ -317,7 +319,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { root.render(<ExecutionPoolsCard />); });
     await flush();
 
-    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_add")));
+    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution-pools.pool_add")));
     await act(async () => { addBtn!.click(); });
     const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
     await act(async () => {
@@ -325,7 +327,7 @@ describe("ExecutionPoolsCard", () => {
       setter.call(nameInput, "代码池");
       nameInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     await act(async () => { saveBtn!.click(); });
     await flush();
 
@@ -339,7 +341,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { root.render(<ExecutionPoolsCard />); });
     await flush();
 
-    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_add")));
+    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution-pools.pool_add")));
     await act(async () => { addBtn!.click(); });
     const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
     await act(async () => {
@@ -347,7 +349,7 @@ describe("ExecutionPoolsCard", () => {
       setter.call(nameInput, reserved);
       nameInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     await act(async () => { saveBtn!.click(); });
     await flush();
 
@@ -359,7 +361,7 @@ describe("ExecutionPoolsCard", () => {
     await act(async () => { root.render(<ExecutionPoolsCard />); });
     await flush();
 
-    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution.pool_add")));
+    const addBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution-pools.pool_add")));
     await act(async () => { addBtn!.click(); });
     const idInput = host.querySelector('input[placeholder="pool"]') as HTMLInputElement;
     await act(async () => {
@@ -367,7 +369,7 @@ describe("ExecutionPoolsCard", () => {
       setter.call(idInput, "core");
       idInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     await act(async () => { saveBtn!.click(); });
     await flush();
 
@@ -383,7 +385,7 @@ describe("ExecutionPoolsCard", () => {
     await flush();
   };
   const save = async () => {
-    const button = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution.pool_save"));
+    const button = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save"));
     await act(async () => { button!.click(); });
     await flush();
   };
@@ -415,7 +417,7 @@ describe("ExecutionPoolsCard", () => {
     await save();
     expect(poolPuts()).toHaveLength(2);
     expect(poolPuts()[1].body).toMatchObject({ name: "Renamed here", max_concurrent_tasks: 1, revision: 7 });
-    expect(toast).toHaveBeenCalledWith(t("execution.pool_conflict_kept"));
+    expect(toast).toHaveBeenCalledWith(t("execution-pools.pool_conflict_kept"));
   });
 
   it("says so when the other device changed what was typed here, and keeps what was typed", async () => {
@@ -425,7 +427,7 @@ describe("ExecutionPoolsCard", () => {
     poolSaves = [409];
     view = { ...view, revision: 7, pools: view.pools.map((p, i) => (i === 0 ? { ...p, name: "Theirs" } : p)) };
     await save();
-    expect(toast).toHaveBeenCalledWith(t("execution.pool_conflict_clash"));
+    expect(toast).toHaveBeenCalledWith(t("execution-pools.pool_conflict_clash"));
     await save();
     expect(poolPuts()[1].body).toMatchObject({ name: "Mine", revision: 7 });
   });
@@ -437,7 +439,7 @@ describe("ExecutionPoolsCard", () => {
     poolSaves = [409];
     view = { ...view, revision: 7, pools: view.pools.slice(1) };
     await save();
-    expect(toast).toHaveBeenCalledWith(t("execution.pool_deleted_elsewhere"));
+    expect(toast).toHaveBeenCalledWith(t("execution-pools.pool_deleted_elsewhere"));
     expect((host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement).value).toBe("Still wanted");
     await save();
     expect(poolPuts()).toHaveLength(2);

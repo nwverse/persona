@@ -8,11 +8,11 @@ import {
   saveExecutionTopology,
   type ExecutionTopologyView,
   type TopologyZone,
-} from "../../lib/execution-pools";
+} from "./api";
 import { useStore } from "../../lib/store";
 import { Button, Loading, toast } from "../../ui/atoms";
-import { unusedId } from "./execution-pool-ids";
-import { Group, SettingsHint } from "./SettingsParts";
+import { unusedId } from "./ids";
+import { Group, SettingsHint } from "../../views/settings/SettingsParts";
 
 const inputCls =
   "h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
@@ -52,7 +52,7 @@ export function TopologyZonesCard() {
 
   const handleSaveError = (e: unknown) => {
     if (isRevisionConflict(e)) {
-      toast(t("execution.pool_conflict"));
+      toast(t("execution-pools.pool_conflict"));
       reload();
     } else {
       toast(errorText(e));
@@ -74,7 +74,7 @@ export function TopologyZonesCard() {
       );
       setTopo({ revision: saved.revision, zones: saved.zones ?? [], project_routes: saved.project_routes ?? [] });
       setZoneDraft(null);
-      toast(t("execution.pool_topology_saved"));
+      toast(t("execution-pools.pool_topology_saved"));
     } catch (e) {
       handleSaveError(e);
     } finally {
@@ -91,7 +91,7 @@ export function TopologyZonesCard() {
         topo.revision,
       );
       setTopo({ revision: saved.revision, zones: saved.zones ?? [], project_routes: saved.project_routes ?? [] });
-      toast(t("execution.pool_topology_saved"));
+      toast(t("execution-pools.pool_topology_saved"));
     } catch (e) {
       handleSaveError(e);
     } finally {
@@ -102,14 +102,14 @@ export function TopologyZonesCard() {
   if (missing) return null;
   if (error) {
     return (
-      <Group title={t("execution.zones_title")} footer={t("execution.zones_footer")} anchor="execution-zones">
+      <Group title={t("execution-pools.zones_title")} footer={t("execution-pools.zones_footer")} anchor="execution-zones">
         <SettingsHint>{error}</SettingsHint>
       </Group>
     );
   }
   if (!topo) {
     return (
-      <Group title={t("execution.zones_title")} footer={t("execution.zones_footer")} anchor="execution-zones">
+      <Group title={t("execution-pools.zones_title")} footer={t("execution-pools.zones_footer")} anchor="execution-zones">
         <div className="px-4 py-4">
           <Loading />
         </div>
@@ -121,12 +121,12 @@ export function TopologyZonesCard() {
 
   return (
     <Group
-      title={t("execution.zones_title")}
-      footer={t("execution.zones_footer")}
+      title={t("execution-pools.zones_title")}
+      footer={t("execution-pools.zones_footer")}
       anchor="execution-zones"
       right={(
         <Button size="sm" tone="quiet" onClick={() => setZoneDraft({ name: "", machines: [] })}>
-          + {t("execution.zones_add")}
+          + {t("execution-pools.zones_add")}
         </Button>
       )}
     >
@@ -140,12 +140,12 @@ export function TopologyZonesCard() {
               </span>
             </div>
             <Button size="sm" tone="quiet" disabled={busy} onClick={() => void handleDeleteZone(z.id)}>
-              {t("execution.pool_delete")}
+              {t("execution-pools.pool_delete")}
             </Button>
           </div>
         ))}
         {topo.zones.length === 0 && !zoneDraft && (
-          <div className="text-submeta text-ink-3">{t("execution.zones_empty")}</div>
+          <div className="text-submeta text-ink-3">{t("execution-pools.zones_empty")}</div>
         )}
         {zoneDraft && (
           <div className="flex flex-col gap-2 rounded-control bg-inset p-2.5">
@@ -153,7 +153,7 @@ export function TopologyZonesCard() {
               className={inputCls}
               value={zoneDraft.name}
               onChange={(e) => setZoneDraft({ ...zoneDraft, name: e.target.value })}
-              placeholder={t("execution.zones_name_placeholder")}
+              placeholder={t("execution-pools.zones_name_placeholder")}
             />
             {machines.length > 0 && (
               <div className="flex flex-wrap gap-2">
