@@ -20,7 +20,8 @@ final class FailedStart {
         /// It is unclear whether the conversation started (cut off on the way, `202 unknown`, no answer at all):
         /// Resend asks the hub about `op` before choosing an op id.
         var mayHaveStarted: Bool
-        /// Why, for the line over the composer; nil when the readiness card says it (`CodedFailure`).
+        /// Why, for the line over the composer; nil when the readiness card says it (`CodedFailure`), which only Persona's
+        /// page has: a space's message keeps the reason of a refusal too (#19500).
         var reason: String?
         var at: Date
         /// The manager whose Persona page it was sent from (`AppModel.assistantManagerID`), nil for the default's: that
@@ -39,6 +40,13 @@ final class FailedStart {
     /// Holds `m` in place of the one from its page.
     func fail(_ m: Message) { set(messages.filter { !$0.samePage(m) } + [m]) }
     func clear(where gone: (Message) -> Bool) { if messages.contains(where: gone) { set(messages.filter { !gone($0) }) } }
+
+    /// The failed first message of a space's page (Health's, a domain space's, #19500): its own, whichever manager was
+    /// shown. The page draws it over its composer, and only it, or a start under way, holds that composer; another page's
+    /// never does.
+    func own(space: String) -> Message? { Self.own(messages, space: space) }
+
+    nonisolated static func own(_ messages: [Message], space: String) -> Message? { messages.last { $0.space == space } }
 
     private func set(_ ms: [Message]) {
         messages = ms
