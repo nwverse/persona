@@ -238,5 +238,19 @@
   "time_hours": "{count} 時間",
   "time_days": "{count} 日",
   "time_left_under_minute": "残り 1 分未満",
-  "time_just_overdue": "期限を過ぎたところです"
+  "time_just_overdue": "期限を過ぎたところです",
+  "inbox_forward_summary_one_task": "受信箱のメッセージ {count} 件を「{title}」に自動転送しました",
+  "inbox_forward_summary_tasks": "受信箱のメッセージ {count} 件を {tasks} 件のタスクに自動転送しました",
+  "inbox_forward_single_to": "「{title}」に自動転送",
+  "inbox_forward_from": "{sender} より",
+  "inbox_forward_status_forwarded": "転送済み",
+  "inbox_forward_status_queued": "待機中",
+  "inbox_forward_status_resumed": "再開して転送",
+  "inbox_forward_status_fallback": "監督へ引き継ぎ",
+  "inbox_forward_status_failed": "転送失敗",
+  "inbox_forward_status_unknown": "処理済み",
+  "inbox_forward_summary_fallback_other": "{count} 件を監督へ引き継ぎ",
+  "inbox_forward_summary_failed_other": "{count} 件転送失敗",
+  "inbox_forward_open_message": "元のメッセージ",
+  "inbox_forward_open_link": "リンクを開く"
 }

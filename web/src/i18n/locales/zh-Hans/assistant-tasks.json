@@ -238,5 +238,19 @@
   "time_hours": "{count} 小时",
   "time_days": "{count} 天",
   "time_left_under_minute": "不到 1 分钟",
-  "time_just_overdue": "刚过截止"
+  "time_just_overdue": "刚过截止",
+  "inbox_forward_summary_one_task": "已自动转发 {count} 条收件箱消息给「{title}」",
+  "inbox_forward_summary_tasks": "已自动转发 {count} 条收件箱消息给 {tasks} 个任务",
+  "inbox_forward_single_to": "已自动转发给「{title}」",
+  "inbox_forward_from": "来自 {sender}",
+  "inbox_forward_status_forwarded": "已转发",
+  "inbox_forward_status_queued": "已排队",
+  "inbox_forward_status_resumed": "已恢复并转发",
+  "inbox_forward_status_fallback": "已转交督办",
+  "inbox_forward_status_failed": "转发失败",
+  "inbox_forward_status_unknown": "已处理",
+  "inbox_forward_summary_fallback_other": "{count} 条已转交督办",
+  "inbox_forward_summary_failed_other": "{count} 条转发失败",
+  "inbox_forward_open_message": "查看原消息",
+  "inbox_forward_open_link": "查看链接"
 }
