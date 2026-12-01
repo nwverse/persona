@@ -13,7 +13,6 @@ import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { integrationsV2LabsSource } from "../../lib/labs-integrations-v2";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { todosV2LabsSource } from "../../lib/labs-todos-v2";
-import { workGuideLabsSource } from "../../lib/labs-work-guide";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { TERMINAL_LABS_FIELD, terminalLabsSource } from "../../lib/labs-terminal";
 import { Dialog, Loading } from "../../ui/atoms";
@@ -28,7 +27,6 @@ export interface LabsModule {
 
 const terminal = terminalLabsSource();
 const assistantSources = {
-  work_guide: workGuideLabsSource,
   todos_v2: todosV2LabsSource,
   integrations_v2: integrationsV2LabsSource,
   timeline_highlights: timelineHighlightsLabsSource,
