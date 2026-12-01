@@ -126,3 +126,12 @@ Before adding a provider observer, check whether its notification already enters
 collector events, published connector feed, host Inbox rows, matched forwarding receipts and supervisor delivery.
 An exact external-wait object link can reuse the existing Inbox ledger; a notification is evidence to verify,
 not permission to resume a parked worker. Keep provider-specific filtering and identity mapping in its connector.
+
+A final `Status: blocked` is not the same as `report_to_supervisor(kind="blocked")`. Earlier progress metadata can
+mask a text-only stop, while cleanly stopped sessions intentionally skip generic silent-agent alarms. Recover an
+explicit stopped closeout into the existing durable wait/blocker paths; preserve its original deadline through
+restarts and retrospective start repair. For deployment waits, resolve a short head only from fresh task-bound
+repository facts, then use serving-build containment. A helper that has already stopped is not active work, but
+an unreachable, working or interactive helper is never assumed finished.
+
+Do not authorize a wait subscription from the closeout display projection: its waiting text is clipped. Use the bounded scheduling parser, retain negative conditions and competing commit references, and send an actionable reminder when the declaration exceeds its bound. A recovered wait belongs to the exact native stop, not a matching display summary.

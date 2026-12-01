@@ -685,7 +685,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || nativeLoopStart(items).NativeLoopID != "", items) {
+		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || nativeLoopStart(items).NativeLoopID != "", items, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}

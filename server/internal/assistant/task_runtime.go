@@ -558,6 +558,6 @@ func (t Todo) waitReportedInTurn(items []proto.Item) bool {
 	if reply.FullSize > 0 {
 		return false
 	}
-	c, _, ok := closeout.Parse(turnReplyText(reply.Text, reply.FullSize > 0))
+	c, _, ok := closeout.ParseForWait(turnReplyText(reply.Text, reply.FullSize > 0))
 	return ok && c.Waiting != "" && clip(oneLine(c.Waiting), 600) == t.WaitState.Reason
 }

@@ -1312,6 +1312,15 @@ This changes neither acceptance nor deployment, and needs no new feature switch.
 Missing or conflicting evidence, owner decisions, working/queued/errored Agents, interactions,
 independent reviews, multi-Agent ambiguity and existing scheduled wakes retain ordinary supervision.
 
+- A final blocked/not-done closeout can recover a wait hidden by an earlier runtime progress state. The primary
+  Agent must be uniquely identified and every current worker reachable and settled; active, missing, queued or
+  interactive helpers prevent task-wide parking. A stopped helper alone does not block the primary's wait.
+  A short deployment head expands only against fresh, unique task-bound Persona PR facts for the supported local
+  deployment. Batch names alone, stale/ambiguous heads, other repositories and remote scopes never supply proof.
+  The existing serving-build observer verifies the full resolved commit; it also handles a deployment already live.
+- A stopped blocked closeout that cannot be bound sends the scheduling reminder and retains a one-hour runtime
+  blocker recheck anchored to the original stop, including late recovery. Replaying the same stop does not extend
+  that deadline. Retrospective start repair preserves this blocker as well as typed waits; real new work clears it.
 - A stopped turn whose start hook was missed can already have reported a wait and entered automatic parking.
   Recovering that start is retrospective: preserve a wait recorded after this turn's prompt, rather than treating
   recovery as a real new Agent turn. Older transcripts without timestamps must reaffirm the same wait in the

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,8 +37,8 @@ var closeoutOwnPRWork = lazyre.New(`(?i)\b(?:my|our|own)\s+(?:(?:final|upstream)
 
 // The optional park line uses task_review's existing evidence contract, not another waiting schema.
 func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.Location) (Parked, bool) {
-	c, artifacts, ok := closeout.Parse(reply)
-	if !ok || closeoutDisproved(c) {
+	c, artifacts, ok := closeout.ParseForWait(reply)
+	if !ok || strings.HasSuffix(c.Waiting, "…") || closeoutDisproved(c) {
 		return Parked{}, false
 	}
 	if (c.Unblock == unblockUser || c.Unblock == unblockAgent) && !reportedTimedAction(c.Waiting, now, loc) {
@@ -199,6 +200,9 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		}
 	}
 	agents = currentTaskAgents(agents, supersededAgents(t, agents))
+	if current, changed := s.backfillStoppedWait(ctx, t, agents, now); changed {
+		return current, true
+	}
 	if len(agents) != 1 || agents[0].Status != proto.StatusDone || !timedRuntimeWait && agents[0].UpdatedAt.After(s.born) {
 		return t, false
 	}
@@ -350,12 +354,6 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 	switch w.WaitingOn {
 	case assistantwire.WaitDate:
 		e.Kind = parkDate
-		// This deadline was already accepted with the runtime report. Settlement or restart recovery may
-		// arrive late; new-park minimum lead time must not discard the saved wake or move its deadline.
-		if !w.Until.IsZero() && w.Until.Sub(now) < parkMin {
-			return Parked{Reason: clip(oneLine(w.Reason), 200), Until: w.Until,
-				WaitingOn: parkDate, Evidence: e}, true
-		}
 	case assistantwire.WaitExternal:
 		if waitsForSupervisor(t, w) {
 			return Parked{}, false
@@ -385,7 +383,13 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 	default:
 		return Parked{}, false // an owner decision or an unresolved reference goes through supervision
 	}
-	p, err := readPark(w.Reason, until, e.Kind, e, now)
+	// This deadline was already accepted or recovered from a stopped turn. Keep its original instant even
+	// when recovery is late; only new manual parks need a full minute of remaining lead time.
+	validationNow := now
+	if !w.Until.IsZero() && w.Until.Sub(now) < parkMin {
+		validationNow = w.Until.Add(-parkMin)
+	}
+	p, err := readPark(w.Reason, until, e.Kind, e, validationNow)
 	return p, err == nil
 }
 
@@ -449,7 +453,11 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	}
 	turn := c.MachineID + "/" + c.SessionID + "@" + c.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	latest, present := s.session(ctx, c.MachineID, c.SessionID)
-	if !present || !sameTurn(latest, c.UpdatedAt) || latest.Status != proto.StatusDone ||
+	recoveredStop := false
+	if b := t.currentRuntimeBlock(); b != nil && t.WaitState != nil {
+		recoveredStop = b.Agent.MachineID == c.MachineID && b.Agent.SessionID == c.SessionID && b.Since.Equal(c.UpdatedAt)
+	}
+	if !present || !sameTurn(latest, c.UpdatedAt) || (latest.Status != proto.StatusDone && !(recoveredStop && latest.Status == proto.StatusIdle)) ||
 		latest.State == proto.StateWorking || latest.State == proto.StateNeedsYou ||
 		latest.PendingInteractions > 0 || len(latest.Queued) != 0 || latest.TurnError != "" || latest.ReadOnlyReason != "" {
 		return false
@@ -554,4 +562,125 @@ func (s *Service) automaticParksTold(ctx context.Context, list []superviseSignal
 			s.logf("task %s: automatic parking summary receipt: %v", g.Todo, err)
 		}
 	}
+}
+
+// A final blocked closeout is not an ordinary progress report. Recover its durable wait even when an earlier
+// progress report initialized runtime working. A settled helper does not prevent the primary's deployment wait.
+func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []proto.Session, now time.Time) (Todo, bool) {
+	if !t.hasTaskRuntime() || len(agents) == 0 || t.Supervision.Waits != nil {
+		return t, false
+	}
+	var primary proto.Session
+	gone := supersededAgents(t, agents)
+	for _, a := range t.Agents {
+		if a.ReleasedAt != nil || a.DismissedAt != nil || gone[[2]string{a.MachineID, a.SessionID}] {
+			continue
+		}
+		var session proto.Session
+		for _, c := range agents {
+			if c.MachineID == a.MachineID && c.SessionID == a.SessionID {
+				session = c
+				break
+			}
+		}
+		if session.SessionID == "" || session.UpdatedAt.IsZero() || session.UpdatedAt.Before(a.LinkedAt) || !taskAgentSettledIn(t, agents, session) || session.State == proto.StateWorking || session.Starting || session.AwaitsReply || session.Loop != nil || len(session.Queued) != 0 || session.TurnError != "" || session.ReadOnlyReason != "" {
+			return t, false
+		}
+		if a.Via == "" {
+			if primary.SessionID != "" {
+				return t, false
+			}
+			primary = session
+		}
+	}
+	if primary.SessionID == "" || primary.UpdatedAt.After(now) {
+		return t, false
+	}
+	if work := t.Supervision.ownerSessionWork(primary.MachineID, primary.SessionID); work != nil &&
+		work.Instruction != nil && work.Instruction.NeedsReport {
+		return t, false // a verified new owner instruction needs the supervisor's disposition first
+	}
+	if t.WaitState != nil {
+		if runtimeDeploymentWait(t.WaitState) != nil && s.parkCloseout(ctx, t, primary, now) {
+			current, _ := s.todoNow(t.ID)
+			return current, true
+		}
+		return t, false
+	}
+	if (t.Phase != assistantwire.TaskPhaseWorking && t.Phase != assistantwire.TaskPhaseReviewing) || !primary.UpdatedAt.After(t.runtimeAt) {
+		return t, false
+	}
+	_, reply := s.triageRead(ctx, primary.MachineID, primary)
+	if reply == "" {
+		reply = primary.LastText
+	}
+	co, artifacts, ok := closeout.ParseForWait(reply)
+	if !ok || closeoutDisproved(co) || (co.Status != proto.CloseoutBlocked && co.Status != proto.CloseoutNotDone) || co.Waiting == "" {
+		return t, false
+	}
+	latest, exists := s.session(ctx, primary.MachineID, primary.SessionID)
+	if !exists || !sameTurn(latest, primary.UpdatedAt) || latest.State == proto.StateWorking || latest.PendingInteractions > 0 || len(latest.Queued) != 0 {
+		return t, false
+	}
+	declaration := co.Waiting
+	if len(reportedDeploymentHead.FindAllString(declaration, -1)) == 0 {
+		for _, artifact := range artifacts {
+			if artifact.Kind == "commit" {
+				if match := reportedDeploymentHead.FindStringSubmatch("commit " + artifact.Ref); len(match) == 2 && match[1] == artifact.Ref {
+					declaration += " commit " + artifact.Ref
+				}
+			} else if artifact.Kind == "pr" {
+				for _, raw := range closeoutSource.FindAllString(artifact.Ref, -1) {
+					if url := githubParkPRURL(strings.TrimRight(raw, ").,;")); strings.HasPrefix(url, "https://github.com/nwverse/persona/pull/") && slices.Contains(polledPRs(t), url) {
+						declaration += " " + strings.Join(reportedDeploymentHead.FindAllString(artifact.Ref, -1), " ")
+						break
+					}
+				}
+			}
+		}
+	}
+	var wait *assistantwire.TaskWaitState
+	phase := assistantwire.TaskPhaseWorking
+	if d := reportedTaskDeploymentWait(t, declaration, now); d != nil && co.Unblock != unblockUser && !strings.HasSuffix(co.Waiting, "…") {
+		reason := clip(oneLine(co.Waiting), 480) + " [local_hub nwverse/persona contains commit " + d.Commit + "]"
+		candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: d.Commit, Summary: clip(oneLine(co.Waiting), 200)}, Reason: reason, Until: primary.UpdatedAt.Add(reportedBlockRecheck)}
+		if runtimeDeploymentWait(candidate) != nil {
+			wait, phase = candidate, assistantwire.TaskPhaseWaiting
+		}
+	}
+	if wait == nil {
+		// Parse the completed turn's date against its own stop time, so a later recovery cannot move it.
+		if p, ok := closeoutPark(reply, nil, primary.UpdatedAt, s.location(ctx)); ok && p.WaitingOn == parkDate {
+			wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: p.Until.Format(time.RFC3339)},
+				Reason: clip(oneLine(co.Waiting), 600), Until: p.Until}
+			phase = assistantwire.TaskPhaseWaiting
+		}
+	}
+	if old := t.currentRuntimeBlock(); old != nil {
+		if wait == nil {
+			return t, false // the existing reported blocker already owns its reminder and deadline
+		}
+		if wait.WaitingOn == assistantwire.WaitExternal && !old.Due.IsZero() && old.Due.Before(wait.Until) {
+			wait.Until = old.Due
+		}
+	}
+	block, _ := newTaskRuntimeBlock(t, SessionRef{MachineID: primary.MachineID, SessionID: primary.SessionID}, wait, "", co.Waiting, primary.UpdatedAt)
+	block.Closeout = true
+	if err := s.recordTaskRuntimeReport(ctx, t, primary.MachineID, primary.SessionID, upReportBlocked, phase, wait, "", block, primary.UpdatedAt); err != nil {
+		return t, false
+	}
+	current, exists := s.todoNow(t.ID)
+	if !exists {
+		return t, false
+	}
+	s.logf("task %s: recovered stopped closeout wait (deployment=%t, due=%s)", t.ID, wait != nil, block.Due.UTC().Format(time.RFC3339))
+	if wait != nil {
+		s.parkCloseout(ctx, current, primary, now)
+		current, _ = s.todoNow(t.ID)
+	} else {
+		s.signal(superviseSignal{Todo: t.ID, Kind: sigReport, Report: upReportBlocked, Key: "closeout-wait@" + primary.UpdatedAt.UTC().Format(time.RFC3339Nano), Machine: primary.MachineID, Session: primary.SessionID,
+			Detail: prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: co.Waiting})})
+	}
+	return current, true
 }
