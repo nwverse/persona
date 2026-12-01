@@ -797,14 +797,74 @@ final class LiveConnection {
         heartbeat(t, gen)
     }
 
+    /// Opens a short-lived authenticated WebSocket to read the first `hello` frame and closes it right away.
+    /// Used during pairing with `hub` + `via` (#19592) to verify the center's `hub_id` before saving the pairing.
+    nonisolated static func fetchHello(_ config: ServerConfig, timeout: Duration = .seconds(15)) async throws -> HubHello {
+        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
+        var base = comps.percentEncodedPath
+        if base.hasSuffix("/") { base.removeLast() }
+        comps.percentEncodedPath = base + "/api/v1/ws"
+        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
+        comps.queryItems = Self.queryItems(EventCursor())
+        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
+        config.authorize(&req)
+        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
+        RequestClientMetadata.current.apply(to: &req)
+        req.timeoutInterval = 15
+        let task = URLSession.shared.webSocketTask(with: req)
+        task.delegate = HubRedirects.shared
+        task.maximumMessageSize = 64 << 20
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            timedOut.withLock { $0 = true }
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        defer {
+            timer.cancel()
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        return try await withTaskCancellationHandler {
+            task.resume()
+            while true {
+                let msg: URLSessionWebSocketTask.Message
+                do {
+                    msg = try await task.receive()
+                } catch {
+                    if Task.isCancelled { throw CancellationError() }
+                    if timedOut.withLock({ $0 }) { throw URLError(.timedOut) }
+                    if (task.response as? HTTPURLResponse)?.statusCode == 401 {
+                        throw APIError(status: 401, message: "invalid token", fields: ["code": "invalid_token"])
+                    }
+                    if CloudflareAccess.blocked(task.response) {
+                        throw CloudflareAccessError(tokenSent: config.access != nil)
+                    }
+                    throw error
+                }
+                let data: Data? = switch msg {
+                case .string(let s): s.data(using: .utf8)
+                case .data(let d): d
+                @unknown default: nil
+                }
+                if let data, case .hello(let hello)? = ServerEvent.decode(data) {
+                    return hello
+                }
+            }
+        } onCancel: {
+            timer.cancel()
+            task.cancel(with: .goingAway, reason: nil)
+        }
+    }
+
     /// The socket URL's query: session lists as deltas (an older hub ignores the question and sends whole lists), the
     /// extensions' install steps (`extension_operation`, #3307), the managers' roster changes (`managers`,
     /// docs/assistant/managers.md), Persona Link entries in the `desktops` event (`desktops_link`, `DesktopDevice`),
     /// Claude's live status (`session_live`), a to-do write's receipts (`todo_send_state`, also in `client_hello`: here
     /// the hub knows it from the upgrade on, so a write it takes before the hello's answer still says Processing), and
     /// where to resume the broadcasts from once a hello gave a stream.
-    static func queryItems(_ cursor: EventCursor, sessionList: Bool = false, extensionStream: Bool = false, sessionLive: Bool = false,
-                           todoReceipts: Bool = false) -> [URLQueryItem] {
+    nonisolated static func queryItems(_ cursor: EventCursor, sessionList: Bool = false, extensionStream: Bool = false, sessionLive: Bool = false,
+                                       todoReceipts: Bool = false) -> [URLQueryItem] {
         let approvalMirrors = helloFeatures(RequestClientMetadata.current).contains(approvalMirrorsFeature) ? "," + approvalMirrorsFeature : ""
         return [URLQueryItem(name: "features", value: (extensionStream ? "extension_ui_stream_v1," : "") + (sessionLive ? "session_live," : "") + (sessionList ? "sessions_list," + SessionListChanges.feature + "," : "") + (todoReceipts ? SendReceipt.todoFeature + "," : "") + "sessions_delta,extension_operations,managers,desktops_link," + HubNaming.feature + approvalMirrors)] + cursor.queryItems
     }

@@ -1197,6 +1197,9 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - Upward scroll position does not necessarily mean user action: composer height remeasurement briefly collapses it, growing the viewport and causing the browser to clamp `scrollTop` upward a few pixels; again, the event arrives late.
   Stop following only when the user is scrolling (upward wheel, touch, scroll keys, scrollbar drag, and within 700ms afterward) and position moves upward (`followsAfterScroll`).
 - When content below the list (composer, task dock, question card) grows, content stays unchanged but viewport shrinks. ResizeObserver must observe the viewport too, or the latest row is covered.
+- Detect prepends against the chat's last rendered front (#19778). A newest page or socket replay can add earlier
+  rows over a cached tail before the reader has asked for an older page. Once the reader scrolls up, keep the
+  reading row at its offset on any such prepend. `ChatView.cachedTurn.test.tsx` covers both arrivals.
 - Regression: `scripts/test/web_chat_scroll_e2e.py` (usage in `docs/web/web.md`, "Running it").
 
 ## Spreadsheet viewer (2026-11-04, #1310)
@@ -1782,3 +1785,7 @@ A DOM Range whose start or end is on a parent element can still select only one 
 each boundary and check that both belong to the same reply. When the words are streamed, retain the prompt's item ID
 until the reply has its own. A draft with missing source metadata can search paginated and folded replies for its quote
 and use the existing message outline when the passage cannot be matched in the displayed Markdown.
+
+## Keep active rolling text in flex flow inside `<button>`
+
+In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.

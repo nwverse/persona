@@ -254,7 +254,7 @@ final class TasksStore {
 
     /// A suggested rule was answered, or is no longer offered (#5802): the plans held here drop it. The hub sends no
     /// plan event for it and a feed read brings only what came since, so nothing else would take it off them.
-    func ruleSuggestionSettled(_ id: String) {
+    func ruleSuggestionSettled(_ id: TodoDecisionRuleSuggestionID) {
         for (key, plan) in plans where plan.suggestion?.id == id {
             plans[key] = plan.withoutSuggestion
         }

@@ -875,6 +875,7 @@ export struct SpacesSheet {
                 Button(tr('edit'), { type: ButtonType.Normal })
                   .buttonStyle(ButtonStyleMode.TEXTUAL)
                   .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
                   .fontSize(Tokens.typeSecondary)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Colors.link)

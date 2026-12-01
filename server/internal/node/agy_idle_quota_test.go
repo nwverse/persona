@@ -325,3 +325,41 @@ func TestAgyQuotaConcurrentExpiryOnlyOneProbe(t *testing.T) {
 		t.Fatalf("concurrent probes admitted=%d", got)
 	}
 }
+
+// A persisted successful compaction must remain latched after main's watermark and quota retries are combined.
+func TestAgyQuotaOldFailureDoesNotOverrideSuccessfulCompactionAfterRestart(t *testing.T) {
+	n, host, _ := runtimeCompactFixture(t)
+	base := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	sameAgyIdleThresholds(n)
+	setAgyIdleClock(n, base.Add(time.Hour))
+	row := proto.Session{SessionID: runtimeCompactTestID, Launcher: "agy", Cwd: filepath.Join(n.home, "project"), Status: proto.StatusDone, ContextTokens: 350000, UpdatedAt: base}
+	n.state.put(row.SessionID, sessionState{Launcher: "agy", Cwd: row.Cwd,
+		AgyIdleRetry:     &agyIdleRetryState{LastAttempt: base.Add(-time.Minute), Failures: 1},
+		AgyIdleCompacted: &agyIdleCompactedState{RowUpdatedAt: base},
+	})
+	pushAgyRow(t, n, host, row)
+	waitFor(t, "initial compaction watermark observation", func() bool {
+		n.agyIdleMu.Lock()
+		defer n.agyIdleMu.Unlock()
+		st := n.agyIdleSessions[row.SessionID]
+		return st != nil && st.lastTokens == int(row.ContextTokens) && st.lastRowTime.Equal(base)
+	})
+	n.agyIdleMu.Lock()
+	n.agyIdleSessions = nil
+	n.agyIdleMu.Unlock()
+	owner := n.runtimes.ownerOf(row.SessionID)
+	if _, ready := agyIdleReadyNow(n, owner, row, base.Add(time.Hour)); ready {
+		t.Fatal("old retry record bypassed persisted successful compaction after restart")
+	}
+	row.Status = proto.StatusWorking
+	row.UpdatedAt = base.Add(time.Hour)
+	limits := n.agyIdleLimits(n.agyIdleCompactionPolicy(), row.SessionID, false)
+	n.updateAgyIdleState(owner, row, false, limits, base.Add(time.Hour))
+	if st, _ := n.state.get(row.SessionID); st.AgyIdleCompacted != nil {
+		t.Fatal("real activity did not clear successful compaction watermark")
+	}
+	row.Status = proto.StatusDone
+	if _, ready := agyIdleReadyNow(n, owner, row, base.Add(time.Hour+10*time.Minute)); !ready {
+		t.Fatal("real activity could not compact again after the normal idle period")
+	}
+}

@@ -11407,6 +11407,30 @@
     {
       "name": "health_kit_sync_summary",
       "value": "{steps} 歩 · {calories} kcal"
+    },
+    {
+      "name": "chat_menu_group_workspace",
+      "value": "ワークスペース"
+    },
+    {
+      "name": "chat_menu_group_controls",
+      "value": "コントロール"
+    },
+    {
+      "name": "chat_menu_group_chat",
+      "value": "チャット"
+    },
+    {
+      "name": "directions_count_needs_you_one",
+      "value": "要対応 1"
+    },
+    {
+      "name": "push_intercepts_count_held",
+      "value": "{count} 件保留中"
+    },
+    {
+      "name": "starred_count_subtitle",
+      "value": "{count} 件のスター付き"
     }
   ]
 }

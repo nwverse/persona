@@ -1067,6 +1067,8 @@ struct PairView: View {
     /// A scanned pairing link waiting for the user's Connect (#9929): a code read off a screen asks first, as a link
     /// from outside the app does.
     @State private var confirming: PairConfirmation?
+    /// Last scanned/picked pairing link so `hub`, `alt`, and `via` survive confirmation or adding Access fields (#19592).
+    @State private var scannedLink: PairingLink?
     #if os(iOS)
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var readingPhoto = false
@@ -1149,7 +1151,7 @@ struct PairView: View {
                 if let error { Section { Text(error).foregroundStyle(Theme.danger).font(Theme.Font.caption) } }
             }
             .themedPage()
-            .pairConfirmation($confirming) { _ in Task { await connect() } }
+            .pairConfirmation($confirming) { confirmation in Task { await connect(link: confirmation.link) } }
             #if DEBUG
             // `-showPairAccess YES`: Cloudflare Access opened (screenshots), its fields from `-seedCloudflareAccess id:secret`;
             // `-showPairAccess <pairing link>` also pairs with it at once (the Access error, MOCK_CF_ACCESS).
@@ -1159,11 +1161,12 @@ struct PairView: View {
                 showAccess = true
                 let parts = (d.string(forKey: "seedCloudflareAccess") ?? "").split(separator: ":", maxSplits: 1).map(String.init)
                 if parts.count == 2 { accessID = parts[0]; accessSecret = parts[1] }
-                if let cfg = ServerConfig(pairURL: s) {
-                    url = cfg.url.absoluteString
-                    token = cfg.token
+                if let link = PairingLink(link: s) {
+                    scannedLink = link
+                    url = link.config.url.absoluteString
+                    token = link.config.token
                     passwordMode = false
-                    Task { await connect() }
+                    Task { await connect(link: link) }
                 }
             }
             #endif
@@ -1266,12 +1269,13 @@ extension AppModel {
 extension PairView {
     /// Camera and a picked photo use the same confirmation and connection path (#11057).
     private func accept(_ code: String) {
-        guard let cfg = ServerConfig(pairURL: code) else { return }
-        url = cfg.url.absoluteString
-        token = cfg.token
+        guard let link = PairingLink(link: code) else { return }
+        scannedLink = link
+        url = link.config.url.absoluteString
+        token = link.config.token
         passwordMode = false
         scanning = false
-        confirming = PairConfirmation(cfg, paired: model.registry.hubs.map(\.config))
+        confirming = PairConfirmation(link, paired: model.registry.hubs)
     }
 
     #if os(iOS)
@@ -1300,14 +1304,26 @@ extension PairView {
     }
     #endif
 
-    fileprivate func connect() async {
+    fileprivate func connect(link: PairingLink? = nil) async {
         if passwordMode { await passwordLogin(); return }
-        guard let u = URL(string: url.trimmingCharacters(in: .whitespaces)) else { return }
+        let trimmedURL = url.trimmingCharacters(in: .whitespaces)
+        let trimmedToken = token.trimmingCharacters(in: .whitespaces)
+        guard let u = URL(string: trimmedURL) else { return }
+        let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret))
+        let effective: PairingLink
+        if var given = link {
+            given.config = config
+            effective = given
+        } else if var scanned = scannedLink, scanned.config.url == u, scanned.config.token == trimmedToken {
+            scanned.config = config
+            effective = scanned
+        } else {
+            effective = PairingLink(config: config)
+        }
         connecting = true
         defer { connecting = false }
         do {
-            try await model.pair(ServerConfig(url: u, token: token.trimmingCharacters(in: .whitespaces),
-                                              access: HubAccess(clientID: accessID, clientSecret: accessSecret)), ssh: ssh)
+            try await model.pair(effective, ssh: ssh)
             Haptics.success()
             dismiss()
         } catch {
