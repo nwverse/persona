@@ -224,9 +224,9 @@ class CloseoutShotsTest {
         ask = TodoAsk("decide", "Needs your decision: release 2.4 to everyone now?", "Release now", askedAt,
             question = "Release 2.4 to everyone now, or wait for the crash fix?", whyOwner = "irreversible",
             background = "From your message on Nov 8 (\"get 2.4 out this week\"). The build passed its tests and is not deployed.",
-            options = listOf(AskOption("Release now", "Everyone gets 2.4 today; the crash fix follows in 2.4.1"),
-                AskOption("Wait for the crash fix", "2.4 goes out with the fix, about two days later"),
-                AskOption("Release to 10% first", "A staged rollout; widen it once the crash rate is known")),
+            options = listOf(TodoDecisionOption(label = "Release now", leadsTo = "Everyone gets 2.4 today; the crash fix follows in 2.4.1"),
+                TodoDecisionOption(label = "Wait for the crash fix", leadsTo = "2.4 goes out with the fix, about two days later"),
+                TodoDecisionOption(label = "Release to 10% first", leadsTo = "A staged rollout; widen it once the crash rate is known")),
             costOfWaiting = "The importer fix in 2.4 stays unreleased", default = "never",
             responses = listOf("decide_yourself", "not_what_i_asked", "explain_first")))
     private val orphan = Todo("task-billing", stopped.title, origin = "main", createdAt = askedAt, updatedAt = askedAt,

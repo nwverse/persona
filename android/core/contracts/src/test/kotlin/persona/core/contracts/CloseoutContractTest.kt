@@ -83,7 +83,7 @@ class CloseoutContractTest {
             "responses":["decide_yourself","not_what_i_asked","explain_first"],"response":"explain_first"}""").ask!!
         assertEquals("Release 2.4 to everyone now?", ask.question)
         assertEquals("irreversible", ask.whyOwner)
-        assertEquals(listOf(AskOption("Release now", "Everyone gets 2.4 today"), AskOption("Wait for the fix")), ask.options)
+        assertEquals(listOf(TodoDecisionOption(label = "Release now", leadsTo = "Everyone gets 2.4 today"), TodoDecisionOption(label = "Wait for the fix")), ask.options)
         assertEquals("From your message on Nov 8; tests pass, not deployed.", ask.background)
         assertEquals("The fix for the crash stays unreleased", ask.costOfWaiting)
         assertEquals("never", ask.default)
