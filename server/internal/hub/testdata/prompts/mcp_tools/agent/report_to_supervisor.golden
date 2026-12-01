@@ -183,7 +183,7 @@
             "artifacts": {
               "type": "array",
               "maxItems": 8,
-              "description": "Typed evidence; keeps text evidence compatible. PR head_oid and deploy build are the checked revision; omit current_build/stale (server observations only).",
+              "description": "Optional proof. PR head_oid/deploy build identify the checked version; live fields are server-only.",
               "items": {
                 "type": "object",
                 "required": [
