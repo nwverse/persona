@@ -30,8 +30,8 @@ struct TokenUsageTests {
         }
     }
 
-    /// A Chinese or Japanese string about tokens with 万 / 亿 / 億 in it counts them in the language's own units ("{n} 万
-    /// token"), where every client says K / M / B: pass the count through `TokenFormat.count` instead.
+    /// A Chinese or Japanese string about tokens with a ten-thousand or hundred-million unit in it counts them in the
+    /// language's own units, where every client says K / M / B: pass the count through `TokenFormat.count` instead.
     @Test func tokenStringsUseNoLocalUnits() throws {
         let data = try Data(contentsOf: Self.repo.appending(path: "apple/Shared/Localization/Localizable.xcstrings"))
         let strings = try #require((try JSONSerialization.jsonObject(with: data) as? [String: Any])?["strings"] as? [String: Any])

@@ -3,9 +3,10 @@ import Foundation
 /// Token counts, the same everywhere and in every language (#4973, #19301): K / M / B / T with three significant
 /// digits and no trailing zeros (1,250 → 1.25K, 2,960,000 → 2.96M, 178,000,000 → 178M, 1,250,000,000,000 → 1.25T);
 /// under 1,000 the number itself. Rounding that reaches 1,000 of a unit moves up a unit (999,500 → 1M, not 1000K).
-/// Never the language's own units (万 / 亿, 万 / 億): every token display on iPhone, iPad, the watch, the widgets and the
-/// Live Activity goes through `count` (docs/design/DESIGN_SYSTEM.md "Token counts"). spec/fixtures/token-count pins it,
-/// and the hub (`i18n.TokenCount`) and the web (web/src/lib/tokens.ts `formatTokens`) replay the same cases.
+/// Never the language's own ten-thousands or hundred-millions: every token display on iPhone, iPad, the watch, the
+/// widgets and the Live Activity goes through `count` (docs/design/DESIGN_SYSTEM.md "Token counts").
+/// spec/fixtures/token-count pins it, and the hub (`i18n.TokenCount`) and the web (web/src/lib/tokens.ts
+/// `formatTokens`) replay the same cases.
 public nonisolated enum TokenFormat {
     private static let units: [(Double, String)] = [(1e3, "K"), (1e6, "M"), (1e9, "B"), (1e12, "T")]
 

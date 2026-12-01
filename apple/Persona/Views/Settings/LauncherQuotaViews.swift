@@ -186,7 +186,7 @@ enum QuotaText {
     }
 
     /// A quota row's counts, tokens and the requests and credits beside them, in the token format (12K, 340M) in every
-    /// language, so a line never mixes 万 with K (docs/design/DESIGN_SYSTEM.md "Token counts").
+    /// language, so a line never mixes ten-thousands with K (docs/design/DESIGN_SYSTEM.md "Token counts").
     static func count(_ v: Double) -> String {
         guard v.isFinite, abs(v) < 9e18 else { return "—" }
         return TokenFormat.count(Int64(v.rounded()))

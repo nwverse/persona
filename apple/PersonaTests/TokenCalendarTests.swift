@@ -84,8 +84,8 @@ struct TokenCalendarTests {
 
     // MARK: Words
 
-    /// The calendar's numbers read K / M / B in the test host's Chinese too, never 万 / 亿 (docs/design/DESIGN_SYSTEM.md
-    /// "Token counts", #19301).
+    /// The calendar's numbers read K / M / B in the test host's Chinese too, never in ten-thousands or hundred-millions
+    /// (docs/design/DESIGN_SYSTEM.md "Token counts", #19301).
     @Test func tokenCountsReadKMBInChinese() {
         let kinds = TokenCalendarText.kinds(UsageTokens(input: 3_510_000, cacheWrite: 181_000_000, cacheRead: 5_640_000_000, output: 24_600_000))
         for want in ["3.51M", "24.6M", "181M", "5.64B"] {
