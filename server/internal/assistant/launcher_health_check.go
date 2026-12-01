@@ -506,7 +506,7 @@ type unhealthyLauncher struct {
 	record LauncherHealth
 }
 
-// unhealthyUnavailable lists the launchers withHealth left out as New Agent's unavailable ones (#14535): listed off,
+// unhealthyUnavailable lists the launchers withHealth left out as unavailable: listed off,
 // with why in lang, rather than missing, so the person can tell a failing launcher from one the computer does not have.
 // The reason is the failure's class on where, then the record's own line when it has one.
 func unhealthyUnavailable(lang i18n.Lang, where string, left []unhealthyLauncher) []unavailableLauncher {
@@ -516,8 +516,12 @@ func unhealthyUnavailable(lang i18n.Lang, where string, left []unhealthyLauncher
 		if line := textfmt.Clip(textfmt.OneLine(l.record.Error), unhealthyLineMax); line != "" {
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
-		out = append(out, unavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
-			Agent: cmp.Or(l.AgentType, l.Agent), Code: unavailableUnhealthy, Reason: reason})
+		v := unavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
+			Agent: cmp.Or(l.AgentType, l.Agent), Code: unavailableUnhealthy, Reason: reason}
+		if reset, limited := l.record.limitReset(); limited {
+			v.ResetsAt = &reset
+		}
+		out = append(out, v)
 	}
 	return out
 }

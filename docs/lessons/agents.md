@@ -2000,3 +2000,7 @@ worker. Its check budget must cover the pre-spawn shared-capacity admission wait
 timing out must remove that queued admission so it cannot start late. A caller joining someone else's startup bounds
 only its own wait and must not cancel the owner. Test both no late start after capacity is released and a later check
 passing once capacity is available.
+
+## Keep unavailable launchers visible without making them startable
+
+Assistant model selection distinguishes an installed launcher that is temporarily unavailable from one that is missing. Reuse the unavailable catalog and carry the known subscription reset as data; do not restore it to the pickable list or clear health to make it visible. Before changing a browser setting whose old default used an absent key, store an explicit value for that mode so selecting it does not silently select the new default.

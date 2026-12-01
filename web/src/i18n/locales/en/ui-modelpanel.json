@@ -1,4 +1,5 @@
 {
+  "quota_exhausted": "Quota exhausted",
   "search": "Search models…",
   "list": "Models",
   "no_match": "No matching models",

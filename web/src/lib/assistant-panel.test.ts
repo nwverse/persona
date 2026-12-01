@@ -448,3 +448,14 @@ describe("non-ID display names advertised in launcher.model (#18503)", () => {
     expect(assistantPickOf({ provider: "agy", model: "gemini-4-neon-xhigh" }, corrupted, null)).toEqual({ launcher: "agy", model: "gemini-4-neon-xhigh" });
   });
 });
+
+it("keeps an exhausted current launcher unavailable with its reset", () => {
+  const reset = "2026-12-03T06:58:15Z";
+  const unavailable = { name: "agy", display_name: "Antigravity", agent: "agy", code: "launcher_unhealthy", reason: "Subscription quota exhausted", resets_at: reset };
+  const result = assistantPanel({ provider: "agy", source: "pick" }, { launchers: [], unavailable: [unavailable] }, listOf);
+  const provider = result.providers.find((p) => p.id === "agy")!;
+  expect(result.providers.filter((p) => p.id === "agy")).toHaveLength(1);
+  expect(provider.unavailable).toBe(unavailable.reason);
+  expect(provider.unavailableUntil).toBe(reset);
+  expect(provider.models).toBeNull();
+});

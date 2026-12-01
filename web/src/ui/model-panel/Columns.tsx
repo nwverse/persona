@@ -5,7 +5,7 @@
 // under every such launcher. A narrow screen keeps the single launcher-first column (LauncherRow).
 import { t } from "../../i18n";
 import { shownEffort, speedLabel, type PanelProvider, type PanelRow, type PanelState } from "../../lib/model-panel";
-import { weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
+import { quotaReset, weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import type { SpeedOption } from "../../lib/session-speed";
 import { effortTitle } from "../../lib/session-actions";
 import { cx } from "../atoms";
@@ -55,12 +55,15 @@ export function LauncherColumn({ providers, state, quotas, side, saved, frozen, 
             aria-pressed={chosen}
             aria-description={why || undefined}
             title={why ? `${named}: ${why}` : p.idNote ? named : undefined}
-            disabled={frozen}
+            disabled={frozen || Boolean(p.unavailable && p.unavailableUntil)}
             onClick={() => onSide(p.id)}
             className={cx(ENTRY, chosen && "bg-hover-2 font-medium", why && !chosen && "text-ink-3")}
           >
             <ProviderMark engine={p.engine} label={p.engineLabel} size={16} />
-            <span className="min-w-0 flex-1 truncate">{label}</span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{label}</span>
+              {p.unavailableUntil && <span className="block text-submeta text-ink-3">{t("ui-modelpanel.quota_exhausted")} · {quotaReset(p.unavailableUntil)}</span>}
+            </span>
             {current && <span aria-label={t("ui-modelpanel.current_launcher")} title={t("ui-modelpanel.current_launcher")} className="size-1.5 shrink-0 rounded-full bg-accent" />}
             {quota && <span className={cx("shrink-0 text-submeta tabular-nums", quota.tone === "red" ? "text-red" : quota.tone === "orange" ? "text-orange" : "text-ink-3")}>{quota.remaining}%</span>}
             {why && <Icon name="info" size={12} className="shrink-0 text-ink-3" />}

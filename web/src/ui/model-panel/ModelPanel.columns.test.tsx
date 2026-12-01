@@ -22,6 +22,7 @@ vi.hoisted(() => {
 
 const { ModelPanel } = await import("./ModelPanel");
 const { panelStoreKey } = await import("./store");
+const { LauncherRow } = await import("./LauncherRow");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -310,4 +311,32 @@ describe("the model panel's columns", () => {
     expect(groups.find((g) => g.dataset.panelFamily === "gpt")?.querySelector("[data-panel-fold]")).toBeNull();
     expect(groups.find((g) => g.dataset.panelFamily === "other")?.querySelector("[data-panel-fold]")).toBeNull();
   });
+});
+
+it("keeps an exhausted launcher disabled with its reset visible", async () => {
+  const onPick = vi.fn(async () => true);
+  const reset = new Date(Date.now() + 48 * 3600_000).toISOString();
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[{ ...agy, models: null, unavailable: "Quota exhausted", unavailableUntil: reset }, codex]} state={{ ...state, current: { provider: "codex", model: "gpt-5.5" } }} scope="assistant" onPick={onPick} />));
+  await flush();
+  const blocked = side("agy");
+  expect(blocked.disabled).toBe(true);
+  expect(blocked.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(blocked.textContent).toContain("重置");
+  act(() => blocked.click());
+  blocked.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await flush();
+  expect(onPick).not.toHaveBeenCalled();
+  expect(side("codex").getAttribute("aria-pressed")).toBe("true");
+});
+
+it("shows the exhausted reset on a disabled narrow launcher row", () => {
+  const onToggle = vi.fn();
+  const reset = new Date(Date.now() + 48 * 3600_000).toISOString();
+  act(() => root.render(<LauncherRow provider={{ ...agy, models: null, unavailable: "Quota exhausted", unavailableUntil: reset }} state={state} expanded={false} frozen={false} onToggle={onToggle} />));
+  const blocked = host.querySelector<HTMLButtonElement>("[data-panel-launcher=agy]")!;
+  expect(blocked.disabled).toBe(true);
+  expect(blocked.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(blocked.textContent).toContain("重置");
+  act(() => blocked.click());
+  expect(onToggle).not.toHaveBeenCalled();
 });
