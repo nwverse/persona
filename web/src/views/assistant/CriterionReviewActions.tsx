@@ -9,7 +9,7 @@ import type { Todo } from "../../lib/todos";
 import { Button, Dialog, toast } from "../../ui/atoms";
 
 /** One revision-bound owner action, shared by task details and the compact conversation card. */
-export function CriterionReviewActions({ todo, entry }: { todo: Todo; entry: ChecklistEntry }) {
+export function CriterionReviewActions({ todo, entry, compact = false }: { todo: Todo; entry: ChecklistEntry; compact?: boolean }) {
   const [busy, setBusy] = useState(false);
   const admitted = useRef(false);
   const [target, setTarget] = useState<{ criterion: string; revision: string }>();
@@ -41,9 +41,9 @@ export function CriterionReviewActions({ todo, entry }: { todo: Todo; entry: Che
     } finally { admitted.current = false; setBusy(false); }
   }
   return <>
-    <div className="mt-2 flex flex-wrap gap-2" data-criterion-actions={entry.criterion}>
-      {review.actions.includes("pass") && <Button disabled={busy} busy={busy && !target} onClick={() => void submit("pass", { criterion: entry.criterion, revision: review.revision })}>{t("criterion-review.acceptance_pass_item")}</Button>}
-      {review.actions.includes("return") && <Button disabled={busy} onClick={() => { setChanged(false); setTarget({ criterion: entry.criterion, revision: review.revision }); }}>{t("criterion-review.acceptance_return_item")}</Button>}
+    <div className={compact ? "flex shrink-0 flex-wrap items-center gap-1" : "mt-2 flex flex-wrap gap-2"} data-criterion-actions={entry.criterion}>
+      {review.actions.includes("pass") && !(entry.mark === "met" && entry.by?.trim() === "user") && <Button size="sm" tone="quiet" className="touch-hit" aria-label={t("criterion-review.acceptance_pass_item")} disabled={busy} busy={busy && !target} onClick={() => void submit("pass", { criterion: entry.criterion, revision: review.revision })}>{t(compact ? "assistant-brief.accept" : "criterion-review.acceptance_pass_item")}</Button>}
+      {review.actions.includes("return") && <Button size="sm" tone="quiet" className="touch-hit" aria-label={t("criterion-review.acceptance_return_item")} disabled={busy} onClick={() => { setChanged(false); setTarget({ criterion: entry.criterion, revision: review.revision }); }}>{t(compact ? "criterion-review.acceptance_return_short" : "criterion-review.acceptance_return_item")}</Button>}
     </div>
     <Dialog open={!!target} onClose={() => { if (!busy) setTarget(undefined); }} title={t("criterion-review.acceptance_return_title")} footer={<>
       <Button disabled={busy} onClick={() => setTarget(undefined)}>{t("common.cancel")}</Button>

@@ -47,6 +47,16 @@ describe("single criterion review", () => {
   await act(async () => buttons.at(-1)!.click());
   expect(JSON.parse(mocks.send.mock.calls[0][1].body)).toEqual({ criterion: entry.criterion, revision: "revision-1", action: "return", reason: "Please fix this preview" });
  });
+ it("hides the owner's redundant pass but allows a fresh pass on expired evidence", async () => {
+  await act(async () => root.render(<CriterionReviewActions todo={todo} entry={{ ...entry, by: " user " }} compact />));
+  expect(host.querySelector('[aria-label="通过此条"]')).toBeNull();
+  expect(host.querySelector('[aria-label="打回此条"]')?.textContent).toBe("打回");
+  await act(async () => root.render(<CriterionReviewActions todo={todo} entry={{ ...entry, by: "user", mark: "stale" }} compact />));
+  const pass = host.querySelector<HTMLButtonElement>('[aria-label="通过此条"]')!;
+  expect(pass.textContent).toBe("通过");
+  await act(async () => pass.click());
+  expect(JSON.parse(mocks.send.mock.calls[0][1].body).action).toBe("pass");
+ });
  it("does not offer writes through an older hub even if its manager supplies affordances", async () => {
   mocks.supported = false;
   await act(async () => root.render(<CriterionReviewActions todo={todo} entry={entry} />));
