@@ -253,8 +253,13 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			again, nextHub := restartCardlessClaim(t, store)
 			flushCardlessClaim(again)
 			drainMainRelays(t, again)
-			if got := cardlessNotices(nextHub); got != 1 {
-				t.Fatalf("restored claim sent %d cardless messages, want 1; ledger=%+v, pending=%+v", got, todoNow(again, todo.ID).Supervision, storedSupervisePending(t, again))
+			// The in-process restart has two timings, each one message in all (#19331). A stop that cancels the stopped
+			// manager's direct send leaves the digest in the main conversation's relay queue; drainMainRelays sends it, as
+			// production's first session list after the restart does. A stop right after the live digest timer sent the
+			// claim (after the check above) leaves the message with the stopped manager's hub, and the restarted manager,
+			// knowing it went, sends nothing. So once is counted over both managers.
+			if got := cardlessNotices(f) + cardlessNotices(nextHub); got != 1 {
+				t.Fatalf("restored claim sent %d cardless messages over both managers, want 1; ledger=%+v, pending=%+v", got, todoNow(again, todo.ID).Supervision, storedSupervisePending(t, again))
 			}
 			if _, ok := storedSupervisePending(t, again)[todo.ID+"|"+sigCardlessWait]; ok {
 				t.Fatal("delivered claim stayed in the durable outbox")
@@ -265,7 +270,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			again.superviseWatch(context.Background(), time.Now().Add(48*time.Hour))
 			flushCardlessClaim(again)
 			drainMainRelays(t, again)
-			if got := cardlessNotices(nextHub); got != 1 {
+			if got := cardlessNotices(f) + cardlessNotices(nextHub); got != 1 {
 				t.Fatalf("a delivered round was repeated beyond the dedup window: %d", got)
 			}
 			stopCardlessManager(again)
@@ -658,7 +663,8 @@ func TestOwnerWaitCardlessClaimRecoversAfterMarkerFailure(t *testing.T) {
 	}
 	setSuperviseTimings(again, shortSuperviseTimings)
 	flushCardlessClaim(again)
-	if got := cardlessNotices(nextHub); got != 1 {
-		t.Fatalf("the recovered owner-wait claim delivered %d messages, want 1", got)
+	drainMainRelays(t, again)
+	if got := cardlessNotices(f) + cardlessNotices(nextHub); got != 1 { // once over both managers (#19331)
+		t.Fatalf("the recovered owner-wait claim delivered %d messages over both managers, want 1", got)
 	}
 }
