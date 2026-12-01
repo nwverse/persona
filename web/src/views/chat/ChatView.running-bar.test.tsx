@@ -21,7 +21,7 @@ vi.hoisted(() => {
 const captured = vi.hoisted(() => ({
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session,
 }));
-const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "" }));
+const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const store = await importOriginal<typeof import("../../lib/store")>();
@@ -57,6 +57,8 @@ beforeEach(async () => {
   transcript.items = [{ id: "u1#0", seq: 1, role: "user", kind: "text", text: "What should I do today?", ts: "2026-11-13T01:00:00Z" }];
   transcript.loading = false;
   transcript.streaming = "";
+  transcript.streamEnded = false;
+  transcript.streamEndedThrough = undefined;
   vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
   host = document.createElement("div");
   document.body.append(host);
@@ -574,6 +576,24 @@ describe("previous reply translation while another turn starts (#19309)", () => 
     expect(previous()?.textContent).toContain("Completed previous reply");
     await act(async () => toggle()!.click());
     expect(translated).toHaveBeenCalledTimes(1);
+    // The stream can beat the prompt's transcript echo. It belongs after the pending bubble,
+    // never inside the previous answer (including the end-marker / saved-item gap).
+    captured.session = { ...captured.session, status: "working", state: "working" } as Session;
+    transcript.streaming = "New words before the prompt echo";
+    await draw();
+    const pendingStream = host.querySelector('[data-answer="streaming"]');
+    expect(pendingStream?.textContent).toContain("New words before the prompt echo");
+    const pendingBubble = [...host.querySelectorAll("[data-user-bubble]")].at(-1)!;
+    expect(pendingBubble.compareDocumentPosition(pendingStream!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
+    transcript.streamEnded = true;
+    transcript.streamEndedThrough = 2;
+    captured.session = { ...captured.session, status: "idle", state: "idle" } as Session;
+    await draw();
+    expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
+    expect(host.querySelector('[data-answer="streaming"]')?.textContent).toContain("New words before the prompt echo");
+    transcript.streamEnded = false;
+    transcript.streamEndedThrough = undefined;
     // The next turn is echoed and streaming; the previous translation stays mounted.
     setOutbox(outboxKey("hub", "c1"), []);
     transcript.items = [...transcript.items, { id: "u2#0", seq: 3, role: "user", kind: "text", text: "Next question" }];
