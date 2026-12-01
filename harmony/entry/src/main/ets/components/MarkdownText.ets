@@ -41,6 +41,8 @@ interface CodeBlockMetrics {
   readonly lineCount: number;
 }
 
+const NOOP_SELECTION_ACTION: (text: string) => void = (_text: string): void => {};
+
 @ComponentV2
 export struct MarkdownText {
   @Require @Param text: string;
@@ -59,9 +61,9 @@ export struct MarkdownText {
   @Param forceTheme: 'auto' | 'light' | 'dark' = 'auto';
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
-  @Event onQuoteSelection: (text: string) => void = (_text: string) => {};
-  @Event onCreateTodoSelection: (text: string) => void = (_text: string) => {};
-  @Event onReadAloudSelection: (text: string) => void = (_text: string) => {};
+  @Event onQuoteSelection: (text: string) => void = NOOP_SELECTION_ACTION;
+  @Event onCreateTodoSelection: (text: string) => void = NOOP_SELECTION_ACTION;
+  @Event onReadAloudSelection: (text: string) => void = NOOP_SELECTION_ACTION;
   @Local entries: KeyedMarkdownBlock[] = [];
   private cache: IncrementalMarkdownCache = new IncrementalMarkdownCache();
   private selectionController: SelectionContainerController = new SelectionContainerController();
@@ -721,6 +723,22 @@ export struct MarkdownText {
       .border(index > 0 ? { width: { left: Tokens.divider }, color: this.effectiveDivider() } : { width: 0 })
   }
 
+  private hasQuoteSelection(): boolean {
+    return typeof this.onQuoteSelection === 'function' && this.onQuoteSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasCreateTodoSelection(): boolean {
+    return typeof this.onCreateTodoSelection === 'function' && this.onCreateTodoSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasReadAloudSelection(): boolean {
+    return typeof this.onReadAloudSelection === 'function' && this.onReadAloudSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasCustomSelectionActions(): boolean {
+    return this.hasQuoteSelection() || this.hasCreateTodoSelection() || this.hasReadAloudSelection();
+  }
+
   private usesSelectionContainer(): boolean {
     return this.nativeTextSelection && this.chatReply && this.forceTheme === 'auto';
   }
@@ -735,11 +753,17 @@ export struct MarkdownText {
   private selectionMenuOptions(): SelectionContainerEditMenuOptions {
     return {
       onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
-        const customItems: Array<TextMenuItem> = [
-          { content: tr('chat_lift_quote'), id: TextMenuItemId.of('persona.quote') },
-          { content: tr('create_todo'), id: TextMenuItemId.of('persona.todo') },
-          { content: tr('read_aloud'), id: TextMenuItemId.of('persona.read_aloud') }
-        ];
+        const customItems: Array<TextMenuItem> = [];
+        if (this.hasQuoteSelection()) {
+          customItems.push({ content: tr('chat_lift_quote'), id: TextMenuItemId.of('persona.quote') });
+        }
+        if (this.hasCreateTodoSelection()) {
+          customItems.push({ content: tr('create_todo'), id: TextMenuItemId.of('persona.todo') });
+        }
+        if (this.hasReadAloudSelection()) {
+          customItems.push({ content: tr('read_aloud'), id: TextMenuItemId.of('persona.read_aloud') });
+        }
+        if (customItems.length === 0) return menuItems;
         const next: Array<TextMenuItem> = menuItems.slice();
         for (let i = 0; i < customItems.length; i++) {
           const item = customItems[i];
@@ -751,17 +775,17 @@ export struct MarkdownText {
       },
       onMenuItemClick: (menuItem: TextMenuItem, value: string): boolean => {
         const selected = (value || '').trim();
-        if (menuItem.id.equals(TextMenuItemId.of('persona.quote'))) {
+        if (this.hasQuoteSelection() && menuItem.id.equals(TextMenuItemId.of('persona.quote'))) {
           if (selected) this.onQuoteSelection(selected);
           this.clearSelectionSafely();
           return true;
         }
-        if (menuItem.id.equals(TextMenuItemId.of('persona.todo'))) {
+        if (this.hasCreateTodoSelection() && menuItem.id.equals(TextMenuItemId.of('persona.todo'))) {
           if (selected) this.onCreateTodoSelection(selected);
           this.clearSelectionSafely();
           return true;
         }
-        if (menuItem.id.equals(TextMenuItemId.of('persona.read_aloud'))) {
+        if (this.hasReadAloudSelection() && menuItem.id.equals(TextMenuItemId.of('persona.read_aloud'))) {
           if (selected) this.onReadAloudSelection(selected);
           this.clearSelectionSafely();
           return true;
@@ -810,7 +834,7 @@ export struct MarkdownText {
       .onTextSelectionChange((selected: Array<string>) => {
         this.onSelectionChange(selected.some((part: string) => part.length > 0));
       })
-      .editMenuOptions(this.selectionMenuOptions())
+      .editMenuOptions(this.hasCustomSelectionActions() ? this.selectionMenuOptions() : undefined)
     } else {
       this.blocksColumn()
     }

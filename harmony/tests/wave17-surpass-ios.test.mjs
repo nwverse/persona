@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import {
   buildReadAloudBody,
@@ -108,10 +108,6 @@ test('NativeShortcuts parses Want parameters and routes all 4 quick shortcuts cl
 });
 
 test('shortcuts_config.json matches OpenHarmony modulecheck shortcuts.json schema and all 4 string resources exist', () => {
-  const schema = JSON.parse(readFileSync(
-    '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/modulecheck/shortcuts.json',
-    'utf8'
-  ));
   const config = JSON.parse(readFileSync(
     new URL('../entry/src/main/resources/base/profile/shortcuts_config.json', import.meta.url),
     'utf8'
@@ -121,6 +117,7 @@ test('shortcuts_config.json matches OpenHarmony modulecheck shortcuts.json schem
     'utf8'
   ));
   const stringNames = new Set(strings.string.map((s) => s.name));
+  const asciiPattern = /^[\x00-\x7F]*$/;
 
   assert.ok(Array.isArray(config.shortcuts));
   assert.deepEqual(
@@ -128,30 +125,39 @@ test('shortcuts_config.json matches OpenHarmony modulecheck shortcuts.json schem
     ['ask_persona', 'pending_approvals', 'quick_search', 'voice_recording']
   );
 
-  const allowedShortcutProps = new Set(schema.properties.shortcuts.items.propertyNames.enum);
-  const allowedWantProps = new Set(schema.properties.shortcuts.items.properties.wants.items.propertyNames.enum);
-  const labelPattern = new RegExp(schema.properties.shortcuts.items.properties.label.pattern);
-  const iconPattern = new RegExp(schema.properties.shortcuts.items.properties.icon.pattern);
-  const asciiPattern = /^[\x00-\x7F]*$/;
-
   for (const item of config.shortcuts) {
-    for (const key of Object.keys(item)) {
-      assert.equal(allowedShortcutProps.has(key), true, `unexpected shortcut property: ${key}`);
-    }
     assert.ok(typeof item.shortcutId === 'string' && item.shortcutId.length <= 63);
-    assert.match(item.label, labelPattern);
-    assert.match(item.icon, iconPattern);
+    assert.equal(typeof item.label, 'string');
+    assert.equal(typeof item.icon, 'string');
     assert.equal(stringNames.has(item.label.replace('$string:', '')), true, `missing string for ${item.label}`);
     assert.equal(typeof item.visible, 'boolean');
     assert.ok(Array.isArray(item.wants) && item.wants.length === 1);
     const want = item.wants[0];
-    for (const key of Object.keys(want)) {
-      assert.equal(allowedWantProps.has(key), true, `unexpected want property: ${key}`);
-    }
     for (const [k, v] of Object.entries(want.parameters)) {
       assert.equal(asciiPattern.test(k), true);
       assert.equal(typeof v, 'string');
       assert.equal(asciiPattern.test(v), true);
+    }
+  }
+
+  const schemaPath = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/modulecheck/shortcuts.json';
+  if (existsSync(schemaPath)) {
+    const schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+    const allowedShortcutProps = new Set(schema.properties.shortcuts.items.propertyNames.enum);
+    const allowedWantProps = new Set(schema.properties.shortcuts.items.properties.wants.items.propertyNames.enum);
+    const labelPattern = new RegExp(schema.properties.shortcuts.items.properties.label.pattern);
+    const iconPattern = new RegExp(schema.properties.shortcuts.items.properties.icon.pattern);
+
+    for (const item of config.shortcuts) {
+      for (const key of Object.keys(item)) {
+        assert.equal(allowedShortcutProps.has(key), true, `unexpected shortcut property: ${key}`);
+      }
+      assert.match(item.label, labelPattern);
+      assert.match(item.icon, iconPattern);
+      const want = item.wants[0];
+      for (const key of Object.keys(want)) {
+        assert.equal(allowedWantProps.has(key), true, `unexpected want property: ${key}`);
+      }
     }
   }
 
@@ -327,5 +333,132 @@ test('NativeHarmonyShare preserves providers across suspend() -> resume() and cl
     delete globalThis.__wave17HarmonyShareMock;
     if (prevCanIUse === undefined) delete globalThis.canIUse;
     else globalThis.canIUse = prevCanIUse;
+  }
+});
+
+test('MarkdownText only exposes custom selection-menu actions when their handlers are supplied', () => {
+  const source = readFileSync(new URL('../entry/src/main/ets/components/MarkdownText.ets', import.meta.url), 'utf8');
+  assert.match(source, /@Event onQuoteSelection: \(text: string\) => void = NOOP_SELECTION_ACTION;/);
+  assert.match(source, /@Event onCreateTodoSelection: \(text: string\) => void = NOOP_SELECTION_ACTION;/);
+  assert.match(source, /@Event onReadAloudSelection: \(text: string\) => void = NOOP_SELECTION_ACTION;/);
+  assert.match(source, /\.editMenuOptions\(this\.hasCustomSelectionActions\(\) \? this\.selectionMenuOptions\(\) : undefined\)/);
+
+  function extractMethod(name) {
+    const match = new RegExp(`  private ${name}\\(`).exec(source);
+    assert.ok(match, `missing method ${name} in MarkdownText.ets`);
+    const start = match.index;
+    const body = source.indexOf('{', start);
+    let depth = 1;
+    let quote = '';
+    let escape = false;
+    let i = body + 1;
+    for (; i < source.length && depth > 0; i++) {
+      const c = source[i];
+      if (quote) {
+        if (escape) escape = false;
+        else if (c === '\\') escape = true;
+        else if (c === quote) quote = '';
+      } else if (c === '"' || c === "'" || c === '`') {
+        quote = c;
+      } else if (c === '{') {
+        depth++;
+      } else if (c === '}') {
+        depth--;
+      }
+    }
+    return source.slice(start, i);
+  }
+
+  const noopDecl = source.match(/^const NOOP_SELECTION_ACTION[\s\S]*?;\s*$/m);
+  assert.ok(noopDecl, 'missing NOOP_SELECTION_ACTION sentinel in MarkdownText.ets');
+  const methods = [
+    'hasQuoteSelection',
+    'hasCreateTodoSelection',
+    'hasReadAloudSelection',
+    'hasCustomSelectionActions',
+    'usesSelectionContainer',
+    'clearSelectionSafely',
+    'selectionMenuOptions'
+  ];
+  const prelude = [
+    'const tr = (k) => k;',
+    'const TextMenuItemId = { of(id) { return { id, equals(other) { return other && other.id === id; } }; } };'
+  ].join('\n');
+  const compiled = stripTypeScriptTypes(
+    `${noopDecl[0]}\nclass Harness {\n${methods.map(extractMethod).join('\n')}\n}`
+  );
+  const { Harness, NOOP_SELECTION_ACTION } = new Function(
+    `${prelude}\n${compiled}\nreturn { Harness, NOOP_SELECTION_ACTION };`
+  )();
+
+  function makeHarness(overrides = {}) {
+    const cleared = [];
+    const selectionStates = [];
+    const h = new Harness();
+    Object.assign(h, {
+      nativeTextSelection: true,
+      chatReply: true,
+      forceTheme: 'auto',
+      onSelectionChange: (selected) => selectionStates.push(selected),
+      onQuoteSelection: NOOP_SELECTION_ACTION,
+      onCreateTodoSelection: NOOP_SELECTION_ACTION,
+      onReadAloudSelection: NOOP_SELECTION_ACTION,
+      selectionController: { clearTextSelection: () => cleared.push(true) },
+      ...overrides
+    });
+    return { h, cleared, selectionStates };
+  }
+
+  const baseItems = [{ content: 'Copy', id: { id: 'system.copy', equals(other) { return other?.id === 'system.copy'; } } }];
+
+  // Non-Conversation chatReply surfaces (KnowledgeWorkspacePage, StarredMessagesSheet, ConversationRecap, InteractionDecisionForm)
+  {
+    const { h, cleared } = makeHarness();
+    assert.equal(h.usesSelectionContainer(), true);
+    assert.equal(h.hasCustomSelectionActions(), false);
+    const opts = h.selectionMenuOptions();
+    const created = opts.onCreateMenu(baseItems);
+    assert.deepEqual(created.map((m) => m.id.id), ['system.copy']);
+    for (const id of ['persona.quote', 'persona.todo', 'persona.read_aloud']) {
+      assert.equal(opts.onMenuItemClick({ content: id, id: { id, equals(o) { return o?.id === id; } } }, 'sample'), false);
+    }
+    assert.equal(cleared.length, 0);
+  }
+
+  // Subset wired (e.g. only onCreateTodoSelection)
+  {
+    const todos = [];
+    const { h, cleared } = makeHarness({ onCreateTodoSelection: (text) => todos.push(text) });
+    assert.equal(h.hasCustomSelectionActions(), true);
+    const opts = h.selectionMenuOptions();
+    const created = opts.onCreateMenu(baseItems);
+    assert.deepEqual(created.map((m) => m.id.id), ['system.copy', 'persona.todo']);
+    assert.equal(opts.onMenuItemClick({ content: 'Quote', id: { id: 'persona.quote', equals(o) { return o?.id === 'persona.quote'; } } }, 'hello'), false);
+    assert.equal(opts.onMenuItemClick({ content: 'Todo', id: { id: 'persona.todo', equals(o) { return o?.id === 'persona.todo'; } } }, '  Ship Wave 17  '), true);
+    assert.deepEqual(todos, ['Ship Wave 17']);
+    assert.equal(cleared.length, 1);
+  }
+
+  // Full Conversation call sites (all 3 callbacks wired)
+  {
+    const calls = [];
+    const { h, cleared, selectionStates } = makeHarness({
+      onQuoteSelection: (text) => calls.push(['quote', text]),
+      onCreateTodoSelection: (text) => calls.push(['todo', text]),
+      onReadAloudSelection: (text) => calls.push(['read', text])
+    });
+    assert.equal(h.hasCustomSelectionActions(), true);
+    const opts = h.selectionMenuOptions();
+    const created = opts.onCreateMenu(baseItems);
+    assert.deepEqual(created.map((m) => m.id.id), ['system.copy', 'persona.quote', 'persona.todo', 'persona.read_aloud']);
+    // Re-running on already populated menu never duplicates custom items
+    assert.deepEqual(opts.onCreateMenu(created).map((m) => m.id.id), ['system.copy', 'persona.quote', 'persona.todo', 'persona.read_aloud']);
+
+    assert.equal(opts.onMenuItemClick(created[1], '  quoted line  '), true);
+    assert.equal(opts.onMenuItemClick(created[2], '  todo item '), true);
+    assert.equal(opts.onMenuItemClick(created[3], '  read this '), true);
+    assert.deepEqual(calls, [['quote', 'quoted line'], ['todo', 'todo item'], ['read', 'read this']]);
+    assert.equal(cleared.length, 3);
+    assert.deepEqual(selectionStates, [false, false, false]);
   }
 });
