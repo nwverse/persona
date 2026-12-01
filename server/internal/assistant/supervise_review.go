@@ -271,7 +271,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	checks := make([]ReviewCheck, 0, len(a.Checks))
-	for _, c := range a.Checks {
+	for i, c := range a.Checks {
+		var err error
+		c.Artifacts, err = cleanCriterionArtifacts(t, c.Artifacts)
+		if err != nil {
+			return "", err
+		}
+		a.Checks[i].Artifacts = c.Artifacts
 		c.Criterion, c.Evidence = clip(oneLine(c.Criterion), 200), clip(strings.TrimSpace(c.Evidence), 600)
 		if c.Criterion != "" {
 			checks = append(checks, c)

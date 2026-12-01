@@ -56,7 +56,8 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
         "properties": {
           "criterion": {"type": "string", "description": "done_when criterion (or goal if none)"},
           "met": {"type": "boolean"},
-          "evidence": {"type": "string", "description": "proof met (link, output) or gap"}
+          "evidence": {"type": "string", "description": "proof met (link, output) or gap"},
+          "artifacts": {"type":"array","maxItems":8,"description":"Typed evidence; keeps text evidence compatible. PR head_oid and deploy build are the checked revision; omit current_build/stale (server observations only).","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
         }
       },
       "description": "criteria with evidence/gap; omitted keep progress"

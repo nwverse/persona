@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -23,7 +24,7 @@ func (v *Supervision) applyChecks(checks []ReviewCheck, at time.Time, by string)
 			if check.Met {
 				state = "met"
 			}
-			v.Criteria[i] = db.TodoCriterion{Criterion: text, State: state, Evidence: check.Evidence, At: &at, By: by}
+			v.Criteria[i] = db.TodoCriterion{Criterion: text, State: state, Evidence: check.Evidence, Artifacts: slices.Clone(check.Artifacts), At: &at, By: by}
 			break
 		}
 	}
@@ -53,7 +54,7 @@ func completeReviewCriteriaError(doneWhen []string, checks []ReviewCheck) error 
 			return fmt.Errorf("accepted: current done_when %q has duplicate checks; supply exactly one met check with non-empty evidence for every criterion; nothing was written", doneWhen[at])
 		case !check.Met:
 			return fmt.Errorf("accepted: current done_when %q is not met; use rework for what is missing; nothing was written", doneWhen[at])
-		case strings.TrimSpace(check.Evidence) == "":
+		case strings.TrimSpace(check.Evidence) == "" && len(check.Artifacts) == 0:
 			return fmt.Errorf("accepted: current done_when %q needs non-empty evidence; nothing was written", doneWhen[at])
 		}
 		matched[at] = i + 1
@@ -77,7 +78,7 @@ func modelLedReviewCriteriaError(doneWhen []string, note string, checks []Review
 		return nil
 	}
 	for _, check := range checks {
-		if strings.TrimSpace(check.Evidence) != "" {
+		if strings.TrimSpace(check.Evidence) != "" || len(check.Artifacts) > 0 {
 			return nil
 		}
 	}
@@ -87,9 +88,10 @@ func modelLedReviewCriteriaError(doneWhen []string, note string, checks []Review
 // criterionReport uses the one-based position the agent saw in done_when. Text
 // matching remains the persisted identity, so later reordering cannot move evidence.
 type criterionReport struct {
-	Number   int    `json:"number"`
-	State    string `json:"state"`
-	Evidence string `json:"evidence"`
+	Artifacts []assistantwire.CriterionArtifact `json:"artifacts,omitempty"`
+	Number    int                               `json:"number"`
+	State     string                            `json:"state"`
+	Evidence  string                            `json:"evidence"`
 }
 
 func cleanCriterionReports(reports []criterionReport, doneWhen []string) ([]criterionReport, error) {
@@ -109,7 +111,7 @@ func cleanCriterionReports(reports []criterionReport, doneWhen []string) ([]crit
 			return nil, fmt.Errorf("criteria: state must be pending, met or not_met")
 		}
 		r.Evidence = clip(strings.TrimSpace(r.Evidence), 600)
-		if r.State != "pending" && r.Evidence == "" {
+		if r.State != "pending" && r.Evidence == "" && len(r.Artifacts) == 0 {
 			return nil, fmt.Errorf("criteria: number %d needs evidence", r.Number)
 		}
 		out = append(out, r)
@@ -120,6 +122,13 @@ func cleanCriterionReports(reports []criterionReport, doneWhen []string) ([]crit
 func (s *Service) recordCriterionReports(ctx context.Context, t Todo, machine, session string, reports []criterionReport, at time.Time) error {
 	if len(reports) == 0 {
 		return nil
+	}
+	for i := range reports {
+		var err error
+		reports[i].Artifacts, err = cleanCriterionArtifacts(t, reports[i].Artifacts)
+		if err != nil {
+			return err
+		}
 	}
 	moved := false // a reading changed: progress (supervise_progress.go)
 	_, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
@@ -132,10 +141,10 @@ func (s *Service) recordCriterionReports(ctx context.Context, t Todo, machine, s
 		v.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
 		for _, r := range reports {
 			text := v.DoneWhen[r.Number-1]
-			if old := v.Criteria[r.Number-1]; old.State != r.State || old.Evidence != r.Evidence {
+			if old := v.Criteria[r.Number-1]; old.State != r.State || old.Evidence != r.Evidence || !slices.Equal(old.Artifacts, r.Artifacts) {
 				moved = true
 			}
-			v.Criteria[r.Number-1] = db.TodoCriterion{Criterion: text, State: r.State, Evidence: r.Evidence,
+			v.Criteria[r.Number-1] = db.TodoCriterion{Criterion: text, State: r.State, Evidence: r.Evidence, Artifacts: slices.Clone(r.Artifacts),
 				At: &at, By: "agent:" + machine + "/" + session}
 		}
 		return true

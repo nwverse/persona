@@ -2436,3 +2436,9 @@ When a coding Agent cannot continue a to-do on its current provider or launcher 
   - `GET /api/v1/todos/{id}` includes an optional `handoff` field (the latest handoff record; omitted for extensions and ignored safely by legacy clients).
   - `GET /api/v1/todos/{id}/handoffs` returns all recorded handoff artifacts for the to-do, newest first.
   - `POST /api/v1/todos/{id}/handoff` lets the owner preview (`preview: true`), defer on missing sources (`defer_on_missing_sources: true`), or execute an auditable continuation onto an eligible target without requiring a response from the previous model.
+
+## Structured criterion evidence
+
+Task owners inspect evidence in the existing Web acceptance cards. Agent `report_to_supervisor.criteria` entries and supervisor `task_review.checks` accept optional `artifacts` alongside legacy `evidence` text. Each artifact has a `kind` (`pr`, `file`, `image`, `url`, `deploy`), optional `label`, and the corresponding `url`, absolute `path` with linked `machine_id`, PR `head_oid`, or deployment `build`. Up to eight artifacts belong to one criterion. The current criterion ledger and review history retain them through restart and reordering. A report still does not accept the task.
+
+A PR records the checked head supplied by the reporter, or the task's existing observed head when omitted; without either, registration asks for `head_oid`. A deployment always names the checked build. These recorded revisions are claims, not live observations. Callers cannot set `stale` or `current_build`: those are server projection fields. Registration fetches no caller-supplied URL. File previews only use computers linked to the task and open read-only. Unknown artifact kinds, unsafe URLs and unrelated computers fail validation before criterion writes. Old text-only reports remain valid.

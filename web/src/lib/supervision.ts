@@ -72,6 +72,7 @@ export function withoutParkInteraction(todo: Todo): Todo {
 }
 
 export interface ReviewCheck {
+  artifacts?: CriterionArtifact[];
   criterion: string;
   met: boolean;
   evidence?: string;
@@ -264,7 +265,7 @@ export function checklist(sup: Supervision | undefined): ChecklistEntry[] {
       criterion: c.criterion,
       mark: "artifacts" in c && c.artifacts?.some((a) => a.stale) ? "stale" : "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
       evidence: c.evidence || undefined,
-      artifacts: "artifacts" in c ? c.artifacts : undefined,
+      artifacts: c.artifacts,
       ...("state" in c ? { at: c.at, by: c.by } : {}),
     });
   }
