@@ -3407,7 +3407,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var delegate: Delegate?
     /// A standing rule the hub suggests on a question a supervisor passed up (#4929, #5802); the card comes again
     /// without it once it was answered. Absent on every other card and from a hub before it.
-    var suggestion: RuleSuggestion?
+    var suggestion: TodoDecisionRuleSuggestion?
     /// The manager that reported it (docs/protocol/protocol.md "Per-manager routing"). Once it is no longer pending
     /// the hub routes by the manager a request names, so Change Answer names this one.
     var manager: String?
@@ -3555,7 +3555,8 @@ nonisolated extension Interaction {
         mutedFlag = try c.decodeIfPresent(Bool.self, forKey: .mutedFlag)
         delegating = try c.decodeIfPresent(Bool.self, forKey: .delegating)
         delegate = try c.decodeIfPresent(Delegate.self, forKey: .delegate)
-        suggestion = try c.decodeIfPresent(RuleSuggestion.self, forKey: .suggestion)
+        // One in a shape this build does not know never takes the card with it (`TodoDecisionRuleSuggestion`).
+        suggestion = (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil
         manager = try c.decodeIfPresent(String.self, forKey: .manager)
         mirrorOf = try c.decodeIfPresent(String.self, forKey: .mirrorOf)
         elicitation = try c.decodeIfPresent(ElicitationRequest.self, forKey: .elicitation)

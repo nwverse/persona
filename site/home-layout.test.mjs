@@ -11,6 +11,21 @@ function selectors(html) {
   return [...stylesheet(html).matchAll(/([^{}]+)\{/g)].flatMap((match) => match[1].split(",").map((selector) => selector.trim()));
 }
 
+function atRule(css, prelude) {
+  const start = css.indexOf(prelude);
+  let depth = 0;
+  for (let i = start < 0 ? -1 : css.indexOf("{", start); i >= 0 && i < css.length; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}" && --depth === 0) return css.slice(start, i + 1);
+  }
+  return "";
+}
+
+function declarations(css, selector) {
+  return css.split("}").map((rule) => rule.split("{")).filter((parts) => parts.length > 1 && parts.at(-2).trim() === selector)
+    .map((parts) => parts.at(-1)).join(";");
+}
+
 for (const page of ["index.html", "en/index.html"]) {
   test(`${page}: demo message styles cannot match a platform download tile`, async () => {
     const html = await readFile(new URL(`./public/${page}`, import.meta.url), "utf8");
@@ -29,5 +44,32 @@ for (const page of ["index.html", "en/index.html"]) {
       ".path is a column without a gap, so two buttons placed straight under it touch; put them in a .path-actions row");
     const row = stylesheet(html).match(/\.path-actions\{([^}]*)\}/)?.[1] ?? "";
     assert.match(row, /(?:^|;)gap:[1-9]/, "the .path-actions row keeps its buttons apart");
+  });
+
+  test(`${page}: the FAQ heading follows its list only while they sit side by side`, async () => {
+    const html = await readFile(new URL(`./public/${page}`, import.meta.url), "utf8");
+    const faq = html.match(/<section\b[^>]*\bid="faq"[\s\S]*?<\/section>/)?.[0] ?? "";
+    assert.match(faq, /<div class="faq-head">\s*<h2\b/, "the FAQ's heading column still has the class checked here");
+    const css = stylesheet(html);
+    const oneColumn = atRule(css, "@media (max-width:860px)");
+    assert.match(declarations(oneColumn, ".two"), /grid-template-columns:minmax\(0,1fr\)/, "860px is still where .two becomes one column");
+    assert.match(declarations(css.replace(oneColumn, ""), ".faq-head"), /(?:^|;)position:sticky(?:;|$)/,
+      "beside a list that grows as answers open, the heading stays in view");
+    assert.match(declarations(oneColumn, ".faq-head"), /(?:^|;)position:static(?:;|$)/,
+      "in one column a sticky heading sits on top of the questions scrolling under it");
+  });
+
+  test(`${page}: an FAQ answer slides open, and snaps for readers who asked for less motion`, async () => {
+    const html = await readFile(new URL(`./public/${page}`, import.meta.url), "utf8");
+    const css = stylesheet(html);
+    const lessMotion = atRule(css, "@media (prefers-reduced-motion:reduce)");
+    assert.match(declarations(lessMotion, "*,*::before,*::after"), /transition:none/, "the reduced-motion rule is still the universal one checked here");
+    const always = css.replace(lessMotion, "");
+    assert.match(declarations(always, ".faq details::details-content"), /(?:^|;)transition:[^;]*\bblock-size\b/,
+      "an answer's height is animated, so the cards under it slide instead of jumping its whole height in one frame");
+    assert.match(declarations(always, ".faq details"), /(?:^|;)interpolate-size:allow-keywords(?:;|$)/,
+      "a height can only be animated to auto with interpolate-size");
+    assert.match(declarations(lessMotion, ".faq details::details-content"), /(?:^|;)transition:none(?:;|$)/,
+      "* does not match ::details-content, so the answers keep sliding under reduced motion without a rule of their own");
   });
 }
