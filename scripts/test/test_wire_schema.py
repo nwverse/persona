@@ -236,13 +236,19 @@ def weekly_reviews():
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
+def collab_values():
+    """(definition, sample) of every group collaboration and org/OKR wire value (#18605)."""
+    for where, c in domain_cases("collab"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
 def urgent_call_values():
     """(definition, sample) of every urgent-call bus wire value."""
     for where, c in domain_cases("urgent-call"):
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
-SAMPLES = {"agent-view.schema.json": agent_views, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+SAMPLES = {"agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections,
            "machine-handoff.schema.json": machine_handoffs, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
