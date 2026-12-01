@@ -345,6 +345,26 @@ test("a failed catalog cache read still tries the official upstream", async () =
   assert.equal(calls.length, 2);
 });
 
+test("a failed catalog cache write still serves the fresh upstream catalog", async () => {
+  edge();
+  globalThis.caches.default.put = async () => { throw new Error("cache write unavailable"); };
+  const calls = upstream(() => Response.json(index([entry("github", "GitHub")])));
+
+  const direct = await worker.fetch(new Request("https://site.example/extensions/catalog.json"), { ASSETS: assets }, {});
+  assert.equal(direct.status, 200);
+  assert.deepEqual((await direct.json()).extensions.map((e) => e.id), ["github"]);
+  assert.equal(calls.length, 1);
+
+  let waited;
+  const queued = await worker.fetch(
+    new Request("https://site.example/extensions/catalog.json"),
+    { ASSETS: assets },
+    { waitUntil(p) { waited = p; } },
+  );
+  assert.equal(queued.status, 200);
+  await waited;
+});
+
 test("catalog replacements and icons refresh after expiry without a site deployment", async () => {
   const store = edge();
   let current = index([

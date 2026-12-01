@@ -41,6 +41,7 @@ fun SettingsPage.toInitialPage(): String = when (this) {
     SettingsPage.KnowledgeSelection -> "knowledge-selection"
     SettingsPage.StandingAuthorizations -> "standing-authorizations"
     SettingsPage.DigitalAssistant -> "digital-assistant"
+    SettingsPage.SidebarPages -> "sidebar-pages"
 }
 
 /** The legacy ledger page opens at its new location; the root and unknown names have no destination. */

@@ -46,7 +46,7 @@ import persona.core.designsystem.hardwareShortcutTextInput
 import persona.core.designsystem.rememberHaptics
 
 /** The small set of hardware keys the chat composer handles; everything else belongs to the field or shell. */
-internal enum class ComposerKey { Enter, Escape, Other }
+internal enum class ComposerKey { Enter, Escape, Paste, Other }
 
 internal enum class ComposerKeyPress { Down, Up }
 
@@ -64,9 +64,11 @@ internal data class ComposerKeyInput(
     val expandedEditor: Boolean = false,
     val altPressed: Boolean = false,
     val returnKeySends: Boolean = false,
+    val canPasteImage: Boolean = false,
+    val clipboardHasImage: Boolean = false,
 )
 
-internal enum class ComposerKeyAction { PassThrough, Consume, Send, Collapse }
+internal enum class ComposerKeyAction { PassThrough, Consume, Send, Collapse, PasteImage }
 
 /**
  * Hardware-key policy for the composer across all window sizes.
@@ -75,6 +77,8 @@ internal enum class ComposerKeyAction { PassThrough, Consume, Send, Collapse }
  *   (without `Shift` or `Alt/Option`) also triggers a send attempt, while `Shift+Enter` and `Alt/Option+Enter` insert a newline.
  * - A send combination is consumed even when Send is disabled or empty, so it cannot turn into a blank newline; only its
  *   first key-down sends.
+ * - `Ctrl+V` and `Cmd/Meta+V` (without `Alt/Option`) on key-down paste the current clipboard picture when
+ *   [ComposerKeyInput.canPasteImage] and [ComposerKeyInput.clipboardHasImage] are true; non-image clips pass through to text paste.
  * - IME composition (#2203) always gets first refusal, including Escape cancelling the current composition.
  */
 internal fun composerKeyAction(input: ComposerKeyInput): ComposerKeyAction {
@@ -82,6 +86,13 @@ internal fun composerKeyAction(input: ComposerKeyInput): ComposerKeyAction {
     if (input.key == ComposerKey.Escape && input.expandedEditor) {
         return if (input.press == ComposerKeyPress.Down && input.repeatCount == 0) ComposerKeyAction.Collapse
         else ComposerKeyAction.Consume
+    }
+    if (input.key == ComposerKey.Paste) {
+        val chordPaste = (input.ctrlPressed || input.metaPressed) && !input.altPressed
+        if (input.press != ComposerKeyPress.Down || !chordPaste || !input.canPasteImage || !input.clipboardHasImage) {
+            return ComposerKeyAction.PassThrough
+        }
+        return if (input.repeatCount == 0) ComposerKeyAction.PasteImage else ComposerKeyAction.Consume
     }
     if (input.key != ComposerKey.Enter) return ComposerKeyAction.PassThrough
     val chordSend = input.ctrlPressed || input.metaPressed
@@ -145,6 +156,7 @@ internal fun KeyEvent.composerKey(): ComposerKey {
             nativeCode == android.view.KeyEvent.KEYCODE_ENTER ||
             nativeCode == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> ComposerKey.Enter
         key == Key.Escape || nativeCode == android.view.KeyEvent.KEYCODE_ESCAPE -> ComposerKey.Escape
+        key == Key.V || nativeCode == android.view.KeyEvent.KEYCODE_V -> ComposerKey.Paste
         else -> ComposerKey.Other
     }
 }
@@ -246,8 +258,11 @@ internal fun ComposerTextField(
     placeholderMaxLines: Int,
     adaptiveProbePage: String,
     focusRequester: FocusRequester,
+    canPasteImage: Boolean = false,
+    clipboardImages: ClipboardImages? = null,
     onLineCount: (Int) -> Unit,
     onSend: () -> Unit,
+    onPasteImages: () -> Unit = {},
 ) {
     val sendFlight = LocalChatSendFlight.current
     val hardware = LocalComposerHardware.current
@@ -297,7 +312,8 @@ internal fun ComposerTextField(
                     state.value = oldValue
                 }
                 ComposerKeyAction.PassThrough,
-                ComposerKeyAction.Collapse -> {
+                ComposerKeyAction.Collapse,
+                ComposerKeyAction.PasteImage -> {
                     state.beginEdit()
                     state.value = newValue
                 }
@@ -336,10 +352,13 @@ internal fun ComposerTextField(
                 val shift = tracker.effectiveShift(event)
                 val alt = tracker.effectiveAlt(event)
                 val composing = state.value.composition != null
+                val press = if (event.type == KeyEventType.KeyDown) ComposerKeyPress.Down else ComposerKeyPress.Up
+                val clipboardHasImage = key == ComposerKey.Paste && press == ComposerKeyPress.Down &&
+                    (ctrl || meta) && !alt && !composing && canPasteImage && clipboardImages?.hasImage == true
                 val action = composerKeyAction(
                     ComposerKeyInput(
                         key = key,
-                        press = if (event.type == KeyEventType.KeyDown) ComposerKeyPress.Down else ComposerKeyPress.Up,
+                        press = press,
                         repeatCount = event.nativeKeyEvent.repeatCount,
                         ctrlPressed = ctrl,
                         metaPressed = meta,
@@ -350,6 +369,8 @@ internal fun ComposerTextField(
                         blocked = blocked,
                         altPressed = alt,
                         returnKeySends = returnKeySends,
+                        canPasteImage = canPasteImage,
+                        clipboardHasImage = clipboardHasImage,
                     ),
                 )
                 if (key == ComposerKey.Enter && event.type == KeyEventType.KeyDown && !composing && !ctrl && !meta && (shift || alt)) {
@@ -358,6 +379,10 @@ internal fun ComposerTextField(
                 when (action) {
                     ComposerKeyAction.Send -> {
                         triggerSend()
+                        true
+                    }
+                    ComposerKeyAction.PasteImage -> {
+                        onPasteImages()
                         true
                     }
                     ComposerKeyAction.Consume -> true

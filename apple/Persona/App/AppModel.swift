@@ -496,6 +496,11 @@ final class AppModel {
     /// Unit tests: what the route's health probes answer (`HubRoute.healthCheck` otherwise), for the route picker, a
     /// tunnel group's direct check and its restore race (#11390).
     @ObservationIgnored var routeCheckForTests: HubRoute.Check?
+    /// Unit tests: overrides for `pair(_ link:)` (health inspect, REST client, hello verification, registry persistence, #19592).
+    @ObservationIgnored var pairingInspectForTests: HubRoute.Inspect?
+    @ObservationIgnored var pairingClientForTests: ((ServerConfig) -> APIClient)?
+    @ObservationIgnored var pairingHelloForTests: (@Sendable (ServerConfig) async throws -> HubHello)?
+    @ObservationIgnored var saveRegistryForTests: ((HubRegistry) -> Void)?
     /// Unit tests: what the address lines tell Developing Persona's tally, as if the switch were on (#11390).
     @ObservationIgnored var tallyForTests: ((DevProbe.Link) -> Void)?
     /// Unit tests: no machines, agents or cards, whatever `init` restored. A simulator paired by an earlier run keeps
@@ -1051,6 +1056,12 @@ final class AppModel {
 
     /// Saves the registry, unless it could not be read: writing then would replace the real one (or delete it, empty).
     func saveRegistry(_ r: HubRegistry) {
+        #if DEBUG
+        if let save = saveRegistryForTests {
+            save(r)
+            return
+        }
+        #endif
         HubStore.save(r, known: !registryUnreadable)
         syncExtensionSurfaces()
     }
@@ -1212,12 +1223,35 @@ final class AppModel {
         Task { await upgradeCredentials() }
     }
 
+    private func pairingClient(for config: ServerConfig) -> APIClient {
+        #if DEBUG
+        if let make = pairingClientForTests { return make(config) }
+        #endif
+        return APIClient(config: config)
+    }
+
     /// Adds a hub (scanned / pasted pairing link). Another group's hub, or a hub already paired again, joins what is
     /// there; any other hub starts a group of its own beside the others (docs/protocol/multi-hub.md「What the user sees」). The other
     /// groups keep everything.
     /// `ssh`: the SSH tunnel set up on the pairing page (docs/operations/network.md「Connecting to hub through SSH」): pairing goes through it
     /// when the address does not answer (or always, with Always Use SSH), and the hub keeps it.
     func pair(_ new: ServerConfig, ssh: SSHRoute? = nil, deviceID: String? = nil) async throws {
+        try await pairLegacy(new, ssh: ssh, deviceID: deviceID)
+    }
+
+    /// Pairs from a parsed `PairingLink`. Links without both `hub` and `via` stay on the legacy pairing path
+    /// unchanged; links carrying both probe `url`, `alt`, and `via` concurrently, accept only `hub_id == hub` or
+    /// `center.hub_id == hub`, exchange the temporary token through the winning address, and require the first
+    /// authenticated `hello` to confirm `hub_id == hub` before saving (#19592).
+    func pair(_ link: PairingLink, ssh: SSHRoute? = nil, deviceID: String? = nil) async throws {
+        guard link.usesViaPairing else {
+            try await pairLegacy(link.config, ssh: ssh, deviceID: deviceID)
+            return
+        }
+        try await pairVia(link, ssh: ssh, deviceID: deviceID)
+    }
+
+    private func pairLegacy(_ new: ServerConfig, ssh: SSHRoute? = nil, deviceID: String? = nil) async throws {
         try refusePairingWhileSigningOut()
         retryRegistry()
         // Unknown pairings would be written over (the keychain is not readable before the first unlock).
@@ -1232,7 +1266,7 @@ final class AppModel {
             let direct = ssh.always ? false : await HubRoute.healthProbe(.init(config: new))
             if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url) }
         }
-        let client = APIClient(config: new)
+        let client = pairingClient(for: new)
         let pairedMachines: [Machine]
         do {
             pairedMachines = try await client.machines()
@@ -1303,6 +1337,9 @@ final class AppModel {
         link.live.connect(registry.primary(group)?.config ?? new)
         pushWatchConfigs()
         PushRegistrar.shared.registerIfPossible()
+        #if DEBUG
+        if saveRegistryForTests != nil { return }
+        #endif
         Task {
             if let prev = replacedPrevious {
                 await Task.detached {
@@ -1311,6 +1348,245 @@ final class AppModel {
                 }.value
             }
             await upgradeCredentials()
+        }
+    }
+
+    private func pairVia(_ link: PairingLink, ssh: SSHRoute? = nil, deviceID: String? = nil) async throws {
+        guard let expectedHubID = link.hubID, !expectedHubID.isEmpty else {
+            try await pairLegacy(link.config, ssh: ssh, deviceID: deviceID)
+            return
+        }
+        try refusePairingWhileSigningOut()
+        retryRegistry()
+        guard !registryUnreadable else { throw APIError(status: 0, message: String(localized: "Can't read your saved pairings right now. Unlock your phone and try again.")) }
+        let tunnels = SSHTunnels.shared
+        let existingIndex = registry.hubs.firstIndex { h in
+            if let had = h.hubID, !had.isEmpty { return had == expectedHubID }
+            return h.config.url == link.config.url
+        }
+        let existingHub = existingIndex.map { registry.hubs[$0] }
+        let ssh = ssh ?? existingHub?.ssh
+        var primaryConfig = link.config
+        if primaryConfig.access == nil { primaryConfig.access = existingHub?.config.access }
+        var effectiveLink = link
+        effectiveLink.config = primaryConfig
+        let keepsExistingDevice = existingHub.map {
+            DeviceCredentialTrade.keepsDevice($0, pairing: primaryConfig, traded: tradedTokens)
+        } ?? false
+
+        let inspectOverride: HubRoute.Inspect?
+        let fetchHello: @Sendable (ServerConfig) async throws -> HubHello
+        let isolatedKeychain: Bool
+        #if DEBUG
+        inspectOverride = pairingInspectForTests
+        fetchHello = pairingHelloForTests ?? { try await LiveConnection.fetchHello($0) }
+        isolatedKeychain = saveRegistryForTests != nil
+        #else
+        inspectOverride = nil
+        fetchHello = { try await LiveConnection.fetchHello($0) }
+        isolatedKeychain = false
+        #endif
+        let inspectDirect: HubRoute.Inspect = inspectOverride ?? { await HubRoute.healthInspect($0, direct: true) }
+        let inspectTunneled: HubRoute.Inspect = inspectOverride ?? { await HubRoute.healthInspect($0, direct: false) }
+
+        let candidates = effectiveLink.pairingCandidates()
+        var winner: HubRoute.Candidate?
+        var winnerIdentity: HubRoute.HealthIdentity?
+        var tried: [HubRoute.Tried] = []
+        if let ssh, ssh.isUsable, ssh.always {
+            try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
+            let first = candidates[0]
+            let res = await inspectTunneled(first)
+            tried = [.init(candidate: first, outcome: res.outcome, at: Date())]
+            if res.outcome == .answers {
+                winner = first
+                winnerIdentity = res.identity
+            }
+        } else {
+            let probe = await HubRoute.probePairing(candidates, inspect: inspectDirect)
+            winner = probe.winner
+            winnerIdentity = probe.identity
+            tried = probe.tried
+            if winner == nil, let ssh, ssh.isUsable {
+                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
+                let first = candidates[0]
+                let res = await inspectTunneled(first)
+                tried.append(.init(candidate: first, outcome: res.outcome, at: Date()))
+                if res.outcome == .answers {
+                    winner = first
+                    winnerIdentity = res.identity
+                }
+            }
+        }
+        guard let winner else {
+            tunnels.close(SSHTunnels.pairingID)
+            let worst = HubOutcome.worst(tried.map(\.outcome))
+            throw PairProbeError(outcome: worst == .unknown ? .unreachable : worst)
+        }
+
+        let viaMember = winnerIdentity.map { $0.hubID != expectedHubID && $0.centerHubID == expectedHubID } ?? !winner.center
+
+        var activeToken: String
+        var resolvedDeviceID = deviceID
+        var tradedPairingHash: String?
+        var didTradeToken = false
+        if keepsExistingDevice, let existingHub {
+            activeToken = existingHub.config.token
+            resolvedDeviceID = existingHub.deviceID
+            tradedPairingHash = existingHub.tradedPairing
+        } else if deviceID != nil {
+            activeToken = primaryConfig.token
+        } else {
+            let priorFromRegistry = existingHub?.deviceID
+            let primaryURL = primaryConfig.url
+            let priorStored: String? = isolatedKeychain ? nil : await Task.detached {
+                PreviousDeviceCredentials.lookup(.device, hubID: expectedHubID, url: primaryURL)
+            }.value
+            let replaces = priorFromRegistry ?? priorStored
+            do {
+                let t = try await pairingClient(for: winner.config).createToken(
+                    name: UIDevice.current.name,
+                    kind: Self.credentialKind,
+                    replaces: replaces
+                )
+                guard t.role == "full", !t.id.isEmpty, !t.token.isEmpty else {
+                    tunnels.close(SSHTunnels.pairingID)
+                    throw URLError(.cannotParseResponse)
+                }
+                activeToken = t.token
+                resolvedDeviceID = t.id
+                tradedPairingHash = DeviceCredentialTrade.fingerprint(primaryConfig.token)
+                didTradeToken = true
+            } catch let apiError as APIError where apiError.status == 404 {
+                activeToken = primaryConfig.token
+            } catch {
+                tunnels.close(SSHTunnels.pairingID)
+                throw error
+            }
+        }
+
+        let activeConfig = ServerConfig(url: winner.config.url, token: activeToken, access: winner.config.access)
+        let hello: HubHello
+        do {
+            hello = try await fetchHello(activeConfig)
+        } catch {
+            tunnels.close(SSHTunnels.pairingID)
+            throw error
+        }
+        guard hello.hubID == expectedHubID else {
+            tunnels.close(SSHTunnels.pairingID)
+            throw PairProbeError(outcome: .notYourHub)
+        }
+
+        let pairedMachines: [Machine]
+        do {
+            pairedMachines = try await pairingClient(for: activeConfig).machines()
+        } catch {
+            tunnels.close(SSHTunnels.pairingID)
+            throw error
+        }
+        do {
+            try refusePairingWhileSigningOut()
+        } catch {
+            tunnels.close(SSHTunnels.pairingID)
+            throw error
+        }
+
+        if isDemo { leaveDemo() }
+        let savedURL = viaMember ? primaryConfig.url : winner.config.url
+        let savedAccess = CloudflareAccess.sameOrigin(savedURL, primaryConfig.url) ? primaryConfig.access : winner.config.access
+        let savedConfig = ServerConfig(url: savedURL, token: activeToken, access: savedAccess)
+        let trimmedHelloName = hello.hubName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedHubName = (trimmedHelloName?.isEmpty == false ? trimmedHelloName : nil)
+            ?? (!viaMember ? winnerIdentity?.hubName : nil)
+        let savedMesh: [MeshHub]? = if viaMember {
+            HubRoute.meshWithMember(
+                hello.mesh,
+                centerID: expectedHubID,
+                centerName: savedHubName,
+                memberID: winnerIdentity?.hubID,
+                memberName: winnerIdentity?.hubName,
+                memberURL: winner.config.url
+            )
+        } else {
+            hello.mesh
+        }
+        if didTradeToken {
+            tradedTokens[primaryConfig.token] = activeToken
+        }
+
+        var r = registry
+        let group: String
+        let same = r.hubs.firstIndex { h in
+            if let had = h.hubID, !had.isEmpty { return had == expectedHubID }
+            return h.config.url == savedURL || h.config.url == primaryConfig.url
+        }
+        var replacedPrevious: (device: String?, watch: String?, hubID: String?, url: URL)?
+        if let i = same, keepsExistingDevice {
+            if let ssh { r.hubs[i].ssh = ssh }
+            r.hubs[i].config.access = savedAccess
+            if let savedHubName { r.hubs[i].hubName = savedHubName }
+            if let savedMesh { r.hubs[i].mesh = savedMesh }
+            group = r.hubs[i].group
+            tunnels.adopt(SSHTunnels.pairingID, as: r.hubs[i].id)
+        } else if let i = same {
+            replacedPrevious = (didTradeToken ? nil : r.hubs[i].deviceID, r.hubs[i].watchDeviceID, r.hubs[i].hubID ?? expectedHubID, r.hubs[i].config.url)
+            r.hubs[i].config = savedConfig
+            r.hubs[i].hubID = expectedHubID
+            if let savedHubName { r.hubs[i].hubName = savedHubName }
+            r.hubs[i].deviceID = resolvedDeviceID
+            r.hubs[i].tradedPairing = tradedPairingHash
+            r.hubs[i].watch = nil
+            r.hubs[i].watchDeviceID = nil
+            if let savedMesh { r.hubs[i].mesh = savedMesh }
+            if let ssh { r.hubs[i].ssh = ssh }
+            group = r.hubs[i].group
+            tunnels.adopt(SSHTunnels.pairingID, as: r.hubs[i].id)
+        } else {
+            var hub = PairedHub(config: savedConfig, hubID: expectedHubID, hubName: savedHubName,
+                                deviceID: resolvedDeviceID, mesh: savedMesh)
+            hub.tradedPairing = tradedPairingHash
+            hub.ssh = ssh
+            tunnels.adopt(SSHTunnels.pairingID, as: hub.id)
+            hub.group = r.group(hubID: expectedHubID) ?? r.newGroupID()
+            r.hubs.append(hub)
+            group = hub.group
+        }
+
+        let fresh = self.link(group) == nil
+        registry = r
+        saveRegistry(r)
+        buildLinks()
+        if fresh {
+            replaceMachines(group, pairedMachines.map { var m = $0; m.group = group; return m })
+            pairingEngineMachine = EngineSelectionModel.pairingMachine(pairedMachines).flatMap { $0.engines.isEmpty ? nil : MachineRef(group: group, id: $0.id) }
+            checklistPending = !isDemo
+        }
+        if links.count == 1 { hubGroup = group }
+        guard let hubLink = self.link(group) else { return }
+        hubLink.live.disconnect()
+        #if os(iOS)
+        if group == hub?.group { refreshStarred(reset: true) }
+        #endif
+        hubLink.live.connect(registry.primary(group)?.config ?? savedConfig)
+        pushWatchConfigs()
+        PushRegistrar.shared.registerIfPossible()
+        let recordedDeviceID = didTradeToken ? resolvedDeviceID : nil
+        if !isolatedKeychain {
+            Task {
+                if let recordedDeviceID {
+                    await Task.detached {
+                        PreviousDeviceCredentials.record(recordedDeviceID, slot: .device, hubID: expectedHubID, url: savedURL)
+                    }.value
+                }
+                if let prev = replacedPrevious {
+                    await Task.detached {
+                        if let d = prev.device { PreviousDeviceCredentials.record(d, slot: .device, hubID: prev.hubID, url: prev.url) }
+                        if let w = prev.watch { PreviousDeviceCredentials.record(w, slot: .watch, hubID: prev.hubID, url: prev.url) }
+                    }.value
+                }
+                await upgradeCredentials()
+            }
         }
     }
 

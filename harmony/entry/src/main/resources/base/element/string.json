@@ -11407,6 +11407,30 @@
     {
       "name": "health_kit_sync_summary",
       "value": "{steps} steps · {calories} kcal"
+    },
+    {
+      "name": "chat_menu_group_workspace",
+      "value": "Workspace"
+    },
+    {
+      "name": "chat_menu_group_controls",
+      "value": "Controls"
+    },
+    {
+      "name": "chat_menu_group_chat",
+      "value": "Chat"
+    },
+    {
+      "name": "directions_count_needs_you_one",
+      "value": "1 needs you"
+    },
+    {
+      "name": "push_intercepts_count_held",
+      "value": "{count} held"
+    },
+    {
+      "name": "starred_count_subtitle",
+      "value": "{count} starred"
     }
   ]
 }

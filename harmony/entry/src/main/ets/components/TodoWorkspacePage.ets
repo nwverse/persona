@@ -765,13 +765,13 @@ export struct TodoWorkspacePage {
   }
   private leadMetadata(group: TodoWorkspaceGroup): string {
     const context = group.phone, lead = context.lead;
-    if (!lead) return context.activeAgents ? '· ' + tr('project_agent_count').replace('{count}', String(context.activeAgents)) : '';
+    if (!lead) return context.activeAgents ? (context.activeAgents === 1 ? tr('project_agent_count_one') : tr('project_agent_count').replace('{count}', String(context.activeAgents))) : '';
     const data = lead.data(), model = Wire.text(data, 'model').trim().replace(/\[[^\]]*\]$/, '');
     const bare = model.split('/').pop() || model;
     const effort = Wire.text(data, 'effort');
     const effortName = effort === 'xhigh' ? tr('phone_session_extra_high') :
       ['auto', 'low', 'medium', 'high', 'max'].includes(effort) ? tr(effort) : effort;
-    return '· ' + [this.workspace.machineName(lead.machine, group.lead.manager),
+    return [this.workspace.machineName(lead.machine, group.lead.manager),
       launchModelName(bare, composerModelName(bare)), effortName].filter((value: string) => !!value).join(' · ');
   }
   private rowLineColor(group: TodoWorkspaceGroup): ResourceColor {
@@ -1647,20 +1647,21 @@ export struct TodoWorkspacePage {
   }
   private stackFooter():boolean {
     if (this.workspace.selected.isDone()) return false;
-    const ui=this.getUIContext(), available=(Math.min(680,this.detailWidth)-44)/2;
+    const ui=this.getUIContext(), available=(Math.min(680,this.detailWidth)-42)/2;
     return [this.footerWords(true),this.footerWords(false)].some((text:string) =>
-      ui.px2vp(ui.getMeasureUtils().measureText({textContent:text,fontSize:Tokens.interfaceFontVp(17,nativeEnvironment.fontScale),fontWeight:600}))+52>available);
+      ui.px2vp(ui.getMeasureUtils().measureText({textContent:text,fontSize:Tokens.interfaceFontVp(Tokens.typeSecondary,nativeEnvironment.fontScale),fontWeight:600}))+38>available);
   }
 
   @Builder detailFooterAction(handoff:boolean) {
     Button({type:ButtonType.Capsule}) {
       Row({space:5}) {
         SymbolGlyph(handoff ? $r('sys.symbol.paperplane') : this.workspace.selected.isDone() ? $r('sys.symbol.arrow_counterclockwise') : Symbols.check)
-          .fontSize(Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)).fontColor([handoff && !this.workspace.hasActiveSubtasks(this.workspace.selected) ? Colors.onAction : Colors.ink])
-        Text(this.footerWords(handoff)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+          .fontSize(Tokens.interfaceFontVp(Tokens.typeSecondary,nativeEnvironment.fontScale)).fontColor([handoff && !this.workspace.hasActiveSubtasks(this.workspace.selected) ? Colors.onAction : Colors.ink])
+        Text(this.footerWords(handoff)).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
           .fontColor(handoff && !this.workspace.hasActiveSubtasks(this.workspace.selected) ? Colors.onAction : Colors.ink).maxLines(1)
+          .textOverflow({overflow:TextOverflow.Ellipsis})
       }.justifyContent(FlexAlign.Center).width('100%')
-    }.width('100%').height(this.detailFooterHeight()).padding({left:8,right:8}).backgroundColor(handoff && !this.workspace.hasActiveSubtasks(this.workspace.selected) ? Colors.action : Colors.surface)
+    }.width('100%').height(this.detailFooterHeight()).padding({left:10,right:10}).backgroundColor(handoff && !this.workspace.hasActiveSubtasks(this.workspace.selected) ? Colors.action : Colors.surface)
       .border({width:handoff && !this.workspace.hasActiveSubtasks(this.workspace.selected) ? 0 : PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:this.detailFooterHeight()/2})
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark)).enabled(this.workspace.detailEditable() && !this.workspace.saving)
       .onClick(() => { if (handoff) { Haptics.tap(); this.onCreateAgent(this.workspace.todoResource(this.workspace.selected)); } else this.changeCompletion(); })
@@ -1673,7 +1674,7 @@ export struct TodoWorkspacePage {
       this.detailFooterAction(false)
     }.width('100%').constraintSize({maxWidth:680}).padding({left:16,right:16,bottom:14+this.footerInset})
       .onAreaChange((_before: Area, _after: Area): void => this.measureFooter()).id('todo.detail.footer')
-    else Row({space:12}) {
+    else Row({space:10}) {
       if (!this.workspace.selected.isDone()) Row() { this.detailFooterAction(true) }.layoutWeight(1)
       Row() { this.detailFooterAction(false) }.layoutWeight(1)
     }.width('100%').constraintSize({maxWidth:680}).padding({left:16,right:16,bottom:14+this.footerInset})
@@ -1790,8 +1791,9 @@ export struct TodoWorkspacePage {
           .linearGradient({
             direction: GradientDirection.Bottom,
             colors: [
-              [Colors.canvasFogStart, 0],
-              [Colors.canvasFogEnd, 1]
+              [Colors.groupedTransparent, 0],
+              [Colors.grouped, 0.28],
+              [Colors.grouped, 1]
             ]
           })
           .hitTestBehavior(HitTestMode.None)
