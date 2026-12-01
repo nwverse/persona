@@ -272,6 +272,10 @@ data class SavedPromptsEvent(val manager: String? = null) : ServerEvent
 @Serializable
 data class StarredMessagesEvent(val manager: String? = null) : ServerEvent
 
+/** Content-free invalidation for one logical conversation's Conversation Topics board. */
+@Serializable
+data class ConversationTopicsEvent(val conversation: String, val version: Long = 0) : ServerEvent
+
 /**
  * An extension's install, upgrade or uninstall moved on (docs/protocol/protocol.md "Extension install, upgrade and uninstall progress"): only to a client
  * that says `extension_operations`, and not replayed after a reconnect (the page lists them again).
@@ -393,6 +397,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "assistant_feed" -> input.json.decodeFromJsonElement<AssistantFeedEvent>(obj)
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
             "assistant_starred" -> input.json.decodeFromJsonElement<StarredMessagesEvent>(obj)
+            "conversation_topics" -> input.json.decodeFromJsonElement<ConversationTopicsEvent>(obj).also {
+                require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
+            }
             "directions" -> DirectionsEvent
             "assistant_pages" -> AssistantPagesEvent
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
@@ -455,6 +462,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is AssistantFeedEvent -> "assistant_feed" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
+            is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)

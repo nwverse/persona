@@ -20,6 +20,7 @@
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "continuable": true,
         "supportWindowMode": [
           "fullscreen",
           "split",
@@ -93,6 +94,19 @@
         "type": "agentUI",
         "description": "$string:EntryAbility_desc",
         "exported": true
+      },
+      {
+        "name": "PersonaFormAbility",
+        "srcEntry": "./ets/formability/PersonaFormAbility.ets",
+        "type": "form",
+        "description": "$string:widget_card_description",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
       }
     ],
     "skillProfiles": [

@@ -4125,6 +4125,9 @@ struct ChatView: View {
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {
                     Text(shownTitle).font(Theme.Font.heading).lineLimit(1).truncationMode(.tail)
+                    if style == .assistant || session?.assistant == true {
+                        ConversationTopicsInlineBadge(key: key)
+                    }
                     if chevron {
                         ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
                     }
@@ -5823,6 +5826,22 @@ struct AttentionNote: View {
     }
 }
 
+/// The session is live in other engine hosts too (#2576, #17056): its own host owns it, and messages go there only. The
+/// web's `ConflictNote`, the hosts by name.
+struct AlsoOpenNote: View {
+    var hosts: [String]
+
+    static func text(_ hosts: [String]) -> String {
+        let names = hosts.map(MachineEngine.displayName).formatted(.list(type: .and))
+        return String(localized: "Also open in \(names): messages go here only", comment: "A session live in two engines: the others, and that messages go to this one")
+    }
+
+    var body: some View {
+        NoticeBanner(text: Self.text(hosts), tone: .caution, lineLimit: 2)
+            .accessibilityIdentifier("chat.alsoOpen")
+    }
+}
+
 /// What the post-resolution offer watches (#4348): the open chat and its pending-card ids together. An in-place chat
 /// switch changes the key and ids in one value, so that transition can be told apart from the same chat's last card
 /// disappearing without relying on the order of separate `onChange` modifiers in the same transaction.
@@ -6479,6 +6498,11 @@ struct Composer: View, Equatable {
                     model.sendNow(key, text: "继续") // i18n-ignore
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            // Live in another engine too (docs/integrations/engines.md "Host sets"): this one owns it, as the web says.
+            if let s = session, !s.assistant, let hosts = s.alsoOpenIn {
+                AlsoOpenNote(hosts: hosts)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if isMain {
                 // The main conversation: what it still needs, or a refused send (docs/assistant/onboarding.md 4.4, 5.2).

@@ -1,5 +1,6 @@
 import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@kit.InputKit';
+import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
 import { COMPOSER_GLOW_OUTSET, PhoneComposerGlow } from './PhoneComposerGlow';
 import { PhoneChatForward } from '../models/PhoneChatForward';
 import { PhoneChatPickBar, PhoneChatForwardTray, PhoneForwardSentCard } from './PhoneChatForward';
@@ -89,6 +90,7 @@ import { isVerifiedStarSource } from '../core/StarredMessages';
 import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
+import { mergeDroppedTextIntoDraft, RawDropRecord, sanitizeDropRecords } from '../core/DragDropPayload';
 
 class ConversationFrame extends FrameCallback {
   private action: () => void;
@@ -260,6 +262,7 @@ export struct Conversation {
   @Local look: DeviceLook = deviceLook;
   @Local attachments: ChatAttachments = new ChatAttachments();
   @Local sending: boolean = false;
+  @Local private dropHighlighted: boolean = false;
   @Local revisions: SessionRevision = new SessionRevision();
   @Local revisionResult: string = '';
   @Local revisionCacheError: string = '';
@@ -3094,6 +3097,80 @@ export struct Conversation {
       try { await owner.refresh(); } catch (_) {}
     }
   }
+  private extractDropRecords(data: unifiedDataChannel.UnifiedData | undefined): RawDropRecord[] {
+    if (!data) return [];
+    const extracted: RawDropRecord[] = [];
+    const records = data.getRecords();
+    for (const record of records) {
+      if (!record) continue;
+      const typeId = record.getType();
+      if (typeId === uniformTypeDescriptor.UniformDataType.PLAIN_TEXT || typeId === uniformTypeDescriptor.UniformDataType.TEXT) {
+        const plain = record as unifiedDataChannel.PlainText;
+        const textVal = typeof plain.textContent === 'string' && plain.textContent ? plain.textContent :
+          typeof record.getValue() === 'string' ? (record.getValue() as string) : '';
+        if (textVal) extracted.push({ kind: 'text', text: textVal });
+        continue;
+      }
+      if (typeId === uniformTypeDescriptor.UniformDataType.IMAGE || typeId === uniformTypeDescriptor.UniformDataType.FILE_URI) {
+        const fileRec = record as unifiedDataChannel.File;
+        const imgRec = record as unifiedDataChannel.Image;
+        const uriVal = (typeof imgRec.imageUri === 'string' && imgRec.imageUri) ? imgRec.imageUri :
+          (typeof fileRec.uri === 'string' && fileRec.uri) ? fileRec.uri :
+          typeof record.getValue() === 'string' ? (record.getValue() as string) : '';
+        if (uriVal) extracted.push({ kind: typeId === uniformTypeDescriptor.UniformDataType.IMAGE ? 'image' : 'file', uri: uriVal });
+        continue;
+      }
+      try {
+        const textEntry = record.getEntry(uniformTypeDescriptor.UniformDataType.PLAIN_TEXT);
+        if (typeof textEntry === 'string' && textEntry) {
+          extracted.push({ kind: 'text', text: textEntry });
+        }
+      } catch (_) {}
+      try {
+        const uriEntry = record.getEntry(uniformTypeDescriptor.UniformDataType.FILE_URI);
+        if (typeof uriEntry === 'string' && uriEntry) {
+          extracted.push({ kind: 'file', uri: uriEntry });
+        }
+      } catch (_) {}
+    }
+    return extracted;
+  }
+  private canAcceptDrop(): boolean {
+    return this.composerAvailable() && !this.sending && !this.model.draftLoading;
+  }
+  private handleComposerDrop(event: DragEvent): void {
+    this.dropHighlighted = false;
+    if (!this.canAcceptDrop()) {
+      event.setResult(DragResult.DRAG_FAILED);
+      return;
+    }
+    let rawRecords: RawDropRecord[] = [];
+    try {
+      rawRecords = this.extractDropRecords(event.getData());
+    } catch (_) {
+      rawRecords = [];
+    }
+    const payload = sanitizeDropRecords(rawRecords);
+    let handled = 0;
+    if (payload.texts.length > 0) {
+      this.model.updateDraft(mergeDroppedTextIntoDraft(this.model.draft, payload.texts.join('\n'), Tokens.maxMessage));
+      handled++;
+    }
+    if (payload.uris.length > 0 && !this.model.demo) {
+      this.attachments.addDroppedUris(payload.uris).catch(() => {});
+      handled++;
+    }
+    if (handled === 0) {
+      event.setResult(DragResult.DRAG_FAILED);
+      if (payload.rejectedCount > 0 || (this.model.demo && payload.uris.length > 0)) {
+        toastCenter.error(tr('composer_drop_rejected'));
+      }
+      return;
+    }
+    Haptics.tap();
+    toastCenter.success(tr('composer_drop_added'));
+    event.setResult(DragResult.DRAG_SUCCESSFUL);
+  }
   @Computed get quoteRemoveSize(): number { return Math.min(68,44*this.environment.fontScale); }
   @Builder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
@@ -3251,10 +3328,19 @@ export struct Conversation {
             .padding({ right: this.expandedComposer() ? Tokens.fine : 0 })
         }
       }.width('100%').onAreaChange((_old: Area, area: Area) => { const width = Number(area.width); if (Number.isFinite(width) && width > 0) this.composerWidth = width; })
-    }.padding(this.composerPadding()).backgroundColor(this.composerSurface())
+    }.padding(this.composerPadding()).backgroundColor(this.dropHighlighted ? Colors.selection : this.composerSurface())
       .backgroundBlurStyle(Colors.styleID === 'glass' && !this.legacyInterface && this.model.style !== 'beautiful' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
-      .border({width:this.restingComposer() ? String(this.restingStrokePx()) + 'px' : this.composerStroke,
-        color:this.composerRim(),radius:25}).borderRadius(25).width('100%').id('chat.composer')
+      .border({width:this.dropHighlighted ? 1.5 : this.restingComposer() ? String(this.restingStrokePx()) + 'px' : this.composerStroke,
+        color:this.dropHighlighted ? Colors.link : this.composerRim(),radius:25}).borderRadius(25).width('100%').id('chat.composer')
+      .allowDrop([
+        uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
+        uniformTypeDescriptor.UniformDataType.TEXT,
+        uniformTypeDescriptor.UniformDataType.IMAGE,
+        uniformTypeDescriptor.UniformDataType.FILE_URI
+      ])
+      .onDragEnter(() => { if (this.canAcceptDrop()) this.dropHighlighted = true; })
+      .onDragLeave(() => { this.dropHighlighted = false; })
+      .onDrop((event: DragEvent) => { this.handleComposerDrop(event); })
       .animation(Motion.layout(this.environment.reduceMotion))
       .shadow(this.model.style==='beautiful'
         ? {radius:8,color:Colors.floatingShadow,offsetY:5}
