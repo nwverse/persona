@@ -2642,6 +2642,11 @@ clients' fallbacks are in [counts.md](counts.md); the hub's part is its "The hub
 
 For a terminal Codex question (#18265), the client sends the `Prefer: respond-async` header to receive HTTP 202 with
 `{"ok":true,"status":"queued"}`. Older clients receive HTTP 409 with code `answer_queued` and keep the question visible.
+Terminal nodes optionally advertise `can_answer_working` on question interactions (#19397). Only then does the
+manager add `allow_native_question: true` to `codex.answer`. This permits verified native queued-question delivery
+while working; `wait_until_idle` alone retains its original idle-only meaning. Missing capability or request flag
+retains the previous queue behavior, including older manager/node combinations. Uncertain submissions never retry.
+
 The pending snapshot and card updates carry `answer_delivery` while an answer is queued, needs an action in the terminal,
 or is unconfirmed. The confirmed answer closes the card. If the Agent or question ended before delivery, the resolution
 event carries `answer_delivery: "codex_answer_gone"`.

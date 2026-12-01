@@ -100,6 +100,8 @@ const (
 type Interaction struct {
 	// CanQueueAnswer is advertised by a node that can defer a terminal question without typing.
 	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
+	// CanAnswerWorking advertises verified native queued-question delivery.
+	CanAnswerWorking bool `json:"can_answer_working,omitempty"`
 	// AnswerDelivery is set by the manager while an accepted answer is queued or its delivery is unconfirmed.
 	AnswerDelivery string `json:"answer_delivery,omitempty"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.

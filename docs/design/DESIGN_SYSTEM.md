@@ -2651,8 +2651,10 @@ selected or typed answer is resolved only after delivery and its outcome are con
 returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
 or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
 
-A terminal Codex question shows **The answer is queued** in the existing pending-card status line while the Agent
-is busy. Its choices are disabled while delivery is pending. A confirmed answer closes the card, and an unconfirmed
+A terminal Codex question remains answerable during a running turn. When its native queued-question pane can be
+identified safely, the answer is delivered there without stopping the turn (#19397). Otherwise it shows **The answer
+is queued** in the existing pending-card status line until idle delivery is safe. Choices are disabled only after an
+answer has been accepted and delivery is pending. A confirmed answer closes the card, and an unconfirmed
 answer keeps the question visible for checking in the terminal. If the question or Agent goes away before delivery,
 the app explains why the answer could not be delivered.
 

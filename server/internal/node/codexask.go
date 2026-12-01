@@ -278,6 +278,7 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			waiting = waiting || !ask.Async
 			ix := askCard(id, a, title, ask)
 			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
+			ix.CanAnswerWorking = ix.CanQueueAnswer && !a.joined
 			out = append(out, codexCard{ix: ix, pane: a.pane, ask: &ask})
 		}
 		if waiting || a.joined || a.status != proto.StatusBlocked {
@@ -765,6 +766,10 @@ func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt 
 }
 
 func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle bool) error {
+	return n.codexAnswerAtDelivery(ctx, session, id, createdAt, r, waitUntilIdle, false)
+}
+
+func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle, allowNative bool) error {
 	if strings.HasPrefix(id, outsideAskPrefix) {
 		if !createdAt.IsZero() {
 			found := false
@@ -843,7 +848,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 		}
 		err = n.codexReplyDesktop(ctx, session, card, r)
 	case card.ix.CanQueueAnswer && waitUntilIdle:
-		err = n.deliverCodexQuestion(ctx, session, card, r)
+		err = n.deliverCodexQuestion(ctx, session, card, r, allowNative)
 	case card.ask.Async && n.codexJoined(session):
 		err = n.codexReplyRemote(ctx, session, card, r)
 	case card.ask.Async:

@@ -371,3 +371,28 @@ func TestCodexDialogHeadRateLimitPicker(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexNativeQueuedQuestion(t *testing.T) {
+	for _, name := range []string{"codex-0.163.0-async-collapsed-120.txt", "codex-0.163.0-async-expanded-120.txt"} {
+		data, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := ReadCodex(string(data))
+		if strings.Contains(name, "collapsed") {
+			if !s.AsyncReady || s.View != CodexComposer {
+				t.Fatalf("entry: %+v", s)
+			}
+			if ReadCodex(strings.ReplaceAll(string(data), "⇧← to answer", "unknown shortcut")).AsyncReady {
+				t.Fatal("unknown entry accepted")
+			}
+		} else {
+			if s.Question == nil || s.Question.Question != "Which color should the banner be?" || len(s.Question.Options) != 4 {
+				t.Fatalf("pane: %+v", s)
+			}
+			if ReadCodex(strings.ReplaceAll(string(data), "enter submit", "unknown action")).Question != nil {
+				t.Fatal("unknown pane accepted")
+			}
+		}
+	}
+}

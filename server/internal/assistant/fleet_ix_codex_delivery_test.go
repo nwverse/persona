@@ -18,7 +18,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 			ft, node := newCardFleet(t, false)
 			s := ft.s
 			ix := proto.Interaction{
-				ID: "cxq_queue", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: true,
+				ID: "cxq_queue", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: true, CanAnswerWorking: true,
 				ToolName: "request_user_input_async", Questions: []proto.Question{{Question: "Color?"}},
 				CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Minute),
 			}
@@ -85,7 +85,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 			}
 			for _, req := range node.answers {
 				res, _ := json.Marshal(req["resolution"])
-				if req["wait_until_idle"] != true || !strings.Contains(string(res), `"Color?":"Green"`) {
+				if req["wait_until_idle"] != true || req["allow_native_question"] != true || !strings.Contains(string(res), `"Color?":"Green"`) {
 					t.Fatalf("the first queued answer must win: %v", req)
 				}
 			}
