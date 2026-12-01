@@ -65,6 +65,8 @@ export struct ProjectsPage {
   @Local private spaceDecisions: AgentDecisionQueue = new AgentDecisionQueue();
   private stopSpaceEvents: (() => void) | undefined;
   private spaceReadTimer: number = -1;
+  private searchFocusTimer: number = -1;
+  private mounted: boolean = false;
   @Local private searchCards:AgentDecisionSnapshot[] = [];
   private searchOwners:ClientModel[] = [];
   private stopSearchEvents:(() => void)[] = [];
@@ -107,6 +109,7 @@ export struct ProjectsPage {
   @Monitor('model.profile') ownerChanged(): void { this.releaseSearchGroups(); this.retireSearchEvents(); clearTimeout(this.spaceReadTimer); this.spaceDecisions.clear(); this.editor.close(); this.editorShown = false; this.restoredRoute = ''; this.quick = ''; this.searchMode = false; this.onSearchMode(false); }
   @Monitor('dismissSearchRevision') dismissSearchRequested(): void { this.setSearchMode(false); }
   aboutToAppear(): void {
+    this.mounted = true;
     if (this.page === 'project_tree') {
       this.stopSpaceEvents = this.model.observeEvents((_payload:string, type:string) => {
         if (['interaction','interactions','interaction_resolved'].includes(type)) this.refreshSpaceDecisions();
@@ -118,6 +121,8 @@ export struct ProjectsPage {
     }
   }
   aboutToDisappear(): void {
+    this.mounted = false;
+    if (this.searchFocusTimer !== -1) { clearTimeout(this.searchFocusTimer); this.searchFocusTimer = -1; }
     this.releaseSearchGroups(); this.retireSearchEvents(); clearTimeout(this.spaceReadTimer); this.stopSpaceEvents?.(); this.spaceDecisions.clear();
     this.createdChange = undefined; this.editor.close(); if (this.searchMode) this.onSearchMode(false);
   }
@@ -542,7 +547,12 @@ export struct ProjectsPage {
       }.height(40).layoutWeight(1).padding({left:12,right:12}).backgroundColor(Colors.surface)
         .accessibilityText(tr('project_search')).onClick(() => {
           this.setSearchMode(true);
-          setTimeout(() => { if (this.searchMode) this.getUIContext().getFocusController().requestFocus('projects.search'); },65);
+          if (this.searchFocusTimer !== -1) clearTimeout(this.searchFocusTimer);
+          this.searchFocusTimer = setTimeout(() => {
+            this.searchFocusTimer = -1;
+            if (!this.mounted || !this.searchMode) return;
+            try { this.getUIContext().getFocusController().requestFocus('projects.search'); } catch (_) {}
+          }, 65);
         }).id('projects.search')
       if (this.hosts.length > 1 || this.catalog.browser.machine) this.machineFilter()
     }.width('100%').padding({bottom:8})

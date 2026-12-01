@@ -475,7 +475,7 @@ export struct ComposerTalkCapsuleButton {
   }
 
   build() {
-    Row({ space: Tokens.spaceS }) {
+    Row({ space: Tokens.spaceXs }) {
       SymbolGlyph(this.zone === 'slide-up-cancel' && this.machine.isActive()
         ? $r('sys.symbol.xmark')
         : this.zone === 'slide-up-right-edit' && this.machine.isActive()
@@ -490,12 +490,15 @@ export struct ComposerTalkCapsuleButton {
         .fontColor(this.capsuleInk())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(1)
+        .textAlign(TextAlign.Center)
     }
     .width('100%')
     .constraintSize({ minHeight: Math.max(Tokens.controlBar, this.minHeight) })
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
-    .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+    .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+    .clip(true)
     .backgroundColor(this.capsuleFill())
     .borderRadius(Tokens.radiusCapsule)
     .border({

@@ -650,3 +650,98 @@ test('Wave 16: TalkCapsule, ConversationTopics, NeedsYouTime, BottomToast, and S
   assert.match(readEts('components/XiaoYiSettingsPage.ets'), /AddFormMenuItem\(/);
   assert.match(readEts('components/MarkdownText.ets'), /SelectionContainer\(/);
 });
+
+function maskCommentsAndStrings(src) {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') { out += ' '; i++; }
+    } else if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < src.length) { out += '  '; i += 2; }
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ' ';
+      i++;
+      while (i < src.length && src[i] !== quote) {
+        if (src[i] === '\\' && i + 1 < src.length) { out += '  '; i += 2; continue; }
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < src.length) { out += ' '; i++; }
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
+function isInsideTryCatch(masked, idx) {
+  let depth = 0;
+  for (let i = idx - 1; i >= 0; i--) {
+    const ch = masked[i];
+    if (ch === '}') {
+      depth++;
+    } else if (ch === '{') {
+      depth--;
+      if (depth < 0) {
+        depth = 0;
+        if (/\btry\s*$/.test(masked.slice(0, i))) {
+          let fwd = 1;
+          let j = i + 1;
+          while (j < masked.length && fwd > 0) {
+            if (masked[j] === '{') fwd++;
+            else if (masked[j] === '}') fwd--;
+            j++;
+          }
+          if (fwd === 0 && /^\s*catch\b/.test(masked.slice(j))) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+test('every .requestFocus( call across harmony/entry/src/main/ets/ is guarded in try/catch or requestFocusSafely', () => {
+  const convSrc = readEts('components/Conversation.ets');
+  const convMasked = maskCommentsAndStrings(convSrc);
+  const safeStart = convMasked.indexOf('private requestFocusSafely(');
+  assert.ok(safeStart >= 0, 'Conversation.ets must define requestFocusSafely');
+  let safeBodyStart = convMasked.indexOf('{', safeStart);
+  let depth = 1;
+  let safeEnd = safeBodyStart + 1;
+  while (safeEnd < convMasked.length && depth > 0) {
+    if (convMasked[safeEnd] === '{') depth++;
+    else if (convMasked[safeEnd] === '}') depth--;
+    safeEnd++;
+  }
+  assert.equal(depth, 0, 'requestFocusSafely block should be balanced');
+
+  const unguarded = [];
+  for (const file of listEtsFiles()) {
+    const src = readEts(file);
+    const masked = maskCommentsAndStrings(src);
+    for (const m of masked.matchAll(/\.requestFocus\s*\(/g)) {
+      const idx = m.index;
+      const inSafeHelper = file === 'components/Conversation.ets' && idx >= safeStart && idx < safeEnd;
+      if (!inSafeHelper && !isInsideTryCatch(masked, idx)) {
+        const line = src.slice(0, idx).split('\n').length;
+        unguarded.push(`${file}:${line}`);
+      }
+      if (file === 'components/Conversation.ets' && !inSafeHelper) {
+        const line = src.slice(0, idx).split('\n').length;
+        unguarded.push(`${file}:${line} (outside requestFocusSafely)`);
+      }
+    }
+  }
+  assert.deepEqual(unguarded, [], `Unguarded .requestFocus( occurrences: ${unguarded.join(', ')}`);
+});

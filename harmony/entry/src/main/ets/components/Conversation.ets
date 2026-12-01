@@ -307,6 +307,7 @@ export struct Conversation {
   private revisionMenuLease: ConversationRevisionLease | undefined = undefined;
   private attachmentKey: string = '';
   private mounted: boolean = false;
+  private focusTimer: number = -1;
   @Local lines: ConversationLine[] = [];
   @Local imageGallery: MessageImageGalleryEntry[] = [];
   private imageIndices: Map<string, number> = new Map();
@@ -1425,11 +1426,29 @@ export struct Conversation {
     this.inlineField.stopEditing();
     this.draftEditorOpen = true;
   }
+  private clearFocusTimer(): void {
+    if (this.focusTimer !== -1) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
+  }
+  private requestFocusSafely(id: string, delayMs: number = 0): void {
+    this.clearFocusTimer();
+    if (delayMs > 0) {
+      this.focusTimer = setTimeout(() => {
+        this.focusTimer = -1;
+        if (!this.mounted || !this.active || !this.admission()) return;
+        try { this.getUIContext().getFocusController().requestFocus(id); } catch (_) {}
+      }, delayMs);
+      return;
+    }
+    try { this.getUIContext().getFocusController().requestFocus(id); } catch (_) {}
+  }
   private focusDraftPage(): void {
     const owner = this.draftEditorOwner;
     this.getUIContext().postFrameCallback(new ConversationFrame(() => {
       if (this.draftEditorOpen && this.draftEditorOwner === owner && this.draftEditorCurrent()) {
-        this.getUIContext().getFocusController().requestFocus('chat.editor.input');
+        this.requestFocusSafely('chat.editor.input');
         this.restoreSelection(this.pageField);
       }
     }));
@@ -1440,7 +1459,7 @@ export struct Conversation {
     this.draftEditorFocused = false; this.refocusInline = false; this.draftEditorOwner = '';
     if (focus) this.getUIContext().postFrameCallback(new ConversationFrame(() => {
       if (!this.draftEditorOpen && this.sendCurrent() && this.composerAvailable() && owner === this.composerOwnerKey()) {
-        this.getUIContext().getFocusController().requestFocus('chat.input');
+        this.requestFocusSafely('chat.input');
         this.restoreSelection(this.inlineField);
       }
     }));
@@ -1540,7 +1559,7 @@ export struct Conversation {
     if (this.revisions.beginEdit(message.itemId, message.text)) {
       this.getUIContext().postFrameCallback(new ConversationFrame(() => {
         if (this.active && this.revisions.editState === 'editing') {
-          this.getUIContext().getFocusController().requestFocus('chat.inline_edit.input');
+          this.requestFocusSafely('chat.inline_edit.input');
         }
       }));
     }
@@ -1553,7 +1572,7 @@ export struct Conversation {
       this.model.updateDraft(text);
       this.model.persistDraft().catch(() => { this.revisionCacheError = 'cache_unavailable'; });
       this.getUIContext().postFrameCallback(new ConversationFrame(() => {
-        if (this.active && this.admission()) this.getUIContext().getFocusController().requestFocus('chat.input');
+        if (this.active && this.admission()) this.requestFocusSafely('chat.input');
       }));
     };
     if (!this.model.draft.trim() || this.model.draft === text) {
@@ -1920,6 +1939,7 @@ export struct Conversation {
   }
   aboutToDisappear(): void {
     this.closeOwnedLift();
+    this.clearFocusTimer();
     this.seekingHit = ''; this.clearSearchHighlight();
     this.mounted = false;
     this.docScannerSheet = false;
@@ -1988,7 +2008,7 @@ export struct Conversation {
         model.target() !== message.ownerTarget || !model.sourceContext) return;
       this.getUIContext().postFrameCallback(new ConversationFrame((): void => {
         if (this.active && this.admission() && model.owns(generation, scope) && model.target() === message.ownerTarget) {
-          this.getUIContext().getFocusController().requestFocus('chat.input');
+          this.requestFocusSafely('chat.input');
         }
       }));
     });
@@ -2015,7 +2035,7 @@ export struct Conversation {
     this.model.updateDraft(next.slice(0, Tokens.maxMessage));
     this.getUIContext().postFrameCallback(new ConversationFrame((): void => {
       if (this.active && this.admission()) {
-        this.getUIContext().getFocusController().requestFocus('chat.input');
+        this.requestFocusSafely('chat.input');
       }
     }));
   }
@@ -2143,7 +2163,7 @@ export struct Conversation {
       if (!stored || !this.active || this.model!==model || !model.owns(generation,scope) || model.target()!==message.ownerTarget || !model.sourceContext) return;
       this.getUIContext().postFrameCallback(new ConversationFrame((): void => {
         if (this.active && this.admission() && model.owns(generation,scope) && model.target()===message.ownerTarget)
-          this.getUIContext().getFocusController().requestFocus('chat.input');
+          this.requestFocusSafely('chat.input');
       }));
     });
   }
@@ -3312,7 +3332,7 @@ export struct Conversation {
     if (!this.sendCurrent() || !this.composerAvailable() || this.sending) return;
     Haptics.tap();
     this.model.updateDraft(chip.text);
-    this.getUIContext().getFocusController().requestFocus('chat.input');
+    this.requestFocusSafely('chat.input');
   }
   private sendSuggestionNow(chip: ComposerSuggestionChip): void {
     if (!canDirectSendSuggestion(chip) || !this.sendCurrent() || !this.composerAvailable() || this.sending) return;
@@ -3651,10 +3671,11 @@ export struct Conversation {
                   const next = !this.talkMode;
                   this.talkMode = next;
                   if (next) {
+                    this.clearFocusTimer();
                     this.inlineField.stopEditing();
                   } else {
                     this.talkOverlayVisible = false;
-                    this.getUIContext().getFocusController().requestFocus('chat.input');
+                    this.requestFocusSafely('chat.input', 60);
                   }
                 }
               })
@@ -3687,7 +3708,7 @@ export struct Conversation {
                   if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
                   this.talkMode = false;
                   this.model.updateDraft(text);
-                  this.getUIContext().getFocusController().requestFocus('chat.input');
+                  this.requestFocusSafely('chat.input', 60);
                 },
                 onAbandonText: (text: string, owner: string) => {
                   if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
@@ -3696,7 +3717,7 @@ export struct Conversation {
                 },
                 onSwitchKeyboard: () => {
                   this.talkMode = false;
-                  this.getUIContext().getFocusController().requestFocus('chat.input');
+                  this.requestFocusSafely('chat.input', 60);
                 }
               })
                 .layoutWeight(1)
@@ -3779,7 +3800,7 @@ export struct Conversation {
             active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading, language: this.model.language,
             chooseLanguage: () => this.model.dictationLocaleForChat(), onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
             allowed: (owner: string) => owner === this.dictationOwner() && this.sendCurrent() && this.composerAvailable(),
-            keyboard: () => this.getUIContext().getFocusController().requestFocus('chat.input'),
+            keyboard: () => this.requestFocusSafely('chat.input'),
             insert: (text: string, owner: string): boolean => {
               if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable() || this.model.draftLoading || this.sending) return false;
               const draft = this.model.draft, separator = /[a-zA-Z0-9]$/.test(draft) ? ' ' : '';
