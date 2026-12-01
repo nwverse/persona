@@ -1256,6 +1256,13 @@ Walking files has pitfalls of its own. Reviews of `server/plugins/guard_test.go`
 - Decide what a directory is (a plugin's program or not) from its non-test files: a test importing a plugin is not linked into a program.
 - Skip files whose names start with `.` or `_` (the go tool never builds them; editors leave lock files so named), but not directories so named.
 
+## The i18n key scanner reads a function's constant in every function of its package (2026-12-01, #19368)
+
+`TestEveryKeyIsUsed` (`server/internal/i18n`) collects the string constants of each package by name, function-local ones included, and does not see scope. #18804 added `const id = "execution-pools"` inside one function of `server/internal/assistant`; in another function, `i18n.T(l, "assistant-setup_suggest."+id, args)` builds its key from a parameter named `id`. The scanner resolved the parameter to the constant, read the call as the single key `assistant-setup_suggest.execution-pools` instead of the prefix `assistant-setup_suggest.`, and reported every key the prefix covered as unused: main went red, and the message said to delete keys the briefing still shows.
+
+- When the test names keys whose caller is plainly still there, look for a new string constant in the caller's package whose name matches the variable the key is built from (`git log -S'const <name>' -- <package>`), before deleting a key or restoring code.
+- Don't give a local string constant the name of a common parameter or variable (`id`, `key`, `name`, `kind`) in a package that builds catalog keys with `"prefix."+variable`; use the package's own named constant when one already exists, as the fix did (`executionPoolsModule`).
+
 ## Apple 改名验收要区分测试语义、注册身份与升级版本（2026-11-07，#6152）
 
 - 批量改名可能把负向 URL fixture 变成合法链接。先按协议确认解析器契约，再用中性的其他 scheme 保留拒绝断言，并补上 canonical 链接的正向用例；不能为了旧断言限制合法的 opaque item ID。

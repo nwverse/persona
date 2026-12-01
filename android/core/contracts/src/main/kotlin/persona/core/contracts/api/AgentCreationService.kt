@@ -127,8 +127,13 @@ data class AgentWorkspace(
     val online: Boolean? = null,
     val available: Boolean? = null,
     val owned: Boolean? = null,
-    /** The source's workspace pin, independent of Persona's session/project preferences. */
+    /** The source's workspace pin time (Paseo's), independent of Persona's session/project preferences. */
     @SerialName("pinned_at") val pinnedAt: String? = null,
+    /**
+     * A native pin's place among its computer's native pins, 1 first, as the hub orders them (#19323): Paseo's pins and
+     * Orca's, which keep no time, alike. Null from an older hub or for an unpinned workspace.
+     */
+    @SerialName("pin_order") val pinOrder: Int? = null,
 )
 
 /**

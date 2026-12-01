@@ -1082,6 +1082,7 @@ export class AssistantFeedModel {
     const error = Wire.text(lead, 'turn_error');
     if (!error || !['idle', 'unread'].includes(state)) return false;
     const work = Wire.object(lead, 'work');
+    if (Wire.bool(work, 'deferred')) return false;
     const autoContinues = Wire.bool(lead, 'turn_error_resumes') ||
       Wire.text(work, 'phase') === 'blocked' && !!Wire.text(work, 'resets_at') && !!Wire.text(work, 'wake_at');
     const resetAtValue = Wire.text(lead, 'turn_error_resets_at') || Wire.text(work, 'resets_at');

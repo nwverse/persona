@@ -10,6 +10,7 @@
     "GET /api/v1/weekly-reviews",
     "GET /api/v1/weekly-reviews/{id}",
     "POST /api/v1/weekly-reviews",
+    "POST /api/v1/weekly-reviews/{id}/meeting",
     "GET /api/v1/weekly-review/settings",
     "PUT /api/v1/weekly-review/settings"
   ],

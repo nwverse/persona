@@ -5,6 +5,8 @@ package assistantwire
 
 import (
 	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // WeeklyReviewWireUnknownEnum is called with a closed enum's name and the raw value each time one with x-unknown "count"
@@ -56,29 +58,32 @@ func (v *WeeklyReviewState) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// WeeklyReviewPageKind: what a page is about: summary, the week in a few numbers; done, what was finished; stuck,
-// what has not moved; effort, where the work went, by project; rhythm, when the owner was active, by day and hour;
-// sources, what the review read and over which window. Closed: a page of a newer kind decodes as unknown and is drawn
-// from its title, lead, items and measures alone.
+// WeeklyReviewPageKind: what a page is about: summary, the week in a few numbers; highlights, what mattered most, as
+// Persona read the week's digests; done, what was finished; stuck, what has not moved; effort, where the work went,
+// by project; rhythm, when the owner was active, by day and hour; next, what to do first next week; sources, what the
+// review read and over which window. Closed: a page of a newer kind decodes as unknown and is drawn from its title,
+// lead, items and measures alone.
 // A value this side does not know keeps its raw string and is not Valid.
 type WeeklyReviewPageKind string
 
 const (
-	WeeklyReviewPageKindSummary WeeklyReviewPageKind = "summary"
-	WeeklyReviewPageKindDone    WeeklyReviewPageKind = "done"
-	WeeklyReviewPageKindStuck   WeeklyReviewPageKind = "stuck"
-	WeeklyReviewPageKindEffort  WeeklyReviewPageKind = "effort"
-	WeeklyReviewPageKindRhythm  WeeklyReviewPageKind = "rhythm"
-	WeeklyReviewPageKindSources WeeklyReviewPageKind = "sources"
+	WeeklyReviewPageKindSummary    WeeklyReviewPageKind = "summary"
+	WeeklyReviewPageKindHighlights WeeklyReviewPageKind = "highlights"
+	WeeklyReviewPageKindDone       WeeklyReviewPageKind = "done"
+	WeeklyReviewPageKindStuck      WeeklyReviewPageKind = "stuck"
+	WeeklyReviewPageKindEffort     WeeklyReviewPageKind = "effort"
+	WeeklyReviewPageKindRhythm     WeeklyReviewPageKind = "rhythm"
+	WeeklyReviewPageKindNext       WeeklyReviewPageKind = "next"
+	WeeklyReviewPageKindSources    WeeklyReviewPageKind = "sources"
 )
 
 // WeeklyReviewPageKinds are the values of WeeklyReviewPageKind, in order.
-var WeeklyReviewPageKinds = []WeeklyReviewPageKind{WeeklyReviewPageKindSummary, WeeklyReviewPageKindDone, WeeklyReviewPageKindStuck, WeeklyReviewPageKindEffort, WeeklyReviewPageKindRhythm, WeeklyReviewPageKindSources}
+var WeeklyReviewPageKinds = []WeeklyReviewPageKind{WeeklyReviewPageKindSummary, WeeklyReviewPageKindHighlights, WeeklyReviewPageKindDone, WeeklyReviewPageKindStuck, WeeklyReviewPageKindEffort, WeeklyReviewPageKindRhythm, WeeklyReviewPageKindNext, WeeklyReviewPageKindSources}
 
 // Valid reports whether v is one of WeeklyReviewPageKinds.
 func (v WeeklyReviewPageKind) Valid() bool {
 	switch v {
-	case WeeklyReviewPageKindSummary, WeeklyReviewPageKindDone, WeeklyReviewPageKindStuck, WeeklyReviewPageKindEffort, WeeklyReviewPageKindRhythm, WeeklyReviewPageKindSources:
+	case WeeklyReviewPageKindSummary, WeeklyReviewPageKindHighlights, WeeklyReviewPageKindDone, WeeklyReviewPageKindStuck, WeeklyReviewPageKindEffort, WeeklyReviewPageKindRhythm, WeeklyReviewPageKindNext, WeeklyReviewPageKindSources:
 		return true
 	}
 	return false
@@ -98,22 +103,28 @@ func (v *WeeklyReviewPageKind) UnmarshalJSON(data []byte) error {
 }
 
 // WeeklyReviewSource: something a review reads, each with its own switch: todos, the owner's to-dos; assistant, when
-// the owner wrote to Persona (times only). Closed: a newer source decodes as unknown.
+// the owner wrote to Persona (times only); conversations, what the owner wrote to Persona; agents, what the Agents
+// concluded at the end of each turn; chats, the chats and mail threads the knowledge base keeps; knowledge, project
+// timelines and meeting minutes. Health data is never read. Closed: a newer source decodes as unknown.
 // A value this side does not know keeps its raw string and is not Valid.
 type WeeklyReviewSource string
 
 const (
-	WeeklyReviewSourceTodos     WeeklyReviewSource = "todos"
-	WeeklyReviewSourceAssistant WeeklyReviewSource = "assistant"
+	WeeklyReviewSourceTodos         WeeklyReviewSource = "todos"
+	WeeklyReviewSourceAssistant     WeeklyReviewSource = "assistant"
+	WeeklyReviewSourceConversations WeeklyReviewSource = "conversations"
+	WeeklyReviewSourceAgents        WeeklyReviewSource = "agents"
+	WeeklyReviewSourceChats         WeeklyReviewSource = "chats"
+	WeeklyReviewSourceKnowledge     WeeklyReviewSource = "knowledge"
 )
 
 // WeeklyReviewSources are the values of WeeklyReviewSource, in order.
-var WeeklyReviewSources = []WeeklyReviewSource{WeeklyReviewSourceTodos, WeeklyReviewSourceAssistant}
+var WeeklyReviewSources = []WeeklyReviewSource{WeeklyReviewSourceTodos, WeeklyReviewSourceAssistant, WeeklyReviewSourceConversations, WeeklyReviewSourceAgents, WeeklyReviewSourceChats, WeeklyReviewSourceKnowledge}
 
 // Valid reports whether v is one of WeeklyReviewSources.
 func (v WeeklyReviewSource) Valid() bool {
 	switch v {
-	case WeeklyReviewSourceTodos, WeeklyReviewSourceAssistant:
+	case WeeklyReviewSourceTodos, WeeklyReviewSourceAssistant, WeeklyReviewSourceConversations, WeeklyReviewSourceAgents, WeeklyReviewSourceChats, WeeklyReviewSourceKnowledge:
 		return true
 	}
 	return false
@@ -213,11 +224,15 @@ type WeeklyReviewPage struct {
 	More     int                   `json:"more,omitempty"`
 	Measures []WeeklyReviewMeasure `json:"measures,omitempty"`
 	Days     []WeeklyReviewDay     `json:"days,omitempty"`
+	// What Persona says over this page when it walks the owner through the review, in the owner's language; absent when
+	// the review has none.
+	Script string `json:"script,omitempty"`
 }
 
 // WeeklyReview: one review: its window (from inclusive, to exclusive, RFC 3339), its state and, once ready, its pages
 // and the sources it read. version counts how many times it was prepared; title names it in the owner's language;
-// problem says in the owner's language why a failed review failed.
+// problem says in the owner's language why a failed review failed. meeting is its meeting with the owner, on the
+// newest ready review (and any review once booked).
 type WeeklyReview struct {
 	ID        WeeklyReviewID          `json:"id"`
 	State     WeeklyReviewState       `json:"state"`
@@ -229,6 +244,101 @@ type WeeklyReview struct {
 	Pages     []WeeklyReviewPage      `json:"pages,omitempty"`
 	Sources   []WeeklyReviewSourceUse `json:"sources,omitempty"`
 	Problem   string                  `json:"problem,omitempty"`
+	Meeting   *WeeklyReviewMeeting    `json:"meeting,omitempty"`
+}
+
+// WeeklyReviewMeetingState: where a review's meeting stands: offered, times to pick from and none picked; booked, a
+// to-do on the owner's calendar holds its time; document, the owner wants the document only; skipped, no meeting this
+// week. Closed: a newer state decodes as unknown.
+// A value this side does not know keeps its raw string and is not Valid.
+type WeeklyReviewMeetingState string
+
+const (
+	WeeklyReviewMeetingStateOffered  WeeklyReviewMeetingState = "offered"
+	WeeklyReviewMeetingStateBooked   WeeklyReviewMeetingState = "booked"
+	WeeklyReviewMeetingStateDocument WeeklyReviewMeetingState = "document"
+	WeeklyReviewMeetingStateSkipped  WeeklyReviewMeetingState = "skipped"
+)
+
+// WeeklyReviewMeetingStates are the values of WeeklyReviewMeetingState, in order.
+var WeeklyReviewMeetingStates = []WeeklyReviewMeetingState{WeeklyReviewMeetingStateOffered, WeeklyReviewMeetingStateBooked, WeeklyReviewMeetingStateDocument, WeeklyReviewMeetingStateSkipped}
+
+// Valid reports whether v is one of WeeklyReviewMeetingStates.
+func (v WeeklyReviewMeetingState) Valid() bool {
+	switch v {
+	case WeeklyReviewMeetingStateOffered, WeeklyReviewMeetingStateBooked, WeeklyReviewMeetingStateDocument, WeeklyReviewMeetingStateSkipped:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON keeps any string; one that is not Valid is reported to WeeklyReviewWireUnknownEnum.
+func (v *WeeklyReviewMeetingState) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*v = WeeklyReviewMeetingState(raw)
+	if !v.Valid() && WeeklyReviewWireUnknownEnum != nil {
+		WeeklyReviewWireUnknownEnum("WeeklyReviewMeetingState", raw)
+	}
+	return nil
+}
+
+// WeeklyReviewMeeting: A review's meeting with the owner. On the newest review, slots are the free times worked out
+// when the review is read (RFC 3339 starts, soonest first), whatever the state, so a booked meeting can be moved and
+// a declined one booked after all: none overlaps a timed to-do (other than the meeting's own) or the owner's quiet
+// hours. Once booked, at is the time its to-do says now (moving the to-do on the calendar moves the meeting) and
+// todo_id that to-do; deleting the to-do offers times again. minutes is how long it lasts.
+type WeeklyReviewMeeting struct {
+	State   WeeklyReviewMeetingState `json:"state"`
+	Slots   []string                 `json:"slots,omitempty"`
+	At      string                   `json:"at,omitempty"`
+	TodoID  wireids.TodoID           `json:"todo_id,omitempty"`
+	Minutes int                      `json:"minutes"`
+}
+
+// WeeklyReviewMeetingChoice: what the owner picked for a review's meeting: slot, one of the offered times (at);
+// document, the document only; skip, no meeting this week. Closed: a newer choice decodes as unknown.
+// A value this side does not know keeps its raw string and is not Valid.
+type WeeklyReviewMeetingChoice string
+
+const (
+	WeeklyReviewMeetingChoiceSlot     WeeklyReviewMeetingChoice = "slot"
+	WeeklyReviewMeetingChoiceDocument WeeklyReviewMeetingChoice = "document"
+	WeeklyReviewMeetingChoiceSkip     WeeklyReviewMeetingChoice = "skip"
+)
+
+// WeeklyReviewMeetingChoices are the values of WeeklyReviewMeetingChoice, in order.
+var WeeklyReviewMeetingChoices = []WeeklyReviewMeetingChoice{WeeklyReviewMeetingChoiceSlot, WeeklyReviewMeetingChoiceDocument, WeeklyReviewMeetingChoiceSkip}
+
+// Valid reports whether v is one of WeeklyReviewMeetingChoices.
+func (v WeeklyReviewMeetingChoice) Valid() bool {
+	switch v {
+	case WeeklyReviewMeetingChoiceSlot, WeeklyReviewMeetingChoiceDocument, WeeklyReviewMeetingChoiceSkip:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON keeps any string; one that is not Valid is reported to WeeklyReviewWireUnknownEnum.
+func (v *WeeklyReviewMeetingChoice) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*v = WeeklyReviewMeetingChoice(raw)
+	if !v.Valid() && WeeklyReviewWireUnknownEnum != nil {
+		WeeklyReviewWireUnknownEnum("WeeklyReviewMeetingChoice", raw)
+	}
+	return nil
+}
+
+// WeeklyReviewMeetingPick: POST /api/v1/weekly-reviews/{id}/meeting: the owner's pick. at is required with slot and
+// must be one of the times offered now; picking again moves the same to-do.
+type WeeklyReviewMeetingPick struct {
+	Choice WeeklyReviewMeetingChoice `json:"choice"`
+	At     string                    `json:"at,omitempty"`
 }
 
 // WeeklyReviewSummary: A review as a list shows it, without its pages.
@@ -255,14 +365,19 @@ type WeeklyReviewSettings struct {
 	Enabled bool   `json:"enabled"`
 	Weekday int    `json:"weekday"`
 	Time    string `json:"time"`
-	// Each source's switch, true when the review may read it; every source named.
+	// Each source's switch, true when the review may read it; every source named. A client that knows fewer sources may
+	// send only those: the others keep their stored value.
 	Sources WeeklyReviewSettingsSources `json:"sources"`
 }
 
 // WeeklyReviewSettingsSources: one field for each WeeklyReviewSource of WeeklyReviewSettings.sources.
 type WeeklyReviewSettingsSources struct {
-	Todos     bool `json:"todos"`
-	Assistant bool `json:"assistant"`
+	Todos         bool `json:"todos"`
+	Assistant     bool `json:"assistant"`
+	Conversations bool `json:"conversations"`
+	Agents        bool `json:"agents"`
+	Chats         bool `json:"chats"`
+	Knowledge     bool `json:"knowledge"`
 }
 
 // weeklyReviewDefs makes a value of each definition, for tests that read examples by definition name.
@@ -273,6 +388,8 @@ var weeklyReviewDefs = map[string]func() any{
 	"WeeklyReviewSourceUse":       func() any { return new(WeeklyReviewSourceUse) },
 	"WeeklyReviewPage":            func() any { return new(WeeklyReviewPage) },
 	"WeeklyReview":                func() any { return new(WeeklyReview) },
+	"WeeklyReviewMeeting":         func() any { return new(WeeklyReviewMeeting) },
+	"WeeklyReviewMeetingPick":     func() any { return new(WeeklyReviewMeetingPick) },
 	"WeeklyReviewSummary":         func() any { return new(WeeklyReviewSummary) },
 	"WeeklyReviewList":            func() any { return new(WeeklyReviewList) },
 	"WeeklyReviewSettings":        func() any { return new(WeeklyReviewSettings) },

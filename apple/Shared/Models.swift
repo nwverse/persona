@@ -2021,6 +2021,8 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
     var resetsAt: Date? = nil
     var attempts: Int? = nil
     var max: Int? = nil
+    /// The owner put off the work-card decision.
+    var deferred: Bool? = nil
     /// A recently finished turn nobody has seen. Hubs predating the flag omit it.
     var justFinished: Bool? = nil
     /// The agent it waits for.
@@ -2032,7 +2034,7 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
     var closeout: Closeout? = nil
 
     enum CodingKeys: String, CodingKey {
-        case phase, on, line, wait, then, attempts, max, agent, artifacts, closeout
+        case phase, on, line, wait, then, attempts, max, deferred, agent, artifacts, closeout
         case wakeAt = "wake_at", resetsAt = "resets_at", justFinished = "just_finished"
     }
 
@@ -2047,6 +2049,7 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
         resetsAt = try c.decodeIfPresent(Date.self, forKey: .resetsAt)
         attempts = try c.decodeIfPresent(Int.self, forKey: .attempts)
         max = try c.decodeIfPresent(Int.self, forKey: .max)
+        deferred = try? c.decodeIfPresent(Bool.self, forKey: .deferred)
         justFinished = try c.decodeIfPresent(Bool.self, forKey: .justFinished)
         agent = try c.decodeIfPresent(WorkAgent.self, forKey: .agent)
         // New (#3612): one that does not decode is as if there were none, never the whole work state failing.

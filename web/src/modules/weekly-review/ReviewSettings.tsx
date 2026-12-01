@@ -72,6 +72,18 @@ export function ReviewSettings(_: ModuleSettingsProps) {
             <Row label={t("weekly-review.source_assistant")} hint={t("weekly-review.source_assistant_hint")}>
               <Switch on={value.sources.assistant} disabled={busy} label={t("weekly-review.source_assistant")} onChange={(on) => void save({ ...value, sources: { ...value.sources, assistant: on } })} />
             </Row>
+            <Row label={t("weekly-review.source_conversations")} hint={t("weekly-review.source_conversations_hint")}>
+              <Switch on={value.sources.conversations} disabled={busy} label={t("weekly-review.source_conversations")} onChange={(on) => void save({ ...value, sources: { ...value.sources, conversations: on } })} />
+            </Row>
+            <Row label={t("weekly-review.source_agents")} hint={t("weekly-review.source_agents_hint")}>
+              <Switch on={value.sources.agents} disabled={busy} label={t("weekly-review.source_agents")} onChange={(on) => void save({ ...value, sources: { ...value.sources, agents: on } })} />
+            </Row>
+            <Row label={t("weekly-review.source_chats")} hint={t("weekly-review.source_chats_hint")}>
+              <Switch on={value.sources.chats} disabled={busy} label={t("weekly-review.source_chats")} onChange={(on) => void save({ ...value, sources: { ...value.sources, chats: on } })} />
+            </Row>
+            <Row label={t("weekly-review.source_knowledge")} hint={t("weekly-review.source_knowledge_hint")}>
+              <Switch on={value.sources.knowledge} disabled={busy} label={t("weekly-review.source_knowledge")} onChange={(on) => void save({ ...value, sources: { ...value.sources, knowledge: on } })} />
+            </Row>
           </Group>
         </>
       )}
