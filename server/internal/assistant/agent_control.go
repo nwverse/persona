@@ -1187,7 +1187,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", err
 	}
 	if a.Wait == nil && !supervisorWait && (a.Kind == upReportBlocked || a.Kind == upReportDone && reportedWaitIntent(text)) {
-		text = clip(text, 1700) + "\nNo observable wait or deadline was recorded. Supervisor: record task_review parked with evidence and until, or arrange an explicit reminder before leaving this blocked."
+		text = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: clip(text, 1700)})
 	}
 
 	evidence := make([]string, 0, len(a.Evidence))

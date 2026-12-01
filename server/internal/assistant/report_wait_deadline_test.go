@@ -112,7 +112,7 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 			s.supervise.mu.Lock()
 			defer s.supervise.mu.Unlock()
 			for _, g := range s.supervise.pending {
-				if g.Kind == sigReport && strings.Contains(g.Detail, "record task_review parked") {
+				if g.Kind == sigReport && strings.Contains(g.Detail, "task_review parked") {
 					return
 				}
 			}
