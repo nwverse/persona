@@ -149,13 +149,13 @@ export struct PhoneAgentSettingsPage {
                 .onChange((v:boolean) => this.save(key,v)).id('settings.agent.option.'+key)
             }.width('100%').constraintSize({minHeight:48}).padding({left:15,right:12,top:5,bottom:5})
             if (index<this.follow.length-1) this.separator()
-          },(key:string) => JSON.stringify([key,this.form.data[key]]))
+          },(key:string) => key + ':' + String(this.form.data[key]))
         }.width('100%').backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
         else if (this.options.length) Column() {
           ForEach(this.options,(row:Record<string,Object>,index:number) => {
             this.option(row)
             if(index<this.options.length-1) this.separator()
-          },(row:Record<string,Object>) => JSON.stringify(row))
+          },(row:Record<string,Object>) => Wire.text(row,'key') + ':' + Wire.text(row,'title') + ':' + Wire.text(row,'type') + ':' + String(row['value']))
         }.width('100%').backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
         if (this.canEdit() && !this.options.length && !this.follow.length && this.page!=='phone_agent_folders')
           Text(tr('empty')).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.secondary).width('100%')

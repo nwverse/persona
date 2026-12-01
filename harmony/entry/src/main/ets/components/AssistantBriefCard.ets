@@ -23,6 +23,19 @@ export struct AssistantBriefCard {
   @Event onOpenTriage: () => void = () => {};
   @Local pastOpen: boolean = false;
   @Local stageWidth: number = 0;
+  private lastItemId: string = '';
+
+  aboutToAppear(): void {
+    this.lastItemId = Wire.text(this.item, 'id');
+  }
+
+  @Monitor('item') onItemChanged(): void {
+    const nextId = Wire.text(this.item, 'id');
+    if (nextId !== this.lastItemId) {
+      this.lastItemId = nextId;
+      this.pastOpen = false;
+    }
+  }
 
   @Computed get body(): Record<string, Object> { return Wire.object(this.item, 'body'); }
   @Computed get hasPastRows(): boolean { return this.rows('failed').length + this.rows('done').length > 0; }
@@ -238,7 +251,7 @@ export struct AssistantBriefCard {
       ForEach(this.rows(section), (row: Record<string, Object>) => {
         if (section !== 'accept' || this.feed.briefOutcome(section, row) !== 'completed') this.itemRow(section, row)
       },
-        (row: Record<string, Object>, index: number) => JSON.stringify([section, index, row]))
+        (row: Record<string, Object>, index: number) => section + ':' + String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'verdict') + ':' + Wire.text(row, 'detail'))
       this.more(this.count(section) - this.rows(section).length)
     }.width('100%').alignItems(HorizontalAlign.Start).id('assistant.brief.' + section)
   }
@@ -259,9 +272,9 @@ export struct AssistantBriefCard {
       }
       if (!this.hasPastRows || this.pastOpen) {
         ForEach(this.rows('failed'), (row: Record<string, Object>) => { this.pastRow('failed', row) },
-          (row: Record<string, Object>, index: number) => JSON.stringify([index, row]))
+          (row: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'detail'))
         ForEach(this.rows('done'), (row: Record<string, Object>) => { this.pastRow('done', row) },
-          (row: Record<string, Object>, index: number) => JSON.stringify([index, row]))
+          (row: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(row, 'id') + ':' + Wire.text(row, 'title') + ':' + Wire.text(row, 'detail'))
         this.more(this.count('failed') + this.count('done') - this.rows('failed').length - this.rows('done').length)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)

@@ -1240,16 +1240,26 @@ For an owner decision, add a child to-do with `part_of` set to the investigation
 that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
 answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
 as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
-`owner_drop_decision_id`. An authenticated owner app answering that card through `/accept`, the to-do ask route or the
-batch route mints the required owner provenance; `task_decided`, extensions, automatic defaults and unverified callers
-do not. Finding-drop answers are never forwarded to the worker Agent: the decision is recorded for the supervisor, the
-card says so, and an immediate handoff carries its ID and chosen option.
+`owner_drop_decision_id`. An authenticated owner app can answer through `/accept`, the to-do ask route or the explicit
+batch route. An individual Feishu or Lark button works when the active bot connection uses verified TLS from the
+official platform and the server verifies the paired owner and chat. Grouped bot confirmation excludes these cards.
+Unverified answers, chat replies, extensions, `task_decided` and automatic defaults leave the decision open for a
+direct answer. The decision is recorded for the supervisor, and an immediate handoff carries its ID and chosen option.
 
 Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
 new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
 supervisor can review that exact recorded version with the same disposition checks, or cancel the investigation with
 `task_review` and keep the report as history. A follow-up with an outstanding finding stays open until the exact
-action is confirmed complete or its handoff is moved. Ordinary tasks keep their existing workflow.
+action is confirmed complete, its handoff is moved, or its owner explicitly abandons that follow-up.
+
+For the last case, use `task_review` with `verdict: "cancelled"`, `owner_cancel_decision_id` naming the existing owner
+answer on the follow-up, and a `note` explaining why that choice means cancellation. The caller must supervise both
+the follow-up and each source investigation. Agent decisions, defaults, superseded answers and unverified manual
+entries do not authorize abandonment. Each source finding retains its original follow-up binding and records the
+owner decision snapshot in `owner_abandoned_follow_ups`; `todo_get` exposes these source records even when the receiver
+has no investigation report of its own. This is abandonment, never completion evidence or a met criterion. Source
+records are saved before cancellation: a later close failure leaves an auditable record and an open, retryable task.
+Ordinary tasks keep their existing workflow.
 
 ## Parked tasks
 
@@ -1865,7 +1875,9 @@ earlier round's accepted or cancelled review stays in the ledger's history. The 
 and its rework count to 0, so no client shows the earlier acceptance on the new work (`docs/assistant/todo-status-sop.md`,
 "Accepted tasks").
 The waiting plan card leaves Agents and task completion unchanged. A refused stop fails the handoff without making
-a new to-do. Existing historical successor chains are still guarded against duplicate continuation.
+a new to-do. If the computer reports no terminal for a read-only session with no terminal or launcher control (for
+example, after its pane is lost), the session counts as stopped when idle and still blocks the handoff when busy.
+Existing historical successor chains are still guarded against duplicate continuation.
 
 ## Known limitations
 

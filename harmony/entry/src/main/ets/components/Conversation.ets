@@ -131,7 +131,7 @@ struct MessageSurface {
     if (this.own) return this.fill;
     if (this.personaReply) {
       if (Colors.styleCard) return Colors.styleCard;
-      return this.env.dark ? '#2A2A2E' : '#F0F0F3';
+      return Colors.messageSurfaceOwn;
     }
     return Color.Transparent;
   }
@@ -500,6 +500,9 @@ export struct Conversation {
   }
   private trackScrollMotion(offset: number, source: ScrollSource): void {
     if (!offset || source === ScrollSource.SCROLLER || source === ScrollSource.SCROLLER_ANIMATION || source === ScrollSource.EDGE_EFFECT) return;
+    if (source === ScrollSource.DRAG && (this.fieldFocused || (this.environment?.keyboardHeightPx || 0) > 0) && !this.draftEditorOpen) {
+      this.inlineField?.stopEditing();
+    }
     if (this.readingHeader && this.headerOwner && this.active && !this.readingRestoring && this.admission()) {
       const drag=source===ScrollSource.DRAG || source===ScrollSource.SCROLL_BAR || source===ScrollSource.OTHER_USER_INPUT;
       if (drag || source===ScrollSource.FLING || source===ScrollSource.SCROLL_BAR_FLING)
@@ -798,6 +801,23 @@ export struct Conversation {
   @Local private latestPressed: boolean = false;
   @Local private sendPressed: boolean = false;
   private transcriptHeight: number = 0;
+  private lastKeyboardHeightPx: number = 0;
+  @Monitor('environment.keyboardHeightPx')
+  private keyboardHeightChanged(): void {
+    const next = this.environment.keyboardHeightPx;
+    const prev = this.lastKeyboardHeightPx;
+    this.lastKeyboardHeightPx = next;
+    if (next === prev || !this.active || this.readingRestoring || this.showWelcome()) return;
+    if (next > 0 && this.atEnd) {
+      this.atEnd = true;
+      this.anchor.atEnd = true;
+      const epoch = this.readingEpoch, motion = this.readingMotion;
+      this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (!this.active || this.readingEpoch !== epoch || this.readingRestoring || this.showWelcome()) return;
+        if (this.atEnd && this.readingMotion === motion) this.scroller.scrollEdge(Edge.Bottom);
+      }));
+    }
+  }
   private transcriptViewportChanged(height:number):void {
     if (!Number.isFinite(height) || height <= 0 || Math.abs(height-this.transcriptHeight) < 0.1) return;
     this.transcriptHeight = height;
@@ -832,19 +852,6 @@ export struct Conversation {
   }
   private smoothJumpToLatest(): void {
     Haptics.tap();
-    if (!this.environment.reduceMotion && this.lines.length > 0) {
-      if (this.readingHeader && this.headerOwner && this.admission()) this.readingHeader.jumped(this.headerOwner);
-      this.manuallyReading = false;
-      this.tailPosition = undefined;
-      this.readingMotion++; this.scrollingByHand = false; this.lastManualAnchor = undefined;
-      this.atEnd = true;
-      this.anchor.atEnd = true;
-      this.jumpAvailable = false;
-      try {
-        this.scroller.scrollToIndex(this.readingPrefix() + this.lines.length - 1, true, ScrollAlign.END);
-        return;
-      } catch (_) {}
-    }
     this.jumpToLatest();
   }
   @Monitor('questions.shown','attachmentSheet','draftEditorOpen','modeMenuOpen','searchPresented','fieldFocused','headerOwner')
@@ -2107,7 +2114,7 @@ export struct Conversation {
             .fontSize(Tokens.typeLabel)
             .fontColor(Colors.link)
             .backgroundColor(Colors.control)
-            .constraintSize({ minHeight: Tokens.controlCompact })
+            .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeLabel, overflow: TextOverflow.Ellipsis })
             .onClick(() => { this.revisions.acknowledgeEditBranchChange(); })
@@ -2133,7 +2140,7 @@ export struct Conversation {
           .fontSize(Tokens.typeSecondary)
           .fontColor(Colors.ink)
           .backgroundColor(Colors.control)
-          .constraintSize({ minHeight: Tokens.controlCompact })
+          .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
           .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSecondary, overflow: TextOverflow.Ellipsis })
           .onClick(() => { Haptics.tap(); this.revisions.cancelEdit(); })
@@ -2142,7 +2149,7 @@ export struct Conversation {
           .fontSize(Tokens.typeSecondary)
           .fontColor(Colors.onAction)
           .backgroundColor(Colors.action)
-          .constraintSize({ minHeight: Tokens.controlCompact })
+          .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
           .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSecondary, overflow: TextOverflow.Ellipsis })
           .enabled(this.revisions.canSubmitEdit())
@@ -2168,6 +2175,7 @@ export struct Conversation {
       }
       .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
       .constraintSize({ minHeight: Tokens.controlCompact, minWidth: 28 })
+      .responseRegion({ x: -8, y: -4, width: Tokens.controlBar, height: Tokens.controlBar })
       .backgroundColor(Color.Transparent)
       .enabled(switcher.can_prev && !this.revisions.branchLoading)
       .accessibilityText(tr('branch_prev_version'))
@@ -2189,6 +2197,7 @@ export struct Conversation {
       }
       .padding({ left: Tokens.spaceXs, right: Tokens.spaceS })
       .constraintSize({ minHeight: Tokens.controlCompact, minWidth: 28 })
+      .responseRegion({ x: -8, y: -4, width: Tokens.controlBar, height: Tokens.controlBar })
       .backgroundColor(Color.Transparent)
       .enabled(switcher.can_next && !this.revisions.branchLoading)
       .accessibilityText(tr('branch_next_version'))
@@ -2316,6 +2325,7 @@ export struct Conversation {
               .animation(Motion.state(this.environment.reduceMotion))
           }.constraintSize({ minHeight: 32, maxWidth: '100%' })
         }.padding({ left: 10, right: 10 }).borderRadius(Tokens.radiusCard)
+          .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
           .backgroundColor(this.model.style==='beautiful' ? this.composerSurface() : Colors.control)
           .outline({width:this.model.style==='beautiful' ? 1 : PhoneStyle.surfaceEdgeWidth(0.5),color:this.model.style==='beautiful' ? this.composerRim() : PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusCard})
           .accessibilityText(tr('work_summary') + ' · ' + tr(this.expanded.includes(entry.item.message!.id) ? 'agent_collapse' : 'agent_expand'))
@@ -2393,6 +2403,7 @@ export struct Conversation {
                 }.padding({ top: 4, bottom: 2 })
               }
               .padding(0)
+              .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
               .backgroundColor(Color.Transparent)
               .onClick(() => this.toggleBubbleFold(entry.item.message!.id))
               .id('chat.bubble.fold.' + entry.item.message!.id)
@@ -2614,7 +2625,7 @@ export struct Conversation {
         }.padding({ left: entry.item.message ? 0 : Tokens.page, right: entry.item.message ? 0 : Tokens.page })
           .backgroundColor(entry.item.id === this.highlightedLine ? Colors.selection : Color.Transparent).borderRadius(Tokens.radiusCard)
           .id('chat.line.' + entry.item.id)
-      }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: false })
+      }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: true })
       if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
         Row() {
           Button({ type: ButtonType.Capsule }) {
@@ -2629,6 +2640,7 @@ export struct Conversation {
             }.alignItems(VerticalAlign.Center)
           }
           .constraintSize({ minHeight: Tokens.controlCompact })
+          .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
           .backgroundColor(Colors.control)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusCapsule })
@@ -2642,6 +2654,7 @@ export struct Conversation {
         else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
       }
     }.stackFromEnd(!this.showWelcome())
+      .cachedCount(6)
       // The native Agent list leaves 48 points between its last text and the footer.
       // Four are already inside the message row. This space scrolls with its contents.
       .contentEndOffset(this.transcriptEndInset())
@@ -2694,25 +2707,25 @@ export struct Conversation {
   // Shell ComposerRoundButton uses its own ink/canvas pair in every style.
   @Computed get legacyInterface():boolean { return this.model.style==='brief' || this.model.style==='board'; }
   private roundInk():ResourceColor {
-    if(this.model.style==='beautiful') return this.environment.dark ? '#F2F3F4' : '#1F2124';
-    return this.legacyInterface ? Colors.ink : this.environment.dark ? '#F2F2F2' : '#0D0D0D';
+    if(this.model.style==='beautiful') return Colors.beautifulRoundInk;
+    return this.legacyInterface ? Colors.ink : Colors.composerRoundInk;
   }
   private roundSymbol():ResourceColor {
-    if(this.model.style==='beautiful') return this.environment.dark ? '#1C1D1F' : '#F1F2F3';
-    return this.legacyInterface ? Colors.canvas : this.environment.dark ? '#0D0D0D' : '#FFFFFF';
+    if(this.model.style==='beautiful') return Colors.beautifulRoundSymbol;
+    return this.legacyInterface ? Colors.canvas : Colors.composerRoundSymbol;
   }
   private toolInk():ResourceColor {
-    if(this.model.style==='beautiful') return this.environment.dark ? '#A5A8AD' : '#62656B';
-    return this.legacyInterface ? Colors.secondary : this.environment.dark ? '#FFFFFF' : '#000000';
+    if(this.model.style==='beautiful') return Colors.beautifulToolInk;
+    return this.legacyInterface ? Colors.secondary : Colors.composerToolInk;
   }
   private composerSurface(): ResourceColor {
-    if(this.model.style==='beautiful') return this.environment.dark ? '#232427' : '#FFFFFF';
+    if(this.model.style==='beautiful') return Colors.beautifulSurface;
     if(this.legacyInterface) return Colors.surface;
     if(Colors.styleID==='glass') return Colors.elevatedGlass;
     return Colors.surface;
   }
   private composerRim(): ResourceColor {
-    if(this.model.style==='beautiful') return this.environment.dark ? '#21FFFFFF' : '#ECEDEF';
+    if(this.model.style==='beautiful') return Colors.beautifulComposerRim;
     return this.legacyInterface ? Colors.divider : PhoneStyle.floatingBorder(this.environment.dark);
   }
   @Builder moreDotsGlyph(tint: ResourceColor) {
@@ -3229,7 +3242,7 @@ export struct Conversation {
             .accessibilityText(tr('chat_lift_remove_quote')).enabled(!this.sending)
             .id('chat.context.quote.remove').onClick(() => this.model.removeMessageQuote(ref))
         }.width('100%').padding({left:Tokens.inset,right:Tokens.fine,top:3,bottom:3})
-          .backgroundColor(this.model.style==='beautiful' ? this.environment.dark ? '#1F2022' : '#F7F8F9' : Colors.control)
+          .backgroundColor(this.model.style==='beautiful' ? Colors.beautifulControl : Colors.control)
           .borderRadius(Tokens.inset).id('chat.context.quote')
       },(ref:Record<string,Object>, index:number) => Wire.text(ref,'msg',Wire.text(ref,'item_id'))+':'+String(index))
       if (this.model.otherContextTitle()) Row({ space: Tokens.gap }) {

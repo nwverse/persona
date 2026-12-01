@@ -221,6 +221,9 @@ type Service struct {
 	// taskRetry is how long a task waits before its one retry after a dropped link (0: taskStartRetryDelay; tests
 	// shorten it).
 	taskRetry time.Duration
+	// startAutoRetry is the wait before each automatic retry of a task start that failed transiently (nil:
+	// startAutoRetryBackoff; tests shorten it, start_auto_retry.go).
+	startAutoRetry []time.Duration
 	// continuePolled, when set (tests), is told each time a sent "Continue"'s guard begins its next read of the agent
 	// (n from 1), after it handled the read before: a test waits on the guard with it (continueTask).
 	continuePolled func(n int)
@@ -233,6 +236,9 @@ type Service struct {
 	// noReportHold: a report goes out without waiting for its Agent's stop (reportStopHold). Tests about what a report
 	// says set it; supervise_slim_test.go's turn it off again.
 	noReportHold bool
+	// discoveredAllowAll: legacy tests whose fake hubs list synthetic non-core launchers set this so they stay focused
+	// on their own behavior; production always keeps it false, and execution_discovered_test.go verifies production opt-in.
+	discoveredAllowAll bool
 	// todoAskAfter is how long a linked to-do goes without progress before its recurring check asks the owner (0:
 	// scheduleAskAfter's floor; tests shorten it, schedule_todo_evidence.go).
 	todoAskAfter time.Duration
@@ -320,6 +326,7 @@ type Service struct {
 	taskFileBook     taskFileBook           // task_files.go: the files tasks handed over, by todo id
 	supervise        superviseBook          // supervise_signals.go
 	progress         progressBook           // supervise_progress.go
+	stuck            stuckBook              // stuck_watch.go
 	preempt          preemptBook            // owner_preempt.go
 	tbriefs          taskBriefBook          // task_brief.go
 	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
