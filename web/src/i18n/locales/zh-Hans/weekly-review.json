@@ -46,5 +46,15 @@
   "review_now": "回顾这一周",
   "none_yet": "还没有回顾。",
   "state_preparing": "整理中",
-  "state_failed": "未生成"
+  "state_failed": "未生成",
+  "meeting": "会议",
+  "meeting_offer": "要不要和 Persona 一起过一遍？挑个时间：",
+  "meeting_none": "接下来几天没有空闲时间。",
+  "meeting_booked": "会议定在 {time}，已放进你的待办日历。",
+  "meeting_change": "改时间",
+  "meeting_keep": "不改了",
+  "meeting_document": "只要文档",
+  "meeting_skip": "这周跳过",
+  "meeting_document_lead": "这周只看文档。改主意了？挑个时间：",
+  "meeting_skipped_lead": "这周不开会。改主意了？挑个时间："
 }

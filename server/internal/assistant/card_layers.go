@@ -63,6 +63,7 @@ const (
 	cardHealthWater        = "health_water"         // health_water.go: the water reminders the owner switched on
 	cardPageAlert          = "page_alert"           // pages_alert.go: a watch page's alert rule newly tripped
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
+	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
 	cardBriefFallback      = "brief_fallback"       // briefing_fallback.go: the briefing itself, when its run failed
 	cardAgentDone          = "agent_done"           // fleet_push.go: a turn finished (the devices' "done" pushes setting)
@@ -171,6 +172,7 @@ var cardCategories = map[string]int{
 	cardHealthWater:   cardCatSubscribed, // a reminder the owner switched on
 	cardPageAlert:     cardCatSubscribed, // a watch page alert the owner switched on
 	cardMinutesReady:  cardCatSubscribed, // the minutes of a recording the owner made
+	cardWeeklyReview:  cardCatSubscribed, // the weekly review the owner scheduled
 	cardDayRecap:      cardCatSubscribed, // the recap the owner subscribed to
 	cardBriefFallback: cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
 	cardAgentDone:     cardCatSubscribed, // the owner's own "done" pushes setting
@@ -605,13 +607,19 @@ func (s *Service) cardStore() Store {
 
 // cardsOn is a copy of the counts of day (2006-01-02).
 func (s *Service) cardsOn(ctx context.Context, day string) []cardCount {
+	rows, _ := s.cardsOnChecked(ctx, day)
+	return rows
+}
+
+// cardsOnChecked is cardsOn paired with whether the card ledger store loaded cleanly.
+func (s *Service) cardsOnChecked(ctx context.Context, day string) ([]cardCount, bool) {
 	b := &s.cards
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.cardsLoadedLocked(ctx) {
-		return nil
+		return nil, false
 	}
-	return slices.Clone(b.days[day])
+	return slices.Clone(b.days[day]), true
 }
 
 // cardTally is one day's count: pushed to the phone in all, of each kind (1-6 decisions, 7 owner-subscribed alerts
@@ -761,6 +769,9 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	text := cardLedgerReport(day, rows)
 	if u := unattendedReport(s.unattendedHandedOut()); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
+	}
+	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
 		if main == "" {

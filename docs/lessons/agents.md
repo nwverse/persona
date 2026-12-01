@@ -842,7 +842,9 @@ What the node quotes for a pane is parsed by the user's own shell: the start fil
 
 ## The pane's shell, not the node's login shell, chooses the start syntax (#18019)
 
-A node running under bash can start a classic herdr pane whose configured `default_shell` is fish. Choosing the start syntax from the login shell wrote a bash `unset` prefix and a `. <file>` line; fish exited 127 before the Agent ran. `freshPaneShells` resolves a new classic pane in this order: the host's report, the innermost foreground shell, herdr's `default_shell`, then the inherited login shell. Other hosts never inherit herdr's configuration. Pass that one result to both `agentStartCommand` and `typeStart`; `TestHerdrFishPaneStartFile` runs their actual output through real fish, while `TestHerdrFreshPaneShellOnUnix` covers the fallbacks.
+A node running under Bash can open a classic herdr pane whose configured `default_shell` is fish. fish can also run a Bash child while reading `conf.d`, so a foreground snapshot can list both shells even when the screen looks quiet (#19432). Choosing Bash in either case writes an `unset` prefix that fish rejects before the Agent runs.
+
+Settle the pane before preparing its command. For classic herdr, use the shell identified by `shell_pid` in the process report when available. A report without that field can still name the pane's shell first. `freshPaneShells` applies the host's launch metadata first and falls back to herdr's `default_shell` and the inherited login shell when the pane's own shell is unknown. The existing-panes path keeps the shell stack it found in the pane the user picked. `TestHerdrFishPaneStartFile` reads the generated script through real fish, and `TestHerdrFreshPaneLaunchWaitsForFish` covers the startup order.
 
 ## Allowing one command for an Agent (2026-11-04, #1300)
 
@@ -850,6 +852,8 @@ A node running under bash can start a classic herdr pane whose configured `defau
   Grant permission with `--allowedTools` when Persona starts claude: it applies only to that session and composes with launcher settings (Claude Code honors only the last `--settings`; rules there either override or are overridden by the launcher's settings).
 - **Allow rules use absolute paths, no wildcards**: `Bash(sh */x/scripts/run.sh *)` also allows an identically named script the Agent wrote in its own directory (acceptEdits doesn't ask before writing); confirmed it actually ran.
   Claude Code splits commands joined with `;` or `&&` and checks each individually; acceptEdits still asks for files under `.claude/`.
+- **An exact path is only as safe as what is at it** (#16265): the assistant's `.claude/skills/persona-office` could be a link the node made to the user's own skill of that name, and the no-ask rule went with it. Issue a rule only after checking that the directory and script are the node's own copy (no link on the way, the bytes the binary carries, the node's stamp naming it), and keep a granted name from being taken by a user's or an extension's skill.
+- **Never rewrite a directory a running session loaded**: a session reads its skills and runs their scripts from its `--plugin-dir` until it ends, so the Agents' plugin lives in `agent-plugin/<version>/`, written once; the next version goes beside it.
 - Once allowed, the command's capabilities no longer require human review: if arguments can specify output paths (`-o`), restrict them inside the command itself.
 - Don't approve test cards meant for the user's phone on their behalf: allow through rules first, or let the user approve.
 

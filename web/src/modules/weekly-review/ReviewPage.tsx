@@ -20,7 +20,7 @@ export function ReviewPage({ path, onToggleSidebar }: ModulePageProps) {
 }
 
 function ReviewView({ id, onToggleSidebar }: { id: string; onToggleSidebar?: () => void }) {
-  const { review, error, reload } = useReview(id);
+  const { review, error, reload, replace } = useReview(id);
   const [starting, setStarting] = useState(false);
   const again = async () => {
     setStarting(true);
@@ -34,7 +34,7 @@ function ReviewView({ id, onToggleSidebar }: { id: string; onToggleSidebar?: () 
       setStarting(false);
     }
   };
-  if (review?.state === "ready") return <Presenter review={review} onToggleSidebar={onToggleSidebar} />;
+  if (review?.state === "ready") return <Presenter review={review} onToggleSidebar={onToggleSidebar} onReview={replace} onStale={reload} />;
   return (
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
