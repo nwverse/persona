@@ -83,12 +83,13 @@ final class FirstMessageFailedTests: XCTestCase {
         try mock("n=0&delay=0")
     }
 
-    /// A space's page launched on its own (`page`: Health's `-openShellPage health`, a domain space's
-    /// `-openAssistantPage space:<slug>`); the scheme for its screenshots from PERSONA_SHOTS_APPEARANCE.
+    /// The app launched on Persona's page (`page` empty) or on a space's page (Health's `-openShellPage health`, a domain
+    /// space's `-openAssistantPage space:<slug>`); the scheme for its screenshots from PERSONA_SHOTS_APPEARANCE.
     @MainActor private func launchPage(_ hub: String, _ page: [String]) -> XCUIApplication {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-demo.on", "NO", "-dev.openChat", ""]
+        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-demo.on", "NO", "-dev.openChat", "",
+                               "-newAssistant", "YES"]
             + page + ["-ui.scheme", ProcessInfo.processInfo.environment["PERSONA_SHOTS_APPEARANCE"] ?? "light"]
         app.launchPinned()
         return app
@@ -99,23 +100,27 @@ final class FirstMessageFailedTests: XCTestCase {
     /// composer with the reason and the failed mark's Resend and Delete, and holds Send (the draft typed meanwhile stays).
     /// Delete frees the composer. Before #19500 Health drew nothing and Send never came back.
     @MainActor func testHealthShowsItsOwnFailedFirstMessage() throws {
-        try pageShowsItsOwnFailedFirstMessage(["-openShellPage", "health"], ready: "health-today", shots: "health")
+        try pageShowsItsOwnFailedFirstMessage(row: "sidebar-health", launch: ["-openShellPage", "health"], ready: "health-today",
+                                              shots: "health")
     }
 
     /// A domain space's home does the same with its own (#19500). Needs the mock's spaces (MOCK_SPACES=1).
     @MainActor func testDomainSpaceShowsItsOwnFailedFirstMessage() throws {
-        try pageShowsItsOwnFailedFirstMessage(["-openAssistantPage", "space:qa-plain"], ready: "space-privacy", shots: "space",
+        try pageShowsItsOwnFailedFirstMessage(row: "sidebar-space-home-qa-plain", section: "sidebar-space-qa-plain",
+                                              launch: ["-openAssistantPage", "space:qa-plain"], ready: "space-privacy", shots: "space",
                                               skipWithout: "needs the mock hub's domain spaces (MOCK_SPACES=1)")
     }
 
-    /// Looked up inside the page's `failed-first-message`: Persona's page under it draws the same message.
-    @MainActor private func pageShowsItsOwnFailedFirstMessage(_ page: [String], ready: String, shots: String,
-                                                               skipWithout: String? = nil) throws {
+    /// The first message is sent from the page opened from the sidebar (`row`), as a person does; the second launch opens
+    /// the page itself (`launch`), and nothing goes back to Persona's page after it. Looked up inside the page's
+    /// `failed-first-message`: Persona's page under it draws the same message.
+    @MainActor private func pageShowsItsOwnFailedFirstMessage(row: String, section: String? = nil, launch: [String], ready: String,
+                                                               shots: String, skipWithout: String? = nil) throws {
         guard let hub else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
         try mock("n=0&delay=0")
-        app = launchPage(hub, page)
-        let home = app.descendants(matching: .any)[ready].firstMatch
-        if let skipWithout, !home.waitForExistence(timeout: 30) { throw XCTSkip(skipWithout) }
+        app = launchPage(hub, [])
+        try openFromSidebar(row, section: section, skipWithout: skipWithout)
+        XCTAssertTrue(app.descendants(matching: .any)[ready].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertTrue(composerField.waitForExistence(timeout: 40), "no composer on the page:\n\(app.debugDescription)")
         if pageFailed.waitForExistence(timeout: 3) { // what an earlier run left
             pageFailedMark.tap()
@@ -129,7 +134,7 @@ final class FirstMessageFailedTests: XCTestCase {
         XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
         app.terminate()
 
-        app = launchPage(hub, page)
+        app = launchPage(hub, launch)
         XCTAssertTrue(app.descendants(matching: .any)[ready].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertTrue(pageFailed.waitForExistence(timeout: 10), "the page draws its own failed first message:\n\(app.debugDescription)")
         XCTAssertTrue(pageFailedMark.exists, "with the failed mark's Resend and Delete")
@@ -146,6 +151,34 @@ final class FirstMessageFailedTests: XCTestCase {
         XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["shell-composer-send"].waitForExistence(timeout: 5), "the composer sends again, its draft kept")
         shot("\(shots)-deleted")
+    }
+
+    /// Opens a space's page from the sidebar, as a person does. A launch argument would open the page again each time
+    /// Persona's page comes back (AssistantView's debug task), over the failed message this test looks for there.
+    /// `section`: a domain space's row, which unfolds its rows when it is collapsed.
+    @MainActor private func openFromSidebar(_ row: String, section: String?, skipWithout: String?) throws {
+        let target = app.buttons[row].firstMatch
+        if !(target.exists && target.isHittable) {
+            let button = app.buttons["assistant-sidebar-button"].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 20), "no sidebar button:\n\(app.debugDescription)")
+            button.tap()
+        }
+        let list = app.descendants(matching: .any)["assistant-sidebar"].firstMatch
+        let scroll = { if list.exists { list.swipeUp() } else { self.app.swipeUp() } }
+        if let section {
+            let header = app.buttons[section].firstMatch
+            _ = header.waitForExistence(timeout: 10)
+            for _ in 0..<6 where !(header.exists && header.isHittable) { scroll() }
+            guard header.exists, header.isHittable else {
+                if let skipWithout { throw XCTSkip(skipWithout) }
+                return XCTFail("no \(section) in the sidebar:\n\(app.debugDescription)")
+            }
+            if (header.value as? String)?.contains("已收起") == true { header.tap() } // i18n-ignore
+        }
+        _ = target.waitForExistence(timeout: 10)
+        for _ in 0..<6 where !(target.exists && target.isHittable) { scroll() }
+        XCTAssertTrue(target.exists && target.isHittable, "no \(row) in the sidebar:\n\(app.debugDescription)")
+        target.tap()
     }
 
     /// A space page's own failed first message (`FailedFirstMessage`), its failed mark, the mark's Delete and the page's
