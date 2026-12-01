@@ -546,7 +546,7 @@ describe("SpaceMenu controlled deps, view separation, snapshot caching, fencing,
         deps={{ ...deps, renderMenu: undefined, nodeDeps: undefined, nodeItems: [{ key: "danger", label: "Close", confirm: "Really close?", onSelect: confirmSelect }] }}
       />,
     ));
-    const closeRow = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) => el.textContent?.includes("Close"))!;
+    const closeRow = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) => el.textContent?.includes("Close") && !el.textContent.includes("Close Space"))!;
     await act(async () => closeRow.click());
     expect(document.body.textContent).toContain("Really close?");
 

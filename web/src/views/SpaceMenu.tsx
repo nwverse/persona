@@ -5,6 +5,7 @@ import { isSpaceMuted, unreadOf, type SpaceLike } from "../lib/agent-filter";
 import type { AgentMutes } from "../lib/agent-groups";
 import { credentialOwner, errorText } from "../lib/api";
 import { shownManager } from "../lib/manager-choice";
+import { closeSpaceTarget, openCloseSpace } from "../lib/space-close";
 import { isSpacePinned, type AgentPins } from "../lib/pins";
 import { getState, refresh, refreshTodos, setSpacesSupported, useStore } from "../lib/store";
 import { findTodoForSpace, isLegacySpacesRouteError, unlinkSpaceFromTodo, type Todo } from "../lib/todos";
@@ -609,6 +610,17 @@ export function SpaceMenu({
             onSelect: () => newWorktree(source),
           })),
         } : {}),
+      }] : []),
+      // Close Space… (#19207): the hub closes every Agent here and the terminal workspace in one guarded step, after a
+      // preview the dialog shows (lib/space-close.ts)
+      ...(sp.sessions.some((s) => !s.assistant) ? [{
+        key: "close-space",
+        label: t("space-close.menu"),
+        icon: "x" as const,
+        danger: true,
+        divider: true,
+        disabled: !online,
+        onSelect: () => openCloseSpace(closeSpaceTarget(sp, Object.values(getState().sessions ?? {}).flat())),
       }] : []),
     ];
 
