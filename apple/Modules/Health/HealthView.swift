@@ -334,6 +334,9 @@ struct HealthView: View {
             .frame(maxWidth: ChatView.readableWidth)
             .frame(maxWidth: .infinity)
             .background(Theme.groupedPage.ignoresSafeArea(edges: .bottom))
+            // Its whole height before the list, which scrolls: a failed first message over the composer (#19500) with the
+            // keyboard up on a small phone would otherwise be squeezed.
+            .layoutPriority(1)
         }
         .background(Theme.groupedPage)
         .keepsHeightUnderUndockedKeyboard() // the composer stays at the bottom under a floating keyboard (#2565)

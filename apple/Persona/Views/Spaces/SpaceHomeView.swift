@@ -120,6 +120,9 @@ struct SpaceHomeView: View {
                 .frame(maxWidth: ChatView.readableWidth)
                 .frame(maxWidth: .infinity)
                 .background(Theme.groupedPage.ignoresSafeArea(edges: .bottom))
+                // Its whole height before the list, which scrolls: with the keyboard up, a failed first message over the
+                // composer (#19500) left the privacy line one line, cut.
+                .layoutPriority(1)
         }
         .keepsHeightUnderUndockedKeyboard()
     }
