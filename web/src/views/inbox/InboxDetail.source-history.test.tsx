@@ -124,18 +124,27 @@ afterEach(async () => {
   history.replaceState(null, "", "/");
 });
 
+// Pin is a row of the item's ⋯ (the quick actions, 2026-12): open it, look, close it again
+const pinRow = () => {
+  const more = host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!;
+  act(() => more.click());
+  const row = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((r) => r.textContent?.includes("Pin 消息")) ?? null;
+  act(() => more.click());
+  return row;
+};
+
 describe("a chat item's event keeps its chat collapsed, extension page or not", () => {
   it("mounts the chat and Pin only after Original expands it", async () => {
     await draw(chatItem());
     expect(host.querySelector('[data-event-body="embedded"]')).toBeNull();
     expect(host.querySelector("[data-chat-body]")).toBeNull();
     expect(host.querySelector("[data-extension-inbox]")).toBeNull();
-    expect(host.querySelector('button[aria-label="Pin 消息"]')).toBeNull();
+    expect(pinRow()).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="inbox-original-row-toggle"]')!.click());
     await flush();
     expect(host.querySelector('[data-event-body="embedded"]')).not.toBeNull();
     expect(host.querySelector("[data-chat-body]")).not.toBeNull();
-    expect(host.querySelector('button[aria-label="Pin 消息"]')).not.toBeNull();
+    expect(pinRow()).not.toBeNull();
   });
 
   it("a chain entry expands and focuses the chat in place, adding no history entry", async () => {

@@ -841,7 +841,7 @@ describe("收件箱事件：列表", () => {
     expect(row(conclusion.id).closest("[data-section]")?.getAttribute("data-section")).toBe("fyi");
     // In progress never folds: no toggle on its title, its rows always shown
     const working = host.querySelector('[data-section="working"]')!;
-    expect(working.querySelector("[aria-expanded]")).toBeNull();
+    expect(working.querySelector("[aria-expanded]:not([data-row-action])")).toBeNull(); // a row's to-do menu is not a fold
     expect(working.querySelector(`[data-item="${waiting.id}"]`)).not.toBeNull();
     expect(host.querySelector('[data-section="action"] [aria-expanded]')).not.toBeNull();
   });

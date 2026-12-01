@@ -104,7 +104,14 @@ const expectToggles = (open: boolean) => {
   expect(row?.getAttribute("aria-expanded")).toBe("false");
 };
 const embedded = () => host.querySelector('[data-event-body="embedded"]');
-const pin = () => host.querySelector(`button[aria-label="${t("inbox-inboxdetail.pin_messages")}"]`);
+// Pin is a row of the item's ⋯ (the quick actions, 2026-12): open it, look, close it again
+const pin = () => {
+  const more = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("inbox-inboxdetail.more")}"]`)!;
+  act(() => more.click());
+  const row = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((r) => r.textContent?.includes(t("inbox-inboxdetail.pin_messages"))) ?? null;
+  act(() => more.click());
+  return row;
+};
 const conversationReads = () => calls.list.filter((c) => c.path.includes("/lark/conversations/f1/messages?"));
 const readReports = () => calls.list.filter((c) => c.method === "POST" && /\/lark\/conversations\/f1\/read(?:\?|$)/.test(c.path));
 

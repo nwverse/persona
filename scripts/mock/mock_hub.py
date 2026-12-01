@@ -13046,10 +13046,51 @@ def inbox_done_days(query):
 
 def inbox_for(query):
     """The list as the hub gives it: connectors' items only with ?sources=all."""
-    if MOCK_INBOX_SHOWCASE:
+    if MOCK_INBOX_SHOWCASE:  # the shared showcase as written (spec/fixtures), nothing added
         return copy.deepcopy(INBOX)
     all_sources = (query.get("sources") or [""])[0] == "all"
-    return [dict({k: v for k, v in x.items() if k != "context"}, version=inbox_version(x)) for x in INBOX if all_sources or "connector" not in x]
+    return [inbox_offers(dict({k: v for k, v in x.items() if k != "context"}, version=inbox_version(x))) for x in INBOX if all_sources or "connector" not in x]
+
+
+# What an item offers (#19151, docs/protocol/protocol.md "Item offers"; assistant/inboxoffer): can_reply / can_draft on every
+# listed item, and on its page (GET /api/v1/inbox/{id}) `handoff`: the one-tap asks in the request's language and the three
+# Agents that changed last and can take it (live, on a computer that is online), with how many more. A rough copy of the
+# manager's rules. MOCK_INBOX_OFFERS=old: a manager from before them, which sends none of these.
+INBOX_OFFERS_OLD = os.environ.get("MOCK_INBOX_OFFERS") == "old"
+HANDOFF_PRESET_WORDS = {  # server/internal/i18n/locales/*/assistant-inbox_handoff.json
+    "zh-Hans": [("summarize", "总结并建议回复", "总结一下，告诉我要做什么，给出建议的回复"), ("background", "查背景", "查清楚背景再告诉我"),
+                ("handle", "帮我处理", "直接帮我处理，回复前先问我")],
+    "en": [("summarize", "Summarize & suggest reply", "Summarize it, tell me what to do, and suggest a reply"),
+           ("background", "Look into it", "Look into the background, then tell me"), ("handle", "Handle it", "Handle it for me, but ask before replying")],
+    "ja": [("summarize", "要約して返信案", "要約して、やるべきことと返信案を教えてください"), ("background", "背景を調べる", "背景を調べてから教えてください"),
+           ("handle", "代わりに対応", "代わりに対応してください。返信前に確認してください")],
+}
+
+
+def inbox_offers(x):
+    """can_reply: a way back to its source; can_draft: that, open, and no suggested reply waiting."""
+    if INBOX_OFFERS_OLD or not isinstance(x, dict): return x
+    c, s = x.get("connector") or {}, x.get("suggestion") or {}
+    reply = bool(x.get("lark") or x.get("mail") or x.get("doc") or x.get("moment") or c.get("can_reply"))
+    waiting = s.get("kind") == "reply" and not s.get("handback")
+    return dict(x, can_reply=reply, can_draft=reply and not x.get("done_at") and not waiting)
+
+
+def inbox_handoff_offers(lang):
+    agents = [r for r in all_sessions() if not r.get("assistant") and not r.get("archived") and machine_online(r["machine_id"])
+              and r.get("status") != "offline" and r.get("state") != "offline"]
+    agents.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    names = {m["id"]: m.get("name") or m["id"] for m in MACHINES}
+    targets = [{"machine_id": r["machine_id"], "session_id": r["session_id"], "title": r.get("title") or os.path.basename((r.get("cwd") or "").rstrip("/")),
+                "machine": names.get(r["machine_id"], r["machine_id"]), "active_at": r.get("updated_at") or ago()} for r in agents[:3]]
+    return {"presets": [{"id": i, "title": title, "ask": ask} for i, title, ask in HANDOFF_PRESET_WORDS[lang]],
+            "targets": targets, "more": max(0, len(agents) - 3)}
+
+
+def inbox_page(x, lang):
+    """GET /api/v1/inbox/{id}: the item with its offers and, from a manager that sends them, its hand-off."""
+    out = inbox_offers(x)
+    return out if INBOX_OFFERS_OLD else dict(out, handoff=inbox_handoff_offers(lang))
 
 
 # New items waiting for triage (GET /api/v1/inbox `triage`, #1773; the hub's inbox_admit.go). Unset: no `triage` at all,
@@ -28241,7 +28282,7 @@ class H(BaseHTTPRequestHandler):
                 x = next((x for x in INBOX if x["id"] == iid), None)
                 if x is not None: return self.send_json(x)
             for x in INBOX + INBOX_HISTORY:  # an item done long ago: the history's (#2200)
-                if x["id"] == iid: return self.send_json(dict(x, context=x.get("context") or x["preview"]))
+                if x["id"] == iid: return self.send_json(inbox_page(dict(x, context=x.get("context") or x["preview"]), cron_lang(self.headers.get("Accept-Language"))))
         if p.startswith("/api/v1/mail/messages/") and p.count("/") == 6:  # …/{aid}/{uid}
             uid = int(p.rsplit("/", 1)[1]) if p.rsplit("/", 1)[1].isdigit() else -1
             if uid in MAIL_MESSAGES: return self.send_json({"message": MAIL_MESSAGES[uid]})

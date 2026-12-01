@@ -41,7 +41,10 @@ import { UnreadNotice } from "./UnreadNotice";
 import { EventMark } from "./InboxEvent";
 import { todoForwardLabel } from "./InboxTaskLinks";
 import { canMerge, mergeItems } from "../../lib/inbox-actions";
-import { openTodoDialog } from "./InboxTodoDialog";
+import { dueMenu, openTodoDialog } from "./InboxTodoDialog";
+import { backgroundPreset } from "./InboxHandOff";
+import { queueHandOff, rowTarget } from "./handoff-send";
+import { handOffPresets } from "../../lib/inbox-handoff";
 import { FolderBar, FolderLine, FolderSettingsDialog, openFolderDialog, useFoldersShown } from "./InboxFolders";
 import { folderCrumbs, UNFILED } from "../../lib/inbox-folders";
 import { AgentWorking, Chip, Count, DraftCard, Glyph, ItemAvatar, Spark, StatusMenu, Tag, type GlyphName } from "./InboxParts";
@@ -978,8 +981,9 @@ function GroupClearMenu({ clear }: { clear: GroupClear }) {
   );
 }
 
-/** Room for the row's "Done" check, always shown on a touch screen (#4141), right of the time. */
-const TOUCH_DONE_ROOM = "[@media(hover:none)]:mr-8";
+/** Room for the row's buttons, always shown on a touch screen (#4141), right of the time: "Move back" alone on a done
+ *  row, three on an open one. */
+const touchRoom = (done: boolean) => (done ? "[@media(hover:none)]:mr-8" : "[@media(hover:none)]:mr-20");
 
 /** The row's "Done" / "Move back": on a touch screen marking done says so with "Undo", since a tap there can be a slip. */
 export async function markFromRow(it: InboxItem, done: boolean, touch = isNoHover()): Promise<void> {
@@ -1021,10 +1025,10 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             {label && <Tag urgent={labelIsUrgent(it)}>{label}</Tag>}
             {it.todo_forward && <Tag urgent={it.todo_forward.status === "fallback" || it.todo_forward.status === "failed"}><span data-inbox-forward-badge={it.todo_forward.status}>{todoForwardLabel(it.todo_forward.status)}</span></Tag>}
             <span className="flex-1" />
-            <span className={cx("shrink-0 text-[11.5px] text-ink-3 tabular-nums group-focus-within:invisible group-hover:invisible", TOUCH_DONE_ROOM)}>{shortTime(it.updated_at)}</span>
+            <span className={cx("shrink-0 text-[11.5px] text-ink-3 tabular-nums group-focus-within:invisible group-hover:invisible", touchRoom(done))}>{shortTime(it.updated_at)}</span>
           </span>
-          {/* on a touch screen the check's 44 pt tap area reaches this line: keep the summary and count clear of it */}
-          <span className="mt-0.5 flex items-start gap-2 [@media(hover:none)]:pr-8">
+          {/* on a touch screen the buttons' 44 pt tap areas reach this line: keep the summary and count clear of them */}
+          <span className={cx("mt-0.5 flex items-start gap-2", done ? "[@media(hover:none)]:pr-8" : "[@media(hover:none)]:pr-20")}>
             <span className="min-w-0 flex-1">
               {it.summary ? (
                 <>
@@ -1070,22 +1074,40 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
           {mark}
         </div>
       )}
-      {/* Shown on hover with a mouse; on a touch screen (no hover, #4141) always there as a check beside the time, so an
-          item is marked without opening it, with "Undo" in the toast in case the tap was a slip. */}
-      {!picking && <button
-        type="button"
-        onClick={() => void markFromRow(it, !done)}
-        aria-label={done ? t("inbox-inboxlist.move_back_title") : t("inbox-inboxlist.mark_done_title")}
-        className="touch-hit absolute top-2.5 right-2.5 flex h-6 items-center gap-1 rounded-[7px] bg-surface px-2 text-[11.5px] font-medium whitespace-nowrap text-ink-2 opacity-0 shadow-btn transition-opacity duration-150 group-focus-within:opacity-100 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:justify-center [@media(hover:none)]:px-0 [@media(hover:none)]:opacity-100"
-        title={done ? t("inbox-inboxlist.move_back_title") : t("inbox-inboxlist.mark_done_title")}
-      >
-        {done ? <Glyph name="undo" size={12} stroke={2.2} /> : <Icon name="check" size={12} stroke={2.6} />}
-        <span className="[@media(hover:none)]:hidden">{done ? t("inbox-inboxlist.move_back") : t("inbox-inboxlist.done")}</span>
-      </button>}
+      {/* Shown on hover with a mouse; on a touch screen (no hover, #4141) always there beside the time, so an item is
+          looked into, made a to-do or marked without opening it, with "Undo" in the toast in case the tap was a slip. */}
+      {!picking && <RowActions it={it} done={done} />}
       {menu && <Menu anchor={menu.anchor ?? null} point={menu.point} onClose={() => setMenu(null)} width={224} items={rowMenu(it, done, folder !== undefined)} />}
     </div>
   );
 });
+
+/** A row's own buttons (the 2026-12 quick actions): Look into it (handed to where its source went last time, behind a
+ *  toast with Undo), Add to to-dos ⌄ (the due times), Done; a done row has Move back. */
+function RowActions({ it, done }: { it: InboxItem; done: boolean }) {
+  const due = useMenu();
+  const look = it.source !== "assistant" && !done ? backgroundPreset(handOffPresets()) : undefined;
+  const button = "touch-hit flex size-6 shrink-0 items-center justify-center rounded-[7px] bg-surface text-ink-2 shadow-btn transition-colors duration-150 hover:text-ink";
+  return (
+    <div data-row-actions className="absolute top-2.5 right-2.5 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-focus-within:opacity-100 group-hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 [@media(hover:none)]:opacity-100">
+      {look && (
+        <button type="button" onClick={() => queueHandOff(it, rowTarget(it), { preset: look })} aria-label={look.title} title={look.title} data-row-action="background" className={button}>
+          <Icon name="search" size={12} stroke={2.4} />
+        </button>
+      )}
+      {!done && (
+        <button type="button" onClick={due.open} aria-haspopup="menu" aria-expanded={Boolean(due.anchor)} aria-label={t("inbox-inboxlist.todo_add_short")} title={t("inbox-inboxlist.todo_add_short")} data-row-action="todo" className={button}>
+          <Icon name="todo" size={12} stroke={2.2} />
+        </button>
+      )}
+      <button type="button" onClick={() => void markFromRow(it, !done)} aria-label={done ? t("inbox-inboxlist.move_back_title") : t("inbox-inboxlist.mark_done_title")}
+        title={done ? t("inbox-inboxlist.move_back_title") : t("inbox-inboxlist.mark_done_title")} data-row-action={done ? "undone" : "done"} className={button}>
+        {done ? <Glyph name="undo" size={12} stroke={2.2} /> : <Icon name="check" size={12} stroke={2.6} />}
+      </button>
+      {due.anchor && <Menu anchor={due.anchor} onClose={due.close} align="right" width={200} items={dueMenu([it])} />}
+    </div>
+  );
+}
 
 /** A row's menu: "Done" (or "Move back"), then "Mute this repository / chat / sender" with the name under it (iOS InboxView.rowMenu),
  *  and "Move to folder…" when the list shows folders. */

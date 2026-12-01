@@ -290,6 +290,8 @@ describe("external sources in work and Inbox", () => {
     await click("Cancel", dialog());
 
     await render(<InboxDetail loaded item={inboxItem} />);
+    // a row of the item's ⋯ since the Inbox quick actions (2026-12)
+    await click("More");
     await click("Connect source to direction or to-do");
     await wait(() => expect(dialog().textContent).toContain("Channel default"));
     expect(policyOptions()).toEqual(workOptions);
