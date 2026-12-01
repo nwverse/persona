@@ -48,7 +48,9 @@ describe("catalog-backed By repo projection", () => {
     expect(rows([], options(catalog)).map((w) => w.workspace?.source_id)).toEqual(["orca-first", "orca-second", "paseo"]);
     // Unpinned in Orca: back to the ordinary order at the next catalog read.
     const unpinned = catalog.map((w) => ({ ...w, pin_order: undefined, pinned_at: undefined }));
-    expect(buildRepoMachineTree([], machines, options(unpinned, { showEmptyWorkspaces: true }))[0].repos[0].worktrees
+    const plainTree = buildRepoMachineTree([], machines, options(unpinned, { showEmptyWorkspaces: true }))[0];
+    expect(plainTree.repos.map((r) => r.name)).toEqual(["Alpha", "Beta", "Project A"]);
+    expect(plainTree.repos[2].worktrees
       .map((w) => w.workspace?.source_id)).toEqual(["main", "orca-second", "plain", "orca-first"]);
   });
 
