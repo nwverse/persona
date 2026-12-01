@@ -338,6 +338,43 @@ describe("main conversation first-screen cache", () => {
     expect(ids()).toEqual(["other-session"]);
   });
 
+  it("does not merge a pre-page replay without the pending history token into a replacement", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    expect(calls).toHaveLength(1); // the replacement's newest page is still on its way
+    // An older node's backlog carries no history token: this pre-page replay still describes the superseded file.
+    push({ items: [item("old-opening", 1, "Old opening"), item("old-tail", 2, "Old tail")], from_seq: 0, to_seq: 11, has_more: true });
+    expect(ids()).toEqual(["question", "answer"]); // the kept view must not change while replacing
+    await answer({ items: [item("new-history", 1)], history: "v2", has_more: false, to_seq: 1 });
+    expect(ids()).toEqual(["new-history"]);
+    expect(shown.history).toBe("v2");
+  });
+
+  it("keeps the committed view when a history-less empty replay precedes a failed replacement read", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    // An empty pre-page replay from the old watch cannot stand in for the replacement's page.
+    push({ items: [], from_seq: 0, to_seq: 0, has_more: false });
+    await fail();
+    expect(ids()).toEqual(["question", "answer"]);
+    expect(shown.hasMore).toBe(true);
+  });
+
+  it("accepts a pre-page replay that carries the pending history token", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    push({ items: [item("replacement", 1)], history: "v2", from_seq: 0, to_seq: 1, has_more: false });
+    await fail();
+    expect(ids()).toEqual(["replacement"]);
+    expect(shown.history).toBe("v2");
+  });
+
   it("drops an older page that resolves after a rewrite push but before effect cleanup", async () => {
     render();
     await answer({ items: saved().items, history: "v1", has_more: true });
