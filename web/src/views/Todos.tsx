@@ -25,6 +25,7 @@ import { useTodoDialogs } from "../features/todos/dialogs/useTodoDialogs";
 import { applyDetailReorganize, useTodoReorganize } from "../features/todos/dialogs/useTodoReorganize";
 import { TodoList } from "../features/todos/list/TodoList";
 import { useTodoList } from "../features/todos/list/useTodoList";
+import { clearOnlyTodos, useOnlyTodos } from "../lib/todo-only";
 import { moveTodo, useTodoCompletion } from "../features/todos/todo-actions";
 import { TodoViewHeader } from "../features/todos/TodoViewHeader";
 import { calendarRoute, useTodoCalendarNavigation } from "../features/todos/useTodoCalendarNavigation";
@@ -155,7 +156,9 @@ function TodosWorkspace({
   }, [linkGone]);
 
   const projection = useTodoProjection({ todos, serverBoard, boardOn, todosV2, assistant, lookup, owner, repositoryManager });
-  const list = useTodoList({ todos, todosLoaded, todosV2, selectedId, repositoryManager, lookup, interactions, projection });
+  // a set another page sent the list to (Overview's "N more overdue"): just them, until Show all or the page is left
+  const only = useOnlyTodos();
+  const list = useTodoList({ todos, todosLoaded, todosV2, selectedId, repositoryManager, lookup, interactions, projection, only: only?.ids });
   const { requestMode, defaultTodo, clearBlockerFor } = list;
   const reorganize = useTodoReorganize({ visibleTodoIds: list.visibleTodoIds, todosV2, calendarOn, requestMode });
   const seen = useTodoSeen({ owner, todos, lookup, selectedId, boardOn, projection, layoutReady: layout !== null });
@@ -422,6 +425,7 @@ function TodosWorkspace({
               onAdd={dialogs.openNew}
               onShowList={() => showView("list")}
               onMove={moveTodo}
+              onToggleDone={toggleDone}
             />
           </div>
           {selectedTodo && (
@@ -457,6 +461,12 @@ function TodosWorkspace({
               !boardOn && detailOnNarrow && "max-md:hidden",
             )}
           >
+            {only && !boardOn && !calendarOn && (
+              <div data-todos-only className="flex items-center gap-2 border-b border-line px-4 py-2 text-meta text-ink-2">
+                <span className="min-w-0 flex-1 truncate">{t("todos.only_from_overview", { count: only.count })}</span>
+                <button type="button" onClick={clearOnlyTodos} className="shrink-0 font-medium text-accent-ink hover:underline">{t("todos.show_all")}</button>
+              </div>
+            )}
             <TodoList
               model={list}
               projection={projection}

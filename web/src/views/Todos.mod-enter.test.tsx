@@ -149,7 +149,8 @@ describe("⌘↩ / Ctrl+↩ in the To-dos page's dialogs", () => {
   });
 
   it("records a decision from its reason", async () => {
-    await act(async () => button(t("todos.add_decision"))!.click());
+    // a to-do with none has its "+" chip (D-6), which opens the same dialog
+    await act(async () => button(t("todos.detail_add_decision"))!.click());
     await flush();
     await write(dialog()!.querySelector<HTMLInputElement>("#decision-question")!, "Which hotel?");
     await write(dialog()!.querySelector<HTMLInputElement>("#decision-choice")!, "The one by the station");

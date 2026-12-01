@@ -6,13 +6,14 @@ import { formatDate, t } from "../../i18n";
 import type { AgendaRow, FollowRow, RecapRow } from "../../lib/morning";
 import type { Todo } from "../../lib/todos";
 import { href, onLinkClick, type Route } from "../../lib/router";
+import { showOnlyTodos } from "../../lib/todo-only";
 import { todoLook } from "../../lib/todo-wait-reason";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { clock, Quiet, Rule } from "./MorningParts";
 
-function Line({ to, className, children }: { to: Route; className?: string; children: React.ReactNode }) {
-  return <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className={cx("min-w-0 hover:underline", className)}>{children}</a>;
+function Line({ to, className, children, before }: { to: Route; className?: string; children: React.ReactNode; /** Runs as the link is followed. */ before?: () => void }) {
+  return <a href={href(to)} onClick={(e) => { before?.(); onLinkClick(e, to); }} className={cx("min-w-0 hover:underline", className)}>{children}</a>;
 }
 
 /** Since yesterday, newest first: a time, a tick or a cross on a thread, the title and why one failed. */
@@ -76,7 +77,7 @@ export function FollowUps({ rows, moreOverdue = [] }: { rows: FollowRow[]; moreO
         );
       })}
       {moreOverdue.length > 0 && (
-        <Line to={{ name: "todos" }} className="flex items-center gap-1 border-t border-line py-2.5 text-tree-row text-ink-2 hover:text-ink">
+        <Line to={{ name: "todos", view: "list" }} before={() => showOnlyTodos(moreOverdue.map((x) => x.id))} className="flex items-center gap-1 border-t border-line py-2.5 text-tree-row text-ink-2 hover:text-ink">
           {t("overview-morning.more_overdue", { count: moreOverdue.length })}
           <Icon name="chevronRight" size={11} className="text-ink-3" />
         </Line>

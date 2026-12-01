@@ -115,7 +115,9 @@ export const TodoTriageSection = memo(function TodoTriageSection({
       </button>
       {!folded && section === "shelved" && <p className="px-2.5 pb-1 text-[11.5px] text-ink-3">{t("todos.shelved_hint")}</p>}
       {!folded && (
-        <div className="flex flex-col gap-1 pt-0.5">
+        // the default rows sit on the list, a hairline between them and none under the last (D-5: in CSS, so a reorder
+        // redraws no row); todos_v2's rows keep their gap
+        <div className={cx("flex flex-col pt-0.5", slim ? "gap-1" : "[&>:last-child>[data-todo]:last-child>:last-child]:border-transparent")}>
           {groups.map((g) => (
             <TodoTriageRow
               key={g.key}
