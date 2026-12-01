@@ -148,4 +148,15 @@ class ShellPanesTest {
             assertFalse(route.toString(), isInboxDestination(route))
         }
     }
+
+    @Test fun inboxToastDockFollowsOnlyTheVisibleList() {
+        assertTrue(inboxListVisible(hostShown = true, detailOpen = false, twoPanes = false, listHidden = false))
+        assertFalse(inboxListVisible(hostShown = false, detailOpen = false, twoPanes = false, listHidden = false))
+        assertFalse(inboxListVisible(hostShown = true, detailOpen = true, twoPanes = false, listHidden = true))
+        assertTrue("the list remains the dock beside an item", inboxListVisible(
+            hostShown = true, detailOpen = true, twoPanes = true, listHidden = false))
+        assertFalse(inboxListVisible(hostShown = true, detailOpen = true, twoPanes = true, listHidden = true))
+        assertFalse("a settings sheet owns the foreground", inboxListVisible(
+            hostShown = true, detailOpen = false, twoPanes = false, listHidden = false, settingsOpen = true))
+    }
 }

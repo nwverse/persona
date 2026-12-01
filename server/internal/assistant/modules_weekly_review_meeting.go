@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -55,4 +56,14 @@ func (p weeklyReviewPort) CancelMeeting(ctx context.Context, id wireids.TodoID) 
 		return err
 	}
 	return nil
+}
+
+// Push is the assistant's own push (pushResult) with the page it opens; the owner's settings decide where it rings.
+func (p weeklyReviewPort) Push(ctx context.Context, title, body, link string) error {
+	if !assistantwire.PushLinkOK(link) {
+		return errors.New("weekly review push: not an app path: " + link)
+	}
+	_, err := p.s.pushResult(withCard(ctx, cardWeeklyReview), Notification{Subtitle: "Persona", Title: title, Body: body, Level: assistantwire.LevelP2,
+		RelatedKey: "weekly-review:" + link, Link: link})
+	return err
 }

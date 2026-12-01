@@ -341,7 +341,9 @@ export struct DirectionsSheet {
                     if (dir.counts.needs_you > 0) {
                       PersonaStatusPill({
                         tone: 'needs',
-                        label: tr('directions_count_needs_you').replace('{count}', String(dir.counts.needs_you)),
+                        label: dir.counts.needs_you === 1
+                          ? tr('directions_count_needs_you_one')
+                          : tr('directions_count_needs_you').replace('{count}', String(dir.counts.needs_you)),
                         showDot: true
                       })
                     }
@@ -520,14 +522,16 @@ export struct DirectionsSheet {
           Column({ space: Tokens.spaceXs }) {
             Row() {
               PersonaSectionLabel({
-                text: tr('directions_added_here_title'),
-                trailing: this.detail ? String(this.detail.sessions.length) : ''
+                text: this.detail && this.detail.sessions.length > 0
+                  ? tr('directions_added_here_title') + ' · ' + String(this.detail.sessions.length)
+                  : tr('directions_added_here_title')
               }).layoutWeight(1)
 
               if (this.detail && this.detail.sessions.length > 0) {
                 Button(tr(this.foldedFiled ? 'directions_expand_all' : 'directions_collapse_all'), { type: ButtonType.Normal })
                   .buttonStyle(ButtonStyleMode.TEXTUAL)
                   .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
                   .fontSize(Tokens.typeCaption)
                   .fontColor(Colors.link)
                   .backgroundColor(Color.Transparent)
@@ -636,12 +640,13 @@ export struct DirectionsSheet {
   }
 
   @Builder filedSessionRow(filed: DirectionFiledSession) {
+    this.filedSessionRowContent(filed, resolveFiledSessionStanding(filed, this.liveStateFor(filed.machine_id, filed.session_id)))
+  }
+
+  @Builder filedSessionRowContent(filed: DirectionFiledSession, standing: DirectionStandingInfo) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceM }) {
-        this.liveStatusDot(
-          resolveFiledSessionStanding(filed, this.liveStateFor(filed.machine_id, filed.session_id)).kind,
-          resolveFiledSessionStanding(filed, this.liveStateFor(filed.machine_id, filed.session_id)).tone
-        )
+        this.liveStatusDot(standing.kind, standing.tone)
         Column({ space: Tokens.spaceXxs }) {
           Row({ space: Tokens.spaceS }) {
             Text(filed.title || tr('agent_untitled'))
@@ -653,14 +658,15 @@ export struct DirectionsSheet {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            if (resolveFiledSessionStanding(filed, this.liveStateFor(filed.machine_id, filed.session_id)).labelKey) {
-              Text(tr(resolveFiledSessionStanding(filed, this.liveStateFor(filed.machine_id, filed.session_id)).labelKey))
-                .fontSize(Tokens.typeCaption)
-                .fontColor(this.dotColor(resolveFiledSessionStanding(filed, this.liveStateFor(filed.machine_id, filed.session_id))))
-                .maxLines(1)
+            if (standing.labelKey) {
+              PersonaStatusPill({
+                tone: standing.tone,
+                label: tr(standing.labelKey)
+              })
             }
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
 
           Text(tr(filed.source === 'leader' ? 'directions_added_by_leader' : 'directions_added_by_you'))
             .fontSize(Tokens.typeCaption)

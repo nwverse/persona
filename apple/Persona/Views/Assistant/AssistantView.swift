@@ -305,7 +305,8 @@ struct AssistantView: View {
                 // conversation, with what needs the user over the composer. The iPad keeps `AssistantHome`.
                 ShellHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: $starterLauncher,
                           launcherModel: $starterModel, mode: $starterMode,
-                          effort: $starterEffort, openInbox: openFromOutside, resend: resend, delete: deleteFailed) { text, images in
+                          effort: $starterEffort, openInbox: openFromOutside,
+                          resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear {
@@ -317,7 +318,8 @@ struct AssistantView: View {
             } else {
                 AssistantHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: $starterLauncher,
                               launcherModel: $starterModel, mode: $starterMode,
-                              effort: $starterEffort, resend: resend, delete: deleteFailed) { text, images in
+                              effort: $starterEffort,
+                              resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
                     Task { await start(text, images) }
                 }
                 .onAppear { NewChatCheck.shared.homeAppeared() }
@@ -865,13 +867,16 @@ struct AssistantView: View {
     private var healthShellPage: ModuleShellPlace? { Modules.registry.shellPage(id: SidebarRoute.healthPage) }
 
     /// Health's home with what it shares with Persona's new conversation: the launcher, model, mode and effort picked in
-    /// the shell composer, and a start in the health space.
+    /// the shell composer, a start in the health space, and its own failed first message (`spaceFailure`).
     @ViewBuilder private var healthPage: some View {
         if let page = healthShellPage {
-            page.page(PersonaHostApp.ShellContext(disabled: shownStart != nil, launcher: healthLauncherPick, launcherModel: healthModelPick,
-                                                  mode: $starterMode, effort: $starterEffort) { text, images in
-                Task { await start(text, images, space: Session.healthSpace) }
-            })
+            let failed = spaceFailure(Session.healthSpace)
+            page.page(PersonaHostApp.ShellContext(disabled: pending != nil || failed != nil, launcher: healthLauncherPick,
+                                                  launcherModel: healthModelPick, mode: $starterMode, effort: $starterEffort,
+                                                  send: { text, images in Task { await start(text, images, space: Session.healthSpace) } },
+                                                  failed: failed,
+                                                  resend: { resend(spaceFailure(Session.healthSpace)) },
+                                                  delete: { deleteFailed(spaceFailure(Session.healthSpace)) }))
         }
     }
 
@@ -917,8 +922,10 @@ struct AssistantView: View {
     @ViewBuilder private func spacePage(_ page: DomainSpacePage) -> some View {
         switch page {
         case .home(let slug):
-            SpaceHomeView(slug: slug, disabled: shownStart != nil, launcher: healthLauncherPick, launcherModel: healthModelPick,
+            let failed = spaceFailure(slug)
+            SpaceHomeView(slug: slug, disabled: pending != nil || failed != nil, launcher: healthLauncherPick, launcherModel: healthModelPick,
                           mode: $starterMode, effort: $starterEffort,
+                          failed: failed, resend: { resend(spaceFailure(slug)) }, delete: { deleteFailed(spaceFailure(slug)) },
                           send: { text, images in Task { await start(text, images, space: slug) } },
                           leave: { leavePlace() })
                 .id(slug)
@@ -1024,19 +1031,29 @@ struct AssistantView: View {
         pending ?? shownFailure.map { PendingStart(text: $0.text, imageCount: $0.images.count, failed: $0) }
     }
 
-    /// The failed first message this page shows: the latest sent from the manager it shows, or from Health.
+    /// The failed first message this page shows: the latest sent from the manager it shows, or from a space (Health's
+    /// included), whose start is shown coming here.
     private var shownFailure: FailedStart.Message? {
         failedStart.messages.last { $0.space != nil || model.assistantShows($0.manager) }
     }
+
+    /// A space's page's own failed first message (Health's, a domain space's, #19500): the page draws it over its composer
+    /// with Resend and Delete, and only it, or a start under way, holds that composer. Not `shownStart`, which takes other
+    /// pages' failures too and which Persona's page draws only while no conversation is open there: a space's composer
+    /// held by it had nothing on the space's page saying why.
+    private func spaceFailure(_ space: String) -> FailedStart.Message? { failedStart.own(space: space) }
 
     /// Health's launcher pick: home's with one manager. A space's home shares it on purpose (#13500): every space runs
     /// on the default manager as Health does, with Health's launcher setting as the fallback, so one pick serves them.
     private var healthLauncherPick: Binding<String?> { model.managerRoster?.isMulti == true ? $healthLauncher : $starterLauncher }
     private var healthModelPick: Binding<String?> { model.managerRoster?.isMulti == true ? $healthModel : $starterModel }
 
-    /// Resend on a failed first message: the op id a chat's Resend would choose (`FailedStart.resendOp`), then the start.
-    private func resend() {
-        guard let m = shownFailure, let api = model.api else { return }
+    /// Resend on a failed first message (the one this page shows, `shownFailure`, or a space page's own): the op id a
+    /// chat's Resend would choose (`FailedStart.resendOp`), then the start.
+    private func resend(_ m: FailedStart.Message?) {
+        // A start under way holds every page's first message, Resend's too: a space's page still shows its own failed one,
+        // with its Resend, while another page's start spins up (#19500), and two starts would race for `pending`.
+        guard let m, pending == nil, let api = model.api else { return }
         if m.space == nil, let offline = model.assistantManagerOffline {
             model.toast = Toast(ManagerOfflineNote.text(offline), style: .error)
             return
@@ -1049,9 +1066,9 @@ struct AssistantView: View {
         }
     }
 
-    private func deleteFailed() {
+    private func deleteFailed(_ m: FailedStart.Message?) {
         model.readiness.failure = nil
-        guard let m = shownFailure else { return }
+        guard let m else { return }
         withAnimation(Theme.Motion.standard) { failedStart.clear { $0 == m } }
         // As a chat's Delete (#4626): Undo puts it back on its page.
         model.toast = .messageDeleted { [failedStart] in
@@ -1067,6 +1084,12 @@ struct AssistantView: View {
         // From Health: back to the root, which shows the message coming as for any new conversation.
         if space != nil {
             backToRoot()
+            #if os(iOS)
+            // The Sidebar layout keeps Health or a space as the page's root (#8359): the conversation is picked back here, as
+            // a start made with no conversation current (a Resend from the space's page after its start failed, #19500)
+            // changes no `assistantCurrent` that would leave the page.
+            if embedded, let unified, !unified.atRoot { unified.select(.conversation, path: navPath, contentChanged: true, fresh: true) }
+            #endif
             model.assistantCurrent = nil
         }
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
@@ -1114,13 +1137,16 @@ struct AssistantView: View {
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: false,
                                                   space: space, showsPage: model.showsPage(of: api))
+            // Persona's page says a refusal on its card alone; a space's page has no card, so a space's own failed
+            // message keeps a refusal's words apart, for that page (#19500, #19633).
+            let why = FailedStart.why(error.shown, refused: coded != nil, onCard: decision.failure == .show, space: space)
             withAnimation(Theme.Motion.standard) {
                 if decision.clearPending { pending = nil }
                 if decision.failure == .show { model.readiness.failure = coded }
                 if decision.failure == .show || decision.failure == .record {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
                                                          mayHaveStarted: FailedStart.mayHaveStarted(error),
-                                                         reason: coded == nil || decision.failure != .show ? error.shown : nil, at: .now,
+                                                         reason: why.reason, refusal: why.refusal, at: .now,
                                                          manager: space == nil ? api.shownManager : nil))
                 }
             }

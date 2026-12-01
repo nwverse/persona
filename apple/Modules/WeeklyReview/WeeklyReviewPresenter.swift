@@ -13,7 +13,7 @@ struct WeeklyReviewPresenter: View {
         NavigationStack {
             Group {
                 if let review = viewer.review, review.state == .ready {
-                    WeeklyReviewPager(review: review)
+                    WeeklyReviewPager(review: review, viewer: viewer)
                 } else {
                     WeeklyReviewWaiting(review: viewer.review, error: viewer.error)
                 }
@@ -27,6 +27,7 @@ struct WeeklyReviewPresenter: View {
 /// The pages, swiped; the header names the review and the page, the footer turns them.
 private struct WeeklyReviewPager: View {
     let review: WeeklyReview
+    let viewer: WeeklyReviewViewer
     @State private var index = WeeklyReviewSample.startPage
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -52,6 +53,10 @@ private struct WeeklyReviewPager: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
+            WeeklyReviewMeetingBar(review: review, picking: viewer.picking, failed: viewer.pickError) { pick, key in
+                Task { await viewer.pick(pick, key: key) }
+            }
+            .frame(maxWidth: Theme.Size.presentationRoomy)
             if pages.count > 1 {
                 WeeklyReviewPageBar(index: $index, count: pages.count)
             }

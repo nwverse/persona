@@ -46,7 +46,7 @@ type WeeklyReviewPort interface {
 	// ProjectLines are the knowledge base's project timeline lines dated in [from, to), as written.
 	ProjectLines(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewLogLine, error)
 	// Meetings are the recorded meetings that started in [from, to) and have minutes.
-	Meetings(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewMeeting, error)
+	Meetings(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewMeetingDigest, error)
 	// Summarize asks the owner's information-processing model once (Settings › Models); its error says when no model
 	// is set up or the call failed.
 	Summarize(ctx context.Context, system, user string, maxTokens int) (string, error)
@@ -61,6 +61,9 @@ type WeeklyReviewPort interface {
 	BookMeeting(ctx context.Context, id wireids.TodoID, title, notes string, at time.Time) (wireids.TodoID, error)
 	// CancelMeeting deletes the meeting's to-do; one already gone is no error.
 	CancelMeeting(ctx context.Context, id wireids.TodoID) error
+	// Push tells the owner's devices, as the assistant's own push: title and body in the owner's language, link the
+	// app page a tap opens (assistantwire.Notification.Link). The owner's push settings and quiet hours apply.
+	Push(ctx context.Context, title, body, link string) error
 }
 
 // WeeklyReviewWords is one message the owner wrote to Persona.
@@ -100,8 +103,10 @@ type WeeklyReviewLogLine struct {
 	Line    string
 }
 
-// WeeklyReviewMeeting is one recorded meeting's minutes, in short.
-type WeeklyReviewMeeting struct {
+// WeeklyReviewMeetingDigest is one recorded meeting's minutes, in short: the domain port DTO the digest
+// module reads through WeeklyReviewPort.Meetings. It is not the generated wire contract
+// assistantwire.WeeklyReviewMeeting (the offered review meeting with state/slots).
+type WeeklyReviewMeetingDigest struct {
 	Title     string
 	At        time.Time
 	Points    []string

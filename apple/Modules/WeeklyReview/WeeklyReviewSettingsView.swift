@@ -58,6 +58,13 @@ struct WeeklyReviewSettingsView: View {
             }
             #endif
         }
+        .task(id: WeeklyReviewLinks.shared.pending) {
+            // A push's review (#19126): presented once the page is on screen (Settings may still be sliding in).
+            guard let id = WeeklyReviewLinks.shared.pending else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            WeeklyReviewLinks.shared.pending = nil
+            opened = id
+        }
         .fullScreenCover(item: $opened) { id in
             WeeklyReviewPresenter(id: id) { opened = nil }
         }

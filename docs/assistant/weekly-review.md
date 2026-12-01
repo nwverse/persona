@@ -114,7 +114,19 @@ timed to-do (one due within 30 minutes of it) and no part of the quiet hours of 
   reads the time from it, so dragging the to-do on the to-do calendar moves the meeting; deleting or cancelling it
   cancels the meeting, and the review offers times again. Picking again moves the same to-do: one meeting per review.
   Preparing a review again keeps its meeting. Phone and Lark calendars are never written.
-- **Document or skip** cancel a booked meeting's to-do and are kept as the owner's answer.
+- **Document or skip** cancel a booked meeting's to-do and are kept as the owner's answer. The newest review keeps
+  offering times in every state (a booked meeting's own time left out), so the owner can move it or book after all.
+- **Clients** show the choice under the presenter's pages: the times as buttons, "Just the document" and "Skip this
+  week"; once booked, the time and "Change".
+- **The push.** When the week's scheduled review is ready, the owner is pushed once ("Week 49 review is ready", the
+  assistant's own push, under the owner's push settings and quiet hours); a review prepared by hand is not pushed. The
+  push names its page: `assistantwire.Notification.Link`, an app path (`/reviews/2026-W49`) the hub passes on as
+  `link` in the phone push, the web's in-page notify and Web Push only when it is one (`PushLinkOK`: one leading "/",
+  letters, digits and "/-_.~", no "..", 200 bytes at most). A tap opens it: the web goes to that path, the iPhone hands
+  `persona://app<path>` to the modules (`PushLink`, `Modules.registry.handle`), and the weekly-review module opens
+  Settings › Weekly Review with the review presented. Rolling upgrades: a hub from before the field drops it and an
+  app from before ignores it, and either way the tap opens what it did before (the app; the field is optional
+  everywhere).
 - A time not offered now (taken meanwhile) is refused with 409; the client reads the review again.
 
 ## Settings

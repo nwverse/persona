@@ -253,7 +253,7 @@ describe("the paged list's Filter", () => {
 
 describe("the ⋯ menu's activity sort (#14398)", () => {
   const sessions: Session[] = [{ machine_id: "mac", session_id: "a", title: "旧会话", cwd: "/code/a", status: "idle", state: "idle", updated_at: "2026-01-01T01:00:00Z" }];
-  const hub = (settings: { sort_by_activity?: boolean; show_filter?: boolean }) => vi.fn((url: string, init?: RequestInit) => {
+  const hub = (settings: { sort_by_activity?: boolean; show_filter?: boolean; sort?: string; grouping?: string }) => vi.fn((url: string, init?: RequestInit) => {
     const path = new URL(url, "http://x").pathname;
     if (path === "/api/v1/agents/display-settings") return json({ show_botmux: true, configured: true, ...settings, ...(init?.body ? JSON.parse(String(init.body)) : {}) });
     return json(path === "/api/v1/sessions" ? { sessions } : { machines: [{ id: "mac", name: "工作电脑", online: true }] });
@@ -270,25 +270,41 @@ describe("the ⋯ menu's activity sort (#14398)", () => {
     await flush();
   };
   const puts = (fetched: ReturnType<typeof vi.fn>) => fetched.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "PUT");
-  // a toggle row (not one of a radio set) draws its check invisibly when off
-  const checked = (label: string) => !!menuRow(label)?.querySelector('svg.invisible') === false;
 
-  it("offers activity sort without the removed Filter lock", async () => {
+  const radio = (label: string) => menuRow(label)?.getAttribute("aria-checked") === "true";
+  const lastPut = (fetched: ReturnType<typeof vi.fn>) => JSON.parse(String((puts(fetched).at(-1)?.[1] as RequestInit).body));
+
+  it("offers the orders without the removed Filter lock, checked as they are, and writes the hub setting on a click", async () => {
     const fetched = hub({ sort_by_activity: false, show_filter: false });
     await setup(fetched);
     await openMenu();
-    expect(checked(t("sidebar.sort_activity"))).toBe(false);
+    // nobody chose an order: priority, as the iPhone sorts
+    expect(radio(t("sidebar.sort_priority"))).toBe(true);
+    expect(radio(t("sidebar.sort_structural"))).toBe(false);
+    expect(radio(t("sidebar.sort_updated"))).toBe(false);
+    // the Filter is always there (#19163): no switch for it in the ⋯
     expect(menuRow("显示筛选")).toBeUndefined();
     expect(filterButton()).not.toBeNull();
 
-    await act(async () => menuRow(t("sidebar.sort_activity"))!.click());
+    // a hub without `sort` keeps the order in its activity switch
+    await act(async () => menuRow(t("sidebar.sort_updated"))!.click());
     await flush();
-    expect(JSON.parse(String((puts(fetched).at(-1)?.[1] as RequestInit).body))).toEqual({ sort_by_activity: true });
-    expect(checked(t("sidebar.sort_activity"))).toBe(true); // the menu stays open
+    expect(lastPut(fetched)).toEqual({ sort_by_activity: true });
+    expect(radio(t("sidebar.sort_updated"))).toBe(true); // the menu stays open
     expect(puts(fetched).some(([, init]) => "show_filter" in JSON.parse(String((init as RequestInit).body)))).toBe(false);
   });
 
-  it("shows no activity sort on a hub that does not have the field", async () => {
+  it("saves the order on a hub that keeps one, so every device follows it (#18750)", async () => {
+    const fetched = hub({ sort_by_activity: false, show_filter: false, sort: "", grouping: "" });
+    await setup(fetched);
+    await openMenu();
+    await act(async () => menuRow(t("sidebar.sort_priority"))!.click());
+    await flush();
+    expect(lastPut(fetched)).toEqual({ sort: "priority" });
+    expect(radio(t("sidebar.sort_priority"))).toBe(true);
+  });
+
+  it("keeps the order in this browser on a hub that does not have the fields, and offers no Filter", async () => {
     const fetched = vi.fn((url: string) => {
       const path = new URL(url, "http://x").pathname;
       if (path === "/api/v1/agents/display-settings") return json({ show_botmux: true, configured: true });
@@ -298,7 +314,12 @@ describe("the ⋯ menu's activity sort (#14398)", () => {
     const menu = host.querySelector<HTMLButtonElement>('button[aria-label="Agent 列表选项"]');
     if (menu) {
       await openMenu();
-      expect(menuRow(t("sidebar.sort_activity"))).toBeUndefined();
+      expect(radio(t("sidebar.sort_priority"))).toBe(true);
+      await act(async () => menuRow(t("sidebar.sort_structural"))!.click());
+      await flush();
+      expect(puts(fetched)).toEqual([]);
+      expect(localStorage.getItem("persona.agentSort")).toBe("structural");
+      expect(menuRow("显示筛选")).toBeUndefined();
     }
     expect(filterButton()).not.toBeNull();
   });

@@ -181,7 +181,7 @@ export interface TranscriptItem extends JsonObject {
   readonly wake?: boolean;
   readonly queued?: boolean;
   readonly from?: string;
-  readonly injected?: JsonObject;
+  readonly injected?: boolean | JsonObject;
   readonly source?: JsonObject;
   readonly before_compact?: boolean;
   readonly retired_segment?: boolean;

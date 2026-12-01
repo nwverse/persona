@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { helperPath as coreHelper } from './support/host-replay.mjs';
+import { testFixture } from './support/test-resources.mjs';
 
-const coreHelper = process.env.PERSONA_CORE_HOST_REPLAY;
 globalThis.unreadKeptCoreSort = (input) => {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required');
   const result = spawnSync(coreHelper, [], {
     input: (() => {
       const payload = Buffer.from(input);
@@ -55,6 +55,7 @@ registerHooks({
 });
 
 const { AgentWorkspace } = await import('../entry/src/main/ets/models/AgentWorkspace.ets');
+const createAgentWorkspace = testFixture(AgentWorkspace, workspace => workspace.hide());
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 
 function sessionRow(id, state, updatedAt) {
@@ -118,7 +119,7 @@ test('Unread quick filter keeps opened/seen rows in place until reselected, refr
   const u2 = sessionRow('u2', 'unread', '2026-11-26T04:59:00Z');
   const w1 = sessionRow('w1', 'working', '2026-11-26T05:01:00Z');
   const { client } = makeFixture([u1, u2, w1]);
-  const workspace = new AgentWorkspace();
+  const workspace = createAgentWorkspace();
   await workspace.open(client);
 
   workspace.setQuickFilter('unread');
@@ -149,7 +150,7 @@ test('markAllSeen marks every visible unread row seen and clears kept rows', asy
   const u1 = sessionRow('u1', 'unread', '2026-11-26T05:00:00Z');
   const u2 = sessionRow('u2', 'unread', '2026-11-26T04:59:00Z');
   const { client, calls } = makeFixture([u1, u2]);
-  const workspace = new AgentWorkspace();
+  const workspace = createAgentWorkspace();
   await workspace.open(client);
 
   workspace.setQuickFilter('unread');
