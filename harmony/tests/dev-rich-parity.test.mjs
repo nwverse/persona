@@ -48,6 +48,9 @@ const stubs = new Map([
     export class TranscriptModel {}
     export class Pairing { static async reachable(p){ return p; } }
     export class PairingTarget {}
+    export function decodeContinuationState(){ return undefined; }
+    export async function clearWidgetSnapshot(){}
+    export function scheduleWidgetSnapshotSync(){}
   `]
 ]);
 

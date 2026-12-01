@@ -11315,6 +11315,98 @@
     {
       "name": "export_card_omitted_notice",
       "value": "图片卡片展示最近 {count} 条消息"
+    },
+    {
+      "name": "widget_card_display_name",
+      "value": "Persona 工作台"
+    },
+    {
+      "name": "widget_card_description",
+      "value": "随时查看待处理审批、运行中智能体、待办与今日用量。"
+    },
+    {
+      "name": "widget_fleet_pulse",
+      "value": "工作台动态"
+    },
+    {
+      "name": "widget_needs_you",
+      "value": "待处理"
+    },
+    {
+      "name": "widget_working",
+      "value": "运行中"
+    },
+    {
+      "name": "widget_unread",
+      "value": "未读"
+    },
+    {
+      "name": "widget_all_caught_up",
+      "value": "一切就绪"
+    },
+    {
+      "name": "widget_today_tokens",
+      "value": "今日用量"
+    },
+    {
+      "name": "widget_open_todos",
+      "value": "待办事项"
+    },
+    {
+      "name": "widget_refresh",
+      "value": "刷新卡片"
+    },
+    {
+      "name": "widget_demo_badge",
+      "value": "演示"
+    },
+    {
+      "name": "composer_drop_added",
+      "value": "已添加拖放内容"
+    },
+    {
+      "name": "composer_drop_rejected",
+      "value": "不支持的拖放项目"
+    },
+    {
+      "name": "health_kit_sync_title",
+      "value": "华为运动健康同步"
+    },
+    {
+      "name": "health_kit_sync_toggle",
+      "value": "与华为运动健康同步"
+    },
+    {
+      "name": "health_kit_sync_now",
+      "value": "立即同步"
+    },
+    {
+      "name": "health_kit_sync_desc",
+      "value": "可选开启端侧同步每日步数、热量与运动记录。"
+    },
+    {
+      "name": "health_kit_sync_status_unavailable",
+      "value": "当前设备不可用"
+    },
+    {
+      "name": "health_kit_sync_status_unauthorized",
+      "value": "需要运动健康授权"
+    },
+    {
+      "name": "health_kit_sync_status_ready",
+      "value": "已就绪"
+    },
+    {
+      "name": "health_kit_sync_status_syncing",
+      "value": "正在同步…"
+    },
+    {
+      "name": "health_kit_sync_status_error",
+      "value": "同步失败"
+    },
+    {
+      "name": "health_kit_sync_summary",
+      "value": "{steps} 步 · {calories} 千卡"
     }
   ]
 }
