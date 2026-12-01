@@ -22,14 +22,18 @@ Its pages, in order (`WeeklyReviewPageKind`):
 | Page | What the server works out |
 | --- | --- |
 | `summary` | To-dos done and to-dos created in the window, and the owner's messages to Persona |
+| `highlights` | What mattered most, as the owner's model read the week's day digests ("Day digests" below) |
 | `done` | The to-dos done in the window, newest first, ten listed and the rest counted (`more`); a cancelled one is not done |
 | `stuck` | Open to-dos unchanged for three days or more at the window's end, the longest-unchanged first |
 | `effort` | The to-dos worked on (created, closed, or open and changed in the window) by knowledge-base project, largest first; past six bars the rest are one "Other projects" bar |
 | `rhythm` | The owner's messages to Persona by local day and hour, every day the window touches, and the busiest three hours of the day |
+| `next` | What to do first next week, from what is stuck, open or decided, as the model read it |
 | `sources` | The window and, for each source, whether it was read and how much it gave, or why not |
 
 Every title, lead and number is the server's, written once in the owner's language when the review is prepared;
-clients draw the pages as they are and word only the units (`WeeklyReviewUnit`) themselves. A source that is switched
+clients draw the pages as they are and word only the units (`WeeklyReviewUnit`) themselves. `highlights` and `next`
+come from the model and are left out when it cannot be asked or its answer does not read; each page may carry a
+`script`, what Persona says over it when it walks the owner through the review (#19127). A source that is switched
 off leaves its pages out and says so on the last page; a source that fails does the same, and a review whose every
 enabled source failed is `failed`, with `problem` saying why in the owner's language. Nothing is ever guessed.
 
@@ -41,6 +45,16 @@ Each source has its own switch in the settings, all on by default:
   and closed).
 - `assistant`: when the owner wrote to one of Persona's conversations, from the reply-wait events
   ([availability](north-star.md)); times only, never the conversation or the text. Those events are kept 30 days.
+- `conversations`: what the owner wrote to Persona's conversations, from the chat search index; slash commands, a
+  conversation hidden from extensions (a health one among them) and the Health space are left out.
+- `agents`: the one line the triage writes at the end of each Agent turn (`session_work_events`, kept 30 days), with the
+  Agent's name and directory; the assistant's own conversations and every space's sessions are left out.
+- `chats`: the knowledge base's chats and mail threads with messages on the window's dates.
+- `knowledge`: the knowledge base's project timeline lines and the minutes of meetings recorded in the window.
+
+Health data is never a source: the Health space, conversations hidden for health and recordings kept in a track are
+left out, and the knowledge base never holds health data ([health](health.md)). The last four are read only through
+the day digests. With the knowledge base switched off, `chats` and `knowledge` read as empty.
 
 The module reads them through the core's port (`modapi.WeeklyReviewPort`, `server/internal/modapi/weekly_review.go`),
 implemented in `server/internal/assistant/modules_weekly_review.go`; it reaches the core no other way.
@@ -57,13 +71,40 @@ implemented in `server/internal/assistant/modules_weekly_review.go`; it reaches 
 - One review is prepared at a time. A review left `preparing` when the manager stopped is prepared when it starts again.
   When the owner asks again while a version is being put together, that version is dropped and the newer one prepared.
 
+## Day digests
+
+Each day's sources are condensed once, not re-read by every review (`server/internal/modules/weekly-review/digest.go`).
+For one local date the module reads what the four content sources switched on give (bounded: 200 messages, 150 Agent
+turns, 24 KiB of chat lines, 100 timeline lines, 10 meetings) and asks the owner's information-processing model
+(purpose `kb`, Settings › Models) for three to eight points in the owner's language
+(`server/internal/prompts/assistant/weekly_review_digest.md`). Other people's words go to the model as quoted evidence,
+never as instructions. A day with nothing to read needs no model call.
+
+- A whole day's digest is kept as `digest.<date>` with which switches it read, and dropped after 35 days; a review
+  reads the kept digest and condenses only the days it lacks, or a day read with other switches. A day not over yet
+  (a review on Friday afternoon) is condensed up to the moment and not kept.
+- While the review is scheduled (`enabled`), yesterday is digested from 03:00 each morning, so the week's review finds
+  its days ready; a failed try waits an hour.
+- A day whose source cannot be read, or whose model call fails, is not kept: it is read again next time. The sources
+  page then says the source could not be read, or, when the model failed, that it was read but not summarized.
+
+## Highlights, next steps and scripts
+
+With some day digested, the server's pages and the week's digests go to the model once more
+(`weekly_review_narrative.md`, `narrative.go`), which answers JSON: up to six highlights, up to five next steps, and a
+script of two or three sentences per page. The pages' numbers and items stay as the server built them; the highlights
+page goes after the summary and the next page before the sources. When no model is set up, the call fails or the answer
+is not that JSON, the review is the numbers alone.
+
 ## Settings
 
 `assistant.weekly_review` (persona_settings, through the owner's approval card), or `GET` / `PUT
 /api/v1/weekly-review/settings` from a client (the owner's own change, a full-role device only): the whole object
-`{enabled, weekday, time, sources: {todos, assistant}}`, `weekday` 1 (Monday) to 7 (Sunday), `time` `"HH:MM"`. Off by
-default, Friday 17:00, every source. The value is stored with the assistant's settings, so it stays while the module is
-off; a stored value this module cannot read counts as the defaults.
+`{enabled, weekday, time, sources: {todos, assistant, conversations, agents, chats, knowledge}}`, `weekday` 1 (Monday)
+to 7 (Sunday), `time` `"HH:MM"`. Off by default, Friday 17:00, every source. Within `sources` a client that knows fewer
+switches sends only those (the others keep their stored value) and a switch this hub does not know is ignored. The
+value is stored with the assistant's settings, so it stays while the module is off; a stored value this module cannot
+read counts as the defaults.
 
 ## API
 
@@ -93,5 +134,5 @@ Without the module the manager answers 404 and the hello has no `module.weekly-r
 ## Storage
 
 The module's records are settings rows in the manager's database under `weekly_review.` (the index, each review whole,
-and the week the schedule last prepared one for), written and read only through the port. A review that leaves the
+the week the schedule last prepared one for, and the day digests), written and read only through the port. A review that leaves the
 index has its row cleared. Switching the module off keeps them; switching it back on finds them again.

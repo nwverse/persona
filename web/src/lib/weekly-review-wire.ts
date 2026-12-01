@@ -45,13 +45,14 @@ export function parseWeeklyReviewState(raw: string): WeeklyReviewState | Unknown
 }
 
 /**
- * What a page is about: summary, the week in a few numbers; done, what was finished; stuck, what has not moved;
- * effort, where the work went, by project; rhythm, when the owner was active, by day and hour; sources, what the
- * review read and over which window. Closed: a page of a newer kind decodes as unknown and is drawn from its title,
- * lead, items and measures alone.
+ * What a page is about: summary, the week in a few numbers; highlights, what mattered most, as Persona read the
+ * week's digests; done, what was finished; stuck, what has not moved; effort, where the work went, by project;
+ * rhythm, when the owner was active, by day and hour; next, what to do first next week; sources, what the review read
+ * and over which window. Closed: a page of a newer kind decodes as unknown and is drawn from its title, lead, items
+ * and measures alone.
  */
-export type WeeklyReviewPageKind = "summary" | "done" | "stuck" | "effort" | "rhythm" | "sources";
-export const WEEKLY_REVIEW_PAGE_KINDS: readonly WeeklyReviewPageKind[] = ["summary", "done", "stuck", "effort", "rhythm", "sources"];
+export type WeeklyReviewPageKind = "summary" | "highlights" | "done" | "stuck" | "effort" | "rhythm" | "next" | "sources";
+export const WEEKLY_REVIEW_PAGE_KINDS: readonly WeeklyReviewPageKind[] = ["summary", "highlights", "done", "stuck", "effort", "rhythm", "next", "sources"];
 
 /** A WeeklyReviewPageKind this app does not know, kept as it came. */
 export interface UnknownWeeklyReviewPageKind {
@@ -74,10 +75,12 @@ export function parseWeeklyReviewPageKind(raw: string): WeeklyReviewPageKind | U
 
 /**
  * Something a review reads, each with its own switch: todos, the owner's to-dos; assistant, when the owner wrote to
- * Persona (times only). Closed: a newer source decodes as unknown.
+ * Persona (times only); conversations, what the owner wrote to Persona; agents, what the Agents concluded at the end
+ * of each turn; chats, the chats and mail threads the knowledge base keeps; knowledge, project timelines and meeting
+ * minutes. Health data is never read. Closed: a newer source decodes as unknown.
  */
-export type WeeklyReviewSource = "todos" | "assistant";
-export const WEEKLY_REVIEW_SOURCES: readonly WeeklyReviewSource[] = ["todos", "assistant"];
+export type WeeklyReviewSource = "todos" | "assistant" | "conversations" | "agents" | "chats" | "knowledge";
+export const WEEKLY_REVIEW_SOURCES: readonly WeeklyReviewSource[] = ["todos", "assistant", "conversations", "agents", "chats", "knowledge"];
 
 /** A WeeklyReviewSource this app does not know, kept as it came. */
 export interface UnknownWeeklyReviewSource {
@@ -179,6 +182,11 @@ export interface WeeklyReviewPage {
   more?: number;
   measures?: WeeklyReviewMeasure[];
   days?: WeeklyReviewDay[];
+  /**
+   * What Persona says over this page when it walks the owner through the review, in the owner's language; absent when
+   * the review has none.
+   */
+  script?: string;
 }
 
 /**
@@ -228,7 +236,10 @@ export interface WeeklyReviewSettings {
   enabled: boolean;
   weekday: number;
   time: string;
-  /** Each source's switch, true when the review may read it; every source named. */
+  /**
+   * Each source's switch, true when the review may read it; every source named. A client that knows fewer sources may
+   * send only those: the others keep their stored value.
+   */
   sources: WeeklyReviewSettingsSources;
 }
 
@@ -238,4 +249,8 @@ export interface WeeklyReviewSettings {
 export interface WeeklyReviewSettingsSources {
   todos: boolean;
   assistant: boolean;
+  conversations: boolean;
+  agents: boolean;
+  chats: boolean;
+  knowledge: boolean;
 }
