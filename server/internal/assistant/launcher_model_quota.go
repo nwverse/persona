@@ -64,8 +64,8 @@ func (s *Service) launcherModelQuotaView(ctx context.Context, machine, launcher 
 	return limits
 }
 
-const agyQuotaCooldownInitial = 15 * time.Minute
-const agyQuotaCooldownMax = 2 * time.Hour
+const agyQuotaCooldownInitial = 5 * time.Minute
+const agyQuotaCooldownMax = 30 * time.Minute
 
 type modelQuotaCooldown struct {
 	Failures  int       `json:"failures"`

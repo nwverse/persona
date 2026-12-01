@@ -53,7 +53,7 @@ func TestAGYQuotaCooldownBackoffIsBoundedAndModelSpecific(t *testing.T) {
 	ctx := t.Context()
 	reset := time.Now().Add(48 * time.Hour)
 	fail := healthResult{agent: "agy", model: "gemini-4-carbon", kind: errKindUsageLimit, err: "usage limit reached", resetsAt: &reset, source: healthSourceCheck}
-	for _, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour} {
+	for _, want := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
 		h := s.recordHealth(ctx, "l4", "agy", fail)
 		c := h.ModelCooldowns["model:gemini-4-carbon"]
 		if c.delay() != want {

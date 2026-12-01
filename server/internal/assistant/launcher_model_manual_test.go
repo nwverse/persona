@@ -50,7 +50,7 @@ func TestAGYManualQuotaUpdatesEstimateAndRestartsInitialCooldown(t *testing.T) {
 	if h.ResetsAt == nil || !h.ResetsAt.Before(time.Now().Add(2*time.Hour)) || !h.ResetsAt.After(time.Now().Add(50*time.Minute)) {
 		t.Fatalf("latest estimate not used: %+v", h.ResetsAt)
 	}
-	if c := h.ModelCooldowns["model:carbon"]; c.Failures != 1 || c.delay() != 15*time.Minute {
+	if c := h.ModelCooldowns["model:carbon"]; c.Failures != 1 || c.delay() != 5*time.Minute {
 		t.Fatalf("manual check did not restart initial cooldown: %+v", c)
 	}
 }
