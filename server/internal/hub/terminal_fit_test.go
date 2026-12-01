@@ -12,50 +12,53 @@ import (
 // A terminal no host streams (Orca's), fitted to the phone that drives it (#19324): the driver hears fitted, every other
 // app reads the screen, and the relay's release paths give the node's fit back as they give herdr's control back.
 
-// termMessages are the messages a client got, as "type/state" or "terminal unsupported".
-func termMessages(c *client) []string {
-	var out []string
-	for {
-		select {
-		case b := <-c.out:
-			var m struct {
-				Type        string `json:"type"`
-				State       string `json:"state"`
-				Cols        int    `json:"cols"`
-				Rows        int    `json:"rows"`
-				Error       string `json:"error"`
-				Unsupported bool   `json:"unsupported"`
-			}
-			_ = json.Unmarshal(b, &m)
-			switch {
-			case m.Type == "terminal_control" && m.Cols > 0:
-				out = append(out, fmt.Sprintf("%s %dx%d", m.State, m.Cols, m.Rows))
-			case m.Type == "terminal_control":
-				out = append(out, m.State+": "+m.Error)
-			case m.Type == "terminal" && m.Unsupported:
-				out = append(out, "plain")
-			case m.Type == "terminal":
-				out = append(out, "terminal: "+m.Error)
-			}
-		default:
-			return out
-		}
+// termMessage reads a message as "state WxH", "state: error", "plain" or "terminal: error"; "" for any other.
+func termMessage(b []byte) string {
+	var m struct {
+		Type        string `json:"type"`
+		State       string `json:"state"`
+		Cols        int    `json:"cols"`
+		Rows        int    `json:"rows"`
+		Error       string `json:"error"`
+		Unsupported bool   `json:"unsupported"`
 	}
+	_ = json.Unmarshal(b, &m)
+	switch {
+	case m.Type == "terminal_control" && m.Cols > 0:
+		return fmt.Sprintf("%s %dx%d", m.State, m.Cols, m.Rows)
+	case m.Type == "terminal_control":
+		return m.State + ": " + m.Error
+	case m.Type == "terminal" && m.Unsupported:
+		return "plain"
+	case m.Type == "terminal":
+		return "terminal: " + m.Error
+	}
+	return ""
 }
 
 // enClient is an app that reads the hub's words in English.
 func enClient() *client { return &client{out: make(chan []byte, 64), acceptLang: "en"} }
 
+// awaitMessages waits up to 3 s for want, then until the client has been quiet for 30 ms, so that nothing more came.
 func awaitMessages(t *testing.T, c *client, want ...string) {
 	t.Helper()
 	var got []string
-	deadline := time.Now().Add(3 * time.Second)
-	for len(got) < len(want) && time.Now().Before(deadline) {
-		got = append(got, termMessages(c)...)
-		time.Sleep(5 * time.Millisecond)
+	deadline := time.After(3 * time.Second)
+	quiet := false
+	for !quiet {
+		wait := deadline
+		if len(got) >= len(want) {
+			wait = time.After(30 * time.Millisecond)
+		}
+		select {
+		case b := <-c.out:
+			if m := termMessage(b); m != "" {
+				got = append(got, m)
+			}
+		case <-wait:
+			quiet = true
+		}
 	}
-	time.Sleep(30 * time.Millisecond) // nothing more should come
-	got = append(got, termMessages(c)...)
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("messages %q, want %q", got, want)
 	}
