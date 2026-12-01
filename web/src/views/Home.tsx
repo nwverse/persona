@@ -110,7 +110,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           <div className="grid gap-x-10 gap-y-10 lg:grid-cols-5">
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               <Yesterday rows={recap} fromBrief={Boolean(brief)} />
-              <FollowUps rows={follow.rows} stale={follow.stale.length} />
+              <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} />
               <Today rows={agenda} now={now} />
             </div>
             <div className="@container flex min-w-0 flex-col gap-10 lg:col-span-2 lg:border-l lg:border-line lg:pl-10">

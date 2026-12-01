@@ -4,6 +4,7 @@
 import { Fragment } from "react";
 import { formatDate, t } from "../../i18n";
 import type { AgendaRow, FollowRow, RecapRow } from "../../lib/morning";
+import type { Todo } from "../../lib/todos";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { todoLook } from "../../lib/todo-wait-reason";
 import { cx } from "../../ui/atoms";
@@ -52,9 +53,9 @@ function DueWord({ row }: { row: FollowRow }) {
 }
 
 /** What to follow up: the to-do, where it stands (the To-dos page's words; with what tells it from another of the same
- *  title), and when it is due. To-dos overdue for more than a week take no place: one line says how many and opens them
- *  on the To-dos page, to be done, moved or deleted together. */
-export function FollowUps({ rows, stale = 0 }: { rows: FollowRow[]; stale?: number }) {
+ *  title), and when it is due. The overdue ones it has no place for (overdue for more than a week, or more than three):
+ *  one line says how many and opens just them on the To-dos page, to be done, moved or deleted together. */
+export function FollowUps({ rows, moreOverdue = [] }: { rows: FollowRow[]; moreOverdue?: readonly Todo[] }) {
   return (
     <section>
       <Rule title={t("overview-morning.follow")} count={rows.length || undefined} tone="text-attention" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
@@ -74,9 +75,9 @@ export function FollowUps({ rows, stale = 0 }: { rows: FollowRow[]; stale?: numb
           </div>
         );
       })}
-      {stale > 0 && (
+      {moreOverdue.length > 0 && (
         <Line to={{ name: "todos" }} className="flex items-center gap-1 border-t border-line py-2.5 text-tree-row text-ink-2 hover:text-ink">
-          {t("overview-morning.stale_overdue", { count: stale })}
+          {t("overview-morning.more_overdue", { count: moreOverdue.length })}
           <Icon name="chevronRight" size={11} className="text-ink-3" />
         </Line>
       )}

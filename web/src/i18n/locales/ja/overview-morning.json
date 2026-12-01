@@ -13,7 +13,7 @@
   "follow_all": "ToDo",
   "follow_empty": "フォローアップするものはありません。",
   "made_on": "{date}作成",
-  "stale_overdue_other": "期限切れ 1 週間以上があと {count} 件",
+  "more_overdue_other": "期限切れがあと {count} 件",
   "due_overdue": "期限切れ",
   "due_today": "今日",
   "today": "今日",

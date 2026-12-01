@@ -86,7 +86,7 @@ describe("followRows (2026-12-01 feedback: what to follow up this morning, not a
       row("nov-30", "not_started", { due_at: iso(30, 18) }),
     ], now);
     expect(ids(got)).toEqual(["nov-30", "nov-29", "nov-24"]);
-    expect(got.stale.map((x) => x.id)).toEqual(["nov-15", "nov-17"]);
+    expect(got.moreOverdue.map((x) => x.id)).toEqual(["nov-15", "nov-17"]);
   });
 
   it("gives overdue to-dos at most three of the six places, the rest to today, the next days and what waits", () => {
@@ -99,6 +99,8 @@ describe("followRows (2026-12-01 feedback: what to follow up this morning, not a
     ], now);
     expect(ids(got)).toEqual(["late-11-30", "late-11-29", "late-11-28", "today", "in-two-days", "waiting"]);
     expect(got.rows.filter((r) => r.due === "overdue")).toHaveLength(3);
+    // the two overdue ones without a place go out of sight only into the line that counts and opens them
+    expect(got.moreOverdue.map((x) => x.id)).toEqual(["late-11-27", "late-11-26"]);
   });
 
   it("leaves out a to-do not started without a due day: only one handed back or waiting is followed up without one", () => {

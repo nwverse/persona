@@ -13,7 +13,7 @@
   "follow_all": "待办",
   "follow_empty": "没有要跟进的。",
   "made_on": "{date} 创建",
-  "stale_overdue_other": "还有 {count} 件过期超过一周",
+  "more_overdue_other": "还有 {count} 件过期",
   "due_overdue": "已过期",
   "due_today": "今天",
   "today": "今天",

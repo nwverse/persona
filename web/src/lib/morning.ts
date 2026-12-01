@@ -57,8 +57,9 @@ export function dueOf(todo: Pick<Todo, "due_at" | "due_date">, now: Date): { day
 /** `hint` / `madeOn`: what tells it from another row of the same title (its direction or project, else the day it was
  *  made); the rows are the owner's own to-dos, so two of one name are both shown, never merged. */
 export type FollowRow = { todo: Todo; status: TodoStatus; wait?: WaitReason; due?: Due; dueDay?: Date; hint?: string; madeOn?: Date };
-/** `stale`: open to-dos overdue for more than a week, which take no place in the list (one line says how many). */
-export type FollowList = { rows: FollowRow[]; stale: Todo[] };
+/** `moreOverdue`: the open overdue to-dos the list has no place for, overdue for more than a week or beyond MAX_OVERDUE:
+ *  one line says how many and opens just them, so none goes out of sight (2026-12-01). */
+export type FollowList = { rows: FollowRow[]; moreOverdue: Todo[] };
 
 /** Overdue longer than this is not something to follow up this morning but a backlog to clear (2026-12-01 feedback). */
 export const STALE_AFTER_DAYS = 7;
@@ -71,8 +72,8 @@ const daysLate = (day: Date, now: Date) => Math.round((new Date(now.getFullYear(
 
 /** What to follow up this morning, the most pressing first: overdue to-dos of the last week (the latest first, at most
  *  MAX_OVERDUE), then those due today and in the next three days, then those handed back or waiting on someone. A to-do
- *  overdue for longer is counted in `stale` instead; one not started without a due day is not a follow-up at all. Needs
- *  you is the main chat's, and To-dos lists the rest. */
+ *  overdue for longer, or one more overdue than the list takes, is counted in `moreOverdue` instead; one not started
+ *  without a due day is not a follow-up at all. Needs you is the main chat's, and To-dos lists the rest. */
 export function followRows(tasks: readonly { todo: Todo; status: TodoStatus; wait?: WaitReason }[], now: Date, max = 6): FollowList {
   const overdue: FollowRow[] = [];
   const rest: FollowRow[] = [];
@@ -92,7 +93,7 @@ export function followRows(tasks: readonly { todo: Todo; status: TodoStatus; wai
   const rank = (r: FollowRow) => (r.due === "today" ? 0 : r.due === "soon" ? 1 : r.due === "later" ? 2 : 3);
   rest.sort((a, b) => rank(a) - rank(b) || (a.dueDay?.getTime() ?? 0) - (b.dueDay?.getTime() ?? 0));
   const rows = [...overdue.slice(0, MAX_OVERDUE), ...rest].slice(0, max);
-  return { rows: withHints(rows), stale };
+  return { rows: withHints(rows), moreOverdue: [...overdue.slice(MAX_OVERDUE).map((r) => r.todo), ...stale] };
 }
 
 /** Rows whose title another shown row shares get what tells them apart: the direction's name, else the project, else the
