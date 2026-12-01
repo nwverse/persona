@@ -569,7 +569,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               {advancedChild && !phone && (
                 <Button tone="quiet" icon="chevronLeft" aria-label={backLabel} onClick={goBack} className="-ml-2 mb-3">{TAB_INFO.advanced.label}</Button>
               )}
-              {tab === "persona" && <AssistantProfile manager={linkedManager} onTriageModel={() => pick("models", "agent.triage", "model-config")} />}
+              {tab === "persona" && <AssistantProfile manager={linkedManager} revealAnchor={scrollAnchor} onTriageModel={() => pick("models", "agent.triage", "model-config")} />}
               {tab === "avatar" && (
                 <Group title={t("settings.avatar")} footer={t("settings.avatar_footer")} anchor="avatar">
                   <PersonaPicker onExtensions={() => pick("extensions")} />
@@ -1104,10 +1104,10 @@ function Advanced({ onPick }: { onPick: (k: Tab) => void }) {
 
 /** The assistant's profile (the current assistant's): About me, memory, skills, scheduled tasks and where it runs, then
  *  session triage. Its avatar is the hub's (the Avatar page), and what was about this browser is under General. */
-function AssistantProfile({ onTriageModel, manager }: { onTriageModel: () => void; manager?: string }) {
+function AssistantProfile({ onTriageModel, manager, revealAnchor }: { onTriageModel: () => void; manager?: string; revealAnchor?: string | null }) {
   return (
     <>
-      <AssistantSettings bare manager={manager} />
+      <AssistantSettings bare manager={manager} revealAnchor={revealAnchor} />
       <TriageSettings onModel={onTriageModel} />
     </>
   );

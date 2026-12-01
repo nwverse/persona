@@ -501,6 +501,7 @@ todos.read           GET /api/v1/todos/{id}/workspace-rules
 -                    GET /api/v1/usage/projects
 -                    GET /api/v1/usage/projects/detail
 -                    GET /api/v1/usage/windows
+-                    GET /api/v1/usage/windows/details
 -                    GET /api/v1/weekly-review/settings
 -                    GET /api/v1/weekly-reviews
 -                    GET /api/v1/weekly-reviews/{id}
@@ -887,6 +888,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST /api/v1/translate
 -                    POST /api/v1/translate/mail
 -                    POST /api/v1/translate/message
+-                    POST /api/v1/usage/windows/refresh
 -                    POST /api/v1/weekly-reviews
 -                    POST /api/v1/workspace-board
 -                    POST {adminUploadPath}

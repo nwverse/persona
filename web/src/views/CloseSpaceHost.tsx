@@ -1,14 +1,18 @@
-// Close Space… (#19207): the dialog a space's menu opens (lib/space-close.ts openCloseSpace), held here in the app shell
-// so it outlives the menu. The dialog is its own chunk, loaded when the menu opens it.
-import { useEffect, useState } from "react";
-import { onOpenCloseSpace, type SpaceCloseTarget } from "../lib/space-close";
-import { lazyDialog } from "./LazyOverlay";
+import { Suspense } from "react";
+import { dismissCloseSpace, useSpaceCloseRequest } from "../lib/close-space-request";
+import { lazyPage } from "../lib/lazy-page";
+import { Dialog, Loading } from "../ui/atoms";
+import { OverlayBoundary } from "./LazyOverlay";
 
-const CloseSpaceDialog = lazyDialog(() => import("./CloseSpaceDialog").then((m) => m.CloseSpaceDialog));
+const CloseSpaceDialog = lazyPage(() => import("./CloseSpaceDialog").then((m) => m.CloseSpaceDialog));
 
 export function CloseSpaceHost() {
-  const [target, setTarget] = useState<SpaceCloseTarget | null>(null);
-  useEffect(() => onOpenCloseSpace(setTarget), []);
-  if (!target) return null;
-  return <CloseSpaceDialog key={`${target.machineId}|${target.name}|${target.sessions.join(",")}`} open target={target} onClose={() => setTarget(null)} />;
+  const request = useSpaceCloseRequest();
+  if (!request) return null;
+  const close = () => dismissCloseSpace(request);
+  return <OverlayBoundary open onClose={close}>
+    <Suspense fallback={<Dialog open onClose={close} title={request.target.name}><Loading /></Dialog>}>
+      <CloseSpaceDialog request={request} onClose={close} />
+    </Suspense>
+  </OverlayBoundary>;
 }

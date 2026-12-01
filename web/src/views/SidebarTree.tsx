@@ -551,7 +551,7 @@ const MENU_TOUCH_ROOM = "[@media(hover:none)]:mr-9";
 
 // A heading's ⋯ for what the heading stands for (a space By project, a lone workspace By repo): on hover with a pointer,
 // always on a touch screen.
-function HeadingMenuButton({ label, title = label, onOpen, add }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void; /** A "+" before the ⋯ (the phone's space row: New agent there), shown with it on hover; touch screens use the ⋯'s New agent. */ add?: { label: string; onClick: () => void } }) {
+export function HeadingMenuButton({ label, title = label, onOpen, add }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void; /** A "+" before the ⋯ (the phone's space row: New agent there), shown with it on hover; touch screens use the ⋯'s New agent. */ add?: { label: string; onClick: () => void } }) {
   return (
     <span className="absolute top-1/2 right-2 z-10 flex -translate-y-1/2 items-center gap-0.5">
       {add && (

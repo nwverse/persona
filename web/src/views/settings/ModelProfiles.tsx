@@ -1,9 +1,9 @@
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { api, ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
-import { onDefaultManager, onManagerChoice, shownManager } from "../../lib/manager-choice";
-import { providerName, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
-import { parseJumpTarget, pinnedChildOverrides, resolvedModelDisplay, resolvedProviderDisplay } from "../../lib/model-config-execution";
+import { onDefaultManager, onManagerChoice, MANAGER_HEADER, shownManager } from "../../lib/manager-choice";
+import { providerAgent, providerName, type ModelConfigurationBody, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
+import { permissionModesForLauncher, permissionModesForProvider, parseJumpTarget, pinnedChildOverrides, resolvedModelDisplay, resolvedProviderDisplay, supportsField } from "../../lib/model-config-execution";
 import {
   captureProfileInput,
   clearModelProfiles,
@@ -22,10 +22,12 @@ import {
   switchModelProfile,
   type ModelProfile,
   type ModelProfileSaveInput,
+  type ModelProfileTier,
+  type ModelProfileTierCandidate,
   type ModelProfiles as Profiles,
 } from "../../lib/model-profiles";
 import { namedLauncher, namesFromProviders, providerIdNote, providerTitle, type Named } from "../../lib/provider-names";
-import { effortTitle, modeTitle } from "../../lib/session-actions";
+import { effortTitle } from "../../lib/session-actions";
 import { onHubEvent } from "../../lib/store";
 import { t } from "../../i18n";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
@@ -50,6 +52,126 @@ const subscribeProfileContext = (listener: () => void) => {
   const stops = [subscribeCredentialOwner(listener), onManagerChoice(listener), onDefaultManager(listener)];
   return () => stops.forEach((stop) => stop());
 };
+
+type PermissionPreservationPlan =
+  | { ok: true; changed: boolean; input: ModelProfileSaveInput }
+  | { ok: false; reason: "unsupported" | "missing"; id: string };
+
+const permissionValue = (value: { permission_mode?: string } | undefined) => value?.permission_mode ?? "";
+const setPermissionValue = (value: { permission_mode?: string }, mode: string) => {
+  if (mode) value.permission_mode = mode;
+  else delete value.permission_mode;
+};
+
+function supportsPermissionValue(mode: string, providerId: string, providers: ModelProvider[], purpose?: ModelPurpose): boolean {
+  if (!mode) return true;
+  if (purpose?.kind === "api") return false;
+  const provider = providers.find((item) => item.id === providerId);
+  const agent = providerAgent(provider, providerId);
+  // Claude always has all five modes on the hub; its advertised list is not a restriction.
+  if (agent === "claude") return permissionModesForLauncher(undefined, agent).some((item) => item.id === mode);
+  if (purpose?.id === "inbox.agent") return permissionModesForProvider(purpose, provider, agent).some((item) => item.id === mode);
+  if (provider?.permission_modes?.length) return provider.permission_modes.includes(mode);
+  return permissionModesForLauncher(provider, agent).some((item) => item.id === mode);
+}
+
+function primaryCandidate(tier: ModelProfileTier | undefined): ModelProfileTierCandidate | undefined {
+  if (!tier) return undefined;
+  return tier.candidates?.[0] ?? tier;
+}
+
+/** Build the latest target with all current purpose and active Agent-preset permissions kept byte-for-byte. */
+function planProfilePermissionPreservation(target: ModelProfile, active: ModelProfile | undefined, catalog: ModelConfigurationBody, revision: number): PermissionPreservationPlan {
+  const profile = structuredClone(target);
+  let changed = false;
+  const byId = new Map(catalog.purposes.map((p) => [p.id, p]));
+  for (const [id, original] of Object.entries(profile.purposes ?? {})) {
+    const current = byId.get(id);
+    if (!current) return { ok: false, reason: "missing", id };
+    const binding = { ...original };
+    const mode = supportsField(current, "permission_mode") ? permissionValue(current.override) : "";
+    const provider = binding.provider || profile.purposes_resolved?.[id]?.provider || current.effective?.provider || "";
+    if (!supportsPermissionValue(mode, provider, catalog.providers, current)) return { ok: false, reason: "unsupported", id };
+    if (permissionValue(binding) !== mode) changed = true;
+    setPermissionValue(binding, mode);
+    profile.purposes![id] = binding;
+  }
+  for (const [name, original] of Object.entries(profile.tiers ?? {})) {
+    const activeTier = active?.tiers?.[name];
+    const tier = { ...original };
+    if (original.candidates?.length) {
+      const updated: ModelProfileTierCandidate[] = [];
+      for (const [index, originalCandidate] of original.candidates.entries()) {
+        const candidate = { ...originalCandidate };
+        const activeCandidate = activeTier?.candidates?.[index] ?? (index === 0 ? primaryCandidate(activeTier) : undefined);
+        const mode = permissionValue(activeCandidate);
+        if (!supportsPermissionValue(mode, candidate.launcher ? `launcher.${candidate.launcher}` : "", catalog.providers)) {
+          return { ok: false, reason: "unsupported", id: name };
+        }
+        if (permissionValue(candidate) !== mode) changed = true;
+        setPermissionValue(candidate, mode);
+        updated.push(candidate);
+      }
+      tier.candidates = updated;
+      if (permissionValue(tier) !== permissionValue(updated[0])) changed = true;
+      setPermissionValue(tier, permissionValue(updated[0]));
+    } else {
+      const mode = permissionValue(primaryCandidate(activeTier));
+      if (!supportsPermissionValue(mode, tier.launcher ? `launcher.${tier.launcher}` : "", catalog.providers)) {
+        return { ok: false, reason: "unsupported", id: name };
+      }
+      if (permissionValue(tier) !== mode) changed = true;
+      setPermissionValue(tier, mode);
+    }
+    profile.tiers![name] = tier;
+  }
+  const input: ModelProfileSaveInput = { revision, name: profile.name, description: profile.description };
+  if (target.purposes !== undefined) input.purposes = profile.purposes;
+  if (target.launchers !== undefined) input.launchers = profile.launchers;
+  if (target.tiers !== undefined) input.tiers = profile.tiers;
+  return { ok: true, changed, input };
+}
+
+function livePermissionRevision(target: ModelProfile, purposes: ModelPurpose[]): [string, number, string][] {
+  return Object.keys(target.purposes ?? {}).flatMap((id) => {
+    const current = purposes.find((p) => p.id === id);
+    return current ? [[id, current.revision, permissionValue(current.override)]] : [];
+  });
+}
+
+
+type ProfileRequestContext = { token: string; tokenOwner: string; isAuthContextCurrent: () => boolean; signal?: AbortSignal };
+
+/** Applies the latest stored profile, not a stale row. The existing route replaces whole purpose bindings, so first
+ * save an equivalent target whose purpose and Agent-preset permissions match the current policy. No repair writes run
+ * after apply. A concurrent catalog revision or an unsupported preserved mode stops the apply before it can change it. */
+async function applyProfilePreservingPermissions(manager: string, id: string, context: ProfileRequestContext, purposes?: ModelPurpose[], onPrepared?: (prepared: Profiles) => void): Promise<Profiles> {
+  const latest = await modelProfiles(manager, context);
+  const target = latest.profiles.find((profile) => profile.id === id);
+  if (!target) return switchModelProfile(id, manager, context); // the route returns its ordinary not-found error
+  const needed = Object.keys(target.purposes ?? {}).length > 0 || Object.keys(target.tiers ?? {}).length > 0;
+  if (!needed) return switchModelProfile(id, manager, context);
+  const headers = manager ? { [MANAGER_HEADER]: manager } : undefined;
+  const read = () => api<ModelConfigurationBody>("/model-config", { ...context, dedupe: false, headers });
+  const body = await read();
+  // A hub old enough not to return the permission catalog has no new policy field for this client to preserve.
+  if (!Array.isArray(body.purposes) || !Array.isArray(body.providers)) return switchModelProfile(id, manager, context);
+  const active = latest.profiles.find((profile) => profile.id === latest.active) ?? latest.profiles.find((profile) => profile.active);
+  const plan = planProfilePermissionPreservation(target, active, body, latest.revision ?? 0);
+  if (!plan.ok) {
+    if (plan.reason === "missing") throw new Error(t("settings-modelprofiles.conflict"));
+    throw new Error(t("settings-modelprofiles.permission_preserve_unsupported", { name: purposeLabel(plan.id, purposes) }));
+  }
+  const before = livePermissionRevision(target, body.purposes);
+  if (plan.changed) {
+    const prepared = await saveModelProfile(id, plan.input, manager, context);
+    onPrepared?.(prepared);
+  }
+  const latestLive = await read();
+  const after = livePermissionRevision(target, latestLive.purposes);
+  if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error(t("settings-modelprofiles.conflict"));
+  return switchModelProfile(id, manager, context);
+}
 
 function purposeLabel(id: string, purposes?: ModelPurpose[]): string {
   if (id === "agent.new") return t("newagent.title");
@@ -89,7 +211,6 @@ function describeChange(
           binding.model,
           orchText,
           !isOrchestratorModelId(binding.model) && binding.effort && effortTitle(binding.effort),
-          binding.permission_mode && modeTitle(binding.permission_mode),
         ].filter(Boolean).join(" · ")
       : undefined;
     return { key: change, label, target };
@@ -247,7 +368,7 @@ function ModelProfilesForOwner({
     setReadError(""); setActionError(""); setConflict(false);
     const reqContext = { token, tokenOwner: owner, isAuthContextCurrent: current };
     try {
-      const result = await (id ? switchModelProfile(id, manager, reqContext) : rollbackModelProfile(manager, reqContext));
+      const result = await (id ? applyProfilePreservingPermissions(manager, id, reqContext, purposes) : rollbackModelProfile(manager, reqContext));
       if (current()) {
         setData(result);
         if (edit === interaction.current) { setConfirmingApply(false); setEditing(false); setSelected(null); }
@@ -319,8 +440,15 @@ function ModelProfilesForOwner({
       if (!current()) return;
       setData(saved);
       if (edit === interaction.current) setEditRevision(saved.revision ?? 0);
+      let latestSaved = saved;
       try {
-        const applied = await switchModelProfile(id, manager, reqContext);
+        const applied = await applyProfilePreservingPermissions(manager, id, reqContext, purposes, (prepared) => {
+          latestSaved = prepared;
+          if (current()) {
+            setData(prepared);
+            if (edit === interaction.current) setEditRevision(prepared.revision ?? 0);
+          }
+        });
         if (current()) {
           setData(applied);
           if (edit === interaction.current) {
@@ -334,6 +462,7 @@ function ModelProfilesForOwner({
         }
       } catch (e) {
         if (current() && edit === interaction.current) {
+          setEditRevision(latestSaved.revision ?? 0);
           setEditSyncKey((n) => n + 1);
           setActionError(t("settings-modelprofiles.apply_failed_after_save", { error: errorText(e) }));
           changed.current();
@@ -414,7 +543,7 @@ function ModelProfilesForOwner({
       if (!current()) return;
       setData(captured);
       try {
-        const applied = await switchModelProfile(nextTarget.id, manager, reqContext);
+        const applied = await applyProfilePreservingPermissions(manager, nextTarget.id, reqContext, purposes);
         if (current()) {
           setData(applied);
           if (edit === interaction.current) {
@@ -1141,7 +1270,7 @@ function ModelProfilesForOwner({
                 // the launcher by its display name, its startup ID after it in small mono (#5029); an rc alias by its ID
                 const multiCandidates = x.candidates && x.candidates.length > 1 ? x.candidates : null;
                 const tr = profile.tiers_resolved?.[name];
-                const renderCandidate = (c: { launcher: string; model?: string; effort?: string; orchestrator?: { planner?: string; executor?: string }; permission_mode?: string; speed?: string }, isPrimary = false) => {
+                const renderCandidate = (c: { launcher: string; model?: string; effort?: string; orchestrator?: { planner?: string; executor?: string }; speed?: string }, isPrimary = false) => {
                   const l = namedLauncher(c.launcher, names);
                   const id = providerIdNote(l);
                   const speed = c.speed === "fast" || c.speed === "ultrafast" ? c.speed : "";
@@ -1157,7 +1286,7 @@ function ModelProfilesForOwner({
                     <>
                       {providerTitle(l)}
                       {id && <> <span className="font-mono text-submeta">{id}</span></>}
-                      {[modelText, orchText, effortText, c.permission_mode && modeTitle(c.permission_mode), speed].filter(Boolean).map((v) => ` · ${v}`).join("")}
+                      {[modelText, orchText, effortText, speed].filter(Boolean).map((v) => ` · ${v}`).join("")}
                     </>
                   );
                 };
@@ -1235,7 +1364,6 @@ function ModelProfilesForOwner({
                   b.model || (b.provider && pr ? resolvedModelDisplay(pr) : ""),
                   orchText,
                   !isOrch && ((b.effort && effortTitle(b.effort)) || (b.provider && pr?.effort ? effortTitle(pr.effort) : "")),
-                  b.permission_mode && modeTitle(b.permission_mode),
                 ].filter(Boolean).join(" · ");
                 const target = pr?.warning_target || pr?.jump_target;
                 const parsedTarget = parseJumpTarget(target);

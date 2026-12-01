@@ -14,6 +14,8 @@
   "save": "Save profile",
   "saved": "Profile saved",
   "conflict": "Profiles were changed elsewhere. Your edits are kept; reload to review the latest version before saving.",
+  "permission_preserve_unsupported": "This preset cannot keep the current permission for {name}. Choose a compatible launcher or change the permission in Safety & approvals first.",
+  "err_permission_provider": "{where} has a saved permission that this launcher does not support. Choose another launcher or leave that entry out of this preset.",
   "reload_discard": "Reload (discard edits)",
   "reload": "Reload",
   "active_drift": "Live settings currently differ from this active profile. Update this profile from current configuration to keep them, or apply it again to re-sync.",
