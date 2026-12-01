@@ -2014,3 +2014,15 @@ passing once capacity is available.
   trailing editor text still refuses delivery. A last-row-only match silently forces the idle fallback.
 - Retain first-answer ownership and exact rollout receipts. Only preflight refusals may retry; a write without a
   matching receipt stays uncertain and must never be replayed automatically.
+
+### In-turn delivery must cover app-server sessions as well as terminals (#19397)
+
+A terminal-only native-question test missed joined Codex sessions: their async cards still entered the idle guard
+before the protocol reply branch. Their generic send also tried `thread/queue/add`, so removing only the guard would
+still enqueue a new turn. Test the advertised capability, current-turn protocol method, canonical reply receipt and
+absence of queue/start/interrupt calls together. A disappearing card is not evidence of a delivered answer.
+
+For Claude Code, distinguish the peer inbox's priority `now` (aborts the turn) from the TUI's Send now hint. Native
+Send now can background a foreground command and absorb queued input mid-turn. Reuse the existing hint parser,
+qualify the exact message and queue before pressing a key, and require its `absorbed_mid_turn` receipt. Verify that
+the original command actually continues and that the model consumes the message; a queued transcript echo is insufficient.

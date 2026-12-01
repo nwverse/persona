@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -23,6 +24,12 @@ const codexAnswerRetry = time.Second
 func (p *pending) displayInteraction() proto.Interaction {
 	ix := p.ix
 	ix.AnswerDelivery = p.answerDelivery
+	if !p.answerQueuedAt.IsZero() {
+		at := p.answerQueuedAt
+		ix.AnswerQueuedAt = &at
+	}
+	ix.AnswerWaitReason = p.answerWaitReason
+	ix.CanInterruptAnswer = ix.CanInterruptAnswer && p.answerDelivery == proto.AnswerQueued && !p.answerInterruptRequested
 	return ix
 }
 
@@ -77,9 +84,34 @@ func (s *Service) deliverCodexAnswer(ctx context.Context, p *pending, r proto.Re
 		}
 		switch code {
 		case proto.CodexAnswerBusy:
+			reason := "busy"
+			if !ix.CanAnswerWorking {
+				reason = "older_peer"
+			}
+			if re != nil {
+				var detail struct {
+					Reason string `json:"reason"`
+				}
+				_ = json.Unmarshal(re.Data, &detail)
+				if detail.Reason != "" {
+					reason = detail.Reason
+				}
+			}
+			s.fleet.mu.Lock()
+			changed := p.answerWaitReason != reason
+			p.answerWaitReason = reason
+			s.fleet.mu.Unlock()
+			if changed {
+				s.logf("Codex answer waiting session=%s card=%s reason=%s", ix.SessionID, ix.ID, reason)
+				s.showCodexAnswer(p)
+			}
 			select {
 			case <-ctx.Done():
 			case <-time.After(codexAnswerRetry):
+			case <-p.answerInterrupt:
+				r.Action = "interrupt_and_deliver"
+				params["resolution"] = r
+				s.showCodexAnswer(p)
 			}
 		case proto.CodexAnswerGone, screen.PromptChanged:
 			s.finishCodexAnswer(p, r, by, proto.CodexAnswerGone)

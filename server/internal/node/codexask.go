@@ -278,7 +278,8 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			waiting = waiting || !ask.Async
 			ix := askCard(id, a, title, ask)
 			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
-			ix.CanAnswerWorking = ix.CanQueueAnswer && !a.joined
+			ix.CanAnswerWorking = ix.CanQueueAnswer
+			ix.CanInterruptAnswer = ix.CanQueueAnswer
 			out = append(out, codexCard{ix: ix, pane: a.pane, ask: &ask})
 		}
 		if waiting || a.joined || a.status != proto.StatusBlocked {
@@ -783,6 +784,9 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 				return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 			}
 		}
+		if waitUntilIdle && !r.Dismiss && !r.Cancel && r.Action != "interrupt_and_deliver" {
+			return codexAnswerWaiting("This Claude question has no confirmed hook response channel; sending through its inbox would interrupt the turn.", "claude_hook_unavailable")
+		}
 		return n.outsideAnswer(ctx, session, id, r) // a Claude session's question outside Persona's terminals
 	}
 	if strings.HasPrefix(id, runtimeInputPrefix) {
@@ -797,7 +801,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 	if waitUntilIdle {
 		unlock, ok := n.typing.tryLock(session)
 		if !ok {
-			return refusal(proto.CodexAnswerBusy, "The Agent is busy.", nil)
+			return codexAnswerWaiting("Another delivery is using this Agent.", "delivery_busy")
 		}
 		defer unlock()
 	} else {

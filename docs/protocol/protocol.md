@@ -8080,3 +8080,13 @@ is hidden. Machines explains that these conversations continue on the previous v
 switch after finishing; it does not imply that the node update is still waiting for them.
 Old clients ignore added fields and unknown phases; new clients keep their generic deployment
 fallback for unknown phases. Capability production and Runner retirement are separate node work.
+
+### Queued question delivery feedback (#19397)
+
+A manager may add `answer_queued_at` (RFC 3339), `answer_wait_reason` (a stable preflight reason code), and
+`can_interrupt_answer` to a pending interaction. Clients render elapsed time from the manager timestamp, localize known
+reasons, and retain a generic fallback for unknown codes. They do not infer delivery from a missing card.
+
+For a queued occurrence advertising `can_interrupt_answer`, resolve with `action: "interrupt_and_deliver"` signals its
+existing worker. The manager retains the first accepted answers and ignores replacement answers in that action. Repeat
+actions do not cause another interruption. The action is hidden on older nodes and while delivery is unconfirmed.

@@ -159,6 +159,7 @@
   "chat-interactions.form_title",
   "chat-interactions.hand_back",
   "chat-interactions.handed_back",
+  "chat-interactions.interrupt_deliver",
   "chat-interactions.mode_accept_edits",
   "chat-interactions.mode_bypass",
   "chat-interactions.mode_default",
