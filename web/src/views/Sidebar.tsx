@@ -3,6 +3,7 @@ import { loadFeed, useFeed } from "../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, shareGrouping, useAgentSort, useAgentsDisplay, useAgentsDisplayEditable, useBotmuxHidden, useBotmuxShown, useHubGrouping, type AgentSort, type AgentsDisplay } from "../lib/agents-display";
 import { useBotmuxMode } from "../lib/botmux-mode";
 import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
+import { useSpaceOrder } from "../lib/space-order";
 import { useSidebarEngaged } from "../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../lib/agent-chat-list";
 import { SectionAdd } from "./SectionAdd";
@@ -1464,7 +1465,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   // By status keeps its own order; priority sorts every other grouping (#18750): its rows, and its sections inside each
   // machine (spaces, tabs, repositories) by their most urgent agent, as the phone's list does
   const priorityOn = sort === "priority" && shownGrouping !== "state";
-  const priority = useMemo(() => (priorityOn ? priorityTrees(activityRanks, activityDates) : undefined), [priorityOn, activityRanks, activityDates]);
+  // the hub's order of the spaces, the iPhone's (#19150): By machine takes it where the hub sends one
+  const spaceOrder = useSpaceOrder(priorityOn);
+  const priority = useMemo(() => (priorityOn ? priorityTrees(activityRanks, activityDates, spaceOrder) : undefined), [priorityOn, activityRanks, activityDates, spaceOrder]);
   const rowOrder = byUpdate ? activity.byUpdated : priorityOn ? byPriority : structuralOrder;
   const listed = useMemo(() => heldAsWorking(withoutBotmux(all, botmuxHidden), interactions), [all, botmuxHidden, interactions]);
   const previewListed = useMemo(() => [...withoutBotmux(previewAll, botmuxHidden)].sort(rowOrder), [previewAll, botmuxHidden, rowOrder]);

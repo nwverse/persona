@@ -54,7 +54,7 @@ def features():
     base = ["error_codes", "client_hello", "heartbeat", "app_ping", "client_msg_id", "send_refusals",
             "screen_dialog", "resumable_interactions", "secret_prompts", "request_id", "file_upload", "upload_attachment",
             "tls", "endpoints", "connectors", "lark_attachments", "file_stream", "file_thumb", "git_blob", "task_push", "task_inbox",
-            "machine_rename"] + ([] if os.environ.get("MOCK_TOKENS") == "none" else ["usage_day"]) + ["kb_stats"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
+            "machine_rename"] + ([] if os.environ.get("MOCK_TOKENS") == "none" else ["usage_day"]) + ["kb_stats", "sessions_space_order"] + ([] if os.environ.get("MOCK_MANAGERS") == "0" else ["sessions_manager"]) + (["git_write"] if os.environ.get("MOCK_GIT_WRITE") and os.environ.get("MOCK_GIT_WRITE_FEATURE") != "0" else []) + (["git_review"] if os.environ.get("MOCK_REVIEW") else []) + (["session_review"] if os.environ.get("MOCK_AGENT_REVIEW") else []) + (["terminal_stream"] if TERMINAL_STREAM else []) + (
                 ["terminal_control", "terminal_scroll", "terminal_click", "terminal_mouse"] if TERMINAL_CONTROL else []) + (
                 ["terminal_panes", "pane_new_space"] if os.environ.get("MOCK_TERMINAL_PANES") else []) + (["herdr_client"] + ([] if os.environ.get("MOCK_TERMINAL_FULL_NOFOCUS") else ["herdr_focus"]) if TERMINAL_FULL else []) + (
                 ["assistant_compact", "assistant_main_new", "assistant_main_clear"] if os.environ.get("MOCK_MAIN_ACTIONS") == "1" else []) + (
@@ -19619,7 +19619,8 @@ def paged_sessions(query):
             return {"error": "no such manager: %r" % named, "code": "no_manager"}, 404
         rows = [s for s in rows if s.get("manager") == named]
     if os.environ.get("MOCK_SESSIONS_LIST") != "1" or not (set(query) - {"manager", "include_hidden"}):
-        return {"sessions": rows}, 200
+        # the spaces' order (#19150) is asked for on its own too, by a client that lists the whole list
+        return ({"sessions": rows, "space_order": mock_space_order(all_sessions())} if query.get("with_space_order", [""])[0] == "1" else {"sessions": rows}), 200
     # The exact lookup (one session_id with its machine_id) answers a directory-hidden row too, as the hub's
     # (sessionlist Options.ID); every other read leaves hidden rows out unless include_hidden=1.
     exact = len(query.get("session_id", [])) == 1 and bool(query.get("machine_id", [""])[0])
@@ -19758,7 +19759,29 @@ def paged_sessions(query):
     result["added"] = [LIST_TUPLE(s) for s in selected if LIST_TUPLE(s) in created]
     if more:
         result["next_cursor"] = revision + ":" + str(offset + limit)
+    if query.get("with_space_order", [""])[0] == "1":  # the spaces' order (#19150), over every row, not the page
+        result["space_order"] = mock_space_order(all_sessions())
     return result, 200
+
+
+def mock_space_order(sessions):
+    """The Agents list's space order by the iPhone's rule (docs/protocol/agent-states.md "Space order"): a space by its most
+    urgent live Agent (needs you, unread, working, the rest; waiting in the background is the rest), then the newest."""
+    def level(s):
+        st = s.get("state")
+        return 0 if st == "needs_you" else 1 if st == "unread" else 2 if st == "working" and not s.get("background_waiting") else 3
+    spaces = {}
+    for s in sessions:
+        if s.get("state") == "offline" or s.get("assistant"):
+            continue
+        key = (s.get("machine_id", ""), s.get("space_id") or s.get("workspace_id") or "")
+        when = (s.get("state_since") if s.get("state") == "working" else None) or s.get("updated_at") or ""
+        got = spaces.setdefault(key, [9, ""])
+        got[0], got[1] = min(got[0], level(s)), max(got[1], when)
+    ordered = sorted(spaces.items(), key=lambda kv: kv[0][1])
+    ordered = sorted(ordered, key=lambda kv: kv[1][1], reverse=True)
+    ordered = sorted(ordered, key=lambda kv: kv[1][0])
+    return [{"machine_id": m, "id": i} for (m, i), _ in ordered]
 
 
 def find_items(sid):

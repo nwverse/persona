@@ -63,7 +63,10 @@ export function priorityOrder(rank: ActivityRank = rankOf, dateOf: ActivityDate 
  *  the hub's order, so a section does not jump), its spaces, nested spaces, tabs and repositories by their most urgent
  *  agent (its rank), then their latest; the agents in each by `priorityOrder`. Pinned spaces still lead their machine
  *  and a tab's panes keep their layout order. */
-export function priorityTrees(rank: ActivityRank = rankOf, dateOf: ActivityDate = sortDate) {
+/** `spaceOrder`: the hub's order of the spaces (lib/space-order.ts, `machine/id` → place), which "By machine" takes over
+ *  its own ranking where the hub sends one (the iPhone's rule, #19150); a space it does not name keeps its place after
+ *  those it does. */
+export function priorityTrees(rank: ActivityRank = rankOf, dateOf: ActivityDate = sortDate, spaceOrder?: ReadonlyMap<string, number> | null) {
   const byPriority = priorityOrder(rank, dateOf);
   /** The most urgent rank among `sessions` and, for a tie, the latest time. */
   const best = (sessions: readonly Session[]): { r: number; d: string } => {
@@ -94,7 +97,11 @@ export function priorityTrees(rank: ActivityRank = rankOf, dateOf: ActivityDate 
       const spaces = m.spaces.map(space);
       const pinned = spaces.filter((sp) => sp.pinned);
       const rest = spaces.filter((sp) => !sp.pinned);
-      const urgent = (list: HerdrSpace[]) => urgentFirst(list, (sp) => sp.tree, (sp) => sp.key);
+      const hubPlace = (sp: HerdrSpace) => spaceOrder?.get(`${sp.machineId}/${sp.sessions.find((x) => x.space_id)?.space_id ?? ""}`) ?? Number.MAX_SAFE_INTEGER;
+      const urgent = (list: HerdrSpace[]) => {
+        const ranked = urgentFirst(list, (sp) => sp.tree, (sp) => sp.key);
+        return spaceOrder ? ranked.map((sp, i) => ({ sp, i })).sort((a, b) => hubPlace(a.sp) - hubPlace(b.sp) || a.i - b.i).map(({ sp }) => sp) : ranked;
+      };
       return { ...m, spaces: [...urgent(pinned), ...urgent(rest)], other: [...m.other].sort(byPriority) };
     });
 
