@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { Item } from "../../lib/types";
 import type { Step } from "../../lib/turns";
-import type { ToolStep, WorkGroupNode } from "../../lib/work-groups";
+import { liveActionLabel, type ToolStep, type WorkGroupNode } from "../../lib/work-groups";
 import { ActionRow, argumentLines, computeIntralineDiff, DIFF_FOLD_LINES, DiffBlocks, diffStats, editDiffs, foldDiffs, formatUnifiedDiff, inlineInput, lineDiff, presentAction, truncateParam } from "./ActionRow";
 import { inOpenedFold, MAX_EXPANDED_ENTRIES, openFoldRange } from "./expanded";
 import { PlanCard } from "./PlanCard";
@@ -30,15 +30,17 @@ describe("WorkGroup", () => {
     expect(renderToStaticMarkup(<PlanCard id="p" todos={[{ content: "读", status: "pending" }]} />)).toContain(coarse);
   });
 
-  it("while live: only a collapsed summary, spinner and trailing inline clock, with no preview or flex-1 gap", () => {
+  it("while live: shows current active action in capsule, shimmer and trailing inline clock, with no counter or preview", () => {
     const html = renderToStaticMarkup(<WorkGroup g={group([tool("t1", "Bash", { command: "ls", description: "看目录" }, false)], true)} p={props} />);
     expect(html).toContain('data-work-group="live"');
-    expect(html).toContain(">正在工作…<");
+    expect(html).toContain(">正在运行 ls<");
+    expect(html).toContain("chat-shimmer");
     expect(html).toContain("data-work-elapsed");
     expect(html).toMatch(/font-mono text-\[12px\][^>]*>(\d+[smh]? ?)+<|font-mono text-\[12px\][^>]*>[\d天小时分 ]+</);
     expect(html).not.toContain("flex-1");
-    expect(html.indexOf(">正在工作…<")).toBeLessThan(html.indexOf("data-work-summary"));
-    expect(html.indexOf("data-work-summary")).toBeLessThan(html.indexOf("data-work-elapsed"));
+    expect(html).not.toContain("data-work-summary");
+    expect(html).not.toContain("运行 1 条命令");
+    expect(html.indexOf(">正在运行 ls<")).toBeLessThan(html.indexOf("data-work-elapsed"));
     expect(html.indexOf("data-work-elapsed")).toBeLessThan(html.lastIndexOf("<svg"));
     expect(html).not.toContain("data-live-preview");
     expect(html).not.toContain(">看目录<");
@@ -46,13 +48,23 @@ describe("WorkGroup", () => {
     expect(html).not.toContain("data-work-detail"); // a lazy Collapse: nothing until it opens
   });
 
-  it("while live with hideClock: keeps Working… and step summary inline without an elapsed timer", () => {
-    const html = renderToStaticMarkup(<WorkGroup g={group([tool("t1", "Bash", { command: "ls" }, false)], true)} p={{ ...props, hideClock: true }} />);
-    expect(html).toContain(">正在工作…<");
-    expect(html).toContain("已执行 1 步");
+  it("while live with hideClock: shows active action with shimmer and omits inline elapsed clock", () => {
+    const html = renderToStaticMarkup(<WorkGroup g={group([tool("t1", "Bash", { command: "ls" }, false)], true)} p={{ ...props, hideClock: true, liveLabel: "Bash 运行中…" }} />);
+    expect(html).toContain(">正在运行 ls<");
+    expect(html).toContain("chat-shimmer");
+    expect(html).not.toContain("正在工作…");
+    expect(html).not.toContain("Bash 运行中…");
+    expect(html).not.toContain("运行 1 条命令");
+    expect(html).not.toContain("data-work-summary");
     expect(html).not.toContain("data-work-elapsed");
     expect(html).not.toContain("flex-1");
     expect(html).not.toMatch(/·<\/span><svg/);
+
+    const thought: Step = { kind: "thinking", id: "th#0", item: { id: "th#0", seq: 1, role: "assistant", kind: "thinking", text: "Checking" } };
+    const thinkHtml = renderToStaticMarkup(<WorkGroup g={group([thought], true)} p={{ ...props, hideClock: true, liveLabel: "正在思考…" }} />);
+    expect(thinkHtml).toContain(">正在思考…<");
+    expect(thinkHtml).toContain("chat-shimmer");
+    expect(thinkHtml).not.toContain(">工作过程<");
   });
 
   it("done: no leading layers icon; the completed summary's disclosure follows its label", () => {
@@ -78,15 +90,18 @@ describe("WorkGroup", () => {
     expect(html).not.toContain("读取 1 个文件、编辑 1 处、运行 1 条命令");
 
     const liveHtml = renderToStaticMarkup(<WorkGroup g={group([tool("t1", "Bash", { command: "ls" }, false), tool("t2", "Read", { file_path: "/a" })], true)} p={props} />);
-    expect(liveHtml).toContain("已执行 2 步");
+    expect(liveHtml).toContain(">正在运行 ls<");
+    expect(liveHtml).not.toContain("运行 1 条命令");
+    expect(liveHtml).not.toContain("读取 1 个文件");
   });
 
-  it("every nonempty live group can be manually opened and never previews tools", () => {
+  it("every nonempty live group can be manually opened and falls back when all prior tools finished", () => {
     const five = [1, 2, 3, 4, 5].map((n) => tool(`t${n}`, "Bash", { command: `echo ${n}` }));
     expect(renderToStaticMarkup(<WorkGroup g={group(five, true)} p={props} />)).not.toMatch(/<button[^>]*disabled=""/);
     const six = [...five, tool("t6", "Bash", { command: "echo 6" })];
     const html = renderToStaticMarkup(<WorkGroup g={group(six, true)} p={props} />);
     expect(html).not.toMatch(/^<div[^>]*><button[^>]*disabled/);
+    expect(html).toContain(">正在工作…<");
     expect(html).not.toContain("echo 1");
     expect(html).not.toContain("echo 6");
   });
@@ -361,19 +376,79 @@ describe("summarizeWorkSteps", () => {
     expect(summarizeWorkSteps([])).toBe("");
   });
 
-  it("recursively collects nested tools and keeps the live step count", () => {
+  it("recursively collects nested tools and shows latest active command in live capsule without counters", () => {
     const inner = group([tool("r1", "Read", { file_path: "/a.ts" }), tool("e1", "Edit", { file_path: "/a.ts", old_string: "x", new_string: "y" })], false, 2000);
     const outer: WorkGroupNode = { kind: "group", id: "work-outer", children: [inner, { kind: "step", step: tool("c1", "Bash", { command: "echo ok" }) }], live: false, durationMs: 5000 };
     expect(summarizeWorkSteps(outer.children)).toBe("读取 1 个文件、编辑 1 处、运行 1 条命令");
 
     const liveHtml = renderToStaticMarkup(<WorkGroup g={group([tool("t1", "Bash", { command: "ls" }, false), tool("t2", "Read", { file_path: "/a" })], true)} p={props} />);
-    expect(liveHtml).toContain(">正在工作…<");
+    expect(liveHtml).toContain(">正在运行 ls<");
     expect(liveHtml).toContain("data-work-elapsed");
-    expect(liveHtml).toContain("已执行 2 步");
+    expect(liveHtml).not.toContain("data-work-summary");
+    expect(liveHtml).not.toContain("运行 1 条命令");
     expect(liveHtml).not.toContain("flex-1");
-    expect(liveHtml.indexOf(">正在工作…<")).toBeLessThan(liveHtml.indexOf("data-work-summary"));
-    expect(liveHtml.indexOf("data-work-summary")).toBeLessThan(liveHtml.indexOf("data-work-elapsed"));
+    expect(liveHtml.indexOf(">正在运行 ls<")).toBeLessThan(liveHtml.indexOf("data-work-elapsed"));
     expect(liveHtml.indexOf("data-work-elapsed")).toBeLessThan(liveHtml.lastIndexOf("<svg"));
+  });
+});
+
+describe("liveActionLabel (Route 2)", () => {
+  it("names concrete active tools by audience without counters and falls back when between tools", () => {
+    const readDoneAndBashRunning = group([tool("r1", "Read", { file_path: "/src/a.ts" }), tool("c1", "Bash", { command: "git status" }, false)], true);
+    expect(liveActionLabel(readDoneAndBashRunning, "agents", "Bash 运行中…")).toBe("正在运行 git status");
+    expect(liveActionLabel(readDoneAndBashRunning, "assistant", "正在处理…")).toBe("正在处理…");
+
+    const editRunning = group([tool("r1", "Read", { file_path: "/src/a.ts" }), tool("e1", "Edit", { file_path: "/src/views/WorkGroup.tsx" }, false)], true);
+    expect(liveActionLabel(editRunning, "agents")).toBe("正在编辑 WorkGroup.tsx");
+    expect(liveActionLabel(editRunning, "assistant")).toBe("正在编辑 WorkGroup.tsx");
+
+    const readRunning = group([tool("r1", "Read", { file_path: "/docs/design/PRINCIPLES.md" }, false)], true);
+    expect(liveActionLabel(readRunning, "assistant")).toBe("正在读取 PRINCIPLES.md");
+
+    const searchRunning = group([tool("s1", "WebSearch", { query: "Persona UI trends" }, false)], true);
+    expect(liveActionLabel(searchRunning, "assistant")).toBe("正在搜索 Persona UI trends");
+
+    const allDone = group([tool("r1", "Read", { file_path: "/a.ts" }), tool("c1", "Bash", { command: "pwd" })], true);
+    expect(liveActionLabel(allDone, "agents", "正在思考…")).toBe("正在思考…");
+    expect(liveActionLabel(allDone, "assistant", "正在处理…")).toBe("正在处理…");
+  });
+
+  it("handles 200 distinct Bash commands cleanly in Agents vs Assistant mode without counters or collapsed command lists", () => {
+    const bash200 = Array.from({ length: 200 }, (_, i) => tool(`b${i + 1}`, "Bash", { command: `cmd-${i + 1}` }, i < 199));
+    const heavyGroup = group(bash200, true);
+    expect(liveActionLabel(heavyGroup, "agents", "Bash 运行中…")).toBe("正在运行 cmd-200");
+    expect(liveActionLabel(heavyGroup, "assistant", "正在处理…")).toBe("正在处理…");
+
+    const agentsHtml = renderToStaticMarkup(<WorkGroup g={heavyGroup} p={{ ...props, lineStyle: "agents", liveLabel: "Bash 运行中…" }} />);
+    expect(agentsHtml).toContain(">正在运行 cmd-200<");
+    expect(agentsHtml).not.toContain("cmd-1");
+    expect(agentsHtml).not.toContain("运行 200 条命令");
+    expect(agentsHtml).not.toContain("data-work-detail");
+
+    const assistantHtml = renderToStaticMarkup(<WorkGroup g={heavyGroup} p={{ ...props, lineStyle: "assistant", liveLabel: "正在处理…" }} />);
+    expect(assistantHtml).toContain(">正在处理…<");
+    expect(assistantHtml).not.toContain("cmd-200");
+    expect(assistantHtml).not.toContain("已执行 200 步");
+  });
+
+  it("surfaces Persona Super Agent orchestration (Agent, Task, child session, Workflow) and truncates long commands", () => {
+    const orchestrate: Step[] = [
+      tool("b1", "Bash", { command: "git status" }),
+      tool("ag1", "Agent", { description: "Web 外观改造" }, false),
+    ];
+    expect(liveActionLabel(group(orchestrate, true), "assistant", "正在处理…")).toBe("正在协调 Web 外观改造");
+    expect(liveActionLabel(group([tool("w1", "Workflow", { name: "ci-verify" }, false)], true), "assistant")).toBe("正在协调 ci-verify");
+
+    const childStep: ToolStep = {
+      kind: "tool",
+      id: "child:sub-agent-1#0",
+      use: { id: "child:sub-agent-1#0", seq: 1, role: "assistant", kind: "tool_use", tool_name: "OpenSession", tool_use_id: "child:sub-agent-1", tool_input: { title: "Backend tests" } },
+      images: [],
+    };
+    expect(liveActionLabel(group([childStep], true), "assistant", "正在处理…")).toBe("正在协调 Backend tests");
+
+    const longCmd = group([tool("c1", "Bash", { command: "go test\n  -count=1 ./internal/assistant/handler/extra_long_package_name" }, false)], true);
+    expect(liveActionLabel(longCmd, "agents")).toBe("正在运行 go test -count=1 ./internal/assistant…");
   });
 });
 

@@ -59,7 +59,13 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     expect(detail()).toBeNull();
     expect(slot()?.textContent).toContain("Latest progress.");
     expect(host.textContent).not.toContain("First progress.");
-    expect(host.textContent).not.toContain("echo 5");
+    expect(host.textContent).not.toContain("echo 1");
+    if (style === "agents") {
+      expect(header().textContent).toContain("正在运行 echo 5");
+      expect(host.textContent).not.toContain("echo 3");
+    } else {
+      expect(host.textContent).not.toContain("echo 5");
+    }
     expect(host.querySelectorAll("[data-work-group]")).toHaveLength(1);
     expect(host.querySelector("[data-live-preview]")).toBeNull();
   });

@@ -23,7 +23,7 @@ import { Group, Row, Pill, RowConfirm, SettingsHint, Switch } from "./settings/S
 import { SettingsChapter, SettingsTocLayout } from "./settings/SettingsToc";
 import { LanguageRow } from "./settings/LanguageRow";
 import { AccountLanguageRow } from "./settings/AccountLanguageRow";
-import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
+import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker, TurnLoadingStyleRows } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
@@ -1014,6 +1014,12 @@ function Appearance() {
           <AgentIconStyleRows />
           <SidebarIconsRow />
           <PhoneNavRow />
+        </Group>
+      </SettingsChapter>
+
+      <SettingsChapter id="appearance-turn-loading" title={t("ui-look.turn_loading")} showHeading={false}>
+        <Group title={t("ui-look.turn_loading")} anchor="turn-loading">
+          <TurnLoadingStyleRows />
         </Group>
       </SettingsChapter>
     </>

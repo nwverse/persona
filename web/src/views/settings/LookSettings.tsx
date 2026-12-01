@@ -25,6 +25,17 @@ import {
   type AgentIconBackdrop,
 } from "../../lib/agent-avatar-style";
 import { PHONE_NAV_MODES, setPhoneNavMode, usePhoneNavMode, type PhoneNavMode } from "../../lib/phone-nav";
+import {
+  setTurnLoadingIcon,
+  setTurnLoadingSurface,
+  TURN_LOADING_ICONS,
+  TURN_LOADING_SURFACES,
+  useTurnLoadingIcon,
+  useTurnLoadingSurface,
+  type TurnLoadingIcon,
+  type TurnLoadingSurface,
+} from "../../lib/turn-loading-style";
+import { TurnStatusCapsule, TurnStatusLeading } from "../chat/TurnStatusCapsule";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { Slider } from "../../ui/Slider";
@@ -354,6 +365,123 @@ export function AgentIconStyleRows() {
       <Row label={t("ui-look.agent_engine_badge")} hint={t("ui-look.agent_engine_badge_hint")} wrapHint anchor="agent-engine-badge">
         <Switch on={badgeShown} onChange={setAgentEngineBadgeShown} label={t("ui-look.agent_engine_badge")} />
       </Row>
+    </>
+  );
+}
+
+function TurnLoadingTileGlyph({ choice }: { choice: TurnLoadingIcon }) {
+  if (choice === "auto") {
+    return (
+      <span className="relative inline-flex items-center justify-center">
+        <TurnStatusLeading mode="assistant" phase="working" icon="persona" />
+        <span className="absolute -right-1.5 -bottom-1 flex size-3.5 items-center justify-center rounded-full bg-surface shadow-hairline">
+          <span className="inline-flex scale-[0.75]">
+            <TurnStatusLeading mode="agents" phase="working" icon="arc" />
+          </span>
+        </span>
+      </span>
+    );
+  }
+  return <TurnStatusLeading mode={choice === "persona" ? "assistant" : "agents"} phase="working" icon={choice} />;
+}
+
+function TurnLoadingPreview({ icon, surface }: { icon: TurnLoadingIcon; surface: TurnLoadingSurface }) {
+  const plain = surface === "plain";
+  const elapsed = (duration: string) => (
+    <>
+      {plain
+        ? <span aria-hidden="true" className="h-[22px] shrink-0 text-label leading-[22px] text-ink-3">·</span>
+        : <span aria-hidden="true" className="h-3 w-px shrink-0 bg-line" />}
+      <span className="h-[22px] shrink-0 font-mono text-label leading-[22px] text-tool-ink tabular-nums">{duration}</span>
+    </>
+  );
+
+  return (
+    <div className="mx-4 mb-3.5 rounded-card border border-line bg-inset/70 px-3.5 py-3" data-turn-loading-preview>
+      <div className="text-submeta font-medium text-ink-3">{t("ui-look.turn_loading_preview")}</div>
+      <div className="mt-2.5 space-y-2.5">
+        <div className="flex min-w-0 flex-col items-start gap-1.5">
+          <span className="text-submeta text-ink-3">{t("ui-look.turn_loading_preview_assistant")}</span>
+          <TurnStatusCapsule
+            mode="assistant"
+            phase="working"
+            tone="warm"
+            iconOverride={icon}
+            surfaceOverride={surface}
+            label={t("ui-look.turn_loading_preview_assistant_action")}
+            meta={elapsed("18s")}
+            metaOpen
+            disclosure={<Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink" />}
+            opens
+            onClick={() => {}}
+          />
+        </div>
+        <div className="flex min-w-0 flex-col items-start gap-1.5">
+          <span className="text-submeta text-ink-3">{t("ui-look.turn_loading_preview_agents")}</span>
+          <TurnStatusCapsule
+            mode="agents"
+            phase="working"
+            tone="warm"
+            iconOverride={icon}
+            surfaceOverride={surface}
+            label={t("ui-look.turn_loading_preview_agent_action")}
+            disclosure={<Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink" />}
+            opens
+            onClick={() => {}}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Status loading icon and capsule background pickers under Settings › Appearance (#turn-loading). */
+export function TurnLoadingStyleRows() {
+  const icon = useTurnLoadingIcon();
+  const surface = useTurnLoadingSurface();
+
+  return (
+    <>
+      <div className="px-4 py-3" id="turn-loading-icon" data-settings-row="turn-loading-icon">
+        <div className="text-meta text-ink">{t("ui-look.turn_loading_icon")}</div>
+        <div className="mt-0.5 text-submeta text-ink-3">{t("ui-look.turn_loading_icon_hint")}</div>
+        <div role="radiogroup" aria-label={t("ui-look.turn_loading_icon")} className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6">
+          {TURN_LOADING_ICONS.map((choice) => {
+            const selected = choice === icon;
+            const label = t(`ui-look.turn_loading_icon_${choice}`);
+            return (
+              <button
+                key={choice}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={label}
+                onClick={() => !selected && setTurnLoadingIcon(choice)}
+                className={cx(
+                  "flex min-w-0 flex-col items-center gap-1.5 rounded-card px-2 py-2.5 transition-colors",
+                  selected
+                    ? "bg-accent-tint text-accent-ink shadow-[inset_0_0_0_1.5px_var(--accent)]"
+                    : "bg-inset/75 text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
+                )}
+              >
+                <span className="flex size-8 items-center justify-center rounded-full bg-surface shadow-hairline">
+                  <TurnLoadingTileGlyph choice={choice} />
+                </span>
+                <span className={cx("max-w-full truncate text-label whitespace-nowrap", selected ? "font-medium" : "")}>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <Row label={t("ui-look.turn_loading_surface")} hint={t("ui-look.turn_loading_surface_hint")} wrapHint stackOnNarrow anchor="turn-loading-surface">
+        <Segmented<TurnLoadingSurface>
+          label={t("ui-look.turn_loading_surface")}
+          value={surface}
+          options={TURN_LOADING_SURFACES.map((v) => ({ v, label: t(`ui-look.turn_loading_surface_${v}`) }))}
+          onChange={setTurnLoadingSurface}
+        />
+      </Row>
+      <TurnLoadingPreview icon={icon} surface={surface} />
     </>
   );
 }

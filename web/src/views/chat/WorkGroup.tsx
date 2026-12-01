@@ -1,11 +1,11 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
 import { useStore } from "../../lib/store";
 import type { Item } from "../../lib/types";
-import { actionSummary, groupTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, workDuration, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
+import { actionSummary, groupTitle, liveActionLabel, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, workDuration, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflows";
 import type { Step } from "../../lib/turns";
 import { Collapse, cx, Spinner, useNow } from "../../ui/atoms";
@@ -18,7 +18,9 @@ import { useReveal } from "./search-reveal";
 import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
 import { Answer } from "./SegmentView";
+import { useTurnLoadingSurface } from "../../lib/turn-loading-style";
 import { NoticeRow, Thumb } from "./Steps";
+import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { WorkflowCallCard } from "./WorkflowCard";
 import { LiveThinking as LiveThinkingLine } from "./ThinkingCard";
 import { t } from "../../i18n";
@@ -66,6 +68,8 @@ export interface WorkProps {
   hideClock?: boolean;
   /** The outermost group's fold fetch failed and is waiting for manual retry: suppress the fold loading spinner. */
   foldFailed?: boolean;
+  /** Semantic stage label for a live foreground turn header, passed from ChatView's current RunStep. */
+  liveLabel?: string;
 }
 
 /** A Workflow call that draws its run's card (the hub lists the run); one that does not is the row it always was. */
@@ -164,7 +168,8 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
     if (p.nested && p.rowsLive && wasLive) setRemembered(false);
   }
   const actions = useMemo(() => actionSummary(g), [g]);
-  const heading = p.nested && actions.text ? actions.text : groupTitle(g);
+  const topLiveCapsule = !p.nested && g.live;
+  const heading = p.nested && actions.text ? actions.text : topLiveCapsule && p.liveLabel ? p.liveLabel : groupTitle(g);
   const [loading, setLoading] = useState(false);
   // a fetch that failed (the hub restarting, the network): the group says so, and "Retry" runs it again
   const [failed, setFailed] = useState(false);
@@ -234,6 +239,10 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foldKey, expandFold, attempt]);
   const compactHeader = !p.nested && !g.live;
+  const stepCount = useMemo(
+    () => (topLiveCapsule ? collectToolSteps(g.children).length : 0),
+    [topLiveCapsule, g.children],
+  );
   const hasLiveClock = !p.nested && g.live && g.startedAt !== undefined;
   const inlineElapsed = hasLiveClock && !p.hideClock;
   const disclosure = opens && <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />;
@@ -242,40 +251,45 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
     : g.live
       ? <Spinner size={14} />
       : null;
-  const summary = useMemo(() => {
-    if (p.nested && actions.text) return "";
-    if (!g.live) return "";
-    const count = collectToolSteps(g.children).length;
-    return count > 0 ? t("chat-workgroup.live_steps", { count }) : "";
-  }, [g, p.nested, actions.text]);
+  const titleText = p.nested && actions.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
   return (
     <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
-      <button
-        type="button"
-        onClick={opens ? toggle : undefined}
-        disabled={!opens}
-        aria-expanded={opens ? open : undefined}
-        title={p.nested && actions.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined}
-        // on a touch screen 40 tall, the margin taking back what it adds, so nothing around it moves
-        className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
-      >
-        {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
-        <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)] text-tool-ink", compactHeader || (!inlineElapsed && !summary) ? "min-w-0 truncate" : "shrink-0")}>{heading}</span>
-        {compactHeader && disclosure}
-        {summary && (
-          <span className="min-w-0 translate-y-[1px] truncate text-[length:var(--chat-secondary)] text-ink-3" data-work-summary>
-            · {summary}
-          </span>
-        )}
-        {loading && <Spinner size={11} />}
-        {hasLiveClock && (p.hideClock ? <LiveClockPresence /> : (
-          <>
-            <span className="shrink-0 translate-y-[1px] text-[length:var(--chat-secondary)] text-ink-3" aria-hidden="true">·</span>
-            <Elapsed since={g.startedAt!} />
-          </>
-        ))}
-        {!compactHeader && disclosure}
-      </button>
+      {topLiveCapsule ? (
+        <LiveTurnSummary
+          g={g}
+          p={p}
+          heading={heading}
+          stepCount={stepCount}
+          opens={opens}
+          open={open}
+          toggle={toggle}
+          loading={loading}
+          disclosure={disclosure}
+          titleText={titleText}
+        />
+      ) : (
+        <button
+          type="button"
+          onClick={opens ? toggle : undefined}
+          disabled={!opens}
+          aria-expanded={opens ? open : undefined}
+          title={titleText}
+          // on a touch screen 40 tall, the margin taking back what it adds, so nothing around it moves
+          className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "turn-done-settle", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
+        >
+          {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
+          <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)] text-tool-ink", compactHeader || !inlineElapsed ? "min-w-0 truncate" : "shrink-0")}>{heading}</span>
+          {compactHeader && disclosure}
+          {loading && <Spinner size={11} />}
+          {hasLiveClock && (p.hideClock ? <LiveClockPresence /> : (
+            <>
+              <span className="shrink-0 translate-y-[1px] text-[length:var(--chat-secondary)] text-ink-3" aria-hidden="true">·</span>
+              <Elapsed since={g.startedAt!} />
+            </>
+          ))}
+          {!compactHeader && disclosure}
+        </button>
+      )}
       {open && failed && !loading && (
         <div className="mt-1 flex items-center gap-2 pl-5 text-[12px] text-ink-3" role="status">
           {t("chat-workgroup.load_failed")}
@@ -505,9 +519,71 @@ function LiveClockPresence() {
   return null;
 }
 
+function LiveTurnSummary({
+  g,
+  p,
+  heading,
+  stepCount,
+  opens,
+  open,
+  toggle,
+  loading,
+  disclosure,
+  titleText,
+}: {
+  g: WorkGroupNode;
+  p: WorkProps;
+  heading: string;
+  stepCount: number;
+  opens: boolean;
+  open: boolean;
+  toggle: () => void;
+  loading: boolean;
+  disclosure: ReactNode;
+  titleText?: string;
+}) {
+  const style = p.lineStyle ?? "agents";
+  const mode = style === "assistant" ? "assistant" : "agents";
+  const surface = useTurnLoadingSurface();
+  const plainSurface = surface === "plain";
+  const label = liveActionLabel(g, style, heading);
+  const showElapsed = g.startedAt !== undefined && !p.hideClock;
+  const hasMeta = loading || showElapsed;
+  const metaNode = hasMeta ? (
+    <>
+      {plainSurface
+        ? <span aria-hidden="true" className="h-[22px] shrink-0 text-label leading-[22px] text-ink-3">·</span>
+        : <span aria-hidden="true" className="h-3 w-px shrink-0 bg-line" />}
+      {loading && <Spinner size={11} />}
+      {showElapsed && <Elapsed since={g.startedAt!} alignCapsule />}
+    </>
+  ) : undefined;
+
+  return (
+    <>
+      {p.hideClock && <LiveClockPresence />}
+      <TurnStatusCapsule
+        mode={mode}
+        phase="working"
+        tone="warm"
+        label={label}
+        shimmer
+        meta={metaNode}
+        metaOpen={hasMeta}
+        disclosure={disclosure || <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />}
+        opens={opens}
+        open={open}
+        onClick={toggle}
+        title={titleText}
+        breathSignal={stepCount}
+      />
+    </>
+  );
+}
+
 /** A live group's clock, every 500 ms; its own leaf, so the ticking redraws nothing else. While it shows, the running
  *  bar shows no time of its own (#3534). */
-function Elapsed({ since }: { since: number }) {
+function Elapsed({ since, alignCapsule = false }: { since: number; alignCapsule?: boolean }) {
   // stands still with the hub out of reach (the running bar says so): nothing can be known to go on
   const now = useNow(500, useStore((s) => s.conn === "online"));
   const count = useContext(LiveClockContext);
@@ -516,5 +592,15 @@ function Elapsed({ since }: { since: number }) {
     count?.(1);
     return () => count?.(-1);
   }, [count]);
-  return <span data-work-elapsed className="shrink-0 translate-y-[1px] font-mono text-[12px] text-tool-ink tabular-nums">{workDuration(Math.max(0, now - since))}</span>;
+  return (
+    <span
+      data-work-elapsed
+      className={cx(
+        "shrink-0 font-mono text-[12px] text-tool-ink tabular-nums",
+        alignCapsule ? "h-[22px] leading-[22px]" : "translate-y-[1px]",
+      )}
+    >
+      {workDuration(Math.max(0, now - since))}
+    </span>
+  );
 }

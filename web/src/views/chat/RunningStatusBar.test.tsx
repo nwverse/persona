@@ -416,3 +416,50 @@ describe("the bar of an agent waiting in the background (#6045)", () => {
     expect(html).not.toContain("status-breath");
   });
 });
+
+describe("hideForegroundVerb (Route 2 zero duplication)", () => {
+  it("omits left foreground verb while keeping telemetry/interrupt when stream capsule owns foreground status, and still shows alerts/completion", () => {
+    const workingHtml = render({
+      live: { verb: "Frosting", elapsed_s: 205, tokens_down: 1200 },
+      working: true,
+      step: tool("Bash"),
+      hideForegroundVerb: true,
+      onStop: () => {},
+    });
+    expect(workingHtml).not.toContain("data-running-verb");
+    expect(workingHtml).toContain("justify-end");
+    expect(workingHtml).toContain("data-running-elapsed");
+    expect(workingHtml).toContain("3m 25s");
+    expect(workingHtml).toContain("1.2k tok");
+    expect(workingHtml).toContain("Esc");
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      act(() => root.render(<RunningStatusView live={{ elapsed_s: 205 }} working step={tool("Bash")} hideForegroundVerb />));
+      expect(host.querySelector("[data-running-verb]")).toBeNull();
+      act(() => root.render(<RunningStatusView live={{ elapsed_s: 205 }} working={false} done hideForegroundVerb />));
+      expect(host.querySelector("[data-running-verb]")?.textContent).toBe("已完成");
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+
+    const retryHtml = render({
+      live: { retry_error: "429 Too Many Requests", retry_attempt: 1, retry_max: 5 },
+      working: true,
+      hideForegroundVerb: true,
+    });
+    expect(retryHtml).toContain("data-running-verb");
+    expect(retryHtml).toContain("1/5");
+
+    const offlineHtml = render({ live: { elapsed_s: 12 }, working: true, offline: true, hideForegroundVerb: true });
+    expect(offlineHtml).toContain("data-running-verb");
+    expect(offlineHtml).toContain("data-running-offline");
+
+    const compactHtml = render({ live: { verb: "Compacting conversation" }, working: true, hideForegroundVerb: true });
+    expect(compactHtml).toContain("data-running-verb");
+    expect(compactHtml).toContain("正在压缩上下文…");
+  });
+});
