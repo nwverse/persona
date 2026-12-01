@@ -24,6 +24,16 @@ nonisolated enum WeeklyReviewSample {
     /// DEBUG `-openWeeklyReviewSample YES`: Settings › Weekly Review opens at launch and presents the sample review.
     @MainActor static func launch() {
         #if DEBUG
+        // `-weeklyReviewPushLink /reviews/2026-W49`: what a tap on the review's push runs (#19126; there is no push in
+        // a test build): the push's link through `PushLink` to the modules, once the shell is up.
+        if let link = UserDefaults.standard.string(forKey: "weeklyReviewPushLink"), let url = PushLink.url([PushLink.key: link]) {
+            Task { @MainActor in
+                for _ in 0..<40 where AppModel.shared.tabRouter == nil { try? await Task.sleep(for: .milliseconds(250)) }
+                try? await Task.sleep(for: .milliseconds(300))
+                _ = Modules.registry.handle(url)
+            }
+            return
+        }
         guard UserDefaults.standard.bool(forKey: "openWeeklyReviewSample") else { return }
         // `-weeklyReviewPresent NO`: the settings page alone.
         presentsOnOpen = UserDefaults.standard.string(forKey: "weeklyReviewPresent") == nil || UserDefaults.standard.bool(forKey: "weeklyReviewPresent")
