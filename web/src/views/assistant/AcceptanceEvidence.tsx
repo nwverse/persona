@@ -1,5 +1,6 @@
 import { formatDate, t } from "../../i18n";
 import { fileThumbURL } from "../../lib/api";
+import { fileName, isWindowsDrivePath } from "../../lib/files";
 import { openPanel } from "../../lib/panel";
 import type { ChecklistEntry } from "../../lib/supervision";
 import { useTodoMinute } from "../../lib/todo-owner-needs";
@@ -47,11 +48,11 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
         const url = evidenceURL(a.url);
         // Files use the normal authenticated viewer and only a computer linked to this task.
         const linked = todo.agents?.find((agent) => agent.machine_id === a.machine_id && !agent.dismissed_at);
-        if ((a.kind === "file" || a.kind === "image") && linked && a.path?.startsWith("/")) {
+        if ((a.kind === "file" || a.kind === "image") && linked && a.path && (a.path.startsWith("/") || isWindowsDrivePath(a.path) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(a.path))) {
           const path = a.path;
           return <button key={i} type="button" className="touch-hit flex min-w-0 flex-col items-start gap-1 text-accent" onClick={() => openPanel({ kind: "file", mid: linked.machine_id, path, readOnly: true })}>
-            {a.kind === "image" && <img src={fileThumbURL(linked.machine_id, path)} alt={a.label || path.split("/").pop() || ""} loading="lazy" className="h-24 max-w-full rounded-control object-contain" />}
-            <span>{a.label || path.split("/").pop()}</span>
+            {a.kind === "image" && <img src={fileThumbURL(linked.machine_id, path)} alt={a.label || fileName(path) || ""} loading="lazy" className="h-24 max-w-full rounded-control object-contain" />}
+            <span>{a.label || fileName(path)}</span>
           </button>;
         }
         if (a.kind === "deploy") return <div key={i} className="flex flex-col gap-1">
