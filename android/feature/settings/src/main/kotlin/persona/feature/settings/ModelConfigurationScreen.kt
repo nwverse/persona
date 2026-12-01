@@ -147,6 +147,21 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
         item("search") {
             JSearchField(query, { query = it }, stringResource(R.string.settings_src_model_search), Modifier.padding(top = Tokens.Space.s))
         }
+        if (catalog != null && query.isBlank()) {
+            effectiveOverviewSection(
+                res = res,
+                catalog = catalog,
+                activeProfile = activeProfile,
+                resettingPurposeId = state.resettingPurposeId,
+                onResetOverride = { purpose ->
+                    scope.launch {
+                        if (model.resetOverride(purpose)) {
+                            feedback?.notice(res.getString(R.string.settings_src_model_pinned_reset_done, purpose.displayName))
+                        }
+                    }
+                },
+            )
+        }
         modelProfilesSection(
             res = res,
             state = profilesState,
@@ -177,21 +192,6 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
                 }
             },
         )
-        if (catalog != null && query.isBlank()) {
-            effectiveOverviewSection(
-                res = res,
-                catalog = catalog,
-                activeProfile = activeProfile,
-                resettingPurposeId = state.resettingPurposeId,
-                onResetOverride = { purpose ->
-                    scope.launch {
-                        if (model.resetOverride(purpose)) {
-                            feedback?.notice(res.getString(R.string.settings_src_model_pinned_reset_done, purpose.displayName))
-                        }
-                    }
-                },
-            )
-        }
         when {
             state.unsupported -> item("unsupported") {
                 JNotice(stringResource(R.string.settings_src_model_unsupported), Modifier.padding(top = Tokens.Space.m), status = Status.NeedsYou)

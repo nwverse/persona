@@ -23,6 +23,21 @@ struct FailedStartTests {
         #expect(!health.samePage(home))
     }
 
+    /// A space's page (Health's, a domain space's, #19500) draws and waits on its own failed first message alone: Persona's
+    /// page's and another space's never hold its composer, and one sent while another manager was shown is still its own.
+    @Test func aSpacePageTakesOnlyItsOwnFailedFirstMessage() {
+        let persona = message(mayHaveStarted: false)
+        var work = message(mayHaveStarted: false), health = message(mayHaveStarted: false), trip = message(mayHaveStarted: false)
+        work.manager = "m-1"
+        health.space = Session.healthSpace
+        health.manager = "m-1"
+        trip.space = "trip"
+        #expect(FailedStart.own([persona, work], space: Session.healthSpace) == nil, "Persona's pages' failures are theirs")
+        #expect(FailedStart.own([trip], space: Session.healthSpace) == nil, "another space's failure is that space's")
+        #expect(FailedStart.own([health, persona, trip, work], space: Session.healthSpace) == health)
+        #expect(FailedStart.own([health, persona, trip, work], space: "trip") == trip)
+    }
+
     @Test func whatLeavesItPossiblyStarted() {
         #expect(FailedStart.mayHaveStarted(APIError(status: 502, message: "", fields: ["code": "assistant_in_doubt", "delivered": "unknown"])))
         #expect(FailedStart.mayHaveStarted(APIError(status: 202, message: "", fields: ["code": OpReceipt.unknownCode])))

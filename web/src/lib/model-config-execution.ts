@@ -5,8 +5,8 @@ import { api, enc } from "./api";
 import { MANAGER_HEADER } from "./manager-choice";
 import type { CandidateUpdate } from "./model-candidates";
 import type { LocalCLIDefault, OrchestratorConfig } from "./launcher-models";
-import { modelSummary, providerAgent, providerName, RUNTIMES, runtimeLabel, type ModelBinding, type ModelConfigurationBody, type ModelDraft, type ModelProvider, type ModelPurpose, type ModelPurposeBody, type ResolvedBinding } from "./model-config";
-import { listedModeOption, PERMISSION_MODES, type ModeOption } from "./session-actions";
+import { modelPurpose, modelSummary, providerAgent, providerName, RUNTIMES, runtimeLabel, type ModelBinding, type ModelConfigurationBody, type ModelDraft, type ModelProvider, type ModelPurpose, type ModelPurposeBody, type ResolvedBinding } from "./model-config";
+import { effortTitle, listedModeOption, PERMISSION_MODES, type ModeOption } from "./session-actions";
 import type { Machine } from "./types";
 import { formatOrchestratorSummary, isOrchestratorModelId, normalizeOrchestratorConfig } from "./orchestrator-models";
 
@@ -408,7 +408,7 @@ export function pinnedChildOverrides(purposes: ModelPurpose[]): ModelPurpose[] {
 }
 
 export interface EffectiveOverviewEntry {
-  slot: "main_chat" | "coding" | "background";
+  slot: "main_chat" | "coding" | "assistant_default" | "background";
   purpose?: ModelPurpose;
   resolvedText: string;
   originLabel?: string;
@@ -424,6 +424,7 @@ export function effectiveOverviewItems(
   const assistant = byId.get("assistant");
   const mainChat = byId.get("assistant.main") ?? assistant;
   const coding = byId.get("agent.new");
+  const assistantDefault = assistant && mainChat?.id !== assistant.id ? assistant : undefined;
   const background = byId.get("kb") ?? byId.get("inbox.triage");
 
   const makeEntry = (
@@ -440,8 +441,37 @@ export function effectiveOverviewItems(
   return [
     makeEntry("main_chat", mainChat),
     makeEntry("coding", coding),
+    ...(assistantDefault ? [makeEntry("assistant_default", assistantDefault)] : []),
     makeEntry("background", background),
   ];
+}
+
+export interface FollowTargetInfo {
+  targetName: string;
+  targetSummary: string;
+  profileName?: string;
+}
+
+export function followTargetInfo(
+  p: ModelPurpose,
+  purposes: ModelPurpose[],
+  providers: ModelProvider[],
+  activeProfileName?: string,
+  effortLabel: (effort: string) => string = effortTitle,
+): FollowTargetInfo | null {
+  if (!p.parent) return null;
+  const parent = purposes.find((c) => c.id === p.parent);
+  const targetName = p.parent === "assistant"
+    ? t("settings-modelconfiguration.overview_assistant_default")
+    : p.parent === "agent.new"
+      ? t("settings-modelconfiguration.overview_coding")
+      : (parent?.name || p.parent);
+  const targetSummary = parent ? resolvedPurposeRowSummary(parent, providers, effortLabel) : "";
+  return {
+    targetName,
+    targetSummary,
+    profileName: activeProfileName?.trim() || undefined,
+  };
 }
 
 export function clearPurposeOverride(p: ModelPurpose, manager?: string): Promise<ModelPurposeBody> {
@@ -450,4 +480,22 @@ export function clearPurposeOverride(p: ModelPurpose, manager?: string): Promise
     resetPatch(p, p.override?.runtime || p.effective?.runtime || "", p.override?.config_dir || p.effective?.config_dir),
     manager,
   );
+}
+
+export async function restorePurposeOverride(
+  p: ModelPurpose,
+  previousOverride: ModelBinding,
+  manager?: string,
+): Promise<ModelPurposeBody> {
+  const latest = await modelPurpose(p.id, manager);
+  const current = latest.purpose;
+  const draft: ModelDraft = {
+    provider: previousOverride.provider ?? "",
+    model: previousOverride.model ?? "",
+    effort: isOrchestratorModelId(previousOverride.model) ? "" : (previousOverride.effort ?? ""),
+    orchestrator: normalizeOrchestratorConfig(previousOverride.orchestrator),
+    runtime: current.override?.runtime || current.effective?.runtime || "",
+    config_dir: current.override?.config_dir || current.effective?.config_dir,
+  };
+  return saveModelPurpose(current, modelPatch(current, draft), manager);
 }

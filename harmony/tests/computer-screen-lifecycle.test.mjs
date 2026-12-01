@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { testFixture } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -75,6 +76,7 @@ registerHooks({
 });
 
 const { ComputerScreen } = await import('../entry/src/main/ets/models/ComputerScreen.ets');
+const createScreen = testFixture(ComputerScreen, screen => screen.close());
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { ScreenDisplays } = await import('../entry/src/main/ets/models/ScreenDisplays.ets');
 const { ScreenPresenter } = await import('../entry/src/main/ets/platform/ScreenPresenter.ets');
@@ -141,7 +143,7 @@ function screenFixture(stream) {
     owns(generation, scope) { return this.connected && generation === 7 && scope === 'hub:work'; },
     repo() { return repository; }
   };
-  return { screen: new ComputerScreen(), parent, row, repository };
+  return { screen: createScreen(), parent, row, repository };
 }
 
 function be32(value) { return [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255]; }

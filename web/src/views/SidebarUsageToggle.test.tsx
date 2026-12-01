@@ -237,7 +237,7 @@ describe("sidebar usage card setting", () => {
     await act(async () => always.click());
     expect(localStorage.getItem(SIDEBAR_USAGE_KEY)).toBe("always");
     expect(host.querySelector("[data-usage-bars]")?.textContent).toContain("账号 a");
-    expect(host.querySelector("[data-usage-bars]")?.innerHTML).toContain("bg-green");
+    expect(host.querySelector("[data-usage-ring]")?.getAttribute("data-tone")).toBe("green");
   });
 
   it("moves the alert level: a quota with 40% left turns orange and shows from a level of 50", async () => {
@@ -250,7 +250,7 @@ describe("sidebar usage card setting", () => {
     await act(async () => setUsageAlertAt(50));
     expect(localStorage.getItem(SIDEBAR_USAGE_ALERT_KEY)).toBe("50");
     expect(slider().value).toBe("50");
-    expect(host.querySelector("[data-usage-bars]")?.innerHTML).toContain("bg-orange");
+    expect(host.querySelector("[data-usage-ring]")?.getAttribute("data-tone")).toBe("orange");
     // The slider stores as it moves; its late commit (600 ms after a key) stores nothing, so it cannot undo a newer value
     // another tab wrote meanwhile.
     const set = vi.spyOn(Storage.prototype, "setItem");

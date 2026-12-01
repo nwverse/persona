@@ -419,7 +419,7 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
 	} else if at := a.Str("asked_at"); at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
-		result, err = s.acceptReviewRound(ctx, a.Str("id"), at)
+		result, err = s.acceptReviewRound(withoutCompositeOneShot(ctx), a.Str("id"), at)
 	} else {
 		result, err = s.acceptTry(ctx, a.Str("id"), a.Context.MessageID)
 	}
@@ -446,6 +446,11 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 		return "success", acceptedNote(l, &ask) // "verified", "got it", or the recommendation taken (conclusion.go)
 	}
 	return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
+}
+
+// BatchDecisionAction answers a press of a grouped batch decision card's confirm button ({a: batch_decide}).
+func (h larkHost) BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
+	return h.s.batchDecisionAction(ctx, a)
 }
 
 func (h larkHost) LaterHandled(ctx context.Context, id string) (bool, error) {
