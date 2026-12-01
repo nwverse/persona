@@ -1595,34 +1595,6 @@ if os.environ.get("MOCK_ORCA_CHILDREN"):
              "legacy-provider", 8, "codex", 1, 60, "Saved workspace history", space_kind="codex_app", space_id="provider-project",
              pane_id=None, workspace_id=None, capabilities={"read": True, "send": False}),
     ]
-# MOCK_ORCA_WORKERS=1 (#4575): an Orca coordinator that dispatched two workers into worktrees of their own, one of which
-# dispatched a third. Each worker names the pane it was dispatched from as its row's parent_agent_id, as the node sets it
-# from Orca's worktree.ps (parentPaneKey), so the hub folds them into the coordinator's chat as side sessions
-# (`sessions_side_fold`, on unless MOCK_SIDE_FOLD=0). MOCK_ORCA_WORKERS=before lists them as a node before #4575 did,
-# with no parent: four peers.
-ORCA_COORDINATOR = "c4575000-0000-4000-8000-000000000001"
-ORCA_WORKERS = ("c4575000-0000-4000-8000-000000000002", "c4575000-0000-4000-8000-000000000003",
-                "c4575000-0000-4000-8000-000000000004")
-MOCK_ORCA_WORKERS = os.environ.get("MOCK_ORCA_WORKERS", "")
-if MOCK_ORCA_WORKERS:
-    def _orca_worker(sid, title, wt, idx, tab, status, state, minutes, last, parent=None):
-        wid = "shop::/Users/me/code/shop" + ("" if wt == "main" else "/.worktrees/" + wt)
-        kw = dict(space_kind="orca", space_id=wid, space_name=wt, space_index=idx, slot_id=f"tab-{wt}-{tab}",
-                  slot_name="claude", slot_index=tab, tab_id=f"tab-{wt}-{tab}", workspace_id=wid,
-                  pane_id=f"orca:tab-{wt}-{tab}:leaf1")
-        if parent and MOCK_ORCA_WORKERS != "before":
-            kw["parent_agent_id"] = parent
-        return sess("macbook", sid, title, wid.split("::", 1)[1], status, state, wt, idx, "claude", tab, minutes, last, **kw)
-    SESSIONS += [
-        _orca_worker(ORCA_COORDINATOR, "Plan the checkout rewrite", "main", 1, 1, "done", "idle", 6,
-                     "Dispatched two workers; waiting for their reports."),
-        _orca_worker(ORCA_WORKERS[0], "Checkout form validation", "checkout-form", 2, 1, "blocked", "needs_you", 1,
-                     "Should the old coupon field stay?", parent=ORCA_COORDINATOR),
-        _orca_worker(ORCA_WORKERS[1], "Payment retries", "payment-retries", 3, 1, "working", "working", 0,
-                     "Adding tests for a declined retry.", parent=ORCA_COORDINATOR),
-        _orca_worker(ORCA_WORKERS[2], "Document the retry rules", "payment-retries", 3, 2, "done", "unread", 3,
-                     "The retry rules are written up.", parent=ORCA_WORKERS[1]),
-    ]
 # MOCK_STOPPED_AGENTS=1 (with MOCK_TERMINAL_PANES): a stopped Agent (#4754: read-only, its terminal stays) on the server,
 # whose tab is still open in the notes workspace (agent_session on its pane), and the plain panes name what runs in front.
 STOPPED_AGENT = "5d000000-0000-4000-8000-000000004754"
@@ -1924,7 +1896,7 @@ SIDE_BTW = "a1f3c2d4-0000-4000-8000-0000000059a1"
 SIDE_CHAT = "a1f3c2d4-0000-4000-8000-0000000059a2"
 SIDE_STOPPED = "a1f3c2d4-0000-4000-8000-0000000059a3"
 MOCK_SIDE_SESSIONS = os.environ.get("MOCK_SIDE_SESSIONS") == "1"
-SIDE_FOLD = (MOCK_SIDE_SESSIONS or bool(MOCK_ORCA_WORKERS)) and os.environ.get("MOCK_SIDE_FOLD") != "0"
+SIDE_FOLD = MOCK_SIDE_SESSIONS and os.environ.get("MOCK_SIDE_FOLD") != "0"
 if MOCK_SIDE_SESSIONS:
     _desktop = dict(space_kind="", space_id="", space_name="", space_index=0, slot_id="", slot_name="", slot_index=0, pane_id="",
                     tab_id="", workspace_id="", started_by_persona=False, parent_agent_id=REVIEW)
@@ -8424,15 +8396,6 @@ if os.environ.get("MOCK_PASEO_NOT_LOADED"):  # #8321: what the closed Grok agent
         [it("user", "text", 95, text="Sort the holiday photos by place, one album per town.")]
         + tool("Bash", {"command": "exiftool -GPSPosition -csv ~/Pictures/Holiday"}, "212 photos, 9 places", 94)
         + [it("assistant", "text", 90, text="Done: 212 photos in 9 albums, one per town.")])
-if MOCK_ORCA_WORKERS:
-    ITEMS[ORCA_COORDINATOR] = [
-        it("user", "text", 8, text="Split the checkout rewrite into workers and keep me posted."),
-        it("assistant", "text", 6, text="Dispatched two workers: one on the form validation, one on payment retries."),
-    ]
-    ITEMS[ORCA_WORKERS[0]] = [
-        it("user", "text", 5, text="Validate the checkout form."),
-        it("assistant", "text", 1, text="Should the old coupon field stay?"),
-    ]
 if os.environ.get("MOCK_ORCA_CHILDREN"):
     ITEMS["c2073000-0000-4000-8000-000000000006"] = [
         it("user", "text", 61, text="Review the prior work in this workspace."),
