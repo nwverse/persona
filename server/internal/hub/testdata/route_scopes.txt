@@ -902,6 +902,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST /api/v1/translate/message
 -                    POST /api/v1/usage/windows/refresh
 -                    POST /api/v1/weekly-reviews
+-                    POST /api/v1/weekly-reviews/{id}/meeting
 -                    POST /api/v1/workspace-board
 -                    POST {adminUploadPath}
 -                    POST {base}/bindings/{key}/run

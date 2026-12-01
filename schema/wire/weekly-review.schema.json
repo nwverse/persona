@@ -199,7 +199,7 @@
       }
     },
     "WeeklyReview": {
-      "description": "One review: its window (from inclusive, to exclusive, RFC 3339), its state and, once ready, its pages and the sources it read. version counts how many times it was prepared; title names it in the owner's language; problem says in the owner's language why a failed review failed.",
+      "description": "One review: its window (from inclusive, to exclusive, RFC 3339), its state and, once ready, its pages and the sources it read. version counts how many times it was prepared; title names it in the owner's language; problem says in the owner's language why a failed review failed. meeting is its meeting with the owner, on the newest ready review (and any review once booked).",
       "type": "object",
       "x-decode": "strict",
       "required": [
@@ -247,6 +247,77 @@
           }
         },
         "problem": {
+          "type": "string"
+        },
+        "meeting": {
+          "$ref": "#/$defs/WeeklyReviewMeeting"
+        }
+      }
+    },
+    "WeeklyReviewMeetingState": {
+      "description": "Where a review's meeting stands: offered, times to pick from and none picked; booked, a to-do on the owner's calendar holds its time; document, the owner wants the document only; skipped, no meeting this week. Closed: a newer state decodes as unknown.",
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": [
+        "offered",
+        "booked",
+        "document",
+        "skipped"
+      ]
+    },
+    "WeeklyReviewMeeting": {
+      "description": "A review's meeting with the owner. While offered, slots are the free times worked out when the review is read (RFC 3339 starts, soonest first): none overlaps a timed to-do or the owner's quiet hours. Once booked, at is the time its to-do says now (moving the to-do on the calendar moves the meeting) and todo_id that to-do; deleting the to-do offers times again. minutes is how long it lasts.",
+      "type": "object",
+      "required": [
+        "state",
+        "minutes"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/WeeklyReviewMeetingState"
+        },
+        "slots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "at": {
+          "type": "string"
+        },
+        "todo_id": {
+          "type": "string",
+          "x-id": "TodoID"
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "WeeklyReviewMeetingChoice": {
+      "description": "What the owner picked for a review's meeting: slot, one of the offered times (at); document, the document only; skip, no meeting this week. Closed: a newer choice decodes as unknown.",
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": [
+        "slot",
+        "document",
+        "skip"
+      ]
+    },
+    "WeeklyReviewMeetingPick": {
+      "description": "POST /api/v1/weekly-reviews/{id}/meeting: the owner's pick. at is required with slot and must be one of the times offered now; picking again moves the same to-do.",
+      "type": "object",
+      "required": [
+        "choice"
+      ],
+      "properties": {
+        "choice": {
+          "$ref": "#/$defs/WeeklyReviewMeetingChoice"
+        },
+        "at": {
           "type": "string"
         }
       }

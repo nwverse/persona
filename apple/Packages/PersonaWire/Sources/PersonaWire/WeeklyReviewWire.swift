@@ -395,7 +395,8 @@ public nonisolated struct WeeklyReviewPage: Codable, Hashable, Sendable {
 
 /// One review: its window (from inclusive, to exclusive, RFC 3339), its state and, once ready, its pages and the
 /// sources it read. version counts how many times it was prepared; title names it in the owner's language; problem
-/// says in the owner's language why a failed review failed.
+/// says in the owner's language why a failed review failed. meeting is its meeting with the owner, on the newest
+/// ready review (and any review once booked).
 public nonisolated struct WeeklyReview: Codable, Hashable, Sendable {
     public var id: WeeklyReviewID
     public var state: WeeklyReviewState
@@ -407,8 +408,9 @@ public nonisolated struct WeeklyReview: Codable, Hashable, Sendable {
     public var pages: [WeeklyReviewPage]?
     public var sources: [WeeklyReviewSourceUse]?
     public var problem: String?
+    public var meeting: WeeklyReviewMeeting?
 
-    public init(id: WeeklyReviewID = WeeklyReviewID(""), state: WeeklyReviewState = .unknown(""), from: String = "", to: String = "", version: Int = 0, title: String = "", updatedAt: String = "", pages: [WeeklyReviewPage]? = nil, sources: [WeeklyReviewSourceUse]? = nil, problem: String? = nil) {
+    public init(id: WeeklyReviewID = WeeklyReviewID(""), state: WeeklyReviewState = .unknown(""), from: String = "", to: String = "", version: Int = 0, title: String = "", updatedAt: String = "", pages: [WeeklyReviewPage]? = nil, sources: [WeeklyReviewSourceUse]? = nil, problem: String? = nil, meeting: WeeklyReviewMeeting? = nil) {
         self.id = id
         self.state = state
         self.from = from
@@ -419,6 +421,7 @@ public nonisolated struct WeeklyReview: Codable, Hashable, Sendable {
         self.pages = pages
         self.sources = sources
         self.problem = problem
+        self.meeting = meeting
     }
 
     enum CodingKeys: String, CodingKey {
@@ -432,6 +435,7 @@ public nonisolated struct WeeklyReview: Codable, Hashable, Sendable {
         case pages
         case sources
         case problem
+        case meeting
     }
 
     public init(from decoder: Decoder) throws {
@@ -446,6 +450,155 @@ public nonisolated struct WeeklyReview: Codable, Hashable, Sendable {
         self.pages = try c.decodeIfPresent([WeeklyReviewPage].self, forKey: .pages)
         self.sources = try c.decodeIfPresent([WeeklyReviewSourceUse].self, forKey: .sources)
         self.problem = try c.decodeIfPresent(String.self, forKey: .problem)
+        self.meeting = try c.decodeIfPresent(WeeklyReviewMeeting.self, forKey: .meeting)
+    }
+}
+
+/// Where a review's meeting stands: offered, times to pick from and none picked; booked, a to-do on the owner's
+/// calendar holds its time; document, the owner wants the document only; skipped, no meeting this week. Closed: a
+/// newer state decodes as unknown.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum WeeklyReviewMeetingState: Codable, Hashable, Sendable {
+    case offered
+    case booked
+    case document
+    case skipped
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [WeeklyReviewMeetingState] = [.offered, .booked, .document, .skipped]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "offered": self = .offered
+        case "booked": self = .booked
+        case "document": self = .document
+        case "skipped": self = .skipped
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .offered: "offered"
+        case .booked: "booked"
+        case .document: "document"
+        case .skipped: "skipped"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { WeeklyReviewWireDefects.unknownEnum?("WeeklyReviewMeetingState", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// A review's meeting with the owner. While offered, slots are the free times worked out when the review is read (RFC
+/// 3339 starts, soonest first): none overlaps a timed to-do or the owner's quiet hours. Once booked, at is the time
+/// its to-do says now (moving the to-do on the calendar moves the meeting) and todo_id that to-do; deleting the to-do
+/// offers times again. minutes is how long it lasts.
+public nonisolated struct WeeklyReviewMeeting: Codable, Hashable, Sendable {
+    public var state: WeeklyReviewMeetingState
+    public var slots: [String]?
+    public var at: String?
+    public var todoId: TodoID?
+    public var minutes: Int
+
+    public init(state: WeeklyReviewMeetingState = .unknown(""), slots: [String]? = nil, at: String? = nil, todoId: TodoID? = nil, minutes: Int = 0) {
+        self.state = state
+        self.slots = slots
+        self.at = at
+        self.todoId = todoId
+        self.minutes = minutes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case slots
+        case at
+        case todoId = "todo_id"
+        case minutes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.state = (try? c.decodeIfPresent(WeeklyReviewMeetingState.self, forKey: .state)) ?? .unknown("")
+        self.slots = try? c.decodeIfPresent([String].self, forKey: .slots)
+        self.at = try? c.decodeIfPresent(String.self, forKey: .at)
+        self.todoId = try? c.decodeIfPresent(TodoID.self, forKey: .todoId)
+        self.minutes = (try? c.decodeIfPresent(Int.self, forKey: .minutes)) ?? 0
+    }
+}
+
+/// What the owner picked for a review's meeting: slot, one of the offered times (at); document, the document only;
+/// skip, no meeting this week. Closed: a newer choice decodes as unknown.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum WeeklyReviewMeetingChoice: Codable, Hashable, Sendable {
+    case slot
+    case document
+    case skip
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [WeeklyReviewMeetingChoice] = [.slot, .document, .skip]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "slot": self = .slot
+        case "document": self = .document
+        case "skip": self = .skip
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .slot: "slot"
+        case .document: "document"
+        case .skip: "skip"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { WeeklyReviewWireDefects.unknownEnum?("WeeklyReviewMeetingChoice", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// POST /api/v1/weekly-reviews/{id}/meeting: the owner's pick. at is required with slot and must be one of the times
+/// offered now; picking again moves the same to-do.
+public nonisolated struct WeeklyReviewMeetingPick: Codable, Hashable, Sendable {
+    public var choice: WeeklyReviewMeetingChoice
+    public var at: String?
+
+    public init(choice: WeeklyReviewMeetingChoice = .unknown(""), at: String? = nil) {
+        self.choice = choice
+        self.at = at
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case choice
+        case at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.choice = (try? c.decodeIfPresent(WeeklyReviewMeetingChoice.self, forKey: .choice)) ?? .unknown("")
+        self.at = try? c.decodeIfPresent(String.self, forKey: .at)
     }
 }
 

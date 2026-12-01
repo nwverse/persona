@@ -27,8 +27,12 @@ import PersonaWire
                     if case .unknown = page.kind { Issue.record("\(name): unknown page kind") }
                     kinds.insert(page.kind)
                 }
+                if let meeting = review.meeting, case .unknown = meeting.state { Issue.record("\(name): unknown meeting state") }
             case "WeeklyReviewList":
                 _ = try JSONDecoder().decode(WeeklyReviewList.self, from: raw)
+            case "WeeklyReviewMeetingPick":
+                let pick = try JSONDecoder().decode(WeeklyReviewMeetingPick.self, from: raw)
+                if case .unknown = pick.choice { Issue.record("\(name): unknown meeting choice") }
             case "WeeklyReviewSettings":
                 let settings = try JSONDecoder().decode(WeeklyReviewSettings.self, from: raw)
                 #expect(settings.weekday == 5 && settings.time == "17:00", "\(name)")
