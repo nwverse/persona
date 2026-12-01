@@ -11315,6 +11315,98 @@
     {
       "name": "export_card_omitted_notice",
       "value": "Showing latest {count} messages on card"
+    },
+    {
+      "name": "widget_card_display_name",
+      "value": "Persona Fleet"
+    },
+    {
+      "name": "widget_card_description",
+      "value": "Needs You, active agents, open to-dos, and token usage."
+    },
+    {
+      "name": "widget_fleet_pulse",
+      "value": "Fleet Pulse"
+    },
+    {
+      "name": "widget_needs_you",
+      "value": "Needs You"
+    },
+    {
+      "name": "widget_working",
+      "value": "Working"
+    },
+    {
+      "name": "widget_unread",
+      "value": "Unread"
+    },
+    {
+      "name": "widget_all_caught_up",
+      "value": "All caught up"
+    },
+    {
+      "name": "widget_today_tokens",
+      "value": "Today Tokens"
+    },
+    {
+      "name": "widget_open_todos",
+      "value": "Open To-Dos"
+    },
+    {
+      "name": "widget_refresh",
+      "value": "Refresh widget"
+    },
+    {
+      "name": "widget_demo_badge",
+      "value": "Demo"
+    },
+    {
+      "name": "composer_drop_added",
+      "value": "Added dropped content"
+    },
+    {
+      "name": "composer_drop_rejected",
+      "value": "Unsupported dropped item"
+    },
+    {
+      "name": "health_kit_sync_title",
+      "value": "Huawei Health Sync"
+    },
+    {
+      "name": "health_kit_sync_toggle",
+      "value": "Sync with Huawei Health"
+    },
+    {
+      "name": "health_kit_sync_now",
+      "value": "Sync now"
+    },
+    {
+      "name": "health_kit_sync_desc",
+      "value": "Opt-in on-device sync for daily steps, calories, and workouts."
+    },
+    {
+      "name": "health_kit_sync_status_unavailable",
+      "value": "Unavailable on this device"
+    },
+    {
+      "name": "health_kit_sync_status_unauthorized",
+      "value": "Permission required"
+    },
+    {
+      "name": "health_kit_sync_status_ready",
+      "value": "Ready"
+    },
+    {
+      "name": "health_kit_sync_status_syncing",
+      "value": "Syncing…"
+    },
+    {
+      "name": "health_kit_sync_status_error",
+      "value": "Sync failed"
+    },
+    {
+      "name": "health_kit_sync_summary",
+      "value": "{steps} steps · {calories} kcal"
     }
   ]
 }

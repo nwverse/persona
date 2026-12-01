@@ -82,6 +82,10 @@ This is the project-level design specification. It describes what the code uses 
 
 Scope: tokens, components, interaction patterns, content, dark mode, Dynamic Type and the accessibility baseline. The desktop app reuses the web UI rather than creating another design system; its local setup follows OS defaults (`docs/desktop/desktop.md`). Out of scope: the retired native Mac layout and server-rendered copy beyond the voice rules in section 5. The compliance review against Apple's Human Interface Guidelines is in `docs/design/HIG_AUDIT.md`.
 
+For source-linked Web component variants and screenshot-first prototypes, use the root [DESIGN.md](../../DESIGN.md)
+and [Web prototyping workflow](web-prototyping.md). These describe the existing Web grammar and its comparison gate;
+they do not introduce a new visual style.
+
 ### 1.1 Where each thing lives
 
 | Concern | Apple | Web | Android |
@@ -2595,6 +2599,15 @@ full text. Without an outcome (an older node) a row draws as before.
 
 **Tool views (`tool_views`) and Map component (UI version 12, #14730)**. Out-of-band declarative views returned by connector tools (`Item.tool_views` / `Fold.tool_views`) render **outside** the collapsed tool work summary, beside "Images viewed this turn" and above the final reply, so visual routes and locations are immediately visible without opening raw tool calls (while Super Rule 2 keeps them out of model context). `map` components follow platform map styling matching the shell's current light/dark scheme, preserve semantic `tone` or the 11 named `Hue` colors (never both) alongside plain text labels/metrics rather than conveying meaning by color alone, keep `wide` (16:9) / `square` (1:1) / `tall` aspect frames bounded in chat cards, and use standard `>= 44 pt` / `48 dp` tap targets for expanding interactive map detail sheets (with route/marker inspection and verified `https://` map links). UI copy ships in English, Simplified Chinese and Japanese.
 
+A successful `notify_user` call also projects its own title and body into this visible out-of-band area on web (#19502,
+`lib/notify-user.ts` and `NotificationCards` in `views/chat/ToolViews.tsx`). The card is the recap strip's quiet accent-tint
+surface, accent rule and bell, with the supplied title or a localized "Notification" fallback and the complete body in the
+chat's Markdown / line-break renderer. It makes no delivery claim and has no control or animation. The original call and
+receipt stay collapsed and manually inspectable (super rule 2); history folding retains that successful pair so a reload
+keeps the card, while failed, unfinished, empty and unrelated-server calls draw none. Ordinary tool execution and other
+out-of-band views keep their existing presentation. This reuses existing tokens and the lazy tool-view boundary; it adds
+no setting, style, theme, model or product coupling, and does not change Needs you aggregation.
+
 ### 4.7.1 Opening and closing in a chat keeps the tapped row in place
 
 Anything that opens or closes inside a chat, in Persona's conversations and Agent chats alike (work lines, tool steps,
@@ -4405,8 +4418,10 @@ effort fields are gone. What the panel gained for it, each part optional and abs
 - "How to fix" (`onHelp`, a provider's `help`): after a launcher's reason under its group's name, 11 px medium
   `--accent-ink`.
 - Effort with no level set (`EffortSlider` `unsetLabel`): no fill, the thumb a hollow ring (`--surface` with a
-  `--line-strong` border, no glow) at the start, the bubble and accessible value "Model default"; a click or key picks a
-  level.
+  `--line-strong` border, no glow) at the start, the bubble and accessible value "Launcher or model default" (no level
+  is sent, so the launcher's own level or the model's default runs); a click or key picks a level. The bubble is
+  anchored as far along itself as the thumb is along the track, so at the start it reads rightward and at the end
+  leftward and a long name is never cut off at the panel's edge (#19494).
 - Lines under the first message box: one 11.5 px line each, a 12 px icon first: a pick dropped on another computer
   (`info`, `ink-3`), the computer's launchers that couldn't be read (`warning`, `--orange`, the reason in `ink-3`, Retry
   in `--accent-ink`; #10952), a list that couldn't be read (`warning`, `--orange`), what runs this time can't start here

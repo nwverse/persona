@@ -2,6 +2,7 @@ import { phoneTextSize } from '../platform/PhoneTextSizePreference';
 import { nativeMeetingServices } from '../platform/NativeMeetingServices';
 import { phonePasswordLogin } from '../platform/PhonePasswordLogin';
 import { isPairingLink } from '../core/WireCompatibility';
+import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
 import { deviceFeatures } from '../models/DeviceFeatures';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
@@ -48,6 +49,7 @@ export default class EntryAbility extends UIAbility {
     Strings.bind(this.context.resourceManager);
     deviceLook.initialize(this.context).catch(() => { deviceLook.error = 'device_look_storage_failed'; });
     this.receiveWant(want);
+    this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) this.pendingNotification = Wire.record(want.parameters);
     client.initialize(this.context).then(() => {
       if (!this.visible) return;
@@ -75,16 +77,52 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       this.shareGeneration++;
+      const widgetDest = params['personaWidgetDest'];
+      if (widgetDest === 'assistant' || widgetDest === 'todos' || widgetDest === 'usage') {
+        this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
+        return;
+      }
       const route = parseXiaoYiWant(uri, params);
       if (route) { this.pendingXiaoYiRoute = JSON.stringify(route); return; }
       if (!uri && params['personaPage'] === 'projects') client.projectsRequested = true;
     }
   }
+  private receiveContinuation(want: Want, launchParam?: AbilityConstant.LaunchParam): void {
+    const params = Wire.record(want.parameters);
+    const isContinuation = launchParam?.launchReason === AbilityConstant.LaunchReason?.CONTINUATION ||
+      params['personaContinuation'] !== undefined;
+    if (isContinuation) {
+      client.queueContinuation(params['personaContinuation']);
+    }
+  }
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
+    this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) { this.pendingNotification = Wire.record(want.parameters); this.dispatchNotification(); }
     this.dispatchXiaoYiRoute();
+  }
+  onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
+    if (!client.ready || (!client.demo && !client.connected && !client.profile.id)) {
+      return AbilityConstant.OnContinueResult.REJECT;
+    }
+    const encoded = encodeContinuationState({
+      section: client.section,
+      routeKind: client.selected.kind,
+      machineId: client.selected.machine,
+      sessionId: client.selected.session || client.selected.id,
+      draftPreview: client.draft,
+      workbenchTab: client.continuationWorkbenchTab,
+      demoMode: client.demo,
+      profileScope: client.demo ? 'demo' : client.profile.id
+    });
+    if (!encoded) return AbilityConstant.OnContinueResult.REJECT;
+    wantParam['personaContinuation'] = encoded;
+    return AbilityConstant.OnContinueResult.AGREE;
+  }
+  onWindowStageRestore(stage: window.WindowStage): void {
+    nativeEnvironment.bindWindow(stage.getMainWindowSync());
+    stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
   }
   onConfigurationUpdate(_configuration: Configuration): void {
     phoneTextSize.refresh(_configuration.fontSizeScale || 0);
