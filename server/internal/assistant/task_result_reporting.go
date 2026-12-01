@@ -110,7 +110,7 @@ func (s *Service) taskResultStillCurrent(t Todo, e taskTurn) bool {
 		return t.Supervision == nil
 	}
 	v := t.Supervision
-	if v == nil || v.Round != d.Round || d.Parent != v.Supervisor || v.state(t) == reviewUserCheck || v.state(t) == reviewClosing {
+	if !e.resultReviewCurrent(v) || v.state(t) == reviewUserCheck || v.state(t) == reviewClosing {
 		return false
 	}
 	for _, agent := range t.Agents {
@@ -119,6 +119,15 @@ func (s *Service) taskResultStillCurrent(t Todo, e taskTurn) bool {
 		}
 	}
 	return false
+}
+
+func (e taskTurn) resultReviewCurrent(v *Supervision) bool {
+	d := e.deferredAction()
+	if d == nil || v == nil || v.Round != d.Round || v.Supervisor != d.Parent {
+		return false
+	}
+	review := triageLatestReview(v)
+	return review == nil || !review.At.After(e.Judged.At)
 }
 
 func (s *Service) taskResultRunCurrent(ctx context.Context, id string, e taskTurn) (bool, error) {
@@ -356,7 +365,7 @@ func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal)
 	}
 	e := b.doc.Turns[g.Todo]
 	d := e.deferredAction()
-	if d == nil || d.ResultID == "" || d.Parent != t.Supervision.Supervisor || d.Round != t.Supervision.Round {
+	if d == nil || d.ResultID == "" || !e.resultReviewCurrent(t.Supervision) {
 		return g, true
 	}
 	if !d.Released || d.Outcome != "" {
