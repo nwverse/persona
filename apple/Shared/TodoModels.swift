@@ -553,9 +553,10 @@ nonisolated enum TodosLogic {
         return 5
     }
 
-    /// An agent opened by hand in herdr: not started by Persona (nor spawned through it).
-    static func isManualHerdr(_ s: Session) -> Bool {
-        s.spaceKind == "herdr" && !s.startedByPersona
+    /// An agent opened by hand in herdr or Orca (its terminals and its own chats, #17056): not started by Persona (nor
+    /// spawned through it). Android's `isOpenedByHand`.
+    static func isOpenedByHand(_ s: Session) -> Bool {
+        (s.spaceKind == "herdr" || s.spaceKind == "orca") && !s.startedByPersona
     }
 
     private static func byDate(_ a: Session, _ b: Session) -> Bool {
@@ -640,11 +641,11 @@ nonisolated enum TodosLogic {
         }
         let rest = live.filter { !assignedSessionKeys.contains("\($0.machineID)/\($0.sessionID)") }
 
-        // Opened by hand in the terminal and on no todo: no auto-link rule knows them (not spawned, their space is on no
-        // todo), so they get a section of their own before Unassigned (#2608, #2917).
+        // Opened by hand in herdr or Orca and on no todo: no auto-link rule knows them (not spawned, their space is on no
+        // todo), so they get a section of their own before Unassigned (#2608, #2917, #17056).
         let below = !groups.isEmpty
-        let manual = rest.filter(isManualHerdr).sorted(by: byRank)
-        let unassigned = rest.filter { !isManualHerdr($0) }.sorted(by: byRank)
+        let manual = rest.filter(isOpenedByHand).sorted(by: byRank)
+        let unassigned = rest.filter { !isOpenedByHand($0) }.sorted(by: byRank)
         for (key, name, hint, list) in [
             ("todo:manual", String(localized: "Started Manually"), String(localized: "Agents you opened yourself in the terminal, on no to-do. Touch and hold one › Link to To-do… to file it."), manual),
             ("todo:none", String(localized: "Unassigned"), String(localized: "On no to-do; often started from Lark, the phone or elsewhere. Touch and hold one › Link to To-do… to file it."), unassigned),

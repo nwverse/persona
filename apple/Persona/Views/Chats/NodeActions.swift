@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 import PersonaWire
 
 // The node menu of the Agents list (docs/integrations/terminal.md「Node menus」, the web's #2329): what changes a computer's terminals from
@@ -22,16 +23,20 @@ nonisolated struct TerminalPanes: Decodable, Sendable, Equatable {
         var panes: [Pane]
         /// The host's workspaces (the Terminals page's New Terminal, #4754).
         var workspaces: [Workspace] = []
+        /// What the host can do with its workspaces, tabs and panes, as its node says (#17053); nil from an older node.
+        var reported: HostAbilities? = nil
 
-        enum CodingKeys: String, CodingKey { case kind, tabs, panes, workspaces, newTab = "new_tab", worktree }
+        enum CodingKeys: String, CodingKey { case kind, tabs, panes, workspaces, newTab = "new_tab", worktree, reported = "abilities" }
 
-        init(kind: String, newTab: Bool = false, worktree: Bool = false, tabs: [Tab] = [], panes: [Pane] = [], workspaces: [Workspace] = []) {
+        init(kind: String, newTab: Bool = false, worktree: Bool = false, tabs: [Tab] = [], panes: [Pane] = [], workspaces: [Workspace] = [],
+             reported: HostAbilities? = nil) {
             self.kind = kind
             self.newTab = newTab
             self.worktree = worktree
             self.tabs = tabs
             self.panes = panes
             self.workspaces = workspaces
+            self.reported = reported
         }
 
         init(from decoder: Decoder) throws {
@@ -42,7 +47,11 @@ nonisolated struct TerminalPanes: Decodable, Sendable, Equatable {
             tabs = try c.decodeIfPresent([Tab].self, forKey: .tabs) ?? []
             panes = try c.decodeIfPresent([Pane].self, forKey: .panes) ?? []
             workspaces = try c.decodeIfPresent([Workspace].self, forKey: .workspaces) ?? []
+            reported = try? c.decodeIfPresent(HostAbilities.self, forKey: .reported)
         }
+
+        /// What it can do: its node's word, else what such a node did (`HostAbilities.fallback`).
+        var abilities: HostAbilities { reported ?? .fallback(kind) }
     }
 
     nonisolated struct Workspace: Decodable, Sendable, Equatable {
@@ -127,11 +136,106 @@ nonisolated struct PaneAgentResult: Decodable, Sendable {
     enum CodingKeys: String, CodingKey { case sessionID = "session_id" }
 }
 
+/// What a terminal host on a computer can do with its workspaces, tabs and panes (#17053, #17056; the web's
+/// `host-abilities.ts`, Android's `HostAbilities`, the node's `proto.PaneAbilities`). The node reports them per host in
+/// `GET /machines/{mid}/panes` from what each host implements, so a host that gains one gets its menu items with no app
+/// change; an older node leaves them out and `fallback` says what such a node did. No menu item is gated on an engine's
+/// name.
+nonisolated struct HostAbilities: Decodable, Sendable, Equatable {
+    /// Rename a workspace or a tab (`spaces/{wid}/rename`, `tabs/rename`).
+    var rename = false
+    /// Close one pane (`panes/close`).
+    var closePane = false
+    /// Split a pane (`panes/split`).
+    var split = false
+    /// Close a whole tab (`tabs/close`).
+    var closeTab = false
+    /// Git Pull / Push / Fetch in a pane's or a workspace's folder (`panes/git`).
+    var git = false
+    /// Start an agent in a plain shell pane (`panes/agent`, Run Agent Here).
+    var runHere = false
+
+    enum CodingKeys: String, CodingKey { case rename, split, git, closePane = "close_pane", closeTab = "close_tab", runHere = "run_here" }
+
+    init(rename: Bool = false, closePane: Bool = false, split: Bool = false, closeTab: Bool = false, git: Bool = false, runHere: Bool = false) {
+        self.rename = rename
+        self.closePane = closePane
+        self.split = split
+        self.closeTab = closeTab
+        self.git = git
+        self.runHere = runHere
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rename = (try? c.decodeIfPresent(Bool.self, forKey: .rename)) ?? false
+        closePane = (try? c.decodeIfPresent(Bool.self, forKey: .closePane)) ?? false
+        split = (try? c.decodeIfPresent(Bool.self, forKey: .split)) ?? false
+        closeTab = (try? c.decodeIfPresent(Bool.self, forKey: .closeTab)) ?? false
+        git = (try? c.decodeIfPresent(Bool.self, forKey: .git)) ?? false
+        runHere = (try? c.decodeIfPresent(Bool.self, forKey: .runHere)) ?? false
+    }
+
+    static let all = Self(rename: true, closePane: true, split: true, closeTab: true, git: true, runHere: true)
+
+    /// What a node that does not report abilities does, by host kind ("" is herdr, from a node that does not say):
+    /// classic herdr everything; Orca rename, close pane and Git; Tern and Rex rename; any other host nothing.
+    static func fallback(_ host: String?) -> Self {
+        switch host ?? "" {
+        case "", MachineEngine.herdr.rawValue: .all
+        case MachineEngine.orca.rawValue: Self(rename: true, closePane: true, git: true)
+        case MachineEngine.tern.rawValue, MachineEngine.rex.rawValue: Self(rename: true)
+        default: Self()
+        }
+    }
+
+    /// The host whose abilities govern a session's terminal and space: the hub's `host`, else its pane's host when that
+    /// is not herdr, else its space's kind when that is not a plain directory (an Orca chat's space is an Orca
+    /// worktree), else herdr (Android's `abilityHostKind`).
+    static func host(of s: Session) -> String {
+        if let host = s.host, !host.isEmpty { return host }
+        if let kind = s.hostKind, kind != MachineEngine.herdr.rawValue { return kind }
+        if let kind = s.spaceKind, !kind.isEmpty, kind != "directory" { return kind }
+        return s.hostKind ?? MachineEngine.herdr.rawValue
+    }
+}
+
+/// The abilities each computer's hosts last reported, kept from every read of its panes list (the Terminals page, Run
+/// Agent Here): the menus of rows and spaces, which never load that list, read them here, and fall back to
+/// `HostAbilities.fallback` for a computer whose list has not been read (#17053, the web's `rememberHostAbilities`).
+/// Not observed: a menu reads it when it is built, so a report redraws nothing.
+nonisolated final class HostAbilityMemory: Sendable {
+    static let shared = HostAbilityMemory()
+
+    private let reports = OSAllocatedUnfairLock<[String: [String: HostAbilities]]>(initialState: [:])
+
+    private static func key(_ machine: MachineRef) -> String { machine.path }
+    private static func host(_ kind: String) -> String { kind.isEmpty ? MachineEngine.herdr.rawValue : kind }
+
+    /// Keeps `panes`' hosts for `machine`; a host it no longer lists falls back again.
+    func remember(_ panes: TerminalPanes, on machine: MachineRef) {
+        let hosts = Dictionary(panes.hosts.map { (Self.host($0.kind), $0.abilities) }, uniquingKeysWith: { first, _ in first })
+        reports.withLock { $0[Self.key(machine)] = hosts }
+    }
+
+    /// What `host` on `machine` can do: its node's last report, else the fallback for its kind.
+    func abilities(on machine: MachineRef, host: String) -> HostAbilities {
+        let kind = Self.host(host)
+        return reports.withLock { $0[Self.key(machine)]?[kind] } ?? .fallback(kind)
+    }
+
+    /// What the host `s` runs in can do.
+    func abilities(for s: Session) -> HostAbilities { abilities(on: s.machineRef, host: HostAbilities.host(of: s)) }
+}
+
 extension APIClient {
-    /// `requestID`: sent as `X-Client-Request-Id` (the hub logs it), for a page that shows it.
+    /// `requestID`: sent as `X-Client-Request-Id` (the hub logs it), for a page that shows it. Every read leaves its
+    /// hosts' abilities in `HostAbilityMemory` for the menus.
     func terminalPanes(machine: String, requestID: String? = nil) async throws -> TerminalPanes {
         let headers = requestID.map { ["X-Client-Request-Id": $0] } ?? [:]
-        return try JSON.decoder.decode(TerminalPanes.self, from: try await request("GET", "/api/v1/machines/\(machine)/panes", extraHeaders: headers))
+        let panes = try JSON.decoder.decode(TerminalPanes.self, from: try await request("GET", "/api/v1/machines/\(machine)/panes", extraHeaders: headers))
+        HostAbilityMemory.shared.remember(panes, on: MachineRef(group: group, id: machine))
+        return panes
     }
 
     /// One of the node menu's routes, `POST /machines/{mid}/<path>`; only allowlisted fields and boolean flags reach the node.
@@ -149,18 +253,52 @@ extension APIClient {
 // MARK: - What the menus offer
 
 nonisolated enum NodeMenu {
-    /// Closing, splitting, running an agent in a shell and git are herdr's: Orca, herdr-core, Tern and botmux are not
-    /// asked.
-    static func canChange(hostKind: String?) -> Bool { hostKind == "herdr" }
-
-    /// The pane items of an agent row: a live herdr pane the app may drive.
-    static func offersPaneActions(_ s: Session) -> Bool {
-        s.state.isLive && s.canTerminal && canChange(hostKind: s.hostKind) && !(s.paneID ?? "").isEmpty
+    /// The node items of an agent row's menu, each where its host can do it (`HostAbilities`, #17056): split its pane,
+    /// Git in its folder, close its tab.
+    struct PaneItems: Equatable, Sendable {
+        var split = false
+        var git = false
+        var closeTab = false
+        var any: Bool { split || git || closeTab }
     }
 
-    /// The space items: a herdr workspace with a real id (not the "-" of agents without one).
-    static func offersSpaceActions(_ g: SpaceGroup) -> Bool {
-        g.spaceID != "-" && workspaceID(g) != nil && g.sessions.contains { canChange(hostKind: $0.hostKind) }
+    /// The node items of a space's ⋯, each where its host can do it: run an agent in one of its shells, a Git worktree
+    /// of its repository, Git in its folder.
+    struct SpaceItems: Equatable, Sendable {
+        var runHere = false
+        var newWorktree = false
+        var git = false
+        var any: Bool { runHere || newWorktree || git }
+    }
+
+    /// The pane items of an agent row: a live pane the app may drive, on a host that does each (herdr all three; Orca
+    /// Git, and split and close tab once its node says so; Tern, Rex and botmux none).
+    static func paneItems(_ s: Session, abilities: HostAbilities) -> PaneItems {
+        guard s.state.isLive, s.canTerminal, !s.assistant, !(s.paneID ?? "").isEmpty else { return PaneItems() }
+        let tab = !(s.tabID ?? s.slotID ?? "").isEmpty
+        return PaneItems(split: abilities.split, git: abilities.git, closeTab: abilities.closeTab && tab)
+    }
+
+    /// `paneItems` with what `s`'s host last reported (`HostAbilityMemory`).
+    static func paneItems(_ s: Session) -> PaneItems { paneItems(s, abilities: HostAbilityMemory.shared.abilities(for: s)) }
+
+    /// The terminal host a space's agents run in: its kind as the hub names it, else its first pane's host.
+    static func host(_ g: SpaceGroup) -> String? {
+        kind(g) ?? g.sessions.lazy.compactMap(\.hostKind).first
+    }
+
+    /// The space items: a workspace with a real id (not the "-" of agents without one), on a host that does each. New
+    /// Worktree… is herdr's and Orca's (their nodes make worktrees; the sheet says so when an older one cannot).
+    static func spaceItems(_ g: SpaceGroup, abilities: HostAbilities) -> SpaceItems {
+        guard g.spaceID != "-", workspaceID(g) != nil, let engine = Self.host(g) else { return SpaceItems() }
+        let worktree = engine == MachineEngine.herdr.rawValue || engine == MachineEngine.orca.rawValue
+        return SpaceItems(runHere: abilities.runHere, newWorktree: worktree, git: abilities.git)
+    }
+
+    /// `spaceItems` with what the space's host last reported (`HostAbilityMemory`).
+    static func spaceItems(_ g: SpaceGroup) -> SpaceItems {
+        guard let engine = Self.host(g) else { return SpaceItems() }
+        return spaceItems(g, abilities: HostAbilityMemory.shared.abilities(on: g.machineRef, host: engine))
     }
 
     /// The workspace a space's agents run in, as the host names it.
@@ -424,7 +562,7 @@ private struct NodeActionPrompts: ViewModifier {
                 let here = UserDefaults.standard.string(forKey: "showRunAgentHere"), push = UserDefaults.standard.string(forKey: "showPushAsk")
                 guard !debugShownHere, let mid = here ?? push else { return }
                 for _ in 0..<60 {
-                    if let g = SpaceGroup.build(model.sessionsNow).first(where: { $0.machineID == mid && NodeMenu.offersSpaceActions($0) }) {
+                    if let g = SpaceGroup.build(model.sessionsNow).first(where: { $0.machineID == mid && NodeMenu.spaceItems($0).any }) {
                         debugShownHere = true
                         if here != nil { actions.runningHere = g } else { actions.git(.push, space: g) }
                         return
@@ -466,47 +604,62 @@ private struct NodeActionPrompts: ViewModifier {
 // MARK: - Menu items
 
 /// The node items of an agent row's long-press menu (`AgentRowMenu`): split its pane, Git in its folder (Push asks
-/// first), close its tab.
+/// first), close its tab, each where its host does it (`NodeMenu.PaneItems`).
 struct AgentNodeMenuItems: View {
+    var items: NodeMenu.PaneItems
     var now: () -> Session?
 
     var body: some View {
         let actions = NodeActions.shared
-        Menu {
-            ForEach(NodeMenu.Direction.allCases) { d in
-                Button { if let s = now() { actions.split(s, d) } } label: { Label(d.title, systemImage: d.symbol) }
+        if items.split {
+            Menu {
+                ForEach(NodeMenu.Direction.allCases) { d in
+                    Button { if let s = now() { actions.split(s, d) } } label: { Label(d.title, systemImage: d.symbol) }
+                }
+            } label: { Label("Split Pane", systemImage: Theme.Icon.splitRight).lineLimit(1) }
+        }
+        if items.git {
+            Menu {
+                ForEach(NodeMenu.GitOp.allCases) { op in
+                    Button { if let s = now() { actions.git(op, session: s) } } label: { Label(op.title, systemImage: op.symbol) }
+                }
+            } label: { Label("Git", systemImage: Theme.Icon.gitBranch) }
+        }
+        if items.closeTab {
+            Button(role: .destructive) { if let s = now() { actions.askCloseTab(s) } } label: {
+                Label("Close Tab…", systemImage: Theme.Icon.closeTab).lineLimit(1)
             }
-        } label: { Label("Split Pane", systemImage: Theme.Icon.splitRight).lineLimit(1) }
-        Menu {
-            ForEach(NodeMenu.GitOp.allCases) { op in
-                Button { if let s = now() { actions.git(op, session: s) } } label: { Label(op.title, systemImage: op.symbol) }
-            }
-        } label: { Label("Git", systemImage: Theme.Icon.gitBranch) }
-        Button(role: .destructive) { if let s = now() { actions.askCloseTab(s) } } label: {
-            Label("Close Tab…", systemImage: Theme.Icon.closeTab).lineLimit(1)
         }
     }
 }
 
 /// The node items of a space's ⋯ in Agents: run an agent in one of its shells, a Git worktree of its repository, Git in
-/// its folder. New Worktree… is offered for every herdr workspace: whether the host can make one is in the panes list,
-/// which the menu does not load; the sheet says so when it cannot (an older node).
+/// its folder, each where its host does it (`NodeMenu.SpaceItems`). New Worktree… is offered for every herdr and Orca
+/// workspace: whether the host can make one is in the panes list, which the menu does not load; the sheet says so when
+/// it cannot (an older node).
 struct SpaceNodeMenuItems: View {
     var group: SpaceGroup
+    var items: NodeMenu.SpaceItems
 
     var body: some View {
         let actions = NodeActions.shared
-        Button { actions.runningHere = group } label: {
-            Label("Run Agent Here…", systemImage: Theme.Icon.run).lineLimit(1)
-        }
-        Button { actions.newWorktree = group } label: {
-            Label("New Worktree…", systemImage: Theme.Icon.newWorktree).lineLimit(1)
-        }
-        Menu {
-            ForEach(NodeMenu.GitOp.allCases) { op in
-                Button { actions.git(op, space: group) } label: { Label(op.title, systemImage: op.symbol) }
+        if items.runHere {
+            Button { actions.runningHere = group } label: {
+                Label("Run Agent Here…", systemImage: Theme.Icon.run).lineLimit(1)
             }
-        } label: { Label("Git", systemImage: Theme.Icon.gitBranch) }
+        }
+        if items.newWorktree {
+            Button { actions.newWorktree = group } label: {
+                Label("New Worktree…", systemImage: Theme.Icon.newWorktree).lineLimit(1)
+            }
+        }
+        if items.git {
+            Menu {
+                ForEach(NodeMenu.GitOp.allCases) { op in
+                    Button { actions.git(op, space: group) } label: { Label(op.title, systemImage: op.symbol) }
+                }
+            } label: { Label("Git", systemImage: Theme.Icon.gitBranch) }
+        }
     }
 }
 
