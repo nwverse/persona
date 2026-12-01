@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,9 +36,11 @@ func todoTestDB(t testing.TB) *db.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
+	database.UseTodoState(statestore.Machine{})
 	if err := database.TruncateForTest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	limitTestPool(t, database)
 	return database
 }
 
@@ -294,6 +299,58 @@ func TestTodoSnapshotAsyncUpdateAndDedupe(t *testing.T) {
 	}
 }
 
+// A working agent's terminal title turns its status mark several times a second. The frames are one title: the link
+// is written once, with the title without its mark, and the lists that follow neither write nor push the to-dos.
+func TestTodoSnapshotIgnoresTitleStatusMarks(t *testing.T) {
+	database := todoTestDB(t)
+	cStore := &countingStore{DB: database}
+	e := newTodoEnv(t, cStore)
+	e.f.setSessions("macbook", proto.Session{SessionID: "s1", Title: "Claude Code", Cwd: "/code", Agent: "claude"})
+	todo := e.create("Spinner")
+	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/macbook/s1", "")
+	todosTold(t, e.s) // the link's own event is out
+	linked := todosSent(e)
+	e.sessions("macbook", proto.Session{SessionID: "s1", Title: "◐ Fix the build", Cwd: "/code", Agent: "claude"})
+	waitFor(t, "the title", func() bool {
+		a := agentOf(*e.get(todo.ID), "s1")
+		return a != nil && a.Title == "Fix the build"
+	})
+	waitFor(t, "the first write", func() bool { return cStore.snapshotCalls.Load() == 1 })
+	waitFor(t, "the first write's event", func() bool { return todosSent(e) > linked })
+	todosTold(t, e.s)
+	before := todosSent(e)
+	for _, frame := range []string{"◓ Fix the build", "◑ Fix the build", "◒ Fix the build", "⠋ Fix the build", "✳ Fix the build", "Fix the build"} {
+		e.sessions("macbook", proto.Session{SessionID: "s1", Title: frame, Cwd: "/code", Agent: "claude"})
+	}
+	// A session list decides at once whether a link's snapshot needs writing: a write it scheduled is either still
+	// marked syncing or has already reached the store, so nothing scheduled can be missed here.
+	e.s.todos.mu.Lock()
+	syncing := len(e.s.todos.snapshotSyncing)
+	e.s.todos.mu.Unlock()
+	if calls := cStore.snapshotCalls.Load(); calls != 1 || syncing != 0 {
+		t.Fatalf("%d title writes (%d under way) for one title's animation frames, want 1", calls, syncing)
+	}
+	todosTold(t, e.s) // any event the frames armed goes out before it is counted
+	if after := todosSent(e); after != before {
+		t.Fatalf("animation frames pushed %d to-do events, want none", after-before)
+	}
+	agents, err := database.ListAllTodoAgents(context.Background())
+	if err != nil || len(agents) != 1 || agents[0].Title != "Fix the build" {
+		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+func TestTodoAgentTitleDropsStatusMark(t *testing.T) {
+	for in, want := range map[string]string{
+		"◐ Claude Code": "Claude Code", "⠙ fix": "fix", "✳ waiting": "waiting", " ◑  spaced ": "spaced",
+		"Claude Code": "Claude Code", "a fix": "a fix", "1 step": "1 step", "中 文": "中 文", "◐": "◐", "": "",
+	} {
+		if got := todoAgentTitle(in); got != want {
+			t.Errorf("todoAgentTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // A device that may only answer (the watch) writes no todo.
 func TestTodoRoutesReadOnlyForbidden(t *testing.T) {
 	e := newTodoEnv(t, nil)
@@ -404,7 +461,7 @@ func (f *failingStore) ListTodos(ctx context.Context) ([]db.TodoRow, error) {
 	return f.DB.ListTodos(ctx)
 }
 
-// gatedTodoStore holds the first UpdateTodo or EditTodo after armed is set, once it has committed, until release is
+// gatedTodoStore holds the first write after armed is set, once it has committed, until release is
 // closed: a second device's write can then commit while the first one has not reached memory yet.
 type gatedTodoStore struct {
 	*db.DB
@@ -428,6 +485,13 @@ func (g *gatedTodoStore) EditTodo(ctx context.Context, id string, e db.TodoEdit,
 	row, err := g.DB.EditTodo(ctx, id, e, at)
 	g.hold()
 	return row, err
+}
+
+// Transaction also gates explicit reopen, whose edge and lifecycle changes commit together.
+func (g *gatedTodoStore) Transaction(ctx context.Context, work func(pgx.Tx) error) error {
+	err := g.DB.Transaction(ctx, work)
+	g.hold()
+	return err
 }
 
 // hold holds the first write after armed is set until release is closed.
@@ -839,7 +903,7 @@ type pausingAutoDoneStore struct {
 	stored, release chan struct{}
 }
 
-func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error) (*db.TodoRow, bool, error) {
+func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error) {
 	r, ok, err := p.DB.AutoDoneTodo(ctx, id, reason, at, workSince, guard)
 	p.stored <- struct{}{}
 	<-p.release
@@ -949,23 +1013,24 @@ func TestAutoDoneThenRetitleKeepsTheNewTitle(t *testing.T) {
 	}
 }
 
-// A failed start recorded after the judgment's close: memory keeps its start error, as the store has it.
-func TestAutoDoneThenFailKeepsTheStartError(t *testing.T) {
+// A failed start that arrives after the judgment's close is refused: a completed to-do does not fail (#18538). The
+// store keeps the close without a start error, and memory agrees with it.
+func TestAutoDoneThenFailKeepsTheClose(t *testing.T) {
 	database := todoTestDB(t)
 	st := &pausingAutoDoneStore{DB: database, stored: make(chan struct{}), release: make(chan struct{})}
 	e := newTodoEnv(t, st)
 	todo := e.create("修")
 	var failErr error
 	raceAutoDone(t, e, st, todo.ID, func() { failErr = e.s.failTodo(context.Background(), todo.ID, "agent did not start") })
-	if failErr != nil {
-		t.Fatal(failErr)
+	if !errors.Is(failErr, db.ErrTodoCompleted) {
+		t.Fatalf("failTodo after the close = %v, want %v", failErr, db.ErrTodoCompleted)
 	}
 	rows, err := database.ListTodos(context.Background())
-	if err != nil || len(rows) != 1 || rows[0].StartError != "agent did not start" {
+	if err != nil || len(rows) != 1 || rows[0].DoneAt == nil || rows[0].StartError != "" {
 		t.Fatalf("store = %+v %v", rows, err)
 	}
-	if got := e.get(todo.ID); got.StartError != "agent did not start" {
-		t.Fatalf("memory start error %q; want the store's %q", got.StartError, rows[0].StartError)
+	if got := e.get(todo.ID); got.DoneAt == nil || got.StartError != "" {
+		t.Fatalf("memory done %v, start error %q; want the store's close and no start error", got.DoneAt != nil, got.StartError)
 	}
 }
 
@@ -1014,5 +1079,22 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 	got := todoNow(s, "t_done")
 	if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "s_exact" {
 		t.Fatalf("done creation after the guarded store write = %+v", got)
+	}
+}
+
+// limitTestPool caps database's pool at PERSONA_TEST_DB_MAX_CONNS connections when it is set (#18578): with 1, any
+// path that holds a transaction across a node call or re-enters the store fails at once instead of only under load.
+func limitTestPool(t testing.TB, database *db.DB) {
+	t.Helper()
+	raw := os.Getenv("PERSONA_TEST_DB_MAX_CONNS")
+	if raw == "" {
+		return
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		t.Fatalf("PERSONA_TEST_DB_MAX_CONNS=%q", raw)
+	}
+	if err := database.LimitPoolForTest(context.Background(), int32(n)); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -48,6 +48,8 @@ type fleetCache struct {
 	lives        map[string]*assistantwire.FleetLive // the other managers' (manager_state.go)
 	clients      assistantwire.Clients               // what fleet.clients said last
 	clientsSent  map[string]*busConn                 // the connections that received the current clients snapshot
+	// spaces: machine → its Agents list's spaces, as its manager ordered them (sessions_space_order.go).
+	spaces map[string][]assistantwire.FleetSpace
 	// clientsSend holds one fleet.clients from working out what is true to telling it (fleetClientsChanged).
 	clientsSend sync.Mutex
 }
@@ -56,18 +58,14 @@ type fleetCache struct {
 // Older clients ignore the additive field; a zero-time legacy withdrawal remains
 // ID-only. Clients use it to ignore an earlier resolution arriving after a same-ID
 // replacement instead of guessing that every ID-only event names the latest card.
-func interactionResolvedEvent(ix proto.Interaction) map[string]any {
-	event := map[string]any{"type": "interaction_resolved", "id": ix.ID}
-	if !ix.CreatedAt.IsZero() {
-		event["created_at"] = ix.CreatedAt
-	}
-	return event
+func interactionResolvedEvent(ix proto.Interaction) proto.InteractionResolvedEvent {
+	return proto.NewInteractionResolvedEvent(ix)
 }
 
 // Resolved mirror events carry no interaction object for the generic broadcast
 // classifier to inspect. Pass their display-only identity explicitly so both
 // live delivery and event-log replay retain the approval_mirrors capability fence.
-func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event map[string]any) {
+func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.InteractionResolvedEvent) {
 	b, err := json.Marshal(event)
 	if err != nil {
 		return
@@ -176,7 +174,7 @@ func init() {
 		}
 		f.mu.Unlock()
 		for _, ix := range updated {
-			h.broadcast(map[string]any{"type": "interaction", "interaction": ix})
+			h.broadcast(proto.NewInteractionEvent(ix))
 		}
 		if raised {
 			h.agentCardChanged(p.Interaction) // the extensions' agent.changed of its session (agent_changed.go)
@@ -223,14 +221,11 @@ func init() {
 			h.push.withdraw(ix.ID, ix.CreatedAt) // a suspended app hears it by push (#4349)
 			h.push.resolvedPushOver(ix.ID)
 			event := interactionResolvedEvent(ix)
+			event.AnswerDelivery = p.AnswerDelivery
 			if p.AnsweredBy != "" {
-				event["answered_by"] = p.AnsweredBy // the app marks a question the assistant answered (docs/assistant/assistant.md)
-				if p.Reason != "" {
-					event["reason"] = p.Reason // "Assistant answered: X, because Y"
-				}
-				if len(p.Answers) > 0 {
-					event["answers"] = p.Answers // what "Change answer" (POST …/reanswer) starts from
-				}
+				event.AnsweredBy = p.AnsweredBy // the app marks a question the assistant answered (docs/assistant/assistant.md)
+				event.Reason = p.Reason         // "Assistant answered: X, because Y"
+				event.Answers = p.Answers       // what "Change answer" (POST …/reanswer) starts from
 			}
 			h.broadcastInteractionResolved(ix, event)
 		}
@@ -301,10 +296,15 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 	}
 	f.muted[m.cfg.ID] = p.Muted
 	f.mu.Unlock()
+	reordered := h.keepSpaces(m.cfg.ID, p.Spaces) // sessions_space_order.go
 	for _, id := range newlyDeleted {
 		h.conversationDeletedPush(m, id)
 	}
+	before := h.listRevision()
 	h.broadcastSessions(m, m.keptSessions())
+	if reordered && h.listRevision() == before {
+		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
+	}
 }
 
 // takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.
@@ -427,7 +427,7 @@ func (h *Hub) takeFleetInteractionsFrom(owner string, list []proto.Interaction) 
 	for _, ix := range list {
 		o, ok := old[ix.ID]
 		if !ok || !sameJSON(o, ix) {
-			h.broadcast(map[string]any{"type": "interaction", "interaction": ix})
+			h.broadcast(proto.NewInteractionEvent(ix))
 		}
 		if !ok || !o.CreatedAt.Equal(ix.CreatedAt) {
 			h.agentCardChanged(ix) // a card the hub did not have: the extensions' agent.changed (agent_changed.go)
@@ -828,22 +828,29 @@ func (h *Hub) mutesFor(id string, m assistantwire.FleetMutes) assistantwire.Flee
 // mutesRetry hands manager id the mutes once they can be read (they were not when it connected), while it is
 // connected; it gives up after mutesRetries tries (the manager keeps the ones it had; the next change sends them).
 func (h *Hub) mutesRetry(id string) {
+	h.retryPreferenceSync(id, "mutes", &h.mutesSend, func() bool {
+		m, ok := h.mutesEvent()
+		if ok {
+			_ = h.notifyBus(id, assistantwire.EventMutes, h.mutesFor(id, m))
+		}
+		return ok
+	})
+}
+
+func (h *Hub) retryPreferenceSync(id, kind string, sendMu *sync.Mutex, send func() bool) {
 	for range mutesRetries {
 		time.Sleep(mutesRetryEvery)
 		if h.busConnOf(id) == nil {
 			return
 		}
-		h.mutesSend.Lock()
-		m, ok := h.mutesEvent()
-		if ok {
-			_ = h.notifyBus(id, assistantwire.EventMutes, h.mutesFor(id, m))
-		}
-		h.mutesSend.Unlock()
+		sendMu.Lock()
+		ok := send()
+		sendMu.Unlock()
 		if ok {
 			return
 		}
 	}
-	h.logf("mutes: still unreadable: [%s] keeps the ones it had", id)
+	h.logf("%s: still unreadable: [%s] keeps the ones it had", kind, id)
 }
 
 // mutesRetryEvery and mutesRetries: how often and how many times mutesRetry tries (tests shorten them).
@@ -873,6 +880,75 @@ func (h *Hub) mutesSettle(c *busConn) {
 		defer h.mutesSend.Unlock()
 		if m, ok := h.mutesEvent(); ok && h.busCurrent(c) { // unreadable: mutesRetry's
 			_ = c.peer.Notify(assistantwire.EventMutes, h.mutesFor(c.managerID(), m))
+		}
+	}()
+}
+
+// pinsChanged tells every manager the pinned spaces / agents (the hub's settings pins) after a change and after a
+// machine moved, mirroring mutesChanged (#18806).
+func (h *Hub) pinsChanged() {
+	h.pinsSend.Lock()
+	defer h.pinsSend.Unlock()
+	p, ok := h.pinsEvent()
+	if !ok {
+		return
+	}
+	for _, peer := range h.busRoster() {
+		if peer.Role == bus.RoleManager {
+			_ = h.notifyBus(peer.ID, assistantwire.EventPins, h.pinsFor(peer.ID, p))
+		}
+	}
+}
+
+// pinsFor scopes p to manager id's own machines ("<machine>/<space or session>").
+func (h *Hub) pinsFor(id string, p assistantwire.FleetPins) assistantwire.FleetPins {
+	if p.Pins == nil {
+		return p
+	}
+	mine := func(keys []string) []string {
+		if keys == nil {
+			return nil
+		}
+		out := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if mid, _, _ := strings.Cut(k, "/"); h.machineOwner(mid) == id {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+	return assistantwire.FleetPins{Pins: &assistantwire.Pins{Spaces: mine(p.Pins.Spaces), Sessions: mine(p.Pins.Sessions)}}
+}
+
+// pinsRetry hands manager id the pins once they can be read, mirroring mutesRetry.
+func (h *Hub) pinsRetry(id string) {
+	h.retryPreferenceSync(id, "pins", &h.pinsSend, func() bool {
+		p, ok := h.pinsEvent()
+		if ok {
+			_ = h.notifyBus(id, assistantwire.EventPins, h.pinsFor(id, p))
+		}
+		return ok
+	})
+}
+
+func (h *Hub) pinsEvent() (assistantwire.FleetPins, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, ok := h.readPins(ctx)
+	return assistantwire.FleetPins{Pins: &assistantwire.Pins{Spaces: p.Spaces, Sessions: p.Sessions}}, ok
+}
+
+// pinsSettle runs on a manager connection's first word after its handshake and sends it the pins once more,
+// resolving any race between Hello.Pins and a concurrent fleet.pins notification.
+func (h *Hub) pinsSettle(c *busConn) {
+	if c == nil || c.ident.Role != bus.RoleManager || !c.pinsSettled.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		h.pinsSend.Lock()
+		defer h.pinsSend.Unlock()
+		if p, ok := h.pinsEvent(); ok && h.busCurrent(c) {
+			_ = c.peer.Notify(assistantwire.EventPins, h.pinsFor(c.managerID(), p))
 		}
 	}()
 }
@@ -1084,10 +1160,10 @@ func relatedTodoID(key string, allowAsk bool) string {
 // own, or none. What the extensions are told of it (agent.finished, agent.needs_you) goes to from's only, and the
 // devices that muted from (NotifyPrefs.MutedManagers) get none of it.
 //
-// It returns where an assistant's push or a finished turn went (nil for a card, a reply reminder or a decision when it
-// was not held; when held, held carries the intercept reason so notify.request reports held/reason consistently without
-// breaking existing checks for nil devices): the devices it was handed to, the offline ones that keep it, and the
-// ln-mode reason it was held. The assistant's notify_user tool tells the model from it whether the notice reached a
+// It returns where an assistant's push, a finished turn or a card went (nil for a reply reminder or a decision when it
+// was not held; when held, held carries the intercept reason so notify.request reports held/reason consistently): the
+// devices it was handed to, the offline ones that keep it, and the ln-mode reason it was held. A card's outcome lets
+// the manager explain an unanswered card (a secret hand-off's expiry names whether any device could take its push). The assistant's notify_user tool tells the model from it whether the notice reached a
 // device, the briefing or nothing, and counts it as an interruption only when a device took it.
 func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *pushOutcome, err error) {
 	switch n.Kind {
@@ -1099,10 +1175,8 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		if !ok || cmp.Or(ix.Manager, assistantwire.AssistantID) != from {
 			return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
 		}
-		if held := h.notifyInteractionHinted(from, ix, n.Subtitle, n.LinkCovered, n.Level, n.RelatedKey, n.Depth, n.Track); held != "" {
-			return &pushOutcome{held: held}, nil
-		}
-		return nil, nil
+		o := h.notifyInteractionHinted(from, ix, n.Subtitle, n.LinkCovered, n.Level, n.RelatedKey, n.Depth, n.Track)
+		return &o, nil
 	case assistantwire.NotifyPush, assistantwire.NotifyDone, assistantwire.NotifyReply, assistantwire.NotifyDecide:
 		if !h.ownsRef(from, n.DeviceID, n.SessionID) {
 			return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("a push about machine %q, session %q: another manager's",
@@ -1117,6 +1191,9 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		}
 		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
 			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID)}
+		if assistantwire.PushLinkOK(n.Link) {
+			policy.link = n.Link // anything else is dropped: the push opens what it would without one
+		}
 		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, pushWants{}, managerPushCollapseID(from, n.ID),
 			pushRecordingID(n.RecordingID), policy)
 		out = &o

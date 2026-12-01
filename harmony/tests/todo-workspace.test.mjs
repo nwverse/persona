@@ -489,6 +489,24 @@ test('projects server lifecycle fields into the six native states with SOP prior
   assert.equal(todoWorkspaceStatus(mixed, [session('s1', 'working'), session('s2', 'unread')]), 'checking');
 });
 
+test('a deferred turn error falls through to the stopped session state in the workspace and phone list', () => {
+  const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/triage/triage.json', import.meta.url), 'utf8'));
+  const { input, expected } = cases.find(({ name }) => name === 'deferred_work_card_after_turn_error');
+  const item = new TodoWorkspaceItem(input.todo, 'work');
+  const [stopped] = input.sessions;
+  const now = Date.parse(input.now);
+  const project = (fields = {}) => {
+    const rows = [ResourceRow.from({ ...stopped, manager: item.manager, ...fields }, 'session')];
+    return [todoWorkspaceStatus(item, rows), new TodoPhoneSections(rows, now).place(item).section];
+  };
+
+  assert.deepEqual(project(), ['followup', expected.section]);
+  assert.deepEqual(project({ work: { ...stopped.work, phase: 'done', on: 'external' } }), ['followup', expected.section]);
+  assert.deepEqual(project({ state: 'unread' }), ['checking', 'just_done']);
+  assert.deepEqual(project({ work: { ...stopped.work, deferred: false } }), ['needs_you', 'needs_you']);
+  assert.deepEqual(project({ state: 'unread', turn_error_kind: 'usage_limit' }), ['checking', expected.section]);
+});
+
 test('failed starts remain owner-actionable while related rows follow the server done_at boundary', () => {
   const failed = new TodoWorkspaceItem(todo('failed', { done_at: '2026-11-11T09:00:00Z', start_error: 'launch failed', plan_id: 'plan-a' }), 'work');
   const related = new TodoWorkspaceItem(todo('related', { plan_id: 'plan-a' }), 'work');
@@ -1202,4 +1220,30 @@ test('the phone related count uses proportional numerals wherever its translatio
     assert.equal(parts.length,2);
     for(const count of [1,5,12,137])assert.equal(parts[0]+String(count)+parts[1],format.replace('{count}',String(count)));
   }
+});
+
+test('a parent to-do with running subtasks rolls up to working instead of not_started', async () => {
+  const parent = todo('todo_parent', { title: 'Parent umbrella goal' });
+  const child = todo('todo_child', {
+    title: 'Running child work',
+    part_of: 'todo_parent',
+    agents: [{ machine_id: 'm1', session_id: 's1', title: 'Worker' }],
+  });
+  const runningSession = session('s1', 'working', { updated_at: '2026-11-30T12:00:00Z' });
+  const { workspace } = await opened({ todos: [parent, child], sessions: [runningSession] });
+  const parentRow = workspace.items.find(item => item.id === 'todo_parent');
+  assert.ok(parentRow);
+  assert.equal(workspace.state(parentRow), 'working');
+  assert.equal(workspace.hasActiveSubtasks(parentRow), true);
+
+  const serverRolledParent = todo('todo_parent_v2', {
+    title: 'Server rolled parent',
+    child_summary: { total: 1, open: 1, needs_you: 0, working: 1, done: 0 },
+    view: { phase: 'working', section: 'working', reason: 'agent_running', rank: 0, steps: { done: 0, total: 1 } },
+  });
+  const { workspace: ws2 } = await opened({ todos: [serverRolledParent] });
+  const v2Parent = ws2.items.find(item => item.id === 'todo_parent_v2');
+  assert.ok(v2Parent);
+  assert.equal(ws2.state(v2Parent), 'working');
+  assert.equal(ws2.hasActiveSubtasks(v2Parent), true);
 });

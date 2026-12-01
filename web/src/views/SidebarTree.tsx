@@ -5,7 +5,7 @@ import { t } from "../i18n";
 import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { engineName } from "../lib/engine-names";
-import { useHeldSeenOrder, useSeenRowsMode } from "../lib/seen-rows";
+import { useHeldSeenOrder } from "../lib/seen-rows";
 import { showsWorktreeLevel, type RepoMachine, type RepoTree, type RepoWorktree } from "../lib/agent-repos-core";
 import { paneRoute, tabRowKeys, type ChildStates, type HerdrMachine, type HerdrSpace, type HerdrTab } from "../lib/herdr-tree";
 import { machineWithHub } from "../lib/mesh";
@@ -30,7 +30,7 @@ import { neverConnected } from "../lib/add-computer";
 import { type GoFn, GroupCount, holdsRow, type NodeMenuFn, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "./SidebarParts";
 import { SessionRow, ShellRow } from "./SidebarRows";
 import { WindowedRows } from "./WindowedRows";
-import { workspacePinTime, type WorkspaceTarget } from "../lib/workspace-catalog";
+import { workspacePin, type WorkspaceTarget } from "../lib/workspace-catalog";
 import { selectWorkspace, useWorkspaceSelection } from "../lib/workspace-selection";
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
 
@@ -330,7 +330,7 @@ function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, ...
         <span className="flex min-w-0 items-center gap-1.5">
           <Icon name="folder" size={12} stroke={2} className="shrink-0 text-ink-3" />
           <span className="truncate">{tree.name}</span>
-          {lone?.workspace && <SpaceMarks pinned={workspacePinTime(lone.workspace) !== undefined} muted={false} />}
+          {lone?.workspace && <SpaceMarks pinned={workspacePin(lone.workspace) !== undefined} muted={false} />}
           {lone?.workspace?.available === false && <span title={t("workspace-tree.unavailable")} className="shrink-0 text-ink-3"><Icon name="warning" size={11} /><span className="sr-only">{t("workspace-tree.unavailable")}</span></span>}
         </span>
       }
@@ -358,7 +358,7 @@ function RepoWorktreeRows({ w, repo, row, activeKey, go, selected, ...actions }:
     row.scrollIntoView?.({ block: "nearest" });
   }, [selected, w.key]);
   const mutes = useStore((st) => st.mutes);
-  const heldOrder = useHeldSeenOrder(useSeenRowsMode());
+  const heldOrder = useHeldSeenOrder();
   const running = w.sessions.filter((s) => !isQuiet(s, mutes, heldOrder)).length;
   const title = [w.workspace?.project_name, w.name, w.branch, w.path, w.workspace?.source].filter(Boolean).join(" · ");
   const label = <><span className="min-w-0 truncate">{w.name}</span>{w.workspace?.project_name && w.workspace.project_name !== repo && <span className="min-w-0 max-w-24 truncate text-ink-3">{w.workspace.project_name}</span>}</>;
@@ -375,7 +375,7 @@ function RepoWorktreeRows({ w, repo, row, activeKey, go, selected, ...actions }:
             <span>{t("workspace-tree.worktree_kind")}</span>
           </span>
         ) : null}
-        <SpaceMarks pinned={workspacePinTime(w.workspace) !== undefined} muted={false} />
+        <SpaceMarks pinned={workspacePin(w.workspace) !== undefined} muted={false} />
         <button type="button" title={title} aria-pressed={selected === w.key} aria-expanded={!folded} onClick={() => { if (w.target) actions.onSelectWorkspace?.(w.target); toggle(); }} className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 text-left hover:text-ink [@media(pointer:coarse)]:min-h-11">{label}</button>
         {w.workspace?.available === false && <Icon name="warning" size={11} className="shrink-0 text-ink-3" aria-label={t("workspace-tree.unavailable")} />}
         <span className="ml-auto shrink-0 text-[10.5px] text-ink-3 tabular-nums">{running > 0 ? t("sidebar.worktree_agents", { count: w.sessions.length }) : t("sidebar.idle")}</span>
@@ -449,7 +449,7 @@ function RepoChildToggle({ count, counts, folded, onToggle }: { count: number; c
 
 export function SpaceSection({ sp, machineName, shells, online = true, reg, hover, activeKey, go, pinned, muted, onMenu, onRowMenu, onNodeMenu, onNavigate }: { sp: Space; machineName?: string; shells?: TermSpace[]; online?: boolean; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; pinned: boolean; muted: boolean; onMenu: SpaceMenuFn; onRowMenu: RowMenuFn; onNodeMenu?: NodeMenuFn; onNavigate?: () => void }) {
   const mutes = useStore((st) => st.mutes);
-  const heldOrder = useHeldSeenOrder(useSeenRowsMode());
+  const heldOrder = useHeldSeenOrder();
   const allIdle = sp.sessions.every((s) => isQuiet(s, mutes, heldOrder));
   const hasShells = Boolean(shells && shells.length > 0);
   const [folded, toggle] = useFolded(`space:${sp.key}`, allIdle && !hasShells && sp.sessions.length > 3, { holds: holdsRow(sp.sessions, activeKey) || holdsShell(shells, sp.machineId, activeKey) });
@@ -551,7 +551,7 @@ const MENU_TOUCH_ROOM = "[@media(hover:none)]:mr-9";
 
 // A heading's ⋯ for what the heading stands for (a space By project, a lone workspace By repo): on hover with a pointer,
 // always on a touch screen.
-function HeadingMenuButton({ label, title = label, onOpen }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void }) {
+export function HeadingMenuButton({ label, title = label, onOpen }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void }) {
   return (
     <span className="absolute top-1/2 right-2 z-10 -translate-y-1/2">
       <button

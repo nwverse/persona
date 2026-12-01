@@ -126,7 +126,11 @@ test('tool screenshots are owned gallery entries and silence after a failed requ
   assert.equal(new Set(gallery.map(i => i.key)).size, 3);
   assert.deepEqual(conversationImageEntries(imageRows, 'other'), []);
   const failed = replay('codex-turn-failed');
-  assert.equal(projectTranscriptRows(failed.items, false).some(r => r.kind === 'reply'), false);
+  const failedRows = projectTranscriptRows(failed.items, false);
+  assert.equal(failedRows.some(r => r.kind === 'reply'), false);
+  const recorded = failed.items.find(item => item.is_error === true);
+  const errorRows = failedRows.filter(row => row.kind === 'event' && row.item.kind === 'provider_error');
+  assert.deepEqual(errorRows.map(row => [row.item.id, row.item.text]), [[recorded.id, recorded.text]]);
   assert.equal(sessionIssueDisplay(failed.meta, t).tone, 'danger');
   assert.equal(sessionIssueDisplay(failed.meta, t).body, failed.meta.turn_error);
   assert.equal(sessionIssueDisplay({}, t), undefined);

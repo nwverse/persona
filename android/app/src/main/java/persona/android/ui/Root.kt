@@ -85,6 +85,7 @@ import persona.feature.inbox.LocalInboxItemPages
 import persona.feature.inbox.InboxLanding
 import persona.feature.inbox.LocalInboxLanding
 import persona.feature.inbox.LocalInboxListActive
+import persona.feature.inbox.LocalInboxListVisible
 import persona.feature.inbox.ManagerLinks
 import persona.core.inbox.InboxTriage
 import persona.feature.inbox.InboxTriageSetup
@@ -148,6 +149,7 @@ private fun PersonaRootContent(
 ) {
     val session by shell.session.collectAsStateWithLifecycle()
     val toast = persona.core.designsystem.rememberToastState()
+    val toastDock = remember { persona.core.designsystem.ToastDockState() }
     val scope = rememberCoroutineScope()
     // First pairing keeps the pairing flow, including its readiness checklist, until it reports ready.
     var entering by remember { mutableStateOf(hub == null) }
@@ -160,7 +162,7 @@ private fun PersonaRootContent(
     LaunchedEffect(shell) { shell.feedback.notices.collect { toast.show(it) } }
     // The GitHub star toast owed since first setup finished (#5761): here, so leaving the checklist for the shell keeps it.
     persona.feature.settings.StarPromptWelcome(toast::show)
-    CompositionLocalProvider(LocalAppFeedback provides shell.feedback) {
+    CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize()) {
                 val active = session
@@ -240,7 +242,7 @@ private fun PersonaRootContent(
                     }
                     active.phone?.let { PhoneConfirmationHost(it.confirmations) }
                 }
-                persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance))
+                persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance), toastDock)
             }
         }
     }
@@ -694,9 +696,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val decorators = AppTab.entries.associateWith { tab -> key(tab) {
         listOf(rememberSaveableStateHolderNavEntryDecorator<NavKey>(), rememberViewModelStoreNavEntryDecorator<NavKey>())
     } }
-    // The current assistant's authoritative cards (ShellCounts): a display copy stays in its conversation only.
+    // The current assistant's visible, authoritative cards for the shell's badges and Needs you.
     val aggregatePending = remember(pending) { pending.filterNot { it.isDisplayMirror } }
-    val shownPending = aggregatePending.filter(counts::owned)
+    val shownPending = aggregatePending.filter { counts.owned(it) && counts.directoryVisible(it) }
     val assistantRequests = shownPending.filter { currentKind(SessionKey(it.machineId, it.sessionId)) == ConversationKind.Assistant }
     val agentRequests = shownPending - assistantRequests.toSet()
     // The Agents tab counts its waiting agents, one per session (ShellCounts.agentsWaiting), as iOS and the web do.
@@ -780,32 +782,13 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val demoBadge = if (session.demo != null) stringResource(R.string.app_demo_badge) else null
         val items = navigationItems(badges)
         val extensionPages = slotsState?.navPages.orEmpty()
-        val starredState = persona.feature.chat.LocalStarredMessagesStore.current?.state?.collectAsStateWithLifecycle()?.value
-        val starredPages = starredState?.count?.let { count ->
-            listOf(
-                NavItem(
-                    "starred",
-                    stringResource(persona.feature.assistant.R.string.assistant_starred_title),
-                    PersonaIcons.pluginStar,
-                    badge = count,
-                ),
-            )
-        }.orEmpty()
-        val messagePages = if (showLarkMessages) listOf(
-            NavItem(
-                "messages",
-                stringResource(persona.feature.inbox.R.string.inbox_lark_messages_title),
-                PersonaIcons.messagesApp,
-            ),
-        ) else emptyList()
-        val sidebarPages = starredPages + messagePages + listOfNotNull(
-            NavItem("machines", stringResource(R.string.app_machines), PhIcons.Desktop).takeIf { !merged || session.metrics != null },
-        ) +
-            extensionPages.map { page ->
-                NavItem(extensionRailKey(page.extension, page.id), page.title.ifBlank { page.id }, extensionNavIcon(page.icon),
-                    badge = page.badge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-                    dot = page.badge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true)
-            }
+        val sidebarPages = ShellTopNavigationPages(
+            starredState = persona.feature.chat.LocalStarredMessagesStore.current?.state?.collectAsStateWithLifecycle()?.value,
+            showLarkMessages = showLarkMessages,
+            merged = merged,
+            hasMetrics = session.metrics != null,
+            extensionPages = extensionPages,
+        )
         // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
         // free-form windows, rotation and folding all just recompose this.
         val windowSize = LocalWindowInfo.current.containerSize
@@ -1419,7 +1402,15 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         ShellTabLifecycle(shown) {
                             CompositionLocalProvider(LocalNavigationEventDispatcherOwner provides back, LocalDetailKey provides detail,
                                 LocalAgentsTabSplit provides agentsTabSplit,
-                                persona.feature.settings.LocalExtensionPageVisible provides shown, LocalInboxLanding provides inboxLandings.getValue(tab)) {
+                                persona.feature.settings.LocalExtensionPageVisible provides shown,
+                                LocalInboxListVisible provides inboxListVisible(
+                                    hostShown = shown,
+                                    detailOpen = detail != null,
+                                    twoPanes = sceneDirective.maxHorizontalPartitions > 1 && !columnsOver,
+                                    listHidden = listDetail.listHidden,
+                                    settingsOpen = settingsOpened,
+                                ),
+                                LocalInboxLanding provides inboxLandings.getValue(tab)) {
                                 val pageTransitions = rememberPageTransitions()
                                 val display: @Composable () -> Unit = {
                                     NavDisplay(backStack = stacks.getValue(tab),
@@ -1504,6 +1495,13 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                                                     persona.feature.settings.LocalExtensionPageVisible provides hostShown,
                                                     // Hosts share one landing. Only the list in front takes it.
                                                     LocalInboxListActive provides hostShown,
+                                                    LocalInboxListVisible provides inboxListVisible(
+                                                        hostShown = hostShown,
+                                                        detailOpen = hostDetail != null,
+                                                        twoPanes = hostDirective.maxHorizontalPartitions > 1 && !columnsOver,
+                                                        listHidden = hostList.listHidden,
+                                                        settingsOpen = settingsOpened,
+                                                    ),
                                                 ) {
                                                     NavDisplay(
                                                         backStack = hostStack,
@@ -1591,6 +1589,40 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
  * A fold where the window's middle is, for captures on emulators whose system image reports no FoldingFeature
  * (debug launches only): "tabletop" is a horizontal half-open hinge, "book" a vertical one.
  */
+@Composable
+private fun ShellTopNavigationPages(
+    starredState: persona.feature.chat.StarredMessagesState?,
+    showLarkMessages: Boolean,
+    merged: Boolean,
+    hasMetrics: Boolean,
+    extensionPages: List<persona.core.contracts.api.ExtensionUiPlace>,
+): List<NavItem> {
+    val starredPages = starredState?.count?.let { count ->
+        listOf(
+            NavItem(
+                "starred",
+                stringResource(persona.feature.assistant.R.string.assistant_starred_title),
+                PersonaIcons.pluginStar,
+                badge = count,
+            ),
+        )
+    }.orEmpty()
+    val messagePages = if (showLarkMessages) listOf(
+        NavItem(
+            "messages",
+            stringResource(persona.feature.inbox.R.string.inbox_lark_messages_title),
+            PersonaIcons.messagesApp,
+        ),
+    ) else emptyList()
+    return starredPages + messagePages + listOfNotNull(
+        NavItem("machines", stringResource(R.string.app_machines), PhIcons.Desktop).takeIf { !merged || hasMetrics },
+    ) + extensionPages.map { page ->
+        NavItem(extensionRailKey(page.extension, page.id), page.title.ifBlank { page.id }, extensionNavIcon(page.icon),
+            badge = page.badge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+            dot = page.badge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true)
+    }
+}
+
 private fun pretendFold(real: androidx.compose.material3.adaptive.WindowAdaptiveInfo, posture: String, size: androidx.compose.ui.unit.IntSize): androidx.compose.material3.adaptive.WindowAdaptiveInfo {
     val tabletop = posture == "tabletop"
     val bounds = if (tabletop) androidx.compose.ui.geometry.Rect(0f, size.height / 2f - 1f, size.width.toFloat(), size.height / 2f + 1f)

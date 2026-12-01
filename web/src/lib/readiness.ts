@@ -161,6 +161,13 @@ export function providersPath(launcher?: string): string {
   return launcher ? `/settings?tab=models&launcher=${encodeURIComponent(launcher)}` : "/settings?tab=models&add=1";
 }
 
+// Settings › Models is pages (views/settings/models-pages.ts): a link says which section it means, so it opens the
+// page that holds it, on a hub with execution pools (whose first page is Pools) as on one without.
+/** Settings › Models › Connections, at the model providers. */
+export const PROVIDERS_PATH = "/settings?tab=models#settings-providers";
+/** Settings › Models › By use, at the model configuration (the main chat's use is its first row). */
+export const MODEL_CONFIG_PATH = "/settings?tab=models#settings-model-config";
+
 /**
  * What a button does: a help topic to open in place (add_computer too: the page that owns `onHelp` opens the add flow
  * instead where the hub has it), or done here (a page opened, a check run). `launcher` is the step's, for "Change the key";
@@ -179,11 +186,11 @@ export function runAction(id: string, o: { launcher?: string; onHelp: (topic: He
     case "connect_model":
       return navigate(providersPath(o.launcher?.trim() || undefined));
     case "edit_provider":
-      return navigate(o.launcher ? providersPath(o.launcher) : "/settings?tab=models");
+      return navigate(o.launcher ? providersPath(o.launcher) : PROVIDERS_PATH);
     case "main_chat_model": // the Main chat purpose of the model configuration: pick one of the machine's launchers
-      return navigate("/settings?tab=models");
+      return navigate(MODEL_CONFIG_PATH);
     case "pick_model": // a model the chat can't run (turnErrorFix): another one in its own panel, never a new provider
-      if (!o.onPickModel?.()) navigate("/settings?tab=models");
+      if (!o.onPickModel?.()) navigate(MODEL_CONFIG_PATH);
       return;
     case "test_assistant":
       void refreshReadiness({ probe: true });
@@ -208,10 +215,19 @@ export interface CodedFailure {
   machine?: string;
   launcher?: string;
   requestId?: string;
+  /**
+   * The code is one the client already retried quietly (`passesBySelf`, a few seconds for an assistant restart or a
+   * node link reconnect): once those attempts are exhausted the card offers an explicit Retry instead of leaving the
+   * user with only the hub's sentence and the draft in the box (#19177 web follow-up to #19253).
+   */
+  retryable?: boolean;
 }
 
-/** The codes a failure card is drawn for; anything else is the hub's words with no button. */
-const CODED = new Set(["no_machine", "machine_pending", "claude_missing", "launcher_missing", "node_unreachable", "assistant_offline", "node_outdated"]);
+/** The codes a failure card is drawn for; anything else is the hub's words with no code. */
+const CODED = new Set(["no_machine", "machine_pending", "claude_missing", "launcher_missing", "node_unreachable", "assistant_offline", "node_outdated", "node_reconnecting"]);
+
+/** Codes whose quiet self-retries are exhausted before the card is shown; the card adds a manual Retry. */
+const RETRYABLE_CODES = new Set(["assistant_offline", "node_reconnecting"]);
 
 /** The card for a failed start or send: every failure is one (4.4), with the hub's words, and a button for its code. */
 export function codedFailure(e: unknown): CodedFailure {
@@ -222,12 +238,12 @@ export function codedFailure(e: unknown): CodedFailure {
   let action = str("action");
   if (!action && code === "node_unreachable") action = "wake_computer";
   if (!action && code === "no_machine") action = "add_computer";
-  return { code, error: e.message, detail: str("detail"), action, machine: str("machine_name"), launcher: str("launcher"), requestId: str("request_id") ?? e.requestId };
+  return { code, error: e.message, detail: str("detail"), action, machine: str("machine_name"), launcher: str("launcher"), requestId: str("request_id") ?? e.requestId, retryable: RETRYABLE_CODES.has(code) };
 }
 
-/** The assistant restarting answers 503 assistant_offline for a few seconds: tried again quietly (4.6, principle 4). */
+/** The assistant restarting or a computer's link reconnecting answers 503 for a few seconds: tried again quietly (4.6, principle 4). */
 export function passesBySelf(e: unknown): boolean {
-  return e instanceof ApiError && e.code === "assistant_offline";
+  return e instanceof ApiError && (e.code === "assistant_offline" || e.code === "node_reconnecting");
 }
 
 // ── turn errors (turn_error_code) ───────────────────────

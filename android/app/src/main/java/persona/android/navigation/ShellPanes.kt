@@ -41,6 +41,9 @@ internal fun isInboxDestination(key: NavKey): Boolean = when (key) {
 internal fun canCollapseList(stack: List<NavKey>): Boolean =
     stack.lastOrNull { it == AgentsRoute || it == InboxRoute || it == SettingsRoute } == AgentsRoute
 
+internal fun inboxListVisible(hostShown: Boolean, detailOpen: Boolean, twoPanes: Boolean, listHidden: Boolean, settingsOpen: Boolean = false): Boolean =
+    hostShown && !settingsOpen && !listHidden && (!detailOpen || twoPanes)
+
 internal data class AgentsTabSplit(
     val stack: List<NavKey>,
     val contentKeys: List<Any>,

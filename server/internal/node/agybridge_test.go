@@ -141,7 +141,7 @@ func TestAgyBridgeCommandKeepsExternalRuntimeStore(t *testing.T) {
 	if _, err := os.Stat(idleProxy); !os.IsNotExist(err) {
 		t.Fatalf("idle built-in generation was not reclaimed: %v", err)
 	}
-	for _, flag := range []string{"--socket", sock, "--agy-bin", "/usr/local/bin/agy", "--no-update", "--parent-stdin", "--instance", "builtin-agy-1-1"} {
+	for _, flag := range []string{"--socket", sock, "--agy-bin", "/usr/local/bin/agy", "--no-update", "--parent-stdin", "--native-proxy-file", filepath.Join(filepath.Dir(sock), "agy-proxy"), "--instance", "builtin-agy-1-1"} {
 		if !slices.Contains(cmd.Args, flag) {
 			t.Fatalf("cmd.Args %v missing %q", cmd.Args, flag)
 		}
@@ -777,9 +777,9 @@ func TestAgyWorkingCountsFiniteBackgroundWork(t *testing.T) {
 		}
 		return s
 	}
-	task := func(kind string) proto.BackgroundTask {
+	task := func(kind proto.BackgroundTaskKind) proto.BackgroundTask {
 		t := proto.BackgroundTask{ID: "s1/task-1", Kind: kind, StartedAt: time.Now()}
-		if kind == "shell" {
+		if kind == proto.BackgroundTaskKindShell {
 			t.Command = "make test" // a matched run_command carries its command line
 		}
 		return t

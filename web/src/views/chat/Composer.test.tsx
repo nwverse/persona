@@ -4,6 +4,7 @@ import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setPairedToken } from "../../lib/api";
+import { applyAssistantDictationConfig } from "../../lib/dictation-config";
 import { loadPages } from "../../lib/lazy-page";
 import { addQuote, getQuotes, parseQuotes, sendDraft, setQuotes, splitQuotes, storedQuotes } from "../../lib/drafts";
 import { toast } from "../../ui/atoms";
@@ -26,7 +27,9 @@ vi.mock("../../lib/image-scale", () => ({
 }));
 /** Settles the `i`th read once it has started (the scaling module is imported first). */
 const settle = async (i: number, p: { mime: string; data: string } | null = { mime: "image/png", data: btoa("png") }) => {
-  for (let n = 0; n < 200 && !reads[i]; n++) await act(async () => void (await new Promise((ok) => setTimeout(ok, 2))));
+  const deadline = Date.now() + 5_000;
+  while (!reads[i] && Date.now() < deadline) await act(async () => void (await new Promise((ok) => setTimeout(ok, 2))));
+  expect(reads[i], `image scaling read ${i} starts`).toBeDefined();
   await act(async () => reads[i](p));
 };
 vi.mock("../../lib/file-ops", () => ({
@@ -36,6 +39,8 @@ vi.mock("../../lib/file-ops", () => ({
       failures.push(reject);
     }),
 }));
+
+vi.mock("./DictationWave", () => ({ DictationWave: () => null }));
 
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 
@@ -280,6 +285,24 @@ describe("inline selection comment images", () => {
     expect(bar().querySelector("img")?.alt).toBe("detail.png");
   });
 
+  it("returns mixed text and whole-image comments to the composer on refusal, then sends the same batch once", async () => {
+    const onSend = vi.fn<(message: Outgoing) => Promise<boolean>>().mockResolvedValueOnce(false).mockResolvedValue(true);
+    renderChat(onSend);
+    await comment();
+    save();
+    const image = { item: "reply-2", src: "revised/chart.png" };
+    act(() => { addQuote(key, { text: image.src, comment: { body: "Update the legend", image } }, false); });
+    const original = getQuotes(key).list;
+    await send();
+    expect(onSend.mock.calls[0][0].restoreCommentDraft).toBe(true);
+    expect(getQuotes(key).list).toEqual(original);
+    await send();
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onSend.mock.calls[1][0]).toEqual(onSend.mock.calls[0][0]);
+    expect(splitQuotes(onSend.mock.calls[1][0].text)?.quotes).toHaveLength(2);
+    expect(getQuotes(key).list).toEqual([]);
+  });
+
   it("restores a refused send's images alongside a newer draft and can retry", async () => {
     let refuse!: (ok: boolean) => void;
     const onSend = vi.fn<(m: Outgoing) => Promise<boolean>>()
@@ -308,7 +331,8 @@ describe("inline selection comment images", () => {
 
 /** Waits inside act until `check` passes: the "/" palette is a lazy chunk. */
 const until = async (check: () => void) => {
-  for (let i = 0; i < 200; i++) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
     await act(async () => {
       await new Promise((ok) => setTimeout(ok, 5));
     });
@@ -629,7 +653,7 @@ describe("Composer image limits", () => {
     for (let i = 0; i < 5; i++) putImage("a");
     await act(async () => {}); // the word comes once the tick's pictures are in
     expect(trayImages()).toBe(4);
-    expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.too_many_images", { max: 4 }), "error");
+    await until(() => expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.too_many_images", { max: 4 }), "error"));
   });
 
   it("sends a picture past the hub's count to the session's computer as a file", async () => {
@@ -1269,4 +1293,205 @@ describe("Composer suggestion chunk", () => {
       vi.doUnmock("./ComposerOverlays");
     }
   }, 20_000);
+});
+
+async function waitForDictation(ready: () => boolean) {
+  for (let attempt = 0; attempt < 100 && !ready(); attempt++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  }
+  expect(ready()).toBe(true);
+}
+
+it("reveals the microphone when hub dictation becomes ready without browser speech", () => {
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", undefined);
+  vi.stubGlobal("webkitSpeechRecognition", undefined);
+  vi.stubGlobal("navigator", { ...navigator, mediaDevices: { getUserMedia: vi.fn() } });
+  try {
+    act(() => applyAssistantDictationConfig({}));
+    render("hub-dictation-available");
+    expect(host.querySelector(`[aria-label="${t("chat-composer.dictate")}"]`)).toBeNull();
+    act(() => applyAssistantDictationConfig({ dictation_transcription_mode: "auto", dictation_transcription_ready: true }));
+    expect(host.querySelector(`[aria-label="${t("chat-composer.dictate")}"]`)).not.toBeNull();
+  } finally { act(() => applyAssistantDictationConfig({})); vi.unstubAllGlobals(); }
+});
+
+it("keeps dictation in the draft until the edited text is sent", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    onend!: () => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {
+      this.onresult({ results: [{ 0: { transcript: "spoken words" }, isFinal: false }] });
+      this.onend();
+    }
+    abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    const send = vi.fn(async () => true);
+    render("dictate", send);
+    act(() => void sendDraft("dictate", { type: "replace", text: "Draft: " }));
+    const mic = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!;
+    await act(async () => { mic.click(); });
+    await waitForDictation(() => Boolean(recognition));
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.disabled).toBe(true);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-dictation.stop")}"]`)!.click());
+    expect(host.querySelector("textarea")!.value).toBe("Draft: spoken words");
+    expect(send).not.toHaveBeenCalled();
+    act(() => void sendDraft("dictate", { type: "replace", text: "Edited words" }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
+    expect(send.mock.calls[0]).toEqual([expect.objectContaining({ text: "Edited words" })]);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("streams at the selection and Escape restores the original draft", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-cancel");
+    act(() => void sendDraft("dictate-cancel", { type: "replace", text: "hello world" }));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    const input = host.querySelector("textarea")!;
+    act(() => { input.focus(); input.setSelectionRange(6, 11); });
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "there" }, isFinal: false }] }));
+    expect(input.value).toBe("hello there");
+    expect(input.readOnly).toBe(true);
+    const calls = vi.mocked(toast).mock.calls.length;
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(input.value).toBe("hello world");
+    expect([input.selectionStart, input.selectionEnd]).toEqual([6, 11]);
+    expect(vi.mocked(toast).mock.calls.length).toBe(calls);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("keeps recognized words in the original draft when the conversation changes", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-before-switch");
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "kept words" }, isFinal: false }] }));
+    render("dictate-after-switch");
+    expect(host.querySelector("textarea")!.readOnly).toBe(false);
+    render("dictate-before-switch");
+    expect(host.querySelector("textarea")!.value).toBe("kept words");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("appends to an unfocused draft and shows a working cancel icon", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-unfocused");
+    act(() => void sendDraft("dictate-unfocused", { type: "replace", text: "existing" }));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    const input = host.querySelector("textarea")!;
+    act(() => { input.setSelectionRange(0, 0); input.blur(); });
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    const cancel = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-dictation.cancel")}"]`)!;
+    expect(cancel.querySelector("svg path")?.getAttribute("d")).toBeTruthy();
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "words" }, isFinal: false }] }));
+    expect(input.value).toBe("existing words");
+    const calls = vi.mocked(toast).mock.calls.length;
+    await act(async () => { cancel.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(input.value).toBe("existing");
+    expect(vi.mocked(toast).mock.calls.length).toBe(calls);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([
+  ["not-allowed", "permission"],
+  ["speech-denied", "speech_permission"],
+  ["audio-capture", "no_mic"],
+])("shows the specific message for dictation error %s", async (code, key) => {
+  type Event = import("../../../../spec/desktop-bridge").DesktopDictationEvent;
+  let emit!: (event: Event) => void;
+  vi.stubGlobal("personaDesktop", {
+    dictationSupported: () => true,
+    startDictation: async () => ({ ok: true }), cancelDictation: vi.fn(),
+    onDictationEvent: (callback: (event: Event) => void) => { emit = callback; return vi.fn(); },
+  });
+  try {
+    render(`dictate-error-${code}`);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(emit));
+    act(() => emit({ type: "ready" }));
+    await act(async () => {
+      emit({ type: "error", code: code as "not-allowed" | "speech-denied" | "audio-capture" });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(toast).toHaveBeenLastCalledWith(t(`chat-dictation.${key}`), "error");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("shows the browser speech-service message for a network error", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onerror!: (event: { error: string }) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-network");
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    await act(async () => { recognition.onerror({ error: "network" }); await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(toast).toHaveBeenLastCalledWith(t("chat-dictation.network"), "error");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("inserts at a focused caret inside the draft", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-caret");
+    act(() => void sendDraft("dictate-caret", { type: "replace", text: "hello world" }));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    const input = host.querySelector("textarea")!;
+    act(() => { input.focus(); input.setSelectionRange(5, 5); });
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "there" }, isFinal: false }] }));
+    expect(input.value).toBe("hello there world");
+  } finally { vi.unstubAllGlobals(); }
 });

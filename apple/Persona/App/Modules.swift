@@ -115,6 +115,9 @@ enum Modules {
         #if PERSONA_MODULE_VOICE
         list.append(VoiceModule())
         #endif
+        #if PERSONA_MODULE_WEEKLY_REVIEW
+        list.append(WeeklyReviewModule())
+        #endif
         return list
     }
 

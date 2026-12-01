@@ -129,7 +129,7 @@ import Testing
         let m = model(hub)
         await m.load()
 
-        await m.setMode(.everyoneInAllowedChats)
+        await m.setAccessMode(.everyoneInAllowedChats)
         await m.setPerChatHourly(40)
         await m.setTool("docs_read", on: true)
         await m.setTool("wiki_search", on: false)
@@ -180,7 +180,7 @@ import Testing
         hub.on("PUT", Self.path) { _ in throw APIError(status: 409, message: "changed", fields: ["code": "group_access_conflict"]) }
         let m = model(hub)
         await m.load()
-        await m.setMode(.ownerOnly)
+        await m.setAccessMode(.ownerOnly)
         #expect(m.access?.revision == 9 && m.access?.policy.mode == .allowlist, "the page shows what the hub has, not the change")
         #expect(reads == 2)
         #expect(m.error?.isEmpty == false)

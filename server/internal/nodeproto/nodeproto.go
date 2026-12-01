@@ -15,6 +15,12 @@ const (
 	CodeRestarting  = "node_restarting"
 )
 
+// MethodConfigure hands startup settings or a partial update to the node.
+const MethodConfigure = "node.configure"
+
+// MethodUpdateTriggerBundle asks a bundle-managed macOS node to trigger its enclosing Persona Link.app updater.
+const MethodUpdateTriggerBundle = "node.update.trigger_bundle"
+
 // RPCReadLimit is the inbound message budget on both ends of an established node RPC connection.
 // Whole snapshots can exceed 64 MiB even on a link that splits them into small frames.
 const RPCReadLimit = 128 << 20
@@ -105,6 +111,9 @@ const (
 	// NodeUpdate: the node.update.* methods (docs/operations/node-update.md). Whether an update can run right now is still
 	// node.info's node_update / node_update_reason.
 	NodeUpdate = "node_update"
+	// MacBundleUpdate indicates the macOS resident node runs inside Persona Link.app and updates via the
+	// atomic .app bundle updater (Sparkle 2 + node.sock bundle_update.* handover) rather than raw Mach-O RPC push.
+	MacBundleUpdate = "mac_bundle_update_v1"
 	// Engines: engine.use and node.info's engine / engines (docs/integrations/engines.md).
 	Engines = "engines"
 	// MachineUID: node.info's machine_uid (docs/server/mesh.md).
@@ -216,6 +225,8 @@ const (
 	// HerdrSessionsBlocked: node.configure's herdr_sessions_blocked and herdr.sessions.list (#14898): named herdr
 	// sessions kept out of Persona on this computer.
 	HerdrSessionsBlocked = "herdr_sessions_blocked"
+	// PersonaStartedSessionsOnly supports filtering current sessions and history by their launch origin.
+	PersonaStartedSessionsOnly = "persona_started_sessions_only"
 	// NodeLanes: the node answers rpc.lanes and frames its connection when the manager asks, its messages on the lanes of
 	// ControlLane and BulkLane (docs/protocol/protocol.md "Lanes"). Without it the manager never asks, and the connection
 	// stays JSON lines.
@@ -354,7 +365,7 @@ type TaskWorkspaceCapabilities struct {
 const MarkdownCloseout = "closeout.markdown.v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionEchoStatus, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, OrcaBots, NodeInstance, BrowserSiteAllowlist}
+var Announced = []string{MarkdownCloseout, TaskWorkspace, ScratchWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, CreationReceipt, PersonaContracts, ManagerUpdateInventory, MCPWait, Sessions, SessionEchoStatus, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, ResumeOutsideHealth, DenyDirs, StartOpID, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel}
 
 // NodeInstance: node.info's instance, the node process answering now ({id, pid, started_at}; a new id each time the
 // process starts, an in-place exec included). Older nodes leave both the capability and the field out.
@@ -393,5 +404,6 @@ const ToolVisibility = "tool_visibility"
 
 // NodeInfoQuery is sent by the manager during connection setup.
 type NodeInfoQuery struct {
-	ManagerFeatures []string `json:"manager_features,omitempty"`
+	ManagerFeatures  []string `json:"manager_features,omitempty"`
+	RouteEpochPrefix string   `json:"route_epoch_prefix,omitempty"`
 }

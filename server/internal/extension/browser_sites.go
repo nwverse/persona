@@ -8,16 +8,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// BrowserPermission is permissions.browser: the sites browser.run may open. The zero value is no declaration; a nil
-// Browser with a browser.run grant is the legacy all-site behavior kept for one compatibility release.
-type BrowserPermission struct {
-	Sites []string `json:"sites"`
-}
+// BrowserPermission is permissions.browser: the sites browser.run may open, the manifest's contract type. The zero
+// value is no declaration; a nil Browser with a browser.run grant is the legacy all-site behavior kept for one
+// compatibility release.
+type BrowserPermission = wire.BrowserPermission
 
-// validate holds a browser declaration to exact HTTPS origins and to the browser.run scope that uses it.
-func (p *BrowserPermission) validate(hub []string) error {
+// validateBrowser holds a browser declaration to exact HTTPS origins and to the browser.run scope that uses it.
+func validateBrowser(p *BrowserPermission, hub []string) error {
 	if p == nil {
 		return nil
 	}
@@ -46,8 +47,8 @@ func (p *BrowserPermission) validate(hub []string) error {
 	return errors.Join(errs...)
 }
 
-// normalized is p with its origins canonical, sorted and unique.
-func (p *BrowserPermission) normalized() *BrowserPermission {
+// normalizedBrowser is p with its origins canonical, sorted and unique.
+func normalizedBrowser(p *BrowserPermission) *BrowserPermission {
 	if p == nil {
 		return nil
 	}
@@ -159,8 +160,8 @@ func (p Permissions) browserCovers(q Permissions) bool {
 		if p.Browser == nil {
 			return true // a legacy all-site grant covers a narrowed declaration
 		}
-		for _, site := range q.Browser.normalized().Sites {
-			if !slices.Contains(p.Browser.normalized().Sites, site) {
+		for _, site := range normalizedBrowser(q.Browser).Sites {
+			if !slices.Contains(normalizedBrowser(p.Browser).Sites, site) {
 				return false
 			}
 		}

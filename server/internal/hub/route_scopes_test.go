@@ -94,6 +94,14 @@ func patternOf(e ast.Expr) (string, bool) {
 // Every route and the scope an extension's token needs for it (extwire.RouteScopes, the manager's to check).
 func TestRouteScopes(t *testing.T) {
 	patterns := routePatterns(t)
+	t.Run("dictation_requires_full_credentials", func(t *testing.T) {
+		if !slices.Contains(patterns, assistantwire.DictationSocket) {
+			t.Fatal("missing dictation socket")
+		}
+		if scope := extwire.RouteScopes[assistantwire.DictationSocket]; scope != "" {
+			t.Fatalf("dictation socket must require full credentials, got scope %q", scope)
+		}
+	})
 	t.Run("input_resolution_requires_full_credentials", func(t *testing.T) {
 		const pattern = "POST /api/v1/assistant/conversations/{id}/inputs/resolve"
 		if !slices.Contains(patterns, pattern) {
@@ -207,5 +215,15 @@ func TestTodoHandoffRequiresFullCredentials(t *testing.T) {
 		if scope := extwire.RouteScopes[pattern]; scope != "" {
 			t.Errorf("todo handoff route %s grants extension scope %s", pattern, scope)
 		}
+	}
+}
+
+func TestModelRefreshRequiresFullCredentials(t *testing.T) {
+	const pattern = "POST /api/v1/execution/channels/{name}/refresh-models"
+	if !slices.Contains(routePatterns(t), pattern) {
+		t.Fatalf("missing refresh relay: %s", pattern)
+	}
+	if scope := extwire.RouteScopes[pattern]; scope != "" {
+		t.Fatalf("refresh must not grant extension tokens: %s", scope)
 	}
 }

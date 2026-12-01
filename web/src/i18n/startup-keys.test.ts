@@ -21,6 +21,12 @@ import agentQuotaMessages from "./locales/en/lib-agent-quota.json";
 import newAgentMessages from "./locales/en/lib-new-agent.json";
 import shortcutMessages from "./locales/en/lib-shortcuts.json";
 import nodeActionMessages from "./locales/en/lib-node-actions.json";
+import dictationMessages from "./locales/en/chat-dictation.json";
+import launcherHealthMessages from "./locales/en/lib-launcher-health.json";
+import rewindEditMessages from "./locales/en/chat-rewind-edit.json";
+import toneLabelsEn from "./locales/en/ui-look.json";
+import toneLabelsJa from "./locales/ja/ui-look.json";
+import toneLabelsZh from "./locales/zh-Hans/ui-look.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -37,6 +43,16 @@ describe("startupMatcher", () => {
 
   it("takes nothing from an empty list", () => {
     expect(startupMatcher([])("common.ok")).toBe(false);
+  });
+
+  it("ships all Tone labels with Appearance in every locale", () => {
+    const configured = startupMatcher(startup);
+    for (const key of ["tone", "tone_hint", "tone_light", "tone_dark", "tone_light_label", "tone_dark_label", "tone_in_use", "tone_option", "tone_default", "tone_graphite", "tone_dimmed", "tone_warm", "tone_midnight"] as const) {
+      expect(configured(`ui-look.${key}`), key).toBe(false);
+      for (const messages of [toneLabelsEn, toneLabelsJa, toneLabelsZh]) {
+        expect(messages[key], key).toMatch(/\S/);
+      }
+    }
   });
 
   it("loads model ID hints and validation messages with the model editors", () => {
@@ -60,14 +76,19 @@ describe("startupMatcher", () => {
     const configured = startupMatcher(startup);
     for (const key of [
       "chat-messageactions.translate", "chat-messageactions.translating", "chat-messageactions.show_original",
-      "chat-messageactions.copy", "rewind.editing", "rewind.unsupported",
+      "chat-messageactions.copy", "chat-messageactions.edit_in_place", "rewind.edit_last",
     ]) expect(configured(key), key).toBe(true);
     for (const key of [
       "chat-messageactions.translation_failed", "chat-messageactions.done", "chat-messageactions.save_as_prompt",
       "chat-messageactions.fork", "chat-messageactions.fork_chat",
       "chat-messageactions.select_text", "chat-messageactions.pick",
       "rewind.menu", "rewind.conversation", "rewind.code_and_conversation", "rewind.confirm_code",
+      "rewind.unsupported", "rewind.done_conversation", "rewind.hub_unsupported", "rewind.needs_full_device",
+      "rewind.no_text", "rewind.input_kept",
     ]) expect(configured(key), key).toBe(false);
+    for (const key of Object.keys(rewindEditMessages)) {
+      expect(configured(`chat-rewind-edit.${key}`), key).toBe(false);
+    }
   });
 
   it("keeps main-chat header feedback eager without loading the new-main dialog's words", () => {
@@ -135,6 +156,8 @@ describe("startupMatcher", () => {
       "lib-agent-quota": agentQuotaMessages,
       "lib-shortcuts": shortcutMessages,
       "lib-node-actions": nodeActionMessages,
+      "chat-dictation": dictationMessages,
+      "lib-launcher-health": launcherHealthMessages,
     };
     for (const [namespace, messages] of Object.entries(deferredCatalogs)) {
       for (const name of Object.keys(messages)) {
@@ -142,8 +165,63 @@ describe("startupMatcher", () => {
         expect(configured(key), key).toBe(false);
       }
     }
+    expect(configured("chat-composer.dictate")).toBe(true);
+    for (const key of [
+      "assistant-tasks.tray_finished",
+      "assistant-tasks.tray_needs_you",
+      "assistant-tasks.tray_review",
+      "assistant-tasks.tray_running",
+      "assistant-tasks.tray_verify",
+    ]) {
+      expect(configured(key), key).toBe(true);
+    }
     expect(typeof newAgentMessages.start_refused).toBe("string");
     expect(configured("lib-new-agent.start_refused")).toBe(false);
     expect(configured("terminal-full.cmd_terminal_mode")).toBe(false);
+    for (const key of [
+      "chat-interactions.reason_deny_submit",
+      "chat-interactions.reason_blocks_allow",
+      "chat-interactions.clear_deny_note",
+      "chat-interactions.outbound_sender_label",
+      "chat-interactions.outbound_sender_choose",
+      "chat-interactions.outbound_sender_unavailable",
+      "inbox-larkcomposer.attachments_native_only",
+      "chat-interactions.outbound_sender_pick_required",
+      "chat-interactions.outbound_sender_pick_available",
+      "chat-interactions.outbound_sender_none_available",
+      "chat-interactions.outbound_sender_pick_send",
+      "chat-interactions.outbound_sender_pick_available_send",
+      "chat-interactions.outbound_sender_none_available_send",
+      "chat-interactions.outbound_scope_owner_dm",
+      "chat-interactions.outbound_scope_bot_dm",
+      "agents-agentsview.cannot_send",
+      "assistant-tasks.summary_collapse",
+      "assistant-tasks.tray_empty_parked",
+      "assistant-tasks.tray_empty_pending",
+      "assistant-tasks.tray_empty_progress",
+      "assistant-tasks.tray_empty_review",
+      "assistant-tasks.tray_empty_verify",
+      "assistant-tasks.tray_expand",
+      "assistant-tasks.tray_restore",
+      "assistant-tasks.tray_shelved_hint",
+      "assistant-tasks.tray_shelved_one",
+      "assistant-tasks.tray_shelved_other",
+      "assistant-tasks.tray_view_details",
+      "assistant-tasks.tray_view_mode",
+      "assistant-tasks.tray_view_overview",
+      "chat-comments.edit",
+      "chat-comments.list_label",
+      "chat-comments.remove",
+      "lib-lark-pins.hub_upgrade",
+      "lib-todos.context_title",
+      "lib-todos.same_chat",
+      "lib-todos.spawned",
+      "lib-todos.with_project",
+      "settings.avatar",
+      "todos.ask_held",
+      "worktree.menu_new",
+    ]) {
+      expect(configured(key), key).toBe(false);
+    }
   });
 });

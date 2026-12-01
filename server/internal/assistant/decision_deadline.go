@@ -179,7 +179,8 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 		b.mu.Unlock()
 		return
 	}
-	if a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
+	_, findingDrop := findingDropID(a.Reason)
+	if !findingDrop && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked, true)
 		switch {
@@ -228,7 +229,7 @@ func (s *Service) deadlineAnswered(ctx context.Context, id string, asked time.Ti
 // push again (it says it is overdue), and its card again when it had one.
 func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time) {
 	_, _ = s.pushDecisionAbout(ctx, id, asked)
-	a, err := s.askRound(id, asked.Format(timeKeyLayout))
+	a, err := s.askRound(ctx, id, asked.Format(timeKeyLayout))
 	if err != nil || a == nil || a.MessageID == "" || a.DueAt.IsZero() || a.AgentReply != nil {
 		return
 	}
@@ -408,12 +409,16 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 	a := b.list[i]
 	b.mu.Unlock()
 	s.snapshotStale()
+	if a.Reversible {
+		// a default being sent takes its ask off the list (#18758); a reminder leaves the listed ask as it was
+		s.askChanged(ctx)
+	}
 	t, _ := s.todoNow(id)
 	l, loc := s.lang(ctx), s.location(ctx)
 	if !a.Reversible {
 		s.logf("ask_user to-do %s: deadline passed on a question that cannot be undone: reminded, not taken", id)
 		// The owner's own decision, past its deadline: P0 even in the hub's low-distraction mode.
-		s.push(withCard(ctx, cardDecisionDeadline), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
+		s.push(withCard(ctx, askDeadlineCardSource(a)), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
 			Title: i18n.T(l, "assistant-ask_todo.overdue_title"),
 			Body:  clip(oneLine(t.Title), 120) + "\n" + deadlineText(l, loc, a.Deadline, false, now),
 			Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
@@ -457,7 +462,7 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 			// Not taken after all, and not tried again: the owner decides instead.
 			s.logf("ask_user to-do %s: the default goes nowhere: %v; the owner is reminded", id, err)
 			s.askDefaultFailed(ctx, id)
-			s.push(withCard(ctx, cardDecisionDeadline), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
+			s.push(withCard(ctx, askDeadlineCardSource(a)), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
 				Title: i18n.T(l, "assistant-ask_todo.overdue_title"), Body: clip(oneLine(t.Title), 120),
 				Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 			return
@@ -465,6 +470,13 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		record(ctx)
 	}()
 	return choices
+}
+
+func askDeadlineCardSource(a askTodo) string {
+	if cardCategoryOf(a.CardSource) != cardCatNone {
+		return a.CardSource
+	}
+	return cardDecisionDeadline
 }
 
 // askDefaultFailed: question to-do id's default could not be sent: it is no default any more (its deadline stays
@@ -477,6 +489,8 @@ func (s *Service) askDefaultFailed(ctx context.Context, id string) {
 	}
 	b.mu.Unlock()
 	s.settleAskClaim(ctx, id, false)
+	// back on the list as the owner's, never taken by default now: an open list reads it again (#18758)
+	s.askChanged(ctx)
 }
 
 // askExpiredResult is ask_user's answer once its card expired unanswered and became question to-do t. Past a reversible

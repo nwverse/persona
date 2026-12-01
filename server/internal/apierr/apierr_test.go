@@ -56,10 +56,11 @@ func TestCallNotFoundIs404(t *testing.T) {
 func TestCallNotFoundReason(t *testing.T) {
 	const words = "transcript for session 11111111-2222-3333-4444-555555555555 not found"
 	for reason, key := range map[string]string{
-		proto.NotFoundNoTranscript:   "apierr-apierr.session_no_transcript",
-		proto.NotFoundUnknownSession: "apierr-apierr.session_unknown",
-		"":                           "http-status.not_found",
-		"gone_elsewhere":             "http-status.not_found",
+		proto.NotFoundNoTranscript:      "apierr-apierr.session_no_transcript",
+		proto.NotFoundUnknownSession:    "apierr-apierr.session_unknown",
+		proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
+		"":                              "http-status.not_found",
+		"gone_elsewhere":                "http-status.not_found",
 	} {
 		var data json.RawMessage
 		if reason != "" {
@@ -201,6 +202,15 @@ func TestCallTerminalNotReadyIsRetryable(t *testing.T) {
 		Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
 	if rec.Code != http.StatusServiceUnavailable || body["code"] != "terminal_not_ready" || body["retryable"] != true || body["delivered"] != "none" {
 		t.Errorf("%d %v", rec.Code, body)
+	}
+}
+
+func TestBodySessionLaneRefusals(t *testing.T) {
+	for _, code := range []string{proto.CodeDuplicateOp, proto.CodeStaleInteraction} {
+		body := Body(http.StatusConflict, code, errors.New("refused"))
+		if body["code"] != code || body["retryable"] != false || body["delivered"] != "none" {
+			t.Errorf("%s: got %v, want retryable=false delivered=none", code, body)
+		}
 	}
 }
 
@@ -680,6 +690,41 @@ func TestCallWordsCodexNotLoggedIn(t *testing.T) {
 			}
 			if _, has := body["action"]; has {
 				t.Errorf("%q %q: action %v", lang, tc.machine, body["action"])
+			}
+		}
+	}
+}
+
+func TestCodexInvalidConfigModelIsWorded(t *testing.T) {
+	const rawDetail = `Codex config.toml sets invalid model "GPT-6.2 Sol"`
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+		dataWithSug := map[string]any{"model": "GPT-6.2 Sol", "suggestion": "gpt-6.2-sol"}
+		rawJSON, _ := json.Marshal(dataWithSug)
+		refusal := &rpc.Error{Code: proto.CodeCodexInvalidConfigModel, Message: rawDetail, Data: rawJSON}
+		rec := httptest.NewRecorder()
+		body := call(t, langWriter{rec, lang}, rec, refusal)
+		want := Sentence(lang, proto.CodeCodexInvalidConfigModel, dataWithSug)
+		if rec.Code != http.StatusConflict || body["code"] != proto.CodeCodexInvalidConfigModel || body["error"] != want ||
+			!strings.Contains(want, "gpt-6.2-sol") || body["detail"] != rawDetail ||
+			body["delivered"] != "none" || body["retryable"] != false {
+			t.Fatalf("%q with suggestion: status=%d body=%v", lang, rec.Code, body)
+		}
+		if _, has := body["action"]; has {
+			t.Fatalf("%q: unexpected action %v", lang, body["action"])
+		}
+
+		noSug := Sentence(lang, proto.CodeCodexInvalidConfigModel, map[string]any{"model": "Bad Model"})
+		if !strings.Contains(noSug, "Bad Model") || strings.Contains(noSug, "{") {
+			t.Fatalf("%q without suggestion: %q", lang, noSug)
+		}
+		fallback := Sentence(lang, proto.CodeCodexInvalidConfigModel, nil)
+		if fallback == "" || strings.Contains(fallback, "{") {
+			t.Fatalf("%q without data: %q", lang, fallback)
+		}
+		if lang != "" {
+			localized := LocalizedBody(http.StatusConflict, proto.CodeCodexInvalidConfigModel, errors.New(rawDetail), lang)
+			if localized["error"] != fallback {
+				t.Fatalf("%q LocalizedBody: got %v, want %q", lang, localized, fallback)
 			}
 		}
 	}

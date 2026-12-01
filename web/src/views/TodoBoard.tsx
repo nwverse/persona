@@ -1,13 +1,19 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { formatDate, t } from "../i18n";
 import { foldedState } from "../lib/child-sessions";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { waitName } from "../lib/state-labels";
 import { progressLine } from "../lib/supervision";
 import type { EffectiveDirection } from "../lib/todo-effective-direction";
-import { waitsOnOwner, type OwnerNeed, type Triage } from "../lib/todo-triage";
-import { mostUrgentAgent, openAsk, responsibleOf, taskNow, type SessionLookup, type Todo, type TodoBoardProjection, type TodoChildSummary } from "../lib/todos";
+import { isRawTodoId } from "../lib/todo-shared-blockers";
+import { waitsOnOwner, type OwnerNeed, type Triage, type TriageSection } from "../lib/todo-triage";
+import type { TodoBoardProjection, TodoChildSummary } from "../lib/todo-board-wire";
+import { todoLook, waitOf } from "../lib/todo-wait-reason";
+import { mostUrgentAgent, openAsk, responsibleOf, taskNow, todoStatus, TODO_TONE_CLASS, type SessionLookup, type Todo } from "../lib/todos";
+import { boardRowStatus } from "../features/todos/board-row-status";
 import { pref, setPref, useTodoPreference } from "../features/todos/preferences";
+import { boardProjectLabel, boardProjectMembers } from "../features/todos/project-groups";
+import { formatRowRepoGate, formatRowRepoGateTitle, repoGatePRLook, repoGateTone, shouldShowRowRepoGate, type RepoGateTone } from "../features/todos/repo-gate";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { fieldClass, Tag } from "./assistant/parts";
@@ -28,6 +34,8 @@ type BoardRow = {
   direction?: EffectiveDirection;
   parentGoal?: ParentGoalRef;
   childSummary?: TodoChildSummary;
+  statusCue?: { label: string; toneClass: string };
+  repoGateBadge?: { text: string; title: string; state: string; tone: RepoGateTone };
 };
 type BoardGroup = { key: string; name: string; rows: BoardRow[]; open: number; waiting: number; stale: number };
 
@@ -145,9 +153,11 @@ export function TodoBoard({
   lookup,
   triages,
   serverBoard,
+  sectionOf,
   projectedNeeds,
   projectName,
   tick,
+  selectedId,
   onOpen,
   todosV2,
   allTodos,
@@ -157,9 +167,11 @@ export function TodoBoard({
   lookup: SessionLookup;
   triages?: ReadonlyMap<string, Triage>;
   serverBoard?: TodoBoardProjection | null;
+  sectionOf?: ReadonlyMap<string, TriageSection>;
   projectedNeeds?: ReadonlyMap<string, OwnerNeed>;
   projectName: (slug: string) => string;
   tick: number;
+  selectedId?: string;
   onOpen: (id: string) => void;
   todosV2?: boolean;
   allTodos?: readonly Todo[];
@@ -176,6 +188,8 @@ export function TodoBoard({
     const now = Date.now();
     const byId = new Map<string, Todo>();
     const directChildren = new Map<string, Todo[]>();
+    const foldedOnlyIds = new Set<string>();
+    const boardChildSummaries = new Map<string, TodoChildSummary>();
     if (isV2) {
       const pool = allTodos ?? todos;
       for (const td of pool) {
@@ -184,34 +198,86 @@ export function TodoBoard({
       for (const td of todos) {
         if (!byId.has(td.id)) byId.set(td.id, td);
       }
-      for (const td of serverBoard ? [] : byId.values()) {
-        const parentId = td.part_of?.trim();
-        if (!parentId || parentId === td.id) continue;
-        const list = directChildren.get(parentId);
-        if (list) list.push(td);
-        else directChildren.set(parentId, [td]);
+      if (serverBoard) {
+        const topLevelIds = new Set<string>();
+        for (const group of serverBoard.status_groups) {
+          for (const entry of group.entries) {
+            topLevelIds.add(entry.todo_id);
+            if (entry.child_summary && entry.child_summary.total > 0) {
+              boardChildSummaries.set(entry.todo_id, entry.child_summary);
+            }
+          }
+        }
+        for (const group of serverBoard.status_groups) {
+          for (const entry of group.entries) {
+            for (const cid of entry.folded_child_ids ?? []) {
+              if (!topLevelIds.has(cid)) foldedOnlyIds.add(cid);
+            }
+          }
+        }
+      } else {
+        for (const td of byId.values()) {
+          const parentId = td.part_of?.trim();
+          if (!parentId || parentId === td.id) continue;
+          const list = directChildren.get(parentId);
+          if (list) list.push(td);
+          else directChildren.set(parentId, [td]);
+        }
       }
     }
 
-    const rows: BoardRow[] = todos.map((todo) => {
+    const visibleTodos = isV2 && foldedOnlyIds.size > 0
+      ? todos.filter((td) => !foldedOnlyIds.has(td.id) || td.id === selectedId)
+      : todos;
+
+    const rows: BoardRow[] = visibleTodos.map((todo) => {
       const progress = latestProgress(todo, lookup);
       const baseline = Date.parse(progress?.at ?? todo.created_at);
       const triage = triages?.get(todo.id);
       let direction: EffectiveDirection | undefined;
       let parentGoal: ParentGoalRef | undefined;
       let childSummary: TodoChildSummary | undefined;
+      let statusCue: { label: string; toneClass: string } | undefined;
+      let repoGateBadge: { text: string; title: string; state: string; tone: RepoGateTone } | undefined;
       if (isV2) {
         direction = effectiveDirectionOf?.(todo);
         const parentId = todo.part_of?.trim();
         if (parentId && parentId !== todo.id) {
           const parent = byId.get(parentId);
+          const rawTitle = parent?.title?.trim() || todo.parent_title?.trim() || parentId;
+          const safeTitle = isRawTodoId(rawTitle) ? t("todos.v2_parent_goal_fallback") : rawTitle;
           parentGoal = {
             id: parentId,
-            title: parent?.title ?? parentId,
+            title: safeTitle,
             loaded: Boolean(parent),
           };
         }
-        childSummary = triages ? resolveChildSummary(todo, directChildren.get(todo.id), triages, lookup) : todo.child_summary;
+        childSummary =
+          boardChildSummaries.get(todo.id) ??
+          (triages ? resolveChildSummary(todo, directChildren.get(todo.id), triages, lookup) : todo.child_summary);
+        const row = todo.primary_wait ? { ...todo, wait: todo.primary_wait } : todo;
+        const projectedStatus = serverBoard ? boardRowStatus(row, sectionOf?.get(row.id)) : undefined;
+        const status = projectedStatus ?? todoStatus(row, lookup);
+        const look = todoLook(row, status, waitOf(row, status, lookup, triage), projectedStatus, now, repoGatePRLook);
+        if (look.label) {
+          statusCue = { label: look.label, toneClass: TODO_TONE_CLASS[look.tone] };
+        }
+        if (
+          shouldShowRowRepoGate(todo.repo_gate, {
+            done: Boolean(todo.done_at),
+            hasOpenAsk: Boolean(openAsk(todo)),
+            askOutcome: openAsk(todo)?.outcome,
+            hasActiveDeliveryPR: Boolean(todo.pr_status?.url || todo.pr_url || todo.repo_gate?.blocking_pr?.trim()),
+            hasExecutionFailure: Boolean(todo.start_error),
+          })
+        ) {
+          repoGateBadge = {
+            text: formatRowRepoGate(todo.repo_gate),
+            title: formatRowRepoGateTitle(todo.repo_gate),
+            state: todo.repo_gate.state,
+            tone: repoGateTone(todo.repo_gate.state),
+          };
+        }
       }
       return {
         todo,
@@ -222,6 +288,8 @@ export function TodoBoard({
         ...(direction ? { direction } : {}),
         ...(parentGoal ? { parentGoal } : {}),
         ...(childSummary ? { childSummary } : {}),
+        ...(statusCue ? { statusCue } : {}),
+        ...(repoGateBadge ? { repoGateBadge } : {}),
       };
     });
 
@@ -241,6 +309,12 @@ export function TodoBoard({
         const name = id ? label || members[0].direction?.label || id : t("todos.direction_uncategorized");
         return [group(id, name, members, counts.needs_you)];
       });
+    } else if (serverBoard?.project_groups) {
+      const rowsById = new Map(rows.map((row) => [row.todo.id, row]));
+      return boardProjectMembers(serverBoard.project_groups, rowsById).map(({ group: project, members }) => ({
+        ...group(project.key, boardProjectLabel(project, t("todos.board_no_project")), members, project.counts.needs_you),
+        open: project.counts.open,
+      }));
     } else {
       const buckets = new Map<string, BoardRow[]>();
       for (const row of rows) {
@@ -262,7 +336,30 @@ export function TodoBoard({
       groups[0].waiting = serverBoard.counts.needs_you;
     }
     return groups;
-  }, [todos, allTodos, lookup, triages, serverBoard, projectedNeeds, projectName, effectiveDirectionOf, isV2, activeGrouping, hours, tick]);
+  }, [todos, allTodos, lookup, triages, serverBoard, sectionOf, projectedNeeds, projectName, effectiveDirectionOf, isV2, activeGrouping, hours, tick, selectedId]);
+
+  const groupingOptions = [
+    { value: "project" as const, label: t("todos.grouping_v2_folder") },
+    { value: "direction" as const, label: t("todos.grouping_v2_direction") },
+  ];
+  const handleGroupingKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIdx = (idx + 1) % groupingOptions.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextIdx = (idx - 1 + groupingOptions.length) % groupingOptions.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = groupingOptions.length - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    setBoardGrouping(groupingOptions[nextIdx].value);
+    const radios = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    radios?.[nextIdx]?.focus();
+  };
+  const gateToneClass: Record<RepoGateTone, string> = {
+    green: "text-green font-medium",
+    red: "text-red font-medium",
+    orange: "text-orange font-medium",
+    muted: "text-ink-3",
+  };
 
   const changeHours = (raw: string) => {
     setDraft(raw);
@@ -297,7 +394,9 @@ export function TodoBoard({
   return (
     <div data-testid="todos-board" data-open-count={serverBoard?.counts.open_total} data-needs-you-count={serverBoard?.counts.needs_you} className="flex flex-col gap-3 p-1">
       <div className="flex flex-wrap items-end justify-between gap-2 px-1">
-        <p className="max-w-prose text-meta text-ink-3">{t("todos.board_stale_explanation")}</p>
+        <p className="max-w-prose text-meta text-ink-3">
+          {activeGrouping === "direction" ? t("todos.v2_board_direction_explanation") : t("todos.board_stale_explanation")}
+        </p>
         {isV2 ? (
           <div className="flex flex-wrap items-center gap-2">
             <div
@@ -306,22 +405,19 @@ export function TodoBoard({
               data-testid="todo-board-grouping"
               className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-control bg-inset p-0.5 shadow-hairline"
             >
-              {(
-                [
-                  { value: "project" as const, label: t("todos.grouping_v2_folder") },
-                  { value: "direction" as const, label: t("todos.grouping_v2_direction") },
-                ]
-              ).map((opt) => {
+              {groupingOptions.map((opt, idx) => {
                 const active = activeGrouping === opt.value;
                 return (
                   <button
                     key={opt.value}
                     type="button"
                     role="radio"
+                    tabIndex={active ? 0 : -1}
                     aria-checked={active}
                     data-selected={active}
                     data-board-grouping={opt.value}
                     onClick={() => setBoardGrouping(opt.value)}
+                    onKeyDown={(e) => handleGroupingKeyDown(e, idx)}
                     className={cx(
                       "touch-hit h-7 rounded-chip px-2.5 text-submeta whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-accent",
                       active ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink-2",
@@ -367,11 +463,14 @@ export function TodoBoard({
           <div className="divide-y divide-line">
             {group.rows.map((row) => {
               const hasInteractiveParent = isV2 && Boolean(row.parentGoal?.loaded);
+              const isSelected = Boolean(selectedId && row.todo.id === selectedId);
               return (
                 <div
                   key={row.todo.id}
                   role={hasInteractiveParent ? undefined : "button"}
                   tabIndex={hasInteractiveParent ? undefined : 0}
+                  aria-current={!hasInteractiveParent && isSelected ? "true" : undefined}
+                  data-selected={isSelected || undefined}
                   data-todo={row.todo.id}
                   onClick={(event) => {
                     if (hasInteractiveParent && (event.target as HTMLElement).closest("button, a")) return;
@@ -387,7 +486,8 @@ export function TodoBoard({
                         }
                   }
                   className={cx(
-                    "relative flex cursor-pointer flex-col gap-1.5 px-3 py-2.5 transition-colors hover:bg-hover",
+                    "relative flex cursor-pointer flex-col gap-1.5 px-3 py-2.5 transition-colors",
+                    isSelected ? "bg-accent-tint/70 ring-1 ring-inset ring-accent/30" : "hover:bg-hover",
                     !hasInteractiveParent && "focus-visible:outline-2 focus-visible:outline-accent",
                   )}
                 >
@@ -396,12 +496,23 @@ export function TodoBoard({
                       type="button"
                       data-testid="board-row-open"
                       aria-label={row.todo.title}
+                      aria-current={isSelected ? "true" : undefined}
                       onClick={() => onOpen(row.todo.id)}
                       className="absolute inset-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
                     />
                   )}
                   <span className="flex flex-wrap items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{row.todo.title}</span>
+                    <span className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink" title={row.todo.title}>{row.todo.title}</span>
+                    {isV2 && row.repoGateBadge && (
+                      <span
+                        data-testid="board-repo-gate"
+                        data-gate-state={row.repoGateBadge.state}
+                        title={row.repoGateBadge.title}
+                        className={cx("shrink-0 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta whitespace-nowrap tabular-nums", gateToneClass[row.repoGateBadge.tone])}
+                      >
+                        {row.repoGateBadge.text}
+                      </span>
+                    )}
                     {isV2 && row.childSummary && (
                       <span
                         data-testid="board-child-summary"
@@ -431,7 +542,12 @@ export function TodoBoard({
                         {row.direction.label}
                       </span>
                     )}
-                    {row.waiting && <Tag tone="accent"><span data-testid="board-owner">{waitName("owner")}</span></Tag>}
+                    {row.waiting && <Tag tone="attention"><span data-testid="board-owner">{waitName("owner")}</span></Tag>}
+                    {isV2 && !row.waiting && row.statusCue && (
+                      <span data-testid="board-status-cue" className={cx("shrink-0 text-submeta whitespace-nowrap", row.statusCue.toneClass)}>
+                        {row.statusCue.label}
+                      </span>
+                    )}
                     {row.stale && <Tag tone="orange"><span data-testid="board-stale">{t("todos.board_stale")}</span></Tag>}
                   </span>
                   {isV2 && row.parentGoal && (
@@ -447,7 +563,7 @@ export function TodoBoard({
                           }}
                           className="touch-hit relative z-10 inline-flex min-w-0 max-w-full items-center gap-1 rounded-chip text-submeta font-medium text-accent-ink whitespace-nowrap hover:underline focus-visible:outline-2 focus-visible:outline-accent"
                         >
-                          <Icon name="target" size={11} stroke={2} className="shrink-0" />
+                          <Icon name="layers" size={11} stroke={2} className="shrink-0" />
                           <span className="truncate">{t("todos.goal_parent_hint", { title: row.parentGoal.title })}</span>
                         </button>
                       ) : (
@@ -456,7 +572,7 @@ export function TodoBoard({
                           data-parent-id={row.parentGoal.id}
                           className="inline-flex min-w-0 max-w-full items-center gap-1 text-submeta text-ink-3 whitespace-nowrap"
                         >
-                          <Icon name="target" size={11} stroke={2} className="shrink-0" />
+                          <Icon name="layers" size={11} stroke={2} className="shrink-0" />
                           <span className="truncate">{t("todos.goal_parent_hint", { title: row.parentGoal.title })}</span>
                         </span>
                       )}

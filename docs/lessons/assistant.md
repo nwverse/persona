@@ -1,5 +1,15 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- An Outbox-owned wake always waits in the relay queue, so the drain's recheck routes every one of them (#19003). The
+  recheck sends a signal of a ledger with no assignment source to its recorded supervisor, while dispatch sends it to
+  main, so the wake left main's queue for a side conversation. Compare a queued relay with the conversation dispatch
+  chose before moving it, and only for Outbox-owned relays: sending every such queued signal to main broke the
+  supervisor-timeout escalation and legacy side drains (#19050). A restart test can hide the misroute: a restored
+  digest that fires while the manager starts delivers first, and the test's own signal is then dropped as already told.
+
+- A terminal PR can leave the poll set at the same commit that records its new state (#18464). Save its previous state and wait evidence with that commit so a restart can still enqueue the wake. Treat the relay queue as proof of transport admission. A matching recipient transcript acknowledges the delivery.
+- A recovery reservation survives only when its delivery identity is stored before the node call (#18464). Reuse that identity after a crash and check the recipient's receipt before spending an attempt. In both owner and planned handoffs, commit the context snapshot while the predecessor still runs. Inject a PostgreSQL write failure at that boundary and verify that the stop never goes out.
+
 - A channel topic may have two routing keys during a Labs rollback (#17664). Reserve both keys at admission, use the active
   binding under the other key on a lookup miss, and refresh both known bindings after delivery. A `/new` can supply only one
   key. Clear the other bindings for the same conversation so the next message starts fresh.
@@ -174,6 +184,8 @@
   Handed-off Inbox suggestions stay manual even when their scope matches a grant.
   A transport's already-delivered ID proves only a prior send, not delivery of a
   new attempted text; audit that outcome separately and never report a fresh send.
+
+- Never use a held Postgres transaction or pooled connection as a lock across RPCs, human waits, or same-pool queries (#18578). `WithConversationEpoch`, `WithTodoRecoverySweep`, and `WithExternalInboxSweep` each held a transaction (row `FOR SHARE` or `pg_try_advisory_xact_lock`) without passing `tx` to their callback, causing callbacks to re-enter the same `MaxConns=8` pool and deadlock permanently under concurrent load; `Peer.Serve` synchronous DB writes, `AutoDoneTodo`/`ReviewTodo` transaction guards calling `logicalIndex()` / `ListTodoDecisions`, `SetTodoDecisionSupersedes` keeping a pooled `*pgxpool.Conn` across `ListTodoDecisions`, `LockKeyRotation`/`LockManagerMove` borrowing pooled slots, and `InboxItems` invoking callbacks over open `pgx.Rows` shared the same failure class. Replace callback lock wrappers with short-transaction durable leases (`conversation_execution_leases`, `manager_background_leases`) + compile-time I/O gates (`PhysicalCtx`) + node-side monotonic epoch fences (`RetiredAtEpoch`), isolate manager pools (`:fg`/`:bg`/`:ctl`) with bounded acquires and per-pool `idle_in_transaction_session_timeout`/`lock_timeout`, decouple `Peer.Serve` events via a per-machine ordered async queue with a `state.load` flush barrier, enforce R1/R2 in `internal/archguard`, keep `/api/v1/health` pure in-memory 200 (separate from `/api/v1/ready` and `/api/v1/health/deep`), and test every new path under `MaxConns=1` + `WithStrictReentrant()` + `TestPoolFreeAtIOBoundary`.
 
 - Rechecking an Inbox task link must not replay event handling (#5680). Existing processing conversations and saved
   drafts skip the initial task judge; resetting their processing fields to force another pass can duplicate work.
@@ -611,6 +623,12 @@ For an Agent's permission without an open to-do (#16093), use the active relay q
 in the app once its hold ends. Tie the queued message to the card's current route. A queued wake can outlive its card
 or the manager that routed it, so check the route before sending and drop stale wakes even if their target stays offline.
 
+A later reviewer route brought it back (#18719): the main conversation's own Bash approval, asked while the owner was
+chatting with it, went to the background reviewer, which declines tool permissions as the owner's and had no to-do to
+`ask_escalate` to, so the card sat without buttons for a day. A route for a supervising conversation's own card has to
+ask who started the turn (`permissionTurnInput`), and a route with no way up needs a hold that returns the card to
+the app, not a park.
+
 For an internal question that outlives its manager (#17823), restore the task and its worker link before publishing
 the question in the restart fixture. The real store already has that assignment. Capture the relay while its send is
 blocked and again after the queue removal is durable. A pending card gets a fresh wake in both cases. Check the queued
@@ -798,6 +816,11 @@ panic can leave wrong is given back with `defer`; a random walk over the events 
 checks the orders a stress test meets only by chance; and a status that says "at its limit" needs a number in the log
 that can say otherwise: the requests out, the cap, and how long the longest has been out, since none outlives its
 caller's deadline.
+
+## Outbound commitments (#9754)
+
+- An outward promise belongs to the actual source topic, not the task's work topic (#9754). A request forwarded from one group can have a separate Lark work thread, and a GitHub Inbox comment can be associated with that same task. Keep the original source thread identity; never substitute the work thread or use an update there as proof that the other person received a follow-up. An intent without a saved delivery receipt requires source readback, not a resend.
+- Keep local reply deduplication, provider readback, and receipt attachment distinct (#9754). Validate a source and check local duplicates before preparing an intent, require explicit receipts to match the original topic for every source, and retain the first confirmation until task attachment is durable. A retry repairs the original receipt; it cannot invent a send, advance its time, or fulfill a newer promise. Only real reply content enters this bookkeeping: automatic bot status notes, especially a deferred missing-pieces warning, must stay outside it.
 
 ## Channel image downloads reuse the bytes already read (#12654)
 
@@ -1064,6 +1087,15 @@ The node's `gh` lookup covers GitHub PRs. A manual review can proceed when anoth
 supplies no verified artifact. Any already recorded GitHub PR still goes through the delivery
 gate. Reuse the stored canonical URL after a verified import. Apply GitLab's legacy MR
 alias only on its known host so unclaimed review URLs keep their own meaning.
+Check the role on the same PR link in the claim query (#18165). A reference in the
+same repository as another delivery still cannot claim its PR. Recheck the saved
+role after a forge read so a stage mirror cannot act on a PR switched to reference
+while the poll was in flight.
+
+For PR conflicts, retain the forge observation independently of old queue rows (#18464). The compatibility view
+keeps its first-observed order across refresh and rollback. Exclude retired merge-train receipts before selecting the
+latest blocker receipt per to-do so they cannot displace an explicit blocker wake. Test both facts and receipts after
+reloading PostgreSQL.
 
 ## Manual compaction is not a main-only policy (#10064)
 
@@ -1160,6 +1192,10 @@ that a silent finish is refused.
 A promoted turn can end without reply text. When an accepting review is also the result's first delivery,
 commit its visible conversation notice with the review and closure so a failed write leaves the task open.
 
+A conversation can host several investigations or return to everyday questions after an Agent finishes. Match a
+visible reply to the dedicated wake for the same task turn and conversation before withdrawing a pending report
+(#18343). Keep the explicit review notice available for older wakes and multi-task rounds.
+
 ## A wait the Agent names outranks the state the hub guessed (#14899)
 
 A supervised Agent reported `blocked` / `unblock: other` ("someone has to fill in the web form") while two of its old
@@ -1182,6 +1218,18 @@ Keep the deduplication key independent of the Inbox row and the binding that mat
 the same comment, and the row can collect a later comment while the first is waiting for its digest. Commit the
 source receipt with the Inbox write. Reserve only one action owner and pin the delivery before contacting the
 Agent. Record uncertain delivery against that recipient so a restarted worker does not try another one.
+
+## Recovery attempts follow the checkpointed session (#18343)
+
+A to-do can have several live Agents. An automatic resume records its delivery intent against the exact checkpoint
+before contacting the node. A definite refusal leaves the attempt budget intact. Keep the same delivery identity
+when reconciling an uncertain send after a crash. The causal trace only needs a checkpoint reader (#18464). Seed
+that reader in the trace fixture so it can still assert both recovery events without an execution store.
+
+## Concern wake receipts follow the delivered evidence (#18343)
+
+A merge can become known while a children-complete notice waits or sends. Keep the evidence on the
+signal through rendering and relay delivery. A later observation still needs its own wake.
 
 ## Check-time `@file` content is not what an Auth-less gate sends (#8413)
 
@@ -1214,3 +1262,42 @@ that starts an Agent readies its start with the same steps as the others (`agent
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
 
+## A CLI that ends normally may have answered with its own error (#18444)
+
+Reply translation on an Antigravity launcher failed with a generic 502 while the connection test said the launcher
+worked. agy with no quota left ends the run normally and streams its error as the whole answer, one line
+(`⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in …`). `model.run` returned the line, the call was
+counted as answered (`model_usage result=ok`), the JSON reader failed two steps later with "no JSON object in reply",
+and `launchers.check` passed because "an answer came back". Judge an answer where it arrives, not by the process's exit:
+`proto.CLIErrorKind` reads the line (only as the whole text), the manager fails the run and the check with it, and the
+manager repeats the node's check so an un-updated node is covered.
+
+The other half was a model that declined the text (`stop_reason: "refusal"`): also 502 `internal`, which the apps word
+as "try again later" although the same text is declined again. A failure the reader can act on gets its own code and
+sentence (`model_refused`, `model_quota`); the rest stay 502. Neither failure left a reason in any log: the hub relays
+the manager's body as bytes, so its request line has no `detail`, and `model_usage` said only `result=error`. Whoever
+turns an error into a status logs it, and a counted failure carries its reason
+(`server/internal/assistant/translate_failure_test.go`).
+
+That reason first went into `model_usage` as the error's whole text, and an HTTP error's text is the upstream's
+response body. The line is written for every purpose, so Agent naming's failed calls logged the provider's body too,
+which its failure logs promise never to show (#7337), and its two tests went red on every run (#18514). A log line
+shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
+gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
+
+## A status read for a handover is not a routing fact (#18782)
+
+`sideConversationStatus` says a side conversation is "gone" when the machine's session list is complete and does
+not have it. That inference is enough to hand its tasks over to main, and #18661 reused the same status to hold
+supervision digests until the handover (`sideDigestWaits`). Holding on the inference took the queue away from two
+paths that exist for exactly that conversation: the 30-minute escalation of a supervisor missing from the list
+(#14937) read the held target as a reassignment and never fired, and with no main conversation set the digest waited
+for a handover that cannot run. Eight tests on main said so, but the change had only run its own. A digest waits only
+on what is known about the conversation (Inbox origin, archived, deleted, no longer an assistant conversation, an
+unreadable origin book); absence from a list keeps the routing it had. When a predicate gains a second caller, list
+which of its answers are facts and which are inferences, and run the whole package: `go test ./internal/assistant/`
+catches what a focused set cannot.
+
+One of the eight was the fixture gap of "A node's own session rows never carry the assistant mark" above: its side
+conversations had no `Cwd`, so the manager's own device layer read them as listed but not assistant conversations,
+which the hold rightly waits on. Give such sessions `fleetMachine.assistantCwd`.

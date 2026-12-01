@@ -277,6 +277,14 @@ type Item struct {
 	// SupervisionUser is a user's visible action folded into this work item. Ordinary items retain it across pages
 	// and cache restores, matching the iOS model; old items without the field stay unmarked.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// BeforeCompact marks items earlier than the latest active compact_boundary, which cannot be rewound (#18238).
+	BeforeCompact bool `json:"before_compact,omitempty"`
+	// RetiredSegment marks items belonging to a retired logical segment before an engine/machine switch (#18238).
+	RetiredSegment bool `json:"retired_segment,omitempty"`
+	// BranchGroup is overlaid by the Assistant Manager on edited user items to drive the read-only version switcher (#18238).
+	BranchGroup *BranchGroup `json:"branch_group,omitempty"`
+	// BranchRef is attached when session.item falls back to an archived historical branch item (#18238).
+	BranchRef *BranchRef `json:"branch_ref,omitempty"`
 	// Task: a background task notice, or a subagent tool result associated with its launching call.
 	Task         *TaskNote     `json:"task,omitempty"`
 	TurnDuration *TurnDuration `json:"turn_duration,omitempty"`
@@ -511,6 +519,9 @@ const (
 	ModelRecoveryReasonUnavailable = "model_unavailable"
 )
 
+// TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
+type TaskResultTurnID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
@@ -522,10 +533,13 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
+	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 }
 
 const (
-	A2ADeliveryPrefix   = "persona-a2a-" // Manager-assigned client message IDs for A2A deliveries.
+	SegmentOnceIDPrefix = "segment-once:" // Manager-assigned client message IDs for logical once-only delivery.
+	A2ADeliveryPrefix   = "persona-a2a-"  // Manager-assigned client message IDs for A2A deliveries.
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"

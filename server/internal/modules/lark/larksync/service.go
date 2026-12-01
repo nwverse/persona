@@ -181,6 +181,9 @@ type syncBinding struct {
 	LastMessages     int       `json:"last_messages,omitempty"`
 	LastDocs         int       `json:"last_docs,omitempty"`
 	RemindedDays     []int     `json:"reminded_days,omitempty"`
+	// RemindedFor is the authorization end RemindedDays were counted against: when the end moves (an authorization
+	// given again, or reminders counted against the rolling refresh token by older hubs), they start over.
+	RemindedFor time.Time `json:"reminded_for,omitzero"`
 	// Failures counts the consecutive failed runs (the circuit, failBackoff).
 	Failures int `json:"failures,omitempty"`
 	// BackfillVersion records the highest completed one-time data repair version for this binding (backfillVersion).
@@ -211,13 +214,11 @@ func (b syncBinding) authorized() bool {
 	return !b.pending() && !b.AuthorizedAt.IsZero() && b.RefreshTokenEnc != ""
 }
 
-// authEnds is when b's authorization ends: a year after it was given, or earlier when the platform said so.
+// authEnds is when b's authorization ends: a year after the owner gave it. RefreshExpiresAt is not it: the refresh
+// token's own end rolls forward (about a week) every time the sync refreshes, so it says how long the hub may stay
+// down without losing the authorization, never when the owner must authorize again.
 func (b syncBinding) authEnds() time.Time {
-	end := b.AuthorizedAt.Add(authLasts)
-	if !b.RefreshExpiresAt.IsZero() && b.RefreshExpiresAt.Before(end) {
-		end = b.RefreshExpiresAt
-	}
-	return end
+	return b.AuthorizedAt.Add(authLasts)
 }
 
 // syncAccount is one Lark account the owner authorized as (bots.feishu.sync.accounts): who it is, nothing secret.
@@ -285,6 +286,48 @@ func (st *syncState) scheduleHour() int {
 // imPollEnabled says whether high-frequency (15-minute) IM incremental polling is on (default true when unset).
 func (st *syncState) imPollEnabled() bool {
 	return st.prefs.IMPoll == nil || *st.prefs.IMPoll
+}
+
+// botScopesVerified reports whether botID has at least one authorized binding and every authorized binding
+// of botID holds recorded GrantedScopes satisfying its effective tier (no missing scopes and not in
+// HealthScopeMissing). Used to clear stale ApprovalDegraded once OAuth/device-flow tokens prove complete
+// permissions (for example, apps without application:application:patch that fell back to device flow).
+func (st *syncState) botScopesVerified(botID string) bool {
+	hasAuthorized := false
+	for _, b := range st.bindings {
+		if b.BotID != botID || !b.authorized() {
+			continue
+		}
+		hasAuthorized = true
+		if len(b.GrantedScopes) == 0 || b.Health == larksyncwire.HealthScopeMissing {
+			return false
+		}
+		tier := b.Tier
+		if !larksyncwire.ValidTier(tier) {
+			tier = st.tierOf(botID)
+		}
+		if len(larksyncwire.MissingScopes(tier, b.GrantedScopes)) > 0 {
+			return false
+		}
+	}
+	return hasAuthorized
+}
+
+// clearDegradedIfVerified promotes a bot's persisted ApprovalDegraded to ApprovalReady when its authorized
+// bindings prove complete scopes for their tiers. ApprovalAwaiting is left untouched until admin approval.
+func (st *syncState) clearDegradedIfVerified(botID string) {
+	if !st.botScopesVerified(botID) {
+		return
+	}
+	if botID == larksyncwire.PrimaryBot {
+		if st.prefs.PrimaryApproval == larksyncwire.ApprovalDegraded {
+			st.prefs.PrimaryApproval = larksyncwire.ApprovalReady
+		}
+		return
+	}
+	if bot := st.bot(botID); bot != nil && bot.Approval == larksyncwire.ApprovalDegraded {
+		bot.Approval = larksyncwire.ApprovalReady
+	}
 }
 
 // Service is the Lark user sync running inside the extension manager: the bindings' runtimes, the settings' lock,

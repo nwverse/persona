@@ -141,44 +141,48 @@ import PersonaWire
         model.visibleSession = key
         model.markSeen(key)
         model.markSeen([SessionKey(group: group, machineID: "m", sessionID: "s3")])
-        #expect(model.latest(key)?.needsSeen() == false)
-        #expect(visible().map { $0.needsSeen() } == [false, true, false])
+        // No optimistic state (docs/plans/plan-typed-core.md 2.4): the marks are sent, the rows stay the hub's.
+        #expect(model.seenMark(key) != nil && model.latest(key)?.needsSeen() == true)
+        #expect(visible().map { $0.needsSeen() } == [true, false, true])
         #expect(visible()[0].rev == 17 && visible()[0].work?.line == "Merged")
         #expect(visible()[1].awaitsYourReply(muted: false) && model.heldInList == key)
         await page.reload() // the same frozen rows arrive while neither local mark has an acknowledgement
-        #expect(visible().map { $0.needsSeen() } == [false, true, false])
+        #expect(visible().map { $0.needsSeen() } == [true, false, true])
         #expect(page.total == (complete ? 3 : 8000) && page.hasMore != complete && page.revision == "r0")
         newerTurn = true
         await page.reload()
-        #expect(visible().map { $0.needsSeen() } == [true, true, false])
+        #expect(visible().map { $0.needsSeen() } == [true, false, true])
         #expect(visible().map(\.sessionID) == ["s1", "s2", "s3"] && page.revision == "r1")
 
         if !complete {
             let scope = RuntimeSessionLists.Scope(hub: group, query: SessionListQuery(machine: "m"))
             await model.sessionLists.expand(scope)
             let section = try #require(model.sessionLists.sections[scope])
-            #expect(section.rows.map { $0.needsSeen() } == [true, true, false])
+            #expect(section.rows.map { $0.needsSeen() } == [true, false, true])
             model.markSeen([key])
-            #expect(section.rows.map { $0.needsSeen() } == [false, true, false])
+            #expect(section.rows.map { $0.needsSeen() } == [true, false, true], "the hub's rows until its next answer")
             await page.next()
             #expect(hub.sent("GET", "/api/v1/sessions").contains { $0.query["cursor"] == "frozen" })
         }
     }
 
-    @Test func heldRowsAndTheirEmbeddedCountsChangeTogether() async throws {
+    /// Marked rows and the counts embedded in the same answer both stay the hub's until its next answer: nothing is
+    /// adjusted locally.
+    @Test func markedRowsAndTheirEmbeddedCountsStayTheHubs() async throws {
         let fixture = try await pagedSeenFixture(pageCounts: true, embeddedCounts: true)
         defer { try? FileManager.default.removeItem(at: fixture.folder) }
         try openAndConfirm(fixture)
         await fixture.list.reload() // the same pre-open rows and the counts from that one answer
 
-        #expect(fixture.list.rows.map { $0.needsSeen() } == [false, true, false, false])
+        // The pre-open page is drawn as the hub sent it (no optimistic state, docs/plans/plan-typed-core.md 2.4).
+        #expect(fixture.list.rows.map { $0.needsSeen() } == [true, true, true, false])
         #expect(fixture.list.counts?.revision == "page-r0")
-        #expect(fixture.list.counts?.state["unread"] == 1)
-        #expect(fixture.list.counts?.state["idle"] == 3)
-        #expect(justFinishedCount(fixture.list.counts) == 0)
-        #expect(seenCount(fixture.list.counts) == 3)
+        #expect(fixture.list.counts?.state["unread"] == 2)
+        #expect(fixture.list.counts?.state["idle"] == 2)
+        #expect(justFinishedCount(fixture.list.counts) == 1)
+        #expect(seenCount(fixture.list.counts) == 1)
         #expect(fixture.list.counts?.total == 4 && fixture.list.total == 4)
-        #expect(fixture.model.sessionLists.stateCounts?[.unread] == 1)
+        #expect(fixture.model.sessionLists.stateCounts?[.unread] == 2)
         #expect(fixture.model.sessionLists.stateCounts?[.all] == 4)
         let requests = fixture.hub.sent("GET", "/api/v1/sessions")
         let rowReads = requests.filter { $0.query["counts"] == nil }
@@ -187,8 +191,8 @@ import PersonaWire
 
         await fixture.list.next() // cursor continuations carry rows only; the first answer's counts stay coupled
         #expect(fixture.list.counts?.revision == "page-r0")
-        #expect(fixture.list.counts?.state["unread"] == 1)
-        #expect(fixture.list.counts?.state["idle"] == 3)
+        #expect(fixture.list.counts?.state["unread"] == 2)
+        #expect(fixture.list.counts?.state["idle"] == 2)
         let continued = fixture.hub.sent("GET", "/api/v1/sessions")
         #expect(continued.count == 3 && continued.allSatisfy { $0.query["counts"] == nil })
         #expect(continued.last?.query["cursor"] == "next")
@@ -201,7 +205,8 @@ import PersonaWire
         try openAndConfirm(fixture)
         await fixture.list.reload()
 
-        #expect(fixture.list.rows.map { $0.needsSeen() } == [false, true, false, false])
+        // The pre-open page is drawn as the hub sent it (no optimistic state, docs/plans/plan-typed-core.md 2.4).
+        #expect(fixture.list.rows.map { $0.needsSeen() } == [true, true, true, false])
         // These counts came from another answer: keep every hub value, rather than pairing them with the held rows.
         #expect(fixture.list.counts?.revision == "standalone-r0")
         #expect(fixture.list.revision == "r0")
@@ -239,7 +244,8 @@ import PersonaWire
         try openAndConfirm(fixture)
         await fixture.list.reload()
 
-        #expect(fixture.list.rows.map { $0.needsSeen() } == [false, true, false, false])
+        // The pre-open page is drawn as the hub sent it (no optimistic state, docs/plans/plan-typed-core.md 2.4).
+        #expect(fixture.list.rows.map { $0.needsSeen() } == [true, true, true, false])
         #expect(fixture.list.error == nil)
         #expect(fixture.list.counts?.revision == "standalone-r0")
         #expect(fixture.list.counts?.state["unread"] == 2)
@@ -740,7 +746,7 @@ import PersonaWire
 
     @Test func aHintSaysWhichRowsChangedOnlyWhenWellFormed() throws {
         func changes(_ json: String) -> SessionListChanges? {
-            guard case .sessionsList(_, let changes)? = ServerEvent.decode(Data(json.utf8)) else { Issue.record("hint lost: \(json)"); return nil }
+            guard case .sessionsList(_, let changes, _)? = ServerEvent.decode(Data(json.utf8)) else { Issue.record("hint lost: \(json)"); return nil }
             return changes
         }
         let named = changes(#"{"changed":[["demo","s1"],["mac/2","s/2"]],"revision":"r2","since":"r1","type":"sessions_list"}"#)
@@ -857,7 +863,7 @@ import PersonaWire
         #expect(LiveConnection.queryItems(EventCursor()).first?.value?.contains("sessions_list") == false)
         #expect(query.first?.value?.contains("sessions_list_changes") == true, "asks which rows each hint is about (#9479)")
         let ev = ServerEvent.decode(Data(#"{"type":"sessions_list","revision":"opaque"}"#.utf8))
-        guard case .sessionsList(let revision, let changes)? = ev?.stamped("other") else { Issue.record("hint lost"); return }
+        guard case .sessionsList(let revision, let changes, _)? = ev?.stamped("other") else { Issue.record("hint lost"); return }
         #expect(revision == "opaque")
         #expect(changes == nil, "no starting point: could be about any row")
         #expect(SessionListIdentity.runtime(#"["machine/with/slashes","session/with/slashes"]"#, group: "other") ==

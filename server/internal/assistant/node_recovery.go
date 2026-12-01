@@ -148,13 +148,17 @@ func (s *Service) nodeOfflineSince(machine string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// NodeConnected is called when a node finishes connecting and listing sessions
+// NodeConnected is called after the node's configuration and initial session list attempt
 // (devices.Options.OnConnected). If the node was offline longer than
 // nodeRecoveryOfflineAfter or rebooted since it was last online, it runs a
 // recovery sweep for affected tasks.
 func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
 		s.invalidateLauncherListCache(machine)
+		if at := s.deviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
+			// Use the initial session event if it arrived; reconnect also wakes the sender when it did not.
+			s.inOrder(func() { s.syncTodoTokens(machine, at, nil) })
+		}
 	}
 	s.nodeConnectedAt(ctx, machine, time.Now())
 }
@@ -763,8 +767,8 @@ func waitingOnNodeStep(c proto.Session, tokens []string) (string, bool) {
 	}
 	for _, bg := range c.Background {
 		if matchesNodeTokens(bg.Command, tokens) || matchesNodeTokens(bg.Description, tokens) {
-			label := cmp.Or(strings.TrimSpace(bg.Description), strings.TrimSpace(bg.Command), bg.Kind)
-			return fmt.Sprintf("background %s %q", cmp.Or(bg.Kind, "task"), clip(oneLine(label), 120)), true
+			label := cmp.Or(strings.TrimSpace(bg.Description), strings.TrimSpace(bg.Command), string(bg.Kind))
+			return fmt.Sprintf("background %s %q", cmp.Or(string(bg.Kind), "task"), clip(oneLine(label), 120)), true
 		}
 	}
 	if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || c.Work.Wait != "" || c.Work.Line != "") {
@@ -782,8 +786,8 @@ func waitingOnNodeStep(c proto.Session, tokens []string) (string, bool) {
 func affectedStepSummary(t Todo, c proto.Session, machineName string, isWaiter bool) string {
 	if len(c.Background) > 0 {
 		bg := c.Background[0]
-		label := cmp.Or(strings.TrimSpace(bg.Description), strings.TrimSpace(bg.Command), bg.Kind)
-		return fmt.Sprintf("background %s %q", cmp.Or(bg.Kind, "task"), clip(oneLine(label), 120))
+		label := cmp.Or(strings.TrimSpace(bg.Description), strings.TrimSpace(bg.Command), string(bg.Kind))
+		return fmt.Sprintf("background %s %q", cmp.Or(string(bg.Kind), "task"), clip(oneLine(label), 120))
 	}
 	if c.Work != nil && (c.Work.Wait != "" || c.Work.Line != "") {
 		return clip(oneLine(cmp.Or(c.Work.Wait, c.Work.Line)), 120)

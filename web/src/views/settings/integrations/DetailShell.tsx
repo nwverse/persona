@@ -2,28 +2,29 @@
 // Shared framing (top navigation bar, owning assistant context, header card, projection issues)
 // and canonical capability mounting slots consumed by built-in services, extensions, standalone
 // channels/connectors, and standalone push/subscription sources.
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../../i18n";
-import { api } from "../../../lib/api";
 import { settingsTarget, type ChannelDetail } from "../../../lib/channels";
 import { connectorBrand, type ConnectorTone } from "../../../lib/connectors";
 import { ago } from "../../../lib/format";
 import type { IntegrationOrigin, IntegrationSectionKind } from "../../../lib/integrations-projection-wire";
-import { ownerHeaders, sameManager, useShownManager } from "../../../lib/manager-choice";
+import { useShownManager } from "../../../lib/manager-choice";
 import { managerOf, useRoster } from "../../../lib/managers";
 import { navigate } from "../../../lib/router";
+import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { subscriptionsHref, type SubscriptionCounts, type SubscriptionsScope } from "../../../lib/subscriptions";
 import { Button, cx, IconButton } from "../../../ui/atoms";
 import { BrandMark } from "../../../ui/BrandMark";
 import { ChannelMark } from "../../../ui/ChannelMark";
 import { Icon } from "../../../ui/icons";
 import { countsText } from "../../subscriptions/SubscriptionsEntry";
-import { settingsHref } from "../href";
+import { settingsHref } from "../../../lib/settings-href";
 import { Group, Row, SettingsHint } from "../SettingsParts";
 import type { IntegrationSectionId } from "./model";
 import { CrossAssistantBanner, IntegrationHero, ReadOnlyBanner, SectionHeading } from "./primitives";
 import { projectionStatus } from "./projectedCatalog";
 import { ProjectionDetailIssues, type ProjectedDetail } from "./projectedDetail";
+import { useScopedAssistant } from "./useScopedAssistant";
 
 const CONN_DOT: Record<ConnectorTone, string> = {
   green: "bg-green",
@@ -53,13 +54,46 @@ const DEFAULT_SLOT_ORDER: readonly IntegrationOrderedSlot[] = [
   "extensionSettings",
 ];
 
+const IntegrationDetailCloseContext = createContext<(() => void) | undefined>(undefined);
+const IntegrationDetailBackLabelContext = createContext<string | undefined>(undefined);
+
+/** Reads the inherited detail Back button label supplied by an outer Integrations host. */
+export function useIntegrationDetailBackLabel(): string | undefined {
+  return useContext(IntegrationDetailBackLabelContext);
+}
+
+/** Supplies a split-pane close handler and optional Back label to any nested IntegrationDetailShell without threading props through built-in details. */
+export function IntegrationDetailCloseProvider({
+  onClose,
+  backLabel,
+  children,
+}: {
+  onClose?: () => void;
+  backLabel?: string;
+  children: ReactNode;
+}) {
+  const inheritedClose = useContext(IntegrationDetailCloseContext);
+  const inheritedBackLabel = useContext(IntegrationDetailBackLabelContext);
+  const closeValue = onClose ?? inheritedClose;
+  const backLabelValue = backLabel ?? inheritedBackLabel;
+  return (
+    <IntegrationDetailCloseContext.Provider value={closeValue}>
+      <IntegrationDetailBackLabelContext.Provider value={backLabelValue}>
+        {children}
+      </IntegrationDetailBackLabelContext.Provider>
+    </IntegrationDetailCloseContext.Provider>
+  );
+}
+
 export interface IntegrationDetailShellProps {
   id: string;
   kind: "builtin" | "extension" | "source";
   resourceKey: string;
-  manager?: string;
+  manager: string;
   onBack?: () => void;
   backLabel?: string;
+  /** Optional desktop split-pane close action (renders an explicit ✕ button in the detail bar). */
+  onClose?: () => void;
   onSwitchAssistant?: () => void;
   onRefresh?: () => void;
   refreshDisabled?: boolean;
@@ -157,6 +191,7 @@ export function IntegrationDetailShell({
   manager,
   onBack,
   backLabel,
+  onClose,
   onSwitchAssistant,
   onRefresh,
   refreshDisabled = false,
@@ -182,9 +217,35 @@ export function IntegrationDetailShell({
 }: IntegrationDetailShellProps) {
   const roster = useRoster();
   const shown = useShownManager();
-  const crossAssistant = Boolean(manager && !sameManager(manager, shown));
-  const ownerName = manager ? managerOf(roster, manager)?.name ?? manager : "";
-  const showTopBar = Boolean(onBack || onRefresh);
+  const contextClose = useContext(IntegrationDetailCloseContext);
+  const contextBackLabel = useContext(IntegrationDetailBackLabelContext);
+  const closeHandler = onClose ?? contextClose;
+  const resolvedBackLabel = backLabel ?? contextBackLabel ?? t("settings-integrations.back");
+  const crossAssistant = manager !== shown;
+  const ownerName = managerOf(roster, manager)?.name ?? manager;
+  const headerActions = (onRefresh || closeHandler) ? (
+    <>
+      {onRefresh && (
+        <IconButton
+          icon="retry"
+          label={t("settings-integrations.refresh")}
+          onClick={onRefresh}
+          disabled={refreshDisabled}
+        />
+      )}
+      {closeHandler && (
+        <span data-integration-detail-close className="inline-flex">
+          <IconButton
+            icon="x"
+            label={t("settings-integrations.close_detail")}
+            onClick={closeHandler}
+          />
+        </span>
+      )}
+    </>
+  ) : undefined;
+  // Fold refresh and split-pane close into the Hero header; only render the top bar for single-column Back or headerless panes.
+  const showTopBar = Boolean(onBack || (hideHeaderCard && headerActions));
   const hasManagement = Boolean(slots.informationAccess || slots.lifecycle || slots.danger);
   const managementTitle = sectionTitles?.management !== undefined
     ? sectionTitles.management
@@ -256,18 +317,15 @@ export function IntegrationDetailShell({
       {showTopBar && (
         <div data-integration-detail-bar className="mb-3 flex flex-wrap items-center gap-2">
           {onBack && (
-            <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2">
-              {backLabel ?? t("settings-integrations.back")}
+            <Button tone="quiet" icon="chevronLeft" onClick={onBack} className="touch-hit -ml-2 whitespace-nowrap">
+              {resolvedBackLabel}
             </Button>
           )}
-          <span className="flex-1" />
-          {onRefresh && (
-            <IconButton
-              icon="retry"
-              label={t("settings-integrations.refresh")}
-              onClick={onRefresh}
-              disabled={refreshDisabled}
-            />
+          {hideHeaderCard && headerActions && (
+            <>
+              <span className="flex-1" />
+              {headerActions}
+            </>
           )}
         </div>
       )}
@@ -288,6 +346,7 @@ export function IntegrationDetailShell({
           status={status}
           loading={headerLoading}
           control={heroControl}
+          actions={headerActions}
           body={headerBody}
           actionStrip={heroActionStrip}
           actionTone={heroActionTone}
@@ -415,12 +474,11 @@ export function IntegrationSubscriptions(props: {
 
 export function openSettingsTarget(
   url: string,
-  manager: string | undefined,
+  manager: string,
   onSettings?: (url: string, manager?: string) => void,
 ) {
   if (onSettings) {
-    if (manager) onSettings(url, manager);
-    else onSettings(url);
+    onSettings(url, manager);
     return;
   }
   const parsed = settingsTarget(url);
@@ -432,11 +490,12 @@ export function isGitHubIntegration(id: string, connectorIds: readonly string[] 
   return id === "github" || connectorIds.includes("github") || (repoProviders?.includes("github") ?? false);
 }
 
-export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function SavedRepositoriesRow({ manager, onSettings }: { manager: string; onSettings?: (url: string, manager?: string) => void }) {
+  const { client } = useScopedAssistant(ownedAssistant(manager), "assistant-settings", "repositories");
   const [count, setCount] = useState<number | null>(null);
   useEffect(() => {
     let alive = true;
-    api<{ repositories?: unknown[] }>("/assistant/repositories", { headers: ownerHeaders(manager) })
+    client.read<{ repositories?: unknown[] }>("/assistant/repositories")
       .then((res) => {
         if (alive && Array.isArray(res?.repositories)) setCount(res.repositories.length);
       })
@@ -444,7 +503,7 @@ export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string
     return () => {
       alive = false;
     };
-  }, [manager]);
+  }, [client]);
 
   return (
     <Row
@@ -466,7 +525,7 @@ export function SavedRepositoriesRow({ manager, onSettings }: { manager?: string
   );
 }
 
-export function SavedRepositoriesShortcut(props: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function SavedRepositoriesShortcut(props: Parameters<typeof SavedRepositoriesRow>[0]) {
   return (
     <Group anchor="integration-saved-repositories">
       <SavedRepositoriesRow {...props} />
@@ -474,7 +533,7 @@ export function SavedRepositoriesShortcut(props: { manager?: string; onSettings?
   );
 }
 
-export function KnowledgeScopeRow({ manager, onSettings }: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function KnowledgeScopeRow({ manager, onSettings }: { manager: string; onSettings?: (url: string, manager?: string) => void }) {
   return (
     <Row
       anchor="knowledge-scope-shortcut"
@@ -487,7 +546,7 @@ export function KnowledgeScopeRow({ manager, onSettings }: { manager?: string; o
   );
 }
 
-export function KnowledgeScopeShortcut(props: { manager?: string; onSettings?: (url: string, manager?: string) => void }) {
+export function KnowledgeScopeShortcut(props: Parameters<typeof KnowledgeScopeRow>[0]) {
   return (
     <Group anchor="integration-knowledge-scope">
       <KnowledgeScopeRow {...props} />

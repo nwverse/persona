@@ -185,9 +185,15 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	for {
 		select {
 		case <-ctx.Done():
-			shown, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			shown, _ := n.readPane(cleanupCtx, pane, "recent-unwrapped", 30)
 			if strings.TrimSpace(shown) == "" { // A dialog at the top of a tall pane leaves the recent rows blank (#2351).
-				shown, _ = n.readPane(context.Background(), pane, "visible", 30)
+				shown, _ = n.readPane(cleanupCtx, pane, "visible", 30)
+			}
+			reclaim := n.canReclaimTimedOutStartPane(cleanupCtx, pane, kind, resume, existing)
+			cancel()
+			if reclaim {
+				n.closeNewTab(ctx, launch, created, ws)
 			}
 			return nil, fmt.Errorf("wait for %s session: %w\n%s", kind, ctx.Err(), lastLines(shown, 12))
 		case <-ticker.C:
@@ -224,7 +230,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			}
 			var keys []string
 			if strings.HasPrefix(d.Question, "Do you trust the contents of this directory?") {
-				_, keys = matchStartDialog(codexStartDialogs, text, false)
+				_, keys = matchStartDialog(codexStartDialogs, text, startDialogPolicy{})
 			}
 			if keys != nil {
 				dialogLooks = 0
@@ -252,6 +258,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			}
 		}
 		st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, StartedAt: time.Now().UTC()}
+		st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
 		if resume != "" {
 			if previous, ok := n.state.get(id); ok {
 				if kind == traexAgent {
@@ -271,4 +278,28 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
 		return session, nil
 	}
+}
+
+func (n *Node) canReclaimTimedOutStartPane(ctx context.Context, pane, kind, resume string, existing map[string]bool) bool {
+	_ = n.refreshHosts(ctx)
+	confirmed := ""
+	if kind == traexAgent {
+		confirmed = n.traexLiveThread(pane, resume)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, bound := n.panes[pane]; bound {
+		return false
+	}
+	if _, kept := n.keptStarts[pane]; kept {
+		return false
+	}
+	for candidate, a := range n.agents {
+		if a.PaneID == pane && candidate != "" &&
+			(kind != traexAgent || candidate == confirmed) &&
+			((resume == "" && !existing[candidate]) || candidate == resume) {
+			return false
+		}
+	}
+	return true
 }

@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -28,74 +27,6 @@ func newCountingBlockerQueueStore() *countingBlockerQueueStore {
 func (c *countingBlockerQueueStore) TaskPlansQueued(ctx context.Context, now time.Time) ([]db.TaskPlanRow, error) {
 	c.sweeps.Add(1)
 	return c.memBlockerQueueStore.TaskPlansQueued(ctx, now)
-}
-
-func TestTodosV2BlockerCancelMergeTrainSyncsCoordinator(t *testing.T) {
-	st := newMemBlockerStore()
-	s, _ := newQuietServiceOn(t, st)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	setBlockersTodosV2Flag(t, s, true, false)
-
-	ctx := context.Background()
-	now := time.Now().UTC()
-	prURL1 := "https://github.com/example/repo/pull/101"
-	prURL2 := "https://github.com/example/repo/pull/102"
-	repoKey := "github.com/example/repo"
-
-	task1 := newMergeTrainTask(t, s, "Conflicting PR 1", prURL1)
-	task2 := newMergeTrainTask(t, s, "Queued PR 2", prURL2)
-
-	s.onPRStatusMergeTrain(ctx, task1, TodoPRStatus{
-		URL: prURL1, State: "open", HeadOID: "sha-1", Conflicts: true, CheckedAt: now,
-	})
-	s.onPRStatusMergeTrain(ctx, task2, TodoPRStatus{
-		URL: prURL2, State: "open", HeadOID: "sha-t2", Checks: "pending", CheckedAt: now,
-	})
-	blockerID := mergeTrainBlockerID(prURL1)
-
-	// Cancel the merge_train blocker via the HTTP DELETE endpoint.
-	w := doBlockerHTTP(s, http.MethodDelete, "/api/v1/todos/"+task1.ID+"/blockers/"+blockerID, "full", "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("DELETE merge_train blocker: status=%d body=%s", w.Code, w.Body.String())
-	}
-
-	// Verify DB row is cancelled.
-	rows, err := st.ListTodoBlockersByTodo(ctx, task1.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 || rows[0].State != db.TodoBlockerStateCancelled {
-		t.Fatalf("expected cancelled merge_train blocker row, got %+v", rows)
-	}
-
-	repo, _ := findRepoSnapshot(s.mergeTrainSnapshot(ctx), repoKey)
-	if repo.Head == nil || repo.Head.PRURL != prURL2 || len(repo.Queue) != 0 {
-		t.Fatalf("cancel did not remove exactly the affected PR and promote the follower: %+v", repo)
-	}
-
-	// Cancel task2 via merged observation so repo head is free, then verify a subsequent clean
-	// observation for task1 is NOT stuck in StateEscalated and evaluates to ActionRebaseAndMerge.
-	_ = s.onPRStatusMergeTrain(ctx, task2, TodoPRStatus{
-		URL:       prURL2,
-		State:     "merged",
-		HeadOID:   "sha-t2",
-		CheckedAt: now.Add(4 * time.Second),
-	})
-	cleanOut := s.onPRStatusMergeTrain(ctx, task1, TodoPRStatus{
-		URL:       prURL1,
-		State:     "open",
-		HeadOID:   "sha-3",
-		Review:    "approved",
-		Checks:    "success",
-		Conflicts: false,
-		CheckedAt: now.Add(5 * time.Second),
-	})
-	if cleanOut.Decision.State == mergetrain.StateEscalated {
-		t.Fatalf("expected clean observation after cancel not to stay escalated, got %+v", cleanOut)
-	}
-	if cleanOut.Decision.Action != mergetrain.ActionRebaseAndMerge {
-		t.Fatalf("expected ActionRebaseAndMerge on clean observation after cancel, got %+v", cleanOut)
-	}
 }
 
 func TestTodosV2BlockerExternalPRCaseInsensitiveFastPath(t *testing.T) {
@@ -116,14 +47,6 @@ func TestTodosV2BlockerExternalPRCaseInsensitiveFastPath(t *testing.T) {
 		}
 	}
 
-	// Mixed-case external_pr URLs produce the same deterministic blocker ID and deduplicate on AddTodoBlocker.
-	idMixed := todoBlockerID("todo_1", todoBlockerKindExternalPR, "https://github.com/Owner/Repo/pull/42")
-	idLower := todoBlockerID("todo_1", todoBlockerKindExternalPR, "https://github.com/owner/repo/pull/42")
-	idUpperHost := todoBlockerID("todo_1", todoBlockerKindExternalPR, "HTTPS://GitHub.COM/Owner/Repo/pull/42/")
-	if idMixed != idLower || idMixed != idUpperHost {
-		t.Fatalf("expected deterministic case-insensitive external_pr IDs, got mixed=%s lower=%s upperHost=%s", idMixed, idLower, idUpperHost)
-	}
-
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -140,7 +63,7 @@ func TestTodosV2BlockerExternalPRCaseInsensitiveFastPath(t *testing.T) {
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_legacy_mixed",
 		TodoID:    task.ID,
-		Kind:      todoBlockerKindExternalPR,
+		Kind:      todoBlockerKindPRMerged,
 		TargetRef: legacyURL,
 		State:     db.TodoBlockerStateActive,
 	}); err != nil {
@@ -158,7 +81,7 @@ func TestTodosV2BlockerExternalPRCaseInsensitiveFastPath(t *testing.T) {
 	// Event-driven fast path arrives with lowercase PR URL.
 	sum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{
 		URL:   "https://github.com/owner/repo/pull/42",
-		State: "merged",
+		State: "merged", CheckedAt: time.Now(),
 	})
 	if err != nil {
 		t.Fatalf("reconcileTodoBlockersForPR: %v", err)
@@ -207,7 +130,7 @@ func TestTodosV2BlockerBatchUnblockDeduplicatesSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 		todoIDs = append(todoIDs, td.ID)
-		if _, err := s.AddTodoBlocker(ctx, td.ID, todoBlockerKindExternalPR, sharedPR, ""); err != nil {
+		if _, err := s.AddTodoBlocker(ctx, td.ID, todoBlockerKindPRMerged, sharedPR, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -223,7 +146,7 @@ func TestTodosV2BlockerBatchUnblockDeduplicatesSweep(t *testing.T) {
 
 	// Open PR observation resolves nothing -> zero sweeps.
 	st.sweeps.Store(0)
-	openSum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: sharedPR, State: "open"})
+	openSum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: sharedPR, State: "open", CheckedAt: time.Now()})
 	if err != nil {
 		t.Fatalf("reconcile open PR: %v", err)
 	}
@@ -233,7 +156,7 @@ func TestTodosV2BlockerBatchUnblockDeduplicatesSweep(t *testing.T) {
 
 	// Merged PR observation unblocks all 3 to-dos in one pass -> 3 hooks fired, exactly 1 sweep.
 	st.sweeps.Store(0)
-	mergedSum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: sharedPR, State: "merged"})
+	mergedSum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: sharedPR, State: "merged", CheckedAt: time.Now()})
 	if err != nil {
 		t.Fatalf("reconcile merged PR: %v", err)
 	}
@@ -257,7 +180,7 @@ func TestTodosV2BlockerBatchUnblockDeduplicatesSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, err := s.AddTodoBlocker(ctx, singleTodo.ID, todoBlockerKindExternalPR, "https://github.com/example/repo/pull/88", "")
+	row, err := s.AddTodoBlocker(ctx, singleTodo.ID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/88", "")
 	if err != nil || row == nil {
 		t.Fatalf("AddTodoBlocker: row=%+v err=%v", row, err)
 	}

@@ -1,9 +1,10 @@
+import { backgroundSupervisorTitle } from "./background-supervisor";
 import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./background-work";
 import { cardDismissed, cardFiled, cardSent, startFailure, type FeedItem, type TaskPlan } from "./feed";
 import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
 import { finishedAt, hubNeedsYou, JUST_DONE_MS, openByView, supersededFailedStarts, triage } from "./todo-triage";
-import { awaitsReview, dockAgents, heldDelivery, heldForSupervisor, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { activeSubtaskStatus, awaitsReview, dockAgents, heldDelivery, heldForSupervisor, isCancelled, isClosedForHistory, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
 import { homeKey } from "./folded-rows";
 import { sameManager } from "./manager-choice";
@@ -27,7 +28,7 @@ export type NeedsYouItem =
    *  `countsOpen` says whether the To-dos page's "Not done" counts the to-do (#3331): the row stays visible whatever
    *  it says, the chip badge counts it only when it does. */
   | NeedsYouTask
-  /** An Agent that belongs to no task, asking something. */
+  /** A standalone Agent or the background supervisor asking something. */
   | { kind: "agent"; key: string; session: Session; asks: Interaction[] }
   /** A plan waiting for Start. */
   | { kind: "plan"; key: string; plan: TaskPlan }
@@ -73,6 +74,7 @@ export interface AssistantEntriesInput {
   conversationMachine?: string;
   /** The main conversation's id: it watches every task and the Agents opened by hand. */
   main?: string;
+  backgroundSupervisor?: string;
   manager?: string;
   todos: Todo[];
   /** Every session, as the lists show them (answered cards applied). */
@@ -102,6 +104,49 @@ const sessionKey = (mid: string, sid: string) => `${mid}/${sid}`;
  *  does not wait on the user for them, so a Needs you that only those bring is the task at work instead. */
 function withNeeds(all: TodoStatus, own: TodoStatus): TodoStatus {
   return all === "needs_you" && own !== "needs_you" ? (own === "not_started" ? "working" : own) : all;
+}
+
+function isClosedTodo(todo: Todo): boolean {
+  return Boolean(todo.done_at) || todo.view?.section === "done" || isCancelled(todo);
+}
+
+/** Returns deduplicated IDs of unmet prerequisite to-dos blocking `todo`. */
+export function unmetPrerequisiteIds(todo: Todo, byId: ReadonlyMap<string, Todo>): string[] {
+  if (isClosedTodo(todo)) return [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const strict = todo.prerequisite_blockers !== undefined;
+  const rawIds = todo.prerequisite_blockers ?? todo.after ?? [];
+  for (const raw of rawIds) {
+    const id = raw.trim();
+    if (!id || seen.has(id)) continue;
+    const dep = byId.get(id);
+    if (dep) {
+      if (isClosedTodo(dep)) continue;
+    } else if (!strict) {
+      continue;
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Whether `todo`'s projected `todo_handoff` wait is an internal prerequisite hold backed by an actual
+ * unmet prerequisite (`prerequisite_blockers` or legacy `after`), rather than an explicit supervision park
+ * or an unrelated external hold. Respects `wait.handoff_todo_id` when present.
+ */
+export function isInternalPrerequisiteHandoff(todo: Todo, byId: ReadonlyMap<string, Todo>): boolean {
+  if (isClosedTodo(todo)) return false;
+  if (todo.wait?.kind !== "todo_handoff") return false;
+  if (todo.supervision?.state === "parked" || Boolean(todo.supervision?.parked)) return false;
+  if (todo.view?.section === "can_wait") return false;
+  if (todo.pr_status?.state === "open" || todo.other_prs?.some((p) => p.state === "open")) return false;
+  const unmet = unmetPrerequisiteIds(todo, byId);
+  if (!unmet.length) return false;
+  const target = todo.wait.handoff_todo_id?.trim();
+  return target ? unmet.includes(target) : true;
 }
 
 /** A task's status, failed too when only its plan says the start failed (a hub from before #1077). */
@@ -201,7 +246,7 @@ export function taskRequestRouting(todos: readonly Todo[], interactions: readonl
 }
 
 export function assistantEntries(input: AssistantEntriesInput): AssistantEntries {
-  const { conversation, main, feed } = input;
+  const { conversation, main, backgroundSupervisor, feed } = input;
   const owns = (owner: string | undefined) => !input.manager || sameManager(owner, input.manager);
   const todos = input.manager ? input.todos.filter((t) => owns(t.manager)) : input.todos;
   const sessions = input.manager ? input.sessions.filter((s) => owns(s.manager)) : input.sessions;
@@ -252,7 +297,11 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     if (!sourceTodo) continue;
     const { todo, active, own, linked, routed, ownAsks, asks } = requestsFor(sourceTodo);
     // what the task waits on the user for is its own Agents' (an Agent another task holds asks there)
-    const status = own.length < active.length ? withNeeds(entryStatus(todo, lookup, plans), todoStatus({ ...todo, agents: own }, lookup)) : entryStatus(todo, lookup, plans);
+    let status = own.length < active.length ? withNeeds(entryStatus(todo, lookup, plans), todoStatus({ ...todo, agents: own }, lookup)) : entryStatus(todo, lookup, plans);
+    if (status === "not_started" && !todo.done_at) {
+      const rolled = activeSubtaskStatus(todo.id, todos, lookup);
+      if (rolled) status = rolled;
+    }
     const key = `task:${todo.id}`;
     const bucket = cardBucket(card, todo, plans, lookup, now, input.restored?.get(todo.id) ?? 0, superseded.has(todo.id));
     const countsOpen = bucket === "open";
@@ -293,7 +342,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       if (asks.length || (!hiddenDecision && (waits || decision || deliveryApproval || userCheck))) {
         parentSteps.push({ item, rank: todoRank(todo, status), at: card.at });
       }
-    } else if (asks.length) asking.push(item);
+    } else if (asks.length && !isClosedForHistory(todo)) asking.push(item);
     else if (hub ?? (waits || decision || deliveryApproval)) {
       if (!hiddenDecision) deciding.push({ item, rank: todoRank(todo, status), at: card.at });
     }
@@ -305,7 +354,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // on the PR) the PR rule below files it
     else if (underReview(todo, status)) review.push({ item: { kind: "task", key, card, todo, status, countsOpen }, rank: todoRank(todo, status), at: card.at });
     // Use the To-dos page's wait classification. Live work and owner decisions outrank a hold or an open PR.
-    else if (reviewState(todo) !== "pending_review" && triage(todo, lookup, now, input.restored?.get(todo.id) ?? 0, superseded.has(todo.id)).section === "parked") parked.push({ item: { kind: "task", key, card, todo, status, countsOpen }, at: card.at });
+    else if (reviewState(todo) !== "pending_review" && !isInternalPrerequisiteHandoff(todo, byTodo) && triage(todo, lookup, now, input.restored?.get(todo.id) ?? 0, superseded.has(todo.id)).section === "parked") parked.push({ item: { kind: "task", key, card, todo, status, countsOpen }, at: card.at });
     else if (bucket === "open" || reviewState(todo) === "pending_review") open.push({ item: { kind: "task", key, card, todo, status, activity: taskBackgroundWork(todo, lookup), countsOpen }, rank: todoRank(todo, status), at: card.at });
     else if (bucket === "shelved") shelved.push({ item: { kind: "task", key, card, todo, status, countsOpen: false }, at: card.at });
     else {
@@ -342,7 +391,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   const agentsRunning: RunningItem[] = [];
   for (const { session, state } of dockAgents(sessions.map((s) => lookup(s.machine_id, s.session_id) ?? s), todos, conversation, main)) {
     const sk = sessionKey(session.machine_id, session.session_id);
-    if (folded.has(sk)) continue;
+    if (folded.has(sk) || session.session_id === backgroundSupervisor) continue;
     const key = `agent:${sk}`;
     const agentAsks = asksOf.get(sk) ?? [];
     const userAsks = agentAsks.filter((ix) => !ix.delegating);
@@ -350,6 +399,21 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       agentsAsking.push({ kind: "agent", key, session, asks: userAsks });
     } else {
       agentsRunning.push({ kind: "agent", key, session, activity: backgroundWork(session) });
+    }
+  }
+  if (isMain && backgroundSupervisor && backgroundSupervisor !== conversation) {
+    for (const [sk, pending] of asksOf) {
+      if (folded.has(sk)) continue;
+      const asks = pending.filter((ix) => !ix.delegating && ix.session_id === backgroundSupervisor && sessionKey(ix.machine_id, ix.session_id) === sk);
+      const first = asks[0];
+      if (!first) continue;
+      const { machine_id, session_id, manager, cwd } = first;
+      const found = lookup(machine_id, session_id);
+      const session: Session = found ? { ...found, assistant: true } : {
+        machine_id, session_id, manager, assistant: true, title: backgroundSupervisorTitle(),
+        cwd: cwd ?? "", state: "needs_you", status: "blocked",
+      };
+      agentsAsking.push({ kind: "agent", key: `agent:${sk}`, session, asks });
     }
   }
 

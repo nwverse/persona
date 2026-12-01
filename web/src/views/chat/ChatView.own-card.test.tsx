@@ -29,6 +29,7 @@ vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" })
 const { ChatView } = await import("./ChatView");
 const { getState, reset, upsertSession } = await import("../../lib/store");
 const { t } = await import("../../i18n");
+const { ago } = await import("../../lib/format");
 const { loadPages } = await import("../../lib/lazy-page");
 await loadPages();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -236,6 +237,18 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     expect(card(workerBash.id)).not.toBeNull();
   });
 
+  it("dates a card's Needs you row and gives its deadline, as the other rows do (#18758)", async () => {
+    withWorker();
+    const asked = new Date(Date.now() - 5 * 60_000).toISOString();
+    const due = new Date(Date.now() + 30 * 60_000).toISOString();
+    Object.assign(getState(), { interactions: [{ ...workerQuestion, created_at: asked, deadline: due, reversible: false }], answered: {} });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!.click());
+    const time = host.querySelector(`[data-own-ask="${workerQuestion.id}"] [data-needs-time]`);
+    expect(time?.textContent).toBe(`${t("assistant-tasks.time_asked", { when: ago(asked) })} · ${t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 30 }) })}`);
+  });
+
   it("cycles to the next unanswered card of a session folded under it, expanding the existing stack and wrapping (#10347)", async () => {
     withWorker();
     Object.assign(getState(), { interactions: [workerBash, workerQuestion], answered: {} });
@@ -368,6 +381,22 @@ describe("cards the chat's own turn waits on", () => {
 
   const above = () => host.querySelector("[data-decision-pager]");
   const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it("opens the selected Bash card in the assistant decision pager", async () => {
+    const second = { ...bash, id: "second-bash", tool_input: { command: "npm run build" } };
+    const previous = history.state;
+    try {
+      history.replaceState({ card: second.id }, "");
+      Object.assign(getState(), { interactions: [bash, second] });
+      act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+      await flush();
+      expect(above()?.contains(card(second.id))).toBe(true);
+      expect(card(bash.id)).toBeNull();
+      expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("/resolve"))).toHaveLength(0);
+    } finally {
+      history.replaceState(previous, "");
+    }
+  });
 
   it("opens above the capsules and pages between requests without opening Needs you", async () => {
     Object.assign(getState(), { interactions: [bash, question], answered: {} });
