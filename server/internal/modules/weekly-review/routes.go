@@ -2,7 +2,6 @@ package weeklyreview
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 
@@ -94,14 +93,13 @@ func (s *service) putSettingsRoute(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusRequestEntityTooLarge, i18n.Err("http-status.too_large"))
 		return
 	}
-	next, err := settingCheck(body)
-	if err != nil || next == nil {
-		if err == nil {
-			err = errors.New("the settings must be an object")
-		}
+	// A source the client left out keeps its stored value (an older client knows fewer).
+	v, err := parseSettings(body, settingsOf(s.port.Setting(r.Context())).Sources)
+	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	next, _ := json.Marshal(v)
 	if err := s.port.PutSetting(r.Context(), next); err != nil {
 		s.logf("save the settings: %v", err)
 		unavailable(w)
