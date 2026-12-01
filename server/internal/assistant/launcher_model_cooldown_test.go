@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -100,5 +101,33 @@ func TestAGYSessionQuotaPastEstimateIsNotDiscarded(t *testing.T) {
 	}
 	if _, due := h.agyQuotaProbe(time.Now()); !due {
 		t.Fatal("old failure received a fresh cooldown on discovery")
+	}
+}
+
+func TestAGYQuotaCooldownWakesAtBoundaryInsteadOfNextGeneralTick(t *testing.T) {
+	s, _ := launcherHealthHub(t)
+	now := time.Now()
+	reset := now.Add(48 * time.Hour)
+	s.recordHealth(t.Context(), "l4", "agy", healthResult{agent: "agy", model: "carbon", kind: errKindUsageLimit, err: "usage limit reached", resetsAt: &reset})
+	editHealth(s, "l4", "agy", func(h *LauncherHealth) {
+		c := h.ModelCooldowns["model:carbon"]
+		c.CheckedAt = now.Add(-agyQuotaCooldownInitial + 20*time.Second)
+		h.ModelCooldowns["model:carbon"] = c
+	})
+	if wait := s.healthRoundDelay(now); wait != 20*time.Second {
+		t.Fatalf("wake delay %s, want cooldown boundary in 20s", wait)
+	}
+}
+
+func TestAGYPartialQuotaRecoveryNotifiesModelCatalog(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	fail := healthResult{agent: "agy", model: "carbon", kind: errKindUsageLimit, err: "usage limit reached", source: healthSourceSession}
+	s.recordHealth(t.Context(), "l4", "agy", fail)
+	fail.model = "hydrogen"
+	s.recordHealth(t.Context(), "l4", "agy", fail)
+	before := strings.Count(f.eventTypes(), "launcher_health")
+	s.recordHealth(t.Context(), "l4", "agy", healthResult{ok: true, agent: "agy", model: "carbon", source: healthSourceCheck})
+	if got := strings.Count(f.eventTypes(), "launcher_health"); got != before+1 {
+		t.Fatalf("partial recovery events %d, want %d", got, before+1)
 	}
 }

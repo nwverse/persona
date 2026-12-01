@@ -167,6 +167,9 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 			s.healthSaveLocked(ctx)
 		}
 		b.mu.Unlock()
+		if changed && out.agyQuota() {
+			s.healthChanged(ctx, out, out.State)
+		}
 		return out
 	}
 	now := time.Now().UTC()
@@ -251,7 +254,7 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 	out := *rec
 	s.healthSaveLocked(ctx)
 	b.mu.Unlock()
-	if before != out.State {
+	if before != out.State || out.agyQuota() {
 		s.healthChanged(ctx, out, before)
 	}
 	return out

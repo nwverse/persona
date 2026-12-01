@@ -552,16 +552,16 @@ func (r LauncherHealth) repairNow() bool {
 
 // healthLoop checks the launchers every healthTick until ctx ends (Run).
 func (s *Service) healthLoop(ctx context.Context) {
-	t := time.NewTicker(healthTick)
-	defer t.Stop()
 	for {
 		if !s.hello(ctx).Assistant.Standby { // a member hub's machines are its center's to check
 			s.healthRound(ctx, false)
 		}
+		timer := time.NewTimer(s.healthRoundDelay(time.Now()))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-t.C:
+		case <-timer.C:
 		}
 	}
 }

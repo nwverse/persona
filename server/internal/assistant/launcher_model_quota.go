@@ -126,3 +126,33 @@ func (r *LauncherHealth) recordModelCooldown(result healthResult, at time.Time) 
 		r.ModelCooldowns = nil
 	}
 }
+
+// Wake at a model's cooldown boundary instead of waiting for the next general five-minute tick.
+func (s *Service) healthRoundDelay(now time.Time) time.Duration {
+	delay := healthTick
+	book := &s.health
+	book.mu.Lock()
+	defer book.mu.Unlock()
+	consider := func(c modelQuotaCooldown) {
+		if wait := c.CheckedAt.Add(c.delay()).Sub(now); wait > 0 && wait < delay {
+			delay = wait
+		}
+	}
+	for _, h := range book.recs {
+		if !h.agyQuota() || h.State == healthOK {
+			continue
+		}
+		if len(h.ModelCooldowns) == 0 {
+			failures := h.Fails
+			if len(h.limitModels()) > 0 {
+				failures = 1
+			}
+			consider(modelQuotaCooldown{Failures: failures, CheckedAt: h.CheckedAt})
+		} else {
+			for _, c := range h.ModelCooldowns {
+				consider(c)
+			}
+		}
+	}
+	return delay
+}
