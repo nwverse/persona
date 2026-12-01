@@ -111,3 +111,25 @@ func TestCriterionArtifactsThroughReportingTools(t *testing.T) {
 		t.Fatal("review tool lost artifacts")
 	}
 }
+
+func TestCriterionArtifactsNodePaths(t *testing.T) {
+	task := Todo{Agents: []TodoAgent{{MachineID: "node"}}}
+	for _, kind := range []assistantwire.CriterionArtifactKind{assistantwire.CriterionArtifactKindFile, assistantwire.CriterionArtifactKindImage} {
+		for _, path := range []string{`C:\reports\result.html`, `d:/reports/result.png`, `\\server\share\result.png`, `/tmp/result.html`} {
+			a := assistantwire.CriterionArtifact{Kind: kind, MachineID: "node", Path: path}
+			got, err := cleanCriterionArtifacts(task, []assistantwire.CriterionArtifact{a})
+			if err != nil || len(got) != 1 || got[0].Path != path {
+				t.Errorf("%s %q: %+v %v", kind, path, got, err)
+			}
+			a.MachineID = "unrelated"
+			if _, err := cleanCriterionArtifacts(task, []assistantwire.CriterionArtifact{a}); err == nil {
+				t.Errorf("accepted unrelated computer: %q", path)
+			}
+		}
+		for _, path := range []string{`C:result.html`, `reports/result.png`, `\\server`, ""} {
+			if _, err := cleanCriterionArtifacts(task, []assistantwire.CriterionArtifact{{Kind: kind, MachineID: "node", Path: path}}); err == nil {
+				t.Errorf("accepted relative/incomplete path %q", path)
+			}
+		}
+	}
+}
