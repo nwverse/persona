@@ -96,6 +96,41 @@ struct ConversationTopicsTests {
         #expect(cell.grouped.resolved.map(\.id) == ["t-resolved"])
     }
 
+    @Test func pendingDeliveryIncludesTodoOnlyHandoffs() {
+        let todoOnly = ConversationTopic(id: "t-todo", title: "Todo handoff", status: .needsAction, todoID: "todo-1")
+        let conversationOnly = ConversationTopic(
+            id: "t-conversation",
+            title: "Conversation handoff",
+            status: .needsAction,
+            targetConversationID: "conv-2"
+        )
+        let noHandoff = ConversationTopic(id: "t-open", title: "Open topic", status: .needsAction)
+        let resolved = ConversationTopic(id: "t-done", title: "Resolved topic", status: .resolved, todoID: "todo-1")
+        #expect(conversationTopicIsPendingDelivery(todoOnly))
+        #expect(conversationTopicIsPendingDelivery(conversationOnly))
+        #expect(!conversationTopicIsPendingDelivery(noHandoff))
+        #expect(!conversationTopicIsPendingDelivery(resolved))
+    }
+
+    @Test func reopenOmitsResolutionFromPatch() async throws {
+        let store = ConversationTopicsStore()
+        let hub = FakeHub()
+        hub.on("GET", basePath, json: sampleReadyJSON)
+        await store.load(key: key, features: features, api: hub.client)
+        let cell = store.cell(for: key)
+        let resolved = try #require(cell.grouped.resolved.first)
+        let path = basePath + "/items/t-resolved"
+        hub.on("PATCH", path, json: sampleReadyJSON)
+
+        await store.reopenTopic(key: key, topic: resolved, features: features, api: hub.client)
+
+        let request = try #require(hub.sent("PATCH", path).last)
+        let body = try #require(request.body)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(object["status"] as? String == "needs_action")
+        #expect(object["resolution"] == nil)
+    }
+
     @Test func mutationsRefreshAndConflictReloadWork() async {
         let store = ConversationTopicsStore()
         let hub = FakeHub()

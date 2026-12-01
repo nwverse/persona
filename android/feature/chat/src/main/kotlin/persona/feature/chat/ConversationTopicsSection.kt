@@ -639,7 +639,8 @@ private fun ConversationTopicRow(
     val todoBadge = remember(topic.todoId, topic.todo, res) {
         if (topic.todoId.isNotBlank()) linkedTodoBadge(topic.todo, res) else null
     }
-    val pendingDelivery = topic.status == ConversationTopicStatus.NeedsAction && topic.targetConversationId.isNotBlank()
+    val pendingDelivery = topic.status == ConversationTopicStatus.NeedsAction &&
+        (topic.targetConversationId.isNotBlank() || topic.todoId.isNotBlank())
     val statusDot = when (topic.status) {
         ConversationTopicStatus.NeedsAction -> Status.NeedsYou
         ConversationTopicStatus.HandedOff -> Status.Working

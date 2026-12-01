@@ -231,8 +231,7 @@ final class ConversationTopicsStore {
             itemID: topic.id,
             input: ConversationTopicPatchInput(
                 expectedVersion: cell(for: key).currentVersion ?? 0,
-                status: .needsAction,
-                resolution: ""
+                status: .needsAction
             ),
             features: features,
             api: api

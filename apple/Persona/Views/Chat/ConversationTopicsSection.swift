@@ -479,6 +479,13 @@ private struct TodoSheetTarget: Identifiable {
     let id: String
 }
 
+func conversationTopicIsPendingDelivery(_ topic: ConversationTopic) -> Bool {
+    topic.status == .needsAction && (
+        !topic.targetConversationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !topic.todoID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    )
+}
+
 private struct ConversationTopicRowView: View {
     let topic: ConversationTopic
     let labels: ConversationTopicLabels
@@ -495,7 +502,7 @@ private struct ConversationTopicRowView: View {
     }
 
     private var pendingDelivery: Bool {
-        topic.status == .needsAction && !topic.targetConversationID.isEmpty
+        conversationTopicIsPendingDelivery(topic)
     }
 
     private var statusDotState: AgentState {

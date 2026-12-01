@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -184,7 +185,7 @@ class ConversationTopicsOverviewTest {
                     id = "t-needs",
                     title = "Confirm rollout date",
                     status = ConversationTopicStatus.NeedsAction,
-                    targetConversationId = "conv-target",
+                    todoId = "todo-pending",
                     sourceItemId = "item-10",
                     sourceState = ConversationTopicSourceState.Available,
                 ),
@@ -305,6 +306,76 @@ class ConversationTopicsOverviewTest {
         rule.onNodeWithText("Delete").performClick()
         rule.waitForIdle()
         assertEquals(listOf("t-resolved"), deletedCalls)
+    }
+
+    @Test fun reopenSendsOnlyStatusWithoutClearingResolution() {
+        val res = ApplicationProvider.getApplicationContext<Context>().resources
+        val resolvedTopic = ConversationTopic(
+            id = "t-resolved",
+            title = "Keep the outcome",
+            status = ConversationTopicStatus.Resolved,
+            resolution = "Confirmed the existing sheet",
+        )
+        val read = ConversationTopicsRead(
+            capability = ConversationTopicsCapability.Available,
+            board = ConversationTopicBoard(
+                logicalConversationId = "conv-1",
+                version = 4,
+                freshness = ConversationTopicFreshness.Fresh,
+                counts = ConversationTopicCounts(resolved = 1, total = 1),
+                topics = listOf(resolvedTopic),
+            ),
+            labels = labels(),
+        )
+        val patches = mutableListOf<ConversationTopicPatchInput>()
+        val fakeApi = object : AssistantManagement {
+            override suspend fun warm() = Unit
+            override suspend fun endConversation(session: SessionKey) = Unit
+            override suspend fun tasks(): List<ScheduledTask> = emptyList()
+            override suspend fun saveTask(task: ScheduledTask) = task
+            override suspend fun deleteTask(id: String) = Unit
+            override suspend fun runTask(id: String) = SessionKey("hub", "conv-1")
+            override suspend fun freshTask(id: String) = ScheduledTask()
+            override suspend fun runs() = emptyList<persona.core.contracts.api.Run>()
+            override suspend fun notes() = persona.core.contracts.api.AssistantNotes("")
+            override suspend fun setNotes(text: String) = Unit
+            override suspend fun memory() = emptyList<persona.core.contracts.api.MemoryFile>()
+            override suspend fun saveMemory(name: String, content: String) = Unit
+            override suspend fun deleteMemory(name: String) = Unit
+            override suspend fun conversationTopics(session: SessionKey) = read
+            override suspend fun addConversationTopic(
+                session: SessionKey,
+                input: ConversationTopicAddInput,
+            ) = read
+            override suspend fun patchConversationTopic(
+                session: SessionKey,
+                itemId: String,
+                input: ConversationTopicPatchInput,
+            ): ConversationTopicsRead {
+                patches += input
+                return read
+            }
+        }
+        val controller = ConversationTopicsController(
+            session = SessionKey("hub", "conv-1"),
+            api = fakeApi,
+            connection = null,
+            featureSupported = true,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+            res = res,
+        )
+        controller.reload()
+        rule.waitForIdle()
+        assertTrue(controller.state.value is ConversationTopicsUiState.Ready)
+
+        controller.reopenTopic(resolvedTopic)
+        rule.waitForIdle()
+
+        val input = patches.single()
+        assertEquals(4L, input.expectedVersion)
+        assertEquals(ConversationTopicStatus.NeedsAction, input.status)
+        assertNull(input.resolution)
+        controller.stop()
     }
 
     @Test fun controllerRefreshesOnMatchingWebsocketInvalidationEvent() {

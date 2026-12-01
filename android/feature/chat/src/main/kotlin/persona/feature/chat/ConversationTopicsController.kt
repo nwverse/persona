@@ -345,7 +345,6 @@ class ConversationTopicsController(
             ConversationTopicPatchInput(
                 expectedVersion = currentVersion() ?: return,
                 status = ConversationTopicStatus.NeedsAction,
-                resolution = "",
             ),
         )
     }
