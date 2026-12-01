@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // weeklyReviewDigestStore is a database with the owner's indexed messages and the triage's turn events.
@@ -134,5 +136,89 @@ func TestWeeklyReviewDates(t *testing.T) {
 	}
 	if got := weeklyReviewDates(from, from.AddDate(0, 0, 1), shanghai); !slices.Equal(got, []string{"2026-11-28"}) {
 		t.Fatalf("one day: %v", got)
+	}
+}
+
+// TestWeeklyReviewSkipsHealthInTheKnowledgeBase: whatever in the knowledge base is marked as health stays out of the
+// review even though health information is not meant to be there: a chat tagged health, a project tagged health or
+// linked to a health document, a meeting at a health appointment or tagged health. The others are read.
+func TestWeeklyReviewSkipsHealthInTheKnowledgeBase(t *testing.T) {
+	ctx := context.Background()
+	s := newKBService(t, newFakeHub().withMachine())
+	e := kbEng(t, s)
+	port := weeklyReviewPort{s: s}
+	zone := e.Store.Zone()
+	noon := time.Now().In(zone).AddDate(0, 0, -1)
+	noon = time.Date(noon.Year(), noon.Month(), noon.Day(), 12, 0, 0, 0, zone)
+	from, to := noon.Add(-36*time.Hour), noon.Add(36*time.Hour)
+
+	for _, chat := range []string{"team", "clinic", "gym"} {
+		if _, err := e.Ingest(ctx, kbSentSource{}, kb.SourceChat{ID: chat, Name: chat, Kind: "group"},
+			[]kb.SourceMessage{{ID: chat + "-1", At: noon, Text: "a message in " + chat, Mine: true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tag := func(id string, tags ...string) {
+		c, ok := e.Store.Chat(id)
+		if !ok {
+			var ids []string
+			for _, c := range e.Store.Chats() {
+				ids = append(ids, c.ID)
+			}
+			t.Fatalf("no chat %s among %v", id, ids)
+		}
+		c.Tags = tags
+		if err := e.Store.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tag("example-clinic", "Health")
+	tag("example-gym", "fitness", "健康") // i18n-ignore: a tag as an older entry holds it
+
+	put := func(it *kb.Item) {
+		if err := e.Store.PutItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(&kb.Item{Kind: kb.KindDoc, ID: "blood-test", Title: "Blood test results", Category: "health"})
+	put(&kb.Item{Kind: kb.KindDoc, ID: "spec", Title: "Billing spec"})
+	put(&kb.Item{Kind: kb.KindEvent, ID: "doctor", Title: "Doctor's appointment", At: noon, Category: "health"})
+	put(&kb.Item{Kind: kb.KindEvent, ID: "sync", Title: "Weekly sync", At: noon})
+	for _, p := range []*kb.Project{
+		{Slug: "billing", Name: "Billing", Kind: "short", Status: "active", Items: []string{"docs/spec"}},
+		{Slug: "checkup", Name: "Checkup", Kind: "short", Status: "active", Tagging: kb.Tagging{Tags: []string{"health"}}},
+		{Slug: "records", Name: "Records", Kind: "short", Status: "active", Items: []string{"docs/blood-test"}},
+	} {
+		if err := e.Store.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Store.AppendLog(p.Slug, noon, "doc", p.Name+" moved"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meeting := func(id, title string, event string) {
+		w := kb.RecordingWrite{ID: recordingwire.ID(id), Title: title, StartedAt: noon, EndedAt: noon.Add(30 * time.Minute), Language: "en",
+			Minutes: &recordingwire.RecordingWriteMinutes{Title: title, Markdown: "# " + title, Points: []recordingwire.MinutesPoint{{Text: title + " point"}}}}
+		if event != "" {
+			w.Meeting = &recordingwire.RecordingWriteMeeting{Kind: recordingwire.CalendarEvents, ID: recordingwire.ItemID(event)}
+		}
+		if _, err := e.PutExtensionRecording(w, "minutes-ext", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meeting("11111111-1111-4111-8111-111111111111", "Weekly sync", "sync")
+	meeting("22222222-2222-4222-8222-222222222222", "Doctor's appointment", "doctor")
+
+	chats, err := port.ChatDays(ctx, from, to, 1<<20)
+	if err != nil || len(chats) != 1 || chats[0].Chat != "team" {
+		t.Fatalf("chats %+v %v", chats, err)
+	}
+	lines, err := port.ProjectLines(ctx, from, to, 10)
+	if err != nil || len(lines) != 1 || lines[0].Project != "Billing" {
+		t.Fatalf("timelines %+v %v", lines, err)
+	}
+	meetings, err := port.Meetings(ctx, from, to, 10)
+	if err != nil || len(meetings) != 1 || meetings[0].Title != "Weekly sync" {
+		t.Fatalf("meetings %+v %v", meetings, err)
 	}
 }

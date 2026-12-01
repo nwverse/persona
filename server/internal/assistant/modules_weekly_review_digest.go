@@ -11,13 +11,15 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // What the weekly review's day digests read through the core (modapi.WeeklyReviewPort, #19125): the owner's own words
 // to Persona, the Agents' turn conclusions, the knowledge base's chats and mail of the day, project timelines and
 // meeting minutes. Health is never among them: the Health space, conversations hidden for health and recordings kept
-// in a track are left out, and the knowledge base never holds health data (docs/assistant/health.md).
+// in a track are left out; and although health information does not go into the knowledge base
+// (docs/assistant/health.md), whatever in it is marked as health is left out too (weeklyReviewKBHealth).
 
 // weeklyReviewWordsMax is the most of one message a digest reads.
 const weeklyReviewWordsMax = 1500
@@ -113,12 +115,13 @@ func (p weeklyReviewPort) ChatDays(ctx context.Context, from, to time.Time, maxB
 	loc := p.s.location(ctx)
 	dates := weeklyReviewDates(from, to, loc)
 	chats := e.Store.Chats()
+	health := weeklyReviewKBHealth{st: e.Store}
 	slices.SortFunc(chats, func(a, b *kb.Chat) int { return strings.Compare(a.ID, b.ID) })
 	var out []modapi.WeeklyReviewChatDay
 	used := 0
 	for _, date := range dates {
 		for _, c := range chats {
-			if c.LastAt.Before(from) {
+			if c.LastAt.Before(from) || health.tagged(c.Tagging) {
 				continue
 			}
 			msgs, _, _, err := e.Day(c.ID, date)
@@ -155,8 +158,9 @@ func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, 
 	}
 	dates := weeklyReviewDates(from, to, p.s.location(ctx))
 	var out []modapi.WeeklyReviewLogLine
+	health := weeklyReviewKBHealth{st: e.Store}
 	for _, proj := range e.Store.Projects() {
-		if !proj.Live() || proj.Status == "ignored" {
+		if !proj.Live() || proj.Status == "ignored" || health.tagged(proj.Tagging) || health.linked(proj.Items) {
 			continue
 		}
 		for _, line := range e.Store.Log(proj.Slug, 200) {
@@ -180,8 +184,10 @@ func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limi
 		return nil, weeklyReviewKBErr(err)
 	}
 	var out []modapi.WeeklyReviewMeeting
+	health := weeklyReviewKBHealth{st: e.Store}
 	for _, r := range e.Store.Recordings() {
-		if !r.IsMeeting() || r.StartedAt.Before(from) || !r.StartedAt.Before(to) {
+		if !r.IsMeeting() || r.StartedAt.Before(from) || !r.StartedAt.Before(to) || health.tagged(r.Tagging) ||
+			health.linked(r.Items) || health.meeting(r.Meeting) || health.meeting(r.ImportedMeeting) {
 			continue
 		}
 		m, err := e.Store.ReadMinutes(r.ID)
@@ -218,6 +224,43 @@ func weeklyReviewKBErr(err error) error {
 // Summarize is one call of the information-processing model (purpose kb, as memory dreaming's).
 func (p weeklyReviewPort) Summarize(ctx context.Context, system, user string, maxTokens int) (string, error) {
 	return p.s.purposeModel("kb").Complete(ctx, system, user, maxTokens)
+}
+
+// weeklyReviewKBHealth recognizes what in the knowledge base is marked as health, so a review never reads it: an
+// entry tagged health, a document in the health category (or marked sensitive with no category, which could be), and a
+// project or meeting linked to such an item (a doctor's appointment on the calendar, a health document).
+type weeklyReviewKBHealth struct{ st *kb.Store }
+
+// weeklyReviewHealthTags are the tags that mark an entry as about health: the tagger writes English tags, and older
+// entries may carry the Chinese one.
+var weeklyReviewHealthTags = []string{"health", "健康"} // i18n-ignore: tag values the knowledge base holds
+
+func (h weeklyReviewKBHealth) tagged(t kb.Tagging) bool {
+	return slices.ContainsFunc(t.Tags, func(tag string) bool {
+		return slices.ContainsFunc(weeklyReviewHealthTags, func(health string) bool { return strings.EqualFold(strings.TrimSpace(tag), health) })
+	})
+}
+
+// item says whether the item kind/id is a health one; an item that is not there is not.
+func (h weeklyReviewKBHealth) item(kind, id string) bool {
+	it, ok := h.st.Item(kind, id)
+	if !ok {
+		return false
+	}
+	category := strings.TrimSpace(it.Category)
+	return strings.EqualFold(category, categoryHealth) || it.Sensitive && category == "" || h.tagged(it.Tagging)
+}
+
+// linked says whether any of refs ("<kind>/<id>") is a health item.
+func (h weeklyReviewKBHealth) linked(refs []string) bool {
+	return slices.ContainsFunc(refs, func(ref string) bool {
+		kind, id, ok := strings.Cut(ref, "/")
+		return ok && h.item(kind, id)
+	})
+}
+
+func (h weeklyReviewKBHealth) meeting(m *recordingwire.MeetingRef) bool {
+	return m != nil && h.item(m.Kind, m.ID)
 }
 
 // weeklyReviewDates are the local dates (YYYY-MM-DD) [from, to) touches, in order (a month at most).
