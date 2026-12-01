@@ -163,6 +163,9 @@ class NativeColors {
   readonly patchRemovedFill: ResourceColor = $r('app.color.persona_patch_removed_fill');
   readonly buttonPrimaryShadow: ResourceColor = $r('app.color.persona_button_primary_shadow');
   readonly readinessShadow: ResourceColor = $r('app.color.persona_readiness_shadow');
+  readonly swipeDangerBg: ResourceColor = $r('app.color.persona_swipe_danger_bg');
+  readonly swipeWarningBg: ResourceColor = $r('app.color.persona_swipe_warning_bg');
+  readonly swipePositiveBg: ResourceColor = $r('app.color.persona_swipe_positive_bg');
 }
 
 export const Colors: NativeColors = new NativeColors();

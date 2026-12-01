@@ -400,12 +400,12 @@ export struct InboxWorkspacePage {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph(this.workspace.isHandled(row) ? $r('sys.symbol.arrow_counterclockwise') : Symbols.check)
-          .fontSize('18vp').fontColor([Colors.onAction])
+          .fontSize('18vp').fontColor([Color.White])
         Text(tr(this.workspace.isHandled(row) ? 'reopen' : 'done'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
-    .backgroundColor(Colors.positive)
+    .backgroundColor(Colors.swipePositiveBg)
     .height('100%')
     .constraintSize({ minWidth: 76 })
     .borderRadius(PhoneStyle.cardRadius)
@@ -906,7 +906,7 @@ export struct InboxWorkspacePage {
               .padding({left:14,right:14,top:12,bottom:12}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
               .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
               .shadow(PhoneStyle.cardElevation(this.environment.dark))
-          }.swipeAction(binding.value.kind === 'inbox' && this.workspace.canWrite() ? {
+          }.swipeAction(binding.value.kind === 'inbox' && this.model.connected && this.workspace.canWrite() ? {
             start: {
               builder: () => this.inboxSwipeStart(binding.value),
               actionAreaDistance: 56,

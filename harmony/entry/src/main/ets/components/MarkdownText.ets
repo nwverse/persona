@@ -11,8 +11,14 @@ import {
   IncrementalMarkdownCache,
   KeyedMarkdownBlock,
   countCodeLines,
+  fastTextHash,
   formatCodeLanguageBadge,
   formatCodeLineCount,
+  inlineNodeContentKey,
+  isMarkdownMessageReplacement,
+  markdownBlockContentKey,
+  markdownTableCellKey,
+  markdownTableRowKey,
   trimCodeForCopy
 } from '../core/StreamMarkdown';
 import { Tokens } from '../design/Tokens';
@@ -54,6 +60,7 @@ export struct MarkdownText {
   @Local private wrappedCodeKeys: string[] = [];
   private copyResetTimer: number = -1;
   private disposed: boolean = false;
+  private prevText: string = '';
   private codeMetricsCache: Map<string, CodeBlockMetrics> = new Map();
   @Local foreground: ResourceColor = $r('sys.color.font_primary');
   @Local secondary: ResourceColor = $r('sys.color.font_secondary');
@@ -66,11 +73,15 @@ export struct MarkdownText {
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.prevText = this.text;
     this.entries = this.cache.update(this.text);
   }
   aboutToDisappear(): void {
     this.disposed = true;
+    this.prevText = '';
     this.wrappedCodeKeys = [];
+    this.copiedCodeKey = '';
+    this.pressedCodeKey = '';
     this.codeMetricsCache.clear();
     if (this.copyResetTimer !== -1) {
       clearTimeout(this.copyResetTimer);
@@ -78,16 +89,29 @@ export struct MarkdownText {
     }
   }
   @Monitor('text') textChanged(): void {
-    this.entries = this.cache.update(this.text);
-    if (this.wrappedCodeKeys.length > 0) {
+    const nextText = this.text;
+    const replaced = isMarkdownMessageReplacement(this.prevText, nextText);
+    this.prevText = nextText;
+    if (replaced) {
+      this.cache.reset();
+      this.wrappedCodeKeys = [];
+      this.copiedCodeKey = '';
+      this.pressedCodeKey = '';
+      if (this.copyResetTimer !== -1) {
+        clearTimeout(this.copyResetTimer);
+        this.copyResetTimer = -1;
+      }
+    }
+    this.entries = this.cache.update(nextText);
+    if (!replaced && this.wrappedCodeKeys.length > 0) {
       this.wrappedCodeKeys = this.wrappedCodeKeys.filter((key: string) =>
         this.entries.some((entry: KeyedMarkdownBlock) => key === entry.key || key.startsWith(entry.key + '.'))
       );
     }
-    if (this.copiedCodeKey && !this.entries.some((entry: KeyedMarkdownBlock) => this.copiedCodeKey === entry.key || this.copiedCodeKey.startsWith(entry.key + '.'))) {
+    if (!replaced && this.copiedCodeKey && !this.entries.some((entry: KeyedMarkdownBlock) => this.copiedCodeKey === entry.key || this.copiedCodeKey.startsWith(entry.key + '.'))) {
       this.copiedCodeKey = '';
     }
-    if (this.pressedCodeKey && !this.entries.some((entry: KeyedMarkdownBlock) => this.pressedCodeKey === entry.key || this.pressedCodeKey.startsWith(entry.key + '.'))) {
+    if (!replaced && this.pressedCodeKey && !this.entries.some((entry: KeyedMarkdownBlock) => this.pressedCodeKey === entry.key || this.pressedCodeKey.startsWith(entry.key + '.'))) {
       this.pressedCodeKey = '';
     }
   }
@@ -348,7 +372,7 @@ export struct MarkdownText {
     promptBody: boolean = false, italicDefault: boolean = false) {
     Text() {
       ForEach(nodes, (node: MarkdownInline) => this.inlineNode(node, weight, italicDefault, '', quiet, readingBody),
-        (node: MarkdownInline, index: number) => String(index))
+        (node: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(node))
     }
       .fontSize(promptBody ? String(this.promptBodyVp) + 'vp' :
         readingBody && (this.scaleAgentProse || this.fixedType) ? String(this.agentBodyVp) + 'vp' : this.readingFont(size))
@@ -365,7 +389,7 @@ export struct MarkdownText {
       ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child,
         node.kind === 'bold' ? (this.chatReply ? FontWeight.Medium : FontWeight.Bold) : weight,
         italic || node.kind === 'italic', node.kind === 'link' ? node.url : url, quiet, readingBody),
-        (child: MarkdownInline, index: number) => String(index))
+        (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
         .fontSize(node.kind === 'code' ? this.readingFont(this.chatReply ? 16 : Tokens.meta) : undefined)
@@ -384,7 +408,7 @@ export struct MarkdownText {
       ForEach(markdownProseRuns(node.text), (run: MarkdownProseRun) => {
         Span(run.text).fontSize(this.proseFont(run.han))
           .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-      }, (run: MarkdownProseRun, index: number) => String(index))
+      }, (run: MarkdownProseRun, index: number) => String(index) + ':' + (run.han ? 'h:' : 'l:') + fastTextHash(run.text))
     } else {
       Span(node.text).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
@@ -577,7 +601,7 @@ export struct MarkdownText {
       Column() {
         Column({ space: Tokens.gap }) {
           ForEach(block.children, (child: MarkdownBlock, index: number) => this.blockView(child, index === 0, blockKey + '.q' + String(index), true),
-            (_child: MarkdownBlock, index: number) => 'quote.' + String(index))
+            (child: MarkdownBlock, index: number) => 'quote.' + String(index) + '.' + markdownBlockContentKey(child))
         }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -593,7 +617,7 @@ export struct MarkdownText {
     } else if (block.kind === 'list') {
       Column({ space: this.dockPlan ? this.readingPoints(Tokens.body)*0.2 : Tokens.gap }) {
         ForEach(block.items, (item: MarkdownBlock, index: number) => this.listItem(item, blockKey + '.l' + String(index), quoted),
-          (_item: MarkdownBlock, index: number) => 'list.' + String(index))
+          (item: MarkdownBlock, index: number) => 'list.' + String(index) + '.' + markdownBlockContentKey(item))
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({top:this.dockPlan && !first ? Math.max(0,this.readingPoints(Tokens.body)*0.2-6) : 0})
     } else if (block.kind === 'table') {
@@ -601,7 +625,7 @@ export struct MarkdownText {
         Scroll() {
           Column({ space: 0 }) {
             ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.tableRow(row, block, rowIndex),
-              (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
+              (row: MarkdownTableRow, index: number) => 'row.' + String(index) + '.' + markdownTableRowKey(row))
           }
             .backgroundColor(this.effectiveTableSurface())
             .borderRadius(12)
@@ -618,7 +642,7 @@ export struct MarkdownText {
       } else {
         Column({ space: 0 }) {
           ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.tableRow(row, block, rowIndex),
-            (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
+            (row: MarkdownTableRow, index: number) => 'row.' + String(index) + '.' + markdownTableRowKey(row))
         }
           .width(this.fitContent ? undefined : '100%')
           .backgroundColor(this.effectiveTableSurface())
@@ -638,7 +662,7 @@ export struct MarkdownText {
       Text(item.marker).fontSize(this.dockPlan ? this.readingFont(Tokens.body) : Tokens.body).fontColor(this.effectiveSecondary())
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, index: number) => this.blockView(child, index === 0, itemKey + '.i' + String(index), quoted),
-          (_child: MarkdownBlock, index: number) => 'item.' + String(index))
+          (child: MarkdownBlock, index: number) => 'item.' + String(index) + '.' + markdownBlockContentKey(child))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(VerticalAlign.Top).padding({left:this.dockPlan ? this.readingPoints(Tokens.body)*0.65 : 0})
   }
@@ -652,7 +676,7 @@ export struct MarkdownText {
       }
       Row() {
         ForEach(row.cells, (cell: MarkdownInline[], index: number) => this.tableCell(cell, table, index, row.header),
-          (_cell: MarkdownInline[], index: number) => 'cell.' + String(index))
+          (cell: MarkdownInline[], index: number) => 'cell.' + String(index) + '.' + markdownTableCellKey(cell))
       }
         .alignItems(VerticalAlign.Top)
         .backgroundColor(row.header

@@ -954,7 +954,7 @@ export class TodoWorkspace {
     if (this.rejectGoneTarget(todo)) return;
     const owner = this.capture(undefined);
     if (!owner || !todo.id || todo.manager && todo.manager !== owner.managerId) { this.error = 'offline'; return; }
-    this.flushSelectedDraft().catch(() => undefined);
+    const flushed = this.flushSelectedDraft().catch(() => undefined);
     this.revision++;
     if (this.selected.id!==todo.id || this.selected.manager!==todo.manager) this.detailReadOnly=false;
     this.selected = todo;
@@ -965,6 +965,8 @@ export class TodoWorkspace {
     this.error = '';
     const snapshot = this.capture(todo);
     if (!snapshot) return;
+    await flushed;
+    if (!this.owns(snapshot)) return;
     try {
       const saved = Wire.parse(await snapshot.client.loadView(this.draftStorageKey(snapshot, todo)));
       if (!this.owns(snapshot)) return;
@@ -1019,6 +1021,8 @@ export class TodoWorkspace {
 
   private async restoreDraft(owner: TodoOwnerSnapshot, todo: TodoWorkspaceItem): Promise<void> {
     try {
+      await this.draftWrites.catch(() => undefined);
+      if (!this.owns(owner, false)) return;
       const saved = Wire.parse(await owner.client.loadView(this.draftStorageKey(owner, todo)));
       if (!this.owns(owner, false)) return;
       this.titleDraft = Wire.text(saved, 'title', this.titleDraft);
@@ -1047,7 +1051,10 @@ export class TodoWorkspace {
     const rootScope = this.rootScope, scope = this.ownerScope, group = this.groupId, key = 'todo:draft:' + JSON.stringify(this.draftIdentity(this.groupId,this.managerId,this.selected));
     const value = JSON.stringify(Wire.payload(['title', 'notes'], [this.titleDraft, this.notesDraft])), epoch = client.viewRevision(key);
     const current = (): boolean => root.scope() === rootScope && client.scope() === scope && root.profile.id === group;
-    this.draftWrites = this.draftWrites.catch(() => {}).then(async () => { if (current()) await client.saveView(key, value, epoch); })
+    if (!current()) return this.draftWrites;
+    // Invoke saveView synchronously while the owning profile/scope is active so viewKey(key) binds before hub/profile changes.
+    const write = client.saveView(key, value, epoch);
+    this.draftWrites = this.draftWrites.catch(() => {}).then(async () => { await write; })
       .catch(() => { if (current()) this.error = 'draft_save_failed'; });
     return this.draftWrites;
   }

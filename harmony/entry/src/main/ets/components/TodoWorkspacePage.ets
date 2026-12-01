@@ -753,12 +753,12 @@ export struct TodoWorkspacePage {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph(this.completionShown(todo) ? $r('sys.symbol.arrow_counterclockwise') : Symbols.check)
-          .fontSize('18vp').fontColor([Colors.onAction])
+          .fontSize('18vp').fontColor([Color.White])
         Text(tr(this.completionShown(todo) ? 'reopen' : 'todo_complete'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
-    .backgroundColor(Colors.positive)
+    .backgroundColor(Colors.swipePositiveBg)
     .height('100%')
     .constraintSize({ minWidth: 80 })
     .borderRadius(PhoneStyle.cardRadius)
@@ -770,11 +770,11 @@ export struct TodoWorkspacePage {
     if (this.completionShown(todo)) {
       Button({ type: ButtonType.Normal }) {
         Row({ space: Tokens.spaceXs }) {
-          SymbolGlyph($r('sys.symbol.trash')).fontSize('18vp').fontColor([Colors.onAction])
-          Text(tr('delete')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+          SymbolGlyph($r('sys.symbol.trash')).fontSize('18vp').fontColor([Color.White])
+          Text(tr('delete')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
         }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
       }
-      .backgroundColor(Colors.danger)
+      .backgroundColor(Colors.swipeDangerBg)
       .height('100%')
       .constraintSize({ minWidth: 80 })
       .borderRadius(PhoneStyle.cardRadius)

@@ -1,4 +1,4 @@
-import { MarkdownBlock, parseMarkdown } from './Markdown';
+import { MarkdownBlock, MarkdownInline, MarkdownTableRow, parseMarkdown } from './Markdown';
 
 export interface StreamChunkSplit {
   done: string[];
@@ -157,6 +157,40 @@ export function fastTextHash(value: string): string {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(36) + ':' + String(value.length);
+}
+
+/** Deterministic content key for nested inline Markdown nodes (prevents ForEach from skipping streaming/recycled spans). */
+export function inlineNodeContentKey(node: MarkdownInline): string {
+  if (!node.children.length) {
+    return node.kind + ':' + node.url + ':' + fastTextHash(node.source || node.text);
+  }
+  const childSig = node.children.map((child: MarkdownInline) => inlineNodeContentKey(child)).join(',');
+  return node.kind + ':' + node.url + ':' + fastTextHash((node.source || node.text) + '\u001f' + childSig);
+}
+
+/** Deterministic content key for nested quote/list Markdown blocks inside Repeat-reused containers. */
+export function markdownBlockContentKey(block: MarkdownBlock): string {
+  if (block.source) {
+    return block.kind + ':' + block.marker + ':' + block.language + ':' + fastTextHash(block.source);
+  }
+  const inlineSig = block.inlines.map((n: MarkdownInline) => inlineNodeContentKey(n)).join('|');
+  const childSig = block.children.map((c: MarkdownBlock) => markdownBlockContentKey(c)).join('|');
+  const itemSig = block.items.map((item: MarkdownBlock) => markdownBlockContentKey(item)).join('|');
+  const rowSig = block.rows.map((r: MarkdownTableRow) => markdownTableRowKey(r)).join('|');
+  return block.kind + ':' + block.marker + ':' + block.language + ':' +
+    fastTextHash([block.text, inlineSig, childSig, itemSig, rowSig].join('\u001e'));
+}
+
+export function markdownTableCellKey(cell: MarkdownInline[]): string {
+  return fastTextHash(cell.map((n: MarkdownInline) => inlineNodeContentKey(n)).join('|'));
+}
+
+export function markdownTableRowKey(row: MarkdownTableRow): string {
+  return (row.header ? 'h:' : 'b:') + fastTextHash(row.cells.map((cell: MarkdownInline[]) => markdownTableCellKey(cell)).join('||'));
+}
+
+export function isMarkdownMessageReplacement(prevText: string, nextText: string): boolean {
+  return prevText.length > 0 && !nextText.startsWith(prevText);
 }
 
 class CachedChunk {

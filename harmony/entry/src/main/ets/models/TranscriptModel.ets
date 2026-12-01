@@ -218,9 +218,10 @@ export class TranscriptModel {
     if (!this.liveSubscription) return Promise.resolve();
     const payload = boundedTranscriptCache(this.reducer.snapshot());
     if (payload === this.lastPersistedPayload) return Promise.resolve();
-    this.lastPersistedPayload = payload;
     this.lastPersistAt = Date.now();
-    return this.local.put('transcript:' + this.key, payload).then(() => undefined, (error: Error) => {
+    return this.local.put('transcript:' + this.key, payload).then(() => {
+      this.lastPersistedPayload = payload;
+    }, (error: Error) => {
       this.persistDirty = true;
       if (this.active) this.failure(error);
     });

@@ -1584,8 +1584,11 @@ export class InboxWorkspace {
   }
 
   async processInboxRow(row: ResourceRow): Promise<boolean> {
-    if (!this.canWrite() || this.referenceMode || row.kind !== 'inbox' || !row.id) return false;
-    const owner = this.capture(row), nextDone = !done(row), path = this.targetActionPath(row, 'done');
+    if (!this.canWrite() || this.referenceMode || row.kind !== 'inbox' || !row.id || !this.client?.connected) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(row); }
+    catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return false; }
+    const nextDone = !done(row), path = this.targetActionPath(row, 'done');
     this.writeOutbound = false; this.writeState = 'saving'; this.error = '';
     try {
       const result = await owner.repo.call(path, 'POST', Wire.payload(['done'], [nextDone]), '', () => this.owns(owner, false), false, this.acknowledgeEntry(row));

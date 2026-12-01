@@ -21,6 +21,7 @@ import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { deviceLook } from '../models/DeviceLook';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { compactTreeInset, deduplicateAgentPlace } from '../core/FoldPosture';
+import { fastTextHash } from '../core/StreamMarkdown';
 import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 
@@ -1019,7 +1020,7 @@ export struct ProjectsPage {
         GridRow({columns:this.narrowOutline() ? 1 : 2,gutter:{x:12,y:12}}) {
           ForEach(this.detailSessions,(line:ProjectLine) => {
             this.spaceCard(line.agent!,line.paneName,line.starter,this.target)
-          },(line:ProjectLine) => line.key + ':' + (line.agent?.row.title || '') + ':' + (line.agent?.state || '') + ':' + line.paneName + ':' + line.starter)
+          },(line:ProjectLine) => line.key + ':' + fastTextHash(line.agent?.row.raw || '') + ':' + (line.agent?.state || '') + ':' + (line.agent?.stateLabel || '') + ':' + String(line.agent?.rank || 0) + ':' + (line.agent?.tab || '') + ':' + (line.agent?.runtime || '') + ':' + (line.agent?.model || '') + ':' + (line.agent?.preview || '') + ':' + line.paneName + ':' + line.starter + ':' + (line.agent ? this.pendingDescription(line.agent!) : ''))
           if (this.catalog.tree(this.target)?.canStart) GridCol({span:1}) {
             Column({space:8}) {
               SymbolGlyph(Symbols.plus).fontSize('22vp').fontColor([Colors.link])

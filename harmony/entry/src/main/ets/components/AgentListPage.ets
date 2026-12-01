@@ -12,6 +12,7 @@ import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
 import { recommendedOptionTitle, interactionToolName } from '../models/InteractionDecision';
 import { agentPaneSource } from '../core/AgentListAdapter';
 import { herdrTabName } from '../core/SessionNaming';
+import { fastTextHash } from '../core/StreamMarkdown';
 import { WorktreeChange } from '../models/WorktreeActions';
 import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
@@ -809,7 +810,7 @@ export struct AgentListPage {
                 .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
               if (card.quickOptions().length) this.decisionChoices(card,binding)
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
-          },(card:AgentDecisionCard) => card.key + ':' + card.request.status + ':' + card.request.kind + ':' + card.preview)
+          },(card:AgentDecisionCard) => card.key + ':' + card.request.revision + ':' + card.request.status + ':' + fastTextHash(card.request.raw))
         }.width('100%').padding({bottom:19})
         if (!this.detachedDecisionRows && !this.endsSurface(binding,'state/needs')) {
           Divider().strokeWidth(1).color(Colors.systemControls && Colors.styleID==='glass' ?
@@ -898,12 +899,12 @@ export struct AgentListPage {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph(this.workspace.canMarkSeen(row) ? Symbols.check : Symbols.expand)
-          .fontSize('18vp').fontColor([Colors.onAction])
+          .fontSize('18vp').fontColor([this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction])
         Text(tr(this.workspace.canMarkSeen(row) ? 'agent_mark_seen' : 'open'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
-    .backgroundColor(this.workspace.canMarkSeen(row) ? Colors.positive : Colors.action)
+    .backgroundColor(this.workspace.canMarkSeen(row) ? Colors.swipePositiveBg : Colors.action)
     .height('100%')
     .constraintSize({ minWidth: 80 })
     .onClick(() => {
@@ -921,12 +922,12 @@ export struct AgentListPage {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph($r(this.workspace.isMuted(row) ? 'sys.symbol.bell' : 'sys.symbol.bell_slash'))
-          .fontSize('18vp').fontColor([Colors.onAction])
+          .fontSize('18vp').fontColor([Color.White])
         Text(tr(this.workspace.isMuted(row) ? 'unmute' : 'mute'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
-    .backgroundColor(Colors.working)
+    .backgroundColor(Colors.swipeWarningBg)
     .height('100%')
     .constraintSize({ minWidth: 80 })
     .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)

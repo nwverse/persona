@@ -679,7 +679,7 @@ struct Index {
     const dx = (event as PanGestureEvent).offsetX;
     const finger = event.fingerList[0];
     const startX = finger ? finger.localX - dx : -1;
-    const leftEdgeOpen = !this.wide() && this.phoneAtRoot && !this.spacesShown && dx > 0 && startX >= 0 && startX < 28;
+    const leftEdgeOpen = !this.wide() && this.phoneAtRoot && !this.spacesShown && !this.anyOverlayOpen() && dx > 0 && startX >= 0 && startX < 28;
     if (leftEdgeOpen) {
       for (const peer of peers) {
         if (peer.isBuiltIn() && peer instanceof PanRecognizer && peer.getDirection() === PanDirection.Horizontal) {

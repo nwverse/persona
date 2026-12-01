@@ -587,6 +587,9 @@
     { "name": "persona_patch_added_fill", "value": "#182CAB69" },
     { "name": "persona_patch_removed_fill", "value": "#1CDA5350" },
     { "name": "persona_button_primary_shadow", "value": "#24007AFF" },
-    { "name": "persona_readiness_shadow", "value": "#1A000000" }
+    { "name": "persona_readiness_shadow", "value": "#1A000000" },
+    { "name": "persona_swipe_danger_bg", "value": "#D93025" },
+    { "name": "persona_swipe_warning_bg", "value": "#B85D00" },
+    { "name": "persona_swipe_positive_bg", "value": "#1B7E39" }
   ]
 }

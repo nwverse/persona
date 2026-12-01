@@ -352,3 +352,35 @@ test('TranscriptModel close() flushes pending dirty deltas automatically', async
   assert.equal(writes.length, 2);
   assert.equal(writes[1].items.at(-1).text, 'final delta');
 });
+
+test('TranscriptModel retries failed LocalStore.put() on next flush() without caching unpersisted payload', async () => {
+  let failNextPut = true;
+  const writes = [];
+  const errors = [];
+  const model = new TranscriptModel(
+    { machine: 'machine-one', session: 'session-retry', id: 'session-retry' },
+    { async call() { return historyPage('h-retry', [1]); }, transport: { send() {} } },
+    {
+      async get() { return ''; },
+      async put(_k, v) {
+        if (failNextPut) {
+          failNextPut = false;
+          throw new Error('disk_full');
+        }
+        writes.push(JSON.parse(v));
+      }
+    },
+    'retry-test',
+    () => {},
+    (err) => { errors.push(err.message); }
+  );
+
+  await model.open();
+  assert.deepEqual(errors, ['disk_full']);
+  assert.equal(writes.length, 0);
+
+  // Subsequent flush() must retry writing the exact same snapshot instead of skipping via lastPersistedPayload!
+  await model.flush();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].history, 'h-retry');
+});

@@ -23,6 +23,19 @@ export struct AssistantBriefCard {
   @Event onOpenTriage: () => void = () => {};
   @Local pastOpen: boolean = false;
   @Local stageWidth: number = 0;
+  private lastItemId: string = '';
+
+  aboutToAppear(): void {
+    this.lastItemId = Wire.text(this.item, 'id');
+  }
+
+  @Monitor('item') onItemChanged(): void {
+    const nextId = Wire.text(this.item, 'id');
+    if (nextId !== this.lastItemId) {
+      this.lastItemId = nextId;
+      this.pastOpen = false;
+    }
+  }
 
   @Computed get body(): Record<string, Object> { return Wire.object(this.item, 'body'); }
   @Computed get hasPastRows(): boolean { return this.rows('failed').length + this.rows('done').length > 0; }

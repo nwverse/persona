@@ -768,6 +768,48 @@ test('TodoWorkspace debounces rapid draft edits by 350ms and flushes immediately
   workspace.close();
 });
 
+test('rapid A -> B -> A Todo switching awaits draft flush before loadView, and profile switch flushes under the old scope', async () => {
+  const harness = makeHarness({ todos: [todo('t1'), todo('t2')] });
+  const workspace = createTodoWorkspace();
+  const flushers = new Set();
+  harness.client.registerBackgroundFlush = (fn) => flushers.add(fn);
+  harness.client.unregisterBackgroundFlush = (fn) => flushers.delete(fn);
+
+  let releaseSave;
+  const origSaveView = harness.client.saveView.bind(harness.client);
+  let delayNextSave = false;
+  harness.client.saveView = async (key, value, epoch) => {
+    if (delayNextSave) {
+      delayNextSave = false;
+      await new Promise((r) => { releaseSave = r; });
+    }
+    return origSaveView(key, value, epoch);
+  };
+
+  await workspace.open(harness.client);
+  await workspace.openRow(workspace.items[0]);
+  workspace.setTitleDraft('Flushed before A->B->A');
+  delayNextSave = true;
+
+  // Rapid A -> B -> A: openRow(B) starts slow saveView, then openRow(A) must await that flush before reading loadView(A)!
+  const openB = workspace.openRow(workspace.items[1]);
+  const openA = workspace.openRow(workspace.items[0]);
+  releaseSave();
+  await openB;
+  await openA;
+  assert.equal(workspace.titleDraft, 'Flushed before A->B->A');
+
+  // Pending debounced draft flushes synchronously under the old hub scope when background flushers run before profile change.
+  workspace.setTitleDraft('Old hub pending draft');
+  const oldScopeKey = 'hub:work:todo:draft:["profile-1","work","t1"]';
+  const flushing = Promise.all([...flushers].map((fn) => fn()));
+  harness.state.profile = { id: 'profile-2', manager: 'other' };
+  harness.state.scope = 'hub:other';
+  await flushing;
+  assert.deepEqual(JSON.parse(harness.state.views.get(oldScopeKey)), { title: 'Old hub pending draft', notes: '' });
+  workspace.close();
+});
+
 for (const editorOpen of [false, true]) {
   test(`a deleted Todo detail stays selected, keeps its draft, and blocks writes when editorOpen=${editorOpen}`, async () => {
     const linked = todo('t1', {

@@ -372,11 +372,11 @@ export struct StarredMessagesSheet {
   @Builder unstarSwipeEnd(star: StarredSnapshot) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
-        SymbolGlyph($r('sys.symbol.star_slash')).fontSize('18vp').fontColor([Colors.onAction])
-        Text(tr('unstar_message')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+        SymbolGlyph($r('sys.symbol.star_slash')).fontSize('18vp').fontColor([Color.White])
+        Text(tr('unstar_message')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
-    .backgroundColor(Colors.danger)
+    .backgroundColor(Colors.swipeDangerBg)
     .height('100%')
     .constraintSize({ minWidth: 88 })
     .borderRadius(Tokens.radiusCard)
