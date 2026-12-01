@@ -17,6 +17,7 @@ import (
 )
 
 func TestExecutionPoolsAreOnlySavedPools(t *testing.T) {
+	needsPoolsModule(t)
 	s, mux := launcherTestService(t)
 	ctx := context.Background()
 
@@ -121,6 +122,7 @@ func TestExecutionPoolsAreOnlySavedPools(t *testing.T) {
 }
 
 func TestExecutionPoolResolveStickyFailoverAndTaskPlanHook(t *testing.T) {
+	needsPoolsModule(t)
 	s, f, _ := modelService(t)
 	mux := http.Handler(s)
 	ctx := context.Background()
@@ -263,6 +265,7 @@ func TestExecutionPoolResolveStickyFailoverAndTaskPlanHook(t *testing.T) {
 }
 
 func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
+	needsPoolsModule(t)
 	s, f, _ := modelService(t)
 	mux := http.Handler(s)
 	ctx := context.Background()
@@ -425,6 +428,7 @@ func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 }
 
 func TestExecutionTopologyProjectPlacementAndModelRuntimeEdges(t *testing.T) {
+	needsPoolsModule(t)
 	s, f, _ := modelService(t)
 	mux := http.Handler(s)
 	ctx := context.Background()
@@ -567,6 +571,7 @@ func TestExecutionPoolLegacyRefIsServerOwned(t *testing.T) {
 }
 
 func TestExecutionPoolResolveMixedHeadroom(t *testing.T) {
+	needsPoolsModule(t)
 	s, f, _ := modelService(t)
 	d := newFleetDevs()
 	s.devs = d
@@ -611,6 +616,7 @@ func TestExecutionPoolAgentStartRequiresMachineOrPool(t *testing.T) {
 // agent_start from a pool tells the node to keep the pool's launcher too: one that is gone by the time the start
 // arrives is refused there, not replaced by another of the same kind (#18442).
 func TestExecutionPoolAgentStartKeepsTheLauncherOnTheNode(t *testing.T) {
+	needsPoolsModule(t)
 	s, f, _ := modelService(t)
 	mux := http.Handler(s)
 	f.sessions["m1"] = nil
@@ -662,6 +668,7 @@ func seedCappedNodePool(t *testing.T, cap int) *Service {
 }
 
 func TestExecutionPoolReserveConcurrentAtomicCap(t *testing.T) {
+	needsPoolsModule(t)
 	s := seedCappedNodePool(t, 2)
 	const workers = 12
 	start := make(chan struct{})
@@ -734,6 +741,7 @@ func TestExecutionPoolReserveConcurrentAtomicCap(t *testing.T) {
 }
 
 func TestExecutionPoolReserveSharesCapWithAssistantAdmission(t *testing.T) {
+	needsPoolsModule(t)
 	s := seedCappedNodePool(t, 1)
 	d := &resourceDevs{
 		fleetDevs: newFleetDevs(),
@@ -773,6 +781,7 @@ func TestExecutionPoolReserveSharesCapWithAssistantAdmission(t *testing.T) {
 }
 
 func TestExecutionPoolReserveTTLExpiry(t *testing.T) {
+	needsPoolsModule(t)
 	oldTTL := poolReservationTTL
 	poolReservationTTL = 40 * time.Millisecond
 	t.Cleanup(func() { poolReservationTTL = oldTTL })
@@ -811,6 +820,7 @@ func TestExecutionPoolReserveTTLExpiry(t *testing.T) {
 }
 
 func TestExecutionPoolReserveSkipsUnlimitedBlockedAndAPI(t *testing.T) {
+	needsPoolsModule(t)
 	s := seedCappedNodePool(t, 0)
 	// Unlimited node pool: resolves cleanly without minting a reservation.
 	res, id, err := s.reserveExecutionPool(t.Context(), proto.ExecutionPoolResolveRequest{Pool: "capped"}, i18n.En)

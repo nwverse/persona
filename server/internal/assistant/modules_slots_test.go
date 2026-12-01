@@ -336,7 +336,7 @@ func TestModuleSwitchSettingChangeAfterApproval(t *testing.T) {
 	}
 
 	set(s, `{"disabled":["switch-test"]}`)
-	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{"switch-test"}) {
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, withOptIn("switch-test")) {
 		t.Fatalf("approved disabled list = %v", got)
 	}
 	if !s.modules.Loaded("switch-test") {
@@ -349,12 +349,12 @@ func TestModuleSwitchSettingChangeAfterApproval(t *testing.T) {
 
 	// A module that is off is still a valid id when the next change restores it.
 	set(off, `null`)
-	if got := ReadModuleSwitch(ctx, st, t.Logf); len(got) != 0 {
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, withOptIn()) {
 		t.Fatalf("null did not restore the default: %v", got)
 	}
 	set(s, `{"disabled":["switch-test"]}`)
 	set(s, `{"disabled":[]}`)
-	if got := ReadModuleSwitch(ctx, st, t.Logf); len(got) != 0 {
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, withOptIn()) {
 		t.Fatalf("an empty list did not restore the default: %v", got)
 	}
 }
@@ -454,7 +454,7 @@ func TestModuleSwitchSettingAcceptsClientOnlyIDs(t *testing.T) {
 	}
 	resultOf(t, done, 5*time.Second)
 	off := ReadModuleSwitch(ctx, st, t.Logf)
-	if !slices.Equal(off, []string{ids[0]}) {
+	if !slices.Equal(off, withOptIn(ids[0])) {
 		t.Fatalf("approved disabled list = %v", off)
 	}
 	next := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{}, ModulesOff: off})
