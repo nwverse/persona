@@ -27,34 +27,40 @@ struct WeeklyReviewSlide: View {
                 if let measures = page.measures, !measures.isEmpty { WeeklyReviewBars(measures: measures) }
             }
         }
-        .frame(maxWidth: Theme.Size.codeSplitMin, alignment: .leading)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("weekly-review-page-\(page.kind.rawValue)")
     }
 }
 
-/// The summary's numbers, in cards.
+/// The summary's numbers, in cards: rows of two (three on a regular width); a last row with fewer cards stretches them
+/// across it, so no row leaves a hole.
 private struct WeeklyReviewNumbers: View {
     let measures: [WeeklyReviewMeasure]
     @Environment(\.horizontalSizeClass) private var width
+    @ScaledMetric(relativeTo: .body) private var padding = Theme.Space.l
 
-    /// Two cards a row on a phone, three on a wider screen, never more than there are numbers.
-    private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: Theme.Space.m),
-              count: max(1, min(measures.count, width == .regular ? 3 : 2)))
+    private var rows: [[WeeklyReviewMeasure]] {
+        let per = width == .regular ? 3 : 2
+        return stride(from: 0, to: measures.count, by: per).map { Array(measures[$0..<min($0 + per, measures.count)]) }
     }
 
     var body: some View {
-        LazyVGrid(columns: columns, spacing: Theme.Space.m) {
-            ForEach(Array(measures.enumerated()), id: \.offset) { _, m in
-                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(m.value, format: .number).font(Theme.Font.presentation).monospacedDigit()
-                    Text(m.label).font(Theme.Font.body).foregroundStyle(.secondary)
+        VStack(spacing: Theme.Space.m) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: Theme.Space.m) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { _, m in
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            Text(m.value, format: .number).font(Theme.Font.presentation).monospacedDigit()
+                            Text(m.label).font(Theme.Font.body).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(padding)
+                        .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                        .accessibilityElement(children: .combine)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(Theme.Space.l)
-                .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-                .accessibilityElement(children: .combine)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -97,6 +103,7 @@ private struct WeeklyReviewItems: View {
 /// Measures as thick bars, largest first as the hub ordered them, each against the largest.
 private struct WeeklyReviewBars: View {
     let measures: [WeeklyReviewMeasure]
+    @ScaledMetric(relativeTo: .body) private var thickness = Theme.Space.m
 
     var body: some View {
         let top = max(1, measures.map(\.value).max() ?? 1)
@@ -114,7 +121,7 @@ private struct WeeklyReviewBars: View {
                             Capsule().fill(Theme.accent).frame(width: g.size.width * CGFloat(m.value) / CGFloat(top))
                         }
                     }
-                    .frame(height: Theme.Space.m)
+                    .frame(height: thickness)
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -125,6 +132,8 @@ private struct WeeklyReviewBars: View {
 /// The owner's messages by day (rows) and hour (columns), each cell as strong as its count against the busiest.
 private struct WeeklyReviewRhythm: View {
     let days: [WeeklyReviewDay]
+    @ScaledMetric(relativeTo: .caption) private var cell = Theme.Space.l
+    @ScaledMetric(relativeTo: .caption) private var dayColumn = Theme.Size.wellXL
 
     var body: some View {
         let top = max(1, days.flatMap(\.hours).max() ?? 1)
@@ -133,7 +142,7 @@ private struct WeeklyReviewRhythm: View {
                 HStack(spacing: Theme.Space.xs) {
                     Text(WeeklyReviewText.shortWeekday(day.date))
                         .font(Theme.Font.caption).foregroundStyle(.secondary)
-                        .frame(width: Theme.Size.wellXL, alignment: .leading)
+                        .frame(width: dayColumn, alignment: .leading)
                     Canvas { context, size in
                         let gap = Theme.Size.rule
                         let w = (size.width - gap * 23) / 24
@@ -148,13 +157,13 @@ private struct WeeklyReviewRhythm: View {
                             }
                         }
                     }
-                    .frame(height: Theme.Space.l)
+                    .frame(height: cell)
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(WeeklyReviewText.rhythmLine(day))
             }
             HStack(spacing: Theme.Space.xs) {
-                Color.clear.frame(width: Theme.Size.wellXL, height: Theme.Size.line)
+                Color.clear.frame(width: dayColumn, height: Theme.Size.line)
                 HStack(spacing: Theme.Space.flush) {
                     ForEach([0, 6, 12, 18], id: \.self) { h in
                         Text(WeeklyReviewText.hour(h)).font(Theme.Font.caption).foregroundStyle(.secondary)

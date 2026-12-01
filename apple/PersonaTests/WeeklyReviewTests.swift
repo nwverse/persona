@@ -55,6 +55,15 @@ import PersonaWire
         #expect(WeeklyReviewText.window(from: "not a date", to: "2026-12-04T17:00:00+08:00").isEmpty)
     }
 
+    @Test func aWideScreenDrawsThePageLargerNeverSmaller() {
+        #expect(WeeklyReviewScale.typeSize(393, owner: .large) == .large)
+        #expect(WeeklyReviewScale.typeSize(834, owner: .large) == .accessibility1)
+        #expect(WeeklyReviewScale.typeSize(1366, owner: .large) == .accessibility2)
+        #expect(WeeklyReviewScale.typeSize(1366, owner: .accessibility4) == .accessibility4)
+        #expect(WeeklyReviewScale.width(393) == .infinity)
+        #expect(WeeklyReviewScale.width(1000) == 1000 * Theme.Size.presentationShare)
+    }
+
     @Test func clockRoundTrips() {
         #expect(WeeklyReviewText.clock(WeeklyReviewText.date(clock: "09:30")) == "09:30")
         #expect(WeeklyReviewText.clock(WeeklyReviewText.date(clock: "17:00")) == "17:00")

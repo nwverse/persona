@@ -589,6 +589,12 @@ nonisolated enum Theme {
         // Wide screens (iPad).
         /// A page meant to be read, not a list (the welcome page): no wider than this, centered.
         static let readable: CGFloat = 560
+        /// The weekly review's presenter (docs/design/DESIGN_SYSTEM.md "Presenting a weekly review"): from these widths a
+        /// page is drawn at a larger Dynamic Type size (accessibility 1, then 2) so it fills the screen like a slide, and
+        /// takes this share of the width.
+        static let presentationRoomy: CGFloat = 700
+        static let presentationWide: CGFloat = 1100
+        static let presentationShare: CGFloat = 0.84
         /// The square a new avatar is cropped in (Settings › Appearance › Avatar › New from Photo): no wider than this,
         /// narrower when the sheet is.
         static let avatarCrop: CGFloat = 320

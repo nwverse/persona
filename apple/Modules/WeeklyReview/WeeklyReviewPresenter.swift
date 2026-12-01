@@ -28,6 +28,7 @@ struct WeeklyReviewPresenter: View {
 private struct WeeklyReviewPager: View {
     let review: WeeklyReview
     @State private var index = WeeklyReviewSample.startPage
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var pages: [WeeklyReviewPage] { review.pages ?? [] }
 
@@ -35,10 +36,13 @@ private struct WeeklyReviewPager: View {
         VStack(spacing: 0) {
             TabView(selection: $index) {
                 ForEach(Array(pages.enumerated()), id: \.offset) { i, page in
-                    // Centred in the height there is; a page taller than that scrolls.
+                    // Centred in the height there is (a page taller than that scrolls), and on a wide screen drawn
+                    // larger, like a slide.
                     GeometryReader { proxy in
                         ScrollView {
                             WeeklyReviewSlide(page: page)
+                                .frame(maxWidth: WeeklyReviewScale.width(proxy.size.width))
+                                .dynamicTypeSize(WeeklyReviewScale.typeSize(proxy.size.width, owner: typeSize))
                                 .padding(.horizontal, Theme.Space.xl)
                                 .padding(.vertical, Theme.Space.l)
                                 .frame(maxWidth: .infinity, minHeight: proxy.size.height)
@@ -120,5 +124,19 @@ private struct WeeklyReviewWaiting: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(review?.title ?? String(localized: "Weekly Review"))
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// How large a page is drawn for the width it has: the owner's own size on a phone; on a wider screen accessibility size
+/// 1, then 2, never below the owner's own, over a share of the width (DESIGN_SYSTEM.md "Presenting a weekly review").
+enum WeeklyReviewScale {
+    static func typeSize(_ width: CGFloat, owner: DynamicTypeSize) -> DynamicTypeSize {
+        let slide: DynamicTypeSize = width >= Theme.Size.presentationWide ? .accessibility2
+            : width >= Theme.Size.presentationRoomy ? .accessibility1 : owner
+        return max(owner, slide)
+    }
+
+    static func width(_ width: CGFloat) -> CGFloat {
+        width >= Theme.Size.presentationRoomy ? width * Theme.Size.presentationShare : .infinity
     }
 }
