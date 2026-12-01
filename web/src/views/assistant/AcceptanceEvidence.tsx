@@ -1,5 +1,6 @@
 import { formatDate, t } from "../../i18n";
 import { fileThumbURL } from "../../lib/api";
+import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { openPanel } from "../../lib/panel";
 import type { ChecklistEntry } from "../../lib/supervision";
 import { normalizedPR, PR_STATUS_FRESH_MS, type Todo } from "../../lib/todos";
@@ -26,7 +27,7 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
     <div className="flex min-w-0 flex-col gap-2 text-meta text-ink-2 select-text [overflow-wrap:anywhere]">
       {entry.evidence && <Markdown text={entry.evidence} small />}
       {agent && entry.evidence && <ReplyFiles text={entry.evidence} mid={agent.machine_id} cwd={agent.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: agent.machine_id, path: file.path, readOnly: true })} />}
-      {entry.by && <span>{t(entry.by.startsWith("agent:") ? "todos.acceptance_agent" : entry.by.startsWith("supervisor:") ? "todos.acceptance_supervisor" : "todos.acceptance_unchecked")}</span>}
+      {entry.by && <span>{entry.by.startsWith("agent:") ? t("todos.acceptance_agent") : entry.by.startsWith("supervisor:") ? t("todos.acceptance_supervisor") : evidenceAuthorLabel(entry.by)}</span>}
       {facts.map((p) => {
         if (!p) return null;
         const age = Date.now() - Date.parse(p.checked_at);

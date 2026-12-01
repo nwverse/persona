@@ -5,6 +5,11 @@ import type { Todo } from "../../lib/todos";
 import { AcceptanceEvidence, evidenceURL } from "./AcceptanceEvidence";
 const todo: Todo = { id: "demo", title: "Preview export", created_at: "", updated_at: "" };
 describe("criterion evidence", () => {
+  it.each(["judge", " judge "])("attributes judge-authored checks instead of calling them unchecked (%s)", (by) => {
+    const html = renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{ criterion: "Delivery", mark: "met", evidence: "Acceptance verified", by }} />);
+    expect(html).toContain("评审");
+    expect(html).not.toContain("未核对");
+  });
   it("shows a merged observation beside an old waiting claim", () => {
     const html = renderToStaticMarkup(<AcceptanceEvidence todo={{ ...todo, pr_status: {
       url: "https://github.com/example/demo/pull/12", title: "Export preview", state: "merged", draft: false,
