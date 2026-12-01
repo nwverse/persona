@@ -402,6 +402,8 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 		}
 		if p.Kind == proto.ExecutionPoolNode {
 			// Native local-login channel ("native:<runtime>"): valid even before any computer reports the login online.
+			// Keep Launcher empty when the caller did not pin one so resolution binds to each computer's actual native
+			// launcher alias (such as a built-in companion or non-shadowed alias) rather than hardcoding nativeRT.
 			if nativeRT, isNative := proto.NativeChannelRuntime(c.Spec.Channel); isNative {
 				if cands[i].Spec.Runtime == "" {
 					cands[i].Spec.Runtime = nativeRT
@@ -411,8 +413,15 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 				if _, ok := decl.runtimes[nativeRT]; !ok {
 					return p, i18n.Err("assistant-execution.reason_runtime_unknown", i18n.Args{"runtime": nativeRT})
 				}
-				if cands[i].Launcher == "" {
-					cands[i].Launcher = nativeRT
+				if _, reported := decl.channels[cands[i].Spec.Channel]; reported {
+					v := decl.judge(cands[i].Spec, "")
+					if v.blocked() {
+						return p, v.err()
+					}
+					cands[i].Spec.Model = v.spec.Model
+					cands[i].Spec.Effort = v.spec.Effort
+				} else if cands[i].Spec.Model == "default" {
+					cands[i].Spec.Model = ""
 				}
 				continue
 			}
@@ -425,6 +434,8 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 				cands[i].Launcher = v.launcher
 				cands[i].Spec.Runtime = v.spec.Runtime
 				cands[i].Spec.Channel = v.spec.Channel
+				cands[i].Spec.Model = v.spec.Model
+				cands[i].Spec.Effort = v.spec.Effort
 			} else if c.Launcher == "" && (c.Spec.Runtime != "" || c.Spec.Channel != "" || c.Spec.Model != "") {
 				// Runtime-optional or channel-optional candidate: keep unspecified dimensions empty for late
 				// per-machine resolution, while validating any explicitly declared runtime/channel/model now.
@@ -439,11 +450,22 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 						if !ok {
 							return p, i18n.Err("assistant-execution.reason_channel_unknown", i18n.Args{"channel": c.Spec.Channel})
 						}
-						if c.Spec.Model != "" && len(ch.Models) > 0 {
-							if _, _, listed := findModel(ch, c.Spec.Model); !listed {
+						if cands[i].Spec.Model == "default" {
+							if _, _, listed := findModel(ch, cands[i].Spec.Model); !listed {
+								cands[i].Spec.Model = ""
+							}
+						}
+						if cands[i].Spec.Model != "" {
+							m, suffixEffort, listed := findModel(ch, cands[i].Spec.Model)
+							if listed {
+								cands[i].Spec.Model = m.Canonical
+								if cands[i].Spec.Effort == "" {
+									cands[i].Spec.Effort = suffixEffort
+								}
+							} else if proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed {
 								return p, i18n.Err("assistant-execution.reason_model_not_offered", i18n.Args{
 									"channel": cmp.Or(ch.DisplayName, ch.Name),
-									"model":   c.Spec.Model,
+									"model":   cands[i].Spec.Model,
 								})
 							}
 						}
