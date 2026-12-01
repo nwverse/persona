@@ -121,6 +121,87 @@ describe("OverviewNeedsYouDecisions", () => {
     expect(noCardEl.textContent).toContain("No chat card sent; confirm plan");
   });
 
+  it("falls back to detail review instead of posting accept when ask carries resume_terminal or terminal_option", async () => {
+    const fetchMock = vi.fn(async () => Response.json({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const terminalResumeOption: Todo = {
+      id: "todo_term_opt",
+      title: "Resume paused agent",
+      origin: "dir-build",
+      effective_direction_id: "dir-build",
+      effective_direction_name: "Build",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "dir-build", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Resume in terminal" }] },
+      ask: {
+        outcome: "decide",
+        asked_at: at,
+        verdict: "Resume or restart?",
+        options: [{ label: "Resume in terminal" }, { label: "Start fresh" }],
+        terminal_option: "Resume in terminal",
+        resume_terminal: { machine_id: "box-1", session_id: "sess-1" },
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+
+    const resumeLinkOnly: Todo = {
+      id: "todo_term_link",
+      title: "Inspect stalled worker",
+      origin: "dir-build",
+      effective_direction_id: "dir-build",
+      effective_direction_name: "Build",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "dir-build", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Inspect terminal" }] },
+      ask: {
+        outcome: "decide",
+        asked_at: at,
+        verdict: "Worker paused",
+        options: [{ label: "Continue" }, { label: "Cancel" }],
+        resume_terminal: { machine_id: "box-1", session_id: "sess-2" },
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 1 },
+    };
+
+    const terminalOptionOnly: Todo = {
+      id: "todo_term_label_only",
+      title: "Manual terminal resume",
+      origin: "dir-build",
+      effective_direction_id: "dir-build",
+      effective_direction_name: "Build",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "dir-build", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Resume manually" }] },
+      ask: {
+        outcome: "decide",
+        asked_at: at,
+        verdict: "Manual resume required",
+        options: [{ label: "Open terminal" }, { label: "Abort" }],
+        terminal_option: "Open terminal",
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 2 },
+    };
+
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[terminalResumeOption, resumeLinkOnly, terminalOptionOnly]} />));
+
+    for (const [id, hiddenOption] of [
+      ["todo_term_opt", "Resume in terminal"],
+      ["todo_term_link", "Continue"],
+      ["todo_term_label_only", "Open terminal"],
+    ] as const) {
+      const card = host.querySelector(`[data-overview-decision="${id}"]`)!;
+      expect(card).not.toBeNull();
+      const buttons = [...card.querySelectorAll<HTMLButtonElement>("button")];
+      expect(buttons.map((b) => b.textContent)).toEqual([t("approval-impact.review")]);
+      expect(buttons.some((b) => b.textContent?.includes(hiddenOption))).toBe(false);
+      await act(async () => buttons[0].click());
+      expect(location.pathname + location.search).toBe(`/todos?id=${id}`);
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("treats HTTP 409 as already handled, refreshes todos, and preserves the manager header without an error toast", async () => {
     const toastSpy = vi.spyOn(atoms, "toast");
     const calls: { url: string; method?: string; headers?: Record<string, string> }[] = [];

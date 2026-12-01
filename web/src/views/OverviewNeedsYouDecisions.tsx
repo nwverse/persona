@@ -15,11 +15,17 @@ import { Button, toast } from "../ui/atoms";
 import { RecommendedTag } from "../ui/RecommendedTag";
 import { StatusMark } from "../ui/StatusMark";
 
-function needsTwoStepReview(todo: Todo): boolean {
+function requiresDetailReview(todo: Todo): boolean {
   const ask = openAsk(todo);
   if (!ask) return true;
   const openRisk = Boolean(todo.view?.asks?.some((a) => a.risk === "open"));
-  return openRisk || ask.why_owner === "irreversible" || ask.why_owner === "visible_to_others" || Boolean(ask.questions?.length);
+  return (
+    openRisk ||
+    ask.why_owner === "irreversible" ||
+    ask.why_owner === "visible_to_others" ||
+    Boolean(ask.questions?.length) ||
+    Boolean(ask.resume_terminal || ask.terminal_option?.trim())
+  );
 }
 
 function decisionDirectionName(
@@ -48,7 +54,7 @@ function OverviewDecisionRow({ todo }: { todo: Todo }) {
   const direction = decisionDirectionName(todo, directionNames, conversations);
   const detail = ask?.question?.trim() || ask?.verdict?.trim() || review?.reason?.trim() || review?.note?.trim() || "";
   const options = ask ? askOptions(ask) : [];
-  const canQuickPick = Boolean(ask?.asked_at && options.length > 0 && !needsTwoStepReview(todo));
+  const canQuickPick = Boolean(ask?.asked_at && options.length > 0 && !requiresDetailReview(todo));
   const to: Route = { name: "todos", id: todo.id, ...(todo.manager ? { manager: todo.manager } : {}) };
 
   const pick = async (option: string) => {
