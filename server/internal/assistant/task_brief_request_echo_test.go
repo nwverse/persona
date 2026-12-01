@@ -3,8 +3,12 @@ package assistant
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestRequestEchoIsNotAnExtraAcceptanceCriterion(t *testing.T) {
@@ -60,5 +64,74 @@ func TestRequestEchoIsFilteredOnBriefReads(t *testing.T) {
 		if len(got.Supervision.DoneWhen) != 1 || len(got.Supervision.Reviews[0].Checks) != 1 || got.Brief.Request.Text != request {
 			t.Fatalf("%s: done_when=%v checks=%v request=%+v", name, got.Supervision.DoneWhen, got.Supervision.Reviews[0].Checks, got.Brief.Request)
 		}
+	}
+}
+
+func TestZeroCriteriaGoalCheckIsProjectedWithoutChangingScope(t *testing.T) {
+	goal := "Research the capability levels and wait for my approval."
+	artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/report.html"}
+	task := Todo{Supervision: &Supervision{State: reviewUserCheck, DoneWhen: []string{}, Reviews: []TaskReview{{Verdict: reviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Evidence: "Report ready", Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}}}
+	before, _ := json.Marshal(task)
+	brief := TaskBrief{briefRecord: briefRecord{Goal: goal, Request: &BriefRequest{Text: goal}}, Criteria: []string{}}
+	got := withoutRequestEcho(task, brief)
+	if got.GoalReview == nil || got.GoalReview.Text != goal || !got.GoalReview.Checked || !got.GoalReview.Met || len(got.GoalReview.Artifacts) != 1 || len(got.Supervision.Reviews[0].Checks) != 0 || len(got.Supervision.DoneWhen) != 0 {
+		t.Fatalf("goal counted or products lost: %+v", got)
+	}
+	again := withoutRequestEcho(got, brief)
+	if !reflect.DeepEqual(again, got) {
+		t.Fatal("goal projection was not idempotent")
+	}
+	got.GoalReview.Artifacts[0].Label = "projection only"
+	after, _ := json.Marshal(task)
+	if string(before) != string(after) {
+		t.Fatal("projection changed persisted input")
+	}
+	brief.Criteria = []string{goal}
+	task.Supervision.DoneWhen = []string{goal}
+	formal := withoutRequestEcho(task, brief)
+	if formal.GoalReview != nil || len(formal.Supervision.DoneWhen) != 1 || len(formal.Supervision.Reviews[0].Checks) != 1 {
+		t.Fatal("formal criterion was reclassified")
+	}
+}
+
+func TestZeroCriteriaResearchGoalOnListAndDetailReads(t *testing.T) {
+	s, _ := newQuietService(t)
+	task, err := s.createTaskTodo(t.Context(), "Research report", "", "conv1", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal := "Research the levels and get my approval before closing."
+	_, err = s.putTaskBrief(t.Context(), briefRecord{taskContract: taskContract{WorkMode: assistantwire.WorkModeResearch}, StartedBy: briefByOwner, Goal: goal, Request: &BriefRequest{Text: goal}, DoneWhen: []string{}}, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.Supervision = &Supervision{State: reviewUserCheck, DoneWhen: []string{}, Reviews: []TaskReview{{Verdict: reviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/report.html"}}}}}}}
+	for name, read := range map[string]func(Todo) Todo{"detail": s.withBrief, "list": func(v Todo) Todo { return s.withBriefFrom(v, s.briefLinksNow()) }} {
+		got := read(task)
+		if got.GoalReview == nil || got.GoalReview.Text != goal || len(got.Supervision.Reviews[0].Checks) != 0 || len(got.Brief.Criteria) != 0 || got.Brief.WorkModeNow != assistantwire.WorkModeResearch || len(got.GoalReview.Artifacts) != 1 {
+			t.Fatalf("%s misclassified zero-criteria research goal: %+v", name, got)
+		}
+	}
+	if len(task.Supervision.Reviews[0].Checks) != 1 {
+		t.Fatal("read projection changed stored check")
+	}
+}
+
+func TestZeroCriteriaGoalKeepsObservedReferenceProducts(t *testing.T) {
+	const goal = "Read the reference report"
+	const reference = "https://github.com/example/demo/pull/99"
+	at := time.Now().UTC()
+	artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: "checked"}
+	task := Todo{PRURL: "https://github.com/example/demo/pull/12", OtherPRs: []TodoPRStatus{{URL: reference, State: "merged", HeadOID: "current", CheckedAt: at}}, Supervision: &Supervision{Reviews: []TaskReview{{At: at, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}}}
+	brief := TaskBrief{briefRecord: briefRecord{Goal: goal}, Criteria: []string{}}
+	got := withoutRequestEcho(task, brief)
+	if got.GoalReview == nil || got.GoalReview.Artifacts[0].ObservedState != "merged" || got.GoalReview.Artifacts[0].HeadOid != "checked" {
+		t.Fatalf("lost goal product observation or proof: %+v", got.GoalReview)
+	}
+	if !slices.Contains(observedPRsExcept(task, nil), reference) || slices.Contains(polledPRs(task), reference) {
+		t.Fatal("goal reference lost its observation or acquired a delivery role")
+	}
+	if task.Supervision.Reviews[0].Checks[0].Artifacts[0].ObservedState != "" {
+		t.Fatal("projected observation rewrote stored check")
 	}
 }

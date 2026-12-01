@@ -1,3 +1,5 @@
+import { TaskGoal } from "./TaskGoal";
+import TaskDeliverables from "./TaskDeliverables";
 import { lazy, Suspense, useId, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { resultExtras } from "../../lib/brief";
@@ -50,6 +52,7 @@ export function ReviewChecklist({
   const extras = todo.done_at ? resultExtras(todo) : undefined;
   const hasReviewNote = Boolean(review?.note && review.note !== todo.ask?.summary);
   const hasAutoReview = Boolean(autoReviewLine(sup));
+  if (todo.goal_review) return <section data-testid="review-goal" className="mt-3 text-meta"><TaskGoal todo={todo} /><TaskDeliverables todo={todo} /></section>;
   if (compact && list.length === 0 && !extras && !parked && !hasReviewNote && !hasAutoReview) {
     return (
       <section

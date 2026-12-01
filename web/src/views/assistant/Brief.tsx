@@ -1,3 +1,4 @@
+import { TaskGoal, GoalReturn } from "./TaskGoal";
 // The `brief` item of a morning or evening routine's conversation: the fixed part of the run (what waits for the user,
 // what happened in the last hours, what is to be verified), as the hub worked it out when the run started; the same
 // rows as the Lark card, with an Accept button for each task to verify and a Handled button for each question that can wait
@@ -167,7 +168,7 @@ export function AcceptRow({ row, verification, stacked = false, admission, onBus
           </div>
         )}
         {row.detail && <div className={cx("text-label text-ink-2 [overflow-wrap:anywhere]", !row.outcome && "line-clamp-4 leading-relaxed")} title={row.detail}>{row.detail}</div>}
-        {verification && !hideDeliverables && <Suspense fallback={null}><TaskDeliverables todo={verification} /></Suspense>}
+        {verification && !hideDeliverables && <><TaskGoal todo={verification} /><Suspense fallback={null}><TaskDeliverables todo={verification} /></Suspense></>}
         {!row.outcome && <EvidenceLink verification link={row.evidence_link} todoId={row.id} />}
         {row.recommend && <div className="text-label text-ink-2 [overflow-wrap:anywhere]" data-brief-recommend>{t("assistant-brief.recommend", { option: row.recommend })}</div>}
         <div className={cx("text-label", stacked ? "text-ink-3" : "text-ink-2")} data-brief-meta>{meta(row)}</div>
@@ -181,7 +182,7 @@ export function AcceptRow({ row, verification, stacked = false, admission, onBus
           {t("assistant-brief.finish")}
         </Button>
       )}
-      {!settled && verification && <VerificationFollowUp todo={verification} disabled={blocked || state !== "idle"} />}
+      {!settled && verification && (verification.goal_review ? <GoalReturn todo={verification} disabled={blocked || state !== "idle"} /> : <VerificationFollowUp todo={verification} disabled={blocked || state !== "idle"} />)}
       {!settled && secondary}
       {settled ? (
         <span className={cx("shrink-0 text-[12.5px] text-ink-2", full)} data-brief-accepted={state}>

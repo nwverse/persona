@@ -26,13 +26,22 @@ func criterionView(t Todo, c db.TodoCriterion) db.TodoCriterion {
 	if proofAt == nil {
 		proofAt = c.At
 	}
-	c.Artifacts = slices.Clone(c.Artifacts)
+	c.Artifacts = artifactViews(t, c.Artifacts, proofAt)
+	if c.State == "met" && slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {
+		c.State = "pending"
+	}
+	return c
+}
+
+// artifactViews shares dated provider observations across formal criteria and task goals.
+func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt *time.Time) []assistantwire.CriterionArtifact {
+	artifacts = slices.Clone(artifacts)
 	facts := slices.Clone(t.OtherPRs)
 	if t.PRStatus != nil {
 		facts = append(facts, *t.PRStatus)
 	}
-	for i := range c.Artifacts {
-		a := &c.Artifacts[i]
+	for i := range artifacts {
+		a := &artifacts[i]
 
 		for _, observation := range t.criterionObservations {
 			if observation.Kind != a.Kind || triageNormalizePRURL(observation.URL) != triageNormalizePRURL(a.URL) {
@@ -70,10 +79,7 @@ func criterionView(t Todo, c db.TodoCriterion) db.TodoCriterion {
 			}
 		}
 	}
-	if c.State == "met" && slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {
-		c.State = "pending"
-	}
-	return c
+	return artifacts
 }
 
 func criterionRevision(t Todo, c db.TodoCriterion) string {
@@ -276,6 +282,17 @@ func criterionPRs(t Todo) []string {
 			}
 		}
 	}
+	// Goal-only tasks register products on their review rather than a formal criterion ledger.
+	if n := len(t.Supervision.Reviews); n > 0 {
+		for _, check := range t.Supervision.Reviews[n-1].Checks {
+			for _, a := range artifactViews(t, check.Artifacts, &t.Supervision.Reviews[n-1].At) {
+				if a.Kind == assistantwire.CriterionArtifactKindPr && !slices.Contains(urls, a.URL) {
+					urls = append(urls, a.URL)
+					observed[a.URL] = a.ObservedAt
+				}
+			}
+		}
+	}
 	slices.SortStableFunc(urls, func(a, b string) int { return strings.Compare(observed[a], observed[b]) })
 	return urls
 }
@@ -298,15 +315,10 @@ func (s *Service) observeCriterionBuild(ctx context.Context, build string, at ti
 	s.todos.mu.RLock()
 	var ids []string
 	for id, t := range s.todos.todos {
-		if t.DoneAt == nil && t.Supervision != nil {
-			for _, c := range t.Supervision.Criteria {
-				if slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool {
-					return a.Kind == assistantwire.CriterionArtifactKindDeploy && a.URL == ""
-				}) {
-					ids = append(ids, id)
-					break
-				}
-			}
+		if t.DoneAt == nil && slices.ContainsFunc(registeredDeliverables(*t), func(a assistantwire.CriterionArtifact) bool {
+			return a.Kind == assistantwire.CriterionArtifactKindDeploy && a.URL == ""
+		}) {
+			ids = append(ids, id)
 		}
 	}
 	s.todos.mu.RUnlock()

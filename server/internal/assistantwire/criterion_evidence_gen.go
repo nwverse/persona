@@ -84,10 +84,20 @@ type TodoClosingProducts struct {
 	Cwd       string `json:"cwd,omitempty"`
 }
 
+// TodoGoalReview: read-only goal review for a task with no formal criteria; never part of criterion counts.
+type TodoGoalReview struct {
+	Text      string              `json:"text"`
+	Checked   bool                `json:"checked,omitempty"`
+	Met       bool                `json:"met,omitempty"`
+	Evidence  string              `json:"evidence,omitempty"`
+	Artifacts []CriterionArtifact `json:"artifacts,omitempty"`
+}
+
 // criterionEvidenceDefs makes a value of each definition, for tests that read examples by definition name.
 var criterionEvidenceDefs = map[string]func() any{
 	"CriterionArtifact":   func() any { return new(CriterionArtifact) },
 	"CriterionReview":     func() any { return new(CriterionReview) },
 	"TodoDeliverables":    func() any { return new(TodoDeliverables) },
 	"TodoClosingProducts": func() any { return new(TodoClosingProducts) },
+	"TodoGoalReview":      func() any { return new(TodoGoalReview) },
 }

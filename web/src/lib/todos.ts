@@ -1,3 +1,4 @@
+import type { TodoGoalReview } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { currentHeaders, noteItemManager, stampedHeaders } from "./manager-choice";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
@@ -118,6 +119,8 @@ export interface TodoCreateOptions {
 export interface PRFacts { url: string; title?: string; head_oid?: string; state: "open" | "merged" | "closed"; draft: boolean; review: "required" | "approved" | "changes_requested" | "pending"; checks: "failure" | "pending" | "success" | "none"; conflicts: boolean; checked_at: string }
 
 export interface Todo {
+  /** Server-classified goal review; null clears it after a formal scope change. Older hubs omit it. */
+  goal_review?: TodoGoalReview | null;
   /** Hub projection on list and detail reads. Older hubs omit it. */
   wait?: TodoWait | null;
   /** The manager-selected wait with its exact target identity. */

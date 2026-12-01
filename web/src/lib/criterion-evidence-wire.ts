@@ -74,3 +74,14 @@ export interface TodoClosingProducts {
   text: string;
   cwd?: string;
 }
+
+/**
+ * Read-only goal review for a task with no formal criteria; never part of criterion counts.
+ */
+export interface TodoGoalReview {
+  text: string;
+  checked?: boolean;
+  met?: boolean;
+  evidence?: string;
+  artifacts?: CriterionArtifact[];
+}

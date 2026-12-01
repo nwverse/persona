@@ -32,5 +32,7 @@
   "acceptance_decisions": "Your decisions",
   "acceptance_verifications": "Your acceptance review",
   "acceptance_return_reason": "Return reason: {reason}",
-  "acceptance_pass_task": "Pass the whole task"
+  "acceptance_pass_task": "Pass the whole task",
+  "goal_return_title": "Return this task",
+  "goal_return_message": "Please rework this task based on my feedback: {reason}"
 }

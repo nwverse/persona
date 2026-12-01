@@ -102,6 +102,24 @@
           "text": "https://example.com/report"
         }
       }
+    },
+    {
+      "name": "goal-review-no-criteria",
+      "expected": {
+        "definition": "TodoGoalReview",
+        "value": {
+          "text": "Read the report and confirm the result.",
+          "checked": true,
+          "met": true,
+          "artifacts": [
+            {
+              "kind": "file",
+              "machine_id": "demo",
+              "path": "/tmp/report.html"
+            }
+          ]
+        }
+      }
     }
   ]
 }

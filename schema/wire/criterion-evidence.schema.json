@@ -139,6 +139,34 @@
           "type": "string"
         }
       }
+    },
+    "TodoGoalReview": {
+      "type": "object",
+      "description": "Read-only goal review for a task with no formal criteria; never part of criterion counts.",
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "met": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CriterionArtifact"
+          }
+        }
+      }
     }
   }
 }

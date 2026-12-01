@@ -33,7 +33,7 @@ func registeredDeliverables(t Todo) []assistantwire.CriterionArtifact {
 		}
 		if n := len(t.Supervision.Reviews); n > 0 {
 			for _, c := range t.Supervision.Reviews[n-1].Checks {
-				add(c.Artifacts)
+				add(artifactViews(t, c.Artifacts, &t.Supervision.Reviews[n-1].At))
 			}
 		}
 	}

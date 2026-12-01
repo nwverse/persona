@@ -22,7 +22,7 @@ function uniqueArtifacts(all: CriterionArtifact[]): CriterionArtifact[] {
 /** Current ledger observations win over historical claims of the same product. */
 export function registeredTaskArtifacts(todo: Todo): CriterionArtifact[] {
   const sup = todo.supervision;
-  return uniqueArtifacts([...(sup?.criteria?.flatMap((c) => c.artifacts ?? []) ?? []), ...(sup?.reviews?.at(-1)?.checks?.flatMap((c) => c.artifacts ?? []) ?? [])]);
+  return uniqueArtifacts([...(todo.goal_review?.artifacts ?? []), ...(sup?.criteria?.flatMap((c) => c.artifacts ?? []) ?? []), ...(sup?.reviews?.at(-1)?.checks?.flatMap((c) => c.artifacts ?? []) ?? [])]);
 }
 
 export function closingLinks(text: string): CriterionArtifact[] {

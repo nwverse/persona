@@ -29,3 +29,17 @@ describe("core task products", () => {
   expect(html).not.toContain("已合入");
  });
 });
+
+it("shows a zero-criteria goal with products without fabricating acceptance progress", () => {
+ const goal="Research the levels and wait for my approval.";
+ const todo:Todo={...base,agents:[{machine_id:"demo",session_id:"worker",linked_at:""}],goal_review:{text:goal,checked:true,met:true,artifacts:[{kind:"file",machine_id:"demo",path:"/tmp/report.html",label:"Report preview"},{kind:"image",machine_id:"demo",path:"/tmp/screenshot.png",label:"Screenshot"}]},supervision:{supervisor:"main",done_when:[],criteria:[],reviews:[{at:"",verdict:"accepted",checks:[]}]}};
+ const html=renderToStaticMarkup(<CriterionSummary todo={todo}/>);
+ expect(html).toContain('data-task-goal');
+ expect(html).toContain("目标");
+ expect(html).toContain(goal);
+ expect(html).toContain("Report preview");
+ expect(html).toContain("<img");
+ expect(html).not.toContain("data-criterion-summary");
+ expect(html).not.toMatch(/0\/1|1\/1|已满足|当前核对/);
+ expect(registeredTaskArtifacts(todo)).toHaveLength(2);
+});

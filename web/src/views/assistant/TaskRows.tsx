@@ -1,3 +1,4 @@
+import { TaskGoal, GoalReturn } from "./TaskGoal";
 // The Assistant's task rows and actions that only lazy parts draw: the trays' rows (In progress, Needs you, To verify,
 // Finished), a row's Retry / Continue / Remove, the side panel's task state, and the dock and questions strips the
 // chat no longer draws (their tests still do). The chat reaches views/assistant/Tasks.tsx from the first screen, so
@@ -252,7 +253,8 @@ function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: 
   return (
     <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
       {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
-      <div className="w-full"><Suspense fallback={null}><TaskDeliverables todo={todo} /></Suspense></div>
+      <div className="w-full"><TaskGoal todo={todo} /><Suspense fallback={null}><TaskDeliverables todo={todo} /></Suspense></div>
+      <GoalReturn todo={todo} disabled={busy} />
       <Button onClick={() => openTask(todo.id)}>{t("assistant-brief.open")}</Button>
       <Button tone="primary" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
     </div>

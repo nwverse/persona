@@ -1,3 +1,4 @@
+import { GoalReturn } from "./assistant/TaskGoal";
 // What a to-do waits on from the user (#2056, docs/assistant/todos.md "Waiting for the owner"), where the to-do is shown:
 // the verdict line its Lark card says, the option a decision recommends, and one button that answers it through
 // POST /todos/{id}/accept, the route the briefing's Accept takes (Brief.tsx) — OK takes a decision's recommendation, Got it
@@ -269,7 +270,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
                 {what === "accept" && todo.supervision?.criteria?.some((c) => c.review) ? t("criterion-review.acceptance_pass_task") : takeLabel(what, false)}
               </Button>
             ))}
-          {taking === "idle" && <VerificationFollowUp todo={todo} />}
+          {taking === "idle" && (todo.goal_review ? <GoalReturn todo={todo} disabled={replyBusy || replyUncertain} /> : <VerificationFollowUp todo={todo} />)}
           {controlledConversation && (
             <Button icon="chat" onClick={() => controlledConversation(todo, ask)}>{t("todos.ask_answer")}</Button>
           )}

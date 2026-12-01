@@ -59,6 +59,9 @@ type TodoAgent struct {
 type Todo struct {
 	criterionObservations []assistantwire.CriterionArtifact
 
+	// GoalReview is read-only. Null clears an earlier goal projection when scope gains formal criteria.
+	GoalReview *assistantwire.TodoGoalReview `json:"goal_review"`
+
 	ID        string     `json:"id"`
 	Title     string     `json:"title"`
 	Notes     string     `json:"notes"`
@@ -496,15 +499,8 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 
 	needsObservations := false
 	for _, task := range tmap {
-		if task.Supervision != nil {
-			for _, c := range task.Supervision.Criteria {
-				if len(c.Artifacts) > 0 {
-					needsObservations = true
-					break
-				}
-			}
-		}
-		if needsObservations {
+		if len(registeredDeliverables(*task)) > 0 {
+			needsObservations = true
 			break
 		}
 	}

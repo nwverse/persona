@@ -1521,9 +1521,10 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		var in struct {
-			TodoID  string `json:"todo_id"`
-			Text    string `json:"text"`
-			AskedAt string `json:"asked_at"`
+			TodoID       string `json:"todo_id"`
+			Text         string `json:"text"`
+			AskedAt      string `json:"asked_at"`
+			Verification bool   `json:"verification"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 			writeTypedNothing(w, http.StatusBadRequest, "", err)
@@ -1535,7 +1536,9 @@ func (s *Service) taskRoutes() {
 		}
 		var it FeedItem
 		var err error
-		if in.AskedAt != "" {
+		if in.Verification {
+			it, err = s.routeVerificationFeedback(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
+		} else if in.AskedAt != "" {
 			it, err = s.routeDecisionAnswer(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
 		} else {
 			it, err = s.routeToTask(r.Context(), r.PathValue("id"), in.TodoID, in.Text)

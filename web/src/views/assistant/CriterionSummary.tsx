@@ -1,3 +1,4 @@
+import { TaskGoal } from "./TaskGoal";
 import TaskDeliverables from "./TaskDeliverables";
 import { useState } from "react";
 import { formatDate, t } from "../../i18n";
@@ -10,7 +11,7 @@ import { CriterionReviewActions } from "./CriterionReviewActions";
 export function CriterionSummary({ todo }: { todo: Todo }) {
   const list = checklist(todo.supervision);
   const [selected, setSelected] = useState("");
-  if (!list.length) return <TaskDeliverables todo={todo} />;
+  if (todo.goal_review || !list.length) return <><TaskGoal todo={todo} /><TaskDeliverables todo={todo} /></>;
   const current = list.find((c) => c.criterion === selected) ?? list[0];
   return <section data-criterion-summary className="mt-3 rounded-control bg-inset p-3 text-meta">
     <div className="flex flex-wrap items-center gap-2"><strong>{t("assistant-tasks.review_title")}</strong><span>{t("todos.acceptance_progress", { count: checkCount(todo.supervision) })}</span></div>
