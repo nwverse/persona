@@ -11315,6 +11315,98 @@
     {
       "name": "export_card_omitted_notice",
       "value": "画像カードには最新 {count} 件のメッセージを表示しています"
+    },
+    {
+      "name": "widget_card_display_name",
+      "value": "Persona フリート"
+    },
+    {
+      "name": "widget_card_description",
+      "value": "要対応、実行中のエージェント、未完了タスク、トークン使用量を表示します。"
+    },
+    {
+      "name": "widget_fleet_pulse",
+      "value": "フリート状況"
+    },
+    {
+      "name": "widget_needs_you",
+      "value": "要対応"
+    },
+    {
+      "name": "widget_working",
+      "value": "実行中"
+    },
+    {
+      "name": "widget_unread",
+      "value": "未読"
+    },
+    {
+      "name": "widget_all_caught_up",
+      "value": "すべて完了"
+    },
+    {
+      "name": "widget_today_tokens",
+      "value": "本日のトークン"
+    },
+    {
+      "name": "widget_open_todos",
+      "value": "未完了タスク"
+    },
+    {
+      "name": "widget_refresh",
+      "value": "ウィジェットを更新"
+    },
+    {
+      "name": "widget_demo_badge",
+      "value": "デモ"
+    },
+    {
+      "name": "composer_drop_added",
+      "value": "ドロップした内容を追加しました"
+    },
+    {
+      "name": "composer_drop_rejected",
+      "value": "未対応のドロップ項目です"
+    },
+    {
+      "name": "health_kit_sync_title",
+      "value": "Huawei Health 連携"
+    },
+    {
+      "name": "health_kit_sync_toggle",
+      "value": "Huawei Health と同期"
+    },
+    {
+      "name": "health_kit_sync_now",
+      "value": "今すぐ同期"
+    },
+    {
+      "name": "health_kit_sync_desc",
+      "value": "毎日の歩数・消費カロリー・ワークアウトの端末内同期（任意）。"
+    },
+    {
+      "name": "health_kit_sync_status_unavailable",
+      "value": "この端末では利用できません"
+    },
+    {
+      "name": "health_kit_sync_status_unauthorized",
+      "value": "アクセス許可が必要です"
+    },
+    {
+      "name": "health_kit_sync_status_ready",
+      "value": "準備完了"
+    },
+    {
+      "name": "health_kit_sync_status_syncing",
+      "value": "同期中…"
+    },
+    {
+      "name": "health_kit_sync_status_error",
+      "value": "同期に失敗しました"
+    },
+    {
+      "name": "health_kit_sync_summary",
+      "value": "{steps} 歩 · {calories} kcal"
     }
   ]
 }
