@@ -98,7 +98,10 @@ export type Panel =
   | { kind: "subagent"; mid: string; sid: string; parentMid?: string; parentSid?: string; call?: string; from?: "overview" | "card" | "link" }
   /** The session's dev server in a headless browser on its computer (docs/web/preview.md); `port` / `path`: the one to
    *  show (a localhost link of a reply), else the one shown last or the first running one. */
-  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string };
+  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string }
+  /** An Inbox chat item's conversation (views/inbox/chat-panel.ts): the item page hands the chat over by its item key
+   *  (lib/inbox.ts itemKey) and the panel draws it, beside the item instead of under it (the owner, 2026-12-01). */
+  | { kind: "inbox-chat"; key: string };
 
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
@@ -167,6 +170,8 @@ function panelTargetKey(p: Panel): string {
       return `task:${p.todo}`;
     case "conversation-tasks":
       return `conversation-tasks:${p.manager}:${p.mid}/${p.sid}`;
+    case "inbox-chat":
+      return `inbox-chat:${p.key}`;
   }
 }
 

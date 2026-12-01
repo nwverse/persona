@@ -10,7 +10,7 @@
 // from a chat the knowledge base has opens that chat's page too ("Knowledge page", InboxKBChat.tsx, #15356).
 // Along the bottom, Hand to AI's bar (InboxHandOff.tsx): one-tap asks and Draft reply, where it goes, one's own words. The
 // page's single keys (lib/inbox-keys.ts): E Done, T Add to to-dos, B Look into it, R Draft reply, A the bar's field.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ItemManager, useKnownDefault } from "../../lib/manager-choice";
 import { hasEvent, itemAtUid } from "../../lib/inbox-events";
 import { agentDraft, isDone, itemKey, kindLabel, muteItem, setDone, shortTime, useInbox, useUnsentReply, type InboxItem } from "../../lib/inbox";
@@ -45,8 +45,10 @@ import { inboxKey } from "../../lib/inbox-keys";
 import { handOffPresets } from "../../lib/inbox-handoff";
 import { navigate } from "../../lib/router";
 import { EventBody, type SourceAt } from "./InboxEvent";
+import { hideInboxChat, showInboxChat } from "./chat-panel";
 import { chatOfItem, LarkThread } from "./LarkThread";
 import { useItemReadOnly } from "./item-write-gate";
+import { usePanel } from "../../lib/panel";
 import { lazyDialog } from "../LazyOverlay";
 import type { ExternalSourceBindingEditorProps } from "../../features/external-sources/ExternalSourceBindingEditor";
 
@@ -111,6 +113,30 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const embed = event && Boolean(item?.lark || item?.mail);
   const readOnly = useItemReadOnly(item);
   const unsentDraft = useUnsentReply(originalKey);
+  // A Lark chat's conversation opens in the side panel beside the item, not under it (the owner, 2026-12-01,
+  // views/inbox/chat-panel.ts), with its own reply box; a mail's message stays under its event. "Original" open is
+  // still kept per item: the panel opens with the item when it was open last time.
+  const chatAside = embed && Boolean(item?.lark);
+  const panel = usePanel();
+  const chatShown = chatAside && panel?.kind === "inbox-chat" && panel.key === originalKey;
+  const focusAt = source?.position;
+  const chat = useMemo(() => (chatAside && item ? (focusAt ? { ...chatOfItem(item), focus: focusAt } : chatOfItem(item)) : undefined), [chatAside, item, focusAt]);
+  useEffect(() => {
+    if (chat && originalOpen) showInboxChat(originalKey, { chat, pins, onPins: setPins });
+  }, [chat, originalOpen, originalKey, pins]);
+  // the panel closed (its ×, Esc): the item keeps it closed; another panel taking its place (a link opened in the chat)
+  // leaves it open, so Back there brings it back
+  const asideShown = useRef(false);
+  useEffect(() => {
+    if (!chatAside) return;
+    if (chatShown) asideShown.current = true;
+    else if (asideShown.current && !panel) {
+      asideShown.current = false;
+      setOriginalOpen(false);
+    }
+  }, [chatAside, chatShown, panel]);
+  // the page moving on (another item, another page) takes the item's chat with it
+  useEffect(() => () => hideInboxChat(originalKey), [originalKey]);
   // Other events replace their body with the original. Give that page its own same-address entry so Back returns to
   // the event; "Handling" closes it and takes the entry back off. Item navigation takes the entry with it instead.
   useCloseOnBack(event && !embed && source !== null, () => setSource(null));
@@ -146,16 +172,27 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const translated = hubTranslation(item, prefs);
   const time = shortTime(item.updated_at);
   const detailMeta = item.where ? rowMeta(item) : sourceLine(item);
-  const canPin = Boolean(item.lark) && (!embed || originalOpen) && (embed || !place || ownShown) && (!showEvent || embed);
+  const canPin = Boolean(item.lark) && (chatAside || ((!embed || originalOpen) && (embed || !place || ownShown) && (!showEvent || embed)));
   const toggleOriginal = () => {
+    if (chatAside) {
+      if (chatShown) {
+        setOriginalOpen(false);
+        hideInboxChat(originalKey);
+      } else if (originalOpen && chat) showInboxChat(originalKey, { chat, pins, onPins: setPins });
+      else setOriginalOpen(true);
+      return;
+    }
     setOriginalOpen(!originalOpen);
     if (originalOpen) setSource(null);
   };
+  // whether the item's own page shows: under the event, or beside it in the panel
+  const ownOpen = chatAside ? chatShown : originalOpen;
+  const viewOwn = chatAside ? t("inbox-inboxdetail.view_chat") : t("inbox-inboxdetail.view_source");
   const sourceToggle = event ? (
-    <Button tone="quiet" size="sm" className="-my-1 ml-auto shrink-0" testId="inbox-original-toggle" expanded={embed ? originalOpen : undefined}
-      icon={embed ? (originalOpen ? "list" : item.mail ? "mail" : "chat") : showEvent ? (item.mail ? "mail" : "chat") : "list"}
+    <Button tone="quiet" size="sm" className="-my-1 ml-auto shrink-0" testId="inbox-original-toggle" expanded={embed ? ownOpen : undefined}
+      icon={embed ? (ownOpen && !chatAside ? "list" : item.mail ? "mail" : "chat") : showEvent ? (item.mail ? "mail" : "chat") : "list"}
       onClick={embed ? toggleOriginal : () => setSource(showEvent ? {} : null)}>
-      {embed ? t(originalOpen ? "inbox-inboxdetail.hide_source" : "inbox-inboxdetail.view_source") : t(showEvent ? "inbox-inboxdetail.view_source" : "inbox-inboxdetail.view_event")}
+      {embed ? (ownOpen ? t(chatAside ? "inbox-inboxdetail.hide_chat" : "inbox-inboxdetail.hide_source") : viewOwn) : t(showEvent ? "inbox-inboxdetail.view_source" : "inbox-inboxdetail.view_event")}
     </Button>
   ) : null;
   const muteRows: MenuItem[] = [
@@ -182,7 +219,7 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
     ...(handOff ? [{ key: "handoff", label: t("inbox-quick.hand_to_ai_more"), icon: "spark" as const, onSelect: () => setDialog("handoff") }] : []),
     ...(kbPath ? [{ key: "kb", label: t("inbox-inboxdetail.open_kb_chat"), icon: "book" as const, onSelect: () => navigate(kbPath) }] : []),
     ...(ref ? [{ key: "connect-source", label: t("external-sources.inbox_action"), icon: "target" as const, onSelect: connectSource }] : []),
-    ...(canPin ? [{ key: "pins", label: t("inbox-inboxdetail.pin_messages"), icon: "pin" as const, divider: true, onSelect: () => setPins(true) }] : []),
+    ...(canPin ? [{ key: "pins", label: t("inbox-inboxdetail.pin_messages"), icon: "pin" as const, divider: true, onSelect: () => { setPins(true); if (chatAside) setOriginalOpen(true); } }] : []),
     ...muteRows.map((r, i) => (i === 0 ? { ...r, divider: true } : r)),
     ...(foldersShown ? [{ key: "folder", label: item.folder ? t("inbox-folders.move_from", { folder: item.folder }) : t("inbox-folders.move_menu"), icon: "folder" as const, divider: true, onSelect: () => openFolderDialog(item) }] : []),
     { key: "same", label: t("inbox-inboxline.same"), icon: "link" as const, divider: !foldersShown, onSelect: () => setDialog("same") },
@@ -269,17 +306,17 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
         </div>
         {embed ? (
           <>
-            <EventBody item={item} onSource={openSource} embedded={originalOpen} />
-            {!originalOpen && (
+            <EventBody item={item} onSource={openSource} embedded={originalOpen && !chatAside} />
+            {!ownOpen && (
               <div className="shrink-0 border-b border-line px-4 py-1 sm:px-6">
                 <div className="mx-auto max-w-[760px]">
                   <Button tone="quiet" size="sm" testId="inbox-original-row-toggle" expanded={false} icon={item.mail ? "mail" : "chat"} onClick={toggleOriginal}>
-                    {t("inbox-inboxdetail.view_source")}
+                    {viewOwn}
                   </Button>
                 </div>
               </div>
             )}
-            {originalOpen && own()}
+            {originalOpen && !chatAside && own()}
           </>
         ) : showEvent ? <EventBody item={item} onSource={setSource} /> : !event && place ? <InboxExtensionBody key={`${itemKey(item)}/${place.extension}/${place.id}`} item={item} place={place} own={own} onOwn={setOwnShown} /> : own()}
         <InboxHandOffBar item={item} page={page} handOff={handOff} draft={draftChip} field={field} control={bar} />
