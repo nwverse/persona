@@ -342,6 +342,9 @@ nonisolated enum Theme {
     enum Font {
         /// The home page's greeting, the welcome page (28 bold).
         static let display = SwiftUI.Font.title.bold()
+        /// A presented page's title and its key numbers: the weekly review's presenter, a page at a time
+        /// (docs/design/DESIGN_SYSTEM.md "Presenting a weekly review"; 34 bold).
+        static let presentation = SwiftUI.Font.largeTitle.bold()
         /// A detail page's or a sheet's title: a mail's subject, a document, a profile, the settings header (22).
         static let title = SwiftUI.Font.title2.weight(.semibold)
         /// Titles of rows, cards, panels and Markdown headings below the first (17 semibold).
