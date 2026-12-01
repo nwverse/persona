@@ -336,10 +336,10 @@ func userScreen(ix proto.Interaction) string {
 	if d.Risk == screen.RiskDelete {
 		return "may delete files (" + clip(oneLine(d.Warning), 80) + ")"
 	}
-	text := strings.ToLower(strings.Join([]string{d.Question, d.Command, d.Description}, "\n"))
+	text, allowSourceFilename := screenRiskTextContext(d)
 	var hit []string
-	for _, w := range userApprovalWords {
-		if strings.Contains(text, w) {
+	for _, w := range userApprovalMatchWords {
+		if approvalWordInText(text, w, allowSourceFilename) && !slices.Contains(hit, w) {
 			hit = append(hit, w)
 		}
 	}
@@ -373,8 +373,8 @@ func screenDecisionClass(ix proto.Interaction) proto.DecisionClass {
 	if d.Risk == screen.RiskDelete {
 		return proto.DecisionIrreversible
 	}
-	text := strings.ToLower(strings.Join([]string{d.Question, d.Command, d.Description}, "\n"))
-	if class := approvalWordsDecisionClass(text); class.Valid() {
+	text, allowSourceFilename := screenRiskTextContext(d)
+	if class := approvalWordsDecisionClass(text, allowSourceFilename); class.Valid() {
 		return class
 	}
 	if !supervisedScreen(ix) {
@@ -508,20 +508,26 @@ func questionTextsOverlap(a, b []string) bool {
 }
 
 // approvalWordsDecisionClass maps the owner-decision risk words shared by userScreen and userApproval
-// to their trusted DecisionClass (money, irreversible, or outward), or "" when none match.
-func approvalWordsDecisionClass(text string) proto.DecisionClass {
+// to their trusted DecisionClass (money, irreversible, or outward), or "" when none match. English words
+// match only at identifier boundaries (approvalWordInText), so identifiers such as sender, commentary and
+// deletegate never stamp a trusted class; inflected forms map to their base word's class. The caller passes
+// the same source-filename policy used by its owner-only gate so routing and the trusted class never diverge.
+func approvalWordsDecisionClass(text string, allowSourceFilename bool) proto.DecisionClass {
 	for _, w := range []string{"购买", "付费", "续费", "充值"} { // i18n-ignore: matched against the card
-		if strings.Contains(text, w) {
+		if approvalWordInText(text, w, allowSourceFilename) {
 			return proto.DecisionMoney
 		}
 	}
-	for _, w := range []string{"删除", "delete"} { // i18n-ignore: matched against the card
-		if strings.Contains(text, w) {
+	for _, w := range []string{"删除", "delete", "deleted", "deletes", "deleting"} { // i18n-ignore: matched against the card
+		if approvalWordInText(text, w, allowSourceFilename) {
 			return proto.DecisionIrreversible
 		}
 	}
-	for _, w := range []string{"发消息", "回复", "评论", "comment", "send", "发送"} { // i18n-ignore: matched against the card
-		if strings.Contains(text, w) {
+	for _, w := range []string{
+		"发消息", "回复", "评论", "comment", "commented", "comments", "commenting",
+		"send", "sends", "sending", "sendmail", "resend", "resends", "resending", "发送",
+	} { // i18n-ignore: matched against the card
+		if approvalWordInText(text, w, allowSourceFilename) {
 			return proto.DecisionOutward
 		}
 	}
@@ -1342,6 +1348,87 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 // merging and deploying are not among them: those are the supervisor's within the task the user asked for.
 var userApprovalWords = []string{"发消息", "回复", "评论", "comment", "send", "发送", "删除", "delete", "购买", "付费", "续费", "充值"} // i18n-ignore: matched against the card
 
+// userApprovalInflectedWords are explicit English forms and compounds of the risk words above. Whole-identifier
+// boundaries must not lose sending/commenting/deleting, which the old substring match covered; resend and sendmail
+// are genuine outward actions even though their "send" prefix is not itself at an identifier boundary. Identifiers
+// such as sender, commentary, comment_id, sending_status and delete_after stay non-matches.
+var userApprovalInflectedWords = []string{
+	"sending", "sends", "resend", "resends", "resending", "sendmail",
+	"commenting", "comments", "commented", "deleting", "deletes", "deleted",
+} // i18n-ignore: matched against the card
+
+// userApprovalMatchWords is the text matched at identifier boundaries (approvalWordInText): the shared risk words
+// plus their inflected forms. Structural tool actions are classified before this text fallback (userApproval).
+var userApprovalMatchWords = slices.Concat(userApprovalWords, userApprovalInflectedWords)
+
+// readonlyFileReferenceTools are the only tools whose text may treat a risk word plus a source-file suffix as a
+// filename. They only inspect or reference files. Bash, other command-execution tools and unknown tools never get
+// this exemption, so "python3 delete.py --all" and "node send.js" remain owner-only actions rather than filenames.
+var readonlyFileReferenceTools = map[string]bool{"Read": true, "Grep": true, "Glob": true, "LS": true}
+
+// permissionRiskTextContext is shared verbatim by userApproval and permissionDecisionClass so routing and the
+// trusted DecisionClass cannot disagree about either the matched text or its source-filename policy.
+func permissionRiskTextContext(ix proto.Interaction) (text string, allowSourceFilename bool) {
+	text = strings.ToLower(strings.Join([]string{ix.ToolName, ix.ToolTitle, ix.Summary, ix.Reason, ix.Plan, ix.EditableText,
+		string(ix.ToolInput)}, "\n"))
+	return text, readonlyFileReferenceTools[ix.ToolName]
+}
+
+// screenRiskTextContext is shared verbatim by userScreen and screenDecisionClass. A dialog carrying a command is a
+// command-execution context even if its question also names a source file; only a command-free question may exempt
+// filenames such as send.go.
+func screenRiskTextContext(d *screen.Dialog) (text string, allowSourceFilename bool) {
+	text = strings.ToLower(strings.Join([]string{d.Question, d.Command, d.Description}, "\n"))
+	return text, d.Command == ""
+}
+
+// asciiWordByte reports whether b continues an ASCII identifier: a letter, a digit or an underscore.
+func asciiWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+}
+
+// sourceFilenameSuffix reports whether the text after a matched action word makes it a source-code filename,
+// such as send.go or delete.go. Punctuation elsewhere still separates action words normally.
+func sourceFilenameSuffix(text string) bool {
+	for _, ext := range []string{".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".swift", ".kt", ".java",
+		".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".php", ".cs", ".m", ".mm", ".sh"} {
+		if strings.HasPrefix(text, ext) && (len(text) == len(ext) || !asciiWordByte(text[len(ext)])) {
+			return true
+		}
+	}
+	return false
+}
+
+// approvalWordInText matches an English risk word only at ASCII identifier boundaries: letters, digits and underscore
+// continue an identifier. Other punctuation remains a separator, so "send-to" still matches while "send_to" does not.
+// When allowSourceFilename is true, a word immediately followed by a source-file suffix names a file (send.go);
+// command-execution contexts pass false, so "python3 delete.py --all" and "node send.js" still match. Non-ASCII risk
+// words retain the existing substring behavior because Chinese text does not use spaces between words.
+func approvalWordInText(text, word string, allowSourceFilename bool) bool {
+	if word == "" {
+		return false
+	}
+	for _, r := range word {
+		if r > 127 {
+			return strings.Contains(text, word)
+		}
+	}
+	for rest := text; ; {
+		i := strings.Index(rest, word)
+		if i < 0 {
+			return false
+		}
+		at := len(text) - len(rest) + i
+		end := at + len(word)
+		beforeWord := at > 0 && asciiWordByte(text[at-1])
+		afterWord := end < len(text) && asciiWordByte(text[end])
+		if !beforeWord && !afterWord && !(allowSourceFilename && sourceFilenameSuffix(text[end:])) {
+			return true
+		}
+		rest = rest[i+1:]
+	}
+}
+
 // userApprovalActionVerbs are tool-name verbs, normalized by connector.WriteVerb, that delete or spend even when the
 // payload has no risk word. Outward verbs use the connector gate's existing list (outboundVerbs in card_layers.go).
 var userApprovalActionVerbs = []string{"delete", "remove", "destroy", "erase", "purge", "trash", "buy", "purchase", "pay", "charge"}
@@ -1384,7 +1471,7 @@ func localFileEditPermission(ix proto.Interaction) bool {
 // supervisor may allow it; either may always deny it): it asks for a form or a secret, it is an owner-action proposal
 // or a secret hand-off, or its actual action goes out in the user's name, spends money or deletes. A local file edit's
 // payload is data, not an outward or destructive action; known tool actions are classified structurally before the
-// remaining text falls back to userApprovalWords.
+// remaining text falls back to whole-word matching at identifier boundaries (userApprovalMatchWords).
 func userApproval(ix proto.Interaction) string {
 	switch {
 	case len(ix.Fields) > 0, ix.Secret, ix.Elicitation != nil:
@@ -1399,11 +1486,10 @@ func userApproval(ix proto.Interaction) string {
 	if verb := connector.WriteVerb(ix.ToolName); slices.Contains(outboundVerbs, verb) || slices.Contains(userApprovalActionVerbs, verb) {
 		return fmt.Sprintf("would send, reply or comment in the user's name, spend money or delete (tool action %s)", verb)
 	}
-	text := strings.ToLower(strings.Join([]string{ix.ToolName, ix.ToolTitle, ix.Summary, ix.Reason, ix.Plan, ix.EditableText,
-		string(ix.ToolInput)}, "\n"))
+	text, allowSourceFilename := permissionRiskTextContext(ix)
 	var hit []string
-	for _, w := range userApprovalWords {
-		if strings.Contains(text, w) {
+	for _, w := range userApprovalMatchWords {
+		if approvalWordInText(text, w, allowSourceFilename) && !slices.Contains(hit, w) {
 			hit = append(hit, w)
 		}
 	}
@@ -1433,9 +1519,8 @@ func permissionDecisionClass(ix proto.Interaction) proto.DecisionClass {
 			return class
 		}
 	}
-	text := strings.ToLower(strings.Join([]string{ix.ToolName, ix.ToolTitle, ix.Summary, ix.Reason, ix.Plan, ix.EditableText,
-		string(ix.ToolInput)}, "\n"))
-	return approvalWordsDecisionClass(text)
+	text, allowSourceFilename := permissionRiskTextContext(ix)
+	return approvalWordsDecisionClass(text, allowSourceFilename)
 }
 
 // answeredApproval allows (or denies) permission or plan card ix of task todo for its supervisor, conversation self,
