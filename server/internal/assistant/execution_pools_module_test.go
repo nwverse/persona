@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -91,6 +92,16 @@ func TestSavedPoolsKeepExecutionPoolsOn(t *testing.T) {
 	}
 	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{"briefing"}) {
 		t.Fatalf("after deleting every pool switched off %v, want [briefing]", got)
+	}
+
+	// A pools row that cannot be read may hold pools: the module stays on for this start, and nothing is written.
+	unread := &memStore{}
+	unread.failKey(execPoolsKey, errors.New("database hiccup"))
+	if got := ReadModuleSwitch(ctx, unread, t.Logf); len(got) != 0 {
+		t.Fatalf("unreadable pools row switched off %v, want nothing", got)
+	}
+	if found, err := unread.Setting(ctx, modulesKey, &ModuleSwitch{}); err != nil || found {
+		t.Fatalf("unreadable pools row wrote the switch (found %v, %v)", found, err)
 	}
 
 	off := &memStore{}

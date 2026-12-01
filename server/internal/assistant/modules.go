@@ -73,19 +73,26 @@ func ReadModuleSwitch(ctx context.Context, st Store, logf func(format string, ar
 
 // keepSavedPoolsOn turns the execution-pools module on, once and for good, on a hub that saved pools before the module
 // became opt-in (#18707): the switch names it in neither list and the pools row holds at least one pool. It writes the
-// enabled list back so deleting the last pool later does not turn the module off. A failed read or write keeps the
-// module on for this start only.
+// enabled list back so deleting the last pool later does not turn the module off. A failed read of the pools or write
+// of the switch keeps the module on for this start only: a hub that may have saved pools never starts without them.
 func keepSavedPoolsOn(ctx context.Context, st Store, sw ModuleSwitch, logf func(format string, args ...any)) ModuleSwitch {
 	const id = "execution-pools"
 	if slices.Contains(sw.Enabled, id) || slices.Contains(sw.Disabled, id) {
 		return sw
 	}
 	var pools []json.RawMessage
-	if found, err := st.Setting(ctx, execPoolsKey, &pools); err != nil || !found || len(pools) == 0 {
+	found, err := st.Setting(ctx, execPoolsKey, &pools)
+	if err == nil && (!found || len(pools) == 0) {
 		return sw
 	}
 	sw.Enabled = append(slices.Clone(sw.Enabled), id)
 	sw = canonicalModuleSwitch(sw)
+	if err != nil {
+		if logf != nil {
+			logf("modules: reading %s: %v; keeping %s on for this start", execPoolsKey, err, id)
+		}
+		return sw
+	}
 	if err := st.PutSetting(ctx, modulesKey, sw); err != nil && logf != nil {
 		logf("modules: keeping %s on for the saved pools: %v", id, err)
 	}
