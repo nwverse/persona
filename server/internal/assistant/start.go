@@ -468,7 +468,7 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 			purpose = purposeMain
 		}
 	}
-	if purpose == purposeAgent && p.Origin == OriginInbox {
+	if p.Origin == OriginInbox {
 		ctx = context.WithValue(ctx, inboxAssistantFitKey{}, true)
 	}
 	if p.Launcher != "" && !p.RequireLauncher {
@@ -585,6 +585,11 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 		s.humanSent.noteForReply(sess.SessionID, firstReplySendID, p.Text)
 	}
 	sess.Effort, _ = params["effort"].(string)
+	if sess.Effort == "" {
+		if turn, ok := params["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Effort != "" {
+			sess.Effort = turn.Spec.Effort
+		}
+	}
 	sess.Model, _ = params["model"].(string) // what it was started with ("": the launcher's default)
 	if (p.Runtime != "" || p.Channel != "") && p.Purpose == "" && p.GuestTools == nil {
 		// An explicit route remains this conversation's choice, including a new Space conversation.
@@ -793,12 +798,14 @@ type mainHandoff struct {
 	Until     time.Time `json:"until"`
 	// For: the new main conversation it waits in, started without a message (Android starts it empty, then sends).
 	// A cleared external choice reserves this ID before its start, so retries cannot create another conversation.
-	For          string `json:"for,omitempty"`
-	FromLauncher string `json:"from_launcher,omitempty"`
-	FromModel    string `json:"from_model,omitempty"`
-	Summary      string `json:"summary,omitempty"`
-	Partial      bool   `json:"partial,omitempty"`
-	Recent       []struct {
+	For             string                     `json:"for,omitempty"`
+	FromLauncher    string                     `json:"from_launcher,omitempty"`
+	FromModel       string                     `json:"from_model,omitempty"`
+	Summary         string                     `json:"summary,omitempty"`
+	SummarySource   proto.HandoffSummarySource `json:"summary_source,omitempty"`
+	SummaryFallback string                     `json:"summary_fallback,omitempty"`
+	Partial         bool                       `json:"partial,omitempty"`
+	Recent          []struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
 	} `json:"recent,omitempty"`

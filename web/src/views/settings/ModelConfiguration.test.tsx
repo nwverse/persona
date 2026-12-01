@@ -165,19 +165,23 @@ describe.each([
     readonly = { ...child(), ...other, fields: [] };
   });
 
-  it("shows four execution groups, backend chips and inheritance without nested controls", async () => {
+  it("keeps three everyday roles on the main screen and folds the other execution groups", async () => {
     await render();
-    const headings = [...host.querySelectorAll("section h2")].map((h) => h.textContent);
-    expect(headings).toEqual(["Persona 对话 · 后台进程", "Agents · 交互式", "后台处理 · 直接 API", "扩展"]);
-    expect(host.textContent).toContain("后台进程 · claude -p");
+    const primary = [...host.querySelectorAll<HTMLElement>("[data-primary-purpose]")];
+    expect(primary.map((el) => el.dataset.primaryPurpose)).toEqual(["assistant", "agent.new", "kb"]);
+    expect(primary.map((el) => el.textContent)).toEqual([
+      expect.stringContaining("主对话"),
+      expect.stringContaining("编程"),
+      expect.stringContaining("轻量后台任务"),
+    ]);
+    const advanced = host.querySelector<HTMLDetailsElement>('[data-testid="model-config-advanced-overrides"]')!;
+    expect(advanced.open).toBe(false);
+    expect(advanced.textContent).toContain("后台进程 · claude -p");
     expect(row().textContent).toContain("后台进程 · claude -p");
     expect(row().querySelector(".rounded-full")?.classList.contains("whitespace-normal")).toBe(true);
     expect(row().textContent).toContain("继承自 Agents 的模型 · 以后台进程运行");
-    const background = host.querySelector('[data-model-purpose="assistant"]')!.closest("section")!;
-    expect(background.querySelector(`[data-model-purpose="${use.id}"]`)).not.toBeNull();
-    expect(background.querySelector('[data-model-purpose="agent.new"]')).toBeNull();
-    expect(host.querySelector('[data-model-purpose="agent.new"]')?.textContent).toContain("新建 Agent");
-    expect(host.textContent).toContain("直接 API · Messages");
+    expect(advanced.querySelector(`[data-model-purpose="${use.id}"]`)).not.toBeNull();
+    expect(advanced.querySelectorAll("[data-model-purpose]")).toHaveLength(6); // the complete catalog stays reachable here
     expect(host.textContent).toContain("直接 API · Responses");
     expect(host.querySelector("button button")).toBeNull();
   });
@@ -373,7 +377,7 @@ describe("the Main chat editor's agent-kind mismatch", () => {
       assistant: { machine_id: "hub", main: "main", launcher: "launcher.default", conversations: [running] },
     });
     await render();
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-model-purpose="assistant"] button')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-primary-purpose="assistant"]')!.click());
     await flush();
     const note = () => document.querySelector<HTMLElement>("[data-main-chat-agent-setting]");
     expect(note()).not.toBeNull();
@@ -404,6 +408,114 @@ describe("a provider this use can't pick", () => {
     await render();
     await open();
     expect(picked()).toBe(t("settings-modelconfiguration.provider_unavailable", { id: "launcher.gone" }));
+  });
+
+  it.each([LARK, TWIN])("surfaces incompatible inherited status and blocks save on $name until a compatible launcher is chosen", async (target) => {
+    use = target;
+    readonly = { ...child(), ...(target === LARK ? TWIN : LARK), fields: [] };
+    const statusText = `${target.name}: Antigravity incompatible — pick another launcher.`;
+    current = {
+      ...child(),
+      effective: { provider: "launcher.agy" },
+      provider_ids: ["launcher.default", "launcher.codex"],
+      fields: ["provider", "model", "effort", "permission_mode"],
+      status: statusText,
+      provider_incompatible: true,
+    };
+    await render();
+    expect(row().textContent).toContain(statusText);
+    expect(row().querySelector(".text-red")?.textContent).toBe(statusText);
+
+    await open();
+    const banner = dialog().querySelector<HTMLElement>("[data-incompatible-provider-status]");
+    expect(banner?.getAttribute("role")).toBe("alert");
+    expect(banner?.textContent).toBe(statusText);
+    expect(dialog().querySelector(".break-all")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+    expect(dialog().querySelector("[data-permission-mode-select]")).toBeNull();
+    expect(effort()).toBeUndefined();
+    const modelFetches = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input).split("?")[0]).filter((p) => p.endsWith("/models"));
+    expect(modelFetches()).toEqual([]);
+
+    await choose("launcher.default");
+    expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+    expect(dialog().querySelector("[data-permission-mode-select]")).toBeNull();
+  });
+
+  it("blocks save for an explicit incompatible override on Lark /agent until switched or cleared", async () => {
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    const statusText = "Custom launcher can't run Lark /agent.";
+    current = {
+      ...child({ provider: "launcher.custom" }),
+      provider_ids: ["launcher.default"],
+      status: statusText,
+      provider_incompatible: true,
+    };
+    await render();
+    await open();
+    expect(dialog().querySelector("select")!.selectedOptions[0].disabled).toBe(true);
+    expect(dialog().querySelector("[data-incompatible-provider-status]")?.textContent).toBe(statusText);
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+
+    // Switching back to Follow Agents (compatible parent) clears the warning and enables Save.
+    await choose("");
+    expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+  });
+
+  it("does not misclassify an offline or outdated compatible runtime on Lark /agent as incompatible", async () => {
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    for (const statusText of ["Machine offline", "Node needs an update"]) {
+      current = {
+        ...child(),
+        effective: { provider: "launcher.grok" },
+        provider_ids: ["launcher.default", "launcher.codex"],
+        status: statusText,
+      };
+      await render();
+      expect(row().textContent).toContain(statusText);
+      expect(row().querySelector(".text-red")).toBeNull();
+      await open();
+      expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+      expect(button(t("common.save"), dialog()).disabled).toBe(false);
+      await act(async () => button(t("common.cancel"), dialog()).click());
+    }
+  });
+
+  it("allows clearing an override back to Follow Agents with an alert when Agents uses an incompatible provider", async () => {
+    use = TWIN;
+    readonly = { ...child(), ...LARK, fields: [] };
+    const prevAgents = agents.effective;
+    agents.effective = { provider: "launcher.agy" };
+    try {
+      current = {
+        ...child({ provider: "launcher.default", model: "default-model" }, 12),
+        provider_ids: ["launcher.default", "launcher.codex"],
+      };
+      await render();
+      await open();
+      expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+
+      await choose("");
+      const banner = dialog().querySelector<HTMLElement>("[data-incompatible-provider-status]");
+      expect(banner?.getAttribute("role")).toBe("alert");
+      expect(banner?.textContent).toBe(t("settings-modelconfiguration.inherited_provider_incompatible", { provider: "Antigravity" }));
+      expect(effort()).toBeUndefined();
+      expect(button(t("common.save"), dialog()).disabled).toBe(false);
+
+      await act(async () => button(t("common.save"), dialog()).click());
+      await flush();
+      expect(writes).toEqual([{
+        path: `/api/v1/model-config/purposes/${TWIN.id}`,
+        method: "PATCH",
+        body: { revision: 12, provider: null, model: null, effort: null },
+      }]);
+    } finally {
+      agents.effective = prevAgents;
+    }
   });
 });
 
@@ -574,10 +686,10 @@ describe("Server-resolved defaults, origins, warnings, and jump links (#18754)",
       const overview = host.querySelector('[data-testid="model-effective-overview"]');
       expect(overview).not.toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-main_chat"]')).not.toBeNull();
-      expect(overview?.querySelector('[data-testid="overview-slot-scheduled"]')).not.toBeNull();
-      expect(overview?.querySelector('[data-testid="overview-slot-new_agent"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-scheduled"]')).toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull();
       expect(overview?.querySelector('[data-testid="overview-slot-background"]')).not.toBeNull();
-      expect(overview?.querySelector('[data-testid="overview-slot-presets"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-presets"]')).toBeNull();
 
       const advanced = host.querySelector<HTMLDetailsElement>('[data-testid="model-config-advanced"]');
       expect(advanced).not.toBeNull();

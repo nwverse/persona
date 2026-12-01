@@ -195,17 +195,18 @@ type Node struct {
 	agyCompactions map[string]*agyCompactionCursor
 	// projectGlobs counts globProjects calls, each a read of every projects directory: one per row looked up again
 	// was a few hundred a list on a computer with many parked sessions, past the half minute a found path is trusted for.
-	projectGlobs  atomic.Int64
-	listPush      listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
-	watches       map[string]*watch
-	agyRevisions  *lru[string, agyRevision]
-	agyFullCache  *lru[string, agyFullExport]
-	agyMetas      *lru[string, agyMetaEntry]
-	agyParentSubs *lru[string, agyParentSubagentInfo]
-	agyReports    map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
-	agyBound      map[string]agyPaneBinding // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
-	agyRoots      agyRootsState             // agy data directories besides the default (agyroots.go)
-	agyTitles     *agyTitleBook             // agy's own conversation titles, as last read (agytitle.go)
+	projectGlobs   atomic.Int64
+	listPush       listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
+	watches        map[string]*watch
+	agyWatchHashes *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
+	agyRevisions   *lru[string, agyRevision]
+	agyFullCache   *lru[string, agyFullExport]
+	agyMetas       *lru[string, agyMetaEntry]
+	agyParentSubs  *lru[string, agyParentSubagentInfo]
+	agyReports     map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
+	agyBound       map[string]agyPaneBinding // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
+	agyRoots       agyRootsState             // agy data directories besides the default (agyroots.go)
+	agyTitles      *agyTitleBook             // agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
 	pumping bool
 	// waiting: watches of sessions with no transcript yet (watchFor), so session.unwatch finds them (#5389).
@@ -1371,7 +1372,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// (codex_desktop_effort.go); permission modes remain on the computer.
 			if c, t, driven := n.codexEffortThreadCtx(ctx, p.SessionID); driven {
 				if p.PermissionMode != "" {
-					return nil, fmt.Errorf("Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改")
+					return nil, refusal(proto.CodeModesUnsupported, "Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改", map[string]any{"delivered": "none"})
 				}
 				return ok(n.setCodexSettings(ctx, p.SessionID, c, t, p.Model, p.Effort))
 			}
@@ -2391,11 +2392,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			QueueEffort bool `json:"queue_effort"`
 		}
 		_ = json.Unmarshal(params, &options)
-		pending, changed, err := n.setModelAndModes(ctx, p.SessionID, p.Model, p.PermissionMode, p.Effort, options.QueueEffort)
+		pending, changed, applied, err := n.setModelAndModes(ctx, p.SessionID, p.Model, p.PermissionMode, p.Effort, options.QueueEffort)
 		if err != nil {
 			return nil, err
 		}
-		answer := n.modesAnswer(p.SessionID, p.PermissionMode)
+		answer := n.modesAnswer(p.SessionID, p.PermissionMode, applied)
 		answer["changed"] = changed
 		if pending {
 			answer["pending_effort"] = p.Effort
@@ -2600,6 +2601,21 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 		return n.rewind(ctx, p.SessionID, o)
+	case "session.branches": // read-only Claude JSONL abandoned branch summaries (#18238)
+		branches, err := n.sessionBranches(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"branches": branches}, nil
+	case "session.branch_subtree": // read-only abandoned branch subtree items (#18238)
+		var a struct {
+			RootUUID string `json:"root_uuid"`
+			Unfolded bool   `json:"unfolded"`
+		}
+		if err := json.Unmarshal(params, &a); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		return n.sessionBranchSubtree(p.SessionID, a.RootUUID, !a.Unfolded)
 	case "codex.answer": // the phone's answer to a Codex question or approval card (codexask.go)
 		var a struct {
 			ID            string           `json:"id"`
@@ -2850,6 +2866,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		one := []proto.Item{it}
 		n.toolViews.attach(p.SessionID, one, false, f)
 		n.ttft.annotate(p.SessionID, one, false)
+		f.MarkBeforeCompact(one)
 		it = n.echoed(p.SessionID, f, one)[0]
 		if p.StrictRead {
 			return struct {
@@ -2929,6 +2946,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				items = f.WithImages(items)
 			}
 			agentUsage(f, items)
+			f.MarkBeforeCompact(items)
 			return nonNil(n.echoed(p.SessionID, f, items))
 		}
 		limit := p.Limit
