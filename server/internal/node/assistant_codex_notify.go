@@ -33,6 +33,9 @@ func (c *codexConn) read(r io.Reader) {
 }
 
 func (c *codexConn) receive(m codexMessage) {
+	if c.p != nil {
+		c.p.printed()
+	}
 	if m.Method == "" && len(m.ID) > 0 {
 		var id int64
 		if json.Unmarshal(m.ID, &id) != nil {
@@ -62,6 +65,9 @@ func (c *codexConn) receive(m codexMessage) {
 
 func (c *codexConn) notification(method string, params json.RawMessage) {
 	n, p := c.p.ownerOr(c.n), c.p
+	if p != nil {
+		p.printed()
+	}
 	var ev struct {
 		ThreadID string `json:"threadId"`
 		Settings struct {
