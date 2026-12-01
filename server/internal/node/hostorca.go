@@ -35,9 +35,12 @@ type orcaHost struct {
 	// scan lists the agent processes in front in Orca's terminals, by pane key (scanOrcaProcs).
 	scan              func() (map[string][]orcaProc, error)
 	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
+	// termSize reads the window size of the terminal a process runs on (hostorca_fit.go); nil: orcaTTYSize.
+	termSize func(context.Context, int) (int, int, error)
 
 	mu       sync.Mutex
 	terms    map[string]orcart.Terminal // pane key -> terminal, from the last terminal.list
+	termsAt  time.Time                  // when that list came
 	procs    map[string][]orcaProc
 	procsErr error
 	procsAt  time.Time
@@ -256,7 +259,7 @@ func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Term
 			delete(h.agentTabs, key)
 		}
 	}
-	h.failErr, h.terms, h.rekeyed = nil, byPane, rekeyed
+	h.failErr, h.terms, h.rekeyed, h.termsAt = nil, byPane, rekeyed, time.Now()
 	return terms, tabs, nil
 }
 
@@ -459,7 +462,8 @@ func (h *orcaHost) Spaces(ctx context.Context) ([]host.Space, error) {
 			out = append(out, host.Space{ID: w.WorktreeID, Label: orcaSpaceLabel(w.Branch, w.Path),
 				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: orcaParent(w.WorktreeID, w.ParentWorktreeID), DisplayName: w.DisplayName,
 				ProjectID: orcaProjectID(w), ProjectName: w.Repo, ProjectPath: projectPaths[orcaProjectID(w)], IsMain: w.IsMain,
-				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID]})
+				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID],
+				Pinned: w.IsPinned})
 		}
 	}
 	return out, nil

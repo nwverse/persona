@@ -193,6 +193,8 @@ internal fun TerminalTransport.inGroup(names: GroupNames): TerminalTransport {
         override val events = source.events.map(names::event)
         override fun subscribe(key: SessionKey, epoch: String?, after: Int, size: TerminalSize?, takeover: Boolean) =
             source.subscribe(names.raw(key), epoch, after, size, takeover)
+        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean) =
+            source.subscribeFit(names.raw(key), epoch, after, size, takeover)
         override fun unsubscribe(key: SessionKey) = source.unsubscribe(names.raw(key))
         override fun input(key: SessionKey, text: String, size: TerminalSize?, scroll: Int, at: TerminalCellPosition?, click: TerminalCellPosition?) =
             source.input(names.raw(key), text, size, scroll, at, click)
@@ -516,6 +518,7 @@ internal fun AgentCreationService.inGroup(names: GroupNames): AgentCreationServi
         override val scope get() = source.scope
         override suspend fun launchers(machineId: String) = source.launchers(names.rawMachine(machineId))
         override suspend fun launcherList(machineId: String) = source.launcherList(names.rawMachine(machineId))
+        override suspend fun launcherList(machineId: String, host: String?) = source.launcherList(names.rawMachine(machineId), host)
         override suspend fun directories(machineId: String, path: String) = source.directories(names.rawMachine(machineId), path)
         override suspend fun start(request: AgentStartRequest, operationId: String) =
             result(source.start(request.copy(machineId = names.rawMachine(request.machineId)), operationId))
