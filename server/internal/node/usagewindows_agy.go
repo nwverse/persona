@@ -317,10 +317,23 @@ func agyUsageCommand(ctx context.Context, launcher agyUsageLauncher, logPath str
 		cmd = loginShell(ctx, command+" acp --log-file "+scriptPath(logPath))
 	}
 	const configDir = "ANTIGRAVITY_CLI_CONFIG_DIR"
-	if dir := os.Getenv(configDir); dir != "" && !filepath.IsAbs(dir) {
-		if abs, err := filepath.Abs(dir); err == nil {
+	dataDir := os.Getenv(configDir)
+	if dataDir != "" && !filepath.IsAbs(dataDir) {
+		if abs, err := filepath.Abs(dataDir); err == nil {
+			dataDir = abs
 			cmd.Env = append(cmd.Environ(), configDir+"="+abs)
 		}
+	}
+	if dataDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return cmd
+		}
+		dataDir = filepath.Join(home, ".gemini", "antigravity-cli")
+	}
+	// Leave Env nil unless adding the variable, so exec still sets the child's PWD to cmd.Dir.
+	if env := cmd.Environ(); agyKeepsFileSignIn(env, dataDir) {
+		cmd.Env = append(env, agyFileSignInEnv+"=1")
 	}
 	return cmd
 }
