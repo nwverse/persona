@@ -958,7 +958,7 @@ struct WelcomeView: View {
     @State private var showHelp = false
     private static let pairTitle = String(localized: "Scan to connect a hub")
     private static let pairIcon = Theme.Icon.scanCode
-    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device")
+    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.")
 
     var body: some View {
         GeometryReader { bounds in
@@ -1106,7 +1106,7 @@ struct PairView: View {
                         } label: { Label("Scan again", systemImage: Theme.Icon.scanCode).lineLimit(1) }
                         .accessibilityIdentifier("pair.rescan")
                     } footer: {
-                        Text("Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.")
+                        Text("Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
                 if !passwordMode && scanning && !other {
@@ -1116,7 +1116,7 @@ struct PairView: View {
                         .clipShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous))
                         .listRowInsets(EdgeInsets())
                     } footer: {
-                        Text("Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.")
+                        Text("Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
                 #if os(iOS)

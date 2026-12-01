@@ -33,6 +33,7 @@ module health
 module knowledge-ui
 module office
 module screen-share
+module execution-pools
 module phone-extra
 module computer-use
 module engines-extra
@@ -88,6 +89,8 @@ go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
 go server/internal/assistant/chatsearch core
+go server/internal/assistant/conversationtopics core
+go server/internal/assistant/conversationtopics/conversationtopicsadapt core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsourcestore core
@@ -333,6 +336,7 @@ apple apple/Modules core
 apple apple/Modules/Health health
 apple apple/Modules/ScreenShare screen-share
 apple apple/Modules/Voice voice
+apple apple/Modules/WeeklyReview weekly-review
 apple apple/PersonaCallIntents voice
 apple apple/PersonaLink screen-share
 # The independent pairing/menu-bar UI belongs to the core, not the optional screen-sharing feature.

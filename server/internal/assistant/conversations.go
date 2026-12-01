@@ -297,6 +297,9 @@ type relayMsg struct {
 	Looks        int       `json:"looks,omitempty"`
 	LookAfter    time.Time `json:"look_after,omitzero"`
 	ConfirmFails int       `json:"confirm_fails,omitempty"`
+	// DeliveryQueued records that the logical input queue or runtime accepted this exact send for later execution.
+	// Only its non-queued transcript item confirms delivery; waiting downstream does not consume confirmation retries.
+	DeliveryQueued bool `json:"delivery_queued,omitempty"`
 	// Quote: the owner's message the sender carried (conversation_send / conversation_new quote), as the hub verified
 	// it (relay_quote.go, #3822). A version that does not know it drops it on its next save: the message then goes
 	// without the owner's words, as before.
@@ -1188,10 +1191,10 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	return res, round, nil
 }
 
-// relayDeliveryText is what a relayed message says in the conversation: a notice, a supervision message and an answer
-// are their own text; a message from another conversation says where it comes from.
+// relayDeliveryText sends cards, notices, supervision messages and answers as written.
+// A message from another conversation says where it comes from.
 func relayDeliveryText(msg relayMsg) string {
-	if msg.CardRetried || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
+	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
 		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == extensionEventTool {
 		return msg.Text
 	}

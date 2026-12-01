@@ -1221,6 +1221,34 @@ After a failed attempt the node waits 5 minutes before retrying. The delay doubl
 up to 4 hours. Sessions the runtime reports as permanently unreadable wait for new activity or for context to fall
 below the threshold. Those events also clear the failure count and cooldown.
 
+### Post-turn idle automatic compaction for the main conversation (#14686)
+
+Because Antigravity (`agy`) and other external runtimes do not run Claude Code's node-side idle reaper or
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` injection, the manager (`server/internal/assistant/main_auto_compact.go`) also
+evaluates the main conversation's context load once a turn finishes and settles idle (and re-checks if delayed
+transcript/usage updates arrive shortly after turn end while the conversation stays idle):
+
+- **Thresholds**: when `context_tokens` is reported and plausible, the trigger is 75% of the effective compaction
+  window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by default; `0`
+  follows `context_window`) — or an explicitly saved `assistant.idle_auto_compact_tokens`. When `context_tokens` is
+  unreported or remains unchanged across turns, the fallback checks incremental steps (`160`), uncompacted item byte
+  volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
+  (`80,000`) since the last compaction.
+- **Safety and silence**: the manager triggers `assistant.compact` only for the active main conversation while it is
+  confirmed idle (no running turn, background work, queued or undelivered messages, queued relays, pending interactions,
+  usage-limit/unrecoverable turn errors, or post-turn input within the quiet window). An in-flight latch prevents
+  re-entrancy, cooldowns bound retries (`15` minutes after completion, `10` minutes after failure, `1` minute after a
+  `busy`/`compacting` refusal), and `assistant.idle_auto_compact = false` disables automatic triggering.
+- **Antigravity runtime path**: `node/assistant_runtime_compact.go` sends bare `/compact` with the runtime's dedicated
+  assistant environment (`caps.assistant_environment`). The manager's trigger is an ordinary `assistant.compact`, so the
+  node publishes the runtime's own status while it runs: only node-initiated silent compactions (the Antigravity idle
+  sweep below) keep the pre-compaction `idle`/`done` status while `compaction.state == "running"` (#16628). For
+  Antigravity sessions the node's idle sweep and early `main_compact_window` trigger usually act first; the manager's
+  check covers runtimes without one and fallbacks when `context_tokens` is unreported. Both paths share the node's
+  `compacting` refusal, so they never run at once. `integrations/antigravity/lib/runtime.js` treats `CHECKPOINT` as
+  exported work and excludes standalone `/compact` turns from empty-response retry/failure, and `lib/map.js` drops the
+  phantom `/compact` line agy appends to a request that already quotes `/compact` or was truncated.
+
 ### Impossible gateway usage (2026-11-06, #3300)
 
 Claude Code estimates context from the last reply's `usage`. Some gateways report zero for every reply in a turn, then total all request inputs in the last reply (85k-token chat reported 1.7M):
@@ -1272,7 +1300,7 @@ Web, iOS and Android offer it when the hub advertises `assistant_compact`; progr
 screen. "Clear context" and "New main chat" remain main-only. This manual action does not change automatic compaction
 windows or any main-only automatic policy.
 
-- Same path as idle compaction: write `/compact` into an existing process, or start with `--resume` (chat's previous launcher / model); Codex uses `thread/compact/start`; runtime chats unsupported.
+- Same path as idle compaction: write `/compact` into an existing process, or start with `--resume` (chat's previous launcher / model); Codex uses `thread/compact/start`; assistant-capable runtimes such as Antigravity receive bare `/compact` via `session.send` (`node/assistant_runtime_compact.go`) and refuse `only_running: true`.
   A Codex Agent on an app-server takes the same call when sent `/compact` alone (#10188, [codex.md](../integrations/codex.md) "Sessions on the daemon (app-server route)").
   A guest conversation (a meeting's room too, which the manager compacts in long meetings: [meeting-minutes.md](meeting-minutes.md) "Long meetings: lean batches and compaction (#8253)") resumes as on any message, with its guest flags and settings from its record; one whose launcher runs another agent by now is refused, nothing started (#8253). The manager compacting a room sends `only_running: true`: a process that is not running is refused with `not_running` instead of being started only to be compacted (an older node ignores the field).
   Answering or already compacting returns 409, not queued: users can't see when a `/compact` queued behind a turn begins.
@@ -1667,12 +1695,13 @@ says the choice went to the supervisor) and an exact option the owner names in t
 hears only what the supervisor then sends it, and the card says the choice went to the supervisor. An answer already
 in the Agent's chat (named there, or `task_decided` with `told_agent`) tells the supervisor the Agent has it rather
 than "not told", and its card names the option without saying the Agent did not get it. An answer in the owner's own
-words still goes the ordinary way, to the Agent with no `check` signal, and its card says so. Choosing another
+words also goes to the supervisor as a `check` signal after it is recorded. The conversation route returns an empty
+feed item, and the card shows the answer as recorded for supervisor follow-up. Choosing another
 approach asks the supervisor for a proposal within existing permissions, not permission to spend, send or widen
 scope. The decision's 24-hour deadline only revisits it; the hub never applies the proposed strategy change by
 default. Existing notification preferences still apply.
 For a worker supervised by a task-leader Agent, the conversation above that leader reviews the decision through
-its existing authority and receives the owner's option; the worker stays supervised by its leader.
+its existing authority and receives the owner's answer. The worker stays supervised by its leader.
 Another pending owner decision is never overwritten; a failed escalation is retried on a later assessment.
 The first escalation attempt's run identity is saved with the assessment before creating its review. If the
 review succeeded but the final escalation-marker write failed, later assessments or restart replays recognize
@@ -3022,6 +3051,16 @@ excludes matched ambient sessions from Assistant observations and reminders. Ope
 flow; after supervision ends, the rule applies again. See `docs/protocol/protocol.md` ("Agent directory visibility")
 for matching, persistence, app inspection and the confirmed `persona_settings` contract.
 
+## Conversation Topics
+
+Conversation Topics gives an Assistant conversation a review of what was discussed, decided and still needs action. The manager owns organization and all shared state: `assistant_conversation_topic_boards` holds the logical conversation's goal, optimistic version, public history watermark and generation fence, freshness and stable failure code; `assistant_conversation_topics` holds at most 30 source-anchored topics, including deletion tombstones. Conversation deletion cascades through both tables. The hub remains a transport boundary.
+
+Settled turns schedule one idempotent pass per logical conversation, with one trailing pass if content or an owner write arrives meanwhile. Raw `session.items` marks an existing board stale before other consumers filter the items. The worker reads incremental logical history after its public sequence; history, epoch and projection-version changes reset that watermark. Partial pages and clipped input remain `incomplete`, failures remain `error`, and greetings or silent supervision create no empty board. The background prompt is never injected into `<persona-context>`.
+
+The three states are `needs_action`, `handed_off` and `resolved`. A resolution is required for the last. Handoff requires an existing valid to-do or live destination-transcript evidence for the original `conversation_send`; queued, Later, deferred and in-doubt sends are not handed off. The read reuses the canonical to-do projection. Owner writes are synchronous and authoritative: `user_override` and `deleted_at` are checked in the merge and again in PostgreSQL, inside the same expected-version transaction as the board and topic changes. A late model write cannot replace a correction or revive a tombstone.
+
+The four routes and the one-second-coalesced `conversation_topics` invalidation are in `docs/protocol/protocol.md`. Older managers and unready stores are explicitly unavailable, not empty. Source links are projected only after exact public-item validation. Phase 1 adds no turn-context injection and no prompt-size baseline increase.
+
 ## Durable assistant history (#11936, phase 1)
 
 For people using Assistant, history remains available from the manager's database when a runtime is away. The
@@ -3054,6 +3093,15 @@ cached window or handoff tries the source first; a source failure retains availa
 Handoffs require both covered history and a verified summary checkpoint before bypassing an available source. Strict source
 exports and user-input position projections still use the runtime. A stale source revision is checked before old
 coverage is reused. Database failures retain the runtime read path.
+
+A conversation being written is always a revision behind in the database, so its reads go to the source. Such a read
+waits at most 300 ms (`historyStoreWait`) for its page to be stored; a slower store (which may read cut items whole
+from the node, one by one) finishes after the answer, one store per conversation at a time, and a page arriving while
+one runs is left to the sweep (#19306: an 80 MB transcript's newest page used to wait 10–30 s for its own store, past
+the hub's 30 s deadline).
+Identical page requests in flight share one source read (`historySharedRead`), bounded and detached from the reader
+that started it; each reader still stops at its own deadline. A page or checkpoint equal to the stored one is not
+written again. A page read whose client went away is logged by the hub as 499, not as its own 502.
 
 Each stored item has a 64 KiB serialized JSON limit enforced in the application and database. Raw JSON bytes retain
 tool parameters and output, including escaped NUL. Larger tools/attachments or nested metadata keep bounded
