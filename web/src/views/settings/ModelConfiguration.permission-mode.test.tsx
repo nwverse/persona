@@ -562,4 +562,99 @@ describe("Model configuration model and effort", () => {
     expect(effortSelect().disabled).toBe(true);
     expect(dialog().textContent).toContain(t("settings-modelconfiguration.api_effort_unsupported"));
   });
+
+  it("renders global default permission control, hides meeting.room, and displays effective_permission provenance and warnings", async () => {
+    let globalDefault = "";
+    const roomPurpose: ModelPurpose = {
+      id: "meeting.room", name: "In-meeting conversation", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant", override: {}, effective: { provider: "launcher.claude" },
+      revision: 1, fields: ["provider", "model", "effort"], provider_ids: ["launcher.claude"],
+    };
+    const mainChatBroken: ModelPurpose = {
+      id: "assistant.main", name: "Main chat", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant", override: { provider: "launcher.codex" }, effective: { provider: "launcher.codex" },
+      effective_permission: {
+        mode: "bypassPermissions",
+        source_kind: "implicit_fallback",
+        source_label: "Implicit fallback (no Global default set)",
+        parent_broken: true,
+        broken_parent_id: "assistant",
+        broken_parent_name: "New Persona chats",
+        implicit_bypass: true,
+      },
+      revision: 2, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude", "launcher.codex"],
+    };
+    extraPurposes = [roomPurpose, mainChatBroken];
+    const assistantCalls: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/assistant" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        assistantCalls.push(body);
+        globalDefault = String(body.default_permission_mode ?? "");
+        mainChatBroken.effective_permission = {
+          mode: globalDefault,
+          source_kind: "global_default",
+          source_label: "Global default permission",
+          parent_broken: true,
+          broken_parent_id: "assistant",
+          broken_parent_name: "New Persona chats",
+          implicit_bypass: false,
+        };
+        return json({ default_permission_mode: globalDefault });
+      }
+      if (path === "/api/v1/model-config") {
+        return json({ purposes: [agents, lark, inbox, triage, ...extraPurposes], providers: PROVIDERS, default_permission_mode: globalDefault });
+      }
+      return hub(input, init);
+    }));
+    await render();
+
+    expect(host.querySelector('[data-safety-purpose="meeting.room"]')).toBeNull();
+    expect(host.querySelector('[data-testid="safety-global-default-warning"]')).not.toBeNull();
+    const mainRow = host.querySelector('[data-safety-purpose="assistant.main"]')!;
+    expect(mainRow.querySelector('[data-safety-source]')?.textContent).toContain("Implicit fallback");
+    expect(mainRow.querySelector('[data-safety-parent-broken]')?.textContent).toContain("New Persona chats");
+    expect(mainRow.querySelector('[data-safety-current-mode]')?.className).toContain("text-red");
+
+    const globalSelect = host.querySelector<HTMLSelectElement>('[data-testid="safety-global-default-select"]')!;
+    await selectValue(globalSelect, "acceptEdits");
+    expect(assistantCalls).toEqual([{ default_permission_mode: "acceptEdits" }]);
+    expect(host.querySelector('[data-testid="safety-global-default-warning"]')).toBeNull();
+    expect(host.querySelector('[data-safety-purpose="assistant.main"] [data-safety-source]')?.textContent).toBe("Global default permission");
+  });
+
+  it("places Everyday models before Model profiles and includes active scheme name on follow buttons", async () => {
+    const assistantDefault: ModelPurpose = {
+      id: "assistant", name: "Conversation defaults", group: "Main chat", kind: "launcher", launch: "headless",
+      category_id: "assistant", override: { provider: "launcher.claude" }, effective: { provider: "launcher.claude" },
+      revision: 1, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude"],
+    };
+    const mainPinned: ModelPurpose = {
+      id: "assistant.main", name: "Main chat", group: "Main chat", kind: "launcher", launch: "headless",
+      parent: "assistant", category_id: "assistant",
+      override: { provider: "launcher.codex" }, effective: { provider: "launcher.codex" },
+      revision: 2, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: ["launcher.claude", "launcher.codex"],
+    };
+    extraPurposes = [assistantDefault, mainPinned];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/model-profiles") {
+        return json({ revision: 1, active: "work", profiles: [{ id: "work", name: "Work", purposes: {}, tiers: {} }] });
+      }
+      return hub(input, init);
+    }));
+    await render();
+
+    const overview = host.querySelector('[data-testid="model-effective-overview"]');
+    const profiles = host.querySelector('[data-settings-group="model-profiles"]');
+    expect(overview).not.toBeNull();
+    expect(profiles).not.toBeNull();
+    expect(Boolean(overview!.compareDocumentPosition(profiles!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const resetBtn = overview?.querySelector<HTMLButtonElement>('[data-testid="reset-pinned-assistant.main"]')!;
+    expect(resetBtn).not.toBeNull();
+    expect(resetBtn.textContent).toContain("New Persona chats");
+    expect(resetBtn.textContent).toContain("Work");
+  });
 });

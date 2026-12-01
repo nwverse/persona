@@ -62,6 +62,17 @@ export interface ResolvedBinding {
   model_efforts?: string[];
 }
 
+export interface ResolvedPermission {
+  mode?: string;
+  source_kind: "explicit" | "parent" | "safety_boundary" | "global_default" | "implicit_fallback" | "launcher_default";
+  source_label: string;
+  source_purpose_id?: string;
+  parent_broken?: boolean;
+  broken_parent_id?: string;
+  broken_parent_name?: string;
+  implicit_bypass?: boolean;
+}
+
 export interface ModelPurpose {
   id: string;
   name: string;
@@ -81,6 +92,7 @@ export interface ModelPurpose {
   override: ModelBinding;
   effective: ModelBinding;
   effective_resolved?: ResolvedBinding;
+  effective_permission?: ResolvedPermission;
   revision: number;
   inherited_from?: string;
   status?: string;
@@ -116,10 +128,12 @@ export function usageTokens(u: ModelUsage): number {
 export interface ModelConfigurationBody {
   purposes: ModelPurpose[];
   providers: ModelProvider[];
+  default_permission_mode?: string;
 }
 export interface ModelPurposeBody {
   purpose: ModelPurpose;
   providers: ModelProvider[];
+  default_permission_mode?: string;
 }
 export interface ModelDraft {
   provider: string;

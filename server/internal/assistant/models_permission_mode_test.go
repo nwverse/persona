@@ -34,12 +34,21 @@ func TestModelBindingPermissionModeEditInheritAndValidate(t *testing.T) {
 	f.mu.Unlock()
 	putLaunchers(t, s, apiProvider(t, s, "direct", "messages"), storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cc-alt", Model: "alt-model"}})
 
-	// Launcher purposes expose permission_mode; direct API purposes do not.
-	for _, id := range []string{"assistant", "agent.new", purposeSupervise, purposeMeetingRoom, purposeAgent, purposeLarkAgent} {
+	// Launcher purposes (except restricted-guest meeting.room) expose permission_mode; direct API purposes do not.
+	for _, id := range []string{"assistant", "agent.new", purposeSupervise, purposeAgent, purposeLarkAgent} {
 		p := purposeOf(t, s, id)
 		if !slices.Contains(p.Fields, "permission_mode") {
 			t.Fatalf("launcher purpose %s missing permission_mode in fields: %v", id, p.Fields)
 		}
+	}
+	if room := purposeOf(t, s, purposeMeetingRoom); slices.Contains(room.Fields, "permission_mode") || room.EffectivePermission != nil {
+		t.Fatalf("meeting.room unexpectedly exposes permission_mode or effective_permission: %+v", room)
+	}
+	if w := modelRequest(s, http.MethodPatch, purposeMeetingRoom, `{"revision":0,"permission_mode":"acceptEdits"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("meeting.room accepted non-null permission_mode: %d %s", w.Code, w.Body.String())
+	}
+	if w := modelRequest(s, http.MethodPatch, purposeMeetingRoom, `{"revision":0,"permission_mode":null}`); w.Code != http.StatusOK {
+		t.Fatalf("meeting.room rejected null permission_mode cleanup: %d %s", w.Code, w.Body.String())
 	}
 	for _, id := range []string{"kb", "inbox.triage", purposeMeetingMinutes} {
 		p := purposeOf(t, s, id)
@@ -884,5 +893,74 @@ func TestAgyUnavailableAutoModeDegradesAndHidesOption(t *testing.T) {
 	}
 	if sess.PermissionMode != proto.ModeBypass {
 		t.Fatalf("implicit default degraded session = %+v, want permission_mode=%q", sess, proto.ModeBypass)
+	}
+}
+
+func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.mu.Lock()
+	f.zshrc = map[string][]proto.Launcher{
+		"server": {
+			{Name: "codex", Agent: "codex", Source: "zshrc"},
+		},
+	}
+	f.mu.Unlock()
+
+	catalogPerm := func(wantGlobal string) map[string]ModelPurpose {
+		t.Helper()
+		r := modelRequest(s, http.MethodGet, "", "")
+		var out struct {
+			Purposes              []ModelPurpose `json:"purposes"`
+			DefaultPermissionMode string         `json:"default_permission_mode"`
+		}
+		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &out) != nil {
+			t.Fatalf("catalog: %d %s", r.Code, r.Body.String())
+		}
+		if out.DefaultPermissionMode != wantGlobal {
+			t.Fatalf("catalog default_permission_mode = %q, want %q", out.DefaultPermissionMode, wantGlobal)
+		}
+		m := make(map[string]ModelPurpose, len(out.Purposes))
+		for _, p := range out.Purposes {
+			m[p.ID] = p
+		}
+		return m
+	}
+
+	// 1. No Global default: assistant/main show implicit bypassPermissions fallback; agent.new shows launcher default; inbox shows safety boundary.
+	byID := catalogPerm("")
+	if ep := byID["assistant"].EffectivePermission; ep == nil || ep.Mode != proto.ModeBypass || ep.SourceKind != "implicit_fallback" || !ep.ImplicitBypass {
+		t.Fatalf("assistant effective_permission = %+v", ep)
+	}
+	if ep := byID[purposeMain].EffectivePermission; ep == nil || ep.Mode != proto.ModeBypass || ep.SourceKind != "implicit_fallback" || !ep.ImplicitBypass {
+		t.Fatalf("assistant.main effective_permission = %+v", ep)
+	}
+	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != proto.ModeDefault || ep.SourceKind != "launcher_default" {
+		t.Fatalf("agent.new effective_permission = %+v", ep)
+	}
+
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass})
+	if ep := purposeOf(t, s, purposeAgent).EffectivePermission; ep == nil || ep.Mode != proto.ModeDefault || ep.SourceKind != "safety_boundary" {
+		t.Fatalf("inbox.agent with bypass parent = %+v", ep)
+	}
+
+	// 2. Global default set: unset assistant/agent.new resolve to global_default.
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude"})
+	byID = catalogPerm("acceptEdits")
+	if ep := byID["assistant"].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" || ep.ImplicitBypass {
+		t.Fatalf("assistant with global default = %+v", ep)
+	}
+	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" {
+		t.Fatalf("agent.new with global default = %+v", ep)
+	}
+
+	// 3. Parent explicit permission inherited on same provider, broken when child overrides provider.
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModePlan})
+	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.Mode != proto.ModePlan || ep.SourceKind != "parent" || ep.SourcePurposeID != "assistant" || ep.ParentBroken {
+		t.Fatalf("assistant.main inheriting parent = %+v", ep)
+	}
+	setModel(t, s, purposeMain, ModelBinding{Provider: "launcher.codex"})
+	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" || !ep.ParentBroken || ep.BrokenParentID != "assistant" {
+		t.Fatalf("assistant.main cross-provider parent_broken = %+v", ep)
 	}
 }

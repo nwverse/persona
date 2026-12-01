@@ -495,11 +495,14 @@
     <string name="settings_src_model_follow_default_value">Use default (%1$s)</string>
     <string name="settings_src_model_overview_title">Running right now</string>
     <string name="settings_src_model_overview_main_chat">Main chat</string>
-    <string name="settings_src_model_overview_scheduled">Scheduled tasks</string>
-    <string name="settings_src_model_overview_new_agent">New agent</string>
+    <string name="settings_src_model_overview_scheduled">New Persona chats &amp; schedules</string>
+    <string name="settings_src_model_overview_assistant_default">New Persona chats</string>
+    <string name="settings_src_model_overview_new_agent">Coding &amp; dispatched Agents</string>
     <string name="settings_src_model_overview_background">Background</string>
     <string name="settings_src_model_overview_presets">Agent presets</string>
     <string name="settings_src_model_follow_scheme">Follow scheme</string>
+    <string name="settings_src_model_follow_target">Follow “%1$s”</string>
+    <string name="settings_src_model_follow_target_scheme">Follow “%1$s” (%2$s)</string>
     <string name="settings_src_model_pinned_badge">Pinned</string>
     <string name="settings_src_model_pinned_reset_done">%1$s now follows defaults</string>
     <string name="settings_src_orch_planner">Planner model</string>
