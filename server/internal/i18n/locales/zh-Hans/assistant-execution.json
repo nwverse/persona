@@ -34,6 +34,7 @@
   "err_channel_runs_nothing": "没有哪个运行时能用渠道「{channel}」提供的协议（{offers}），它也没有直连 API 端点。",
   "err_rotate_manual": "渠道「{channel}」的密钥是手动填写的，不是从密钥提供方读取的，没有可重新读取的来源。请直接填写新密钥替换。",
   "err_pool_role": "更改执行能力池需要完整权限。",
+  "err_pools_off": "执行能力池已关闭。要使用能力池，请开启 execution-pools 模块。",
   "err_pool_revision": "执行能力池刚被别处改过，请刷新后再试。",
   "err_pool_not_found": "没有这个执行能力池。",
   "err_pool_no_rollback": "没有可以回滚到的执行能力池版本。",

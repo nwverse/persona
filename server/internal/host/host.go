@@ -397,12 +397,14 @@ type Agent struct {
 	// session's, herdr.QualifyID).
 	PaneID string
 	// ParentPaneID is the pane that started this one as a PaneRef string (String), "" when the host says it belongs to
-	// none. A host that knows its panes' parent (herdr-core's terminal.parent) reports it: the node draws the session
-	// under its parent's while both are listed (linkHerdrChildren).
+	// none. A host that knows its panes' parent (herdr-core's terminal.parent, the coordinator Orca names for a worker
+	// it dispatched) reports it: the node draws the session under its parent's while both are listed (linkHostChildren).
 	ParentPaneID string
 	// TabID, WorkspaceID: the host's slot and space ids.
 	TabID       string
 	WorkspaceID string
+	// RestoreFailed marks a saved pane the host could not bring back. It has no usable terminal.
+	RestoreFailed bool
 	// Title is the terminal title without escapes; RawTitle as set (with the spinner a busy TUI puts in front).
 	Title    string
 	RawTitle string
