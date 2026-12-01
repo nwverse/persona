@@ -128,7 +128,7 @@ func Parse(remote, provider string) (Identity, error) {
 	if provider == "" {
 		provider = known
 	}
-	if provider != "github" && provider != "gitlab" || known != "" && provider != known {
+	if provider != "github" && provider != "gitlab" && provider != GenericProvider || known != "" && provider != known {
 		return bad()
 	}
 	// Validate before trimming pages, including encoded traversal that browsers
@@ -156,6 +156,8 @@ func Parse(remote, provider string) (Identity, error) {
 			if index := slices.Index(parts, "-"); index >= 0 {
 				parts = parts[:index]
 			}
+		} else if provider == GenericProvider && len(parts) >= 4 && isGenericLinkSegment(parts[len(parts)-2]) {
+			parts = parts[:len(parts)-2]
 		}
 	}
 	if len(parts) > 0 {
