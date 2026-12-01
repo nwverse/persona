@@ -111,10 +111,23 @@ func TestQueuedDigestRechecksAfterRestart(t *testing.T) {
 
 func TestQueuedDigestUsesCurrentSupervisor(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Reassigned example")
-	s.todos.mu.Lock()
-	s.todos.todos[tasks[0].ID].Supervision.Supervisor = "conv2"
-	s.todos.mu.Unlock()
-	drainQueuedDigest(t, s, f)
+	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *Supervision) bool {
+		v.Supervisor = "conv2"
+		v.SupervisorSource = "explicit"
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the reassigned supervisor reachable while the old recipient drains.
+	old := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	current := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
+	f.setSessions("server", old, current)
+	s.drainRelays("server", []proto.Session{old, current})
+	waitFor(t, "old recipient drain completed", func() bool {
+		s.relays.mu.Lock()
+		defer s.relays.mu.Unlock()
+		return !s.relays.draining["conv1"]
+	})
 	if len(f.notices()) != 0 || s.queuedFor("conv1") != 0 || s.queuedFor("conv2") != 1 {
 		t.Fatalf("wrong routing: sends=%q old=%d new=%d", f.notices(), s.queuedFor("conv1"), s.queuedFor("conv2"))
 	}
@@ -172,7 +185,12 @@ func TestQueuedDigestKeepsUnreadableTasks(t *testing.T) {
 func TestQueuedDigestKeepsFailedCheckpoint(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Accepted example", "Recoverable example")
 	closeTodo(t, s, tasks[0].ID)
-	st := &memStore{failPut: errors.New("synthetic checkpoint failure")}
+	st := &memStore{}
+	// Fail the checkpoint write without replacing the fixture's configured settings.
+	if err := st.PutSetting(t.Context(), settingsKey, s.settings(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	st.setFailPut(errors.New("synthetic checkpoint failure"))
 	oldStore := s.storeAccessor()
 	s.setStore(func() Store { return st })
 	drainQueuedDigest(t, s, f)
