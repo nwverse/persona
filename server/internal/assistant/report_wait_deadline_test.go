@@ -2,19 +2,21 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 	for _, structured := range []bool{false, true} {
 		t.Run(map[bool]string{false: "text", true: "structured"}[structured], func(t *testing.T) {
 			s, f, task, c, now := runtimeWaitFixture(t)
+			now = now.Add(-5 * time.Minute) // Leave the parked receipt before the real resumed turn.
 			deadline := now.Add(10 * time.Minute).Truncate(time.Second)
-			reason := "The supervisor needs to read the full window after " + deadline.Format(time.RFC3339)
+			reason := "等到 " + deadline.Format(time.RFC3339) + " 后由主管读回完整 1 小时窗口。" // i18n-ignore: reproduces the requested Agent report.
 			args := map[string]any{"kind": "blocked", "text": reason}
 			if structured {
 				args["wait_state"] = assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: "supervisor"}, Reason: reason, Until: deadline}
@@ -45,6 +47,20 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 			if to := s.routeTo(t.Context(), s.settings(t.Context()), due[0], func(string) bool { return true }); to != task.Supervision.Supervisor {
 				t.Fatalf("wrong supervisor: %s", to)
 			}
+			// Exercise the normal Agent-start event, not a direct rewrite of the parking ledger.
+			c.State, c.Status, c.UpdatedAt = proto.StateWorking, proto.StatusWorking, time.Now().UTC()
+			f.setSessions(c.MachineID, c)
+			s.taskWorking(t.Context(), c.MachineID, c.SessionID, startRow{})
+			resumed := todoNow(s, task.ID)
+			if resumed.Supervision.parking() != nil || resumed.WaitState != nil || resumed.Phase != assistantwire.TaskPhaseWorking {
+				t.Fatalf("new Agent turn retained the old wait: phase=%s wait=%+v supervision=%+v", resumed.Phase, resumed.WaitState, resumed.Supervision)
+			}
+			if _, ok := parkedDueSignal(resumed, deadline); ok {
+				t.Fatal("old deadline still raises parked_due after a new Agent turn")
+			}
+			if _, ok := s.digestEntry(t.Context(), due[0], ""); ok {
+				t.Fatal("stale parked_due remains deliverable after a new Agent turn")
+			}
 		})
 	}
 }
@@ -68,19 +84,40 @@ func TestReportedWaitClockIsConservative(t *testing.T) {
 }
 
 func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
-	s, _, _, c, now := runtimeWaitFixture(t)
-	_, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, json.RawMessage(`{"kind":"blocked","text":"Wait for a suitable time"}`), now)
-	if err != nil {
-		t.Fatal(err)
+	for _, text := range []string{
+		"Wait for a suitable time",
+		"Wait until X for the supervisor to read the full window",
+		"Wait 1 hour for the supervisor to verify",
+		"Wait between 21:10 and 21:50 for the supervisor to verify",
+	} {
+		t.Run(text, func(t *testing.T) {
+			s, f, task, c, now := runtimeWaitFixture(t)
+			raw, err := json.Marshal(map[string]any{"kind": "blocked", "text": text})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, now); err != nil {
+				t.Fatal(err)
+			}
+			current := todoNow(s, task.ID)
+			if current.WaitState != nil {
+				t.Fatalf("unparseable wait acquired a schedule: %+v", current.WaitState)
+			}
+			c.UpdatedAt = now
+			f.setSessions(c.MachineID, c)
+			if s.parkCloseout(t.Context(), current, c, now) || todoNow(s, task.ID).Supervision.parking() != nil {
+				t.Fatal("unparseable wait was automatically parked")
+			}
+			s.supervise.mu.Lock()
+			defer s.supervise.mu.Unlock()
+			for _, g := range s.supervise.pending {
+				if g.Kind == sigReport && strings.Contains(g.Detail, "record task_review parked") {
+					return
+				}
+			}
+			t.Fatal("ambiguous wait did not remind the supervisor to schedule it")
+		})
 	}
-	s.supervise.mu.Lock()
-	defer s.supervise.mu.Unlock()
-	for _, g := range s.supervise.pending {
-		if g.Kind == sigReport && strings.Contains(g.Detail, "record task_review parked") {
-			return
-		}
-	}
-	t.Fatal("ambiguous wait did not remind the supervisor to schedule it")
 }
 
 func TestCloseoutTimedSupervisorActionOverridesActorGate(t *testing.T) {
