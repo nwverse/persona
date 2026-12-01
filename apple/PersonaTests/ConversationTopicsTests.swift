@@ -19,11 +19,11 @@ struct ConversationTopicsTests {
         #expect(read.capability == .available)
         let board = try #require(read.board)
         #expect(board.version == 2)
-        #expect(board.freshness == .unknown)
+        #expect(board.freshness == .other("future_fresh"))
         #expect(board.topics.count == 1)
         #expect(board.topics[0].status == .unknown("future_status"))
-        #expect(board.topics[0].sourceState == .unknown)
-        #expect(board.topics[0].todo?.state == .unknown)
+        #expect(board.topics[0].sourceState == .other("future_source"))
+        #expect(board.topics[0].todo?.state == .unknown("future_todo_state"))
         #expect(board.topics[0].todo?.summary?.phase == .needsYou)
     }
 
