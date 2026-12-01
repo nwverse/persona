@@ -783,25 +783,32 @@ func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalC
 	return s.isZeroTurnPreparedSegment(ctx, c, seg) || s.isFirstTranscriptPendingSegment(ctx, c, seg)
 }
 
-func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+// physicalSessionUnlisted reports that a live machine's current-connection
+// inventory is known and does not contain session. It performs no I/O, so a
+// transaction guard can use it to reject a session that has reappeared or a
+// machine whose replacement connection has not supplied a list yet.
+func physicalSessionUnlisted(physical Devices, machine, session string) bool {
+	if physical == nil {
+		return false
+	}
+	if _, found := physical.Session(machine, session); found {
+		return false
+	}
+	if live, ok := physical.(currentConnectionListState); ok {
+		return live.CurrentConnectionListed(machine)
+	}
+	sum, known := physical.Summary(machine)
+	if !known || !sum.Online {
+		return false
+	}
+	shown, ok := physical.Shown(machine)
+	return ok && shown.Listed && shown.Until.IsZero()
+}
+
+func (s *Service) physicalSessionMissing(ctx context.Context, machine, session string) bool {
 	physical := s.physicalDevices()
-	if physical != nil {
-		if _, found := physical.Session(seg.MachineID, seg.SessionID); found {
-			return false
-		}
-		if live, ok := physical.(currentConnectionListState); ok {
-			if !live.CurrentConnectionListed(seg.MachineID) {
-				return false
-			}
-		} else {
-			sum, known := physical.Summary(seg.MachineID)
-			if !known || !sum.Online {
-				return false
-			}
-			if shown, ok := physical.Shown(seg.MachineID); !ok || !shown.Listed || !shown.Until.IsZero() {
-				return false
-			}
-		}
+	if physical != nil && !physicalSessionUnlisted(physical, machine, session) {
+		return false
 	}
 	// Never decide absence from the display cache alone: Shown.Listed can hold a
 	// retained pre-reconnect snapshot or lag behind a slow >3s list push after
@@ -812,9 +819,9 @@ func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlo
 	var raw json.RawMessage
 	var err error
 	if physical != nil {
-		raw, err = physical.CallNode(probeCtx, seg.MachineID, DeviceSessionsList, json.RawMessage(`{}`))
+		raw, err = physical.CallNode(probeCtx, machine, DeviceSessionsList, json.RawMessage(`{}`))
 	} else {
-		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), seg.MachineID, DeviceSessionsList, map[string]any{}, &raw)
+		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), machine, DeviceSessionsList, map[string]any{}, &raw)
 	}
 	if err != nil {
 		return false
@@ -834,11 +841,15 @@ func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlo
 		}
 	}
 	for _, row := range sessions {
-		if row.SessionID == seg.SessionID {
+		if row.SessionID == session {
 			return false
 		}
 	}
 	return true
+}
+
+func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+	return s.physicalSessionMissing(ctx, seg.MachineID, seg.SessionID)
 }
 
 func (s *Service) isVanishedZeroTurnSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
