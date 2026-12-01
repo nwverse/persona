@@ -168,10 +168,14 @@ class CachedChunk {
   }
 }
 
-function keyedBlocks(prefix: string, blocks: MarkdownBlock[]): KeyedMarkdownBlock[] {
+function keyedBlocks(prefix: string, blocks: MarkdownBlock[], includeHash: boolean = true): KeyedMarkdownBlock[] {
   const result: KeyedMarkdownBlock[] = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
+    if (!includeHash) {
+      result.push({ key: prefix + '.' + String(i) + '.' + block.kind, block: block });
+      continue;
+    }
     const body = block.source || block.text || '';
     result.push({ key: prefix + '.' + String(i) + '.' + block.kind + '.' + fastTextHash(body), block: block });
   }
@@ -221,7 +225,7 @@ export class IncrementalMarkdownCache {
       this.tailSource = split.tail;
       if (split.tail) {
         this.parseCountValue++;
-        this.tailEntries = keyedBlocks('t' + String(nextDone.length), parseMarkdown(split.tail));
+        this.tailEntries = keyedBlocks('t' + String(nextDone.length), parseMarkdown(split.tail), false);
       } else {
         this.tailEntries = [];
       }

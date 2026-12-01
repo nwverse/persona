@@ -126,7 +126,7 @@ export struct PhoneAppearanceSettings {
     if (page === 'phone_look_style') return Colors.ai;
     if (page === 'phone_look_navigation') return Colors.teal;
     if (page === 'phone_look_layout') return Colors.working;
-    if (page === 'phone_look_scheme') return '#5856D6';
+    if (page === 'phone_look_scheme') return Colors.indigo;
     return Colors.iconAccent;
   }
   @Builder overview() {

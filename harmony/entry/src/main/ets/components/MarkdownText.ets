@@ -22,6 +22,11 @@ import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { StreamTailCaret } from './StatusMotionMarks';
 
+interface CodeBlockMetrics {
+  readonly trimmed: string;
+  readonly lineCount: number;
+}
+
 @ComponentV2
 export struct MarkdownText {
   @Require @Param text: string;
@@ -49,6 +54,7 @@ export struct MarkdownText {
   @Local private wrappedCodeKeys: string[] = [];
   private copyResetTimer: number = -1;
   private disposed: boolean = false;
+  private codeMetricsCache: Map<string, CodeBlockMetrics> = new Map();
   @Local foreground: ResourceColor = $r('sys.color.font_primary');
   @Local secondary: ResourceColor = $r('sys.color.font_secondary');
   @Local emphasize: ResourceColor = $r('sys.color.font_emphasize');
@@ -65,6 +71,7 @@ export struct MarkdownText {
   aboutToDisappear(): void {
     this.disposed = true;
     this.wrappedCodeKeys = [];
+    this.codeMetricsCache.clear();
     if (this.copyResetTimer !== -1) {
       clearTimeout(this.copyResetTimer);
       this.copyResetTimer = -1;
@@ -77,6 +84,21 @@ export struct MarkdownText {
         this.entries.some((entry: KeyedMarkdownBlock) => key === entry.key || key.startsWith(entry.key + '.'))
       );
     }
+    if (this.copiedCodeKey && !this.entries.some((entry: KeyedMarkdownBlock) => this.copiedCodeKey === entry.key || this.copiedCodeKey.startsWith(entry.key + '.'))) {
+      this.copiedCodeKey = '';
+    }
+    if (this.pressedCodeKey && !this.entries.some((entry: KeyedMarkdownBlock) => this.pressedCodeKey === entry.key || this.pressedCodeKey.startsWith(entry.key + '.'))) {
+      this.pressedCodeKey = '';
+    }
+  }
+  private codeMetrics(text: string): CodeBlockMetrics {
+    const cached = this.codeMetricsCache.get(text);
+    if (cached) return cached;
+    const trimmed = trimCodeForCopy(text);
+    const metrics: CodeBlockMetrics = { trimmed: trimmed, lineCount: countCodeLines(trimmed) };
+    if (this.codeMetricsCache.size >= 64) this.codeMetricsCache.clear();
+    this.codeMetricsCache.set(text, metrics);
+    return metrics;
   }
 
   @Computed get scaleAgentProse(): boolean { return Math.abs(this.agentFontScale - 1) > 0.001; }
@@ -385,6 +407,10 @@ export struct MarkdownText {
   }
 
   @Builder codeBlockCard(block: MarkdownBlock, blockKey: string) {
+    this.codeBlockCardWithMetrics(block, blockKey, this.codeMetrics(block.text))
+  }
+
+  @Builder codeBlockCardWithMetrics(block: MarkdownBlock, blockKey: string, metrics: CodeBlockMetrics) {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         Text(formatCodeLanguageBadge(block.language))
@@ -400,8 +426,8 @@ export struct MarkdownText {
           .backgroundColor(this.effectivePressOverlay())
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.effectiveCardBorder(), radius: Tokens.radiusBadge })
           .borderRadius(Tokens.radiusBadge)
-        if (countCodeLines(block.text) > 0) {
-          Text(formatCodeLineCount(countCodeLines(block.text)))
+        if (metrics.lineCount > 0) {
+          Text(formatCodeLineCount(metrics.lineCount))
             .fontFamily('monospace')
             .fontSize(Tokens.typeLabel)
             .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
@@ -442,6 +468,7 @@ export struct MarkdownText {
             SymbolGlyph(this.copiedCodeKey === blockKey ? Symbols.check : IconActions.symbol('copy'))
               .fontSize('12.5vp')
               .fontColor([this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary()])
+              .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE, ReplaceEffectType.CROSS_FADE), !this.environment.reduceMotion && this.copiedCodeKey === blockKey ? 1 : 0)
             Text(this.copiedCodeKey === blockKey ? tr('copied') : tr('copy'))
               .fontSize(Tokens.typeLabel)
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
@@ -476,7 +503,7 @@ export struct MarkdownText {
           })
           .accessibilityText(tr('copy') + (block.language ? ' ' + block.language : ''))
           .bindTips(tr('copy'))
-          .onClick(() => this.copyCode(block.text, blockKey))
+          .onClick(() => this.copyCode(metrics.trimmed, blockKey))
           .id('markdown.code.copy')
       }
         .width('100%')
@@ -485,7 +512,7 @@ export struct MarkdownText {
         .alignItems(VerticalAlign.Center)
       Divider().strokeWidth(Tokens.divider).color(this.effectiveDivider())
       if (this.isCodeWrapped(blockKey)) {
-        Text(trimCodeForCopy(block.text))
+        Text(metrics.trimmed)
           .fontFamily('monospace')
           .fontSize(this.chatReply ? 13.5 : Tokens.meta)
           .lineHeight(this.chatReply ? '21fp' : '20fp')
@@ -497,7 +524,7 @@ export struct MarkdownText {
           .width('100%')
       } else {
         Scroll() {
-          Text(trimCodeForCopy(block.text))
+          Text(metrics.trimmed)
             .fontFamily('monospace')
             .fontSize(this.chatReply ? 13.5 : Tokens.meta)
             .lineHeight(this.chatReply ? '21fp' : '20fp')
@@ -648,21 +675,20 @@ export struct MarkdownText {
 
   build() {
     Column({ space: this.dockPlan ? 6 : Tokens.gap }) {
-      ForEach(this.entries, (entry: KeyedMarkdownBlock, index: number) => {
-        if (this.agentReply && entry.block.kind === 'paragraph') {
+      Repeat(this.entries).each((repeatItem: RepeatItem<KeyedMarkdownBlock>) => {
+        if (this.agentReply && repeatItem.item.block.kind === 'paragraph') {
           Column() {
-            this.inlineText(entry.block.inlines, this.paragraphLineSpacingEm, Tokens.body, FontWeight.Normal,
+            this.inlineText(repeatItem.item.block.inlines, this.paragraphLineSpacingEm, Tokens.body, FontWeight.Normal,
               TextAlign.Start, false, false, true)
           }.width('100%').alignItems(HorizontalAlign.Start)
-            .padding({ top: index > 0 && this.entries[index - 1]?.block.kind === 'paragraph' ? 10 - Tokens.gap : 0 })
-        } else if (this.agentPrompt && entry.block.kind === 'paragraph') {
-          this.inlineText(entry.block.inlines, this.paragraphLineSpacingEm, Tokens.body, FontWeight.Normal,
+            .padding({ top: repeatItem.index > 0 && this.entries[repeatItem.index - 1]?.block.kind === 'paragraph' ? 10 - Tokens.gap : 0 })
+        } else if (this.agentPrompt && repeatItem.item.block.kind === 'paragraph') {
+          this.inlineText(repeatItem.item.block.inlines, this.paragraphLineSpacingEm, Tokens.body, FontWeight.Normal,
             TextAlign.Start, false, false, false, true)
         } else {
-          this.blockView(entry.block, index === 0, entry.key)
+          this.blockView(repeatItem.item.block, repeatItem.index === 0, repeatItem.item.key)
         }
-      },
-        (entry: KeyedMarkdownBlock) => entry.key)
+      }).key((entry: KeyedMarkdownBlock) => entry.key)
       if (this.showStreamCaret()) StreamTailCaret()
     }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
       .padding({ top: this.recapProse ? this.recapTopInset() : 0 })

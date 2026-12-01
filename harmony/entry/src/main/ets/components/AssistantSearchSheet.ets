@@ -47,8 +47,10 @@ export struct AssistantSearchSheet {
   @Local private remoteAnswer: AssistantSearchAnswer | undefined = undefined;
   @Local private searchingRemote: boolean = false;
   @Local private remoteFailed: boolean = false;
+  @Local private pressedRowKey: string = '';
 
   private debouncer: AssistantSearchDebouncer = new AssistantSearchDebouncer();
+  private searchFieldController: TextInputController = new TextInputController();
   private mounted: boolean = false;
   private scheduleSeq: number = 0;
 
@@ -258,6 +260,7 @@ export struct AssistantSearchSheet {
         .fontColor([Colors.secondary])
       TextInput({
         text: this.query,
+        controller: this.searchFieldController,
         placeholder: tr(this.scope === 'chats' ? 'flow_search_chats' : 'search_sessions')
       })
         .layoutWeight(1)
@@ -373,12 +376,19 @@ export struct AssistantSearchSheet {
     }
     .width('100%')
     .padding(0)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.pressedRowKey === entry.session.row.key() ? Colors.pressOverlay : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.5),
       color: PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
+    })
+    .onTouch((event: TouchEvent) => {
+      const k = entry.session.row.key();
+      if (event.type === TouchType.Down) this.pressedRowKey = k;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedRowKey === k) this.pressedRowKey = '';
+      }
     })
     .onClick(() => this.openChat(entry.session.row, entry.hit))
     .id('assistant.search.chat.' + entry.session.session_id)
@@ -429,12 +439,19 @@ export struct AssistantSearchSheet {
     }
     .width('100%')
     .padding(0)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.pressedRowKey === item.row.key() ? Colors.pressOverlay : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.5),
       color: PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
+    })
+    .onTouch((event: TouchEvent) => {
+      const k = item.row.key();
+      if (event.type === TouchType.Down) this.pressedRowKey = k;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedRowKey === k) this.pressedRowKey = '';
+      }
     })
     .onClick(() => this.openAgent(item.row))
     .id('assistant.search.agent.' + item.session_id)
@@ -501,6 +518,7 @@ export struct AssistantSearchSheet {
             .width('100%')
             .layoutWeight(1)
             .scrollBar(BarState.Auto)
+            .onScrollStart(() => this.searchFieldController.stopEditing())
           }
         } else {
           PersonaSectionLabel({
@@ -532,6 +550,7 @@ export struct AssistantSearchSheet {
             .width('100%')
             .layoutWeight(1)
             .scrollBar(BarState.Auto)
+            .onScrollStart(() => this.searchFieldController.stopEditing())
           }
         }
       }

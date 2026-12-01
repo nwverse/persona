@@ -1583,6 +1583,21 @@ export class InboxWorkspace {
     }
   }
 
+  async processInboxRow(row: ResourceRow): Promise<boolean> {
+    if (!this.canWrite() || this.referenceMode || row.kind !== 'inbox' || !row.id) return false;
+    const owner = this.capture(row), nextDone = !done(row), path = this.targetActionPath(row, 'done');
+    this.writeOutbound = false; this.writeState = 'saving'; this.error = '';
+    try {
+      const result = await owner.repo.call(path, 'POST', Wire.payload(['done'], [nextDone]), '', () => this.owns(owner, false), false, this.acknowledgeEntry(row));
+      if (!this.owns(owner, false)) return false;
+      const data = this.receiptEntry(result), updated = this.detailRow(data, row);
+      if (this.selected.key() === row.key()) { this.selected = updated; this.selectedKey = updated.key(); this.detail = data; }
+      this.items = updateResourceList(this.items, updated);
+      this.doneItems = done(updated) ? updateResourceList(this.doneItems, updated) : this.doneItems.filter((item: ResourceRow) => item.key() !== updated.key());
+      this.writeState = ''; return true;
+    } catch (error) { if (this.owns(owner, false)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); } return false; }
+  }
+
   async processInbox(): Promise<boolean> {
     if (!this.canWrite()) return false;
     if (this.referenceMode) return false;

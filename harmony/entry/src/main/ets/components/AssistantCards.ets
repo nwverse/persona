@@ -514,7 +514,7 @@ export struct AssistantCards {
         }.width('100%')
         ForEach(this.planTasks(item), (task: Record<string, Object>, index: number) => {
           this.plannedTask(task, index)
-        }, (task: Record<string, Object>, index: number) => String(index) + ':' + JSON.stringify(task))
+        }, (task: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(task, 'id') + ':' + Wire.text(task, 'title') + ':' + Wire.text(task, 'goal') + ':' + Wire.text(task, 'launcher'))
         if (this.planState(item) === 'open') {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('assistant_feed_remember') }),
             operateItemV2: new OperateItemV2({ checkbox: new OperateCheckV2({ isCheck: this.feed.rememberPlan(this.planId(item)),
@@ -764,7 +764,7 @@ export struct AssistantCards {
               .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).textAlign(TextAlign.Start)
               .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
             this.taskRow(row)
-          },(row:TaskTrayRow) => JSON.stringify([row.key(),row.title,row.status,row.note,row.groupHeading,row.agentCount,row.waitingForOwner]))
+          },(row:TaskTrayRow) => row.key() + ':' + row.title + ':' + row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' + String(row.waitingForOwner))
           if (!this.trayRows.some((row:TaskTrayRow) => row.bucket===this.trayBucket)) Text(tr('empty')).fontSize(Tokens.typeCaption).fontColor(Colors.secondary).padding(16)
           if (this.feed.todoError) Text(tr(this.feed.todoError)).fontSize(Tokens.typeCaption).fontColor(Colors.danger)
         }.width('100%').onAreaChange((_old:Area,area:Area) => {this.trayContentHeight=Number(area.height);})
@@ -942,7 +942,7 @@ export struct AssistantCards {
       if (this.shownDecisions.length && this.decisionIds.length > 1) this.decisionNavigation()
       ForEach(this.shownDecisions,(request:Decision) => {
         this.questionCard(request,this.supervised(request),this.trayScope())
-      },(request:Decision) => JSON.stringify([this.trayScope(),request.id,request.raw]))
+      },(request:Decision) => this.trayScope() + ':' + request.id + ':' + request.status + ':' + request.kind)
       Stack({ alignContent: Alignment.End }) {
         Scroll() {
           Row({space:8}) {
@@ -1085,7 +1085,7 @@ export struct AssistantCards {
         Text(tr('assistant_detail_criteria_met') + ' ' + String(projection.metCount) + ' / ' + String(projection.criteria.length))
           .fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
         ForEach(projection.criteria, (criterion: AssistantReceiptCriterion) => this.receiptCriteriaRow(criterion),
-          (criterion: AssistantReceiptCriterion) => JSON.stringify(criterion))
+          (criterion: AssistantReceiptCriterion) => criterion.criterion + ':' + criterion.state + ':' + criterion.evidence + ':' + criterion.change)
       }
       if (projection.criteriaMore > 0) Text(tr('assistant_detail_criteria_more') + ' ' + String(projection.criteriaMore))
         .fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')

@@ -60,7 +60,8 @@ test('IncrementalMarkdownCache avoids re-parsing completed chunks across streami
   const headingBlock = entries1[0].block;
   const paraBlock = entries1[1].block;
 
-  // Append characters to the tail: only the tail parses (+1), done blocks reuse exact object & key!
+  // Append characters to the tail: only the tail parses (+1), done blocks reuse exact object & key,
+  // and the active tail keeps a stable structural key so ArkUI updates text in place!
   const step2 = step1 + '输出更多文字';
   const entries2 = cache.update(step2);
   assert.equal(cache.parseCount, initialParses + 1);
@@ -68,7 +69,9 @@ test('IncrementalMarkdownCache avoids re-parsing completed chunks across streami
   assert.equal(entries2[1].key, paraKey);
   assert.equal(entries2[0].block, headingBlock);
   assert.equal(entries2[1].block, paraBlock);
-  assert.notEqual(entries2[2].key, entries1[2].key);
+  assert.equal(entries2[2].key, entries1[2].key);
+  assert.equal(entries2[2].key, 't2.0.paragraph');
+  assert.notEqual(entries2[2].block, entries1[2].block);
   assert.ok(markdownVisibleText(entries2.map((e) => e.block)).includes('正在流式输出更多文字'));
 
   // Identical text update does zero parses.
