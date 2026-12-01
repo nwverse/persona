@@ -10,6 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.api.TriageSwitches
+import persona.core.contracts.generated.TodoDecisionOption
 
 /**
  * The closeout on a session's work (#3612), "nobody is working on this" and the decision fields on a to-do (#3618,

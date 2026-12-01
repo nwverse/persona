@@ -12,6 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.TodoDecisionOption
 
 class TaskAcceptanceTest {
     private class Connection : HubConnection {

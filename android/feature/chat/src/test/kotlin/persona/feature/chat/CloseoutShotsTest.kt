@@ -26,6 +26,7 @@ import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.*
 import persona.core.contracts.WorkState
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.designsystem.*
 import persona.core.domain.tasks.TasksStore
 import java.io.File
