@@ -201,7 +201,7 @@ func validAssistantConversationTopicBoard(board AssistantConversationTopicBoardR
 }
 
 func validAssistantConversationTopicRow(topic AssistantConversationTopicRow, key AssistantConversationTopicKey) error {
-	if topic.LogicalConversationID != key.LogicalConversationID || topic.ID == "" || len(topic.ID) > 64 ||
+	if topic.LogicalConversationID != key.LogicalConversationID || topic.ID == "" || utf8.RuneCountInString(topic.ID) > 64 ||
 		strings.TrimSpace(topic.Title) == "" || len(topic.Title) > 640 || len(topic.Resolution) > 4000 ||
 		len(topic.TodoID) > 512 || len(topic.TargetConversationID) > 512 || len(topic.SourceItemID) > 512 || topic.UpdatedAt.IsZero() {
 		return errors.New("invalid assistant conversation topic")

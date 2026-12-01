@@ -71,7 +71,9 @@ func (s *Service) conversationTopicsFromRequest(ctx context.Context, id string) 
 }
 
 func conversationTopicLabels(lang i18n.Lang) assistantwire.ConversationTopicLabels {
-	text := func(key string) string { return i18n.T(lang, "assistant-conversation_topics."+key) }
+	text := func(key string) assistantwire.ConversationTopicLabel {
+		return assistantwire.ConversationTopicLabel(i18n.T(lang, "assistant-conversation_topics."+key))
+	}
 	return assistantwire.ConversationTopicLabels{
 		NeedsAction: text("needs_action"), HandedOff: text("handed_off"), Resolved: text("resolved"),
 		Fresh: text("fresh"), Stale: text("stale"), Incomplete: text("incomplete"), Error: text("error"),
@@ -83,23 +85,23 @@ func conversationTopicUnavailableRead(lang i18n.Lang) assistantwire.Conversation
 	return assistantwire.ConversationTopicsRead{Capability: assistantwire.ConversationTopicsUnavailable, Labels: conversationTopicLabels(lang)}
 }
 
-func (s *Service) conversationTopicSource(ctx context.Context, resolved conversationTopicResolved, itemID string) (string, string) {
+func (s *Service) conversationTopicSource(ctx context.Context, resolved conversationTopicResolved, itemID string) (string, assistantwire.ConversationTopicSourceState) {
 	if itemID == "" {
-		return "", "unknown"
+		return "", assistantwire.ConversationTopicSourceUnknown
 	}
 	raw, err := s.logicalFullItem(ctx, resolved.logical, "session.item", historyParams{SessionID: resolved.logical.SessionID, ItemID: itemID, LazyImages: true})
 	if err != nil {
 		var callErr *rpc.Error
 		if errors.As(err, &callErr) && callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.private_segment") {
-			return "", "missing"
+			return "", assistantwire.ConversationTopicSourceMissing
 		}
-		return "", "unknown"
+		return "", assistantwire.ConversationTopicSourceUnknown
 	}
 	var item proto.Item
 	if json.Unmarshal(raw, &item) != nil || item.ID != itemID {
-		return "", "missing"
+		return "", assistantwire.ConversationTopicSourceMissing
 	}
-	return deeplink.At(deeplink.ConversationOf(resolved.logical.SessionID, resolved.logical.MachineID, s.id), itemID), "available"
+	return deeplink.At(deeplink.ConversationOf(resolved.logical.SessionID, resolved.logical.MachineID, s.id), itemID), assistantwire.ConversationTopicSourceAvailable
 }
 
 func (s *Service) conversationTopicTodoViews(ctx context.Context, topics []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
@@ -154,7 +156,7 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	board.Version = snapshot.Board.Version
 	board.CoveredThroughItemID = assistantwire.ConversationItemID(snapshot.Board.CoveredThroughItemID)
 	board.Freshness = snapshot.Board.Freshness
-	board.LastError = snapshot.Board.LastError
+	board.LastError = assistantwire.ConversationTopicFailure(snapshot.Board.LastError)
 	board.UpdatedAt = snapshot.Board.UpdatedAt
 	todos := s.conversationTopicTodoViews(ctx, snapshot.Topics)
 	for _, row := range snapshot.Topics {
@@ -163,7 +165,7 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 		}
 		path, sourceState := s.conversationTopicSource(ctx, resolved, string(row.SourceItemID))
 		topic := assistantwire.ConversationTopic{
-			ID: assistantwire.ConversationTopicID(row.ID), Title: row.Title, Status: row.Status, Resolution: row.Resolution,
+			ID: assistantwire.ConversationTopicID(row.ID), Title: row.Title, Status: assistantwire.ConversationTopicStatus(row.Status), Resolution: row.Resolution,
 			TodoID: wireids.TodoID(row.TodoID), TargetConversationID: wireids.ConversationID(row.TargetConversationID),
 			SourceItemID: assistantwire.ConversationItemID(row.SourceItemID), SourcePath: path,
 			SourceState: sourceState, UserOverride: row.UserOverride, UpdatedAt: row.UpdatedAt,
@@ -266,7 +268,7 @@ func (s *Service) conversationTopicRoutes() {
 		}
 		now := time.Now().UTC()
 		topic := db.AssistantConversationTopicRow{LogicalConversationID: resolved.key.LogicalConversationID,
-			ID: string(in.ID), Title: in.Title, Status: in.Status, Resolution: in.Resolution, TodoID: string(in.TodoID),
+			ID: string(in.ID), Title: in.Title, Status: string(in.Status), Resolution: in.Resolution, TodoID: string(in.TodoID),
 			TargetConversationID: string(in.TargetConversationID), SourceItemID: string(in.SourceItemID), UserOverride: true, UpdatedAt: now}
 		proof, err := s.conversationTopicProof(r.Context(), resolved, nil, topic)
 		if err == nil {
@@ -335,12 +337,15 @@ func (s *Service) conversationTopicRoutes() {
 			topic.SourceItemID = string(*in.SourceItemID)
 		}
 		now := time.Now().UTC()
-		if in.Deleted != nil {
-			if *in.Deleted {
-				topic.DeletedAt = &now
-			} else {
-				topic.DeletedAt = nil
-			}
+		switch in.Deleted {
+		case assistantwire.ConversationTopicDeletionUnchanged:
+		case assistantwire.ConversationTopicDeletionDelete:
+			topic.DeletedAt = &now
+		case assistantwire.ConversationTopicDeletionRestore:
+			topic.DeletedAt = nil
+		default:
+			writeConversationTopicError(w, errors.New("invalid topic deletion"))
+			return
 		}
 		topic.UpdatedAt = now
 		proof, err := s.conversationTopicProof(r.Context(), resolved, current, topic)

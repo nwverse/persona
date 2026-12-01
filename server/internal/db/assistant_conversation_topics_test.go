@@ -67,18 +67,19 @@ func TestAssistantConversationTopicsRealPostgresMigrationAndIncrementalLifecycle
 	}
 }
 
-func TestAssistantConversationTopicsRealPostgresMultibyteBoardMetadata(t *testing.T) {
+func TestAssistantConversationTopicsRealPostgresMultibyteLimits(t *testing.T) {
 	d, ctx := openConversationTopicDB(t), context.Background()
 	board := conversationTopicTestBoard(1, "item-1", "error")
 	board.Goal = strings.Repeat("界", 500)
 	board.LastError = strings.Repeat("é", 2000)
+	topicID := strings.Repeat("界", 64)
 	created, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, conversationTopicTestKey(), 0, board,
-		[]AssistantConversationTopicRow{conversationTopicTestTopic("topic-a")})
+		[]AssistantConversationTopicRow{conversationTopicTestTopic(topicID)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Board.Goal != board.Goal || created.Board.LastError != board.LastError {
-		t.Fatal("valid multibyte board metadata did not survive the rune-limited columns")
+	if created.Board.Goal != board.Goal || created.Board.LastError != board.LastError || len(created.Topics) != 1 || created.Topics[0].ID != topicID {
+		t.Fatal("valid multibyte board metadata or topic ID did not survive the rune-limited columns")
 	}
 }
 
