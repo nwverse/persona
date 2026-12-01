@@ -2430,12 +2430,11 @@ selector disables its field. The writer still enforces authorization and revisio
 belongs to the Web module registration and adds nothing to the portable configuration document or update.
 
 **New To-dos & Tasks** (#14538, #14584, `web/src/lib/labs-todos-v2.ts`). This single assistant-scoped switch applies to
-the selected Assistant across devices and defaults to off (`todos_v2` on `GET`/`PUT /api/v1/assistant`, guarded by
-`expected_todos_v2` optimistic locking and explicit manager targeting). It provides one opt-in entry point for
-experimental To-dos & Tasks capabilities without flag sprawl. Changes take effect immediately on the next view or
-request; switching it off restores the standard experience with zero data migration or data loss. Older hubs that do
-not expose boolean `todos_v2` degrade gracefully to a read-only row with an update hint. Graduation (making the new
-experience the default for at least one release with rollback kept) or removal is tracked in #14538.
+the selected Assistant across devices and defaults to on (`todos_v2` on `GET`/`PUT /api/v1/assistant`, guarded by
+`expected_todos_v2` optimistic locking and explicit manager targeting). Turning it off immediately restores the
+previous experience and keeps all saved data. The opt-out survives partial Assistant updates. Reset turns it back on.
+Older managers that omit `todos_v2` show a read-only switch with an update hint. The switch stays in Labs for at
+least one release after the default changes, and #14538 tracks its eventual removal.
 
 **Chat timeline highlights** (#18813, #18863, `web/src/lib/labs-timeline-highlights.ts`). This assistant-scoped switch
 applies to the selected Assistant and defaults to off (`timeline_highlights` on `GET`/`PUT /api/v1/assistant`, guarded
