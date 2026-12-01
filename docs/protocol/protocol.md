@@ -8073,3 +8073,8 @@ is hidden. Machines explains that these conversations continue on the previous v
 switch after finishing; it does not imply that the node update is still waiting for them.
 Old clients ignore added fields and unknown phases; new clients keep their generic deployment
 fallback for unknown phases. Capability production and Runner retirement are separate node work.
+
+
+### Model-specific quota availability
+
+`GET /api/v1/machines/{mid}/launchers/{name}/models` may additionally return `unavailable_models`, a map from advertised model ID to its known quota reset timestamp (or null when unknown). The hub derives this from exact model failure evidence; clients disable and explain only those models. An Antigravity model quota is not a launcher-wide outage. The field is optional for rolling upgrades; the node model inventory protocol is unchanged.

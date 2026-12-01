@@ -9,6 +9,7 @@
 // same way, from the next message, so "Recommended" is the provider the chat runs on now and the others keep their own
 // groups. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
+import { quotaReset } from "./quota";
 import { agentId, agentName, providerAgent } from "./agent-kind";
 import { explicitLauncherModel } from "./compatibility";
 import type { AssistantSetup } from "./assistant-models";
@@ -78,7 +79,12 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       if (e.list?.locked) models = models.filter((m) => m.id === defaultModel(e.list?.models ?? [])?.id);
       // no list to read (a direct API the computer can't ask, an older hub): the model it is configured with
       if (!models.length && configured && validModelId(configured)) models = [{ id: configured, name: modelLabel(configured), efforts: kind === "claude" ? ALL_EFFORTS : [] }];
-      p.models = models;
+      p.models = models.map((m) => {
+        const limits = e.list?.unavailable_models;
+        if (!limits || !Object.prototype.hasOwnProperty.call(limits, m.id)) return m;
+        const reset = limits[m.id];
+        return { ...m, unavailable: [t("ui-modelpanel.quota_exhausted"), reset && quotaReset(reset)].filter(Boolean).join(" · ") };
+      });
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
     if (running && !o.switching && kind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });

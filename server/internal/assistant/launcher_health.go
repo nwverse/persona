@@ -123,7 +123,8 @@ type LauncherHealth struct {
 	// time zone, or an agent's own record of the limit): the launcher counts as unusable until then, and no longer after.
 	// With LimitModels it is the latest of their resets, unknown while any of theirs is.
 	ResetsAt *time.Time `json:"resets_at,omitempty"`
-	// LimitModels: Kind is errKindUsageLimit and these model families' own limits are used up (opus, sonnet, haiku);
+	// LimitModels: Kind is errKindUsageLimit and these model families' own limits are used up (opus, sonnet, haiku),
+	// or exact Antigravity model IDs prefixed with "model:";
 	// none: the limit names no family, and any model's answer shows it is over (recordHealth's merge rules).
 	LimitModels []string `json:"limit_models,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
@@ -466,7 +467,7 @@ func (s *Service) launcherUnusable(ctx context.Context, machine, launcher string
 	if len(limited) > 0 {
 		r, ok = s.launcherHealth(ctx, machine, launcher)
 	}
-	return r, ok && r.unusable()
+	return r, ok && r.unusable() && !r.agyQuota()
 }
 
 // ---- classifying ----

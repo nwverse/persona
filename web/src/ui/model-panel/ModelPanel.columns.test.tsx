@@ -340,3 +340,26 @@ it("shows the exhausted reset on a disabled narrow launcher row", () => {
   act(() => blocked.click());
   expect(onToggle).not.toHaveBeenCalled();
 });
+
+
+it("keeps AGY available when only one model is quota exhausted", async () => {
+  const onPick = vi.fn(async () => true);
+  const reason = "额度已用尽 · 12/3 14:58 重置"; // i18n-ignore
+  const provider: PanelProvider = { ...agy, models: [
+    { id: "gemini-4-carbon", name: "Gemini 4 Carbon", efforts: [], unavailable: reason },
+    { id: "gemini-4-neon-high", name: "Gemini 4 Neon", efforts: [] },
+  ] };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: null }} scope="assistant" onPick={onPick} />));
+  await flush();
+  expect(side("agy").disabled).toBe(false);
+  const rows = [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")];
+  const blocked = rows.find((r) => r.textContent?.includes("Gemini 4 Carbon"))!;
+  const healthy = rows.find((r) => r.textContent?.includes("Gemini 4 Neon"))!;
+  expect(blocked.getAttribute("aria-disabled")).toBe("true");
+  expect(blocked.textContent).toContain(reason);
+  act(() => { blocked.click(); blocked.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  expect(onPick).not.toHaveBeenCalled();
+  act(() => healthy.click());
+  await flush();
+  expect(onPick).toHaveBeenCalled();
+});

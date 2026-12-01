@@ -938,19 +938,19 @@ func TestAssistantPickerListsExhaustedLauncherWithReset(t *testing.T) {
 	s, f := launcherHealthHub(t)
 	pointDefaultAt(t, s, f, "other")
 	f.mu.Lock()
-	f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Source: "antigravity", Agent: "agy", DisplayName: "Antigravity", Assistant: true})
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: "work", Source: "claude", Agent: "claude", DisplayName: "Work", Assistant: true})
 	f.mu.Unlock()
 	ctx := context.Background()
 	reset := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
-	s.recordHealth(ctx, "l4", "agy", healthResult{err: "subscription usage limit", kind: errKindUsageLimit, resetsAt: &reset, source: healthSourceSession})
-	for _, configured := range []string{"other", "agy"} {
+	s.recordHealth(ctx, "l4", "work", healthResult{err: "subscription usage limit", kind: errKindUsageLimit, resetsAt: &reset, source: healthSourceSession})
+	for _, configured := range []string{"other", "work"} {
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher." + configured})
 		path := "/api/v1/machines/l4/launchers?purpose=assistant"
-		got := unavailableAt(t, s, path, "en")["agy"]
-		if got.Code != unavailableUnhealthy || got.Agent != "agy" || got.ResetsAt == nil || !got.ResetsAt.Equal(reset) {
+		got := unavailableAt(t, s, path, "en")["work"]
+		if got.Code != unavailableUnhealthy || got.Agent != "claude" || got.ResetsAt == nil || !got.ResetsAt.Equal(reset) {
 			t.Fatalf("default %s: missing exhausted launcher/reset: %+v", configured, got)
 		}
-		if slices.Contains(launcherNamesAt(t, s, path), "agy") {
+		if slices.Contains(launcherNamesAt(t, s, path), "work") {
 			t.Fatalf("default %s: exhausted launcher is selectable", configured)
 		}
 	}

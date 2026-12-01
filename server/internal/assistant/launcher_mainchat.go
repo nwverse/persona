@@ -355,6 +355,10 @@ func (s *Service) finishMainChatModel(ctx context.Context, machine, purpose stri
 		return "", err
 	}
 	if r.fit == mainChatFits {
+		model, _ := params["model"].(string)
+		if _, blocked := s.modelQuotaUnavailable(ctx, machine, name, model); blocked {
+			return "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": model})
+		}
 		return "", nil
 	}
 	if r.discoveryErr != nil {

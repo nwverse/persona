@@ -30,7 +30,7 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 	params := map[string]any{"name": launcher}
 	if observed.Kind == errKindUsageLimit && observed.unusable() {
 		if models := observed.limitModels(); len(models) > 0 {
-			params["model"] = models[0] // one family per probe; a pass clears it and the next probe asks the next
+			params["model"] = strings.TrimPrefix(models[0], "model:") // one known family or exact model per probe
 		}
 	}
 	var res proto.LauncherCheck
@@ -39,6 +39,12 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 		return healthResult{}, false
 	}
 	res.FailOnCLIError() // a node from before #18444 passes a check answered with the CLI's quota line
+	if !res.OK && res.Model == "" && classifyLauncherError(res.Error) == errKindUsageLimit {
+		res.Model, _ = params["model"].(string)
+	}
+	if res.Agent == "" {
+		res.Agent = observed.Agent
+	}
 	return healthResult{ok: res.OK, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
 }
 
@@ -505,6 +511,7 @@ type launcherHealthView struct {
 // repairing or blocked within healthStale, a usage limit until its reset) is hidden until a check passes again. A
 // launcher never checked stays: no result is not a failure, and launcher health is off unless the manager turns it on.
 //
+// Model-specific Antigravity quota records also stay listed; only their identified models are unavailable.
 // Two stay listed with their record: a not_in_terminal launcher (its checks pass, only a real start clears it, and
 // hiding it would leave no way to make that start) and keep, the launcher the configuration runs with no pick. That one
 // will be used by the next start, so the form must be able to say why it may fail (clients mark the Default row and its
@@ -514,7 +521,7 @@ func (s *Service) withHealth(ctx context.Context, machine string, list []Configu
 	for _, l := range list {
 		v := launcherWithHealth{ConfiguredLauncher: l}
 		if r, ok := s.launcherHealth(ctx, machine, l.Name); ok {
-			if r.unusable() && r.Kind != errKindNotInTerminal && l.Name != keep {
+			if r.unusable() && !r.agyQuota() && r.Kind != errKindNotInTerminal && l.Name != keep {
 				left = append(left, unhealthyLauncher{ConfiguredLauncher: l, record: r})
 				continue
 			}

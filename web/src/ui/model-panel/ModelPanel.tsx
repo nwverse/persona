@@ -546,7 +546,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     }
   };
   const levelOff = (row: PanelRow | undefined) =>
-    picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current)) && !(row.current && rowCustomizable(row, state, live)));
+    picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current, row.model)) && !(row.current && rowCustomizable(row, state, live)));
   const chooseSide = (id: string) => {
     setFly(null);
     setSelectedKey(null);
@@ -589,7 +589,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     } else if (e.key === "Enter" && searching) {
       // a search and Enter: the first row that can be picked (a typed ID's "Use …" too)
       e.preventDefault();
-      const first = rows.find((r) => !rowBlock(r.provider, state, r.current));
+      const first = rows.find((r) => !rowBlock(r.provider, state, r.current, r.model));
       if (first) void pick(first);
     }
   };
@@ -646,7 +646,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
         second={two.text}
         keepSecond={searching || row.kind === "recent" || row.kind === "favorite" || Boolean(modelFirst && !columns) || Boolean(row.kind === "model" && row.model.providerDefault)}
         describes={two.describes || row.kind === "preset"}
-        blocked={rowBlock(row.provider, state, row.current)}
+        blocked={rowBlock(row.provider, state, row.current, row.model)}
         customizable={customizable}
         flyoutOpen={fly?.key === row.key}
         starred={removes || flash === row.key}

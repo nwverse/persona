@@ -407,3 +407,9 @@ owner to check the computer and Persona does not replay the launch automatically
 - **New Agent** in the App (`agents.start_params`, on a computer the user picked) does not switch computers; Agents started by the Lark bot are not wired in yet.
 
 Assistant model selection keeps subscription-exhausted launchers visible but unselectable. The unavailable entry carries an optional `resets_at` (RFC3339), formatted in the client's local time; older clients and hubs may omit or ignore it. Health checks and start admission retain their existing rules.
+
+### Model-specific Antigravity quotas
+
+An Antigravity quota failure is evidence about the answering model, not every model on that launcher. Health keeps exact model IDs as `model:<id>` limit keys, preserves each known reset, and never guesses shared tier membership. An older error without a model does not disable the entire Antigravity launcher. Authentication and other launcher failures retain their existing behavior.
+
+The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model; it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. Sidebar quota defaults and collection are unchanged.

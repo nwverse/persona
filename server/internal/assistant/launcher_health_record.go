@@ -38,7 +38,9 @@ func limitFamilies(text string) []string {
 // model's answer says nothing of another family's quota.
 func limitFamiliesLeft(families []string, model string) []string {
 	words := strings.FieldsFunc(strings.ToLower(model), func(r rune) bool { return r < 'a' || r > 'z' })
-	return slices.DeleteFunc(slices.Clone(families), func(f string) bool { return slices.Contains(words, f) })
+	return slices.DeleteFunc(slices.Clone(families), func(f string) bool {
+		return slices.Contains(words, f) || strings.HasPrefix(f, "model:") && strings.EqualFold(strings.TrimPrefix(f, "model:"), model)
+	})
 }
 
 // foldLimit merges a usage limit on families (none: the limit names no family), resetting at reset when known, into
@@ -144,6 +146,10 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 	if cleanErr != "" {
 		cleanErr = textfmt.LauncherErrorSummary(cleanErr, 400)
 	}
+	families := limitFamilies(cleanErr)
+	if (r.agent == "agy" || launcher == "agy" || rec != nil && rec.Agent == "agy") && r.model != "" {
+		families = []string{"model:" + strings.ToLower(r.model)}
+	}
 	kind := ""
 	if !r.ok {
 		if kind = r.kind; kind == "" {
@@ -169,7 +175,7 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 		at = r.at.UTC()
 	}
 	if o := r.observed; o != nil && (rec == nil && !o.CheckedAt.IsZero() || rec != nil && (!rec.CheckedAt.Equal(o.CheckedAt) || rec.rev != o.rev)) {
-		return keep(limited && kind == errKindUsageLimit && foldLimit(rec, limitFamilies(cleanErr), limitResetOf(r, now)))
+		return keep(limited && kind == errKindUsageLimit && foldLimit(rec, families, limitResetOf(r, now)))
 	}
 	if limited && !r.ok && kind != errKindUsageLimit {
 		return keep(false)
@@ -184,7 +190,8 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 					resets = nil
 				}
 				rec.LimitModels, rec.LimitResets, rec.ResetsAt = left, resets, familiesReset(left, resets)
-				rec.CheckedAt, rec.Source = now, r.source
+				rec.CheckedAt, rec.Source = at, r.source
+				rec.Model = r.model
 			}
 			return keep(shrunk)
 		}
@@ -231,7 +238,7 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 			if limited {
 				merged = old
 			}
-			foldLimit(&merged, limitFamilies(cleanErr), limitResetOf(r, at))
+			foldLimit(&merged, families, limitResetOf(r, at))
 			rec.LimitModels, rec.LimitResets, rec.ResetsAt = merged.LimitModels, merged.LimitResets, merged.ResetsAt
 		case rec.State == "" || rec.State == healthOK:
 			rec.State = healthFailing
@@ -443,12 +450,20 @@ func (s *Service) launcherLimitTurnSettled(ctx context.Context, machine, sid str
 	if !ok || sess.Launcher == "" {
 		return
 	}
+	if (sess.Agent == "agy" || sess.Launcher == "agy") && sess.Status == proto.StatusIdle && sess.LastText != "" && sess.Model != "" {
+		if text, _ := latestTurnError(sess); text == "" {
+			if h, found := s.launcherHealth(ctx, machine, sess.Launcher); found && h.Kind == errKindUsageLimit && sess.UpdatedAt.After(h.CheckedAt) {
+				s.recordHealth(ctx, machine, sess.Launcher, healthResult{ok: true, agent: "agy", model: sess.Model, scope: sess.QuotaScope(), source: healthSourceSession, at: sess.UpdatedAt})
+			}
+			return
+		}
+	}
 	s.recordLauncherSessionLimit(ctx, machine, sess)
 }
 
 // recordLauncherSessionLimit consumes the node's existing evidence without running a probe.
 func (s *Service) recordLauncherSessionLimit(ctx context.Context, machine string, sess proto.Session) {
-	if sess.QuotaScope() != "" {
+	if sess.QuotaScope() != "" && sess.Agent != "agy" && sess.Launcher != "agy" {
 		s.recordAccountQuota(ctx, machine, []proto.Session{sess}, time.Now())
 		return
 	}
@@ -457,7 +472,7 @@ func (s *Service) recordLauncherSessionLimit(ctx context.Context, machine string
 		return
 	}
 	now := time.Now()
-	res := healthResult{err: lim.TurnError, source: healthSourceSession, kind: errKindUsageLimit}
+	res := healthResult{err: lim.TurnError, agent: sess.Agent, model: sess.Model, scope: sess.QuotaScope(), source: healthSourceSession, kind: errKindUsageLimit}
 	if reset, ok := usageLimitReset(lim); ok && reset.Sub(now) <= healthLimitMax {
 		if !reset.After(now) {
 			return // the limit it met is over
@@ -481,7 +496,7 @@ func (s *Service) recordLauncherSessionLimit(ctx context.Context, machine string
 	// reset known is new while the record's evidence is stale (another family's known reset holds it,
 	// familyResetAhead): the turn's families hold on that evidence alone.
 	if r, found := s.launcherHealth(ctx, machine, sess.Launcher); found && r.Kind == errKindUsageLimit && r.unusable() &&
-		!foldLimit(&r, limitFamilies(lim.TurnError), res.resetsAt) && (res.resetsAt != nil || time.Since(r.CheckedAt) < healthStale) {
+		!foldLimit(&r, sessionLimitModels(sess, lim.TurnError), res.resetsAt) && (res.resetsAt != nil || time.Since(r.CheckedAt) < healthStale) {
 		return
 	}
 	s.recordHealth(ctx, machine, sess.Launcher, res)

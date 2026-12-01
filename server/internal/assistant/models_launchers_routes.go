@@ -645,7 +645,11 @@ func (s *Service) machineLauncherRoutes() {
 			writeLauncherModelsErr(w, err)
 			return
 		}
-		apierr.WriteJSON(w, s.withCustomModels(ctx, mid, r.PathValue("name"), res)) // the ids typed here before (#1644)
+		models := s.withCustomModels(ctx, mid, r.PathValue("name"), res)
+		apierr.WriteJSON(w, struct {
+			proto.LauncherModels
+			UnavailableModels map[string]*time.Time `json:"unavailable_models,omitempty"`
+		}{models, s.launcherModelQuotaView(ctx, mid, r.PathValue("name"), models)})
 	})
 	s.customModelRoutes()
 	s.handle("GET /api/v1/launchers/presets", func(w http.ResponseWriter, r *http.Request) {

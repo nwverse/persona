@@ -72,6 +72,8 @@ export interface LocalCLIDefault {
 }
 
 export interface LauncherModels {
+  /** Hub-confirmed per-model quota blocks; null means the reset is unknown. */
+  unavailable_models?: Record<string, string | null>;
   /** What the launcher runs: claude, codex, traex, a runtime's agent. */
   agent: string;
   /** Empty: this agent has no list (no picker). */
