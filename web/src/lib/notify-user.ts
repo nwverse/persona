@@ -16,19 +16,20 @@ function notificationText(input: Record<string, unknown>, ...keys: string[]): st
 }
 
 /** Only a paired, non-error receipt proves that the notification call completed. */
-export function notifyUserCard(step: Step): NotifyUserCard | undefined {
+export function notifyUserCard(step: Step): Omit<NotifyUserCard, "id"> | undefined {
   if (step.kind !== "tool" || supervisionTool(step.use.tool_name) !== "notify_user" || !step.result || step.result.is_error) return undefined;
   const input = step.use.tool_input ?? {};
   const title = notificationText(input, "title").trim();
   // The current schema calls it body; older or adapted runtimes have used message / text for the same content.
   const body = notificationText(input, "body", "message", "text");
   if (!title && !body.trim()) return undefined;
-  return { id: `notify-user:${step.use.tool_use_id || step.use.id}`, ...(title ? { title } : {}), body };
+  return { ...(title ? { title } : {}), body };
 }
 
 export function notifyUserCards(steps: readonly Step[]): NotifyUserCard[] {
   return steps.flatMap((step) => {
+    if (step.kind !== "tool") return [];
     const card = notifyUserCard(step);
-    return card ? [card] : [];
+    return card ? [{ ...card, id: `notify-user:${step.use.tool_use_id || step.use.id}` }] : [];
   });
 }

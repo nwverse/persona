@@ -28,10 +28,10 @@ describe("notify_user cards", () => {
   ])("extracts the title and body after a successful %s call", (name) => {
     const step = notificationStep(name, { title: "  Release ready  ", body: "**All checks passed.**\nOpen the report." });
     expect(notifyUserCard(step)).toEqual({
-      id: `notify-user:call:${name}`,
       title: "Release ready",
       body: "**All checks passed.**\nOpen the report.",
     });
+    expect(notifyUserCards([step])[0]?.id).toBe(`notify-user:call:${name}`);
     expect(estimateTurnToolViews([step])).toBe(1);
   });
 
@@ -53,6 +53,7 @@ describe("notify_user cards", () => {
       notificationStep("notify_user", { title: "  ", body: "\n" }),
     ];
     expect(notifyUserCards(steps)).toEqual([]);
-    expect(estimateTurnToolViews(steps)).toBe(0);
+    // Every notify_user suffix may mount the lazy view; exact receipt, server and payload checks still draw no card.
+    expect(estimateTurnToolViews(steps)).toBe(4);
   });
 });
