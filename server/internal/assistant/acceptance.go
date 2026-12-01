@@ -55,10 +55,12 @@ type acceptAsk struct {
 	// card says the verdict, one sentence of why and one link instead of the three lines. Outcome is the verdict
 	// (outcomeDone, outcomeCannot, outcomeDecide; "" reads as done: a deployed task's ask says that on top of its three
 	// lines), Reason the sentence, Recommend the option a decision recommends, which "OK" takes.
-	Conclusion bool   `json:"conclusion,omitempty"`
-	Outcome    string `json:"outcome,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	Recommend  string `json:"recommend,omitempty"`
+	Conclusion     bool   `json:"conclusion,omitempty"`
+	Outcome        string `json:"outcome,omitempty"`
+	Headline       string `json:"headline,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	EvidenceDetail string `json:"evidence_detail,omitempty"`
+	Recommend      string `json:"recommend,omitempty"`
 	// ResumeTerminal identifies the Agent whose resume was refused before this decision was raised.
 	ResumeTerminal *SessionRef `json:"resume_terminal,omitempty"`
 	// Deadline: a decision's deadline (#3127, decision_deadline.go); zero: none. Past it unanswered, a Reversible one

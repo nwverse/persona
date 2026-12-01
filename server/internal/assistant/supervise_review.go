@@ -77,11 +77,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		Checks     []ReviewCheck `json:"checks"`
 		Note       string        `json:"note"`
 		// The conclusion card's (conclusion.go): accepted's outcome (done, or cannot be done), its one sentence of why and
-		// its one link; needs_user's recommended option.
-		Outcome   string `json:"outcome"`
-		Reason    string `json:"reason"`
-		Link      string `json:"link"`
-		Recommend string `json:"recommend"`
+		// its one link; needs_user's concise first-screen headline, optional collapsible evidence_detail, and recommended option.
+		Outcome        string `json:"outcome"`
+		Headline       string `json:"headline"`
+		Reason         string `json:"reason"`
+		EvidenceDetail string `json:"evidence_detail"`
+		Link           string `json:"link"`
+		Recommend      string `json:"recommend"`
 		// needs_user's deadline and whether its recommendation can be undone (#3127, decision_deadline.go).
 		Deadline   string `json:"deadline"`
 		Reversible *bool  `json:"reversible"`
@@ -156,7 +158,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var decision reviewDecision
 	decided := false
 	if a.Verdict == reviewNeedsUser || a.Verdict == reviewRework && (a.WhyOwner != "" || len(a.Options) > 0) {
-		d, err := readDecisionForPolicy(a.WhyOwner, a.Reason, a.Recommend, a.CostOfWaiting, a.Options, modelLed)
+		d, err := readDecisionSpec(decisionSpec{
+			WhyOwner:       a.WhyOwner,
+			Headline:       a.Headline,
+			Reason:         a.Reason,
+			EvidenceDetail: a.EvidenceDetail,
+			Recommend:      a.Recommend,
+			CostOfWaiting:  a.CostOfWaiting,
+			Options:        a.Options,
+		}, modelLed)
 		if err != nil {
 			return "", err
 		}
@@ -352,7 +362,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	// use that durable receipt to release their dependents. user_check likewise persists the owner's personal verification.
 	// Dispatch-time topology is decided where the task is created, and nonterminal reviews still require an existing
 	// supervised task. Cancellation needs no such receipt ledger.
-	decisionPiece := verdict == reviewNeedsUser && t.Supervision == nil && s.investigationDecisionPiece(ctx, self, t, decision.Reason)
+	decisionPiece := verdict == reviewNeedsUser && t.Supervision == nil && s.investigationDecisionPiece(ctx, self, t, cmp.Or(decision.Headline, decision.Reason))
 	ledger := t.Supervision != nil || isMain && verdict == reviewAccepted || a.UserCheck || decisionPiece || ownerDelivery != nil
 	if err := deferredScopeLedgerError(ledger, a.DeferredScope); err != nil {
 		return "", err
@@ -378,7 +388,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	reworkOverPre, _, _ := t.Supervision.reworkBlockedForPolicy(a.ReworkKind, modelLed)
 	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
 	if mayRaiseDecision && scheduledCheckOf(ctx) == "" {
-		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(strings.TrimSpace(a.QuestionQuote), decision.Reason))
+		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(strings.TrimSpace(a.QuestionQuote), decision.Headline, decision.Reason))
 	}
 	decisionDeadline := deadline
 	reversible := false
@@ -548,7 +558,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			reviewedAt = r.At
 			v.applyChecks(checks, r.At, "supervisor:"+self)
 			if verdict == reviewNeedsUser {
-				r.WhyOwner, r.Reason, r.Recommend = decision.WhyOwner, decision.Reason, decision.Recommend
+				r.WhyOwner, r.Headline, r.Reason, r.EvidenceDetail, r.Recommend = decision.WhyOwner, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend
 				r.Options, r.CostOfWaiting, r.CanWait = decision.Options, decision.CostOfWaiting, held
 				if !deadline.IsZero() {
 					at := deadline.UTC()
@@ -790,7 +800,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			return "The owner already replied in the Agent conversation. The reply was handed to you for review and no card was sent. Verify the result or clarify the question.", nil
 		}
-		conclusion.Outcome, conclusion.Reason, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Reason, decision.Recommend, decision
+		conclusion.Outcome, conclusion.Headline, conclusion.Reason, conclusion.EvidenceDetail, conclusion.Recommend, conclusion.Decision = outcomeDecide, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend, decision
 		conclusion.AskedAt, conclusion.Reviewer = reviewedAt, self
 		conclusion.Check = scheduledCheckOf(ctx) // raised by a recurring check (escalateScheduledTodo), never by a model's call
 		deadline = decisionDeadline
@@ -811,7 +821,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		// A leader's or the background supervisor's: the main conversation hears of it too (supervise_leader.go); of one
 		// that is held, when it is pushed.
 		if !held && escalates {
-			s.escalateToMain(t, v.Round, cmp.Or(conclusion.Reason, note), decision.Recommend)
+			s.escalateToMain(t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend)
 		}
 		// A recommendation is also pushed to their phone, whose OK takes it (todo_ask.go), with the bot on or off. The hub
 		// taking the push does not say a device got it, nor that the app shows its OK: without a card the supervisor still
@@ -1465,7 +1475,7 @@ func restated(t Todo, verdict string, d reviewDecision) error {
 		}
 		return nil
 	}
-	if strings.EqualFold(d.Reason, prev.Reason) {
+	if strings.EqualFold(cmp.Or(d.Headline, d.Reason), cmp.Or(prev.Headline, prev.Reason)) {
 		return errors.New("the user answered this decision \"You decide\": don't ask them the same thing again. Decide it, tell the " +
 			"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
 	}

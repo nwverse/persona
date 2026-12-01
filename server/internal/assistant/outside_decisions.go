@@ -318,7 +318,8 @@ func (s *Service) raiseOutsideDecision(ctx context.Context, caller *outsideCalle
 		}
 		return nil, false, outsideErr(http.StatusServiceUnavailable, "store_unavailable", err)
 	}
-	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: d.Reason, Recommend: d.Recommend,
+	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Headline: d.Headline, Reason: d.Reason,
+		EvidenceDetail: d.EvidenceDetail, Recommend: d.Recommend,
 		AskedAt: now, NoCard: true, WhyOwner: d.WhyOwner, Options: d.Options, CostOfWaiting: d.CostOfWaiting,
 		Reversible: *in.Reversible, OutsideID: id, OutsideSource: caller.name, OutsideKind: caller.kind,
 		OutsideBackground: background, DefaultAllowed: allowDefault, From: &askFrom{At: now, ByAssistant: true}}
