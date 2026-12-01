@@ -480,6 +480,23 @@ replies to my comments, and mentions of me in posts or comments. Likes and new f
 - App: Moments icon and label (Mentions for mentions of me, also in the Mentions filter). Opening shows post and comments (`LarkMomentsPostView`, `pushed`).
   DEBUG: `-openInboxItem <id>` opens an item for detail screenshots; mock includes `moment:mp1:mn1`.
 
+### Synthetic review conflicts
+
+The existing task review-status sweep also detects conflicts that the code host does not publish as notifications.
+For an owned open review attached to an open task, it adds an action item carrying the canonical review URL, head
+commit and the target branch tip observed by the host. The target tip is evidence for investigating the conflict;
+it does not identify a single causative commit. GitHub supplies these observations first. Other code hosts can
+implement the optional `reviewFactsHost` observation contract; state-only readers never invent ownership or conflicts.
+
+Each review URL and head has a durable notification receipt. Repeated polls, target-branch advances, restarts and
+re-observing a resolved head do not emit the same conflict again. A new head may emit its own conflict. Unknown
+ownership, missing commits, closed tasks and reference-only or removed delivery links do not emit events. Failed
+Inbox writes roll back and remain retryable through the existing durable review observation claim.
+
+These items use the existing Inbox task-link forwarding, visibility, mute and delivery receipts. Forwarding remains
+opt-in. While it owns a conflict wake, the older direct PR-event path does not send a second wake for that observation.
+No automation schedule or new delivery channel is added.
+
 ## Connector: GitHub (2026-11-02)
 
 Connector activity needing me (`docs/plans/plan-connectors.md`) also enters the Inbox. A connector implements `connector.Inbox`, returning candidates (`InboxThing`, one per thread),

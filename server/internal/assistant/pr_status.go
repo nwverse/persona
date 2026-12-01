@@ -23,6 +23,7 @@ type TodoPRStatus struct {
 	URL                string     `json:"url"`
 	Title              string     `json:"title,omitempty"`
 	HeadOID            string     `json:"head_oid,omitempty"`
+	BaseOID            string     `json:"base_oid,omitempty"`
 	State              string     `json:"state"`
 	Draft              bool       `json:"draft"`
 	Own                bool       `json:"own,omitempty"`
@@ -188,6 +189,9 @@ func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, 
 		Head           struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
 		User struct {
 			Login string `json:"login"`
 		} `json:"user"`
@@ -197,7 +201,7 @@ func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, 
 	if err := g.get(ctx, path, &pr); err != nil {
 		return TodoPRStatus{}, err
 	}
-	out := TodoPRStatus{Title: pr.Title, HeadOID: pr.Head.SHA, State: pr.State, Draft: pr.Draft, Review: "pending", Checks: "none",
+	out := TodoPRStatus{Title: pr.Title, HeadOID: pr.Head.SHA, BaseOID: pr.Base.SHA, State: pr.State, Draft: pr.Draft, Review: "pending", Checks: "none",
 		Conflicts: pr.MergeableState == "dirty" || pr.Mergeable != nil && !*pr.Mergeable}
 	if pr.Merged {
 		out.State = "merged"
@@ -208,7 +212,7 @@ func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, 
 	if out.State != "open" {
 		return out, nil
 	}
-	viewerChecked := out.Draft && pr.User.Login != ""
+	viewerChecked := (out.Draft || out.Conflicts) && pr.User.Login != ""
 	viewer := ""
 	if viewerChecked {
 		// Unknown ownership must not turn someone else's draft into work for our supervisor.
@@ -881,12 +885,25 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 			return nil
 		}
 	}
+	// Publish only after the observation's task/link freshness checks. The durable
+	// status claim retries ingestion failures instead of losing the event.
+	if err := s.publishReviewConflict(ctx, t.ID, status); err != nil {
+		return err
+	}
+	inboxConflict := s.inboxTodoForwardOn(ctx) && reviewConflictPublishable(status)
+	eventStatus := status
+	if inboxConflict {
+		eventStatus.Conflicts = false // Inbox owns this wake; retain the actual observed facts.
+	}
 	s.discardStalePRFeedback(ctx, t.ID, claim.Previous, status)
 	defer s.todosChanged(ctx)
 
 	var routes prStatusRoutes
 	var wakeErr error
 	wake := func(g superviseSignal) {
+		if inboxConflict && g.Kind == sigPRConflict {
+			return
+		}
 		var fallback, covers []todoruntime.Key
 		switch g.Kind {
 		case sigPRConflict:
@@ -906,12 +923,12 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	if claim.ExternalOnly {
 		if (externalParkAcceptsStatus(t, held, status) || t.Supervision.externalPRWakeFrom(held, status)) &&
 			!needsUserWakeEligible(t) && s.prEventsRouteToAgentOn(ctx) {
-			routes, err = s.routePREvents(ctx, t, todoStage{}, held, status)
+			routes, err = s.routePREvents(ctx, t, todoStage{}, held, eventStatus)
 			if err != nil {
 				return err
 			}
 		}
-		_, err := s.applyExternalParkPRStatus(ctx, t, held, status, routes.conflict, routes.review, wake)
+		_, err := s.applyExternalParkPRStatus(ctx, t, held, status, routes.conflict || inboxConflict, routes.review, wake)
 		return errors.Join(err, wakeErr)
 	}
 
@@ -927,7 +944,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 			wake(superviseSignal{Todo: t.ID, Kind: sigDraftPR, PRURL: status.URL, Key: status.URL + "@" + status.HeadOID})
 		}
 		if t.Supervision != nil && s.prEventsRouteToAgentOn(ctx) {
-			routes, err = s.routePREvents(ctx, t, todoStage{PR: t.PRURL, PRs: t.PRs}, held, status)
+			routes, err = s.routePREvents(ctx, t, todoStage{PR: t.PRURL, PRs: t.PRs}, held, eventStatus)
 			if err != nil {
 				return err
 			}
@@ -935,7 +952,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 		externalParkWoke := false
 		if isExternalParkPR {
 			var err error
-			externalParkWoke, err = s.applyExternalParkPRStatus(ctx, t, held, status, routes.conflict, routes.review, wake)
+			externalParkWoke, err = s.applyExternalParkPRStatus(ctx, t, held, status, routes.conflict || inboxConflict, routes.review, wake)
 			if err != nil {
 				return err
 			}
@@ -1137,9 +1154,18 @@ func parkWaitsOnPR(r *TaskReview, urls ...string) bool {
 }
 
 // otherPRStatus is url's state as code host h reads it, with the labels GitHub's read keeps when it knows no more.
+// reviewFactsHost optionally supplies full observations, including verified ownership,
+// head, base and conflicts. State-only hosts never invent these facts.
+type reviewFactsHost interface {
+	ReviewFacts(context.Context, string) (TodoPRStatus, error)
+}
+
 func otherPRStatus(ctx context.Context, h codeHost, url string) (TodoPRStatus, error) {
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	if richer, ok := h.(reviewFactsHost); ok {
+		return richer.ReviewFacts(cctx, url)
+	}
 	st, err := h.ReviewStatus(cctx, url)
 	if err == nil && st.State == "" {
 		err = errReviewUnsupported
