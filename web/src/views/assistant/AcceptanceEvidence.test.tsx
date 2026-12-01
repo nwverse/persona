@@ -49,3 +49,11 @@ describe("criterion evidence", () => {
     expect(evidenceURL("https://example.com/result")).toBe("https://example.com/result");
   });
 });
+
+it("renders drive and share evidence from linked Windows nodes", () => {
+ for (const path of [String.raw`C:\reports\preview.png`, "d:/reports/preview.png", String.raw`\\server\share\preview.png`]) {
+  const html=renderToStaticMarkup(<AcceptanceEvidence todo={{ ...todo, agents:[{machine_id:"demo",session_id:"worker",linked_at:""}] }} entry={{criterion:"Preview",mark:"met",artifacts:[{kind:"image",machine_id:"demo",path}]}} />);
+  expect(html).toContain("<img");
+  expect(html).toContain('alt="preview.png"');
+ }
+});
