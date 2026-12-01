@@ -602,11 +602,6 @@
   "v2_new_type_auto": "種類：自動",
   "v2_new_direction_none": "方向：なし",
   "acceptance_progress": "{count} 達成",
-<<<<<<< HEAD
-=======
-  "acceptance_stale": "証拠が古くなりました。再確認が必要です",
-  "acceptance_recorded_build": "確認時のビルド",
->>>>>>> feat/19466-criterion-artifacts
   "only_from_overview_other": "概要の期限切れ {count} 件",
   "show_all": "すべて表示",
   "mark_done_tip": "完了にする",

@@ -618,11 +618,6 @@
   "v2_new_type_auto": "Type: Auto",
   "v2_new_direction_none": "Direction: None",
   "acceptance_progress": "{count} satisfied",
-<<<<<<< HEAD
-=======
-  "acceptance_stale": "Evidence expired; check again",
-  "acceptance_recorded_build": "Checked build",
->>>>>>> feat/19466-criterion-artifacts
   "only_from_overview_one": "1 overdue to-do from Overview",
   "only_from_overview_other": "{count} overdue to-dos from Overview",
   "show_all": "Show all",
