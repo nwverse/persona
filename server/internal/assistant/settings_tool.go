@@ -132,8 +132,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
 		{Setting: Setting{Key: modulesKey, Title: "Built-in modules", Actions: getSet,
-			About: "built-in feature modules switched off; a change applies when the manager next starts, not to the running process",
-			Value: `{"disabled": ["<module id>", …]}; null or an empty list restores every compiled-in module`},
+			About: "built-in feature modules switched off, and the opt-in ones switched on; a change applies when the manager next starts, not to the running process",
+			Value: `{"disabled": ["<module id>", …], "enabled": ["<opt-in module id>", …]}; null or empty lists restore the default: every compiled-in module but the opt-in ones (execution-pools)`},
 			get: s.getModuleSwitch, set: s.setModuleSwitch},
 		{Setting: Setting{Key: standingAuthorizationsKey, Title: "Standing authorizations", Actions: getSet,
 			About: "user-confirmed computer/directory actions or exact outward-message scopes; only the main conversation may set them, and every change requires the user’s own permission approval",
@@ -1043,7 +1043,7 @@ func (s *Service) setIdleAutoCompactTokens(ctx context.Context, raw json.RawMess
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_tokens", i18n.Args{"before": before, "after": value})
+		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_tokens", i18n.Args{"before": i18n.TokenCount(int64(before)), "after": i18n.TokenCount(int64(value))})
 	}, apply: func(ctx context.Context) (string, error) {
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.IdleAutoCompactTokens = &value; return nil }); err != nil {
 			return "", err
@@ -1100,7 +1100,7 @@ func (s *Service) setAgyIdleAutoCompactTokens(ctx context.Context, raw json.RawM
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact_tokens", i18n.Args{"before": before, "after": value})
+		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact_tokens", i18n.Args{"before": i18n.TokenCount(int64(before)), "after": i18n.TokenCount(int64(value))})
 	}, apply: func(ctx context.Context) (string, error) {
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.AgyIdleAutoCompactTokens = &value; return nil }); err != nil {
 			return "", err

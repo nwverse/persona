@@ -221,6 +221,7 @@ Apple levels (`apple/Shared/Design/Theme.swift:286-376`). On iOS each is a Dynam
 | Level | iOS definition | iOS pt | Mac pt | Line height (x size) | Web equivalent |
 | --- | --- | --- | --- | --- | --- |
 | `display` | title, bold (`:334`) | 28 | 24 | 1.2 | none; 20-28 px literals |
+| `presentation` | largeTitle, bold | 34 | n/a | 1.2 | `text-3xl` / `text-4xl` titles and `text-4xl` / `text-5xl` numbers in the weekly review's presenter |
 | `title` | title2, semibold (`:336`) | 22 | 18 | 1.25 | none |
 | `heading` | headline (`:338`) | 17 | 13 | 1.3 | 13-14 px semibold literals |
 | `body` | body (`:340`) | 17 | 13 | 1.45 | `--chat-body` 15 px (16 on phones) |
@@ -3188,6 +3189,35 @@ your permission" (section 5, "Notifications"); moving them to the card's words i
   Its chat says once, while it has no messages, that Codex is open on the computer and takes its first message below or in its terminal (Apple: the chat's empty state, in place of its generic line; the web: the chat's `codex-waiting` note).
   Once the message goes in, the page moves to the thread's session in the same pane (`docs/integrations/codex.md` "Starting without a first message").
 
+### 5.7 Token counts
+
+A count of model tokens reads the same on every client and in every language (#19299; the user's call of 2026-12-01:
+K, M and B, never 万 / 亿):
+
+- Under 1,000: the number itself (`950`).
+- From 1,000: K, M, B, and T past 1,000B, with three significant digits and no trailing zeros: `950K`, `1.29M`, `91.7M`,
+  `3.21B`, `28.4B`, `176B`, `1.25T`. A rounding that reaches 1,000 of a unit moves up a unit (`999,500` → `1M`, not `1000K`).
+- Never the language's own units (zh-Hans 万 / 亿, ja 万 / 億) and never the system's locale-dependent compact notation
+  (`.compactName`, `Intl.NumberFormat` with `notation: "compact"`). Prices per token say `1M` too ("Per 1M tokens", 每 1M token).
+- Only token counts take it; money, durations, days, steps and other counts keep their own formats. The one exception
+  is a launcher's quota row, whose request and credit counts sit beside its tokens and use the same format, so a line
+  never mixes 万 with K.
+- Text written only for a model keeps the plain number, and so does a field the user types a number into (its bounds
+  say `10000`, the value to type).
+
+Every token count goes through its platform's one formatter, a new display included; none writes its own:
+
+| Platform | Formatter |
+| --- | --- |
+| Apple (iPhone, iPad, Watch, widgets, Live Activity) | `TokenFormat.count` (`apple/Packages/PersonaWire/Sources/PersonaWire/TokenUsage.swift`) |
+| Web and desktop | `formatTokens` (`web/src/lib/tokens.ts`) |
+| Hub text for people | `i18n.TokenCount` as a placeholder value (`server/internal/i18n/tokens.go`) |
+| Android | one shared formatter in the Android core (#19302) |
+
+`spec/fixtures/token-count/cases.json` pins the rule and every platform's tests replay it. The hub's
+`TestTokenTextsUseNoLocalUnits` (`server/internal/i18n`) fails on a zh-Hans or ja hub text about tokens that says
+万 / 亿 / 億.
+
 ## 6. Dark mode, Dynamic Type, accessibility baseline
 
 ### 6.1 Dark mode
@@ -3642,6 +3672,13 @@ card sits in a conversation, and a document preview shows every page at once.
   and Try again), not found or not loaded (the error and Retry).
 - **Where it lives**: no sidebar entry. The review comes to the owner (push, chat card) or is opened from its Settings
   category, so the primary screens are unchanged while it is off (principle 2).
+- **iPhone and iPad**: a full-screen cover with Close, the pages swiped (a page taller than the screen scrolls), the
+  title in the navigation bar and the week and `2 / 6` under it, previous / next and the dots under the page. Titles and
+  key numbers use `Theme.Font.presentation` (section 2.2), cards `Theme.Fill.well`, bars the accent on the well. The
+  numbers sit in rows of two (three on a regular width), and a last row with fewer cards stretches them across it. On a
+  wide screen the page scales like a slide: from `Theme.Size.presentationRoomy` it is drawn at accessibility size 1, from
+  `presentationWide` at 2 (never below the owner's own size), over `presentationShare` of the width, its bars, grid
+  cells and card padding scaling with it (`@ScaledMetric`).
 
 ## Sidebar icon colors (#10822)
 

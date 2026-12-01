@@ -1991,6 +1991,14 @@ every platform are described from #13430; this section is the Apple side.
   `apple/Persona/CarPlay`) and the call intents. `-openVoice silent`'s audio (`SilentVoiceAudio`) is core, since a call to
   Persona takes it too. The ratchet counts `apple/Modules/Voice` (and `apple/PersonaCallIntents`); the voice directories
   still in `apple/Persona` count as the core until they move (`guarded_dirs` in `scripts/test/test_apple_module_refs.py`).
+- **`weekly-review`** (`apple/Modules/WeeklyReview/`, #19125, `feature` = `module.weekly-review`;
+  `docs/assistant/weekly-review.md`): Settings › Weekly Review (listed under Advanced: the weekly switch, the day and
+  time, one switch per source, Review My Week and the kept reviews) and the presenter a review opens in, full screen, a
+  page at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`). It adds only the `weekly-review`
+  settings entry and, in DEBUG, a launch hook for its sample (`-showWeeklyReviewSample YES` gives the page a sample
+  review without a hub, `-openWeeklyReviewSample YES` also opens it, `-weeklyReviewPage <n>` picks the page). The
+  presenter reads a review being prepared again every 2 seconds only while it is on screen (`.task`, P9). Compiled into
+  the iPhone and iPad app only (`apple/modules.yml`), not the Vision app.
 - **`recording`, a flag without a packaged module** (#15214): the recording code is still core app code
   (`apple/Persona/Recording`), so nothing is registered and `Modules.builtIn` does not list it. The app still follows
   the hub's `module.recording` flag: `RecordingModule.allowance` asks the registry's hub answer with the descriptor id
@@ -2108,7 +2116,7 @@ state in `AppModel.readiness`, `AssistantReadinessModel`), using the same presen
 
 ## Welcome screen and post-pairing checklist (#4195, onboarding M2)
 
-- Welcome (`WelcomeView`) shows no commands: the main button is Scan to connect hub (Mac: Paste pairing link), followed by where to find the code (the screen after installing the hub, or Settings › Devices › Connect a new device on a connected device);
+- Welcome (`WelcomeView`) shows no commands: the main button is Scan to connect hub (Mac: Paste pairing link), followed by where to find the code (the screen after installing the hub, or Devices › Connect a new device in Settings on a connected device — under Advanced › Devices & Pairing on Apple, or Advanced on Web);
   No hub yet? opens the public page from build configuration `publish.getting_started_url` (Info.plist `PersonaGettingStartedURL`, hidden if absent), alongside Try it first and Other ways.
   Manual entry, SSH tunnels and command-line instructions appear only under Other ways in `PairView`. Expired or used codes (401 `invalid_token`) say "This code expired or was already used; generate another", with Scan again on iPhone; externally opened pairing links behave the same (`AppModel.showPairing`).
   On iPhone, **Choose from Photos** uses the system `PhotosPicker` without full-library access, even when `DataScannerViewController` is unsupported or unavailable. Vision accepts exactly one QR and feeds the same `PairConfirmation` path as the camera; unreadable, zero-code and multiple-code photos get localized errors without changing pairing state.
@@ -2118,7 +2126,7 @@ state in `AppModel.readiness`, `AssistantReadinessModel`), using the same presen
 
 ## Connect a new device (#3077)
 
-"Connect a new device" at the top of Settings › Devices follows the web (#2731, `docs/web/web.md` ("Settings")): request a one-time temporary pairing code from the hub (`POST /api/v1/auth/pair-codes`, with `{"web": the hub address}`,
+"Connect a new device" at the top of Settings › Advanced › Devices & Pairing › Devices follows the web (#2731, `docs/web/web.md` ("Settings")): request a one-time temporary pairing code from the hub (`POST /api/v1/auth/pair-codes`, with `{"web": the hub address}`,
 `docs/protocol/protocol.md` ("Temporary pairing")), so the new device does not need `personad hub pair` run on the hub machine. The card (`Views/Settings/ConnectDeviceView.swift`, logic in `ConnectDeviceModel`) has two modes:
 
 - Persona App: pairing QR code (hub-generated `qr.rows`, `QRCodeView`), the temporary code itself (selectable), "Copy pairing link" (paste to pair Mac and Android).
@@ -2130,7 +2138,7 @@ Screenshots: `-openDevices YES -openConnectDevice YES` (`web`: open the Browser 
 
 ## Primary device for phone calls (#12019)
 
-Settings › Devices has a **Primary Device** row below the device list, for someone who uses Persona on more than one phone or tablet
+Settings › Advanced › Devices & Pairing › Devices has a **Primary Device** row below the device list, for someone who uses Persona on more than one phone or tablet
 (`DevicesView`, `PhonePrimaryChoices`). Audience: everyday owners with an iPhone and an iPad on one Apple ID; the plain-language
 footer says what the choice does and what "Automatic" means. The hub's rule is in `docs/apple/phone-tools.md`.
 

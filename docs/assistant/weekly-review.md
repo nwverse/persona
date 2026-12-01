@@ -85,7 +85,9 @@ Without the module the manager answers 404 and the hello has no `module.weekly-r
   the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
   at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
   It has no sidebar entry.
-- **iPhone and iPad**: the presenter and the same Settings page follow (#19125).
+- **iPhone and iPad** (`apple/Modules/WeeklyReview`, gated on `module.weekly-review`): Settings › Advanced › Weekly
+  Review holds the same switches, Review My Week and the kept reviews; a review opens full screen, swiped a page at a
+  time, its title, week and page in the header. `docs/apple/ios.md` "Modules".
 - **Android**: #19128.
 
 ## Storage
