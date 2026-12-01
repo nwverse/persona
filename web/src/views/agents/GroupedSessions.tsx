@@ -184,8 +184,37 @@ function startIn(group: SessionGroup, kind: string, dimension: GroupDimension, m
 function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, renderRow, groupName, groupLead, groupTip, machineName, open, foldScope, heldSeen, placeOf, justFinished = false, chipless = false, closeSpaces, nested = false }: SectionProps<T> & { groups: readonly SessionGroup[]; onExcluded?: (key: string, n: number) => void; nested?: boolean }) {
   const machines = useStore(selectSidebarMachines);
   const [all, setAll] = useState(false);
+  // Remember recent group metadata for held rows under the Unread filter so a group whose last unread row was just
+  // read does not disappear before Clear seen / refresh (#19618).
+  const rememberedGroups = useRef<Map<string, SessionGroup>>(new Map());
+  const rememberedScope = useRef<string>("");
+  const scopeTag = `${dimension}:${scope.state ?? ""}`;
+  if (rememberedScope.current !== scopeTag) {
+    rememberedScope.current = scopeTag;
+    rememberedGroups.current = new Map();
+  }
+  if (dimension !== "state" && scope.state === "unread") {
+    for (const g of groups) rememberedGroups.current.set(g.key, g);
+    if (!heldSeen?.rows.length && !groups.length) rememberedGroups.current.clear();
+  } else if (rememberedGroups.current.size) {
+    rememberedGroups.current.clear();
+  }
   const adjusted = useMemo(() => {
-    if (dimension !== "state" || !heldSeen?.rows.length || (!chipless && scope.state !== "unread")) return groups;
+    if (dimension !== "state") {
+      if (scope.state !== "unread" || !heldSeen?.rows.length || !placeOf) return groups;
+      let next: SessionGroup[] | undefined;
+      for (const row of heldSeen.rows) {
+        const place = placeOf(row);
+        const current = next ?? groups;
+        if (current.some((g) => holdsPlace(g, dimension, place))) continue;
+        const prev = [...rememberedGroups.current.values()].find((g) => holdsPlace(g, dimension, place));
+        if (!prev) continue;
+        next ??= [...groups];
+        next.push({ ...prev, count: 0, needs: 0 });
+      }
+      return next ?? groups;
+    }
+    if (!heldSeen?.rows.length || (!chipless && scope.state !== "unread")) return groups;
     const unreadHeld = heldSeen.rows.filter((r) => heldSeen.sectionOf(r) === "unread").length;
     const finishedHeld = justFinished && chipless ? heldSeen.rows.filter((r) => heldSeen.sectionOf(r) === JUST_FINISHED_KEY).length : 0;
     const heldTotal = unreadHeld + finishedHeld;
@@ -206,7 +235,7 @@ function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, rend
       if (at < 0) next.push(item); else next.splice(at, 0, item);
     }
     return next;
-  }, [groups, dimension, heldSeen, chipless, scope.state, justFinished]);
+  }, [groups, dimension, heldSeen, placeOf, chipless, scope.state, justFinished]);
   const shown = all ? adjusted : adjusted.slice(0, SESSION_LIST_METRICS.groupOptions);
   const opens = (group: SessionGroup, i: number) => dimension === "todo" ? !group.rest && (i < SESSION_LIST_METRICS.groupsOpen || group.needs > 0) : i < SESSION_LIST_METRICS.groupsOpen || (dimension === "state" && group.key === JUST_FINISHED_KEY);
   const hideIdleIds = useMemo(() => (dimension === "state" && heldSeen?.rows.length ? new Set(heldSeen.rows.map(source.identity)) : undefined), [dimension, heldSeen, source.identity]);
