@@ -8,7 +8,7 @@ import { useStore } from "../../lib/store";
 import { autoReviewLine, checklist, latestReview, type CheckMark, type ChecklistEntry, type Supervision } from "../../lib/supervision";
 import { openMergePRs, triage } from "../../lib/todo-triage";
 import type { Todo, SessionLookup } from "../../lib/todos";
-import { cx, Pill } from "../../ui/atoms";
+import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { CriterionReviewActions } from "./CriterionReviewActions";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
@@ -78,7 +78,7 @@ export function ReviewChecklist({
     lookup,
   };
   return (
-    <section data-testid="review-checklist" className="mt-4 rounded-control bg-inset p-3 shadow-hairline">
+    <section data-testid="review-checklist" className="mt-4 rounded-control bg-surface p-3 shadow-hairline">
       <div className="flex items-center gap-2">
         <span className="text-[12.5px] font-semibold text-ink-2">{t("assistant-tasks.review_title")}</span>
         <ReviewBadge todo={todo} />
@@ -88,7 +88,7 @@ export function ReviewChecklist({
       {list.length === 0 ? (
         <p className="mt-2 text-[12.5px] text-ink-3">{t("assistant-tasks.review_none")}</p>
       ) : (
-        <ul className="mt-2 flex flex-col gap-1.5">
+        <ul className="mt-2 divide-y divide-line">
           {list.map((c) => <CriterionRow key={`${todo.manager ?? ""}/${todo.id}/${c.criterion}`} todo={todo} entry={c} authorCtx={authorCtx} />)}
         </ul>
       )}
@@ -114,27 +114,28 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
   const author = evidenceAuthorLabel(c.by, authorCtx);
   const role = c.by?.trim().startsWith("agent:") ? t("criterion-review.acceptance_agent") : c.by?.trim().startsWith("supervisor:") ? t("criterion-review.acceptance_supervisor") : undefined;
   return (
-    <li className="rounded-control bg-surface p-2.5 text-body shadow-hairline">
-      <div className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1">
-        <span role="img" aria-label={m.label()} title={m.label()} className={cx("shrink-0", m.className)}><Icon name={m.icon} size={13} stroke={2.4} /></span>
-        <div className="min-w-0 flex-1 basis-1/2">
-          {passed ? <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setExpanded(!expanded)} className="touch-hit flex w-full items-center gap-1 text-left text-ink">
-            <span className="min-w-0 [overflow-wrap:anywhere]">{c.criterion}</span><Icon name={open ? "chevron" : "chevronRight"} size={12} className="shrink-0 text-ink-3" />
-          </button> : <span className="text-ink [overflow-wrap:anywhere]">{c.criterion}</span>}
-          {(c.at || author) && <span className="flex flex-wrap gap-x-1.5 text-submeta text-ink-3">
-            {role && <span>{role} ·</span>}
-            {author && <span data-testid="review-evidence-author">{author}</span>}
-            {c.at && <time dateTime={c.at} title={c.at}>{formatDate(c.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time>}
-          </span>}
-        </div>
-        {passed ? <Pill size="sm" tone="green">{t("assistant-brief.accepted")}</Pill> : <span className={cx("text-meta", m.className)}>{t(`criterion-review.acceptance_${c.mark}`)}</span>}
-        <CriterionReviewActions todo={todo} entry={c} compact />
+    <li className="py-3 text-body first:pt-2 last:pb-1">
+      <div className="flex items-baseline gap-2">
+        <span aria-label={m.label()} className={cx("inline-flex shrink-0 items-center gap-1 text-meta", m.className)}>{c.mark === "unchecked" && <Icon name="minus" size={13} stroke={2.4} />}{t(`criterion-review.acceptance_${c.mark}`)}</span>
+        {passed ? <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setExpanded(!expanded)} className="touch-hit flex min-w-0 items-center gap-1 text-left text-ink">
+          <span className="min-w-0 [overflow-wrap:anywhere]">{c.criterion}</span><Icon name={open ? "chevron" : "chevronRight"} size={12} className="shrink-0 text-ink-3" />
+        </button> : <span className="min-w-0 text-ink [overflow-wrap:anywhere]">{c.criterion}</span>}
       </div>
       <div id={bodyId} hidden={!open}>
-        {open && <div className="mt-1 pl-5">
+        {open && <div className="mt-1.5">
           <AcceptanceEvidence todo={todo} entry={c} />
           {c.return_reason && <p className="mt-1 text-meta text-ink-2">{t("criterion-review.acceptance_return_reason", { reason: c.return_reason })}</p>}
         </div>}
+      </div>
+      <div className="mt-1.5 flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1">
+        {(c.at || author) && <span className="flex flex-wrap gap-x-1.5 text-submeta text-ink-3">
+          {passed ? <span data-testid="review-evidence-author" className="text-green">{t("criterion-review.acceptance_owner_passed")}</span> : <>
+            {role && <span>{role} ·</span>}
+            {author && <span data-testid="review-evidence-author">{author}</span>}
+          </>}
+          {c.at && <><span aria-hidden>·</span><time dateTime={c.at} title={c.at}>{formatDate(c.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time></>}
+        </span>}
+        <div className={passed ? "ml-auto" : "basis-full"}><CriterionReviewActions todo={todo} entry={c} compact /></div>
       </div>
     </li>
   );

@@ -67,8 +67,9 @@ describe("a supervised task", () => {
     const detail: Todo = { ...todo, supervision: { supervisor: "main", done_when: ["Delivery"], criteria: [{ criterion: "Delivery", state: "met", evidence: "Private proof", by: "user" }] } };
     const html = renderToStaticMarkup(<ReviewChecklist todo={detail} />);
     expect(html).toContain('aria-expanded="false"');
-    expect(html).toContain("已验收");
-    expect(html.match(/用户核过/g)).toHaveLength(1);
+    expect(html).toContain("已通过 · 用户");
+    expect(html.match(/已通过 · 用户/g)).toHaveLength(1);
+    expect(html).not.toContain("用户核过");
     expect(html).not.toContain("Private proof");
     detail.supervision!.criteria![0].artifacts = [{ kind: "deploy", build: "old", current_build: "new", stale: true }];
     const stale = renderToStaticMarkup(<ReviewChecklist todo={detail} />);
