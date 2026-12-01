@@ -391,14 +391,18 @@ export class AgentWorkspace {
   }
 
   private rowUnseenPlace(row: ResourceRow): string {
+    const v = rowView(row);
+    if (v) {
+      if (v.phase === 'done') {
+        if (v.reason?.kind === 'unseen') return 'unread';
+        if (v.reason?.kind === 'asks' && v.reason.unseen === true) return 'unread';
+        if (v.reason?.kind === 'just_finished') return 'just_finished';
+      }
+      return '';
+    }
     if (row.state === 'unread') return 'unread';
     const data = row.data();
     if (row.state === 'idle' && Wire.bool(Wire.object(data, 'work'), 'just_finished')) return 'just_finished';
-    const v = rowView(row);
-    if (v) {
-      if (viewStatusKey(v) === 'unread') return 'unread';
-      if (v.reason?.kind === 'just_finished') return 'just_finished';
-    }
     return '';
   }
 
