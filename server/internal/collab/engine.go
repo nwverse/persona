@@ -1449,7 +1449,7 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 	if err != nil {
 		return collabwire.Group{}, nil, err
 	}
-	if !isMember || (actor.Kind != collabwire.ParticipantKindHuman && actor.Role != collabwire.GroupMemberRoleOwner) {
+	if !isMember || actor.Role != collabwire.GroupMemberRoleOwner {
 		return collabwire.Group{}, nil, ErrUnauthorizedSpeaker
 	}
 

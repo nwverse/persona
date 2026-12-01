@@ -853,3 +853,81 @@ func TestBuildTurnContextConcurrentWithRegisterPolicyKernel(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTakeoverRestrictedToOwnerRole(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{
+		Mode: collabwire.RunPolicyModeLinear,
+	})
+
+	for _, m := range []collabwire.AddMemberRequest{
+		{
+			GroupID: g.ID, ParticipantID: "p_human_member", DisplayName: "Alice",
+			Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleMember,
+		},
+		{
+			GroupID: g.ID, ParticipantID: "p_human_reviewer", DisplayName: "Bob",
+			Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleReviewer,
+		},
+		{
+			GroupID: g.ID, ParticipantID: "p_human_observer", DisplayName: "Carol",
+			Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleObserver,
+		},
+		{
+			GroupID: g.ID, ParticipantID: "p_delegated_owner", DisplayName: "OwnerDelegate",
+			Kind: collabwire.ParticipantKindLeaderAgent, Role: collabwire.GroupMemberRoleOwner,
+		},
+	} {
+		if _, err := eng.AddMember(ctx, m); err != nil {
+			t.Fatalf("AddMember(%s): %v", m.ParticipantID, err)
+		}
+	}
+
+	start, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder check storage layout",
+	})
+	if err != nil || start.Run == nil || start.Run.ActiveTurn == nil {
+		t.Fatalf("PostMessage: %+v (%v)", start, err)
+	}
+
+	// Non-owner humans, non-owner agents, and non-members must all be rejected without mutating epoch or active run.
+	for _, actor := range []collabwire.ParticipantID{
+		"p_human_member",
+		"p_human_reviewer",
+		"p_human_observer",
+		"p_coder",
+		"p_outsider",
+	} {
+		if _, _, err := eng.Takeover(ctx, g.ID, actor, "unauthorized takeover attempt"); !errors.Is(err, collab.ErrUnauthorizedSpeaker) {
+			t.Fatalf("Takeover(%s): expected ErrUnauthorizedSpeaker, got %v", actor, err)
+		}
+	}
+	grpUnchanged, _ := eng.GetGroup(ctx, g.ID)
+	runUnchanged, _ := eng.GetRun(ctx, start.Run.ID)
+	if grpUnchanged.Epoch != 1 || grpUnchanged.ActiveRunID != start.Run.ID || runUnchanged.ActiveTurn == nil {
+		t.Fatalf("rejected Takeover mutated group/run state: group=%+v run=%+v", grpUnchanged, runUnchanged)
+	}
+
+	// Human owner succeeds.
+	afterOwner, paused1, err := eng.Takeover(ctx, g.ID, "p_owner", "owner pause")
+	if err != nil || afterOwner.Epoch != 2 || paused1 == nil || paused1.Status != collabwire.GroupRunStatusPaused {
+		t.Fatalf("Takeover(p_owner): group=%+v run=%+v err=%v", afterOwner, paused1, err)
+	}
+
+	// Non-human participant holding explicit owner role also succeeds.
+	next, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder resume check",
+	})
+	if err != nil || next.Run == nil {
+		t.Fatalf("second PostMessage: %+v (%v)", next, err)
+	}
+	afterDelegate, paused2, err := eng.Takeover(ctx, g.ID, "p_delegated_owner", "delegate owner pause")
+	if err != nil || afterDelegate.Epoch != 3 || paused2 == nil || paused2.Status != collabwire.GroupRunStatusPaused {
+		t.Fatalf("Takeover(p_delegated_owner): group=%+v run=%+v err=%v", afterDelegate, paused2, err)
+	}
+}
