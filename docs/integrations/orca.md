@@ -112,11 +112,12 @@ else, or was not as before after the backspace) erases nothing on a guess and re
 (`input_draft`, worded `rpc-errors.input_box_unclear`); a draft refuses as on herdr. A draft the probe found is taken as
 still there while the box shows the same text (10 minutes), so a retried change or a waiting ultracode switch does not
 type into it again; a suggestion is never remembered (Tab turns it into typed text that reads the same). An Orca
-that lists terminals without their process (`incarnationId`) is not probed: any text there refuses as before.
+that lists terminals without their process (`incarnationId`) is not probed and keeps the checks from before the probe
+(effort and speed refuse any text in the box).
 
 Checked on an isolated Orca 1.4.284 with Claude Code 2.1.331 (`node/hostorca_iso_claude_test.go`): the `z` replaces
-the suggestion, also one starting with `z`, and no history or command completion opens; one backspace brings the
-suggestion back; a draft of one line, of two lines, ending in spaces, with the cursor inside it, or the suggestion
+the suggestion (a typed letter does so also when the suggestion starts with it: `r` over "run the tests"), and no
+history or command completion opens; one backspace brings the suggestion back; a draft of one line, of two lines, ending in spaces, with the cursor inside it, or the suggestion
 taken with Tab gets the `z` at the cursor and is exactly as before after the backspace; nothing reaches the model; the
 box answers a key in about 35 ms; `/effort` typed after the probe opens its picker. `z` was picked because Claude
 Code gives a leading `z` no meaning (unlike `/ ! # @ ? &` and space) and its vim keys leave it alone in the NORMAL
