@@ -891,6 +891,7 @@ export struct InteractionDecisionForm {
     Row() {
       Blank().layoutWeight(1)
       Button(tr('send'),{type:ButtonType.Capsule}).constraintSize({minWidth:56,minHeight:28}).height(28).padding({left:12,right:12})
+        .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
         .fontSize(14).fontColor(Color.White).backgroundColor(Colors.action)
         .enabled(this.canRespond() && !!(this.textValues['feedback'] || '').trim())
         .onClick(()=>this.submit('deny')).id('interaction.task.return')
@@ -1232,7 +1233,7 @@ export struct InteractionDecisionForm {
             .attributeModifier(ButtonStyles.chrome).enabled(this.canRespond()).accessibilityText(tr('more'))
             .margin({ end: LengthMetrics.vp(Tokens.gap) }).bindMenu([{ value: tr('interaction_question_cancel'), action: () => this.submit('cancel') }]).flexShrink(0).id('interaction.more')
           Button(tr('answer'), { type: ButtonType.Capsule }).fontSize(16).fontWeight(FontWeight.Medium)
-            .height(38).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
+            .height(Tokens.controlBar).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
             .accessibilityText(tr('answer')).enabled(this.canSubmit())
             .onClick(() => this.submit('answer')).id('interaction.submit')
         }.width('100%')
@@ -1242,7 +1243,7 @@ export struct InteractionDecisionForm {
           if (interactionScreenCanCancel(this.request)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel'))
             .enabled(this.canRespond()).onClick(() => this.submit('cancel')).id('interaction.cancel')
           Button(tr('answer'), { type: ButtonType.Capsule }).fontSize(16).fontWeight(FontWeight.Medium)
-            .height(38).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
+            .height(Tokens.controlBar).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
             .accessibilityText(tr('answer')).enabled(this.canSubmit())
             .onClick(() => this.submit('answer')).id('interaction.submit')
         }
@@ -1334,7 +1335,7 @@ export struct InteractionDecisionForm {
   @Builder dockBacklight() {
     if (Colors.styleID === 'clay') {
       Rect().width('100%').height('100%').radius(22).fill(Colors.surface)
-        .shadow({ radius: 6, color: nativeEnvironment.dark ? '#CC3A3445' : '#CCFFFFFF', offsetX: -4, offsetY: -4 })
+        .shadow({ radius: 6, color: Colors.decisionTopRim, offsetX: -4, offsetY: -4 })
         .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
     }
   }

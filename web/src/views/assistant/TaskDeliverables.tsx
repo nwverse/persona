@@ -13,7 +13,7 @@ import { AcceptanceEvidence, evidenceURL } from "./AcceptanceEvidence";
 function uniqueArtifacts(all: CriterionArtifact[]): CriterionArtifact[] {
   const keys = new Set<string>();
   return all.filter((a) => {
-    const key = JSON.stringify([a.kind, a.machine_id ?? "", a.path ?? "", a.url ? a.kind === "pr" ? normalizedPR(a.url) : a.url : "", a.build ?? ""]);
+    const key = JSON.stringify([a.kind, a.machine_id ?? "", a.path ?? "", a.url ? a.kind === "pr" ? normalizedPR(a.url) : a.url : "", a.build ?? "", a.kind === "deploy" ? a.head_oid ?? "" : ""]);
     if (keys.has(key)) return false;
     keys.add(key); return true;
   });

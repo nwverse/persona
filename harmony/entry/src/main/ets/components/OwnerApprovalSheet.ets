@@ -259,6 +259,7 @@ export struct OwnerApprovalSheet {
       } else if (!this.supported) {
         Column({ space: Tokens.spaceS }) {
           SymbolGlyph($r('sys.symbol.checkmark_shield')).fontSize('26vp').fontColor([Colors.secondary])
+            .symbolEffect(new HierarchicalSymbolEffect(EffectFillStyle.ITERATIVE), !this.env.reduceMotion)
           Text(tr('owner_approval_unsupported_title'))
             .fontSize(Tokens.typeHeading)
             .fontWeight(600)

@@ -21,7 +21,7 @@ func registeredDeliverables(t Todo) []assistantwire.CriterionArtifact {
 	add := func(arts []assistantwire.CriterionArtifact) {
 		for _, a := range arts {
 			if !slices.ContainsFunc(out, func(b assistantwire.CriterionArtifact) bool {
-				return a.Kind == b.Kind && a.MachineID == b.MachineID && a.Path == b.Path && a.URL == b.URL && a.Build == b.Build
+				return a.Kind == b.Kind && a.MachineID == b.MachineID && a.Path == b.Path && a.URL == b.URL && a.Build == b.Build && (a.Kind != assistantwire.CriterionArtifactKindDeploy || a.HeadOid == b.HeadOid)
 			}) {
 				out = append(out, a)
 			}

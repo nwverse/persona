@@ -1488,16 +1488,8 @@ private struct AgentsList: View {
             if showingHighlights {
                 highlightsContent(base: base)
             } else {
-                if !needsYou.isEmpty && query.isEmpty {
-                    listSection {
-                        ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
-                    } header: {
-                        SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
-                            .searchTraceMark("needs")
-                            .modifier(NeedsAnchor(unified: unified))
-                    }
-                    .id(UnifiedSidebar.needsAnchor)
-                }
+                // By Status draws it after its Error section, in the phases' order (#19617); every other grouping first.
+                if grouping != .state { needsYouSection(needsYou) }
 
                 if quick == .unread && !unreadShown.isEmpty {
                     Section {
@@ -1563,7 +1555,7 @@ private struct AgentsList: View {
                 } else if grouping == .direction {
                     directionSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .state {
-                    stateSections(unpinned.filter { $0.state.isLive })
+                    stateSections(unpinned.filter { $0.state.isLive }, needsYou: needsYou)
                 } else if grouping == .machine {
                     machineSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .app {
@@ -3159,11 +3151,27 @@ private struct AgentsList: View {
         return model.sessionLists.stateCounts?[filter] ?? 0
     }
 
+    /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
+    /// questions and approvals answered in place. Not while searching.
+    @ViewBuilder private func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
+        if !needsYou.isEmpty && query.isEmpty {
+            listSection {
+                ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+            } header: {
+                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                    .searchTraceMark("needs")
+                    .modifier(NeedsAnchor(unified: unified))
+            }
+            .id(UnifiedSidebar.needsAnchor)
+        }
+    }
+
     /// A section per phase (`AgentListOrder.section`), its rows by the view's rank; Idle starts folded, it is the long
     /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
     /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
-    /// ones need no word, the section says it.
-    @ViewBuilder private func stateSections(_ live: [Session]) -> some View {
+    /// ones need no word, the section says it. The Needs You section (`needsYouSection`) comes right after Error, as the
+    /// phases go (#19617): what stopped first, then what waits for the owner.
+    @ViewBuilder private func stateSections(_ live: [Session], needsYou: [AgentsNeedsYou.Row]) -> some View {
         let order = self.order
         let byRank = Dictionary(grouping: live, by: order.section)
         let buckets = Self.stateTitles.enumerated().map { i, t in (key: t.key, title: t.title, rows: byRank[i] ?? [], tint: t.tint) }
@@ -3192,6 +3200,7 @@ private struct AgentsList: View {
                 }
                 .listSectionSpacing(isFolded(id) ? .custom(0) : .default)
             }
+            if b.key == AgentPhaseSection.error.key { needsYouSection(needsYou) }
         }
     }
 

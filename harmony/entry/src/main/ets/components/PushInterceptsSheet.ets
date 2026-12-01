@@ -42,6 +42,7 @@ export struct PushInterceptsSheet {
   @Local private togglingMode: boolean = false;
   @Local private loading: boolean = false;
   @Local private refreshing: boolean = false;
+  @Local private pressedItemId: string = '';
   @Local private failed: boolean = false;
   @Local private failureMessage: string = '';
   @Local private groups: PushInterceptGroups = { p1: [], p2: [], total: 0 };
@@ -275,7 +276,7 @@ export struct PushInterceptsSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.pressedItemId === item.id ? Colors.pressOverlay : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.5),
@@ -283,6 +284,12 @@ export struct PushInterceptsSheet {
       radius: PhoneStyle.cardRadius
     })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) this.pressedItemId = item.id;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedItemId === item.id) this.pressedItemId = '';
+      }
+    })
     .onClick(() => {
       const dest = this.destinationFor(item);
       if (dest) this.openDestination(dest);
