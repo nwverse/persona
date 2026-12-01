@@ -767,8 +767,9 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 }
 
 type receivedFinding struct {
-	ParentID string          `json:"parent_todo_id"`
-	Finding  recordedFinding `json:"finding"`
+	ParentID  string          `json:"parent_todo_id"`
+	FindingID string          `json:"finding_id"`
+	Finding   recordedFinding `json:"finding"`
 }
 
 // A handoff remains actionable after the parent is closed. Refuse to close its
@@ -782,7 +783,7 @@ func (s *Service) investigationReceivedFindings(id string) []receivedFinding {
 			r := t.Supervision.Investigation
 			for _, f := range r.Items {
 				if slices.Contains(f.Disposition.followUpIDs(), id) {
-					found = append(found, receivedFinding{ParentID: t.ID, Finding: f})
+					found = append(found, receivedFinding{ParentID: t.ID, FindingID: f.ID, Finding: f})
 				}
 			}
 		}

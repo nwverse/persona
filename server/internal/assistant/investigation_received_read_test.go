@@ -61,13 +61,14 @@ func TestTodoGetReceivedInvestigationFindings(t *testing.T) {
 			body, _, _ = strings.Cut(body, "\n")
 			// Decode the wire field names independently of the implementation's tags.
 			var got []struct {
-				ParentID string          `json:"parent_todo_id"`
-				Finding  recordedFinding `json:"finding"`
+				ParentID  string          `json:"parent_todo_id"`
+				FindingID string          `json:"finding_id"`
+				Finding   recordedFinding `json:"finding"`
 			}
 			if err := json.Unmarshal([]byte(body), &got); err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != 1 || got[0].ParentID != parent.ID || !reflect.DeepEqual(got[0].Finding, before.Items[0]) {
+			if len(got) != 1 || got[0].ParentID != parent.ID || got[0].FindingID != before.Items[0].ID || !reflect.DeepEqual(got[0].Finding, before.Items[0]) {
 				t.Fatalf("incomplete received finding projection: %s", body)
 			}
 			for _, hint := range []string{"parent to-do's supervisor", "findings_review", "owner_drop_decision_id"} {
