@@ -555,11 +555,14 @@ test('leaving a sideways fullscreen computer restores orientation before releasi
   page.computerWindowChanged();
   assert.equal(page.fullscreenComputer, '');
   assert.equal(page.computerExitTimer, -1);
+  assert.equal(page.computerReturnOrientation, undefined, 'the page follows the device again once the exit completes');
   orientation = 'landscape';
   page.fullscreenComputer = 'computer';
+  page.computerReturnOrientation = 'portrait';
   page.exitComputerFullscreen();
   t.mock.timers.tick(1000);
   assert.equal(page.fullscreenComputer, '');
+  assert.equal(page.computerReturnOrientation, undefined);
 });
 
 test('the screen publishes the latest pending change and rejects a stale buffer after switching displays', async () => {

@@ -3979,7 +3979,7 @@ struct Index {
                 .id('agent.machine_icon.'+row.id)
             },(iconScale:number):string => String(iconScale))
           } else {
-            SymbolGlyph(Symbols.device).fontSize(Tokens.interfaceFontVp(22,this.environment.fontScale)).fontColor([Colors.ink])
+            SymbolGlyph(Symbols.machine).fontSize(Tokens.interfaceFontVp(22,this.environment.fontScale)).fontColor([Colors.ink])
           }
           Blank().layoutWeight(1)
           Circle().width(7).height(7).fill(this.agentMachineOnline(row) ? Colors.positive : Colors.secondary)
@@ -4459,6 +4459,8 @@ struct Index {
     if (this.computerExitTimer !== -1) clearTimeout(this.computerExitTimer);
     this.computerExitTimer = -1;
     this.fullscreenComputer = '';
+    // The rotation back is done: let the page follow the device again instead of the orientation captured on entry.
+    this.computerReturnOrientation = undefined;
     this.environment.setComputerImmersive(false);
   }
 
