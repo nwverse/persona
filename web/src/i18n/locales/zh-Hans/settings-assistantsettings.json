@@ -135,7 +135,7 @@
   "task_lessons_hint": "当任务需要返工或修正才得以验收时，Persona 会记录改进要点，并同步给同一项目后续启动的 Agent。",
   "task_lessons_footer": "默认关闭。每项经过修正才验收的任务会触发一次后台模型调用。总结的经验保存在知识库对应的项目页面中，你可以随时编辑或删除。",
   "close_ended_terminals": "Agent 结束后自动关闭其终端",
-  "close_ended_terminals_hint": "当 Persona 启动的 Agent 完成、被取消或自行退出时，系统会自动关闭其终端标签页。运行中的 Agent 以及你手动打开的终端不会被关闭，且对话记录会保留，随时可以继续。",
+  "close_ended_terminals_hint": "当 Persona 启动的 Agent 完成、被取消或自行退出时，仅关闭承接该 Agent 的终端标签页。其他标签页、运行中的 Agent 以及你手动打开的终端都会保留；对话记录也会保留，随时可以继续。",
   "inbox_signals": "将新消息同步给任务督办对话",
   "inbox_signals_hint": "当收件箱的 AI 分身将他人发来的新消息关联到 Persona 正在跟进的任务时，督办该任务的对话会在下一次督办消息中收到同步。此功能需开启 AI 分身，并会增加额外的模型调用。",
   "inbox_todo_forward": "自动将 PR/Issue 事件转发给绑定待办的 Agent",
@@ -220,5 +220,10 @@
   "dictation_not_ready": "Hub 语音转写尚未就绪，自动模式将使用本机识别。",
   "dictation_not_ready_hub": "Hub 语音转写尚未就绪。请选择可用的语音转写服务或使用本机识别。",
   "dictation_unconfirmed": "助手未确认语音输入设置，请重试。",
-  "dictation_service_missing": "语音转写服务不可用"
+  "dictation_service_missing": "语音转写服务不可用",
+  "orchestration_policy": "任务编排方式",
+  "orchestration_policy_hint": "「原则优先」保留所有安全与审批护栏，将细碎流程规则收敛为简洁原则，并在任务结单后提示剩余待办，适合主力强模型。",
+  "orchestration_policy_guided": "标准引导（默认）",
+  "orchestration_policy_model_led": "原则优先",
+  "orchestration_policy_unconfirmed": "助手未能确认任务编排方式设置，请重新加载后再试。"
 }

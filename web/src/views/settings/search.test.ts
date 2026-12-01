@@ -12,6 +12,7 @@ const PAGES = [
   "../Settings.tsx",
   "./LookSettings.tsx",
   "./LanguageRow.tsx",
+  "./AccountLanguageRow.tsx",
   "./TranslationSettings.tsx",
   "./AgentOpenSetting.tsx",
   "./TerminalModeSetting.tsx",
@@ -169,7 +170,7 @@ describe("the settings search's index", () => {
     for (const q of ["主题", "主题色", "深色", "字号", "语言", "思考强度", "思考", "时区", "token", "API Key", "密钥", "撤销", "退出", "免打扰", "自动更新", "默认权限", "出错自动继续"])
       expect(found(q), q).not.toEqual([]);
     expect(found("思考强度")).toEqual(expect.arrayContaining([
-      "agents/settings-claude/Claude Code › 思考强度", "agents/settings-codex/Codex › 思考强度", "models/settings-model-config/模型配置 › 思考强度",
+      "agents/settings-claude/Claude Code › 思考强度", "agents/settings-codex/Codex › 思考强度", "models/settings-model-config/模型配置 › 思考深度",
     ]));
     expect(found("时区")).toContain("persona/runs-on/时区");
     // Revoke is named Revoke, not Connect a new device; the API key is found as a key and a secret
@@ -237,6 +238,24 @@ describe("the settings search's index", () => {
     }));
   });
 
+  it.each(languages)("finds the on-demand work skill and tools in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.work_title");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs",
+      anchor: "configuration-assistant-work-work_guide",
+      group: `${t("settings-labs.work_area")} › ${title}`,
+    }));
+  });
+
+  it.each(languages)("finds the Agents Highlights tab switch in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.agents_highlights_title");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs",
+      anchor: "configuration-assistant-agents-highlights-agents_highlights",
+      group: `${t("settings-labs.area_agents")} › ${title}`,
+    }));
+  });
+
   it("lands every entry on something a page draws, and lists each once", () => {
     const { SEARCH_INDEX } = english;
     // anchors a page writes from a value: each one's source, and the values it takes
@@ -244,7 +263,7 @@ describe("the settings search's index", () => {
       [/^shortcut-(.+)$/, "anchor={`shortcut-${s.id}`}", (id) => [...SHORTCUTS, ...LOCAL_SHORTCUTS].some((s) => s.id === id)],
       [/^knowledge-(.+)$/, "anchor={`knowledge-${kind}`}", (kind) => kind === "messages" || kind === "docs"],
       [/^settings-(.+)$/, "id={`settings-${id}`}", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || id === "assistant-work-work_guide" || id === "assistant-todos-v2-todos_v2" || id === "assistant-integrations-v2-integrations_v2"],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || id === "assistant-work-work_guide" || id === "assistant-todos-v2-todos_v2" || id === "assistant-integrations-v2-integrations_v2" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights"],
     ];
     const drawn = (anchor: string) =>
       new RegExp(`\\b(anchor|data-settings-row|data-settings-group|id)="${anchor}"`).test(sources) ||

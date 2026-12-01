@@ -16,6 +16,7 @@ function desktopDictationSupported(bridge: NonNullable<Window["personaDesktop"]>
   return supported;
 }
 export function dictationAvailable() {
+  if (typeof window === "undefined") return false;
   if (hubDictationAvailable()) return true;
   if (window.personaDesktop) return desktopDictationSupported(window.personaDesktop);
   const w = window as Window & { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };

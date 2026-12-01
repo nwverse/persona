@@ -1,4 +1,5 @@
 import { lazy, Suspense, type RefObject } from "react";
+import type { DecisionQueueItem } from "../dialogs/DecisionQueuePanel";
 import { SharedBlockersStrip } from "../../../components/SharedBlockersStrip";
 import { t } from "../../../i18n";
 import type { SessionLookup, Todo } from "../../../lib/todos";
@@ -24,7 +25,7 @@ const TodoRequestGraph = lazy(() => import("../../../views/TodoRequestGraph"));
 export function TodoList({
   model, projection, reorganize, seen, todos, todosLoaded, todosError, todosV2, offline,
   boardOn, calendarOn, split, activeId, listBox, lookup, machines, decisionQueueItems,
-  setDecisionQueueOpen, openFromList, openPrerequisiteTodo, focusDetailPane, openRowMenu, toggleDone, onNew,
+  setDecisionQueueOpen, openFromList, openPrerequisiteTodo, openDirectionSources, focusDetailPane, openRowMenu, toggleDone, onNew,
 }: {
   model: ReturnType<typeof useTodoList>;
   projection: ReturnType<typeof useTodoProjection>;
@@ -42,10 +43,11 @@ export function TodoList({
   listBox: RefObject<HTMLDivElement | null>;
   lookup: SessionLookup;
   machines: Machine[];
-  decisionQueueItems: readonly Todo[];
+  decisionQueueItems: readonly DecisionQueueItem[];
   setDecisionQueueOpen: (open: boolean) => void;
   openFromList: (id: string) => void;
   openPrerequisiteTodo: (id: string) => void;
+  openDirectionSources: (directionId: string) => void;
   focusDetailPane: (id: string) => void;
   openRowMenu: TodoRowMenuOpener;
   toggleDone: (todo: Todo, open?: boolean) => void;
@@ -57,7 +59,7 @@ export function TodoList({
     hiddenWaitingCount, activeFilterSummary, hasAnyFilter, hasNonSearchFilter, clearAllFilters, clearSearchAndFilters,
     filteredUncompleted, filteredCompleted, filteredCancelled, hasCompleted, hasOlderClosed, retrying, retryTodos,
   } = model;
-  const { boardProjection, serverBoard, projectedNeeds, projectName, tick, resolveDirection, reorganizeDirections } = projection;
+  const { boardProjection, serverBoard, sectionOf, projectedNeeds, projectName, tick, resolveDirection, reorganizeDirections } = projection;
   const { reorganizeMode, reorganizeRegistry, reorganizeProps } = reorganize;
 
   return (
@@ -110,6 +112,7 @@ export function TodoList({
               lookup={lookup}
               triages={boardProjection.triages}
               serverBoard={serverBoard}
+              sectionOf={sectionOf}
               projectedNeeds={projectedNeeds}
               projectName={projectName}
               tick={tick}
@@ -174,7 +177,7 @@ export function TodoList({
                 <>
                   {hiddenWaitingCount > 0 && <HiddenWaitingLine count={hiddenWaitingCount} filterLabelText={activeFilterSummary} onShowAll={clearAllFilters} />}
                   <Empty
-                    icon="calendar"
+                    icon={listFilter === "stale" ? "clock" : "calendar"}
                     title={t(`todos.filter_empty_${listFilter}`)}
                     action={
                       <Button tone="secondary" onClick={clearAllFilters}>
@@ -236,6 +239,7 @@ export function TodoList({
                 activeId={activeId}
                 reorganizeProps={reorganizeProps}
                 openFromList={openFromList}
+                openDirectionSources={openDirectionSources}
                 toggleDone={toggleDone}
                 onSeen={seen.seenOn ? seen.onSeen : undefined}
                 openRowMenu={openRowMenu}

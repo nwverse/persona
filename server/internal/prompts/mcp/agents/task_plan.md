@@ -1,6 +1,6 @@
 Plan multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead, readonly, user_requested and preapproved tasks start now. Others and owner_step need 开始. Queued means dispatched. Reuse Agents via agent_send. Keep reminders and events apart.
 
-An explicit machine is fixed by default. Use flexible for portable work or omit machine for automatic placement. Leads own their tasks and escalate needs_user to main. Main can select a lead (agent_transfer persists). Use supervision_policy for incompatible leads. Match open issue or PR work with continues, todo_id or distinct_from. Other duplicate hints are advisory.
+Machine defaults to fixed. Flexible is for portable work. Omit machine for auto placement. Leads own tasks and escalate needs_user to main. Main picks leads (agent_transfer persists). Use supervision_policy for incompatible leads. For overlap use task_scope then agent_send (restarts user_check). distinct_from needs separate scope/independent validation, not deployed/new requirements. Use todo_id for unassigned tasks.
 
 Writable tasks need done_when; read-only ones need goal. Set completion_mode for draft or review-ready delivery. Use continues and continues_why to carry work on, task_retry for failed starts and task_scope with scope_revision for scope changes.
 
@@ -100,7 +100,7 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
           },
           "launcher": {
             "type": "string",
-            "description": "listed launcher; empty: default/fallback, claude first"
+            "description": "listed launcher; empty: default (agy, claude, codex)"
           },
           "host": {
             "type": "string",

@@ -124,7 +124,14 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 			return false
 		}
 	}
+	// The owner started the supervising conversation's turn: its approval is theirs at once (#18719).
+	if cfg.supervisorConversation(ix.SessionID) && s.ownerStartedSupervisorPermission(ctx, ix) {
+		return false
+	}
 	to, home := s.internalReviewer(ctx, ix)
+	if to != "" && to == ix.SessionID {
+		return false // never a reviewer of its own card: the owner's (#18719)
+	}
 	if to == "" || home == "" {
 		// Legacy node questions outside the five manager-owned sources keep
 		// their manual-session fallback when Assistant has not been configured.
@@ -156,7 +163,11 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	}
 	now := time.Now()
 	until := ix.ExpiresAt
-	if standalone && src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended {
+	// A supervising conversation's own permission has no to-do its reviewer could escalate it to: like a standalone
+	// Agent's, it becomes answerable in the app once its reviewer has let the hold pass, never parked until it
+	// expires (#18719).
+	ownPermission := cfg.supervisorConversation(ix.SessionID) && src == cardAgentPermission && ix.Kind == proto.IxPermission
+	if ownPermission || standalone && src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended {
 		remaining := ix.ExpiresAt.Sub(now)
 		if remaining <= 2*superviseTick {
 			p.ix.Delegating = false

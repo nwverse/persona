@@ -5,13 +5,13 @@ import { api, credentialOwner, onCredentialChange } from "./api";
 import { BOTMUX_MODE_KEY, LEGACY_BOTMUX_HIDDEN_KEY } from "./botmux-mode";
 
 const PATH = "/agents/display-settings";
-/** `sort_by_activity` and `show_filter` are the effective values (saved choice, else the hub's initial default, else off);
- *  absent from a hub that has not got them, where the Settings switches stay hidden and the list keeps its stable order. */
+/** `sort_by_activity` is the effective value (saved choice, else the hub's initial default, else off).
+ * `show_filter` remains readable for older hubs but no longer locks the always-available Filter. */
 /** `botmux_owner_union_id` is the BotMux Owner Union ID ("" for none), absent from a hub without it. */
 /** `grouping` and `sort` are the Agents list's, one choice every client follows (#18750): "" while nobody chose one,
  *  absent from an older hub, where this browser keeps its own. */
 export interface AgentsDisplay { show_botmux: boolean; configured: boolean; use_herdr_tab_name?: boolean; sort_by_activity?: boolean; show_filter?: boolean; botmux_owner_union_id?: string; grouping?: string; sort?: string; row_style?: string }
-export type DisplayChange = { show_botmux: boolean } | { use_herdr_tab_name: boolean } | { sort_by_activity: boolean } | { show_filter: boolean } | { botmux_owner_union_id: string } | { grouping: string } | { sort: AgentSort } | { row_style: AgentRowStyle };
+export type DisplayChange = { show_botmux: boolean } | { use_herdr_tab_name: boolean } | { sort_by_activity: boolean } | { botmux_owner_union_id: string } | { grouping: string } | { sort: AgentSort } | { row_style: AgentRowStyle };
 interface State { value: AgentsDisplay | null; saving: boolean; error?: unknown; change?: DisplayChange }
 let state: State = { value: null, saving: false };
 let revision = 0;
@@ -216,17 +216,10 @@ export function shareGrouping(grouping: string) {
 }
 
 const sortByActivity = () => state.value?.sort_by_activity === true;
-const showFilter = () => state.value?.show_filter === true;
-export const showFilterNow = showFilter;
 
 /** Settings › Agents › "Sort Agents by recent activity": off until the hub says on (older hubs never do). */
 export function useSortByActivity(): boolean {
   return useSyncExternalStore(subscribe, sortByActivity, sortByActivity);
-}
-
-/** Settings › Agents › "Show the Filter on the Agents list": off until the hub says on. */
-export function useShowFilter(): boolean {
-  return useSyncExternalStore(subscribe, showFilter, showFilter);
 }
 
 /** Tests: the hub's answer as already read (no request). */

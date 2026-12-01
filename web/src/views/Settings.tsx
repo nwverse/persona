@@ -22,6 +22,7 @@ import { setTheme, useTheme, type Theme } from "./theme";
 import { Group, Row, Pill, RowConfirm, SettingsHint, Switch } from "./settings/SettingsParts";
 import { SettingsChapter, SettingsTocLayout } from "./settings/SettingsToc";
 import { LanguageRow } from "./settings/LanguageRow";
+import { AccountLanguageRow } from "./settings/AccountLanguageRow";
 import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
@@ -599,6 +600,14 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   purpose={sub}
                   onPurpose={(id) => pick("models", id, undefined, id ? undefined : { view: "uses" })}
                   onProviders={() => pick("models", null, "providers")}
+                  onJump={(target) => {
+                    if (target === "providers") pick("models", null, "providers");
+                    else if (target.startsWith("purpose:")) pick("models", target.slice("purpose:".length), undefined);
+                    else if (target.startsWith("agent:")) {
+                      const agent = target.slice("agent:".length);
+                      if ((AGENT_KINDS as readonly string[]).includes(agent)) pick("agents", null, agent as AgentTab);
+                    }
+                  }}
                 />
               </>}
               {tab === "agents" && <>
@@ -1022,6 +1031,7 @@ function General({ onModel }: { onModel: () => void }) {
       <SettingsChapter id="general-basics" title={t("settings-toc.general_basics")}>
         <Group title={t("settings-nav.tab_general")} anchor="general-basics">
           <LanguageRow />
+          <AccountLanguageRow />
           <Row label={t("settings.reply_motion")} hint={t("settings.reply_motion_hint")} wrapHint anchor="reply-motion">
             <Switch on={replyMotion} onChange={setReplyMotionEnabled} label={t("settings.reply_motion")} />
           </Row>

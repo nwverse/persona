@@ -12,7 +12,7 @@ let watchingOwner = false;
 const listeners = new Set<() => void>();
 export function getDictationConfig(): DictationConfig { return current; }
 export function hubDictationAvailable(): boolean {
-  return current.supported && current.mode !== "device" && current.ready && window.isSecureContext === true && typeof navigator.mediaDevices?.getUserMedia === "function";
+  return typeof window !== "undefined" && current.supported && current.mode !== "device" && current.ready && window.isSecureContext === true && typeof navigator.mediaDevices?.getUserMedia === "function";
 }
 export function useDictationConfig(): DictationConfig { return useSyncExternalStore(subscribe, getDictationConfig, () => initial); }
 function subscribe(callback: () => void) { listeners.add(callback); return () => { listeners.delete(callback); }; }

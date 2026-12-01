@@ -6,15 +6,16 @@ import { scoped, useScope } from "../lib/current-assistant";
 import { lazyPage } from "../lib/lazy-page";
 import { sameManager, useShownManager } from "../lib/manager-choice";
 import { navigate, type Route } from "../lib/router";
-import { useStore } from "../lib/store";
+import { refreshAssistant, refreshTodos, useStore } from "../lib/store";
 import { dayKey, isCalendarMode, parseDayKey, startOfDay, type CalendarMode } from "../lib/todo-calendar";
-import { useTodoBoard, useTodoLookup } from "../lib/todo-owner-needs";
+import { useTodoRead, useTodoLookup } from "../lib/todo-owner-needs";
 import { checksAsOpen } from "../lib/todo-triage";
 import type { Todo } from "../lib/todos";
 import { ONE_PANE, useMedia } from "../lib/viewport";
 import { Button, cx, IconButton, Loading, toast } from "../ui/atoms";
 import { scrollBehavior } from "../ui/stream/motion";
 import { OfflineState, useShownOffline } from "./ManagerParts";
+import { Empty } from "./assistant/parts";
 import { PageBoundary } from "./PageBoundary";
 import { TodoCalendar } from "./TodoCalendar";
 
@@ -77,8 +78,9 @@ function TodosWorkspace({
   const everyTodo = useStore((s) => s.todos);
   const scope = useScope();
   const assistant = useStore((s) => s.assistant);
-  const todosV2 = assistant?.todos_v2 === true && sameManager(assistant.manager ?? repositoryManager, repositoryManager);
-  const serverBoard = useTodoBoard(scope);
+  const { layout, board } = useTodoRead(scope);
+  const todosV2 = layout === true;
+  const serverBoard = todosV2 ? board : null;
   const ownTodos = useMemo(() => scoped(everyTodo, scope), [everyTodo, scope]);
   const todos = useMemo(() => {
     if (selectedId && selectedManager) {
@@ -92,6 +94,7 @@ function TodosWorkspace({
   }, [everyTodo, ownTodos, selectedId, selectedManager]);
   const todosLoaded = useStore((s) => s.todosLoaded);
   const todosError = useStore((s) => s.todosError);
+  const assistantError = useStore((s) => s.assistantError);
   const todosSupported = useStore((s) => s.todosSupported);
   // the current assistant offline (several assistants): the hub's merged list leaves it out, so none here means it
   // couldn't answer; the page says so instead of the empty one
@@ -122,7 +125,7 @@ function TodosWorkspace({
     if (view || selectedId) return;
     const saved = pref(VIEW_KEY);
     if (saved === "calendar") navigate(calendarRoute(calendarMode, preferredDay), true);
-    else if (saved === "board") {
+    else if (saved === "board" && !todosV2) {
       setBoardOverride(true);
       navigate(boardRoute(), true);
     } else if (todosV2) navigate(listRoute(), true);
@@ -143,7 +146,7 @@ function TodosWorkspace({
   // A link to a to-do the list doesn't have (deleted, or an old link): said once, and the address loses it, so another
   // to-do is not shown under it (web usability audit item 42). Not while the list can't tell: the current assistant
   // offline (the merged list leaves its to-dos out) or a hub without to-dos (an empty list); the link is kept for later.
-  const linkGone = todosLoaded && !todosError && todosSupported && !offline && Boolean(selectedId) && !todos.some((td) => td.id === selectedId);
+  const linkGone = layout !== null && todosLoaded && !todosError && todosSupported && !offline && Boolean(selectedId) && !todos.some((td) => td.id === selectedId);
   useEffect(() => {
     if (!linkGone) return;
     toast(t("not-found.todo_gone"));
@@ -155,7 +158,7 @@ function TodosWorkspace({
   const list = useTodoList({ todos, todosLoaded, todosV2, selectedId, repositoryManager, lookup, interactions, projection });
   const { requestMode, defaultTodo, clearBlockerFor } = list;
   const reorganize = useTodoReorganize({ visibleTodoIds: list.visibleTodoIds, todosV2, calendarOn, requestMode });
-  const seen = useTodoSeen({ owner, todos, lookup, selectedId, boardOn, projection });
+  const seen = useTodoSeen({ owner, todos, lookup, selectedId, boardOn, projection, layoutReady: layout !== null });
 
   // List and detail side by side (md and up, Tailwind's max-md: below it they take turns, as on a phone)
   const split = !useMedia(ONE_PANE);
@@ -234,6 +237,9 @@ function TodosWorkspace({
     openFromList(todoId);
     scrollRowIntoView(todoId);
   }, [clearBlockerFor, openFromList, scrollRowIntoView]);
+  const openDirectionSources = useCallback((directionId: string) => {
+    navigate({ name: "todos", direction: directionId, manager: repositoryManager }, false, { fromTodos: true });
+  }, [repositoryManager]);
   const focusDetailPane = useCallback(
     (id: string) => {
       openFromList(id);
@@ -307,9 +313,8 @@ function TodosWorkspace({
 
   const dialogs = useTodoDialogs({
     todos, owner, activeTodo, todosV2, boardOn, calendarOn, requestMode,
-    projectedNeeds: projection.projectedNeeds,
+    pendingDecisions: serverBoard?.pending_decisions,
     todosById: projection.todosById,
-    waiting: list.triageAll.sections.waiting,
     onDeleted: (id) => {
       // A row's menu can delete a different to-do while the open detail stays in view.
       if (id === activeTodo?.id || id === selectedId) {
@@ -344,6 +349,7 @@ function TodosWorkspace({
         onOpenTodo={onOpenTodo}
         onDeleteClick={() => dialogs.askDelete(todo.id)}
         todosV2={todosV2}
+        section={serverBoard ? sectionOf.get(todo.id) : undefined}
         allTodos={todosV2 ? todos : undefined}
         parentTodo={todosV2 && todo.part_of ? todosById.get(todo.part_of) : undefined}
         childTodos={todosV2 ? todos.filter((td) => td.part_of === todo.id) : undefined}
@@ -355,6 +361,17 @@ function TodosWorkspace({
         mergeTrainBadge={mergeTrainByTodo?.[todo.id]}
       />
     );
+  }
+
+  if (layout === null) {
+    const error = todosError ?? assistantError;
+    if (!error) return <div className="flex justify-center py-16" data-testid="todos-loading"><Loading /></div>;
+    return <Empty icon="todo" title={t("todos.load_failed")} action={
+      <Button tone="secondary" icon="retry" onClick={() => {
+        void refreshAssistant({ coalesce: true }).catch(() => {});
+        void refreshTodos({ coalesce: true });
+      }}>{t("todos.retry")}</Button>
+    }>{error}</Empty>;
   }
 
   return (
@@ -461,6 +478,7 @@ function TodosWorkspace({
               setDecisionQueueOpen={dialogs.setDecisionQueueOpen}
               openFromList={openFromList}
               openPrerequisiteTodo={openPrerequisiteTodo}
+              openDirectionSources={openDirectionSources}
               focusDetailPane={focusDetailPane}
               openRowMenu={dialogs.openRowMenu}
               toggleDone={toggleDone}

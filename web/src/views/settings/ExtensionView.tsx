@@ -22,7 +22,7 @@ import { navigate } from "../../lib/router";
 import { isResumed } from "../../lib/reconnect";
 import { appSocketReady, onAppSocket, onHubEvent } from "../../lib/store";
 import { wideView } from "../../lib/code-view";
-import { INERT, ViewSections } from "../extensions/ViewBody";
+import { INERT, ViewSections, type ViewHandlers } from "../extensions/ViewBody";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { NATIVE, NativeTabs } from "../../ui/ExtensionNative";
 import { keepLoaded, patchView } from "../../lib/code-review";
@@ -132,6 +132,12 @@ function useInvalidate(manager: string | undefined, extension: string, ui: strin
     };
   }, [manager, extension, ui]);
 }
+
+export type ExtensionSectionsProps = ViewHandlers & {
+  view: UIView;
+  embedded?: boolean;
+  compact?: boolean;
+};
 
 /** An object without one key (the same object when it does not have it). */
 function without<T>(o: Record<string, T>, k: string): Record<string, T> {
@@ -348,7 +354,7 @@ function KeptView({ view, native, compact, bare, title, onWide, onTitle }: { vie
 }
 export function LegacyExtensionUI({
   extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager, client,
-  placeholder, onView, onTitle, openPage, onClose, setupOwner,
+  placeholder, onView, onTitle, openPage, onClose, setupOwner, missingView, renderSections,
 }: {
   extension: string; ui: string; context?: UIContext; embedded?: boolean; compact?: boolean; bare?: boolean; title?: string;
   /** Whose extension it is (for example, an inbox item's or computer's manager). Omit to follow the default. */
@@ -356,6 +362,8 @@ export function LegacyExtensionUI({
   client?: ScopedAssistantClient;
   /** A direct page can recover from its first 404 by opening the owning installation's settings. */
   setupOwner?: string; // empty until the direct page's default manager is known
+  /** Shown instead of the generic error card when the first draw returns 404 and the extension is not awaiting setup. */
+  missingView?: ReactNode;
   onUnsupported?: () => void; onMissing?: () => void; onFailed?: (e: unknown) => void; revision?: string; onOpenSource?: () => void;
   pages?: "stack" | "open"; history?: boolean; state?: string;
   /** A native/legacy mixed stack has one history owner; HTTP entries delegate navigation. */
@@ -376,6 +384,8 @@ export function LegacyExtensionUI({
   openPage?: (page: UIPush) => boolean;
   /** The first page asked to be taken off (a pop with nothing under it): the page around it closes. Without it, ignored. */
   onClose?: () => void;
+  /** A page may present its own grouped sections while keeping all field values and actions. */
+  renderSections?: (props: ExtensionSectionsProps) => ReactNode;
 }) {
   type StackEntry = UIPage & { id: number; initialState?: string };
   const nextEntryId = useRef(1);
@@ -405,7 +415,7 @@ export function LegacyExtensionUI({
   const patchItems = (items: UIItem[]) => {
     setShownView((cur) => cur?.key === targetKey ? { ...cur, view: patchView(cur.view, items) } : cur);
   };
-  const [failure, setFailure] = useState<{ message: string; checkSetup: boolean; attempt: number }>();
+  const [failure, setFailure] = useState<{ message: string; checkSetup: boolean; notFound: boolean; attempt: number }>();
   const error = failure?.message;
   const [unsupported, setUnsupported] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -541,8 +551,8 @@ export function LegacyExtensionUI({
         else if (onMissing && e instanceof ApiError && e.status === 404 && depth === 1) onMissing();
         else if (onFailed && !drawnRef.current) onFailed(e);
         else {
-          setFailure({ message: errorText(e), attempt: mine, checkSetup: setupOwner !== undefined && !drawnRef.current
-            && depth === 1 && !httpOnlyUI(extension) && e instanceof ApiError && e.status === 404 });
+          const notFound = !drawnRef.current && depth === 1 && e instanceof ApiError && e.status === 404;
+          setFailure({ message: errorText(e), attempt: mine, notFound, checkSetup: notFound && setupOwner !== undefined && !httpOnlyUI(extension) });
           setDrawnAt(Date.now()); // a failed refresh waits a whole interval too
         }
       })
@@ -919,6 +929,26 @@ export function LegacyExtensionUI({
   const titled = view?.title || top.title || (depth === 1 ? title : undefined);
   const heading = first?.type === "header" && first.title === titled ? undefined : titled;
   const light = embedded || compact;
+  const drawSections = (currentView: UIView) => {
+    const sectionProps: ExtensionSectionsProps = {
+      view: currentView,
+      embedded,
+      compact,
+      values,
+      setValue: (k, v) => setValues((x) => ({ ...x, [k]: v })),
+      busy,
+      onPress: press,
+      onChoose: choose,
+      onMore: more,
+      onAct: act,
+      controls,
+      slow,
+      onControl: changeControl,
+      onImageFailed: imageFailed,
+    };
+    const Sections = renderSections;
+    return Sections ? <Sections {...sectionProps} /> : <ViewSections {...sectionProps} />;
+  };
   return (
     <div className={cx("flex flex-col", compact ? "gap-1" : embedded ? "gap-3" : "gap-6")}>
       {back}
@@ -974,37 +1004,24 @@ export function LegacyExtensionUI({
       )}
       {error && !compact && (
         <ExtensionSetupNotice key={JSON.stringify([failure.attempt, setupOwner])} check={failure.checkSetup} extension={extension} manager={setupOwner || undefined}>
-          <div className={cx("flex flex-col items-center gap-2 px-6 text-center", embedded ? "rounded-control bg-inset py-4 shadow-hairline" : "rounded-card bg-surface py-8 shadow-card")}>
-            <span className="flex size-9 items-center justify-center rounded-[10px] bg-red-tint text-red">
-              <Icon name="extension" size={16} />
-            </span>
-            <p className="text-meta font-medium text-ink">{view ? t("settings-extensionview.update_failed") : t("settings-extensionview.draw_failed")}</p>
-            <p className="max-w-[420px] text-label leading-relaxed break-words text-ink-3 select-text">{error}</p>
-            <Button tone="secondary" icon="retry" busy={loading} onClick={() => load()}>
-              {t("settings-extensionview.retry")}
-            </Button>
-          </div>
+          {failure.notFound && missingView ? missingView : (
+            <div className={cx("flex flex-col items-center gap-2 px-6 text-center", embedded ? "rounded-control bg-inset py-4 shadow-hairline" : "rounded-card bg-surface py-8 shadow-card")}>
+              <span className="flex size-9 items-center justify-center rounded-[10px] bg-red-tint text-red">
+                <Icon name="extension" size={16} />
+              </span>
+              <p className="text-meta font-medium text-ink">{view ? t("settings-extensionview.update_failed") : t("settings-extensionview.draw_failed")}</p>
+              <p className="max-w-[420px] text-label leading-relaxed break-words text-ink-3 select-text">{error}</p>
+              <Button tone="secondary" icon="retry" busy={loading} onClick={() => load()}>
+                {t("settings-extensionview.retry")}
+              </Button>
+            </div>
+          )}
         </ExtensionSetupNotice>
       )}
       {view && (
         <ReviewProvider view={isReview ? view : null} page={pageKey} fetch={fetchQuiet}>
           {isReview && <ReviewToolbar view={view} onHelp={() => setKeysOpen(true)} />}
-          <ViewSections
-            view={view}
-            embedded={embedded}
-            compact={compact}
-            values={values}
-            setValue={(k, v) => setValues((x) => ({ ...x, [k]: v }))}
-            busy={busy}
-            onPress={press}
-            onChoose={choose}
-            onMore={more}
-            onAct={act}
-            controls={controls}
-            slow={slow}
-            onControl={changeControl}
-            onImageFailed={imageFailed}
-          />
+          {drawSections(view)}
           {isReview && (
             <>
               <ReviewBar view={view} act={act} busy={busy} />

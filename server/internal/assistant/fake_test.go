@@ -72,14 +72,17 @@ type fakeHub struct {
 	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
 	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
-	catalogNodes   bool
-	catalog        map[string][]proto.ManagedLauncher
-	ownServices    map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
-	presets        []assistantwire.LauncherPreset
-	voice          []assistantwire.VoicePlugin
-	modelExts      []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
-	needTriage     []string
-	ownModels      bool                         // the test sets hello.Models itself: no fake model
+	catalogNodes       bool
+	catalog            map[string][]proto.ManagedLauncher
+	ownServices        map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
+	presets            []assistantwire.LauncherPreset
+	voice              []assistantwire.VoicePlugin
+	modelExts          []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
+	needTriage         []string
+	ownModels          bool // the test sets hello.Models itself: no fake model
+	dispatchSeparation string
+
+	dispatchMatch  string                       // optional response from the dispatch overlap judge
 	infoTagModel   bool                         // the service tags with information categories (Service.noInfoTag off)
 	devices        []Device                     // devices.list answers these when set (else one per machine with sessions)
 	devicesFull    bool                         // devices.list says its list is complete (a machine not in it was removed)
@@ -167,9 +170,10 @@ type fakeHub struct {
 	triage      string
 	triageAsked []modelCall
 	// infoTag answers the information tagging (info_tag.go): {"categories":[]} when empty; infoTagFails fails it.
-	infoTag      string
-	infoTagFails bool
-	infoTagAsked []modelCall
+	infoTag                   string
+	infoTagFails              bool
+	outboundPrivacyModelDelay time.Duration
+	infoTagAsked              []modelCall
 	// captureSort answers sorting a quick capture (capture_sort.go): it fails when empty.
 	captureSort      string
 	captureSortAsked []modelCall
@@ -1800,6 +1804,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 	}
 	jsonOnly := strings.TrimSpace(prompts.RenderJSONOnly(""))
 	tabName := prompts.RenderTabName()
+	dispatchReuse := strings.TrimSpace(prompts.RenderDispatchReuse())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.modelRequests++
@@ -1831,6 +1836,9 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.HasPrefix(in.System, "You tag a piece of text"): // information tagging (info_tag.go)
 			f.infoTagAsked = append(f.infoTagAsked, modelCall{in.System, user})
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
+			if strings.Contains(in.System, "proposed for delivery outside Persona") {
+				delay = f.outboundPrivacyModelDelay
+			}
 		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (capture_sort.go)
 			f.captureSortAsked = append(f.captureSortAsked, modelCall{in.System, user})
 			reply, fail = f.captureSort, f.captureSort == ""
@@ -1852,6 +1860,10 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
+		case strings.HasPrefix(in.System, strings.TrimSpace(prompts.RenderDispatchSeparation())):
+			reply = cmp.Or(f.dispatchSeparation, `{"separate":false}`)
+		case strings.HasPrefix(in.System, dispatchReuse):
+			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)

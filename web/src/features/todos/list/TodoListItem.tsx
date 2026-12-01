@@ -1,4 +1,4 @@
-import { memo, useContext, useLayoutEffect, type ReactNode } from "react";
+import { memo, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 import { formatDate, t } from "../../../i18n";
 import { useStore } from "../../../lib/store";
 import { cancellationReason, seenCanFile } from "../../../lib/todo-details";
@@ -71,6 +71,10 @@ function slimMergeTrainBadgeText(badge: MergeTrainTodoBadge): string {
   return mergeTrainBadgeText(badge);
 }
 
+function normalizeBadgeLabel(label?: string): string {
+  return label?.trim().toLowerCase() ?? "";
+}
+
 export const TodoListItem = memo(function TodoListItem({
   todo,
   view,
@@ -79,6 +83,8 @@ export const TodoListItem = memo(function TodoListItem({
   onToggleReorganize,
   slim,
   hideDirectionBadge,
+  hideProjectBadge,
+  contextGroupLabel,
   todosById,
   onSelect,
   onToggleDone,
@@ -100,6 +106,10 @@ export const TodoListItem = memo(function TodoListItem({
   slim?: boolean;
   /** Under todos_v2 (#17938), omit redundant inline direction tag when rows sit inside a direction group. */
   hideDirectionBadge?: boolean;
+  /** Under todos_v2 (#18706), omit redundant inline project tag when rows sit inside a named project group. */
+  hideProjectBadge?: boolean;
+  /** Under todos_v2 (#18706), outer group/filter header label used to suppress matching project/direction badges. */
+  contextGroupLabel?: string;
   /** Optional lookup map passed for waiting slim rows so raw `todo_...` wait targets resolve cleanly. */
   todosById?: ReadonlyMap<string, Todo>;
   onSelect: (id: string) => void;
@@ -121,12 +131,13 @@ export const TodoListItem = memo(function TodoListItem({
   const effectiveSection = section ?? view.section;
   const parkedRow = effectiveSection === "parked";
   // the PR it waits on: its current one, or an earlier one still open (#7935)
-  const legacyMerges = todo.wait == null && parkedRow ? openMergePRs(todo, Date.now()) : [];
-  const openPR = todo.wait?.kind === "pr_merge" || legacyMerges.length > 0;
+  const wait = (slim ? todo.primary_wait : undefined) ?? todo.wait;
+  const legacyMerges = wait == null && parkedRow ? openMergePRs(todo, Date.now()) : [];
+  const openPR = wait?.kind === "pr_merge" || legacyMerges.length > 0;
   // its state word and tone; a waiting one's say what it waits on, attention only on the owner (#11090)
   const repoGateLook = slim ? repoGatePRLook : undefined;
   const look = todoLook(todo, status, view.wait, undefined, undefined, repoGateLook);
-  const hasRestStatus = todo.wait != null || Boolean(todoRestLook(todo, status, undefined, repoGateLook));
+  const hasRestStatus = wait != null || Boolean(todoRestLook(todo, status, undefined, repoGateLook));
   // its steps as the hub counts them (#11858, lib/todo-steps.ts): in place of Not started, or after its Agent count
   const steps = goalSummary ? undefined : stepsWords(todo, status);
   const held = heldDelivery(todo);
@@ -150,6 +161,18 @@ export const TodoListItem = memo(function TodoListItem({
     const highPriority = todo.priority === "high" && !todo.done_at;
     const remind = Boolean(todo.remind_at && !todo.reminded_at && !todo.done_at);
     const childSummary = todo.child_summary && todo.child_summary.total > 0 ? todo.child_summary : undefined;
+    const normalizedContextLabel = normalizeBadgeLabel(contextGroupLabel);
+    const normalizedDirectionLabel = normalizeBadgeLabel(view.directionLabel);
+    const normalizedProjectLabel = normalizeBadgeLabel(view.projectLabel);
+    const showDirectionBadge =
+      !hideDirectionBadge &&
+      Boolean(normalizedDirectionLabel) &&
+      normalizedDirectionLabel !== normalizedContextLabel;
+    const showProjectBadge =
+      !hideProjectBadge &&
+      Boolean(normalizedProjectLabel) &&
+      normalizedProjectLabel !== normalizedContextLabel &&
+      !(showDirectionBadge && normalizedProjectLabel === normalizedDirectionLabel);
     const personalSlim = isPersonalSlimRow(todo, {
       hasGoalSummary: Boolean(goalSummary) || Boolean(childSummary) || Boolean(mergeTrainBadge),
       hasParentGoal: Boolean(parentGoalTitle),
@@ -225,7 +248,7 @@ export const TodoListItem = memo(function TodoListItem({
             >
               {todo.title}
             </span>
-            {!hideDirectionBadge && view.directionLabel && (
+            {showDirectionBadge && view.directionLabel && (
               <span
                 data-testid="todo-direction-tag"
                 className="max-w-28 shrink-0 truncate rounded-chip bg-field px-1.5 py-0.5 text-submeta text-ink-2"
@@ -233,7 +256,7 @@ export const TodoListItem = memo(function TodoListItem({
                 {view.directionLabel}
               </span>
             )}
-            {view.projectLabel && (
+            {showProjectBadge && view.projectLabel && (
               <span
                 data-testid="todo-project-tag"
                 title={view.projectLabel}
@@ -307,7 +330,7 @@ export const TodoListItem = memo(function TodoListItem({
       due,
       overdue,
       hideOverdueDue: showLine1Overdue,
-      line1PrText: hasLine1PR ? pr?.text : undefined,
+      line1PrURL: hasLine1PR ? pr?.url : undefined,
       todosById,
     });
     const rowRepoGate = shouldShowRowRepoGate(todo.repo_gate, {
@@ -340,8 +363,8 @@ export const TodoListItem = memo(function TodoListItem({
         mergeTrain: Boolean(mergeTrainBadge),
         parentGoal: Boolean(parentGoalTitle),
         childWorking: Boolean(childSummary && childSummary.working > 0),
-        direction: !hideDirectionBadge && Boolean(view.directionLabel),
-        project: Boolean(view.projectLabel),
+        direction: showDirectionBadge,
+        project: showProjectBadge,
         repoCount: Boolean(!rowRepoGate && repoCount > 0),
       },
       { hasCue: Boolean(cue), hasAction: showSeenAction || showRestoreAction },
@@ -394,13 +417,13 @@ export const TodoListItem = memo(function TodoListItem({
             </span>
           ) : null;
         case "direction":
-          return !hideDirectionBadge && view.directionLabel ? (
+          return showDirectionBadge && view.directionLabel ? (
             <span key="direction" data-testid="todo-direction-tag" className={cx("max-w-28 shrink-0 truncate text-ink-2", cue && "max-w-[42%]")}>
               {view.directionLabel}
             </span>
           ) : null;
         case "project":
-          return view.projectLabel ? (
+          return showProjectBadge && view.projectLabel ? (
             <span key="project" data-testid="todo-project-tag" className={cx("max-w-24 shrink-0 truncate rounded-chip bg-field px-1.5 text-ink-3", cue && "max-w-[42%]")}>
               {view.projectLabel}
             </span>
@@ -856,14 +879,22 @@ export const TodoListItem = memo(function TodoListItem({
  * capsule at the end of the status line, under the time (#6578), so the row is as tall as any other: its 20 px hang
  * over the 18 px line (the negative margin keeps them out of the line's height), and `touch-hit` gives a finger 44 px.
  * Its press stays its own and never opens the row. Supervised work and unaccepted deliveries get no such receipt. */
-function SeenButton({ onClick }: { onClick: () => void }) {
+function SeenButton({ onClick }: { onClick: () => void | Promise<void> }) {
+  const [pending, setPending] = useState(false);
   return (
     <button
       type="button"
       data-testid="todo-seen"
-      onClick={(e) => {
+      disabled={pending}
+      aria-busy={pending}
+      onClick={async (e) => {
         e.stopPropagation();
-        onClick();
+        setPending(true);
+        try {
+          await onClick();
+        } finally {
+          setPending(false);
+        }
       }}
       className="touch-hit -my-1 inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-surface px-2 text-[11.5px] font-medium whitespace-nowrap text-ink-2 shadow-btn transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
     >

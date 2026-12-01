@@ -471,6 +471,12 @@ internal fun ChatLineContent(
             "user" -> line.row.item?.item?.let { item ->
                 val injected = line.row.item?.injected
                 val source = persona.core.domain.sourceOf(item)
+                val sendFlight = LocalChatSendFlight.current
+                val flightBounds = if (sendFlight?.isTargetHidden(item.clientMsgId) == true) {
+                    Modifier.sendFlightTargetBounds(sendFlight, item.clientMsgId)
+                } else {
+                    Modifier
+                }
                 when {
                     injected?.kind == "extension_event" -> ExtensionEventStrip(line.row.id, injected, showDetail = !hideTaskPrompts)
                     source != null -> SourceMessage(item, source, showSourceLabel, textUpdates[item.id],
@@ -479,10 +485,12 @@ internal fun ChatLineContent(
                     // A BotMux message: as written in Lark while the chat decodes (BotmuxMessages.kt)
                     item.botmux != null -> BotmuxUserMessage(item, userImages.isNotEmpty()) { shown ->
                         MergedUserBubble(listOf(shown), if (shown === item) textUpdates else emptyMap(), onLastLine.takeIf { line.row.id == lastUserId },
-                            images = userPictures(userImages, session, loader), isLatest = line.row.id == lastUserId, openingSource = openingSource)
+                            images = userPictures(userImages, session, loader), isLatest = line.row.id == lastUserId,
+                            openingSource = openingSource, bubbleModifier = flightBounds)
                     }
                     else -> MergedUserBubble(listOf(item), textUpdates, onLastLine.takeIf { line.row.id == lastUserId },
-                        images = userPictures(userImages, session, loader), isLatest = line.row.id == lastUserId, openingSource = openingSource)
+                        images = userPictures(userImages, session, loader), isLatest = line.row.id == lastUserId,
+                        openingSource = openingSource, bubbleModifier = flightBounds)
                 }
             }
             "reply" -> line.row.item?.item?.takeUnless { botmuxSentinelHidden(it, agentSession) }?.let { item ->
@@ -528,8 +536,23 @@ internal fun ChatLineContent(
                     info = persona.core.domain.lines.ApiErrorInfo.parse(text) ?: line.info))
             }
         }
-        is ChatLine.UserImages -> if (!imagesInUserBubble) UserBubbleFrame(footer = openingSource) {
-            line.images.forEach { ChatPicture(session, it.item, loader, alignEnd = true) }
+        is ChatLine.UserImages -> if (!imagesInUserBubble) {
+            val first = line.images.firstOrNull()?.item
+            val imageTarget = first?.let {
+                MessageTarget(
+                    id = it.id,
+                    text = "",
+                    user = true,
+                    editText = "",
+                    time = it.ts,
+                    starItem = it,
+                    hasImages = true,
+                    imageOnly = true,
+                )
+            }
+            UserBubbleFrame(Modifier.messageMenu(imageTarget), footer = openingSource) {
+                line.images.forEach { ChatPicture(session, it.item, loader, alignEnd = true) }
+            }
         }
         is ChatLine.Work -> Column(Modifier.fillMaxWidth()) {
             // No live preview: ordinary tools, thoughts and intermediate text stay inside the expandable summary. On Glass
@@ -786,9 +809,9 @@ private fun userPictures(images: List<Item>, session: SessionKey, loader: ImageL
  */
 @Composable
 internal fun UserBubble(text: String, id: String = "pending", pending: persona.core.contracts.api.DeliveryState? = null,
-    faded: Boolean = false, leading: (@Composable () -> Unit)? = null) {
+    faded: Boolean = false, leading: (@Composable () -> Unit)? = null, bubbleModifier: Modifier = Modifier) {
     MergedUserBubble(listOf(Item(id, role = "user", kind = "text", text = text)), menu = pending != null, pending = pending,
-        faded = faded, leading = leading)
+        faded = faded, leading = leading, bubbleModifier = bubbleModifier)
 }
 
 @Composable

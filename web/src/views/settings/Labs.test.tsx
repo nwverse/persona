@@ -236,11 +236,53 @@ describe("Settings › Labs", () => {
     }
   });
 
-  it("renders Unified Integrations & Extensions as read-only when an older hub omits integrations_v2", async () => {
+  it("shows the work guide on by default and resets an opt-out", async () => {
+    let enabled = true;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { work_guide: boolean };
+        writes.push(body);
+        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
+        enabled = body.work_guide;
+      }
+      return Response.json({ manager: "example", work_guide: enabled });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const row = host.querySelector<HTMLElement>('[data-configuration-field="work_guide"]')!;
+      expect(row.textContent).toContain(t("settings-labs.work_title"));
+      expect(row.textContent).toContain(t("settings-labs.work_hint"));
+      expect([...row.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
+        t("settings-labs.work_scope"),
+        t("settings-labs.work_activation"),
+        t("settings-labs.work_rollback"),
+      ]);
+      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(row.textContent).toContain(t("settings-labs.work_saved"));
+      const reset = [...row.querySelectorAll("button")].find((b) => b.textContent === t("settings-configuration.reset"))!;
+      await click(reset);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(writes).toEqual([
+        { work_guide: false, expected_work_guide: true },
+        { work_guide: true, expected_work_guide: false },
+      ]);
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("keeps the work guide and unified integrations read-only when an older manager omits their flags", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/assistant")) {
-        return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: false }), {
+        return new Response(JSON.stringify({ manager: "example", todos_v2: false }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -250,13 +292,96 @@ describe("Settings › Labs", () => {
     chooseManager("example");
     try {
       await render();
-      const integrationsForm = host.querySelector<HTMLElement>('[data-configuration="assistant-integrations-v2"]');
-      expect(integrationsForm).not.toBeNull();
-      const row = integrationsForm!.querySelector<HTMLElement>('[data-configuration-field="integrations_v2"]')!;
-      expect(row.textContent).toContain(t("settings-labs.integrations_v2_unsupported"));
+      for (const [field, hint] of [
+        ["work_guide", t("settings-labs.work_unsupported")],
+        ["integrations_v2", t("settings-labs.integrations_v2_unsupported")],
+        ["timeline_highlights", t("settings-labs.timeline_highlights_unsupported")],
+        ["agents_highlights", t("settings-labs.agents_highlights_unsupported")],
+      ]) {
+        const row = host.querySelector<HTMLElement>(`[data-configuration-field="${field}"]`)!;
+        expect(row.textContent).toContain(hint);
+        const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
+        expect(toggle.disabled).toBe(true);
+        expect(toggle.getAttribute("aria-checked")).toBe("false");
+      }
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("mounts the assistant-scoped Chat timeline highlights toggle and persists optimistic updates", async () => {
+    let enabled = false;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { timeline_highlights?: boolean };
+        writes.push(body);
+        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
+        enabled = body.timeline_highlights === true;
+      }
+      return Response.json({ manager: "example", work_guide: true, todos_v2: false, integrations_v2: true, timeline_highlights: enabled });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const form = host.querySelector<HTMLElement>('[data-configuration="assistant-timeline-highlights"]')!;
+      expect(form).not.toBeNull();
+      const row = form.querySelector<HTMLElement>('[data-configuration-field="timeline_highlights"]')!;
+      expect(row.textContent).toContain(t("settings-labs.timeline_highlights_title"));
+      expect(row.textContent).toContain(t("settings-labs.timeline_highlights_hint"));
+      expect([...row.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
+        t("settings-labs.timeline_highlights_scope"),
+        t("settings-labs.timeline_highlights_activation"),
+        t("settings-labs.timeline_highlights_rollback"),
+      ]);
       const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.disabled).toBe(true);
       expect(toggle.getAttribute("aria-checked")).toBe("false");
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(row.textContent).toContain(t("settings-labs.timeline_highlights_saved"));
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(writes).toEqual([
+        { timeline_highlights: true, expected_timeline_highlights: false },
+        { timeline_highlights: false, expected_timeline_highlights: true },
+      ]);
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("shows the Agents Highlights tab off by default and toggles it with expected_agents_highlights", async () => {
+    let enabled = false;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { agents_highlights: boolean };
+        writes.push(body);
+        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
+        enabled = body.agents_highlights;
+      }
+      return Response.json({ manager: "example", agents_highlights: enabled });
+    });
+    chooseManager("example");
+    try {
+      await render();
+      const row = host.querySelector<HTMLElement>('[data-configuration-field="agents_highlights"]')!;
+      expect(row.textContent).toContain(t("settings-labs.agents_highlights_title"));
+      expect(row.textContent).toContain(t("settings-labs.agents_highlights_hint"));
+      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(writes).toEqual([
+        { agents_highlights: true, expected_agents_highlights: false },
+        { agents_highlights: false, expected_agents_highlights: true },
+      ]);
     } finally {
       act(() => chooseManager(null));
     }
