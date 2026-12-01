@@ -543,15 +543,19 @@ extension APIClient {
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
 
-    /// Reads one logical conversation's review board; 404/503 map to explicit `.unavailable`, never zero counts.
+    /// Reads one logical conversation's review board; old-hub 404 and 503 map to unavailable, never zero counts.
     func conversationTopics(conversation: String) async throws -> ConversationTopicsRead {
         do {
             return try await getDecodedOffMain(
                 "/api/v1/assistant/conversations/\(Self.topicSegment(conversation))/topics",
                 as: ConversationTopicsRead.self
             )
-        } catch let error as APIError where error.status == 404 || error.status == 503 {
-            return ConversationTopicsRead(capability: .unavailable, board: nil, labels: ConversationTopicLabels())
+        } catch let error as APIError {
+            let code = error.code?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if error.status == 503 || (error.status == 404 && code?.isEmpty != false) {
+                return ConversationTopicsRead(capability: .unavailable, board: nil, labels: ConversationTopicLabels())
+            }
+            throw error
         }
     }
 

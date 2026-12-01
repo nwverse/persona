@@ -8,6 +8,7 @@ final class ConversationTopicsCell {
     enum State: Equatable {
         case idle
         case loading
+        case hidden
         case empty(ConversationTopicBoard, ConversationTopicLabels)
         case ready(ConversationTopicBoard, ConversationTopicLabels, refreshing: Bool, mutating: Bool, actionError: String?)
         case unavailable(String?)
@@ -19,7 +20,13 @@ final class ConversationTopicsCell {
     private(set) var grouped = GroupedConversationTopics()
 
     /// Applies an authoritative server read; updates derived badge and groups once per state change (P4).
-    func apply(read: ConversationTopicsRead) {
+    func apply(read: ConversationTopicsRead, preservingActionError: Bool = false) {
+        let actionError: String?
+        if preservingActionError, case .ready(_, _, _, _, let currentActionError) = state {
+            actionError = currentActionError
+        } else {
+            actionError = nil
+        }
         if read.capability != .available || read.board == nil {
             let label = read.labels.unavailable.trimmingCharacters(in: .whitespacesAndNewlines)
             setState(.unavailable(label.isEmpty ? nil : label))
@@ -30,7 +37,7 @@ final class ConversationTopicsCell {
             return
         }
         if board.hasSubstantivePresence {
-            setState(.ready(board, read.labels, refreshing: false, mutating: false, actionError: nil))
+            setState(.ready(board, read.labels, refreshing: false, mutating: false, actionError: actionError))
         } else {
             setState(.empty(board, read.labels))
         }
@@ -110,11 +117,17 @@ final class ConversationTopicsStore {
         do {
             let read = try await api.conversationTopics(conversation: key.sessionID)
             guard !Task.isCancelled else { return }
-            cell.apply(read: read)
+            cell.apply(read: read, preservingActionError: silent)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled else { return }
+            if let apiError = error as? APIError,
+               apiError.status == 404,
+               apiError.code == "conversation_topics_not_found" {
+                cell.setState(.hidden)
+                return
+            }
             let message = error.shown ?? error.localizedDescription
             if case .ready(let board, let labels, _, _, _) = cell.state, silent {
                 cell.setState(.ready(board, labels, refreshing: false, mutating: false, actionError: message))
@@ -299,6 +312,10 @@ final class ConversationTopicsStore {
         api: APIClient?
     ) {
         let apiError = error as? APIError
+        if apiError?.status == 404, apiError?.code == "conversation_topics_not_found" {
+            cell.setState(.hidden)
+            return
+        }
         let isConflict = apiError?.status == 409 || apiError?.code == "conversation_topics_conflict"
         let message: String
         if isConflict, let serverMessage = apiError?.message, !serverMessage.isEmpty {

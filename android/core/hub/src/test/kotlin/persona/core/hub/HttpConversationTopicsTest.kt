@@ -96,18 +96,34 @@ class HttpConversationTopicsTest {
         }
     }
 
-    @Test fun unavailableStatusMapsToExplicitUnavailableAndConflictPreservesCode() = runBlocking {
+    @Test fun httpErrorsDistinguishUnavailableMissingAndConflict() = runBlocking {
         MockWebServer().use { server ->
             val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
             val key = SessionKey("hub", "conv-1")
 
-            for (code in listOf(404, 503)) {
-                server.enqueue(MockResponse().setResponseCode(code).setBody("""{"code":"conversation_topics_unavailable","error":"Unavailable"}"""))
-                val read = api.conversationTopics(key)
-                server.takeRequest()
-                assertEquals(ConversationTopicsCapability.Unavailable, read.capability)
-                assertNull(read.board)
-            }
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"Route not found"}"""))
+            val oldHub = api.conversationTopics(key)
+            server.takeRequest()
+            assertEquals(ConversationTopicsCapability.Unavailable, oldHub.capability)
+            assertNull(oldHub.board)
+
+            server.enqueue(
+                MockResponse().setResponseCode(503)
+                    .setBody("""{"code":"conversation_topics_unavailable","error":"Unavailable"}"""),
+            )
+            val unavailable = api.conversationTopics(key)
+            server.takeRequest()
+            assertEquals(ConversationTopicsCapability.Unavailable, unavailable.capability)
+            assertNull(unavailable.board)
+
+            server.enqueue(
+                MockResponse().setResponseCode(404)
+                    .setBody("""{"code":"conversation_topics_not_found","error":"Conversation missing"}"""),
+            )
+            val missing = runCatching { api.conversationTopics(key) }.exceptionOrNull() as AssistantRefused
+            server.takeRequest()
+            assertEquals("conversation_topics_not_found", missing.code)
+            assertEquals("Conversation missing", missing.message)
 
             server.enqueue(
                 MockResponse().setResponseCode(409)

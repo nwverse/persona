@@ -51,6 +51,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionInfo
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagement
+import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.ChatAction
 import persona.core.contracts.api.ChatActionResult
 import persona.core.contracts.api.ChatActions
@@ -98,6 +99,35 @@ class ConversationTopicsOverviewTest {
         unavailable = "Conversation review is unavailable",
         pendingDelivery = "Waiting for delivery",
     )
+
+    private fun topicsApi(
+        read: () -> ConversationTopicsRead,
+        onPatch: (ConversationTopicPatchInput) -> ConversationTopicsRead = { read() },
+    ): AssistantManagement = object : AssistantManagement {
+        override suspend fun warm() = Unit
+        override suspend fun endConversation(session: SessionKey) = Unit
+        override suspend fun tasks(): List<ScheduledTask> = emptyList()
+        override suspend fun saveTask(task: ScheduledTask) = task
+        override suspend fun deleteTask(id: String) = Unit
+        override suspend fun runTask(id: String) = SessionKey("hub", "conv-1")
+        override suspend fun freshTask(id: String) = ScheduledTask()
+        override suspend fun runs() = emptyList<persona.core.contracts.api.Run>()
+        override suspend fun notes() = persona.core.contracts.api.AssistantNotes("")
+        override suspend fun setNotes(text: String) = Unit
+        override suspend fun memory() = emptyList<persona.core.contracts.api.MemoryFile>()
+        override suspend fun saveMemory(name: String, content: String) = Unit
+        override suspend fun deleteMemory(name: String) = Unit
+        override suspend fun conversationTopics(session: SessionKey) = read()
+        override suspend fun addConversationTopic(
+            session: SessionKey,
+            input: ConversationTopicAddInput,
+        ) = read()
+        override suspend fun patchConversationTopic(
+            session: SessionKey,
+            itemId: String,
+            input: ConversationTopicPatchInput,
+        ) = onPatch(input)
+    }
 
     @Test fun emptyBoardHasZeroPresenceAndNoOuterBadge() {
         val res = ApplicationProvider.getApplicationContext<Context>().resources
@@ -328,34 +358,10 @@ class ConversationTopicsOverviewTest {
             labels = labels(),
         )
         val patches = mutableListOf<ConversationTopicPatchInput>()
-        val fakeApi = object : AssistantManagement {
-            override suspend fun warm() = Unit
-            override suspend fun endConversation(session: SessionKey) = Unit
-            override suspend fun tasks(): List<ScheduledTask> = emptyList()
-            override suspend fun saveTask(task: ScheduledTask) = task
-            override suspend fun deleteTask(id: String) = Unit
-            override suspend fun runTask(id: String) = SessionKey("hub", "conv-1")
-            override suspend fun freshTask(id: String) = ScheduledTask()
-            override suspend fun runs() = emptyList<persona.core.contracts.api.Run>()
-            override suspend fun notes() = persona.core.contracts.api.AssistantNotes("")
-            override suspend fun setNotes(text: String) = Unit
-            override suspend fun memory() = emptyList<persona.core.contracts.api.MemoryFile>()
-            override suspend fun saveMemory(name: String, content: String) = Unit
-            override suspend fun deleteMemory(name: String) = Unit
-            override suspend fun conversationTopics(session: SessionKey) = read
-            override suspend fun addConversationTopic(
-                session: SessionKey,
-                input: ConversationTopicAddInput,
-            ) = read
-            override suspend fun patchConversationTopic(
-                session: SessionKey,
-                itemId: String,
-                input: ConversationTopicPatchInput,
-            ): ConversationTopicsRead {
-                patches += input
-                return read
-            }
-        }
+        val fakeApi = topicsApi(read = { read }, onPatch = { input ->
+            patches += input
+            read
+        })
         val controller = ConversationTopicsController(
             session = SessionKey("hub", "conv-1"),
             api = fakeApi,
@@ -375,6 +381,76 @@ class ConversationTopicsOverviewTest {
         assertEquals(4L, input.expectedVersion)
         assertEquals(ConversationTopicStatus.NeedsAction, input.status)
         assertNull(input.resolution)
+        controller.stop()
+    }
+
+    @Test fun missingConversationHidesTopicsInsteadOfShowingUnavailable() {
+        val res = ApplicationProvider.getApplicationContext<Context>().resources
+        val fakeApi = topicsApi(read = {
+            throw AssistantRefused("conversation_topics_not_found", "Conversation missing")
+        })
+        val controller = ConversationTopicsController(
+            session = SessionKey("hub", "conv-1"),
+            api = fakeApi,
+            connection = null,
+            featureSupported = true,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+            res = res,
+        )
+
+        controller.reload()
+        rule.waitForIdle()
+
+        assertEquals(ConversationTopicsUiState.Hidden, controller.state.value)
+        assertFalse(controller.state.value.toBadge().shown)
+        assertEquals(0, conversationTopicsItemCount(controller.state.value))
+        controller.stop()
+    }
+
+    @Test fun conflictNoticeSurvivesTheSilentReloadUntilDismissed() {
+        val res = ApplicationProvider.getApplicationContext<Context>().resources
+        val topic = ConversationTopic(
+            id = "t-needs",
+            title = "Resolve the rollout",
+            status = ConversationTopicStatus.NeedsAction,
+        )
+        fun read(version: Long) = ConversationTopicsRead(
+            capability = ConversationTopicsCapability.Available,
+            board = ConversationTopicBoard(
+                logicalConversationId = "conv-1",
+                version = version,
+                freshness = ConversationTopicFreshness.Fresh,
+                counts = ConversationTopicCounts(needsAction = 1, total = 1),
+                topics = listOf(topic),
+            ),
+            labels = labels(),
+        )
+        var currentRead = read(4)
+        val fakeApi = topicsApi(
+            read = { currentRead },
+            onPatch = { throw AssistantRefused("conversation_topics_conflict", "Board changed") },
+        )
+        val controller = ConversationTopicsController(
+            session = SessionKey("hub", "conv-1"),
+            api = fakeApi,
+            connection = null,
+            featureSupported = true,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+            res = res,
+        )
+        controller.reload()
+        rule.waitForIdle()
+        currentRead = read(5)
+
+        controller.resolveTopic(topic, "Done")
+        rule.waitUntil(5_000) {
+            (controller.state.value as? ConversationTopicsUiState.Ready)?.board?.version == 5L
+        }
+
+        val landed = controller.state.value as ConversationTopicsUiState.Ready
+        assertEquals("Board changed", landed.actionError)
+        controller.dismissError()
+        assertNull((controller.state.value as ConversationTopicsUiState.Ready).actionError)
         controller.stop()
     }
 

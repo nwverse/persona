@@ -49,7 +49,7 @@ struct ConversationTopicsTests {
         #expect(obj["resolution"] == nil)
     }
 
-    @Test func absentFeatureOr404MapsToUnavailableWithZeroBadge() async {
+    @Test func absentFeatureOrLegacyErrorsMapToUnavailableWithZeroBadge() async {
         let store = ConversationTopicsStore()
         let hub = FakeHub()
 
@@ -64,14 +64,34 @@ struct ConversationTopicsTests {
         #expect(!cell.badge.shown)
         #expect(hub.sent("GET", basePath).isEmpty)
 
-        // 404 rolling upgrade -> explicit unavailable, never 0 needs action.
-        hub.on("GET", basePath) { _ in throw APIError(status: 404, message: "not found") }
-        await store.load(key: key, features: features, api: hub.client)
-        if case .unavailable = cell.state {
-            // Expected
-        } else {
-            Issue.record("Expected .unavailable on 404, got \(cell.state)")
+        // Old-hub route-less 404 and 503 rolling upgrade stay explicitly unavailable.
+        for status in [404, 503] {
+            hub.on("GET", basePath) { _ in throw APIError(status: status, message: "unavailable") }
+            await store.load(key: key, features: features, api: hub.client)
+            if case .unavailable = cell.state {
+                // Expected
+            } else {
+                Issue.record("Expected .unavailable on \(status), got \(cell.state)")
+            }
+            #expect(!cell.badge.shown)
         }
+    }
+
+    @Test func missingConversationHidesTopicsWithoutUnavailableNotice() async {
+        let store = ConversationTopicsStore()
+        let hub = FakeHub()
+        hub.on("GET", basePath) { _ in
+            throw APIError(
+                status: 404,
+                message: "Conversation missing",
+                fields: ["code": "conversation_topics_not_found"]
+            )
+        }
+
+        await store.load(key: key, features: features, api: hub.client)
+
+        let cell = store.cell(for: key)
+        #expect(cell.state == .hidden)
         #expect(!cell.badge.shown)
     }
 
@@ -148,15 +168,31 @@ struct ConversationTopicsTests {
         await store.addTopic(key: key, title: "Follow up on docs", resolved: false, resolution: "", features: features, api: hub.client)
         #expect(hub.sent("POST", basePath + "/items").count == 1)
 
-        // 409 conflict surfaces message and reloads latest board.
+        // Conflict notice survives the successful silent reload until the owner dismisses it.
+        let latestReadyJSON = sampleReadyJSON.replacingOccurrences(of: "\"version\":4", with: "\"version\":5")
+        hub.on("GET", basePath, json: latestReadyJSON)
         hub.on("PATCH", basePath + "/items/t-needs") { _ in
             throw APIError(status: 409, message: "Board changed", fields: ["code": "conversation_topics_conflict"])
         }
         let beforeReads = hub.sent("GET", basePath).count
         let needsTopic = cell.grouped.needsAction[0]
         await store.resolveTopic(key: key, topic: needsTopic, resolution: "Done", features: features, api: hub.client)
-        await Task.yield()
+        for _ in 0..<100 {
+            if case .ready(let board, _, _, _, _) = cell.state, board.version == 5 { break }
+            await Task.yield()
+        }
         #expect(hub.sent("PATCH", basePath + "/items/t-needs").count == 1)
-        #expect(hub.sent("GET", basePath).count >= beforeReads)
+        #expect(hub.sent("GET", basePath).count > beforeReads)
+        guard case .ready(let board, _, _, _, let actionError) = cell.state, board.version == 5 else {
+            Issue.record("Expected the version 5 board after conflict reload, got \(cell.state)")
+            return
+        }
+        #expect(actionError == "Board changed")
+        store.dismissError(key: key)
+        if case .ready(_, _, _, _, let dismissed) = cell.state {
+            #expect(dismissed == nil)
+        } else {
+            Issue.record("Expected ready state after dismissing the conflict, got \(cell.state)")
+        }
     }
 }

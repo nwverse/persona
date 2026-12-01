@@ -733,7 +733,7 @@ private fun ConversationTopicRow(
                         add(
                             JAction(stringResource(R.string.chat_topics_jump_source), PersonaIcons.conversation) {
                                 menuOpen = false
-                                onJumpToMessage?.invoke()
+                                onJumpToMessage.invoke()
                             },
                         )
                     }

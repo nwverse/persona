@@ -265,10 +265,20 @@ class ConversationTopicsController(
         loadJob = scope.launch {
             try {
                 val read = api.conversationTopics(session)
-                _state.value = conversationTopicsUiStateOf(read)
+                val next = conversationTopicsUiStateOf(read)
+                val actionError = if (silent) (_state.value as? ConversationTopicsUiState.Ready)?.actionError else null
+                _state.value = if (next is ConversationTopicsUiState.Ready && actionError != null) {
+                    next.copy(actionError = actionError)
+                } else {
+                    next
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
+                if ((e as? AssistantRefused)?.code == "conversation_topics_not_found") {
+                    _state.value = ConversationTopicsUiState.Hidden
+                    return@launch
+                }
                 val message = (e as? AssistantRefused)?.message?.takeIf(String::isNotBlank)
                     ?: operationFeedback(e).text.resolve(res)
                 if (!silent || _state.value !is ConversationTopicsUiState.Ready) {
@@ -403,9 +413,13 @@ class ConversationTopicsController(
 
     private fun reportActionError(e: Exception) {
         val refused = e as? AssistantRefused
+        if (refused?.code == "conversation_topics_not_found") {
+            _state.value = ConversationTopicsUiState.Hidden
+            return
+        }
         val isConflict = refused?.code == "conversation_topics_conflict"
         val message = when {
-            isConflict -> refused?.message?.takeIf(String::isNotBlank)
+            isConflict -> refused.message?.takeIf(String::isNotBlank)
                 ?: res.getString(R.string.chat_topics_conflict_reloaded)
             refused != null && !refused.message.isNullOrBlank() -> refused.message.orEmpty()
             else -> operationFeedback(e).text.resolve(res).ifBlank { res.getString(R.string.chat_topics_action_failed) }

@@ -445,10 +445,13 @@ class HttpAssistantManagement private constructor(
         return try {
             JsonCodec.decodeFromJsonElement(assistant("GET", "conversations", session.sessionId, "topics"))
         } catch (failure: HubFailure) {
-            if (failure.status == 404 || failure.status == 503) {
+            val code = failure.code
+            if (failure.status == 503 || (failure.status == 404 && code.isNullOrBlank())) {
                 persona.core.contracts.ConversationTopicsRead(
                     capability = persona.core.contracts.ConversationTopicsCapability.Unavailable,
                 )
+            } else if (!code.isNullOrBlank()) {
+                throw AssistantRefused(code, failure.message)
             } else {
                 throw failure
             }

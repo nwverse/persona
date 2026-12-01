@@ -120,7 +120,7 @@ struct ConversationTopicsSection: View {
     var body: some View {
         Group {
             switch cell.state {
-            case .idle, .loading, .empty:
+            case .idle, .loading, .empty, .hidden:
                 EmptyView()
             case .unavailable(let label):
                 unavailableSection(message: label ?? String(localized: "Conversation review is unavailable [Conversation Topics]"))
