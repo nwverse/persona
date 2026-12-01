@@ -114,7 +114,10 @@ timed to-do (one due within 30 minutes of it) and no part of the quiet hours of 
   reads the time from it, so dragging the to-do on the to-do calendar moves the meeting; deleting or cancelling it
   cancels the meeting, and the review offers times again. Picking again moves the same to-do: one meeting per review.
   Preparing a review again keeps its meeting. Phone and Lark calendars are never written.
-- **Document or skip** cancel a booked meeting's to-do and are kept as the owner's answer.
+- **Document or skip** cancel a booked meeting's to-do and are kept as the owner's answer. The newest review keeps
+  offering times in every state (a booked meeting's own time left out), so the owner can move it or book after all.
+- **Clients** show the choice under the presenter's pages: the times as buttons, "Just the document" and "Skip this
+  week"; once booked, the time and "Change".
 - A time not offered now (taken meanwhile) is refused with 409; the client reads the review again.
 
 ## Settings

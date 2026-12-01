@@ -267,7 +267,7 @@
       ]
     },
     "WeeklyReviewMeeting": {
-      "description": "A review's meeting with the owner. While offered, slots are the free times worked out when the review is read (RFC 3339 starts, soonest first): none overlaps a timed to-do or the owner's quiet hours. Once booked, at is the time its to-do says now (moving the to-do on the calendar moves the meeting) and todo_id that to-do; deleting the to-do offers times again. minutes is how long it lasts.",
+      "description": "A review's meeting with the owner. On the newest review, slots are the free times worked out when the review is read (RFC 3339 starts, soonest first), whatever the state, so a booked meeting can be moved and a declined one booked after all: none overlaps a timed to-do (other than the meeting's own) or the owner's quiet hours. Once booked, at is the time its to-do says now (moving the to-do on the calendar moves the meeting) and todo_id that to-do; deleting the to-do offers times again. minutes is how long it lasts.",
       "type": "object",
       "required": [
         "state",

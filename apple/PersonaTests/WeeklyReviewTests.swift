@@ -68,6 +68,12 @@ import PersonaWire
         #expect(WeeklyReviewScale.width(1000) == 1000 * Theme.Size.presentationShare)
     }
 
+    @Test func aMeetingTimeReadsAsDayAndTime() {
+        let at = WeeklyReviewText.meetingTime("2026-12-05T10:00:00+08:00")
+        #expect(!at.isEmpty && at != "2026-12-05T10:00:00+08:00")
+        #expect(WeeklyReviewText.meetingTime("soon") == "soon")
+    }
+
     @Test func clockRoundTrips() {
         #expect(WeeklyReviewText.clock(WeeklyReviewText.date(clock: "09:30")) == "09:30")
         #expect(WeeklyReviewText.clock(WeeklyReviewText.date(clock: "17:00")) == "17:00")

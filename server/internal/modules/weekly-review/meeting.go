@@ -45,8 +45,10 @@ var (
 
 func meetingDuration() time.Duration { return meetingMinutes * time.Minute }
 
-// withMeeting is r as a client reads it: its meeting brought up to date (the booked time from its to-do, or the times
-// free now) when r is the newest ready review or has a meeting already. todos are the owner's to-dos now (nil: read).
+// withMeeting is r as a client reads it: its meeting brought up to date (the booked time from its to-do) and, on the
+// newest review, the times free now, whatever the owner answered before (a booked meeting's own time is free to it,
+// so it can be moved; after "document" or "skip" the owner can still pick one). An older review shows only a meeting
+// it booked. todos are the owner's to-dos now (nil: read).
 func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview, newest bool, todos []modapi.WeeklyReviewTodo) assistantwire.WeeklyReview {
 	if r.State != assistantwire.WeeklyReviewStateReady || (r.Meeting == nil && !newest) {
 		return r
@@ -54,12 +56,9 @@ func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 	m := assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
 	if r.Meeting != nil {
 		m = *r.Meeting
+		m.Slots = nil
 	}
-	if m.State != assistantwire.WeeklyReviewMeetingStateBooked && m.State != assistantwire.WeeklyReviewMeetingStateOffered {
-		r.Meeting = &m // document or skipped: as the owner said
-		return r
-	}
-	if todos == nil {
+	if todos == nil && (newest || m.State == assistantwire.WeeklyReviewMeetingStateBooked) {
 		var err error
 		if todos, err = s.port.Todos(ctx); err != nil {
 			s.logf("meeting: read the to-dos: %v", err)
@@ -70,20 +69,27 @@ func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 	loc := s.port.Location(ctx)
 	if m.State == assistantwire.WeeklyReviewMeetingStateBooked {
 		if t, ok := todoOf(todos, m.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
-			m.At, m.Slots = stamp(t.Due, loc), nil
-			r.Meeting = &m
-			return r
+			m.At = stamp(t.Due, loc)
+		} else {
+			// The to-do is gone (deleted, cancelled, or no longer timed): the meeting is cancelled, and times are
+			// offered again while this is the newest review.
+			if !newest {
+				r.Meeting = nil
+				return r
+			}
+			m = assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
 		}
-		// The to-do is gone (deleted, cancelled, or no longer timed): the meeting is cancelled, and times are offered
-		// again while this is the newest review.
-		if !newest {
-			r.Meeting = nil
-			return r
-		}
-		m = assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
 	}
-	for _, at := range s.slots(ctx, loc, todos, "") {
-		m.Slots = append(m.Slots, stamp(at, loc))
+	if newest {
+		mine := wireids.TodoID("")
+		if m.State == assistantwire.WeeklyReviewMeetingStateBooked {
+			mine = m.TodoID
+		}
+		for _, at := range s.slots(ctx, loc, todos, mine) {
+			if slot := stamp(at, loc); slot != m.At { // the booked time is not offered as another
+				m.Slots = append(m.Slots, slot)
+			}
+		}
 	}
 	r.Meeting = &m
 	return r

@@ -119,8 +119,9 @@ func TestMeetingPick(t *testing.T) {
 
 	// A slot books a to-do due then, linked from the review; the to-do is the owner's, titled for the week.
 	r, err := pick(assistantwire.WeeklyReviewMeetingChoiceSlot, "2026-12-06T10:00:00+08:00")
+	// Times to move it to are still offered, its own not among them.
 	if err != nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked || r.Meeting.At != "2026-12-06T10:00:00+08:00" ||
-		r.Meeting.TodoID == "" || len(r.Meeting.Slots) != 0 {
+		r.Meeting.TodoID == "" || len(r.Meeting.Slots) == 0 || slices.Contains(r.Meeting.Slots, r.Meeting.At) {
 		t.Fatalf("booked %+v %v", r.Meeting, err)
 	}
 	todo, ok := port.todo(r.Meeting.TodoID)
@@ -164,7 +165,8 @@ func TestMeetingPick(t *testing.T) {
 	if _, ok := port.todo(second); ok {
 		t.Fatal("the meeting's to-do stayed")
 	}
-	if r, err = pick(assistantwire.WeeklyReviewMeetingChoiceSkip, ""); err != nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateSkipped || len(r.Meeting.Slots) != 0 {
+	// After skip the times are still offered: the owner can book after all.
+	if r, err = pick(assistantwire.WeeklyReviewMeetingChoiceSkip, ""); err != nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateSkipped || len(r.Meeting.Slots) != 3 {
 		t.Fatalf("skip %+v %v", r.Meeting, err)
 	}
 
