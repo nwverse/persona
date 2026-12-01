@@ -776,24 +776,10 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 	if !ok {
 		return acceptResult{}, db.ErrTodoNotFound
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
-		if a.ByDefault {
-			return acceptResult{}, errors.New("a finding-drop decision is never taken by default")
-		}
-		leadsTo := ""
-		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == a.Recommend }); option >= 0 {
-			leadsTo = fullOptionLeadsTo(&a, option)
-		}
-		if _, err := s.recordFindingDropDecision(ctx, id, &a, a.Recommend, leadsTo); err != nil {
-			return acceptResult{}, err
-		}
-		s.markFindingDropSupervisorHandled(ctx, id, a.AskedAt, a.Recommend)
-		return acceptResult{taken: true, supervisorHandled: true}, nil
-	}
 	l := s.botLang(ctx)
 	msg := i18n.T(l, "assistant-reports.verdict_take_to_agent", i18n.Args{"option": a.Recommend})
 	row := db.TodoDecisionRow{Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(a.Recommend),
-		Source: db.DecisionManual}
+		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID}
 	if a.ByDefault {
 		msg = i18n.T(l, "assistant-reports.verdict_default_to_agent", i18n.Args{"option": a.Recommend})
 		// The hub's call at the deadline, not the owner's: an agent's source, with the reason saying so.
@@ -801,7 +787,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 	}
 	var sendErr error
 	if a.Check == "" && a.OutsideID == "" {
-		if _, err := s.relayToTask(ctx, t.Origin, id, msg, func(cur Todo) bool {
+		if _, err := s.relayToTask(ctx, t.Origin, id, msg, a.Recommend, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)
 		}); err != nil {
 			s.logf("task %s: conclusion to agent: %v", id, err)

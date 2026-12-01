@@ -485,6 +485,12 @@ private fun SettingsPageContent(
     val hubUpdates = services.hubUpdates.takeUnless { services.demo }
     fun checkUpdate() { scope.launch { updateController.check(manual = true) } }
     fun open(destination: SettingsPage) = openPage(destination)
+    val updateValue = when {
+        busy -> stringResource(R.string.settings_update_checking)
+        installing -> stringResource(R.string.settings_update_installing)
+        update != null -> stringResource(R.string.settings_update_found)
+        else -> null
+    }
     // The first group's pages while the current assistant is offline (several assistants): what it has can't be read or
     // changed now, so they say so, as its inbox and to-dos do, rather than look empty or failed (docs/assistant/managers.md).
     if (assistant.offline != null && isAssistantSettingsPage(page)) AssistantOfflinePage(page, assistant, back) else when (page) {
@@ -628,10 +634,13 @@ private fun SettingsPageContent(
             onReady = { page = "hubs" }, onDiagnostics = { pairingDiagnostics = true }, diagnostics = services.diagnostics,
             onBack = { page = "hubs" }, skipWelcome = true, attempts = services.pairingAttempts)
         "diag" -> DiagnosticsScreen(services, onBack = back, onPairing = { open(SettingsPage.Pairing) }, footer = deviceFeedback)
+        "general" -> GeneralSettingsPage(services, translationValue, updateValue, detailKey, ::open, back, deviceFeedback)
+        "advanced" -> AdvancedSettingsPage(services, detailKey, ::open, back, deviceFeedback)
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             item { deviceFeedback() }
         }
+        "sidebar-pages" -> SidebarPagesSettingsPage(services.sidebarNavigation, services.sidebarOrganizerPages, onBack = back)
         "language" -> LanguagePage(onBack = back, footer = deviceFeedback)
         "persona" -> JListPage(title = stringResource(R.string.settings_avatar_title), onBack = back) {
             item { PersonaSettings(demo = services.demo) }
@@ -701,12 +710,7 @@ private fun SettingsPageContent(
         } else SettingsHomePage(
             services, searchQuery, { searchQuery = it }, extensionsAvailable, inboxSources, extensionSummary, channelsAvailable, channelList,
             knowledgeSelectionAvailable, connection, translationValue, hubUpdateStatus,
-            when {
-                busy -> stringResource(R.string.settings_update_checking)
-                installing -> stringResource(R.string.settings_update_installing)
-                update != null -> stringResource(R.string.settings_update_found)
-                else -> null
-            }, detailKey, ::open, onNavigate, onClose, onDemo, onExitDemo, footer = {
+            updateValue, detailKey, ::open, onNavigate, onClose, onDemo, onExitDemo, footer = {
                 if (paired) JButton(stringResource(R.string.settings_disconnect_forget), { confirmDisconnect = true },
                     Modifier.fillMaxWidth().padding(top = Tokens.Space.section), kind = JButtonKind.Destructive, enabled = !deviceState.busy)
                 deviceFeedback()

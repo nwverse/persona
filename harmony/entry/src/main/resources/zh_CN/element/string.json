@@ -11407,6 +11407,30 @@
     {
       "name": "health_kit_sync_summary",
       "value": "{steps} 步 · {calories} 千卡"
+    },
+    {
+      "name": "chat_menu_group_workspace",
+      "value": "工作区"
+    },
+    {
+      "name": "chat_menu_group_controls",
+      "value": "会话控制"
+    },
+    {
+      "name": "chat_menu_group_chat",
+      "value": "对话"
+    },
+    {
+      "name": "directions_count_needs_you_one",
+      "value": "1 项待处理"
+    },
+    {
+      "name": "push_intercepts_count_held",
+      "value": "已拦截 {count} 条"
+    },
+    {
+      "name": "starred_count_subtitle",
+      "value": "{count} 条星标"
     }
   ]
 }

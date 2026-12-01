@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoSummary
 import persona.core.contracts.generated.TodoWait
 
@@ -329,7 +330,7 @@ data class TodoAsk(
     @WireTime @SerialName("asked_at") val askedAt: String = "",
     val question: String? = null,
     @SerialName("why_owner") val whyOwner: String? = null,
-    val options: List<AskOption>? = null,
+    val options: List<TodoDecisionOption>? = null,
     @SerialName("cost_of_waiting") val costOfWaiting: String? = null,
     val background: String? = null,
     @WireTime val deadline: String? = null,
@@ -341,10 +342,6 @@ data class TodoAsk(
     val summary: String? = null,
     val link: String? = null,
 )
-
-/** One option of a decision: its [label], which is the answer, and what choosing it leads to. */
-@Serializable
-data class AskOption(val label: String = "", @SerialName("leads_to") val leadsTo: String? = null)
 
 /** Fresh observed facts for one PR of a task (#7935); older hubs omit them. */
 @KeepGeneratedSerializer

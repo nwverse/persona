@@ -76,6 +76,20 @@ class HubLinksTest {
         assertNull(page("https://other.example.com/settings/sent"))
     }
 
+    @Test fun webSettingsTabLinksResolvePromotedAndGroupedPages() {
+        assertEquals(HubPage.Screen(SavedPromptsRoute), page("$hub/settings?tab=prompts"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.General)), page("$hub/settings?tab=general"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance)), page("$hub/settings?tab=appearance"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced)), page("$hub/settings?tab=advanced"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Managers)), page("$hub/settings?tab=managers"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Devices)), page("$hub/settings?tab=devices"))
+        val resolved = Router().parse(RouteInput.Internal(SavedPromptsRoute))
+        assertEquals(SavedPromptsRoute, resolved?.key)
+        val stack = mutableListOf<androidx.navigation3.runtime.NavKey>(AssistantRoute, SavedPromptsRoute)
+        restoreSecondaryParents(stack)
+        assertEquals(listOf<androidx.navigation3.runtime.NavKey>(AssistantRoute, SettingsRoute, SavedPromptsRoute), stack)
+    }
+
     @Test fun leavesPagesWithoutAScreenToTheWeb() {
         listOf("/s/m1", "/s/m1/abc-1/more", "/kb/spells/x", "/terminal", "/admin", "/api/v1/sessions", "/assets/app.js",
             "/persona/abc/more", "/todos/a/b", "/extension/x").forEach { assertNull(it, page("$hub$it")) }

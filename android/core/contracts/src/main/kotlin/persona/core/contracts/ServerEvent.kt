@@ -2,6 +2,8 @@
 
 package persona.core.contracts
 
+import persona.core.contracts.api.SidebarPrefs
+import persona.core.contracts.api.decodeSidebarPrefsOrNull
 import persona.core.contracts.stream.NativeStreamSchema
 import persona.core.contracts.generated.ExtensionNotification
 import persona.core.contracts.generated.ExtensionUIStreamServerEnvelope
@@ -307,6 +309,17 @@ data object DirectionsEvent : ServerEvent
 data object AssistantPagesEvent : ServerEvent
 
 /**
+ * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
+ * carries whichever of `start`, `pages`, and `overview` changed so every device updates at once.
+ */
+@Serializable
+data class NavigationEvent(
+    val start: String? = null,
+    val pages: SidebarPrefs? = null,
+    val overview: JsonElement? = null,
+) : ServerEvent
+
+/**
  * Whose an extension push is (`extension_ui`, `extension_operation`, `extension_auth`): the hub puts a top-level
  * `manager` on every manager's but the assistant's it starts, so none is the assistant's (docs/assistant/managers.md,
  * the same extension id under several managers, #1834).
@@ -320,6 +333,13 @@ fun pushManager(manager: String?): String = manager?.takeIf { it.isNotBlank() } 
 data object ManagersEvent : ServerEvent
 
 data object UnknownEvent : ServerEvent
+
+/** A malformed optional `pages` payload is ignored instead of wiping the arrangement or dropping the event. */
+private fun decodeNavigationEvent(obj: JsonObject): NavigationEvent = NavigationEvent(
+    start = (obj["start"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+    pages = decodeSidebarPrefsOrNull(obj["pages"]),
+    overview = obj["overview"]?.takeUnless { it is JsonNull },
+)
 
 /** A malformed optional extension payload degrades to the ordinary alert instead of dropping the whole event. */
 private fun decodeNotifyEvent(json: Json, obj: JsonObject): NotifyEvent {
@@ -402,6 +422,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             }
             "directions" -> DirectionsEvent
             "assistant_pages" -> AssistantPagesEvent
+            "navigation" -> decodeNavigationEvent(obj)
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
             "assistant_view" -> input.json.decodeFromJsonElement<AssistantViewEvent>(obj)
             "assistant_view_action" -> input.json.decodeFromJsonElement<AssistantViewActionEvent>(obj)
@@ -463,6 +484,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
             is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
+            is NavigationEvent -> "navigation" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)

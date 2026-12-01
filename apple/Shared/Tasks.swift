@@ -147,7 +147,7 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     var updatedAt: Date?
     /// A standing rule the hub suggests on this open plan (#4929, #5802): the owner started this kind three times. Filled
     /// in where the plan is read, never stored with it; a hub from before sends none.
-    var suggestion: RuleSuggestion?
+    var suggestion: TodoDecisionRuleSuggestion?
     /// The space of the conversation that made it ("health", a domain space's slug; nil: the assistant's own). Main's
     /// Needs You lists every open plan but Health's, which stay in Health. A hub from before sends none.
     var space: String?
@@ -183,6 +183,22 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
         guard let task = tasks.first(where: { $0.schedule != nil }), let id = task.schedule,
               tasks.contains(where: { !$0.isReadOnly }) else { return nil }
         return (id, task.scheduleTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    }
+}
+
+nonisolated extension TaskPlan {
+    /// As the synthesized decoder, but a suggestion in a shape this build does not know is read as none: the plan stays.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try c.decode(String.self, forKey: .id),
+                  conversation: try c.decode(String.self, forKey: .conversation),
+                  tasks: try c.decode([PlanTask].self, forKey: .tasks),
+                  state: try c.decode(State.self, forKey: .state),
+                  createdAt: try c.decodeIfPresent(Date.self, forKey: .createdAt),
+                  updatedAt: try c.decodeIfPresent(Date.self, forKey: .updatedAt),
+                  suggestion: (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil,
+                  space: try c.decodeIfPresent(String.self, forKey: .space),
+                  start: try c.decodeIfPresent(PlanStartView.self, forKey: .start))
     }
 }
 

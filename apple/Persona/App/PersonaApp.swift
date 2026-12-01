@@ -40,7 +40,7 @@ struct PersonaApp: App {
                         .environment(model) // the sheet has its own environment; NativeTemplatesView reads AppModel
                 }
                 // A pairing link from outside the app asks before it pairs (#9929).
-                .pairConfirmation($model.pairToConfirm) { model.pairFromLink($0.config) }
+                .pairConfirmation($model.pairToConfirm) { model.pairFromLink($0.link) }
                 #if os(iOS)
                 // A redial from the Phone app's Recents (#9290), where SwiftUI hands it over rather than the scene's delegate;
                 // the two are one tap (`PersonaCalls.continueActivity` takes it once).
@@ -96,7 +96,7 @@ struct PersonaApp: App {
                         model.toast = Toast(String(localized: "Open this link on the computer you're adding"))
                         return
                     }
-                    guard let cfg = ServerConfig(pairURL: url.absoluteString) else {
+                    guard let link = PairingLink(link: url.absoluteString) else {
                         // A pairing link without its address or token did nothing at all: tapped again and again (#4273).
                         if ServerConfig.isPairLink(url.absoluteString) {
                             model.toast = Toast(String(localized: "The pairing link is incomplete. Copy it again."), style: .error)
@@ -105,7 +105,7 @@ struct PersonaApp: App {
                         return
                     }
                     // A link only opens pages: pairing waits for the user's Connect (#9929).
-                    model.askToPair(cfg)
+                    model.askToPair(link)
                 }
         }
         #if os(visionOS)
@@ -286,12 +286,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #endif
         // `-openPairLink <persona://pair?…>`: pairs as a scanned link does (`pair`, then the device token trade), unlike
         // `-pairURL`; `-openPairLinkTimes 2` handles the same link again a few seconds later (#2766).
-        if let s = d.string(forKey: "openPairLink"), let cfg = ServerConfig(pairURL: s) {
+        if let s = d.string(forKey: "openPairLink"), let link = PairingLink(link: s) {
             let times = max(1, d.integer(forKey: "openPairLinkTimes"))
             Task { @MainActor in
                 for i in 0..<times {
                     if i > 0 { try? await Task.sleep(for: .seconds(3)) }
-                    do { try await AppModel.shared.pair(cfg) } catch { AppModel.shared.showPairing(error) }
+                    do { try await AppModel.shared.pair(link) } catch { AppModel.shared.showPairing(error) }
                 }
             }
         }

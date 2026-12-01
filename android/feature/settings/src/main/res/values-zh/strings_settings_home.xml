@@ -53,4 +53,13 @@
     <string name="settings_use_herdr_tab_name_hint">显示 Agent 所在的标签页名称。此设置会在你的设备间同步。</string>
     <string name="settings_herdr_tab_name_saving">正在保存会话命名设置…</string>
     <string name="settings_herdr_tab_name_retry">重试</string>
+    <string name="settings_home_prompts">常用提示词</string>
+    <string name="settings_home_prompts_detail">可在任意对话中通过 / 调用的提示词</string>
+    <string name="settings_search_prompts_aliases">常用提示词 已保存的提示词 提示词 斜杠 / 模板 快捷指令</string>
+    <string name="settings_home_general">通用</string>
+    <string name="settings_home_general_detail">语言、侧边栏、翻译与关于</string>
+    <string name="settings_search_general_aliases">通用 语言 侧边栏 导航 翻译 关于 更新 版本</string>
+    <string name="settings_home_advanced">高级</string>
+    <string name="settings_home_advanced_detail">助手、设备与收件箱偏好</string>
+    <string name="settings_search_advanced_aliases">高级 助手管理 助手 设备 配对 原生聊天 收件箱</string>
 </resources>
