@@ -1026,7 +1026,7 @@ it("draws emptyAs instead of an empty section, its action opening the editor, an
   expect(document.querySelector("[data-todo-repositories]")).toBeNull();
   expect(document.body.textContent).not.toContain("No repositories linked");
   await act(async () => document.querySelector<HTMLButtonElement>("[data-testid=repo-chip]")!.click());
-  expect(calls.slice(1).map((c) => c.path).sort()).toEqual(["/assistant/repositories", "/todos/todo_example/repositories"]);
+  expect(calls.slice(1).map((c) => c.path).sort()).toEqual(["/assistant/repositories?include_references=true", "/todos/todo_example/repositories"]);
   await answerEditor(catalog, emptySet);
   expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Add repository");
 
