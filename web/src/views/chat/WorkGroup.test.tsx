@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import type { Item } from "../../lib/types";
 import type { Step } from "../../lib/turns";
 import { liveActionLabel, type ToolStep, type WorkGroupNode } from "../../lib/work-groups";
@@ -10,7 +10,12 @@ import { Answer, bubbleLines, SegmentView, UserBubble } from "./SegmentView";
 import { SubagentCard } from "./SubagentCard";
 import { LiveThinking } from "./ThinkingCard";
 import { ThinkingRow } from "./ThinkingRow";
+import { turnCapsule } from "./TurnStatusCapsule";
 import { ClusterRow, clusterWorkChildren, summarizeWorkSteps, WorkGroup, type WorkProps } from "./WorkGroup";
+
+beforeAll(async () => {
+  await turnCapsule.load();
+});
 
 const T0 = Date.parse("2026-11-04T10:00:00Z");
 const at = (s: number) => new Date(T0 + s * 1000).toISOString();
@@ -449,6 +454,15 @@ describe("liveActionLabel (Route 2)", () => {
 
     const longCmd = group([tool("c1", "Bash", { command: "go test\n  -count=1 ./internal/assistant/handler/extra_long_package_name" }, false)], true);
     expect(liveActionLabel(longCmd, "agents")).toBe("正在运行 go test -count=1 ./internal/assistant…");
+
+    const pathSearch = group([tool("gs1", "Grep", { path: "/Users/demo/project/src/auth.ts" }, false)], true);
+    expect(liveActionLabel(pathSearch, "assistant")).toBe("正在搜索 auth.ts");
+
+    const arrCmd = group([tool("ac1", "Bash", { command: ["git", "diff", "--stat", { bad: 1 }] as unknown }, false)], true);
+    expect(liveActionLabel(arrCmd, "agents")).toBe("正在运行 git diff --stat");
+
+    const badInput = group([tool("bi1", "Read", ["not-an-object"] as unknown as Record<string, unknown>, false)], true);
+    expect(liveActionLabel(badInput, "agents", "读取文件中…")).toBe("读取文件中…");
   });
 });
 

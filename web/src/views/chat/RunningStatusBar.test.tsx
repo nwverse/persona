@@ -430,7 +430,7 @@ describe("hideForegroundVerb (Route 2 zero duplication)", () => {
     expect(workingHtml).toContain("justify-end");
     expect(workingHtml).toContain("data-running-elapsed");
     expect(workingHtml).toContain("3m 25s");
-    expect(workingHtml).toContain("1.2k tok");
+    expect(workingHtml).toContain("1.2K tok");
     expect(workingHtml).toContain("Esc");
 
     const host = document.createElement("div");

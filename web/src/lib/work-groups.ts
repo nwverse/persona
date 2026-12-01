@@ -404,37 +404,43 @@ const EDIT_ACTION_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit",
 const CMD_ACTION_TOOLS = new Set(["Bash", "Shell", "shell", "exec_command", "PowerShell"]);
 const SEARCH_ACTION_TOOLS = new Set(["Grep", "Glob", "WebSearch", "WebFetch"]);
 
-function collectGroupToolSteps(nodes: readonly WorkNode[]): ToolStep[] {
-  const out: ToolStep[] = [];
-  for (const n of nodes) {
-    if (n.kind === "group") out.push(...collectGroupToolSteps(n.children));
-    else if (n.step.kind === "tool") out.push(n.step);
-  }
-  return out;
+const trimStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
+function shortenTarget(raw: string, max: number): string {
+  const s = raw.replace(/\s+/g, " ").trim();
+  return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`;
 }
 
-function summarizeToolBuckets(tools: readonly ToolStep[]): { text: string; icon: string | null } {
+function lastActiveTool(nodes: readonly WorkNode[]): ToolStep | undefined {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i]!;
+    if (n.kind === "group") {
+      const inner = lastActiveTool(n.children);
+      if (inner) return inner;
+    } else if (n.step.kind === "tool" && !n.step.result) {
+      return n.step;
+    }
+  }
+  return undefined;
+}
+
+/** Action kinds in first-seen order; file actions count distinct known paths, other kinds count calls.
+ * Unknown tools keep their existing localized label. Only the first three kinds enter the compact header. */
+export function actionSummary(g: WorkGroupNode): { text: string; icon: string | null } {
   const kinds = new Map<string, { count: number; paths: Set<string>; icon: string; key?: string; label?: string }>();
-  for (const step of tools) {
-    const use = step.use;
+  for (const child of g.children) {
+    if (child.kind !== "step" || child.step.kind !== "tool") continue;
+    const use = child.step.use;
     const name = use.tool_name ?? "";
-    const meta =
-      name === "Read"
-        ? { kind: "read", key: "lib-work-groups.actions_read", icon: "read" }
-        : ["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(name)
-          ? { kind: "edit", key: "lib-work-groups.actions_edit", icon: "write" }
-          : ["Bash", "exec_command", "shell", "PowerShell"].includes(name)
-            ? { kind: "run", key: "lib-work-groups.actions_run", icon: "terminal" }
-            : ["Grep", "Glob", "WebSearch"].includes(name)
-              ? { kind: "search", key: "lib-work-groups.actions_search", icon: "search" }
-              : { kind: name, label: toolLabel(name), icon: "tool" };
-    let entry = kinds.get(meta.kind);
+    const kind = name === "Read" ? "read" : EDIT_ACTION_TOOLS.has(name) && name !== "apply_patch" ? "edit" : CMD_ACTION_TOOLS.has(name) && name !== "Shell" ? "run" : SEARCH_ACTION_TOOLS.has(name) && name !== "WebFetch" ? "search" : name;
+    let entry = kinds.get(kind);
     if (!entry) {
-      entry = { count: 0, paths: new Set(), icon: meta.icon, ...(meta.key ? { key: meta.key } : { label: meta.label }) };
-      kinds.set(meta.kind, entry);
+      const known = ["read", "edit", "run", "search"].includes(kind);
+      entry = { count: 0, paths: new Set(), icon: known ? (kind === "edit" ? "write" : kind === "run" ? "terminal" : kind) : "tool", ...(known ? { key: `lib-work-groups.actions_${kind}` } : { label: toolLabel(name) }) };
+      kinds.set(kind, entry);
     }
     const path = (use.tool_input as Record<string, unknown> | undefined)?.file_path;
-    if ((meta.kind === "read" || meta.kind === "edit") && typeof path === "string" && path) {
+    if ((kind === "read" || kind === "edit") && typeof path === "string" && path) {
       if (entry.paths.has(path)) continue;
       entry.paths.add(path);
     }
@@ -444,56 +450,35 @@ function summarizeToolBuckets(tools: readonly ToolStep[]): { text: string; icon:
   return { text: shown.map((k) => (k.key ? t(k.key, { count: k.count }) : k.label)).join(" · "), icon: shown[0]?.icon ?? null };
 }
 
-const trimStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
-
-function shortenTarget(raw: string, max: number): string {
-  const singleLine = raw.replace(/\s+/g, " ").trim();
-  return singleLine.length <= max ? singleLine : `${singleLine.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
-}
-
-/** Action kinds in first-seen order; file actions count distinct known paths, other kinds count calls.
- * Unknown tools keep their existing localized label. Only the first three kinds enter the compact header. */
-export function actionSummary(g: WorkGroupNode): { text: string; icon: string | null } {
-  const tools = g.children.flatMap((c) => (c.kind === "step" && c.step.kind === "tool" ? [c.step] : []));
-  return summarizeToolBuckets(tools);
-}
-
 /** Real-time primary label for an in-flight turn capsule (Route 2: concrete active action, zero counters).
  *  Agents mode names the running command/file/search/subagent target; Persona mode surfaces orchestrated Agents and
  *  plain file/search intent while never exposing raw shell commands. Falls back when between tools or thinking. */
 export function liveActionLabel(g: WorkGroupNode, style: WorkLineStyle, fallback?: string): string {
   const base = fallback || t("lib-work-groups.working");
-  const tools = collectGroupToolSteps(g.children);
-  const active = tools.findLast((s) => !s.result);
+  const active = lastActiveTool(g.children);
   if (!active) return base;
 
   const name = active.use.tool_name ?? "";
-  const inp = (active.use.tool_input ?? {}) as Record<string, unknown>;
+  const raw = active.use.tool_input;
+  const inp = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const filePath = toolFile(name, inp)?.path ?? (trimStr(inp.file_path) || trimStr(inp.notebook_path) || trimStr(inp.path));
 
   if (isChildSessionStep(active) || AGENT_TOOLS.has(name) || name === "Workflow") {
     const desc = trimStr(inp.description) || trimStr(inp.title) || trimStr(inp.name) || trimStr(inp.subject) || trimStr(inp.workflow) || trimStr(inp.prompt);
     return desc ? t("lib-work-groups.live_agent", { target: shortenTarget(desc, style === "assistant" ? 28 : 30) }) : base;
   }
-
-  if (READ_ACTION_TOOLS.has(name)) {
-    return filePath ? t("lib-work-groups.live_read", { target: shortenTarget(fileName(filePath), 34) }) : base;
-  }
-
-  if (EDIT_ACTION_TOOLS.has(name)) {
-    return filePath ? t("lib-work-groups.live_edit", { target: shortenTarget(fileName(filePath), 34) }) : base;
-  }
-
+  if (READ_ACTION_TOOLS.has(name)) return filePath ? t("lib-work-groups.live_read", { target: shortenTarget(fileName(filePath), 34) }) : base;
+  if (EDIT_ACTION_TOOLS.has(name)) return filePath ? t("lib-work-groups.live_edit", { target: shortenTarget(fileName(filePath), 34) }) : base;
   if (SEARCH_ACTION_TOOLS.has(name)) {
-    const query = trimStr(inp.query) || trimStr(inp.pattern) || trimStr(inp.url) || trimStr(inp.path);
+    const rawPath = trimStr(inp.path);
+    const query = trimStr(inp.query) || trimStr(inp.pattern) || trimStr(inp.url) || (rawPath ? fileName(rawPath) : "");
     return query ? t("lib-work-groups.live_search", { target: shortenTarget(query, 34) }) : base;
   }
-
   if (CMD_ACTION_TOOLS.has(name)) {
     if (style === "assistant") return base;
-    const cmd = (Array.isArray(inp.command) ? (inp.command as unknown[]).join(" ") : trimStr(inp.command) || trimStr(inp.cmd)) || trimStr(inp.description);
+    const cmdArr = Array.isArray(inp.command) ? inp.command.filter((x): x is string => typeof x === "string").join(" ").trim() : "";
+    const cmd = cmdArr || trimStr(inp.command) || trimStr(inp.cmd) || trimStr(inp.description);
     return cmd ? t("lib-work-groups.live_run", { target: shortenTarget(cmd, 38) }) : base;
   }
-
   return base;
 }

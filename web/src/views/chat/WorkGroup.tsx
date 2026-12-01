@@ -1,6 +1,6 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
 import { useStore } from "../../lib/store";
@@ -18,7 +18,6 @@ import { useReveal } from "./search-reveal";
 import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
 import { Answer } from "./SegmentView";
-import { useTurnLoadingSurface } from "../../lib/turn-loading-style";
 import { NoticeRow, Thumb } from "./Steps";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { WorkflowCallCard } from "./WorkflowCard";
@@ -239,34 +238,44 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foldKey, expandFold, attempt]);
   const compactHeader = !p.nested && !g.live;
-  const stepCount = useMemo(
-    () => (topLiveCapsule ? collectToolSteps(g.children).length : 0),
-    [topLiveCapsule, g.children],
-  );
+  const stepCount = topLiveCapsule ? collectToolSteps(g.children).length : 0;
   const hasLiveClock = !p.nested && g.live && g.startedAt !== undefined;
   const inlineElapsed = hasLiveClock && !p.hideClock;
-  const disclosure = opens && <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />;
+  const chevron = <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />;
+  const disclosure = opens && chevron;
   const leadingIcon = p.nested && actions.text && actions.icon
     ? <Icon name={actions.icon} size={14} />
     : g.live
       ? <Spinner size={14} />
       : null;
   const titleText = p.nested && actions.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
+  const liveHasMeta = loading || inlineElapsed;
   return (
     <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
       {topLiveCapsule ? (
-        <LiveTurnSummary
-          g={g}
-          p={p}
-          heading={heading}
-          stepCount={stepCount}
-          opens={opens}
-          open={open}
-          toggle={toggle}
-          loading={loading}
-          disclosure={disclosure}
-          titleText={titleText}
-        />
+        <>
+          {p.hideClock && <LiveClockPresence />}
+          <TurnStatusCapsule
+            mode={style === "assistant" ? "assistant" : "agents"}
+            phase="working"
+            tone="warm"
+            label={liveActionLabel(g, style, heading)}
+            meta={liveHasMeta ? (
+              <>
+                {loading && <Spinner size={11} />}
+                {inlineElapsed && <Elapsed since={g.startedAt!} alignCapsule />}
+              </>
+            ) : undefined}
+            metaDivider
+            metaOpen={liveHasMeta}
+            disclosure={disclosure || chevron}
+            opens={opens}
+            open={open}
+            onClick={toggle}
+            title={titleText}
+            breathSignal={stepCount}
+          />
+        </>
       ) : (
         <button
           type="button"
@@ -275,7 +284,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
           aria-expanded={opens ? open : undefined}
           title={titleText}
           // on a touch screen 40 tall, the margin taking back what it adds, so nothing around it moves
-          className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "turn-done-settle", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
+          className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "motion-safe:animate-[fade-in_220ms_var(--ease-out-strong)_both]", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
         >
           {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
           <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)] text-tool-ink", compactHeader || !inlineElapsed ? "min-w-0 truncate" : "shrink-0")}>{heading}</span>
@@ -517,68 +526,6 @@ function LiveClockPresence() {
     return () => count?.(-1);
   }, [count]);
   return null;
-}
-
-function LiveTurnSummary({
-  g,
-  p,
-  heading,
-  stepCount,
-  opens,
-  open,
-  toggle,
-  loading,
-  disclosure,
-  titleText,
-}: {
-  g: WorkGroupNode;
-  p: WorkProps;
-  heading: string;
-  stepCount: number;
-  opens: boolean;
-  open: boolean;
-  toggle: () => void;
-  loading: boolean;
-  disclosure: ReactNode;
-  titleText?: string;
-}) {
-  const style = p.lineStyle ?? "agents";
-  const mode = style === "assistant" ? "assistant" : "agents";
-  const surface = useTurnLoadingSurface();
-  const plainSurface = surface === "plain";
-  const label = liveActionLabel(g, style, heading);
-  const showElapsed = g.startedAt !== undefined && !p.hideClock;
-  const hasMeta = loading || showElapsed;
-  const metaNode = hasMeta ? (
-    <>
-      {plainSurface
-        ? <span aria-hidden="true" className="h-[22px] shrink-0 text-label leading-[22px] text-ink-3">·</span>
-        : <span aria-hidden="true" className="h-3 w-px shrink-0 bg-line" />}
-      {loading && <Spinner size={11} />}
-      {showElapsed && <Elapsed since={g.startedAt!} alignCapsule />}
-    </>
-  ) : undefined;
-
-  return (
-    <>
-      {p.hideClock && <LiveClockPresence />}
-      <TurnStatusCapsule
-        mode={mode}
-        phase="working"
-        tone="warm"
-        label={label}
-        shimmer
-        meta={metaNode}
-        metaOpen={hasMeta}
-        disclosure={disclosure || <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />}
-        opens={opens}
-        open={open}
-        onClick={toggle}
-        title={titleText}
-        breathSignal={stepCount}
-      />
-    </>
-  );
 }
 
 /** A live group's clock, every 500 ms; its own leaf, so the ticking redraws nothing else. While it shows, the running

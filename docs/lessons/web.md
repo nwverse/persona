@@ -1748,3 +1748,7 @@ A stream and its end marker can both arrive before the new prompt's transcript e
 its pending bubble, never in the previous persisted answer's slot, and retain it until the echo takes ownership.
 Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
 misses this ordering and can pass while the deployed page still replaces the previous translation.
+
+## Keep active rolling text in flex flow inside `<button>`
+
+In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.

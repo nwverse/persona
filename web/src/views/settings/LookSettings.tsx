@@ -36,7 +36,7 @@ import {
   type TurnLoadingIcon,
   type TurnLoadingSurface,
 } from "../../lib/turn-loading-style";
-import { TurnStatusCapsule, TurnStatusLeading } from "../chat/TurnStatusCapsule";
+import { TurnStatusCapsuleBody as TurnStatusCapsule, TurnStatusLeading } from "../chat/TurnStatusCapsuleBody";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { Slider } from "../../ui/Slider";
@@ -402,20 +402,10 @@ function TurnLoadingTileGlyph({ choice }: { choice: TurnLoadingIcon }) {
 }
 
 function TurnLoadingPreview({ icon, surface }: { icon: TurnLoadingIcon; surface: TurnLoadingSurface }) {
-  const plain = surface === "plain";
-  const elapsed = (duration: string) => (
-    <>
-      {plain
-        ? <span aria-hidden="true" className="h-[22px] shrink-0 text-label leading-[22px] text-ink-3">·</span>
-        : <span aria-hidden="true" className="h-3 w-px shrink-0 bg-line" />}
-      <span className="h-[22px] shrink-0 font-mono text-label leading-[22px] text-tool-ink tabular-nums">{duration}</span>
-    </>
-  );
-
   return (
     <div className="mx-4 mb-3.5 rounded-card border border-line bg-inset/70 px-3.5 py-3" data-turn-loading-preview>
       <div className="text-submeta font-medium text-ink-3">{t("ui-look.turn_loading_preview")}</div>
-      <div className="mt-2.5 space-y-2.5">
+      <div aria-hidden="true" className="mt-2.5 space-y-2.5">
         <div className="flex min-w-0 flex-col items-start gap-1.5">
           <span className="text-submeta text-ink-3">{t("ui-look.turn_loading_preview_assistant")}</span>
           <TurnStatusCapsule
@@ -425,11 +415,11 @@ function TurnLoadingPreview({ icon, surface }: { icon: TurnLoadingIcon; surface:
             iconOverride={icon}
             surfaceOverride={surface}
             label={t("ui-look.turn_loading_preview_assistant_action")}
-            meta={elapsed("18s")}
+            meta={<span className="h-[22px] shrink-0 font-mono text-label leading-[22px] text-tool-ink tabular-nums">18s</span>}
+            metaDivider
             metaOpen
             disclosure={<Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink" />}
             opens
-            onClick={() => {}}
           />
         </div>
         <div className="flex min-w-0 flex-col items-start gap-1.5">
@@ -443,7 +433,6 @@ function TurnLoadingPreview({ icon, surface }: { icon: TurnLoadingIcon; surface:
             label={t("ui-look.turn_loading_preview_agent_action")}
             disclosure={<Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink" />}
             opens
-            onClick={() => {}}
           />
         </div>
       </div>
@@ -462,7 +451,7 @@ export function TurnLoadingStyleRows() {
         <div className="text-meta text-ink">{t("ui-look.turn_loading_icon")}</div>
         <div className="mt-0.5 text-submeta text-ink-3">{t("ui-look.turn_loading_icon_hint")}</div>
         <div role="radiogroup" aria-label={t("ui-look.turn_loading_icon")} className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6">
-          {TURN_LOADING_ICONS.map((choice) => {
+          {TURN_LOADING_ICONS.map((choice, i) => {
             const selected = choice === icon;
             const label = t(`ui-look.turn_loading_icon_${choice}`);
             return (
@@ -470,11 +459,21 @@ export function TurnLoadingStyleRows() {
                 key={choice}
                 type="button"
                 role="radio"
+                tabIndex={selected ? 0 : -1}
                 aria-checked={selected}
                 aria-label={label}
                 onClick={() => !selected && setTurnLoadingIcon(choice)}
+                onKeyDown={(e) => {
+                  const n = TURN_LOADING_ICONS.length;
+                  const k = e.key;
+                  const next = k === "ArrowRight" || k === "ArrowDown" ? (i + 1) % n : k === "ArrowLeft" || k === "ArrowUp" ? (i - 1 + n) % n : k === "Home" ? 0 : k === "End" ? n - 1 : -1;
+                  if (next < 0) return;
+                  e.preventDefault();
+                  setTurnLoadingIcon(TURN_LOADING_ICONS[next]);
+                  e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
+                }}
                 className={cx(
-                  "flex min-w-0 flex-col items-center gap-1.5 rounded-card px-2 py-2.5 transition-colors",
+                  "flex min-h-11 min-w-11 flex-col items-center justify-center gap-1.5 rounded-card px-2 py-2.5 transition-colors",
                   selected
                     ? "bg-accent-tint text-accent-ink shadow-[inset_0_0_0_1.5px_var(--accent)]"
                     : "bg-inset/75 text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",

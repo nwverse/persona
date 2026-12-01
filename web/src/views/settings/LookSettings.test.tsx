@@ -343,15 +343,29 @@ describe("Turn loading indicator and capsule controls", () => {
   });
 
   it("updates loading icon and capsule background preferences and refreshes live preview", async () => {
-    const previewCapsules = () => [...host.querySelectorAll<HTMLElement>("[data-turn-loading-preview] .turn-capsule")];
+    const previewRoot = host.querySelector<HTMLElement>("[data-turn-loading-preview]")!;
+    const previewCapsules = () => [...previewRoot.querySelectorAll<HTMLElement>(".turn-capsule")];
+    expect(previewRoot.querySelectorAll("button")).toHaveLength(0);
     expect(previewCapsules()).toHaveLength(2);
+    expect(previewCapsules().every((el) => el.dataset.expandable === "false")).toBe(true);
     expect(previewCapsules().map((el) => el.dataset.surface)).toEqual(["plain", "plain"]);
     expect(previewCapsules().map((el) => el.dataset.lead)).toEqual(["avatar", "mark"]);
+
+    const radios = () => [...host.querySelectorAll<HTMLButtonElement>('[data-settings-row="turn-loading-icon"] [role="radio"]')];
+    expect(radios().map((r) => r.tabIndex)).toEqual([0, -1, -1, -1, -1, -1]);
 
     const gridRadio = host.querySelector<HTMLButtonElement>(`[data-settings-row="turn-loading-icon"] [role="radio"][aria-label="${t("ui-look.turn_loading_icon_grid")}"]`)!;
     await act(async () => gridRadio.click());
     expect(localStorage.getItem("persona.turn-loading-icon")).toBe("grid");
     expect(previewCapsules().map((el) => el.dataset.lead)).toEqual(["mark", "mark"]);
+
+    await act(async () => gridRadio.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+    expect(localStorage.getItem("persona.turn-loading-icon")).toBe("pulse");
+    expect(document.activeElement).toBe(radios()[5]);
+
+    await act(async () => radios()[5].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
+    expect(localStorage.getItem("persona.turn-loading-icon")).toBeNull();
+    expect(document.activeElement).toBe(radios()[0]);
 
     const glowBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-settings-row="turn-loading-surface"] button')].find((b) => b.textContent === t("ui-look.turn_loading_surface_glow"))!;
     await act(async () => glowBtn.click());
@@ -359,9 +373,7 @@ describe("Turn loading indicator and capsule controls", () => {
     expect(previewCapsules().map((el) => el.dataset.surface)).toEqual(["glow", "glow"]);
     expect(previewCapsules().map((el) => el.dataset.tone)).toEqual(["warm", "warm"]);
 
-    const autoRadio = host.querySelector<HTMLButtonElement>(`[data-settings-row="turn-loading-icon"] [role="radio"][aria-label="${t("ui-look.turn_loading_icon_auto")}"]`)!;
     const plainBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-settings-row="turn-loading-surface"] button')].find((b) => b.textContent === t("ui-look.turn_loading_surface_plain"))!;
-    await act(async () => autoRadio.click());
     await act(async () => plainBtn.click());
     expect(localStorage.getItem("persona.turn-loading-icon")).toBeNull();
     expect(localStorage.getItem("persona.turn-loading-surface")).toBeNull();
