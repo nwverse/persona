@@ -20,9 +20,10 @@ struct WeeklyReviewMeetingBar: View {
                     .font(Theme.Font.secondary).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if choosing, !slots.isEmpty {
+                    // In a row when they fit; else one under another, each the full width, as a list of options.
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: Theme.Space.s) { slotButtons(slots) }
-                        VStack(alignment: .leading, spacing: Theme.Space.s) { slotButtons(slots) }
+                        HStack(spacing: Theme.Space.s) { slotButtons(slots, full: false) }
+                        VStack(spacing: Theme.Space.s) { slotButtons(slots, full: true) }
                     }
                 }
                 HStack(spacing: Theme.Space.l) {
@@ -53,12 +54,15 @@ struct WeeklyReviewMeetingBar: View {
         }
     }
 
-    private func slotButtons(_ slots: [String]) -> some View {
+    private func slotButtons(_ slots: [String], full: Bool) -> some View {
         ForEach(slots, id: \.self) { at in
             Button {
                 send(.init(choice: .slot, at: at), key: at)
             } label: {
-                if picking == at { ProgressView() } else { Text(WeeklyReviewText.meetingTime(at)).monospacedDigit() }
+                Group {
+                    if picking == at { ProgressView() } else { Text(WeeklyReviewText.meetingTime(at)).monospacedDigit() }
+                }
+                .frame(maxWidth: full ? .infinity : nil)
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
