@@ -232,9 +232,10 @@ function InboxForwardRow({
             {t("assistant-tasks.inbox_forward_from", { sender: entry.sender })}
           </span>
         )}
-        <span className="flex-1" />
-        <InboxForwardSourceLink entry={entry} />
-        {time && <span className="shrink-0 tabular-nums text-ink-3">{time}</span>}
+        <span className="ml-auto inline-flex shrink-0 items-center gap-2">
+          <InboxForwardSourceLink entry={entry} />
+          {time && <span className="shrink-0 tabular-nums text-ink-3">{time}</span>}
+        </span>
       </div>
       {entry.reason && (
         <p data-testid="inbox-forward-reason" className="min-w-0 break-words text-ink-3">
@@ -313,23 +314,25 @@ export const InboxForwardGroup = memo(function InboxForwardGroup({
         className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-left hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1"
       >
         <Icon name="send" size={12} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate">{summary.headline}</span>
-        {summary.failedCount > 0 && (
-          <>
-            <span aria-hidden className="shrink-0 text-ink-3">·</span>
-            <span data-inbox-forward-failed={summary.failedCount} className="shrink-0 whitespace-nowrap font-medium text-red">
-              {t("assistant-tasks.inbox_forward_summary_failed", { count: summary.failedCount })}
-            </span>
-          </>
-        )}
-        {summary.fallbackCount > 0 && (
-          <>
-            <span aria-hidden className="shrink-0 text-ink-3">·</span>
-            <span data-inbox-forward-fallback={summary.fallbackCount} className="shrink-0 whitespace-nowrap font-medium text-orange">
-              {t("assistant-tasks.inbox_forward_summary_fallback", { count: summary.fallbackCount })}
-            </span>
-          </>
-        )}
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="min-w-0 truncate">{summary.headline}</span>
+          {summary.failedCount > 0 && (
+            <>
+              <span aria-hidden className="shrink-0 text-ink-3">·</span>
+              <span data-inbox-forward-failed={summary.failedCount} className="shrink-0 whitespace-nowrap font-medium text-red">
+                {t("assistant-tasks.inbox_forward_summary_failed", { count: summary.failedCount })}
+              </span>
+            </>
+          )}
+          {summary.fallbackCount > 0 && (
+            <>
+              <span aria-hidden className="shrink-0 text-ink-3">·</span>
+              <span data-inbox-forward-fallback={summary.fallbackCount} className="shrink-0 whitespace-nowrap font-medium text-orange">
+                {t("assistant-tasks.inbox_forward_summary_fallback", { count: summary.fallbackCount })}
+              </span>
+            </>
+          )}
+        </span>
         <Icon
           name="chevronRight"
           size={12}
@@ -386,12 +389,12 @@ export const InboxForwardLine = memo(function InboxForwardLine({
             type="button"
             data-testid="inbox-forward-task-link"
             onClick={onOpenTask}
-            className="max-w-[45%] shrink-0 cursor-pointer truncate text-left hover:text-ink hover:underline"
+            className="min-w-0 shrink cursor-pointer truncate text-left hover:text-ink hover:underline"
           >
             {label}
           </button>
         ) : (
-          <span className="max-w-[45%] shrink-0 truncate">{label}</span>
+          <span className="min-w-0 shrink truncate">{label}</span>
         )}
         <button
           type="button"
@@ -401,7 +404,7 @@ export const InboxForwardLine = memo(function InboxForwardLine({
           onClick={() => setOpen((prev) => !prev)}
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left hover:text-ink"
         >
-          <span className="min-w-0 flex-1 truncate">
+          <span className="min-w-0 truncate">
             {entry.sender ? `· ${t("assistant-tasks.inbox_forward_from", { sender: entry.sender })} · ` : "· "}
             <span className={statusTextClass(entry.status)}>{statusLabel}</span>
           </span>
@@ -409,7 +412,7 @@ export const InboxForwardLine = memo(function InboxForwardLine({
             name="chevronRight"
             size={12}
             stroke={2.2}
-            className="shrink-0 text-ink-3 transition-transform duration-200"
+            className="ml-auto shrink-0 text-ink-3 transition-transform duration-200"
             style={{ transform: open ? "rotate(90deg)" : "none" }}
           />
         </button>
@@ -425,9 +428,10 @@ export const InboxForwardLine = memo(function InboxForwardLine({
                 {t("assistant-tasks.inbox_forward_from", { sender: entry.sender })}
               </span>
             )}
-            <span className="flex-1" />
-            <InboxForwardSourceLink entry={entry} />
-            {time && <span className="shrink-0 tabular-nums text-ink-3">{time}</span>}
+            <span className="ml-auto inline-flex shrink-0 items-center gap-2">
+              <InboxForwardSourceLink entry={entry} />
+              {time && <span className="shrink-0 tabular-nums text-ink-3">{time}</span>}
+            </span>
           </div>
           {entry.reason && (
             <p data-testid="inbox-forward-reason" className="min-w-0 break-words text-ink-3">
