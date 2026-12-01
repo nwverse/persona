@@ -31,10 +31,13 @@ class TaskAgentLookupTest {
         val asked = mutableListOf<String?>()
         var touched = emptySet<SessionKey>()
         var failure: Exception? = null
+        /** Bound agents whose exact read fails for now. */
+        val unreachable = mutableSetOf<SessionKey>()
         private var revision = 0
 
         override suspend fun taskAgent(key: SessionKey): Session? {
             exactReads += key
+            if (key in unreachable) throw IOException("offline")
             return rows[key]
         }
 
@@ -97,6 +100,50 @@ class TaskAgentLookupTest {
         api.touched = setOf(gone)
         hints(lookup, 1)
         assertEquals("a removed agent's row goes", bound - gone, lookup.sessions.value.keys)
+    }
+
+    @Test fun aBoundAgentWhoseReadFailedIsReadAgainOnEachHintUntilItSucceeds() = runTest {
+        val api = Api().withRows()
+        val lookup = TaskAgentLookup(api, backgroundScope)
+        val flaky = bound.elementAt(1)
+        api.unreachable += flaky
+        lookup.watch(bound)
+        runCurrent()
+        assertEquals(setOf(flaky), lookup.failures.value.keys)
+        assertEquals(bound - flaky, lookup.sessions.value.keys)
+
+        api.touched = setOf(elsewhere)
+        hints(lookup, 2)
+        assertEquals("only the failed agent is read again, on every hint", listOf(flaky, flaky), api.exactReads.drop(6))
+        assertEquals(setOf(flaky), lookup.failures.value.keys)
+
+        api.unreachable.clear()
+        hints(lookup, 1)
+        assertEquals(flaky, api.exactReads.last())
+        assertEquals(emptySet<SessionKey>(), lookup.failures.value.keys)
+        assertEquals(bound, lookup.sessions.value.keys)
+        val reads = api.exactReads.size
+        hints(lookup, 5)
+        assertEquals("once it succeeded it is followed like the others", reads, api.exactReads.size)
+    }
+
+    @Test fun aTouchedAgentThatFailsIsRetriedAfterLaterHintsTouchOthers() = runTest {
+        val api = Api().withRows()
+        val lookup = TaskAgentLookup(api, backgroundScope)
+        lookup.watch(bound)
+        runCurrent()
+        val flaky = bound.elementAt(3)
+        api.unreachable += flaky
+        api.touched = setOf(flaky)
+        hints(lookup, 1)
+        assertEquals(setOf(flaky), lookup.failures.value.keys)
+
+        api.unreachable.clear()
+        api.touched = setOf(elsewhere)
+        hints(lookup, 1)
+        assertEquals(listOf(flaky, flaky), api.exactReads.drop(6))
+        assertEquals(emptySet<SessionKey>(), lookup.failures.value.keys)
+        assertEquals(bound, lookup.sessions.value.keys)
     }
 
     @Test fun anExpiredRevisionReadsEveryAgentFromANewOne() = runTest {

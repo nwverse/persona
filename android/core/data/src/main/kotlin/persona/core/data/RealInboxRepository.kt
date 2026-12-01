@@ -5,6 +5,7 @@ import persona.core.contracts.CoreText.Key
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.InboxEvent
 import persona.core.contracts.LarkEvent
+import persona.core.contracts.ManagersEvent
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.contracts.generated.InboxStoredSources
@@ -102,6 +103,11 @@ class RealInboxRepository(
     private var savedItems: Pair<String, JsonArray>? = null
     /** The hub's list as it last answered it, before local marks, and the cursor naming it; under [refreshLock]. */
     private var heldList: HeldInboxList? = null
+    /**
+     * Moves on when the managers may have changed (a `managers` push, or a connection lost meanwhile): the merged delta
+     * asks only the managers connected now, so it never removes a departed one's items, and only a whole list does.
+     */
+    private val heldListEpoch = java.util.concurrent.atomic.AtomicLong()
     private var savedStoredSources: Pair<String, InboxStoredSources?>? = null
     private val sendLock = Mutex()
     private val personaLock = Mutex()
@@ -252,8 +258,14 @@ class RealInboxRepository(
                             windows.values.filter { it.users > 0 && !it.state.value.verified }
                         }
                         active.forEach { window -> launch { quietly { load(window, older = false) } } }
-                    } else invalidateWindows()
+                    } else {
+                        val _ = heldListEpoch.incrementAndGet()
+                        invalidateWindows()
+                    }
                 }
+            }
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                hub.events.filterIsInstance<ManagersEvent>().collect { val _ = heldListEpoch.incrementAndGet() }
             }
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 hub.events.collect { event ->
@@ -311,10 +323,13 @@ class RealInboxRepository(
             val started = completions.epoch()
             // Only what changed since the list held (docs/protocol/protocol.md "Inbox delta"): the whole list was megabytes
             // on a busy hub, read and decoded again on every inbox event.
-            val held = heldList?.takeIf { it.scope == transport.scope }
+            val epoch = heldListEpoch.get()
+            val held = heldList?.takeIf { it.scope == transport.scope && it.epoch == epoch }
             val body = transport.inbox(held?.cursor ?: "0")
             val data = inboxList(body, held?.items)
-            heldList = body.optional("cursor")?.let { HeldInboxList(transport.scope, it, data) }
+            // A list read across a change of managers is not kept: the next read is whole.
+            heldList = body.optional("cursor")?.takeIf { heldListEpoch.get() == epoch }
+                ?.let { HeldInboxList(transport.scope, it, data, epoch) }
             // New items waiting for triage (#1773); an older hub sends no `triage`.
             val triage = InboxTriage.decode(body["triage"])
             val storedSources = storedSourcesOf(body)
@@ -1681,7 +1696,7 @@ class RealInboxRepository(
 
 private fun JsonObject.strings(key: String): List<String> = array(key).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
 
-private class HeldInboxList(val scope: String, val cursor: String, val items: List<JsonObject>)
+private class HeldInboxList(val scope: String, val cursor: String, val items: List<JsonObject>, val epoch: Long)
 
 /**
  * The hub's whole list from an answer asked with `since` (docs/protocol/protocol.md "Inbox delta"): a delta applied by
