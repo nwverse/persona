@@ -382,17 +382,25 @@ nonisolated enum NodeMenu {
         panes.hosts.first { $0.kind == "herdr" || $0.kind.isEmpty }
     }
 
-    /// The plain shells of a workspace, where an agent can be started: no agent, no session bound to them.
-    static func shells(in panes: TerminalPanes, workspaceID: String) -> [TerminalPanes.Pane] {
-        guard let host = herdrHost(panes) else { return [] }
+    /// The host of a machine's layout a space of `kind` runs in (#17056): herdr when it names none.
+    static func layoutHost(_ panes: TerminalPanes, kind: String?) -> TerminalPanes.Host? {
+        let kind = kind ?? ""
+        if kind.isEmpty || kind == MachineEngine.herdr.rawValue { return herdrHost(panes) }
+        return panes.hosts.first { $0.kind == kind }
+    }
+
+    /// The plain shells of a workspace on the host of `kind` (herdr when nil), where an agent can be started: no
+    /// agent, no session bound to them. Web and Android list the same panes of the space's own host (#17056).
+    static func shells(in panes: TerminalPanes, workspaceID: String, kind: String? = nil) -> [TerminalPanes.Pane] {
+        guard let host = layoutHost(panes, kind: kind) else { return [] }
         return host.panes.filter { p in
             p.workspaceID == workspaceID && (p.agent ?? "").isEmpty && (p.sessionID ?? "").isEmpty
         }
     }
 
-    /// How a shell reads in the picker: its tab's name, then what the terminal calls itself or its folder.
-    static func shellTitle(_ p: TerminalPanes.Pane, in panes: TerminalPanes) -> String {
-        let tab = herdrHost(panes)?.tabs.first { $0.id == p.tabID }?.label ?? ""
+    /// How a shell reads in the picker: its tab's name on its host, then what the terminal calls itself or its folder.
+    static func shellTitle(_ p: TerminalPanes.Pane, in panes: TerminalPanes, kind: String? = nil) -> String {
+        let tab = layoutHost(panes, kind: kind)?.tabs.first { $0.id == p.tabID }?.label ?? ""
         let detail = [p.title, p.cwd.map { ($0 as NSString).lastPathComponent }].compactMap { $0 }.first { !$0.isEmpty } ?? p.pane
         return tab.isEmpty ? detail : "\(tab) · \(detail)"
     }
@@ -684,6 +692,8 @@ struct RunAgentHereSheet: View {
     @State private var failure: String?
 
     private var workspaceID: String { NodeMenu.workspaceID(group) ?? "" }
+    /// The host the space runs in: its shells are listed and its new tab opens there (#17056).
+    private var hostKind: String? { NodeMenu.host(group) }
 
     var body: some View {
         NavigationStack {
@@ -712,10 +722,10 @@ struct RunAgentHereSheet: View {
     }
 
     @ViewBuilder private func content(_ loaded: Loaded) -> some View {
-        let shells = NodeMenu.shells(in: loaded.panes, workspaceID: workspaceID)
+        let shells = NodeMenu.shells(in: loaded.panes, workspaceID: workspaceID, kind: hostKind)
         let launchers = loaded.launchers.filter(NodeMenu.launchableHere)
         if shells.isEmpty {
-            let canOpen = NodeMenu.herdrHost(loaded.panes)?.newTab == true
+            let canOpen = NodeMenu.layoutHost(loaded.panes, kind: hostKind)?.newTab == true
             EmptyStateView(symbol: Theme.Icon.terminal, title: String(localized: "No Free Terminal"),
                            message: String(localized: "Every pane in “\(group.name)” is running an agent. Open a new terminal tab and run it there."),
                            action: canOpen && !busy ? (title: String(localized: "New Terminal Tab"), run: { openShell() }) : nil)
@@ -725,7 +735,7 @@ struct RunAgentHereSheet: View {
             Form {
                 Section("Pane") {
                     Picker("Pane", selection: $pane) {
-                        ForEach(shells) { p in Text(NodeMenu.shellTitle(p, in: loaded.panes)).lineLimit(1).tag(p.pane) }
+                        ForEach(shells) { p in Text(NodeMenu.shellTitle(p, in: loaded.panes, kind: hostKind)).lineLimit(1).tag(p.pane) }
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
@@ -770,7 +780,7 @@ struct RunAgentHereSheet: View {
             async let panes = api.terminalPanes(machine: group.machineID)
             async let launchers = model.launchersForStart(group.machineRef) // health read fresh (#1643)
             let loaded = Loaded(panes: try await panes, launchers: try await launchers)
-            let shells = NodeMenu.shells(in: loaded.panes, workspaceID: workspaceID)
+            let shells = NodeMenu.shells(in: loaded.panes, workspaceID: workspaceID, kind: hostKind)
             if !shells.contains(where: { $0.pane == pane }) { pane = shells.first?.pane ?? "" }
             let usable = loaded.launchers.filter(NodeMenu.launchableHere)
             if !usable.contains(where: { $0.name == launcher }) { launcher = LauncherChoices.initial(saved: nil, in: usable) }
@@ -791,7 +801,7 @@ struct RunAgentHereSheet: View {
             defer { busy = false }
             do {
                 var body = ["workspace_id": workspaceID]
-                if let kind = NodeMenu.kind(group) { body["kind"] = kind }
+                if let kind = hostKind, !kind.isEmpty { body["kind"] = kind }
                 try await api.nodeAction(machine: group.machineID, "panes", body)
                 await load()
             } catch {

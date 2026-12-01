@@ -260,10 +260,10 @@ final class WorktreeDeletion {
     func keep(_ deletion: WorktreeDeletion) { sent[deletion.target.id] = deletion }
     func forget(_ target: WorktreeDeletionTarget) { sent[target.id] = nil }
 
-    /// The deletion of `target` already sent, else a new one.
+    /// The deletion of `target` already sent, else a new one. A sent one is found by the worktree's identity alone
+    /// (computer, host, workspace id): a rename or a moved folder seen since must not offer a second deletion.
     func deletion(_ target: WorktreeDeletionTarget, deps: WorktreeDeletion.Deps) -> WorktreeDeletion {
-        if let sent = sent[target.id], sent.target == target { return sent }
-        return WorktreeDeletion(target: target, deps: deps)
+        sent[target.id] ?? WorktreeDeletion(target: target, deps: deps)
     }
 }
 

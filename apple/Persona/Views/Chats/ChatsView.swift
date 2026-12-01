@@ -3259,7 +3259,7 @@ private struct AgentsList: View {
         .accessibilityIdentifier("agents.clearSeen")
     }
 
-    /// One section per todo, its agents ordered; agents opened by hand in the terminal go into "Started Manually", the other
+    /// One section per todo, its agents ordered; agents opened by hand (terminal or Orca) go into "Started Manually", the other
     /// unassigned ones into "Unassigned": each folded by default, open while one of them needs you or nothing is above it
     /// (`TodoAgentGroup.folded`), and listed while empty when nothing narrows the list, to say what it would hold (#6458).
     @ViewBuilder private func todoSections(_ live: [Session]) -> some View {

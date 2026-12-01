@@ -234,11 +234,11 @@ struct TerminalsView: View {
         case .agent:
             let s = agentSession(r, on: ref)
             if let s, let tab = s.displayTabName(preferTab: model.prefersHerdrTabName(for: s)) { return tab }
-            return s?.title.nilIfEmpty ?? r.pane.title?.nilIfEmpty ?? NodeMenu.shellTitle(r.pane, in: list)
+            return s?.title.nilIfEmpty ?? r.pane.title?.nilIfEmpty ?? NodeMenu.shellTitle(r.pane, in: list, kind: r.host)
         case .finished:
             return title(finished: r.pane.agentSession ?? "", on: ref)
         case .plain:
-            return NodeMenu.shellTitle(r.pane, in: list)
+            return NodeMenu.shellTitle(r.pane, in: list, kind: r.host)
         }
     }
 

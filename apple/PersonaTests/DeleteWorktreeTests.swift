@@ -76,6 +76,13 @@ import PersonaWire
         let confirm = try Self.body(hub.sent("POST", Self.path)[1])
         #expect(confirm["delete_branch"] as? Bool == true && confirm["force"] == nil, "nothing to discard, the branch as asked")
         #expect(WorktreeDeletions.shared.deletion(Self.target, deps: Self.noDeps) === model, "reopening finds the deletion already sent")
+        var renamed = Self.target
+        renamed.name = "feature-renamed"
+        renamed.cwd = "/work/app-moved"
+        #expect(WorktreeDeletions.shared.deletion(renamed, deps: Self.noDeps) === model, "found by identity, not by name or folder")
+        var other = Self.target
+        other.workspaceID = "wt-2"
+        #expect(WorktreeDeletions.shared.deletion(other, deps: Self.noDeps) !== model, "another worktree is not this deletion")
 
         await model.remove(discardChanges: false, deleteBranch: true)
         #expect(hub.sent("POST", Self.path).count == 2, "a sent deletion is never sent again")

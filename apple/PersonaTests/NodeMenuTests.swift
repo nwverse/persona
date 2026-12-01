@@ -168,6 +168,29 @@ import PersonaWire
         #expect(NodeMenu.herdrHost(panes)?.worktree == true)
     }
 
+    /// Run Agent Here on an Orca space lists Orca's own free shells and opens its new tab there, as web and Android
+    /// do (#17056); a space that names no host keeps herdr's.
+    @Test func shellsComeFromTheSpacesOwnHost() throws {
+        let json = """
+        {"hosts":[{"kind":"herdr","new_tab":true,
+          "tabs":[{"id":"w1:t1","workspace_id":"w1","label":"dev"}],
+          "panes":[{"pane":"w1:p2","terminal":"pane:w1:p2","tab_id":"w1:t1","workspace_id":"w1"}]},
+         {"kind":"orca","new_tab":false,
+          "tabs":[{"id":"ot1","workspace_id":"w1","label":"main"}],
+          "panes":[{"pane":"orca:1","tab_id":"ot1","workspace_id":"w1","cwd":"/src/app"},
+                   {"pane":"orca:2","tab_id":"ot1","workspace_id":"w1","agent":"claude","session_id":"s1"},
+                   {"pane":"orca:3","tab_id":"ot1","workspace_id":"w2"}]}]}
+        """
+        let panes = try JSON.decoder.decode(TerminalPanes.self, from: Data(json.utf8))
+        let orca = NodeMenu.shells(in: panes, workspaceID: "w1", kind: "orca")
+        #expect(orca.map(\.pane) == ["orca:1"])
+        #expect(NodeMenu.shellTitle(orca[0], in: panes, kind: "orca") == "main · app")
+        #expect(NodeMenu.layoutHost(panes, kind: "orca")?.newTab == false)
+        #expect(NodeMenu.shells(in: panes, workspaceID: "w1", kind: "herdr").map(\.pane) == ["w1:p2"])
+        #expect(NodeMenu.shells(in: panes, workspaceID: "w1", kind: "").map(\.pane) == ["w1:p2"])
+        #expect(NodeMenu.shells(in: panes, workspaceID: "w1", kind: "tern").isEmpty, "a host the layout lacks has none")
+    }
+
     @Test func anOldNodesLayoutDecodes() throws {
         let panes = try JSON.decoder.decode(TerminalPanes.self, from: Data(#"{"hosts":[{"kind":"herdr"}]}"#.utf8))
         #expect(NodeMenu.herdrHost(panes)?.worktree == false)

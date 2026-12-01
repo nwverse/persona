@@ -59,6 +59,29 @@
         }
       }
     },
+    "Agents you opened yourself on your computer, not on any to-do. Touch and hold one › Link to To-do… to file it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents you opened yourself on your computer, not on any to-do. Touch and hold one › Link to To-do… to file it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピューターで自分で開いた、どのToDoにも関連付けられていないエージェントです。行を長押し ›「ToDoに関連付け…」で関連付けられます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你自己在电脑上开的、没挂在待办上的 Agent。长按一行 › 关联到待办… 可以归过去。"
+          }
+        }
+      }
+    },
     "Also delete the local branch if merged": {
       "extractionState": "manual",
       "localizations": {
@@ -26562,28 +26585,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "出错停下的 Agent 会显示在这里。"
-          }
-        }
-      }
-    },
-    "Agents you opened yourself in the terminal, on no to-do. Touch and hold one › Link to To-do… to file it.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agents you opened yourself in the terminal, on no to-do. Touch and hold one › Link to To-do… to file it."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你自己在终端里开的、没挂在待办上的 Agent。长按一行 › 关联到待办… 可以归过去。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ターミナルで自分で開いた、どのToDoにも関連付けられていないエージェントです。行を長押し ›「ToDoに関連付け…」で関連付けられます。"
           }
         }
       }
