@@ -429,8 +429,8 @@ func TestReportedRuntimeDeliveryPRPassesExplicitForkURL(t *testing.T) {
 }
 
 func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
-	s, f, todo := newSupervisedService(t)
-	s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
+	s, f, todo := newSupervisedServiceOn(t, repositorystore.New(todoTestDB(t)))
+	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	a := todo.Agents[0]
 	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
 		return nil, errors.New("no pull requests found for branch fix/parser")
@@ -466,6 +466,7 @@ func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
 		t.Fatal("rejected delivery did not survive in durable supervisor outbox")
 	}
 
+	s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 	s.sendDigest(t.Context())
 	if notice := strings.Join(f.noticesTo("conv1"), "\n"); !strings.Contains(notice, artifactPR) || !strings.Contains(notice, "todo_repository_links_add") {
 		t.Fatalf("supervisor did not receive repair notice: %s", notice)
