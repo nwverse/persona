@@ -7,6 +7,7 @@ export const TALK_LIFT_DISTANCE: number = 56;
 export const TALK_EDIT_OFFSET: number = 44;
 export const TALK_TAP_SLOP: number = 14;
 export const TALK_PREVIEW_MAX_LINES: number = 3;
+export const MAX_TALK_DRAFT_LENGTH: number = 100000;
 
 export type TalkCapsulePhase = 'idle' | 'holding' | 'canceling' | 'edit_on_release' | 'unavailable';
 export type TalkReleaseZone = 'release-send' | 'slide-up-cancel' | 'slide-up-right-edit';
@@ -38,13 +39,20 @@ export function withinTalkTapSlop(dx: number, dy: number): boolean {
   return Math.hypot(safeDx, safeDy) <= TALK_TAP_SLOP;
 }
 
-export function joinDictatedDraft(draft: string, heard: string): string {
+export function joinDictatedDraft(
+  draft: string,
+  heard: string,
+  maxLength: number = MAX_TALK_DRAFT_LENGTH
+): string {
+  const limit = Number.isFinite(maxLength) && maxLength > 0 ? Math.floor(maxLength) : MAX_TALK_DRAFT_LENGTH;
   const spoken = heard.trim();
-  if (!spoken) return draft;
-  if (!draft) return spoken;
-  const endsWithWhitespace = /\s$/.test(draft);
-  if (endsWithWhitespace) return draft + spoken;
-  return draft + ' ' + spoken;
+  if (!spoken) return draft.length > limit ? draft.slice(0, limit) : draft;
+  const joined = !draft
+    ? spoken
+    : /\s$/.test(draft)
+      ? draft + spoken
+      : draft + ' ' + spoken;
+  return joined.length > limit ? joined.slice(0, limit) : joined;
 }
 
 export class TalkCapsuleStateMachine {
@@ -125,7 +133,7 @@ export class TalkCapsuleStateMachine {
     return true;
   }
 
-  releaseHold(settledText?: string): TalkReleaseOutcome {
+  releaseHold(settledText?: string, maxLength: number = MAX_TALK_DRAFT_LENGTH): TalkReleaseOutcome {
     if (!this.isActive()) {
       return { action: 'cancel', text: this.draft, empty: true };
     }
@@ -140,7 +148,7 @@ export class TalkCapsuleStateMachine {
     if (!spoken) {
       return { action: 'cancel', text: priorDraft, empty: true };
     }
-    const joined = joinDictatedDraft(priorDraft, spoken);
+    const joined = joinDictatedDraft(priorDraft, spoken, maxLength);
     this.committed = true;
     if (zone === 'slide-up-right-edit') {
       this.modeOn = false;
@@ -149,15 +157,20 @@ export class TalkCapsuleStateMachine {
     return { action: 'send', text: joined, empty: false };
   }
 
-  abandonHold(latestHeard?: string): string {
+  abandonHold(latestHeard?: string, maxLength: number = MAX_TALK_DRAFT_LENGTH): string {
     if (!this.isActive()) {
       this.resetMotion();
       return this.draft;
     }
+    const priorDraft = this.draft;
+    if (this.zone === 'slide-up-cancel' || this.phase === 'canceling') {
+      this.resetMotion();
+      return priorDraft;
+    }
     const spoken = (latestHeard !== undefined && latestHeard.trim() ? latestHeard : this.heard).trim();
-    let result = this.draft;
+    let result = priorDraft;
     if (!this.committed && spoken) {
-      result = joinDictatedDraft(this.draft, spoken);
+      result = joinDictatedDraft(priorDraft, spoken, maxLength);
       this.committed = true;
       this.modeOn = false;
     }

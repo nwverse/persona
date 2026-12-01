@@ -29,11 +29,13 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source: `export class HttpFailure extends Error {
-          constructor(status, message, resultUnknown = false, resultPending = false) {
-            super(message);
+          constructor(status, code = '', resultUnknown = false, resultPending = false, userMessage = '') {
+            super(code || 'request_failed');
             this.status = status;
+            this.code = code || 'request_failed';
             this.resultUnknown = resultUnknown;
             this.resultPending = resultPending;
+            this.userMessage = userMessage;
           }
         }`
       };
@@ -50,6 +52,7 @@ registerHooks({
 });
 
 const { ConversationTopicsStore } = await import('../entry/src/main/ets/models/ConversationTopicsStore.ets');
+const { HttpFailure } = await import('topics-test-http:');
 
 test('parseConversationTopicsRead, grouping, and zero-presence badge rules match iOS', () => {
   const emptyRead = parseConversationTopicsRead({
@@ -183,4 +186,30 @@ test('ConversationTopicsStore guards generation/scope and handles mutations clea
   owned = false;
   await store.load(model, 'conv-2', false);
   assert.equal(store.cell('hub-1', 'conv-2').state, 'loading');
+  owned = true;
+
+  // Generic 404 (even with non-empty default HttpFailure message) maps to unavailable;
+  // explicit conversation_topics_not_found maps to hidden.
+  const store2 = new ConversationTopicsStore();
+  let failKind = 'generic_404';
+  const model404 = {
+    ...model,
+    repo() {
+      return {
+        async call() {
+          if (failKind === 'generic_404') throw new HttpFailure(404, '');
+          throw new HttpFailure(404, 'conversation_topics_not_found');
+        }
+      };
+    }
+  };
+  await store2.load(model404, 'conv-old-hub', false);
+  assert.equal(store2.cell('hub-1', 'conv-old-hub').state, 'unavailable');
+  failKind = 'topic_missing';
+  await store2.load(model404, 'conv-deleted', false);
+  assert.equal(store2.cell('hub-1', 'conv-deleted').state, 'hidden');
+
+  // Reconnect reloads tracked cells when features remain available, and degrades if removed
+  await store.reconnect(model);
+  assert.equal(calls.filter((c) => c.path.endsWith('/topics') && c.method === 'GET').length >= 2, true);
 });

@@ -11759,6 +11759,26 @@
     {
       "name": "terminal_taken_back",
       "value": "控制权已被主机收回。"
+    },
+    {
+      "name": "topics_empty",
+      "value": "暂无议题。"
+    },
+    {
+      "name": "space_changed",
+      "value": "关闭前空间已发生变化，请刷新后重试。"
+    },
+    {
+      "name": "inbox_retry_stale",
+      "value": "该收件箱条目已更新。"
+    },
+    {
+      "name": "inbox_retry_disabled",
+      "value": "设置或策略已关闭助理自动处理。"
+    },
+    {
+      "name": "inbox_reply_policy_blocked",
+      "value": "回复策略限制了该条目的自动重试。"
     }
   ]
 }

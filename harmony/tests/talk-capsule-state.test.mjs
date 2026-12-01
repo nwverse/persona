@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  MAX_TALK_DRAFT_LENGTH,
   TALK_EDIT_OFFSET,
   TALK_LIFT_DISTANCE,
   TALK_TAP_SLOP,
@@ -32,6 +33,9 @@ test('withinTalkTapSlop and joinDictatedDraft handle edge cases accurately', () 
   assert.equal(joinDictatedDraft('Hi', 'there'), 'Hi there');
   assert.equal(joinDictatedDraft('Hi ', 'there'), 'Hi there');
   assert.equal(joinDictatedDraft('Hi', '   '), 'Hi');
+  assert.equal(MAX_TALK_DRAFT_LENGTH, 100000);
+  assert.equal(joinDictatedDraft('Hello', 'world!', 8), 'Hello wo');
+  assert.equal(joinDictatedDraft('Hello', 'world!', 8).length, 8);
 });
 
 test('TalkCapsuleStateMachine drives idle -> holding -> canceling / edit_on_release / send / unavailable', () => {
@@ -84,6 +88,16 @@ test('TalkCapsuleStateMachine drives idle -> holding -> canceling / edit_on_rele
   assert.equal(sm.abandonHold(), 'Start partial');
   assert.equal(sm.phase, 'idle');
   assert.equal(sm.modeOn, false);
+
+  // Abandoning while in slide-up-cancel never leaks heard speech into draft
+  sm.toggleMode();
+  assert.equal(sm.beginHold('Original', true), true);
+  sm.updatePreview('should discard');
+  assert.equal(sm.moveHold(0, -80), 'slide-up-cancel');
+  assert.equal(sm.phase, 'canceling');
+  assert.equal(sm.abandonHold('even latest'), 'Original');
+  assert.equal(sm.phase, 'idle');
+  assert.equal(sm.modeOn, true);
 });
 
 test('ComposerTalkCapsule.ets and Conversation.ets wire Talk Capsule selectors and NativeDictation', () => {
@@ -92,9 +106,13 @@ test('ComposerTalkCapsule.ets and Conversation.ets wire Talk Capsule selectors a
   assert.match(capsuleSrc, /id\('composer\.talk\.toggle'\)/);
   assert.match(capsuleSrc, /id\('composer\.talk\.capsule'\)/);
   assert.match(capsuleSrc, /id\('composer\.talk\.preview'\)/);
+  assert.match(capsuleSrc, /heldOwner/);
+  assert.match(capsuleSrc, /this\.dictation\.finish\(\)/);
   assert.match(capsuleSrc, /NativeDictation/);
   assert.match(capsuleSrc, /preview:\s*\(text:\s*string\)/);
   assert.match(convSrc, /ComposerTalkModeButton\(/);
   assert.match(convSrc, /ComposerTalkCapsuleButton\(/);
   assert.match(convSrc, /ComposerTalkFloatingBubble\(/);
+  assert.match(convSrc, /onSendText:[\s\S]{0,200}this\.talkMode = false/);
+  assert.match(convSrc, /onAbandonText:[\s\S]{0,160}this\.admission\(\)/);
 });

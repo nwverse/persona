@@ -1047,6 +1047,7 @@ export class ClientModel {
       if (type === 'hello') {
         this.publishedImageLimits = Wire.object(data, 'image_limits');
         this.features = Wire.strings(data, 'features'); this.connected = true; this.error = '';
+        conversationTopicsStore.reconnect(this);
         if (this.features.length > 0 && this.profile.id) {
           const published = extractPublishedModules(this.features);
           this.rememberedHubModules = published;

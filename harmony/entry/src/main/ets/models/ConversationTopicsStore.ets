@@ -177,11 +177,11 @@ export class ConversationTopicsStore {
     } catch (error) {
       if (!this.canApply(model, generation, scope, key, epoch)) return;
       if (error instanceof HttpFailure) {
-        if (error.status === 404 && error.message === 'conversation_topics_not_found') {
+        if (error.status === 404 && error.code === 'conversation_topics_not_found') {
           cell.setState('hidden', null, cell.labels, false, false, '');
           return;
         }
-        if (error.status === 503 || (error.status === 404 && !error.message)) {
+        if (error.status === 503 || error.status === 404) {
           cell.setState('unavailable', null, emptyTopicLabels(), false, false, '');
           return;
         }

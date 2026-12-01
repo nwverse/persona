@@ -1722,7 +1722,11 @@ export class InboxWorkspace {
         }
       }
       if (error instanceof HttpFailure && error.status === 409) {
-        this.retryNotice = error.message || 'request_updated';
+        if (error.code === 'inbox_retry_stale' || !error.code || error.code === 'request_failed') {
+          this.retryNotice = error.userMessage || 'inbox_retry_stale';
+        } else {
+          this.retryError = error.userMessage || this.errorCode(error as Error);
+        }
         this.refreshDetail().catch(() => {});
         return false;
       }

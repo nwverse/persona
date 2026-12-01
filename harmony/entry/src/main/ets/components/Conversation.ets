@@ -2554,9 +2554,9 @@ export struct Conversation {
   private actionMenuOptions(request: number): MenuOptions {
     return { onDisappear: () => this.onHideActions(request) };
   }
-  @Computed get sessionDiagnostics(): SessionContextDiagnostic | null {
+  private liveSelectedRow(): ResourceRow | undefined {
     const selected = this.model.selected;
-    if (!selected || !selected.id) return null;
+    if (!selected || !selected.id) return undefined;
     const targetSession = selected.session || selected.id;
     const pool = selected.kind === 'conversation' ? this.model.conversations : this.model.sessions;
     const matched = pool.find((row: ResourceRow) =>
@@ -2564,8 +2564,12 @@ export struct Conversation {
       (!selected.machine || row.machine === selected.machine) &&
       (!selected.manager || row.manager === selected.manager)
     );
-    const source = matched || selected;
-    return extractSessionContextDiagnostic(source.data());
+    return matched || selected;
+  }
+
+  @Computed get sessionDiagnostics(): SessionContextDiagnostic | null {
+    const source = this.liveSelectedRow();
+    return source ? extractSessionContextDiagnostic(source.data()) : null;
   }
 
   private diagnosticLines(): DiagnosticLineLike[] {
@@ -2578,8 +2582,8 @@ export struct Conversation {
   }
 
   @Computed get firstUnreadLineId(): string {
-    const selected = this.model.selected;
-    const seenAtStr = selected ? Wire.text(selected.data(), 'seen_at') : '';
+    const source = this.liveSelectedRow();
+    const seenAtStr = source ? Wire.text(source.data(), 'seen_at') : '';
     const seenAtMs = seenAtStr ? Date.parse(seenAtStr) : 0;
     const idx = findFirstUnreadLineIndex(this.diagnosticLines(), Number.isFinite(seenAtMs) ? seenAtMs : 0);
     return idx >= 0 && idx < this.lines.length ? this.lines[idx].id : '';
@@ -3474,6 +3478,7 @@ export struct Conversation {
                 },
                 onSendText: (text: string, owner: string) => {
                   if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
+                  this.talkMode = false;
                   this.model.updateDraft(text);
                   void this.sendDraft();
                 },
@@ -3484,7 +3489,7 @@ export struct Conversation {
                   this.getUIContext().getFocusController().requestFocus('chat.input');
                 },
                 onAbandonText: (text: string, owner: string) => {
-                  if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
+                  if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
                   this.talkMode = false;
                   this.model.updateDraft(text);
                 },

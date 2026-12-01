@@ -11759,6 +11759,26 @@
     {
       "name": "terminal_taken_back",
       "value": "Control was taken back by the host."
+    },
+    {
+      "name": "topics_empty",
+      "value": "No topics yet."
+    },
+    {
+      "name": "space_changed",
+      "value": "This space changed before closing. Refresh and try again."
+    },
+    {
+      "name": "inbox_retry_stale",
+      "value": "This inbox item was updated meanwhile."
+    },
+    {
+      "name": "inbox_retry_disabled",
+      "value": "Assistant handling is disabled in settings or policy."
+    },
+    {
+      "name": "inbox_reply_policy_blocked",
+      "value": "Reply policy blocked automatic retry for this item."
     }
   ]
 }

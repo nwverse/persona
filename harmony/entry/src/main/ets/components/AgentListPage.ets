@@ -138,6 +138,8 @@ export struct AgentListPage {
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
   @Event onSearchMode: (editing: boolean) => void = () => {};
   @Param dismissSearchRevision: number = 0;
+  @Param closeSpaceDismissRevision: number = 0;
+  @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
@@ -549,6 +551,19 @@ export struct AgentListPage {
     return Colors.secondary;
   }
 
+  @Monitor('closeSpaceDismissRevision')
+  dismissCloseSpaceRequested(): void {
+    if (this.closeSpaceOpen && !this.closeSpaceClosing) {
+      this.closeSpaceOpen = false;
+      this.onCloseSpaceOpenChange(false);
+    }
+  }
+
+  private setCloseSpaceOpen(open: boolean): void {
+    this.closeSpaceOpen = open;
+    this.onCloseSpaceOpenChange(open);
+  }
+
   private openCloseSpace(row: ResourceRow): void {
     const target = this.workspace.closeSpaceTargetForRow(row);
     if (!target) return;
@@ -557,7 +572,7 @@ export struct AgentListPage {
     this.closeSpaceError = '';
     this.closeSpaceLoading = true;
     this.closeSpaceClosing = false;
-    this.closeSpaceOpen = true;
+    this.setCloseSpaceOpen(true);
     void this.loadCloseSpacePreview(target);
   }
 
@@ -586,7 +601,7 @@ export struct AgentListPage {
     try {
       const done = await this.workspace.confirmCloseSpace(target, preview.token);
       if (epoch !== this.closeSpaceEpoch) return;
-      this.closeSpaceOpen = false;
+      this.setCloseSpaceOpen(false);
       this.closeSpaceTarget = null;
       this.closeSpacePreview = null;
       Haptics.success();
@@ -1571,7 +1586,7 @@ export struct AgentListPage {
       PersonaSheetHeader({
         title: tr('close_space_title').replace('{name}', this.closeSpaceTarget?.name || ''),
         closeIdentity: 'closeSpace.close',
-        onClose: () => { if (!this.closeSpaceClosing) this.closeSpaceOpen = false; }
+        onClose: () => { if (!this.closeSpaceClosing) this.setCloseSpaceOpen(false); }
       })
       if (this.closeSpaceLoading) {
         Row() {
@@ -1910,6 +1925,6 @@ export struct AgentListPage {
       .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
       .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
         onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
-        onDisappear: () => { this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
+        onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
   }
 }

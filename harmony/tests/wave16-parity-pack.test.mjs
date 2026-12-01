@@ -154,9 +154,17 @@ test('Wave 16 UI wiring: bottom-docked toasts, Inbox /retry, keep_seen_unread, C
   assert.match(toastSrc, /@Param dockedBottom:\s*boolean\s*=\s*false/);
   assert.match(indexSrc, /dockedBottom:\s*!this\.wide\(\)/);
   assert.match(indexSrc, /bottomOffset:\s*this\.toastBottomOffset\(\)/);
+  assert.match(indexSrc, /if \(keyboardVp > 0\) \{\s*return 16;\s*\}/);
+  assert.match(indexSrc, /windowHeightPx - this\.environment\.safeBottomPx/);
+
+  const topicsSrc = readFileSync(new URL('../entry/src/main/ets/components/ConversationTopicsSection.ets', import.meta.url), 'utf8');
+  assert.match(topicsSrc, /SheetKeyboardAvoidMode\.RESIZE_ONLY/);
+  assert.match(topicsSrc, /id\('overview\.topics\.empty'\)/);
+  assert.match(clientModelSrc, /conversationTopicsStore\.reconnect\(this\)/);
 
   assert.match(inboxModelSrc, /retryInboxItem\(/);
   assert.match(inboxModelSrc, /this\.targetActionPath\(row,\s*'retry'\)/);
+  assert.match(inboxModelSrc, /inbox_retry_stale/);
   assert.match(inboxPageSrc, /id\('inbox\.handling\.retry'\)/);
 
   assert.match(clientModelSrc, /setKeepSeenUnread\(/);
@@ -165,6 +173,7 @@ test('Wave 16 UI wiring: bottom-docked toasts, Inbox /retry, keep_seen_unread, C
 
   assert.match(sessionWsSrc, /buildTerminalSubscribePayload\(/);
   assert.match(sessionWsSrc, /nextState === 'fitted'/);
+  assert.match(sessionWsSrc, /nextState === 'taken'/);
   assert.match(sessionWsSrc, /type === 'terminal\.end'/);
   assert.match(sessionToolsSrc, /terminalControlState === 'fitted'/);
 });

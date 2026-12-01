@@ -46,7 +46,6 @@ export struct ConversationTopicsHeaderBadge {
 
   private triggerLoad(): void {
     if (!this.conversationId) return;
-    if (!this.model.demo && (!this.model.connected || !this.model.features.includes(CONVERSATION_TOPICS_FEATURE))) return;
     void conversationTopicsStore.load(this.model, this.conversationId, true);
   }
 
@@ -128,7 +127,7 @@ export struct ConversationTopicsSection {
     }
   }
 
-  @Monitor('conversationId', 'model.profile', 'model.connected')
+  @Monitor('conversationId', 'model.profile', 'model.connected', 'model.features')
   conversationChanged(): void {
     if (this.conversationId) {
       void conversationTopicsStore.load(this.model, this.conversationId, false);
@@ -183,9 +182,16 @@ export struct ConversationTopicsSection {
   private openTodoRow(todoId: string): void {
     if (!todoId) return;
     const found = this.model.todos.find((t: ResourceRow) => t.id === todoId);
-    const row = found || new ResourceRow(todoId, '', 'todo');
-    row.group = this.model.profile.id;
-    row.manager = this.model.profile.manager;
+    const base = found || new ResourceRow(todoId, '', 'todo');
+    const row = new ResourceRow(base.id, base.title, base.kind);
+    row.detail = base.detail;
+    row.state = base.state;
+    row.group = base.group || this.model.profile.id;
+    row.machine = base.machine;
+    row.session = base.session;
+    row.path = base.path;
+    row.manager = base.manager || this.model.profile.manager;
+    row.raw = base.raw;
     this.onClose();
     this.onOpenTodo(row);
   }
@@ -663,6 +669,59 @@ export struct ConversationTopicsSection {
         }
         .width('100%')
         .layoutWeight(1)
+      } else {
+        Column({ space: Tokens.spaceM }) {
+          if (this.cell.board?.goal) {
+            Text(this.cell.board.goal)
+              .fontSize(Tokens.typeSecondary)
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .width('100%')
+          }
+          Text(tr('topics_empty'))
+            .fontSize(Tokens.typeSecondary)
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontColor(Colors.secondary)
+            .width('100%')
+          Row({ space: Tokens.spaceS }) {
+            Button(tr('refresh'), { type: ButtonType.Capsule })
+              .height(Tokens.controlBar)
+              .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+              .fontColor(Colors.link)
+              .backgroundColor(Colors.control)
+              .enabled(!this.cell.refreshing && !this.cell.mutating)
+              .onClick(() => {
+                Haptics.tap();
+                if (this.cell.state === 'empty') {
+                  void conversationTopicsStore.refresh(this.model, this.conversationId);
+                } else {
+                  void conversationTopicsStore.load(this.model, this.conversationId, false);
+                }
+              })
+              .id('overview.topics.empty.refresh')
+            if (this.cell.currentVersion() !== null) {
+              Button(tr('topics_add_title'), { type: ButtonType.Capsule })
+                .height(Tokens.controlBar)
+                .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+                .fontColor(Colors.onAction)
+                .backgroundColor(Colors.action)
+                .enabled(!this.cell.mutating)
+                .onClick(() => {
+                  Haptics.tap();
+                  this.addOpen = true;
+                })
+                .id('overview.topics.empty.add')
+            }
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(Tokens.spaceL)
+        .backgroundColor(Colors.sheetCard)
+        .borderRadius(Tokens.radiusCard)
+        .margin({ left: Tokens.spaceL, right: Tokens.spaceL })
+        .id('overview.topics.empty')
       }
     }
     .width('100%')
@@ -670,12 +729,14 @@ export struct ConversationTopicsSection {
     .backgroundColor(Colors.sheetBackground)
     .bindSheet($$this.addOpen, this.addTopicForm(), {
       height: SheetSize.MEDIUM,
+      keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
       dragBar: true,
       showClose: false,
       backgroundColor: Colors.sheetBackground
     })
     .bindSheet(this.resolvingTopic !== null, this.resolveTopicForm(), {
       height: SheetSize.MEDIUM,
+      keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
       dragBar: true,
       showClose: false,
       backgroundColor: Colors.sheetBackground,

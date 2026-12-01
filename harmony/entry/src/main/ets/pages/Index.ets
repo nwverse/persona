@@ -280,6 +280,8 @@ struct Index {
   @Local private storageUsageRow: ResourceRow | undefined = undefined;
   @Local private topicsSheetShown: boolean = false;
   @Local private topicsConversationId: string = '';
+  @Local private closeSpaceSheetOpen: boolean = false;
+  @Local private closeSpaceDismissRevision: number = 0;
   @Local private forkSessionTarget: string = '';
   private directionPermissionsTarget:string='';
   private pairingSettingsOwner:string='';
@@ -628,6 +630,7 @@ struct Index {
       this.ownerApprovalSheetShown ||
       this.storageUsageSheetShown ||
       this.topicsSheetShown ||
+      this.closeSpaceSheetOpen ||
       this.tokenUsageOpen ||
       this.chatTitleMenuVisible ||
       this.chatBodyMenuVisible ||
@@ -1286,6 +1289,7 @@ struct Index {
       this.ownerApprovalSheetShown ||
       this.storageUsageSheetShown ||
       this.topicsSheetShown ||
+      this.closeSpaceSheetOpen ||
       this.tokenUsageOpen ||
       !!this.messageLift.current;
   }
@@ -1752,11 +1756,13 @@ struct Index {
   }
   private toastBottomOffset(): number {
     const ui = this.getUIContext();
-    const bottomInset = this.environment.safeBottomPx > 0 ? ui.px2vp(this.environment.safeBottomPx) : 0;
     const keyboardVp = this.environment.keyboardHeightPx > 0 ? ui.px2vp(this.environment.keyboardHeightPx) : 0;
     if (keyboardVp > 0) {
-      return keyboardVp + 68;
+      return 16;
     }
+    const bottomInset = this.environment.safeBottomPx > 0 && this.environment.windowHeightPx > 0
+      ? Math.max(0, ui.px2vp(this.environment.windowHeightPx - this.environment.safeBottomPx))
+      : 0;
     return Math.max(16, bottomInset) + 74;
   }
   private dismissTopOverlay(): boolean {
@@ -1784,6 +1790,7 @@ struct Index {
     if (this.pushInterceptsSheetShown) { this.pushInterceptsSheetShown = false; return true; }
     if (this.ownerApprovalSheetShown) { this.ownerApprovalSheetShown = false; return true; }
     if (this.storageUsageSheetShown) { this.storageUsageSheetShown = false; return true; }
+    if (this.closeSpaceSheetOpen) { this.closeSpaceDismissRevision++; return true; }
     if (this.topicsSheetShown) { this.topicsSheetShown = false; return true; }
     if (this.tokenUsageOpen) { this.tokenUsageOpen = false; return true; }
     if (this.activityVisible) { this.activityVisible = false; this.activityRow = undefined; return true; }
@@ -3350,7 +3357,7 @@ struct Index {
     AgentListPage({ projectCatalog:this.projectCatalog,
       onRepositoryOpen:(kind:string,key:string) => this.openAgentRepositoryRoute(kind,key),
       onRepositoryChanged:(tree:ProjectWorktree,change:WorktreeChange) => { this.worktreeChanged(tree,change,'agent_repositories',():boolean => this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo' && (this.wide() || !this.stack.size())).catch((err:Error) => this.model.reportError(err)); },
-      onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, dismissSearchRevision: this.dismissSearchRevision, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1, selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
+      onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, dismissSearchRevision: this.dismissSearchRevision, closeSpaceDismissRevision: this.closeSpaceDismissRevision, onCloseSpaceOpenChange: (open: boolean) => { this.closeSpaceSheetOpen = open; }, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1, selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
       onOpen: (row: ResourceRow) => this.openRow(row), onVisible: (row: ResourceRow, ratio: number) => {
         this.rowVisibility.set(this.model.scope() + row.key(), ratio); if (row.key() === this.detailModel.selected.key()) this.visibilityEpoch++;
       } })

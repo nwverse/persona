@@ -1,6 +1,6 @@
 import type { AgentDecisionCard, AgentDecisionQueue } from './AgentDecisionQueue';
 import { interactionIsDelegated } from './InteractionDecision';
-import { rowView } from './AgentViews';
+import { rowView, viewStatusKey } from './AgentViews';
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import type { AgentListAdapter } from '../core/AgentListAdapter';
@@ -239,7 +239,7 @@ export class AgentWorkspace {
     this.quickFilter = 'all'; this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = [];
     this.keepSeenUnread = client.keepSeenUnread === true;
     this.filterKept = this.keepSeenUnread ? (this.retainedKeptByScope.get(this.viewScope) || []).slice() : [];
-    this.keptSeenCount = this.filterKept.length;
+    this.keptSeenCount = 0;
     this.preferredGrouping = this.defaultGrouping; this.groupingMode = this.defaultGrouping;
     this.supportsTodos = false; this.supportsDirections = false;
     this.machineFilter = ''; this.search = ''; this.history = false; this.selectedKey = '';
@@ -1062,16 +1062,28 @@ export class AgentWorkspace {
       const row = byId.get(id);
       return row ? [row] : [];
     });
+    const unreadSet = new Set<string>(unreadIds);
+    const activeUnreadSet = new Set<string>();
+    this.sourceRows.forEach((row: ResourceRow) => {
+      const id = coreRowId(row);
+      const v = rowView(row);
+      const isUnread = unreadSet.has(id) || (v ? viewStatusKey(v) === 'unread' : Wire.text(row.data(), 'state') === 'unread');
+      if (isUnread) activeUnreadSet.add(id);
+    });
     if (this.quickFilter !== 'all' && !this.readingDetail) {
       const nextKept = new Set<string>(this.filterKept.filter((id: string) => byId.has(id)));
       groups.forEach((group) => group.rows.forEach((id: string) => { if (byId.has(id)) nextKept.add(id); }));
       this.filterKept = Array.from(nextKept);
-      this.keptSeenCount = this.filterKept.length;
+      this.keptSeenCount = this.quickFilter === 'unread'
+        ? this.filterKept.filter((id: string) => !activeUnreadSet.has(id)).length
+        : 0;
       if (this.keepSeenUnread && this.viewScope) this.retainedKeptByScope.set(this.viewScope, this.filterKept.slice());
     } else if (this.quickFilter === 'all' && this.filterKept.length) {
       this.filterKept = [];
       this.keptSeenCount = 0;
       if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
+    } else if (this.quickFilter !== 'unread') {
+      this.keptSeenCount = 0;
     }
     if (this.readingDetail && !this.freezeSuppressed && this.frozenGroups) {
       const frozenIds = new Set<string>(this.frozenGroups.flatMap((group) => group.memberIds));

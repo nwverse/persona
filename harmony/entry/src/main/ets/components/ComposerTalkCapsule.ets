@@ -233,13 +233,16 @@ export struct ComposerTalkCapsuleButton {
   private startY: number = 0;
   private holdingTouch: boolean = false;
   private activeRunId: number = 0;
+  private heldOwner: string = '';
 
   @Monitor('owner', 'active')
   ownerOrActiveChanged(): void {
+    if (this.heldOwner && this.owner !== this.heldOwner) {
+      this.cancelSilently();
+      return;
+    }
     if (!this.active) {
       this.abandonInternal();
-    } else {
-      this.cancelSilently();
     }
   }
 
@@ -274,6 +277,7 @@ export struct ComposerTalkCapsuleButton {
   private cancelSilently(): void {
     this.holdingTouch = false;
     this.transcribing = false;
+    this.heldOwner = '';
     this.stopPulse();
     const run = this.dictation;
     this.dictation = undefined;
@@ -283,14 +287,15 @@ export struct ComposerTalkCapsuleButton {
   }
 
   private abandonInternal(): void {
-    if (!this.machine.isActive() && !this.holdingTouch) return;
+    if (!this.machine.isActive() && !this.holdingTouch && !this.transcribing) return;
     this.holdingTouch = false;
     this.transcribing = false;
     this.stopPulse();
     const run = this.dictation;
     this.dictation = undefined;
-    const owner = this.owner;
-    const preserved = this.machine.abandonHold(this.heard);
+    const owner = this.heldOwner || this.owner;
+    this.heldOwner = '';
+    const preserved = this.machine.abandonHold(this.heard, Tokens.maxMessage);
     run?.cancel();
     this.publishState();
     if (preserved !== this.draft) {
@@ -328,11 +333,12 @@ export struct ComposerTalkCapsuleButton {
     const runId = this.machine.runId;
     this.activeRunId = runId;
     const owner = this.owner;
+    this.heldOwner = owner;
     Haptics.tap();
     this.startPulse();
     this.publishState();
 
-    const valid = (): boolean => this.active && this.owner === owner && this.activeRunId === runId;
+    const valid = (): boolean => this.active && this.owner === owner && this.heldOwner === owner && this.activeRunId === runId;
     const listener: DictationListener = {
       listening: (): void => {},
       preview: (text: string): void => {
@@ -344,13 +350,14 @@ export struct ComposerTalkCapsuleButton {
         if (!valid()) return;
         this.stopPulse();
         this.dictation = undefined;
+        this.heldOwner = '';
         if (this.transcribing) {
           this.transcribing = false;
-          const outcome = this.machine.releaseHold(text);
+          const outcome = this.machine.releaseHold(text, Tokens.maxMessage);
           this.publishState();
           this.applyReleaseOutcome(outcome, owner);
         } else {
-          const preserved = this.machine.abandonHold(text);
+          const preserved = this.machine.abandonHold(text, Tokens.maxMessage);
           this.holdingTouch = false;
           this.publishState();
           if (preserved !== this.draft) this.onAbandonText(preserved, owner);
@@ -360,11 +367,12 @@ export struct ComposerTalkCapsuleButton {
         if (!valid()) return;
         this.stopPulse();
         this.dictation = undefined;
+        this.heldOwner = '';
         const wasTranscribing = this.transcribing;
         this.holdingTouch = false;
         this.transcribing = false;
         if (wasTranscribing && this.machine.heard.trim()) {
-          const outcome = this.machine.releaseHold(this.machine.heard);
+          const outcome = this.machine.releaseHold(this.machine.heard, Tokens.maxMessage);
           this.publishState();
           this.applyReleaseOutcome(outcome, owner);
           return;
@@ -379,6 +387,7 @@ export struct ComposerTalkCapsuleButton {
           this.stopPulse();
           this.holdingTouch = false;
           this.transcribing = false;
+          this.heldOwner = '';
           this.dictation = undefined;
           this.machine.cancelActive();
           this.publishState();
@@ -404,10 +413,11 @@ export struct ComposerTalkCapsuleButton {
     if (!this.holdingTouch) return;
     this.holdingTouch = false;
     const zone = this.machine.zone;
-    const owner = this.owner;
+    const owner = this.heldOwner || this.owner;
     Haptics.tap();
     if (zone === 'slide-up-cancel') {
       this.stopPulse();
+      this.heldOwner = '';
       const run = this.dictation;
       this.dictation = undefined;
       this.machine.releaseHold('');
@@ -415,19 +425,17 @@ export struct ComposerTalkCapsuleButton {
       this.publishState();
       return;
     }
-    if (this.machine.heard.trim()) {
+    if (!this.dictation) {
       this.stopPulse();
-      const outcome = this.machine.releaseHold(this.machine.heard);
-      const run = this.dictation;
-      this.dictation = undefined;
-      run?.cancel();
+      this.heldOwner = '';
+      const outcome = this.machine.releaseHold(this.machine.heard, Tokens.maxMessage);
       this.publishState();
       this.applyReleaseOutcome(outcome, owner);
       return;
     }
     this.transcribing = true;
     this.publishState();
-    this.dictation?.finish();
+    this.dictation.finish();
   }
 
   private applyReleaseOutcome(outcome: TalkReleaseOutcome, owner: string): void {

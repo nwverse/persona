@@ -11759,6 +11759,26 @@
     {
       "name": "terminal_taken_back",
       "value": "ホストに制御が戻されました。"
+    },
+    {
+      "name": "topics_empty",
+      "value": "トピックはまだありません。"
+    },
+    {
+      "name": "space_changed",
+      "value": "閉じる前にスペースが変更されました。更新してやり直してください。"
+    },
+    {
+      "name": "inbox_retry_stale",
+      "value": "この受信トレイ項目は更新されました。"
+    },
+    {
+      "name": "inbox_retry_disabled",
+      "value": "設定またはポリシーでアシスタント処理が無効になっています。"
+    },
+    {
+      "name": "inbox_reply_policy_blocked",
+      "value": "返信ポリシーによりこの項目の自動再試行が制限されています。"
     }
   ]
 }

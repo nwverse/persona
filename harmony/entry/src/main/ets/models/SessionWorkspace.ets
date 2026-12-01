@@ -665,14 +665,14 @@ export class SessionWorkspace {
       if (Wire.text(event, 'machine_id') !== this.machineId || Wire.text(event, 'session_id') !== this.sessionId || this.tab !== 2) return;
       if (type === 'terminal.end') {
         const reason = Wire.text(event, 'reason');
-        if (reason === 'taken_back') {
+        if (reason === 'taken_back' || reason === 'taken') {
           this.terminalTakenBack = true;
           this.terminalControlState = 'off';
           this.terminalControlRequested = false;
           this.terminalFitted = false;
           this.terminalFitCols = 0;
           this.terminalFitRows = 0;
-          this.terminalError = 'terminal_taken_back';
+          this.terminalError = Wire.text(event, 'error') || 'terminal_taken_back';
         }
         return;
       }
@@ -702,14 +702,14 @@ export class SessionWorkspace {
           this.terminalError = '';
           return;
         }
-        if (nextState === 'taken_back') {
-          this.terminalControlState = 'off';
+        if (nextState === 'taken' || nextState === 'taken_back') {
+          this.terminalControlState = nextState;
           this.terminalControlRequested = false;
           this.terminalFitted = false;
           this.terminalFitCols = 0;
           this.terminalFitRows = 0;
           this.terminalTakenBack = true;
-          this.terminalError = 'terminal_taken_back';
+          this.terminalError = Wire.text(event, 'error') || 'terminal_taken_back';
           return;
         }
         this.terminalControlState = nextState;
