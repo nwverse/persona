@@ -58,4 +58,18 @@ for (const page of ["index.html", "en/index.html"]) {
     assert.match(declarations(oneColumn, ".faq-head"), /(?:^|;)position:static(?:;|$)/,
       "in one column a sticky heading sits on top of the questions scrolling under it");
   });
+
+  test(`${page}: an FAQ answer slides open, and snaps for readers who asked for less motion`, async () => {
+    const html = await readFile(new URL(`./public/${page}`, import.meta.url), "utf8");
+    const css = stylesheet(html);
+    const lessMotion = atRule(css, "@media (prefers-reduced-motion:reduce)");
+    assert.match(declarations(lessMotion, "*,*::before,*::after"), /transition:none/, "the reduced-motion rule is still the universal one checked here");
+    const always = css.replace(lessMotion, "");
+    assert.match(declarations(always, ".faq details::details-content"), /(?:^|;)transition:[^;]*\bblock-size\b/,
+      "an answer's height is animated, so the cards under it slide instead of jumping its whole height in one frame");
+    assert.match(declarations(always, ".faq details"), /(?:^|;)interpolate-size:allow-keywords(?:;|$)/,
+      "a height can only be animated to auto with interpolate-size");
+    assert.match(declarations(lessMotion, ".faq details::details-content"), /(?:^|;)transition:none(?:;|$)/,
+      "* does not match ::details-content, so the answers keep sliding under reduced motion without a rule of their own");
+  });
 }
