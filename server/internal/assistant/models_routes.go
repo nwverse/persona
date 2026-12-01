@@ -136,6 +136,26 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 				p.Status, p.Limit = pause.Text(), pause
 			}
 		}
+		if circuit := s.purposeHealth.purposeSnapshot(p.ID, p.Effective.Provider, cmp.Or(config.Model, p.Effective.Model)); circuit != nil {
+			p.Circuit = circuit
+			if p.Status == modelUnverified && (circuit.State == assistantwire.PurposeCircuitOpen || circuit.State == assistantwire.PurposeCircuitHalfOpen) {
+				untilText := "-"
+				if !circuit.OpenUntil.IsZero() {
+					untilText = circuit.OpenUntil.In(s.location(ctx)).Format("15:04")
+				}
+				if circuit.ActiveFallback != "" {
+					p.Status = mc(l, "status_circuit_open_fallback", i18n.Args{
+						"failures": circuit.WindowFailures, "calls": circuit.WindowCalls,
+						"fallback": circuit.ActiveFallback, "until": untilText,
+					})
+				} else {
+					p.Status = mc(l, "status_circuit_open", i18n.Args{
+						"failures": circuit.WindowFailures, "calls": circuit.WindowCalls,
+						"until": untilText,
+					})
+				}
+			}
+		}
 	} else if p.Kind == "plugin" {
 		for _, provider := range providers {
 			if provider.ID == p.Effective.Provider && provider.Status != "" {

@@ -31,6 +31,11 @@ func (s *Service) modelUsageStore() modelUsageStore {
 // call added to the day's counts. A call that never ran (paused, nothing configured) or was stopped by its caller
 // (shutdown, an abandoned request; as kbCountedModel does) is neither.
 func (s *Service) countedClient(purpose, operation, provider string, c ai.Config) *ai.Client {
+	return s.countedClientWithHealth(purpose, operation, provider, c,
+		purposeHealthKey{Purpose: purpose, Provider: provider, Model: c.Model}, false, false)
+}
+
+func (s *Service) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey purposeHealthKey, isProbe, degradedPassthrough bool) *ai.Client {
 	route := "api"
 	if c.RunLauncher != "" {
 		route = "cli"
@@ -44,8 +49,12 @@ func (s *Service) countedClient(purpose, operation, provider string, c ai.Config
 		cliRan := errors.As(err, &cliQuota) || errors.As(err, &cliRateLimit)
 		paused, _ := modelPaused(err)
 		if u == (ai.Usage{}) && ((paused && !cliRan) || ai.IsNotConfigured(err) || errors.Is(err, context.Canceled)) {
+			if isProbe {
+				s.purposeHealth.releaseProbe(healthKey)
+			}
 			return
 		}
+		s.purposeHealth.record(healthKey, err, isProbe, degradedPassthrough, s.logf)
 		result := "ok"
 		if err != nil {
 			result = "error"

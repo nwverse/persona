@@ -762,6 +762,9 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	if u := unattendedReport(s.unattendedHandedOut()); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
+	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+		text = strings.TrimSpace(text + "\n\n" + sc)
+	}
 	if text != "" {
 		if main == "" {
 			return // nobody to tell yet: tried again on the next tick
