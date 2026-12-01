@@ -140,17 +140,6 @@ func sentinelAdded(before, after string) bool {
 	return false
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
-}
-
 // boxDraftMemory remembers, per pane, the last text the probe found typed, so a check of the same box again (a
 // retried change, a queued switch waiting on the box) refuses without typing into it once more. It never remembers a
 // suggestion: Tab turns the suggestion into typed text that reads the same.

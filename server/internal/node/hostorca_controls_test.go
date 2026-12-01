@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -170,7 +171,7 @@ func TestOrcaEffortChange(t *testing.T) {
 			shown := strings.TrimSpace(draft)
 			_, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "effort": "high"})
 			code, data := refusalOf(t, err)
-			if code != screen.InputDraft || data["draft"] != shown || !strings.Contains(err.Error(), shown) || strings.Contains(err.Error(), "grey") {
+			if code != screen.InputDraft || data["draft"] != shown || !strings.Contains(err.Error(), i18n.T(i18n.Default, "rpc-errors.effort_input_draft", i18n.Args{"draft": shown})) {
 				t.Fatalf("refusal %q %v: %v", code, data, err)
 			}
 			if w := orcaWritten(o); strings.Join(w, "|") != "z|\x7f" || orcaBoxShown(w, "run the tests", draft) != shown {
@@ -190,7 +191,7 @@ func TestOrcaEffortChange(t *testing.T) {
 	n, o, _ = orcaSession(t)
 	o.Handle("terminal.read", func(map[string]any) any { return orcaRead(orcaClaudeScreen(orcaManualFooter), "fix it") })
 	_, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "effort": "high"})
-	if code, data := refusalOf(t, err); code != screen.InputDraft || data["draft"] != "fix it" || !strings.Contains(err.Error(), "couldn’t tell") {
+	if code, data := refusalOf(t, err); code != screen.InputDraft || data["draft"] != "fix it" || !strings.Contains(err.Error(), i18n.T(i18n.Default, "rpc-errors.input_box_unclear", i18n.Args{"draft": "fix it"})) {
 		t.Fatalf("unclear box: %q %v: %v", code, data, err)
 	}
 	if w := orcaWritten(o); strings.Join(w, "|") != "z" {
