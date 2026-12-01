@@ -164,7 +164,8 @@ struct PersonaWidgetCard {
             .layoutWeight(1)
         }
         .width('100%')
-        .constraintSize({ minHeight: 24 })
+        .constraintSize({ minHeight: 44 })
+        .alignItems(VerticalAlign.Center)
         .onClick(() => this.openRoute('assistant'))
       } else {
         Row({ space: 8 }) {

@@ -73,6 +73,13 @@ async function applyWidgetSnapshot(context: common.Context, snapshot: WidgetSnap
     if (staleIds.length > 0) {
       const remaining = formIds.filter((id: string) => !staleIds.includes(id));
       await store.put(WIDGET_FORM_IDS_KEY, JSON.stringify(remaining));
+      const nextDims: Record<string, string> = {};
+      for (const key of Object.keys(dims)) {
+        if (!staleIds.includes(key)) {
+          nextDims[key] = dims[key];
+        }
+      }
+      await store.put(WIDGET_FORM_DIMS_KEY, JSON.stringify(nextDims));
     }
     await store.flush();
   } catch (_) {}

@@ -1887,31 +1887,72 @@ struct Index {
   private consumeContinuation(): void {
     if (!this.model.pendingContinuation || !this.model.ready) return;
     const state = decodeContinuationState(this.model.pendingContinuation);
-    if (!state) { this.model.pendingContinuation = ''; return; }
-    if (state.demoMode && !this.model.demo && !this.model.profile.id) {
-      this.model.useDemo();
+    if (!state) {
+      this.model.pendingContinuation = '';
+      this.model.clearPendingContinuationDraft();
+      return;
+    }
+    const isDemo = this.model.demo;
+    if (state.demoMode) {
+      if (!isDemo && !!this.model.profile.id) {
+        this.model.pendingContinuation = '';
+        this.model.clearPendingContinuationDraft();
+        return;
+      }
+      if (!isDemo && !this.model.profile.id) {
+        this.model.useDemo();
+      }
+    } else {
+      if (isDemo || (!!state.profileScope && !!this.model.profile.id && this.model.profile.id !== state.profileScope)) {
+        this.model.pendingContinuation = '';
+        this.model.clearPendingContinuationDraft();
+        return;
+      }
     }
     if (!this.model.profile.id || this.navigationRestoredScope !== this.model.scope()) return;
+    const currentScope = this.model.demo ? 'demo' : this.model.profile.id;
+    if (!state.demoMode && state.profileScope && currentScope !== state.profileScope) {
+      this.model.pendingContinuation = '';
+      this.model.clearPendingContinuationDraft();
+      return;
+    }
     this.model.pendingContinuation = '';
     this.spacesShown = false;
     this.phoneSettingsShown = false;
     const sectionSpaces: readonly string[] = ['persona', 'agents', 'inbox', 'settings', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications'];
+    let matchedTarget: ResourceRow | undefined = undefined;
     if ((state.routeKind === 'session' || state.routeKind === 'conversation') && state.machineId && state.sessionId) {
       const pool = state.routeKind === 'session' ? this.model.sessions : this.model.conversations;
-      const target = pool.find((item: ResourceRow) => item.machine === state.machineId && (item.session || item.id) === state.sessionId);
-      if (target) {
-        this.openPickedChat(target);
-      } else if (state.section >= 0 && state.section < sectionSpaces.length) {
-        this.openSpace(sectionSpaces[state.section]);
+      matchedTarget = pool.find((item: ResourceRow) => item.machine === state.machineId && (item.session || item.id) === state.sessionId);
+    }
+    if (matchedTarget) {
+      const targetSid = matchedTarget.session || matchedTarget.id;
+      const alreadySelected = this.model.selected.machine === matchedTarget.machine &&
+        (this.model.selected.session || this.model.selected.id) === targetSid;
+      if (alreadySelected && !this.model.draftLoading) {
+        if (state.draftPreview && !this.model.draft.trim()) {
+          this.model.updateDraft(state.draftPreview);
+        }
+      } else {
+        if (state.draftPreview) {
+          this.model.setPendingContinuationDraft(currentScope, matchedTarget.machine, targetSid, state.draftPreview);
+        }
+        this.openPickedChat(matchedTarget);
       }
     } else if (state.section >= 0 && state.section < sectionSpaces.length) {
+      if (state.draftPreview && state.section === 0) {
+        if (this.model.selected.id && this.model.selected.id === this.model.mainId && !this.model.draftLoading) {
+          if (!this.model.draft.trim()) {
+            this.model.updateDraft(state.draftPreview);
+          }
+        } else if (this.model.mainId) {
+          this.model.setPendingContinuationDraft(currentScope, this.model.mainMachineId, this.model.mainId, state.draftPreview);
+        }
+      }
       this.openSpace(sectionSpaces[state.section]);
     }
     if (state.workbenchTab > 0 && this.wide() && this.foldLayout.supportsInspector) {
       this.switchFoldWorkbenchTab(state.workbenchTab);
-    }
-    if (state.draftPreview && !this.model.draft.trim()) {
-      this.model.updateDraft(state.draftPreview);
     }
   }
   @Monitor('model.pendingXiaoYiRoute', 'model.ready') xiaoYiRouteChanged(): void { this.consumeXiaoYiRoute(); }

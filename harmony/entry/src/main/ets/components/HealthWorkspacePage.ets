@@ -57,24 +57,30 @@ export struct HealthWorkspacePage {
   @Local private healthSyncEnabled: boolean = false;
   @Local private healthSyncState: HealthKitSyncState = 'unavailable';
   @Local private healthSyncSummary: HealthKitDailySummary | undefined = undefined;
+  @Local private healthSyncBusy: boolean = false;
   private active: boolean = false;
   private routedKey: string = '';
   private pickerRevision: number = 0;
+  private healthSyncRevision: number = 0;
 
   aboutToAppear(): void {
-    this.active = true; this.routedKey = ''; this.pickerRevision++;
+    this.active = true; this.routedKey = ''; this.pickerRevision++; this.healthSyncRevision++;
     this.syncRowBindings();
     this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
     this.refreshHealthKitSyncState().catch(() => {});
   }
   aboutToDisappear(): void {
-    this.active = false; this.pickerRevision++; this.pickerBusy = false; this.pickerError = ''; this.workspace.hide();
+    this.active = false; this.pickerRevision++; this.healthSyncRevision++; this.pickerBusy = false; this.pickerError = ''; this.healthSyncBusy = false; this.workspace.hide();
   }
 
   @Monitor('row') rowChanged(): void { if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined); }
   @Monitor('list') listChanged(): void { if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined); }
   @Monitor('model.profile') profileChanged(): void {
-    this.pickerRevision++; this.pickerBusy = false; this.pickerError = '';
+    this.pickerRevision++; this.healthSyncRevision++; this.pickerBusy = false; this.pickerError = '';
+    this.healthSyncEnabled = false;
+    this.healthSyncState = 'unavailable';
+    this.healthSyncSummary = undefined;
+    this.healthSyncBusy = false;
     this.syncRowBindings();
     if (this.active) {
       this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
@@ -83,6 +89,7 @@ export struct HealthWorkspacePage {
   }
   @Monitor('model.connected', 'model.features') connectionChanged(): void {
     if (!this.active) return;
+    this.healthSyncRevision++;
     if (this.model.connected) this.workspace.refresh().catch(() => undefined);
     else this.workspace.intake.close();
   }
@@ -414,46 +421,85 @@ export struct HealthWorkspacePage {
     return this.model.demo || this.model.profile.id === 'demo';
   }
 
+  private isHealthSyncCurrent(rev: number, scope: string): boolean {
+    return this.active && rev === this.healthSyncRevision && scope === this.model.scope() && !this.isDemoSession();
+  }
+
   private async refreshHealthKitSyncState(): Promise<void> {
+    const rev = ++this.healthSyncRevision;
+    const scope = this.model.scope();
     if (this.isDemoSession()) {
       this.healthSyncEnabled = false;
+      this.healthSyncState = 'unavailable';
       this.healthSyncSummary = undefined;
+      this.healthSyncBusy = false;
       return;
     }
     const host = this.getUIContext().getHostContext();
-    const scope = this.model.scope();
-    this.healthSyncEnabled = await nativeHealthSync.isOptedIn(host, scope);
-    this.healthSyncState = await nativeHealthSync.checkStatus(host);
+    const optedIn = await nativeHealthSync.isOptedIn(host, scope);
+    if (!this.isHealthSyncCurrent(rev, scope)) return;
+    this.healthSyncEnabled = optedIn;
+    const status = await nativeHealthSync.checkStatus(host);
+    if (!this.isHealthSyncCurrent(rev, scope)) return;
+    this.healthSyncState = status;
   }
 
   private async toggleHealthKitSync(enabled: boolean): Promise<void> {
     if (this.isDemoSession()) return;
-    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const rev = ++this.healthSyncRevision;
     const scope = this.model.scope();
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     this.healthSyncEnabled = enabled;
-    await nativeHealthSync.setOptIn(host, scope, enabled);
-    if (enabled) {
-      this.healthSyncState = await nativeHealthSync.requestAuthorization(host);
-      if (this.healthSyncState === 'ready') {
-        await this.triggerHealthKitSyncNow();
+    this.healthSyncBusy = true;
+    try {
+      await nativeHealthSync.setOptIn(host, scope, enabled);
+      if (!this.isHealthSyncCurrent(rev, scope)) return;
+      if (enabled) {
+        const authState = await nativeHealthSync.requestAuthorization(host);
+        if (!this.isHealthSyncCurrent(rev, scope) || !this.healthSyncEnabled) return;
+        this.healthSyncState = authState;
+        if (authState === 'ready') {
+          await this.runHealthKitSyncNow(rev, scope);
+        }
+      } else {
+        this.healthSyncSummary = undefined;
+        const status = await nativeHealthSync.checkStatus(host);
+        if (!this.isHealthSyncCurrent(rev, scope)) return;
+        this.healthSyncState = status;
       }
-    } else {
-      this.healthSyncState = await nativeHealthSync.checkStatus(host);
+    } finally {
+      if (rev === this.healthSyncRevision) {
+        this.healthSyncBusy = false;
+      }
     }
   }
 
-  private async triggerHealthKitSyncNow(): Promise<void> {
-    if (this.isDemoSession() || this.healthSyncState === 'syncing') return;
-    Haptics.tap();
+  private async runHealthKitSyncNow(rev: number, scope: string): Promise<void> {
+    if (!this.isHealthSyncCurrent(rev, scope) || !this.healthSyncEnabled) return;
     this.healthSyncState = 'syncing';
     const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     const waterMl = this.workspace.intake.data?.water.today ?? 0;
     const proteinGrams = this.workspace.intake.data?.protein.today ?? 0;
     const result = await nativeHealthSync.syncDailySummary(host, waterMl, proteinGrams);
-    if (!this.active) return;
+    if (!this.isHealthSyncCurrent(rev, scope) || !this.healthSyncEnabled) return;
     this.healthSyncState = result.state;
     if (result.summary) {
       this.healthSyncSummary = result.summary;
+    }
+  }
+
+  private async triggerHealthKitSyncNow(): Promise<void> {
+    if (this.isDemoSession() || !this.healthSyncEnabled || this.healthSyncBusy || this.healthSyncState === 'syncing') return;
+    Haptics.tap();
+    const rev = ++this.healthSyncRevision;
+    const scope = this.model.scope();
+    this.healthSyncBusy = true;
+    try {
+      await this.runHealthKitSyncNow(rev, scope);
+    } finally {
+      if (rev === this.healthSyncRevision) {
+        this.healthSyncBusy = false;
+      }
     }
   }
 
@@ -530,7 +576,7 @@ export struct HealthWorkspacePage {
             .fontColor(Colors.ink)
             .backgroundColor(Colors.control)
             .constraintSize({ minHeight: Tokens.controlBar })
-            .enabled(this.healthSyncEnabled && this.healthSyncState !== 'syncing')
+            .enabled(this.healthSyncEnabled && !this.healthSyncBusy && this.healthSyncState !== 'syncing')
             .onClick(() => { this.triggerHealthKitSyncNow().catch(() => {}); })
             .id('health.kit.sync.now')
         }

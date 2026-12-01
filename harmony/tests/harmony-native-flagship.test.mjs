@@ -15,6 +15,7 @@ import {
 import {
   CONTINUATION_MAX_DRAFT_PREVIEW_LEN,
   CONTINUATION_MAX_ID_LEN,
+  CONTINUATION_MAX_PROFILE_SCOPE_LEN,
   CONTINUATION_STATE_VERSION,
   decodeContinuationState,
   encodeContinuationState
@@ -112,6 +113,7 @@ test('ContinuationState whitelists navigation fields, strips all secrets, and cl
     draftPreview: 'hello\r\n' + 'a'.repeat(2500),
     workbenchTab: 9,
     demoMode: true,
+    profileScope: 'hub-ignored-in-demo',
     token: 'top-secret-token',
     password: 'pw',
     secret: 'secret-value-xyz',
@@ -138,6 +140,31 @@ test('ContinuationState whitelists navigation fields, strips all secrets, and cl
   assert.equal(decoded.draftPreview.includes('\r'), false);
   assert.equal(decoded.workbenchTab, 2);
   assert.equal(decoded.demoMode, true);
+  assert.equal(decoded.profileScope, 'demo');
+
+  const realHubEncoded = encodeContinuationState({
+    section: 1,
+    routeKind: 'session',
+    machineId: 'm1',
+    sessionId: 's1',
+    demoMode: false,
+    profileScope: 'hub-alpha-' + 'x'.repeat(120)
+  });
+  const realHubDecoded = decodeContinuationState(realHubEncoded);
+  assert.ok(realHubDecoded);
+  assert.equal(realHubDecoded.demoMode, false);
+  assert.equal(realHubDecoded.profileScope.length, CONTINUATION_MAX_PROFILE_SCOPE_LEN);
+  assert.equal(realHubDecoded.profileScope.startsWith('hub-alpha-'), true);
+
+  for (const unsafeScope of ['https://hub.example.com', 'user@hub.example', 'token=abc', 'Bearer xyz', 'hub 1']) {
+    const cleaned = decodeContinuationState(encodeContinuationState({
+      section: 2,
+      demoMode: false,
+      profileScope: unsafeScope
+    }));
+    assert.ok(cleaned);
+    assert.equal(cleaned.profileScope, '', `unsafe profileScope must be stripped: ${unsafeScope}`);
+  }
 
   assert.equal(encodeContinuationState({ section: 0, routeKind: '', machineId: '', sessionId: '', draftPreview: '   ', workbenchTab: 0, demoMode: false }), '');
   assert.equal(decodeContinuationState(''), undefined);

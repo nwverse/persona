@@ -6,6 +6,7 @@
 export const CONTINUATION_STATE_VERSION: number = 1;
 export const CONTINUATION_MAX_SECTION: number = 11;
 export const CONTINUATION_MAX_ID_LEN: number = 128;
+export const CONTINUATION_MAX_PROFILE_SCOPE_LEN: number = 80;
 export const CONTINUATION_MAX_DRAFT_PREVIEW_LEN: number = 2000;
 export const CONTINUATION_MAX_WORKBENCH_TAB: number = 2;
 
@@ -18,7 +19,10 @@ export interface ContinuationState {
   draftPreview: string;
   workbenchTab: number;
   demoMode: boolean;
+  profileScope: string;
 }
+
+export type ContinuationSnapshot = ContinuationState;
 
 export interface ContinuationStateInput {
   version?: number;
@@ -29,6 +33,7 @@ export interface ContinuationStateInput {
   draftPreview?: string;
   workbenchTab?: number;
   demoMode?: boolean;
+  profileScope?: string;
 }
 
 const ALLOWED_ROUTE_KINDS: readonly string[] = [
@@ -72,6 +77,22 @@ function sanitizeDraftPreview(value: Object | string | undefined): string {
   return clean;
 }
 
+function sanitizeProfileScope(value: Object | string | undefined): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/:\/\/|[@?=#\s]/.test(trimmed)) return '';
+  if (/\b(?:bearer|token|password|secret|cookie|auth)\b/i.test(trimmed)) return '';
+  let clean = '';
+  for (let i = 0; i < trimmed.length && clean.length < CONTINUATION_MAX_PROFILE_SCOPE_LEN; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code >= 0x21 && code !== 0x7f) {
+      clean += trimmed.charAt(i);
+    }
+  }
+  return clean;
+}
+
 function sanitizeRouteKind(value: Object | string | undefined): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -106,6 +127,8 @@ export function buildContinuationState(input: ContinuationStateInput | Record<st
     }
     version = Math.floor(versionRaw);
   }
+  const demoMode = rec['demoMode'] === true;
+  const rawScope = sanitizeProfileScope(rec['profileScope']);
   const state: ContinuationState = {
     version: version,
     section: clampInt(rec['section'], 0, CONTINUATION_MAX_SECTION, 0),
@@ -114,7 +137,8 @@ export function buildContinuationState(input: ContinuationStateInput | Record<st
     sessionId: sanitizeIdField(rec['sessionId']),
     draftPreview: sanitizeDraftPreview(rec['draftPreview']),
     workbenchTab: clampInt(rec['workbenchTab'], 0, CONTINUATION_MAX_WORKBENCH_TAB, 0),
-    demoMode: rec['demoMode'] === true
+    demoMode: demoMode,
+    profileScope: demoMode ? 'demo' : rawScope
   };
   return hasRestorableContent(state) ? state : undefined;
 }

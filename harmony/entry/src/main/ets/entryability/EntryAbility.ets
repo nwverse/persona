@@ -113,7 +113,8 @@ export default class EntryAbility extends UIAbility {
       sessionId: client.selected.session || client.selected.id,
       draftPreview: client.draft,
       workbenchTab: client.continuationWorkbenchTab,
-      demoMode: client.demo
+      demoMode: client.demo,
+      profileScope: client.demo ? 'demo' : client.profile.id
     });
     if (!encoded) return AbilityConstant.OnContinueResult.REJECT;
     wantParam['personaContinuation'] = encoded;

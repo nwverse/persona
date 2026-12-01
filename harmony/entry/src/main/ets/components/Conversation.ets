@@ -3135,9 +3135,12 @@ export struct Conversation {
     }
     return extracted;
   }
+  private canAcceptDrop(): boolean {
+    return this.composerAvailable() && !this.sending && !this.model.draftLoading;
+  }
   private handleComposerDrop(event: DragEvent): void {
     this.dropHighlighted = false;
-    if (!this.composerAvailable() || this.sending || this.model.draftLoading) {
+    if (!this.canAcceptDrop()) {
       event.setResult(DragResult.DRAG_FAILED);
       return;
     }
@@ -3148,18 +3151,21 @@ export struct Conversation {
       rawRecords = [];
     }
     const payload = sanitizeDropRecords(rawRecords);
-    if (payload.texts.length === 0 && payload.uris.length === 0) {
-      event.setResult(DragResult.DRAG_FAILED);
-      if (payload.rejectedCount > 0) {
-        toastCenter.error(tr('composer_drop_rejected'));
-      }
-      return;
-    }
+    let handled = 0;
     if (payload.texts.length > 0) {
       this.model.updateDraft(mergeDroppedTextIntoDraft(this.model.draft, payload.texts.join('\n'), Tokens.maxMessage));
+      handled++;
     }
     if (payload.uris.length > 0 && !this.model.demo) {
       this.attachments.addDroppedUris(payload.uris).catch(() => {});
+      handled++;
+    }
+    if (handled === 0) {
+      event.setResult(DragResult.DRAG_FAILED);
+      if (payload.rejectedCount > 0 || (this.model.demo && payload.uris.length > 0)) {
+        toastCenter.error(tr('composer_drop_rejected'));
+      }
+      return;
     }
     Haptics.tap();
     toastCenter.success(tr('composer_drop_added'));
@@ -3332,7 +3338,7 @@ export struct Conversation {
         uniformTypeDescriptor.UniformDataType.IMAGE,
         uniformTypeDescriptor.UniformDataType.FILE_URI
       ])
-      .onDragEnter(() => { if (this.composerAvailable()) this.dropHighlighted = true; })
+      .onDragEnter(() => { if (this.canAcceptDrop()) this.dropHighlighted = true; })
       .onDragLeave(() => { this.dropHighlighted = false; })
       .onDrop((event: DragEvent) => { this.handleComposerDrop(event); })
       .animation(Motion.layout(this.environment.reduceMotion))
