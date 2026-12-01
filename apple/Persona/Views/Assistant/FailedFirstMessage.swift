@@ -2,8 +2,9 @@ import SwiftUI
 
 /// A space's own first message whose start failed (Health's, a domain space's; #19500), drawn over the space page's
 /// composer as Persona's new conversation draws its own (#1368, `FirstMessagePending`): the chat's failed bubble, whose
-/// red mark's menu has Resend and Delete, and under it why (`StartErrorNote`; a refusal with a card of its own has no
-/// reason here). While it is there the page's composer sends nothing; what is typed meanwhile stays in the composer.
+/// red mark's menu has Resend and Delete, and under it why (`StartErrorNote`; a space's message keeps the reason of a
+/// refusal too, as its page has no readiness card). While it is there the page's composer sends nothing; what is typed
+/// meanwhile stays in the composer.
 struct FailedFirstMessage: View {
     var message: FailedStart.Message
     var resend: () -> Void

@@ -20,7 +20,8 @@ final class FailedStart {
         /// It is unclear whether the conversation started (cut off on the way, `202 unknown`, no answer at all):
         /// Resend asks the hub about `op` before choosing an op id.
         var mayHaveStarted: Bool
-        /// Why, for the line over the composer; nil when the readiness card says it (`CodedFailure`).
+        /// Why, for the line over the composer; nil when the readiness card says it (`CodedFailure`), which only Persona's
+        /// page has: a space's message keeps the reason of a refusal too (#19500).
         var reason: String?
         var at: Date
         /// The manager whose Persona page it was sent from (`AppModel.assistantManagerID`), nil for the default's: that

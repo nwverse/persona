@@ -1051,7 +1051,9 @@ struct AssistantView: View {
     /// Resend on a failed first message (the one this page shows, `shownFailure`, or a space page's own): the op id a
     /// chat's Resend would choose (`FailedStart.resendOp`), then the start.
     private func resend(_ m: FailedStart.Message?) {
-        guard let m, let api = model.api else { return }
+        // A start under way holds every page's first message, Resend's too: a space's page still shows its own failed one,
+        // with its Resend, while another page's start spins up (#19500), and two starts would race for `pending`.
+        guard let m, pending == nil, let api = model.api else { return }
         if m.space == nil, let offline = model.assistantManagerOffline {
             model.toast = Toast(ManagerOfflineNote.text(offline), style: .error)
             return
@@ -1082,6 +1084,12 @@ struct AssistantView: View {
         // From Health: back to the root, which shows the message coming as for any new conversation.
         if space != nil {
             backToRoot()
+            #if os(iOS)
+            // The Sidebar layout keeps Health or a space as the page's root (#8359): the conversation is picked back here, as
+            // a start made with no conversation current (a Resend from the space's page after its start failed, #19500)
+            // changes no `assistantCurrent` that would leave the page.
+            if embedded, let unified, !unified.atRoot { unified.select(.conversation, path: navPath, contentChanged: true, fresh: true) }
+            #endif
             model.assistantCurrent = nil
         }
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
@@ -1129,13 +1137,15 @@ struct AssistantView: View {
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: false,
                                                   space: space, showsPage: model.showsPage(of: api))
+            // A space's page has no readiness card (#19500): its own failed message keeps the reason of a refusal too.
+            let reason = coded == nil || decision.failure != .show || space != nil ? error.shown : nil
             withAnimation(Theme.Motion.standard) {
                 if decision.clearPending { pending = nil }
                 if decision.failure == .show { model.readiness.failure = coded }
                 if decision.failure == .show || decision.failure == .record {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
                                                          mayHaveStarted: FailedStart.mayHaveStarted(error),
-                                                         reason: coded == nil || decision.failure != .show ? error.shown : nil, at: .now,
+                                                         reason: reason, at: .now,
                                                          manager: space == nil ? api.shownManager : nil))
                 }
             }

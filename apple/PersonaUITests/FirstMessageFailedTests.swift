@@ -113,11 +113,57 @@ final class FirstMessageFailedTests: XCTestCase {
                                               skipWithout: "needs the mock hub's domain spaces (MOCK_SPACES=1)")
     }
 
+    /// A refusal (a coded failure, here `launcher_missing`): Persona's page says what to do on its readiness card, which a
+    /// space's page does not have, so Health's own failed first message keeps the reason (#19500).
+    @MainActor func testHealthShowsTheReasonOfARefusal() throws {
+        try pageShowsItsOwnFailedFirstMessage(row: "sidebar-health", launch: ["-openShellPage", "health"], ready: "health-today",
+                                              shots: "health-refusal", code: "launcher_missing")
+    }
+
+    /// Resend from Health's own failed first message in the Sidebar layout, where Health is the page's root (#8359): the
+    /// page goes back to the conversation and shows the message going there, though no conversation was current after
+    /// the failed start (#19500; it stayed on Health with nothing going until the start ended).
+    @MainActor func testHealthResendGoesBackToTheConversationInTheSidebarLayout() throws {
+        guard let hub else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
+        try mock("n=0&delay=0")
+        app = launchPage(hub, ["-app.navigation", "sidebar"])
+        try openFromSidebar("sidebar-health", section: nil, skipWithout: nil)
+        XCTAssertTrue(app.descendants(matching: .any)["health-today"].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(composerField.waitForExistence(timeout: 40), "no composer on Health:\n\(app.debugDescription)")
+        if pageFailed.waitForExistence(timeout: 3) { // what an earlier run left
+            pageFailedMark.tap()
+            XCTAssertTrue(deleteItem.waitForExistence(timeout: 5))
+            deleteItem.tap()
+            XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
+        }
+        try mock("n=1&delay=0")
+        type(words, into: composerField)
+        app.buttons["shell-composer-send"].tap()
+        XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "the conversation keeps it:\n\(app.debugDescription)")
+        XCTAssertFalse(pageFailed.exists, "the page left Health for the conversation")
+
+        try openFromSidebar("sidebar-health", section: nil, skipWithout: nil)
+        XCTAssertTrue(pageFailed.waitForExistence(timeout: 15), "Health draws its own failed first message:\n\(app.debugDescription)")
+        shot("health-sidebar-failed")
+        try mock("n=0&delay=4") // long enough to see it going
+        pageFailedMark.tap()
+        let resend = app.buttons["重发"].firstMatch // i18n-ignore
+        XCTAssertTrue(resend.waitForExistence(timeout: 5))
+        resend.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "正在发送…")).firstMatch.waitForExistence(timeout: 5), // i18n-ignore
+                      "the conversation shows it going:\n\(app.debugDescription)")
+        XCTAssertFalse(pageFailed.exists, "the page left Health")
+        shot("health-sidebar-resending")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "正在发送…")).firstMatch.waitForNonExistence(timeout: 15)) // i18n-ignore
+        try mock("n=0&delay=0")
+    }
+
     /// The first message is sent from the page opened from the sidebar (`row`), as a person does; the second launch opens
     /// the page itself (`launch`), and nothing goes back to Persona's page after it. Looked up inside the page's
     /// `failed-first-message`: Persona's page under it draws the same message.
     @MainActor private func pageShowsItsOwnFailedFirstMessage(row: String, section: String? = nil, launch: [String], ready: String,
-                                                               shots: String, skipWithout: String? = nil) throws {
+                                                               shots: String, skipWithout: String? = nil,
+                                                               code: String = "assistant_in_doubt") throws {
         guard let hub else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
         try mock("n=0&delay=0")
         app = launchPage(hub, [])
@@ -130,7 +176,7 @@ final class FirstMessageFailedTests: XCTestCase {
             deleteItem.tap()
             XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         }
-        try mock("n=1&delay=0")
+        try mock("n=1&delay=0&code=\(code)")
         type(words, into: composerField)
         app.buttons["shell-composer-send"].tap()
         XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
