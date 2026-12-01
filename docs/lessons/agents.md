@@ -2004,3 +2004,12 @@ worker. Its check budget must cover the pre-spawn shared-capacity admission wait
 timing out must remove that queued admission so it cannot start late. A caller joining someone else's startup bounds
 only its own wait and must not cancel the owner. Test both no late start after capacity is released and a later check
 passing once capacity is available.
+
+
+## A history scan gap is not a live turn transition (#19589)
+
+When the bounded Codex home scan cannot finish, clear the row's controls as before, but ask the unique ready app-server
+owner for its current turn status. Replacing that connected owner's working/done state with unknown made the Web work
+indicator oscillate on each history refresh. Never reuse a cached working status: a disconnected, provisional or
+ambiguous owner still yields unknown. Cover working, blocked, done and idle, plus each ownership refusal, in the
+blocked-index regression.

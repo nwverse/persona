@@ -244,9 +244,9 @@ func waitCodexScanWithin(done <-chan struct{}, started, deadline time.Time, scan
 }
 
 // A home which is slow to scan retains the identity and context the node last confirmed.
-// The current process, permissions and actions are unknown until the next successful read.
-func unavailableCodexRow(s proto.Session) proto.Session {
-	return proto.Session{
+// Controls remain unavailable until a successful read; a connected owner can still report the live turn.
+func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
+	row := proto.Session{
 		SessionID: s.SessionID, Agent: s.Agent, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
 		Title: s.Title, Cwd: s.Cwd, WorkspaceCwd: s.WorkspaceCwd, RepoRoot: s.RepoRoot, Worktree: s.Worktree,
 		Branch: s.Branch, Model: s.Model, Effort: s.Effort, UpdatedAt: s.UpdatedAt,
@@ -254,4 +254,11 @@ func unavailableCodexRow(s proto.Session) proto.Session {
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID,
 		IsSubagent: s.IsSubagent, Status: proto.StatusUnknown, Capabilities: &proto.SessionCapabilities{},
 	}
+	// History I/O and a live turn are separate sources. A unique connected owner
+	// still knows the current turn even when its rollout directory cannot be read.
+	// Keep controls fail-closed; never reuse the previous row's working state.
+	if _, thread, err := n.codexOwner(s.SessionID); err == nil {
+		row.Status = thread.status
+	}
+	return row
 }

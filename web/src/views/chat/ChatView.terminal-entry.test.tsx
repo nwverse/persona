@@ -180,10 +180,18 @@ it("keeps the chosen terminal mounted across a temporary inventory or session me
   expect(terminal!.closest("[inert]")).not.toBeNull();
 });
 
-it("does not open a terminal on a history-only cold visit", async () => {
+it("keeps an explicit terminal URL on an unavailable surface for a history-only cold visit", async () => {
   const { navigate } = await import("../../lib/router");
   act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
   await open(<ChatView mid="mac" sid="s1" inPage terminalAvailable={false} />,
     row({ source_kind: "codex_history", capabilities: { read: true } }));
   expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  expect(host.querySelector("[data-terminal-unavailable]")).not.toBeNull();
+  expect(host.querySelector("[data-terminal-unavailable]")!.closest("[inert]")).toBeNull();
+  act(() => applyCompleteSessions([row()]));
+  act(() => root.render(<ChatView mid="mac" sid="s1" inPage terminalAvailable />));
+  await settle();
+  expect(host.querySelector("[data-terminal-unavailable]")).toBeNull();
+  expect(host.querySelector("[data-test-terminal]")).not.toBeNull();
+  expect(host.querySelector("[data-test-terminal]")!.closest("[inert]")).toBeNull();
 });
