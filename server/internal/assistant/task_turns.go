@@ -1317,7 +1317,8 @@ func (s *Service) restoreUnlinkedJudgment(ctx context.Context, t Todo, e taskTur
 
 func (s *Service) missingPendingTurnAgent(ctx context.Context, t Todo, agents []proto.Session) (proto.Session, bool) {
 	e, ok := s.turnOf(ctx, t.ID)
-	if !ok || e.State != turnDone || e.Judged != nil || e.Key == "" ||
+	if !ok || e.State != turnDone || e.Key == "" ||
+		e.Judged != nil && (e.deferredAction() == nil || e.settled()) ||
 		autoDoneSkip(t, e.Work, true) != "" {
 		return proto.Session{}, false
 	}

@@ -2426,7 +2426,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	}
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
-			if err := s.taskCloseSnapshotError(t, time.Now()); err != nil {
+			if err := s.taskCloseSnapshotError(t, s.taskActivityNow()); err != nil {
 				return err
 			}
 		}
@@ -2461,7 +2461,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	var activityErr error
 	_, doneKeys, ok := s.setTodoRow(id, row, func(t *Todo) bool {
 		if st == nil {
-			if activityErr = s.taskCloseSnapshotError(*t, time.Now()); activityErr != nil {
+			if activityErr = s.taskCloseSnapshotError(*t, s.taskActivityNow()); activityErr != nil {
 				return false
 			}
 		}
