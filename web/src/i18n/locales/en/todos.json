@@ -599,5 +599,7 @@
   "v2_live_filtered_count_one": "Showing {count} matching to-do",
   "v2_live_filtered_count_other": "Showing {count} matching to-dos",
   "v2_new_type_auto": "Type: Auto",
-  "v2_new_direction_none": "Direction: None"
+  "v2_new_direction_none": "Direction: None",
+  "v2_header_needs_you_jump": "Jump to items that need you",
+  "global_needs_you_view_all": "View all"
 }

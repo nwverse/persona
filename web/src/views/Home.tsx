@@ -30,6 +30,7 @@ import { getSession, useStore, withTaskRows } from "../lib/store";
 import { retryAgentList } from "../lib/sessions";
 import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxEntry, queueToSession, retryOutbox, retryOutboxEntry } from "../lib/outbox";
 import { homeTasks, type HomeTask } from "../lib/home-tasks";
+import { homeNeedsYouDecisions } from "../lib/home-needs-you";
 import { lazyPage } from "../lib/lazy-page";
 import { overviewActions, type ActionableComputer, type ActionableOutbox } from "../lib/overview-actions";
 import { useRoster } from "../lib/managers";
@@ -57,6 +58,7 @@ import { t } from "../i18n";
 import { markAllSeenLabel, STATE_LABEL, stateCount, stateName } from "../lib/state-labels";
 
 const OverviewMachineSection = lazyPage(() => import("./OverviewMachineSection").then((m) => m.OverviewMachineSection));
+const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.OverviewNeedsYouDecisions));
 
 function greeting() {
   const h = new Date().getHours();
@@ -82,8 +84,10 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
   const sessions = useMemo(() => heldAsWorking(answeredSessions(agentSessions, interactions, answered), scopedCards), [agentSessions, interactions, scopedCards, answered]);
   const outbox = useStore((s) => s.outbox);
   const roster = useRoster();
+  const todos = useScopedTodos();
+  const decisionTodos = useMemo(() => homeNeedsYouDecisions(todos), [todos]);
   const actionable = useMemo(() => overviewActions({ outbox, sessions: agentSessions, machines, roster }), [outbox, agentSessions, machines, roster]);
-  const needsCount = interactions.length + actionable.count;
+  const needsCount = interactions.length + decisionTodos.length + actionable.count;
   const loaded = useStore((s) => s.loaded);
   // connected, the hub's first answers are still on their way: "Loading", not "Connecting to the hub"
   const online = useStore((s) => s.conn === "online");
@@ -115,7 +119,6 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
   // they are, and the counts sentence takes its place)
   const lineState = failed ? t("home.agents_failed") : !loaded ? (online ? t("home.loading") : t("home.connecting")) : !(quiet && noMachines) && list === "loading" ? t("home.loading") : "";
   // every open task with where it stands (#6450, the web side of the Lark bot's /tasks)
-  const todos = useScopedTodos();
   const taskRows = useStore((s) => s.taskRows);
   // read as the Tasks page reads them: a card answered here moves its task at once too
   const tasks = useMemo(() => homeTasks(todos, answeredLookup(withTaskRows(makeSessionLookup(agentSessions), taskRows), scopedCards, answered)), [todos, agentSessions, taskRows, scopedCards, answered]);
@@ -219,8 +222,13 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
             </Collapse>
           );
         })}
-        {actionable.outbox.map((item, i) => <FailedOutboxRow key={item.key} item={item} i={interactions.length + i} machine={name(item.mid)} />)}
-        {actionable.computers.map((item, i) => <ComputerActionRow key={item.key} item={item} i={interactions.length + actionable.outbox.length + i} machines={machines} />)}
+        {decisionTodos.length > 0 && (
+          <Suspense fallback={null}>
+            <OverviewNeedsYouDecisions todos={decisionTodos} />
+          </Suspense>
+        )}
+        {actionable.outbox.map((item, i) => <FailedOutboxRow key={item.key} item={item} i={interactions.length + decisionTodos.length + i} machine={name(item.mid)} />)}
+        {actionable.computers.map((item, i) => <ComputerActionRow key={item.key} item={item} i={interactions.length + decisionTodos.length + actionable.outbox.length + i} machines={machines} />)}
       </Group>
     ),
     waiting_on_computer: loaded && groups.needs.length > 0 && (

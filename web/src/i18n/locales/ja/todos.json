@@ -583,5 +583,7 @@
   "v2_direction_active_count": "{count} 件の進行中タスク",
   "v2_live_filtered_count": "{count} 件の一致する項目を表示中",
   "v2_new_type_auto": "種類：自動",
-  "v2_new_direction_none": "方向：なし"
+  "v2_new_direction_none": "方向：なし",
+  "v2_header_needs_you_jump": "要対応の項目へ移動",
+  "global_needs_you_view_all": "すべて表示"
 }

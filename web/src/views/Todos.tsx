@@ -315,6 +315,7 @@ function TodosWorkspace({
     todos, owner, activeTodo, todosV2, boardOn, calendarOn, requestMode,
     pendingDecisions: serverBoard?.pending_decisions,
     todosById: projection.todosById,
+    resolveDirection: projection.resolveDirection,
     onDeleted: (id) => {
       // A row's menu can delete a different to-do while the open detail stays in view.
       if (id === activeTodo?.id || id === selectedId) {

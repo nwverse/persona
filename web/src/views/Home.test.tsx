@@ -728,3 +728,32 @@ it("lets a card's kicker yield to its title on a phone, its words whole in its t
   expect(classes).toEqual(expect.arrayContaining(["shrink-0", "max-sm:min-w-0", "max-sm:flex-1", "max-sm:max-w-max"]));
   expect(classes.filter((c) => /^(?:flex-|grow|basis-|max-w-|min-w-)/.test(c))).toEqual([]);
 });
+
+it("surfaces cross-direction needs_user to-do decisions in Overview's top-level Needs you section without saying all quiet", async () => {
+  await loadPages();
+  const at = "2026-12-01T10:00:00Z";
+  fake.todos = [
+    {
+      id: "todo_dir_decision",
+      title: "Approve canary rollout",
+      origin: "dir-release",
+      effective_direction_id: "dir-release",
+      effective_direction_name: "Release Pipeline",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "dir-release", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Choose traffic split" }] },
+      ask: { outcome: "decide", asked_at: at, verdict: "Choose traffic split", recommend: "50%", options: [{ label: "50%" }, { label: "10%" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    },
+  ];
+  try {
+    const html = render([agent(1, 0, "idle")], []);
+    expect(heading(html, "需要你")).toBeGreaterThan(-1);
+    expect(html).not.toContain("暂无需要你处理的事项");
+    expect(html).not.toContain("一切就绪");
+    expect(html).toContain('data-overview-decision="todo_dir_decision"');
+    expect(html).toContain("Release Pipeline");
+  } finally {
+    fake.todos = [];
+  }
+});
