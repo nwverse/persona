@@ -5,15 +5,14 @@
 
 import { foldedState } from "./child-sessions";
 import { safeWebURL } from "./format";
-import { explicitTodoItemType } from "./todo-list-filter";
-import { makeSessionLookup, responsibleOf, type SessionLookup, type Todo } from "./todos";
+import { isAgentTask } from "./todo-list-filter";
+import { makeSessionLookup, type SessionLookup, type Todo } from "./todos";
 import type { AgentState, Session } from "./types";
 
 export type TodoDetailTemplate = "personal" | "work_goal";
 
-/** Extended todo shape supporting optional repository/PR arrays when present on newer payloads. */
+/** Extended to-do shape supporting an optional PR array. */
 export type TodoDetailInput = Todo & {
-  repositories?: readonly unknown[];
   prs?: readonly (string | { url?: string | null })[];
 };
 
@@ -58,46 +57,9 @@ export function firstSafePrUrl(todo: TodoDetailInput): string | undefined {
   return undefined;
 }
 
-/** Whether the to-do carries execution metadata beyond a plain personal note/reminder. */
-function hasExecutionSignals(todo: TodoDetailInput): boolean {
-  return Boolean(
-    todo.audience === "autonomous" ||
-    todo.origin ||
-    todo.plan_id ||
-    todo.brief ||
-    todo.stage ||
-    todo.delivery ||
-    todo.start_error ||
-    todo.ask ||
-    todo.thread ||
-    responsibleOf(todo) ||
-    (todo.spaces && todo.spaces.length > 0),
-  );
-}
-
-/**
- * Classifies a to-do into `"personal"` (lightweight note/reminder form) or `"work_goal"`
- * (action-driven workspace with ownership strip, repo matrix, subtasks, and dynamic CTA).
- */
-export function classifyTodoDetailTemplate(
-  todo: TodoDetailInput,
-  childCount = 0,
-  options?: { repositoryCount?: number },
-): TodoDetailTemplate {
-  const explicit = explicitTodoItemType(todo.item_type);
-  if (explicit) return explicit === "task" ? "work_goal" : "personal";
-  if ((todo.agents?.length ?? 0) > 0) return "work_goal";
-  if (todo.supervision) return "work_goal";
-  if ((todo.repositories?.length ?? 0) > 0 || (options?.repositoryCount ?? 0) > 0) return "work_goal";
-  if (
-    Boolean(todo.pr_url?.trim()) ||
-    Boolean(todo.pr_status?.url?.trim()) ||
-    (todo.other_prs?.length ?? 0) > 0 ||
-    (todo.prs?.length ?? 0) > 0
-  ) {
-    return "work_goal";
-  }
-  return childCount > 0 || hasExecutionSignals(todo) ? "work_goal" : "personal";
+/** The detail and its type switcher share the server's classification and the old-hub fallback. */
+export function classifyTodoDetailTemplate(todo: Todo): TodoDetailTemplate {
+  return isAgentTask(todo) ? "work_goal" : "personal";
 }
 
 function agentPriorityRank(state: AgentState, session: Session): number {
@@ -107,26 +69,11 @@ function agentPriorityRank(state: AgentState, session: Session): number {
   return 3;
 }
 
-/**
- * Resolves the primary and secondary actions for a work-goal detail view.
- * - Prefers an active, unreleased linked Agent session (`needs_you` > `working` > `unread` > live session).
- * - When an active Agent exists, promotes `"open_agent"` to the primary CTA and demotes Hand-to-Agent
- *   to secondary `"add_agent"` to prevent accidental duplicate dispatches.
- * - Extracts the first safe `http(s)` PR link for a parallel quick-open action.
- */
-export function resolveWorkGoalActions(
-  todo: TodoDetailInput,
-  sessions?: readonly Session[] | SessionLookup,
-): WorkGoalActions {
-  const prUrl = firstSafePrUrl(todo);
-  const lookup: SessionLookup | undefined =
-    typeof sessions === "function"
-      ? sessions
-      : Array.isArray(sessions)
-        ? makeSessionLookup([...sessions])
-        : undefined;
-
-  const unreleased = (todo.agents ?? []).filter((a) => !a.released_at && !a.start_error);
+function bestActiveAgent(
+  agents: readonly NonNullable<Todo["agents"]>[number][] | undefined,
+  lookup: SessionLookup | undefined,
+): ActiveAgentTarget | undefined {
+  const unreleased = (agents ?? []).filter((a) => !a.released_at && !a.start_error);
   let best: { target: ActiveAgentTarget; rank: number; updatedAt: number } | undefined;
 
   for (const agent of unreleased) {
@@ -150,11 +97,52 @@ export function resolveWorkGoalActions(
       };
     }
   }
+  return best?.target;
+}
 
-  if (best) {
+/**
+ * Resolves the primary and secondary actions for a work-goal detail view.
+ * - Prefers an active, unreleased linked Agent session (`needs_you` > `working` > `unread` > live session),
+ *   falling back to active agents on open `part_of` subtasks so a parent goal does not invite duplicate dispatches.
+ * - When an active Agent exists, promotes `"open_agent"` to the primary CTA and demotes Hand-to-Agent
+ *   to secondary `"add_agent"` to prevent accidental duplicate dispatches.
+ * - Extracts the first safe `http(s)` PR link for a parallel quick-open action.
+ */
+export function resolveWorkGoalActions(
+  todo: TodoDetailInput,
+  sessions?: readonly Session[] | SessionLookup,
+  childTodos?: readonly Todo[],
+): WorkGoalActions {
+  const prUrl = firstSafePrUrl(todo);
+  const lookup: SessionLookup | undefined =
+    typeof sessions === "function"
+      ? sessions
+      : Array.isArray(sessions)
+        ? makeSessionLookup([...sessions])
+        : undefined;
+
+  const direct = bestActiveAgent(todo.agents, lookup);
+  const childAgents = !direct && childTodos?.length
+    ? childTodos.flatMap((child) => (child.done_at || child.cancelled_at ? [] : child.agents ?? []))
+    : undefined;
+  const activeAgent = direct ?? bestActiveAgent(childAgents, lookup);
+
+  if (activeAgent) {
     return {
       primaryAction: "open_agent",
-      activeAgent: best.target,
+      activeAgent,
+      ...(prUrl ? { prUrl } : {}),
+      handOverTone: "secondary",
+      handOverMode: "add_agent",
+    };
+  }
+
+  const hasActiveSubtasks =
+    (todo.child_summary?.working ?? 0) > 0 ||
+    ((todo.view?.steps?.total ?? 0) > 0 && (todo.view?.phase === "working" || todo.view?.phase === "waiting"));
+  if (hasActiveSubtasks) {
+    return {
+      primaryAction: "hand_over",
       ...(prUrl ? { prUrl } : {}),
       handOverTone: "secondary",
       handOverMode: "add_agent",

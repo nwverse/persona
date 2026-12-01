@@ -9,6 +9,7 @@ import persona.core.contracts.api.*
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -168,6 +169,8 @@ class OkHttpHubConnection(
     val weakNetwork = _weakNetwork.asStateFlow()
     private val _diagnostics = MutableStateFlow(ConnectionDiagnostics())
     override val diagnostics = _diagnostics.asStateFlow()
+    private val _networkAvailable = MutableStateFlow(initialNetwork.available)
+    val networkAvailable = _networkAvailable.asStateFlow()
     /** The credential for the hub the current route reaches: its own token, else the group credential. */
     val token: String get() = ownerOf(_route.value).token
 
@@ -187,6 +190,7 @@ class OkHttpHubConnection(
     /** When the published Online started being held back from a change (clock millis); null while nothing is held. */
     private var heldSince: Long? = null
     private val pingIds = AtomicLong()
+    private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
     private val policy = config.reconnectPolicy
     @Volatile override var lastHello: Hello? = null
         private set
@@ -397,8 +401,10 @@ class OkHttpHubConnection(
     fun updateNetwork(value: HubNetwork) {
         if (network == value) return
         network = value
+        _networkAvailable.value = value.available
         // A tunnel's connection was made on the network before: it is made again on this one.
         closeTunnels(forget = false)
+        http.evictConnections()
         reconnect()
     }
 
@@ -583,9 +589,14 @@ class OkHttpHubConnection(
         val request = Request.Builder().url(url).apply {
             headers.forEach { (name, value) -> header(name, value) }
         }.header("Authorization", "Bearer ${owner.token}").method(method, compatibleRequestBody(path, body)).build()
-        val client = readTimeoutSeconds?.let { http.client.newBuilder().readTimeout(it, java.util.concurrent.TimeUnit.SECONDS).build() } ?: http.client
-        return client.newCall(request) to owner
+        return clientForReadTimeout(readTimeoutSeconds).newCall(request) to owner
     }
+
+    internal fun clientForReadTimeout(readTimeoutSeconds: Long?): OkHttpClient =
+        if (readTimeoutSeconds == null) http.client
+        else timeoutClients.computeIfAbsent(readTimeoutSeconds) { seconds ->
+            http.client.newBuilder().readTimeout(seconds, java.util.concurrent.TimeUnit.SECONDS).build()
+        }
 
     private fun checkedResponse(
         response: Response, owner: Owner, sharingFence: HubSharingFence?, allowNotModified: Boolean = false,
@@ -848,15 +859,30 @@ class OkHttpHubConnection(
                     reconnect()
                     break
                 }
-                // Only a candidate listed above the one in use can take over; the list's order is the order tried. Each
-                // gets the step it has alone in the race: one that answers later would lose the race to the one in use
-                // again, and the connection would start over at every recheck for nothing.
-                val candidates = usableEndpoints()
-                val position = candidates.indexOfFirst { endpointKey(it.url) == endpointKey(selected.endpoint.url) }
+                val currentRoutes = routes()
+                val candidates = currentRoutes.map { it.first }
+                val selectedKey = endpointKey(selected.endpoint.url)
+                val position = candidates.indexOfFirst { endpointKey(it.url) == selectedKey }
                 if (position < 0) {
                     messages.send(Signal.Failed(HubFailure(HubError.Transport)))
                     break
                 }
+                val centerCandidates = currentRoutes.filter { it.second.center }.map { it.first }
+                if (centerCandidates.isNotEmpty()) {
+                    val centerEndpoints = centerCandidates.map { endpointKey(it.url) }.toSet()
+                    // selectDirect() races center endpoints concurrently without list-order preference among them:
+                    // once directly connected to a healthy center endpoint, probing an earlier center candidate
+                    // would tear down a healthy WebSocket only for the concurrent race to pick the same one again.
+                    if (selectedKey in centerEndpoints) continue
+                    try { probeRoutes(centerCandidates, HubRouteSelector.STEP_MILLIS, centerEndpoints = centerEndpoints) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { continue }
+                    reconnect()
+                    break
+                }
+                // Only a candidate listed above the one in use can take over; the list's order is the order tried. Each
+                // gets the step it has alone in the race: one that answers later would lose the race to the one in use
+                // again, and the connection would start over at every recheck for nothing.
                 if (position == 0) continue
                 try { probeRoutes(candidates.take(position), HubRouteSelector.STEP_MILLIS) }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -1279,11 +1305,48 @@ class OkHttpHubConnection(
         if (pendingState != null && !revoked && policy.surfaceFreshStart(clockMillis() - since)) setState(ConnectionState.Updating)
     }
 
+    /**
+     * Whether the connection is actively connecting, catching up, or holding Online in a reconnect grace on an
+     * available system network (#1574). False when explicitly offline, revoked, closed, or in a non-retryable error.
+     */
+    fun canWaitToSend(): Boolean = synchronized(lock) {
+        if (closed || revoked || !network.available) return@synchronized false
+        if (_failure.value?.retryable == false) return@synchronized false
+        val current = _state.value
+        val target = stateTarget
+        current in ConnectingOrOnlineStates && (pendingState == null || target in ConnectingOrOnlineStates)
+    }
+
+    /** Remaining milliseconds of the #1574 Online drop/restart grace window, or 0 when not holding Online. */
+    fun reconnectGraceRemainingMillis(): Long = synchronized(lock) {
+        if (!canWaitToSend() || _state.value != ConnectionState.Online) return@synchronized 0L
+        val now = clockMillis()
+        if (pendingState != null) {
+            if (stateTarget != ConnectionState.Connecting && stateTarget != ConnectionState.Updating) return@synchronized 0L
+            return@synchronized (stateDeadline - now).coerceAtLeast(0L)
+        }
+        policy.graceMillis(connecting = true, restarting = policy.restarting(restartSince, now))
+    }
+
+    /**
+     * How long (in milliseconds) a message aged [messageAgeMillis] keeps showing Sending while waiting for the route
+     * and catch-up to finish: the longer of the connection's #1574 Online drop/restart grace (8 s, or 30 s for a
+     * planned hub restart) and the message's own short connect grace ([ReconnectPolicy.sendConnectGraceMillis], 5 s)
+     * while actively connecting on an available network. Zero as soon as the system network is unavailable.
+     */
+    fun sendGraceRemainingMillis(messageAgeMillis: Long): Long = synchronized(lock) {
+        if (!canWaitToSend()) return@synchronized 0L
+        val reconnectGrace = reconnectGraceRemainingMillis()
+        val connectGrace = (policy.sendConnectGraceMillis - messageAgeMillis.coerceAtLeast(0L)).coerceAtLeast(0L)
+        maxOf(reconnectGrace, connectGrace)
+    }
+
     override fun close() {
         val toCancel: WebSocket?
         synchronized(lock) {
             if (closed) return
             closed = true
+            _networkAvailable.value = false
             // Record this socket's terminal event before its callback dispatcher is stopped. Otherwise the first drop
             // can be delivered after a later diagnostics sink is installed, attributing an old socket to a new owner.
             socketDrop?.invoke()
@@ -1306,6 +1369,9 @@ class OkHttpHubConnection(
         const val TUNNEL_PROBE_MILLIS = 10_000L
         /** How long an address has to answer while the socket goes through a tunnel. */
         const val DIRECT_PROBE_MILLIS = 3_000L
+        private val ConnectingOrOnlineStates = setOf(
+            ConnectionState.Online, ConnectionState.Connecting, ConnectionState.Updating,
+        )
     }
 
     private sealed interface Signal {

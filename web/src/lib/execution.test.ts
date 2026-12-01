@@ -11,7 +11,7 @@ import {
 } from "./execution";
 
 const verdict = (spec: CombinationVerdict["spec"], extra: Partial<CombinationVerdict> = {}): CombinationVerdict => ({
-  spec, level: "allowed", tier: "native", recommended: true, launcher: `${spec.runtime}-${spec.channel}`, ...extra,
+  spec, level: "allowed", tier: "native", recommended: true, ...extra,
 });
 
 const sampleCatalog: ExecutionCatalog = {
@@ -27,16 +27,11 @@ const sampleCatalog: ExecutionCatalog = {
         { canonical: "m1", name: "Model One", efforts: ["low", "high"] },
         { canonical: "m2", efforts: [] },
       ],
-      aliases: ["gw-claude", "gw-codex"],
     },
     { name: "other", kind: "managed", runtimes: ["codex"], models: [{ canonical: "m3" }] },
   ],
   machines: [{ machine: "mac", name: "Mac", online: true, known: true, runtimes: ["claude", "codex"], channels: ["native:claude", "gw"] }],
-  aliases: [
-    { launcher: "claude", spec: { runtime: "claude", channel: "native:claude" } },
-    { launcher: "gw-codex", spec: { runtime: "codex", channel: "gw", model: "m1" } },
-  ],
-  combinations: [
+  verdicts: [
     verdict({ runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }),
     verdict({ runtime: "claude", channel: "gw", model: "opus", effort: "high" }), // same model + effort: once
     verdict({ runtime: "codex", channel: "gw", model: "m1", effort: "high" }),
@@ -68,14 +63,13 @@ describe("the main chat's model + effort", () => {
   it("offers the recommended, unblocked combinations once per model and effort, never an experimental bridge", () => {
     const picks = recommendedPicks(sampleCatalog);
     expect(picks.map((p) => `${p.model}/${p.effort}`)).toEqual(["opus/high", "m1/high", "m1/low"]);
-    expect(picks[0].launcher).toBe("claude-native:claude");
     expect(pickModels(picks)).toEqual(["opus", "m1"]);
     expect(pickEfforts(picks, "m1")).toEqual(["high", "low"]);
     expect(choosePick(picks, "m1", "low")?.spec).toEqual({ runtime: "codex", channel: "gw", model: "m1", effort: "low" });
     // an effort the model is not offered at: the model's first combination
     expect(choosePick(picks, "m1", "max")?.effort).toBe("high");
     expect(recommendedPicks(null)).toEqual([]);
-    expect(recommendedPicks({ ...sampleCatalog, combinations: undefined })).toEqual([]);
+    expect(recommendedPicks({ ...sampleCatalog, verdicts: undefined })).toEqual([]);
   });
 });
 
@@ -93,17 +87,31 @@ describe("Advanced / route", () => {
 
   it("clears what no longer fits when an earlier dimension changes", () => {
     const now = { runtime: "claude", channel: "native:claude", model: "opus", effort: "medium" };
-    expect(narrowSpec(sampleCatalog, "mac", now, { runtime: "codex" })).toEqual({ runtime: "codex", channel: "", model: "opus", effort: "" });
-    expect(narrowSpec(sampleCatalog, "mac", { runtime: "codex", channel: "gw", model: "m3", effort: "high" }, { channel: "gw" })).toEqual({ runtime: "codex", channel: "gw", model: "", effort: "high" });
+    expect(narrowSpec(sampleCatalog, "mac", now, { runtime: "codex" })).toEqual({ runtime: "codex", channel: "", model: "", effort: "" });
+    expect(narrowSpec(sampleCatalog, "mac", { runtime: "codex", channel: "gw", model: "m3", effort: "high" }, { channel: "gw" })).toEqual({ runtime: "codex", channel: "gw", model: "", effort: "" });
     expect(narrowSpec(sampleCatalog, "mac", { runtime: "codex", channel: "gw", model: "m1", effort: "xhigh" }, { model: "m1" }).effort).toBe("");
   });
 
-  it("names channels in words and makes a pick of a spec, the hub's alias first", () => {
+  it("clears inherited dependents and keeps arbitrary passthrough IDs", () => {
+    const spec = { runtime: "codex", channel: "gw", model: "custom", effort: "high" };
+    expect(narrowSpec(sampleCatalog, "mac", spec, { runtime: "" })).toEqual({ runtime: "", channel: "", model: "", effort: "" });
+    expect(narrowSpec(sampleCatalog, "mac", spec, { channel: "" }).model).toBe("");
+    expect(narrowSpec(sampleCatalog, "mac", spec, { model: "" }).effort).toBe("");
+    const catalog = { ...sampleCatalog, channels: sampleCatalog.channels.map((c) => ({ ...c, model_policy: { mode: "passthrough" as const } })) };
+    expect(narrowSpec(catalog, "mac", spec, { channel: "gw" }).model).toBe("custom");
+    expect(narrowSpec(catalog, "mac", { ...spec, model: "default" }, { channel: "gw" })).toEqual({ runtime: "codex", channel: "gw", model: "", effort: "" });
+    const legacy = { ...sampleCatalog, channels: [{ name: "empty", kind: "managed" as const }] };
+    expect(narrowSpec(legacy, undefined, spec, { channel: "empty" }).model).toBe("custom");
+  });
+
+  it("names channels and carries explicit dimensions without catalog aliases", () => {
     expect(channelLabel(sampleCatalog, "gw")).toBe("Team gateway");
     expect(channelLabel(sampleCatalog, "native:claude")).toBe("Claude Code sign-in");
     expect(channelLabel(sampleCatalog, "shell:glm")).toBe("Computer launcher glm");
-    expect(pickOfSpec({ runtime: "codex", channel: "gw", model: "m1", effort: " " }, "gw-codex", "claude")).toEqual({ launcher: "gw-codex", runtime: "codex", channel: "gw", model: "m1" });
-    expect(pickOfSpec({ model: "opus" }, undefined, "claude")).toEqual({ launcher: "claude", model: "opus" });
+    expect(pickOfSpec({ runtime: "codex", channel: "gw", model: "m1", effort: " " })).toEqual({ launcher: "", runtime: "codex", channel: "gw", model: "m1" });
+    // no alias runs it: no launcher, never the one the chat ran before (the hub fills it or says why it cannot run)
+    expect(pickOfSpec({ runtime: "codex", channel: "other", model: "m3" })).toEqual({ launcher: "", runtime: "codex", channel: "other", model: "m3" });
+    expect(pickOfSpec({ model: "opus" })).toEqual({ launcher: "", model: "opus" });
     expect(cleanSpec({ runtime: " ", channel: "gw" })).toEqual({ channel: "gw" });
   });
 });
@@ -121,8 +129,8 @@ describe("requests", () => {
   });
 
   it("writes a channel with its revision and never the secrets it did not type nor the read-only fields", async () => {
-    const stored = { name: "gw", base_url: "https://gw.example", endpoints: ["openai_responses"], bindings: [{ runtime: "codex", alias: "gw-codex" }], has_key: true, has_headers: true, rev: "r1", updated: "2026-11-27T00:00:00Z" };
-    expect(writableChannel({ ...stored, api_key: "", headers: " " })).toEqual({ name: "gw", base_url: "https://gw.example", endpoints: ["openai_responses"], bindings: [{ runtime: "codex", alias: "gw-codex" }] });
+    const stored = { name: "gw", base_url: "https://gw.example", endpoints: [{ protocol: "openai_responses" }], aliases: [{ launcher: "gw-codex", spec: { runtime: "codex", channel: "gw" } }], has_key: true, has_headers: true, rev: "r1", updated: "2026-11-27T00:00:00Z" };
+    expect(writableChannel({ ...stored, api_key: "", headers: " " })).toEqual({ name: "gw", base_url: "https://gw.example", endpoints: [{ protocol: "openai_responses" }] });
     await saveExecutionChannel({ ...stored, api_key: " sk-test " }, 3);
     expect(calls[0]).toMatchObject({ method: "PUT", body: { name: "gw", api_key: "sk-test", revision: 3 } });
     expect(calls[0].url).toMatch(/\/execution\/channels\/gw$/);

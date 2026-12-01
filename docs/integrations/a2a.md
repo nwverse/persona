@@ -8,7 +8,7 @@ integration that can act on task updates.
 
 ## Default scope
 
-A2A is available by default on the confirmed personal computers of a manager.
+A2A is available by default on the confirmed computers of a manager.
 Upgrade the hub, manager, and participating nodes together. To narrow the scope,
 set `agents.a2a.machines` in the owning manager's `manager.json` and restart
 the manager. Use the exact IDs from the Computers page. An empty list disables
@@ -23,7 +23,7 @@ A2A for that manager.
 ```
 
 Sessions in scope can address other eligible sessions on those computers.
-Guest, work-trust, pending, hidden, archived, and health sessions are excluded.
+Guest, pending, hidden, archived, and health sessions are excluded.
 Keep enrollment to computers whose sessions may exchange tasks. A container
 running a node enrolls by its machine ID. A runtime daemon enrolls through its
 node. To let it call A2A tools, set `"a2a": true` on that daemon's entry
@@ -103,10 +103,16 @@ To start a new cross-machine or cross-harness subagent, provide the target
 as Claude launching Codex) and `cwd`, with an optional `launcher` and optional
 `permission_mode`. New launches default to `plan`. Requesting any mode above
 `plan` (`default`, `acceptEdits`, `auto`, `bypassPermissions`) requires live
-source-node permission attestation bound to the calling request (cached session
-snapshots are never trusted, and unmapped modes fail closed): `prompting`
-attestation allows at most `default`, while `bypass` attestation allows any
-supported mode. Launching subagents is enabled by default on the manager's
+permission evidence captured by the calling session's node at call time (cached
+session snapshots are never trusted, and unmapped modes fail closed): a session
+running with interactive approval prompts allows at most `default`, while a
+full-access (`bypassPermissions`) session allows any supported mode. On Claude
+Code, the node reads the caller's live terminal footer (tmux, herdr, Orca, or
+Tern), fresh transcript records (including large user prompts and long turns),
+process arguments (`--permission-mode` / `--dangerously-skip-permissions`), and
+effective settings (`--settings` and `permissions.defaultMode`), looking up the
+caller's `CLAUDE_CONFIG_DIR` directly from its process environment so alias and
+wrapper launchers work immediately. Launching subagents is enabled by default on the manager's
 confirmed personal computers, using the manager's Agent model (or the Agent
 preset named below) and existing depth (1) and concurrency
 (`agents.dispatch.max_active`, default 3) limits. Set
@@ -209,7 +215,7 @@ conversation as text: a line with its title, harness, computer, state and
 folder, then the user's messages, its replies and one line per tool call, cut
 to the last 40,000 bytes. It reads the sessions `a2a_send` can address in the
 same scope, and also read-only sessions in that scope, which take no messages.
-It never reads guest, work-trust, pending, hidden, archived or health sessions,
+It never reads guest, pending, hidden, archived or health sessions,
 or the assistant's own conversations. Reading changes no task and does not
 notify the session.
 

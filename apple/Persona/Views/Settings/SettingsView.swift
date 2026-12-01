@@ -242,9 +242,13 @@ struct SettingsView: View {
             }
         }
         else if d.bool(forKey: "openAdvancedSettings") { p.append(SettingsPage.advanced) } // Settings › Advanced (#13395)
+        else if d.bool(forKey: "openLabsSettings") { p.append(SettingsPage.advanced); p.append(SettingsPage.labs) } // Settings › Advanced › Labs (#18885)
         else if d.bool(forKey: "openStorage") { p.append(SettingsPage.storage) }
         else if d.bool(forKey: "openNotificationSettings") { p.append(SettingsPage.notifications) }
-        else if d.string(forKey: "openAssistantPage") != nil { p.append(SettingsPage.assistant) }
+        else if let page = d.string(forKey: "openAssistantPage") {
+            p.append(SettingsPage.assistant)
+            if let sub = AssistantProfileRoute(debugPage: page) { p.append(sub) }
+        }
         else if d.bool(forKey: "openDevices") { p.append(SettingsPage.devices) }
         else if d.bool(forKey: "openHubs") || d.bool(forKey: "openSSHTunnel") || d.bool(forKey: "openLocalProxy") || d.bool(forKey: "openCloudflareAccess")
                     || d.bool(forKey: "openHubAddresses") {
@@ -377,7 +381,7 @@ enum SettingsPage: Hashable {
     /// Settings › Connectors › the chat connector; `manager`: whose (Messages' Settings names the default's, whose
     /// account its chats follow; nil: the current assistant's).
     case feishu(manager: String? = nil)
-    case models, agents, appearance, about, pairing, computers
+    case models, agents, labs, appearance, about, pairing, computers
     /// Settings › Advanced (#13395): the rows Settings home leaves out (`SettingsCatalog.advanced`).
     case advanced
     /// Settings › Templates (#17129): shared JSON/link preview and the opt-in native Agent console.
@@ -461,6 +465,7 @@ private struct SettingsDestinations: ViewModifier {
     func body(content: Content) -> some View {
         content
             .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
+            .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { _ in MachinesView(settingsScope: true).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
             .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
@@ -492,6 +497,7 @@ private struct SettingsDestinations: ViewModifier {
         case .advanced: SettingsAdvancedPage()
         case .templates: NativeTemplatesView()
         case .agents: SettingsAgentView()
+        case .labs: LabsSettingsView()
         case .appearance: AppearanceSettingsPage()
         case .about: SettingsAboutPage()
         case .devExport: DevExportPage()
@@ -658,9 +664,9 @@ struct PhoneDataView: View {
                 }
             } footer: {
                 #if os(iOS)
-                Text("Claude can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. iOS asks for permission the first time Claude uses one, or when you turn it on here; Apple Health asks only here. If you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
+                Text("Persona can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. iOS asks for permission the first time Persona uses one, or when you turn it on here; Apple Health asks only here. If you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
                 #else
-                Text("Claude can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. Turning one on requests system permission; if you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
+                Text("Persona can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. Turning one on requests system permission; if you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
                 #endif
             }
             #if os(iOS)
@@ -677,6 +683,8 @@ struct PhoneDataView: View {
             }
             // Reminders imported as to-dos (#4009): only while Persona may read Reminders (not while it is on but not asked yet).
             if isOn(.reminders) && status(.reminders).isUsable { RemindersImportSection() }
+            // The phone's calendar events on the to-dos calendar (#18857): read here only, asked for only here.
+            CalendarEventsSection()
             #endif
         }
         .themedPage()
@@ -685,6 +693,8 @@ struct PhoneDataView: View {
         .task { refresh() }
         // Back from the system's Settings, where a permission may have been given or taken away.
         .onChange(of: phase) { _, p in if p == .active { refresh() } }
+        // Re-read if background HealthKit lost-flag recovery restores access while this page is open.
+        .onReceive(NotificationCenter.default.publisher(for: .phoneAccessAnswered)) { _ in refresh() }
     }
 
     private func isOn(_ s: PhoneDataSource) -> Bool {
@@ -722,6 +732,9 @@ struct PhoneDataView: View {
             s.isEnabled = true
             enabled[s] = true
             Haptics.tap()
+        } else if st == .unavailable {
+            s.isEnabled = false
+            enabled[s] = false
         } else {
             // Refused: iOS asks only once, so the rest is in its Settings; the switch stays off until it is allowed there.
             model.toast = Toast(String(localized: "Allow Persona to access \(s.title) in Settings"), style: .info)
@@ -813,6 +826,63 @@ private struct RemindersImportSection: View {
 }
 #endif
 
+#if os(iOS)
+/// Settings › Phone Data › Calendar: this iPhone's events on the to-dos calendar (#18857, `PhoneCalendarEvents`). Off by
+/// default. Turning it on asks for calendar access, the one place it is asked for (the calendar itself never asks);
+/// refused, it stays off and Settings opens where it can be allowed. Read on the phone only, never written back.
+private struct CalendarEventsSection: View {
+    @Environment(AppModel.self) private var model
+    @StoredValue(PhoneCalendarEvents.enabledKey) private var shown = false
+    @State private var asking = false
+
+    var body: some View {
+        Section {
+            HStack(spacing: Theme.Space.s) {
+                Toggle(isOn: Binding(get: { shown }, set: { on in Task { await set(on) } })) {
+                    Text("Show Events in the To-dos Calendar") // a switch's title: wraps at large sizes
+                }
+                .disabled(asking)
+                if asking { ProgressView() }
+            }
+            .accessibilityIdentifier("calendar-events-in-todos")
+        } header: {
+            Text("Calendar")
+        } footer: {
+            Text("This iPhone's calendar events appear in the to-dos calendar, read on this iPhone only: nothing goes to the hub, and nothing is written back to Calendar. iOS asks for calendar access when you turn this on. [Phone Events]")
+        }
+    }
+
+    private func set(_ on: Bool) async {
+        guard on else {
+            shown = false
+            return
+        }
+        #if DEBUG
+        // `-calendarSampleEvents YES`: made-up events, no access asked (the UI tests never meet the system's prompt)
+        if PhoneCalendarEvents.sampled {
+            shown = true
+            return
+        }
+        #endif
+        var status = await CalendarAccess.statusesOffMain().events
+        if status == .notDetermined {
+            asking = true
+            status = await CalendarAccess.requestEvents()
+            asking = false
+        }
+        if status == .granted {
+            shown = true
+            Haptics.tap()
+        } else {
+            // refused before, or only allowed to add events: the rest is in iOS Settings, and the switch stays off
+            shown = false
+            model.toast = Toast(String(localized: "Allow Persona to access \(String(localized: "Calendar")) in Settings"), style: .info)
+            if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
+        }
+    }
+}
+#endif
+
 /// A data source's icon: the iPhone app it comes from, else its symbol on a tile of the same size and shape.
 private struct SourceIcon: View {
     var source: PhoneDataSource
@@ -888,7 +958,7 @@ struct WelcomeView: View {
     @State private var showHelp = false
     private static let pairTitle = String(localized: "Scan to connect a hub")
     private static let pairIcon = Theme.Icon.scanCode
-    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device")
+    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.")
 
     var body: some View {
         GeometryReader { bounds in
@@ -1036,7 +1106,7 @@ struct PairView: View {
                         } label: { Label("Scan again", systemImage: Theme.Icon.scanCode).lineLimit(1) }
                         .accessibilityIdentifier("pair.rescan")
                     } footer: {
-                        Text("Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.")
+                        Text("Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
                 if !passwordMode && scanning && !other {
@@ -1046,7 +1116,7 @@ struct PairView: View {
                         .clipShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous))
                         .listRowInsets(EdgeInsets())
                     } footer: {
-                        Text("Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.")
+                        Text("Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
                 #if os(iOS)

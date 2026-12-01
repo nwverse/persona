@@ -629,6 +629,10 @@ extension Theme {
         static let inbox = "tray.full"
         static let starredMessage = pluginStar
         static let starredMessageFilled = "star.fill"
+        /// Settings › Advanced › Labs (#18885): experimental features trial page.
+        static let labs = "flask"
+        /// Agents Highlights tab (#18885): leading chip mark in the Agents filter capsule.
+        static let highlights = starredMessageFilled
         /// The conversations Persona opened by itself (the Inbox's AI twin, scheduled tasks, Lark /agent…): the sidebar's
         /// Auto Chats (#3266).
         static let autoConversations = "sparkles.rectangle.stack"
@@ -901,7 +905,7 @@ extension Theme {
     nonisolated enum Brand {
         static let claude = "brand-claude"
         static let openAI = "brand-openai"
-        /// TRAE's mark (Simple Icons' trae.svg), a template image: it takes the foreground color.
+        /// TRAE's mark (Simple Icons' trae.svg), paired light/dark green original artwork.
         static let trae = "brand-trae"
         static let opencode = "brand-opencode"
         static let pi = "brand-pi"

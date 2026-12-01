@@ -19,8 +19,9 @@ import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
-import { agentFamilySummary, agentRowPreview, agentRowTone, runningSubagents } from '../core/AgentRowPreview';
+import { agentFamilySummary, agentRowPreview, runningSubagents } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
+import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
 import { unavailableSessionSources } from '../models/SessionRelations';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { Tokens } from '../design/Tokens';
@@ -43,14 +44,14 @@ import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersona
 import { PersonalAgentsSheet } from './PersonalAgentsSheet';
 
 const QUICK_FILTERS: string[] = ['all', 'needsYou', 'unread', 'working', 'backgroundWaiting', 'feishu', 'terminal'];
-const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_unread', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
+const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_done', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
 const STATE_TOTAL_GROUPS: string[] = ['pinned', NEEDS_GROUP];
 const ROW_TIME_REFRESH_MS: number = 30000;
 const STATE_LABELS: Record<string, string> = {'pinned': 'agent_group_pinned', 'needs': 'needs_you', 'state/needs': 'needs_you',
   'state/unread': 'agent_group_unread', 'state/awaiting': 'agent_group_awaiting', 'state/working': 'working',
   'state/background': 'agent_group_background', 'state/just_finished': 'agent_group_just_finished',
   'state/waiting': 'agent_group_waiting', 'state/muted': 'agent_group_muted',
-  'state/idle': 'agent_group_idle', 'state/offline': 'offline'};
+  'state/idle': 'agent_group_idle', 'state/offline': 'offline', 'state/error': 'agent_group_error', 'state/done': 'agent_group_done'};
 
 @ObservedV2
 class AgentRowPresentation {
@@ -75,7 +76,7 @@ class AgentRowPresentation {
   @Trace provider: string = '';
   @Trace brand: string = '';
   @Trace status: string = '';
-  /** needs_you, working, background or unread: the mark on the avatar corner; empty for none. */
+  /** The visible avatar mark from the effective five-phase view; empty for quiet or muted rows. */
   @Trace tone: string = '';
   @Trace muted: boolean = false;
   @Trace subagents: number = 0;
@@ -86,10 +87,18 @@ class AgentRowPresentation {
   @Trace activity: ProjectAgent | undefined = undefined;
   @Trace activitySource: string = '';
   private activityRaw: string = '';
-  prepareActivity(row:ResourceRow): void {
-    if (this.activity && this.activityRaw === row.raw && this.activity.row === row) return;
+  prepareActivity(row: ResourceRow, phase: string, stateLabel: string, reason: string): void {
+    if (this.activity && this.activityRaw === row.raw && this.activity.row === row &&
+      this.activity.stateLabel === stateLabel) return;
     const data = row.data(), source=agentPaneSource(Wire.text(data,'pane_id'));
-    this.activity = new ProjectAgent(row,data);
+    const activity = new ProjectAgent(row, data);
+    activity.state = phase === 'done' ? 'unread' : phase;
+    activity.stateLabel = stateLabel;
+    // The directory row uses these presentation slots for a quiet wait, a question or a just-finished turn.
+    activity.rank = phase === 'working' ? (reason === 'background' ? 4 : 3) :
+      phase === 'done' ? (reason === 'asks' ? 2 : reason === 'just_finished' ? 5 : 1) :
+      phase === 'needs_you' ? 0 : 8;
+    this.activity = activity;
     this.activitySource = source === 'feishu' ? 'agent_source_lark_group' : source === 'terminal' ? 'terminal' : '';
     this.activityRaw = row.raw;
   }
@@ -155,7 +164,8 @@ struct AgentStateMark {
   }
   private fill(): ResourceColor {
     if (this.tone === 'needs_you') return Colors.needs;
-    if (this.tone === 'unread') return Colors.unread;
+    if (this.tone === 'done') return Colors.unread;
+    if (this.tone === 'error') return Colors.danger;
     return Colors.working;
   }
 
@@ -537,7 +547,6 @@ export struct AgentListPage {
       presentation.spaceName = Wire.text(data, 'space_name');
       presentation.herdrTabName = herdrTabName(data);
     }
-    if (this.compactRoot && !this.rail || this.workspace?.groupingMode === 'app' || this.workspace?.groupingMode === 'recent') presentation.prepareActivity(row);
     const root = this.workspace.relations.root(row), kids = this.workspace.foldedChildren(row);
     presentation.rootTitle = root ? ((this.model.directoryOwnerFor(root)?.useHerdrTabName ?? this.model.useHerdrTabName) ? herdrTabName(root.data()) : '') || root.title || tr('agent_untitled') : '';
     presentation.relativeKind = root ? this.workspace.relations.kind(row) : '';
@@ -547,14 +556,19 @@ export struct AgentListPage {
     if (kids.length) {
       const sides = kids.filter(child => this.workspace.relations.kind(child) === 'side').length;
       presentation.familyKind = !sides ? 'relation_task' : sides === kids.length ? 'relation_side' : 'relation_related';
-      const needs = kids.filter(child => child.state === 'needs_you').length;
-      const running = kids.filter(child => child.state === 'working').length;
+      const needs = kids.filter(child => viewPhase(this.workspace.sessionDisplayView(child)) === 'needs_you').length;
+      const running = kids.filter(child => viewPhase(this.workspace.sessionDisplayView(child)) === 'working').length;
       presentation.familySummary = agentFamilySummary(sides, kids.length - sides, needs, running, tr);
     }
     // A folded family also shows the state of its children, as the core sorts it and the Needs you section lists it.
-    const state = this.workspace.familyState(row) || presentation.rawStatus;
+    const view = this.workspace.familyView(row);
+    const phase = viewPhase(view);
+    const state = viewStatusKey(view);
+    if (this.compactRoot && !this.rail || this.workspace?.groupingMode === 'app' || this.workspace?.groupingMode === 'recent') {
+      presentation.prepareActivity(row, phase, state, viewReason(view));
+    }
     const muted = this.workspace.isMuted(row);
-    const content = agentRowPreview(presentation.data, state, muted, Date.now(), tr) || row.detail;
+    const content = agentRowPreview(presentation.data, viewReason(view) === 'asks' ? 'idle' : phase, muted, Date.now(), tr) || row.detail;
     const machineId = row.machine || presentation.machineId;
     const sessionId = row.session || presentation.sessionId || row.id;
     const path = row.path || presentation.worktree || presentation.repositoryRoot || presentation.cwd;
@@ -565,7 +579,8 @@ export struct AgentListPage {
     const shortPath = path ? this.model.shortPath(path) : '';
     presentation.status = state;
     presentation.muted = muted;
-    presentation.tone = agentRowTone(presentation.data, state, muted);
+    presentation.tone = phase === 'needs_you' || phase === 'error' ? phase : muted || phase === 'idle' ? '' :
+      phase === 'working' && viewReason(view) === 'background' ? 'background' : phase;
     presentation.subagents = runningSubagents(presentation.data);
     presentation.recentContent = content;
     presentation.place = [this.mixedHubs ? hub : '', machine].filter((value: string) => !!value).join(' · ');
@@ -743,13 +758,13 @@ export struct AgentListPage {
     return tr(STATE_LABELS[group.id] || '') || group.machineName;
   }
   private appCountKeys(group:AgentWorkspaceGroup):string[] {
-    return ['needs_you','working','unread','backgroundWaiting','idle'].filter((key:string)=>Wire.number(group.stateCounts,key)>0);
+    return ['needs_you','error','working','unread','backgroundWaiting','idle'].filter((key:string)=>Wire.number(group.stateCounts,key)>0);
   }
   private appCountColor(key:string):ResourceColor {
-    return key === 'needs_you' ? Colors.needs : key === 'working' || key === 'backgroundWaiting' ? Colors.working : key === 'unread' ? Colors.unread : Colors.tertiary;
+    return key === 'needs_you' ? Colors.needs : key === 'error' ? Colors.danger : key === 'working' || key === 'backgroundWaiting' ? Colors.working : key === 'unread' ? Colors.unread : Colors.tertiary;
   }
   private appCountLabel(group:AgentWorkspaceGroup,key:string):string {
-    const name = key === 'unread' ? 'agent_group_unread' : key === 'backgroundWaiting' ? 'agent_group_background' : key;
+    const name = key === 'error' ? 'agent_group_error' : key === 'unread' ? 'agent_group_done' : key === 'backgroundWaiting' ? 'agent_group_background' : key;
     return String(Wire.number(group.stateCounts,key)) + ' ' + tr(name);
   }
   @Builder activityMark(group:AgentWorkspaceGroup) {
@@ -858,9 +873,9 @@ export struct AgentListPage {
 
   private groupCounts(group: AgentWorkspaceGroup): string {
     const values: string[] = [];
-    const labels: Record<string, string> = {'working': 'working', 'unread': 'agent_group_unread',
+    const labels: Record<string, string> = {'error': 'agent_group_error', 'working': 'working', 'unread': 'agent_group_done',
       'idle': 'agent_group_idle', 'unknown': 'unknown'};
-    ['working', 'unread', 'idle', 'unknown'].forEach((key) => {
+    ['error', 'working', 'unread', 'idle', 'unknown'].forEach((key) => {
       const count = Wire.number(group.stateCounts, key);
       if (count) values.push(String(count) + ' ' + tr(labels[key]));
     });
@@ -873,15 +888,16 @@ export struct AgentListPage {
     return presentation.status ? tr(presentation.status) : '';
   }
   private needsStatusLabel(groupId: string): boolean {
-    return groupId !== 'pinned' && (!groupId.startsWith('state/') || groupId === 'state/muted');
+    return groupId !== 'pinned' && !groupId.startsWith('state/');
   }
 
   private rowStatusColor(presentation: AgentRowPresentation): ResourceColor {
-    const state = presentation.status;
+    const state = presentation.tone;
     if (presentation.tone === 'background') return Colors.working;
     if (state === 'needs_you') return Colors.needs;
+    if (state === 'error') return Colors.danger;
     if (state === 'working') return Colors.working;
-    if (state === 'unread') return Colors.unread;
+    if (state === 'done') return Colors.unread;
     return Colors.secondary;
   }
 
@@ -1201,7 +1217,7 @@ export struct AgentListPage {
               } else if (binding.presentation.brand === 'claude') {
                 Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
               } else if (binding.presentation.provider) {
-                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').fontWeight(binding.presentation.status === 'unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium).fontColor(Colors.ink)
+                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium).fontColor(Colors.ink)
               } else SymbolGlyph(Symbols.agent).fontSize('17vp').fontColor([this.rowStatusColor(binding.presentation)])
             }.width(36).height(36).backgroundColor(Colors.subtle).borderRadius(Tokens.radiusCapsule).opacity(binding.presentation.muted ? Tokens.mutedOpacity : 1)
             if (binding.presentation.tone === 'needs_you' && this.active && !this.environment.reduceMotion) {
@@ -1214,7 +1230,7 @@ export struct AgentListPage {
           }.width(36).height(36)
           Column({ space: 3 }) {
             Row({ space: 6 }) {
-              Text(this.rowTitle(binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(binding.presentation.status === 'unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium)
+              Text(this.rowTitle(binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium)
                 .fontColor(Colors.ink).layoutWeight(1).maxLines(this.narrowRow() ? 4 : 1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               if (binding.presentation.muted) { SymbolGlyph(Symbols.muted).fontSize('12vp').fontColor([Colors.secondary]) }
@@ -1224,12 +1240,12 @@ export struct AgentListPage {
               Row({ space: 6 }) {
                 Text(binding.presentation.recentContent).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).layoutWeight(1)
                   .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                if (!this.narrowRow() && binding.presentation.status === 'needs_you') {
+                if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
                   Text(tr('needs_you')).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                     .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
                 }
               }.width('100%').alignItems(VerticalAlign.Top)
-            } else if (!this.narrowRow() && binding.presentation.status === 'needs_you') {
+            } else if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
               Text(tr('needs_you')).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
             }
@@ -1713,11 +1729,11 @@ export struct AgentListPage {
             radius: Tokens.radiusCapsule
           })
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
-          if (binding.presentation.status === 'needs_you') {
+          if (binding.presentation.tone === 'needs_you') {
             NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.grouped, bordered: true }).offset({ x: 3, y: 3 })
-          } else if (binding.presentation.status === 'working') {
+          } else if (binding.presentation.tone === 'working') {
             SessionWorkingDot({ diameter: 13, tint: Colors.working, surface: Colors.grouped, active: this.active }).offset({ x: 3, y: 3 })
-          } else if (binding.presentation.status === 'unread' || binding.presentation.status === 'done') {
+          } else if (binding.presentation.tone === 'done') {
             Circle().width(10).height(10).fill(Colors.unread)
               .stroke(Colors.grouped).strokeWidth(1.8)
           }

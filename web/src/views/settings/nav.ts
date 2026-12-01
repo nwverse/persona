@@ -7,7 +7,8 @@ import { enabledSettingsTabs } from "../../core/module-settings";
 import { t } from "../../i18n";
 import { settingsTab } from "../../lib/channels";
 import type { IconName } from "../../ui/icons";
-import { SUB } from "./href";
+import { AGENT_KINDS, SUB } from "../../lib/settings-href";
+import type { AgentTab, CoreTab, SettingsSection, Tab } from "../../lib/settings-href";
 import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 import {
   integrationManager,
@@ -17,19 +18,12 @@ import {
   type IntegrationsRoute,
 } from "./integrations-route";
 
-export { settingsHref } from "./href";
+export { AGENT_KINDS, settingsHref } from "../../lib/settings-href";
+export type { AgentTab, CoreTab, ModuleTab, SettingsSection, Tab } from "../../lib/settings-href";
 export { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 
-export type CoreTab = "general" | "messaging" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
-/** A feature module's category (core/module-host.ts `settingsTabs`): its key, never a core one. */
-export type ModuleTab = string & { readonly moduleTab?: never };
-/** A category: one of the core's, or an enabled module's. */
-export type Tab = CoreTab | ModuleTab;
 /** The core's categories (core/module-host.ts CORE_SETTINGS_TABS names the same; nav.test.ts keeps them in step). */
-export const TABS: CoreTab[] = ["general", "messaging", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
-export const AGENT_KINDS = ["claude", "codex", "agy", "omp", "grok"] as const;
-export type AgentTab = (typeof AGENT_KINDS)[number];
-export type SettingsSection = "providers" | "model-config" | "runtimes" | "execution-channels" | "translation" | "seen-rows" | "repositories" | "knowledge-items" | AgentTab;
+export const TABS: CoreTab[] = ["general", "appearance", "messaging", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
 /** A host-owned secondary page, not a connector ID. */
 export const SENT_SUB = "-sent";
 
@@ -47,9 +41,27 @@ const LEGACY_TABS: Record<string, { tab: Tab; section: SettingsSection | null }>
   sent: { tab: "connectors", section: null },
 };
 
+const LEGACY_APPEARANCE_ANCHORS = new Set([
+  "appearance",
+  "theme",
+  "text-size",
+  "surface-style",
+  "glass-translucency",
+  "theme-color",
+  "extension-theme",
+  "typography",
+  "font",
+  "icons-nav",
+  "agent-icon-backdrop",
+  "agent-engine-badge",
+  "sidebar-icons",
+  "phone-nav",
+]);
+
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.
 export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: string }> = {
   general: { label: t("settings-nav.tab_general"), icon: "gear", hint: t("settings-nav.hint_general") },
+  appearance: { label: t("settings-nav.tab_appearance"), icon: "sun", hint: t("settings-nav.hint_appearance") },
   messaging: { label: t("settings-nav.tab_messaging"), icon: "send", hint: t("settings-nav.hint_messaging") },
   persona: { label: t("settings-nav.tab_profile"), icon: "spark", hint: t("settings-nav.hint_persona") },
   avatar: { label: t("settings.avatar"), icon: "smile", hint: t("settings-nav.hint_avatar") },
@@ -85,7 +97,7 @@ export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: st
 export type NavGroup = "assistant" | "device" | "hub" | "labs";
 export const NAV_GROUPS: { key: NavGroup; tabs: CoreTab[] }[] = [
   { key: "assistant", tabs: ["models", "persona", "prompts", "integrations", "channels", "connectors", "sources", "extensions", "knowledge", "agents"] },
-  { key: "device", tabs: ["general", "messaging", "notifications", "shortcuts", "advanced"] },
+  { key: "device", tabs: ["general", "appearance", "messaging", "notifications", "shortcuts", "advanced"] },
   { key: "hub", tabs: ["hub", "avatar"] },
   { key: "labs", tabs: ["labs"] },
 ];
@@ -186,7 +198,11 @@ export function redirectLegacySettings(
   }
 
   const currentTab = settingsTab(q.get("tab"));
-  if (currentTab === "extensions") {
+  const hashAnchor = hash.startsWith("#") ? hash.slice(1) : "";
+  if ((currentTab === "advanced" || currentTab === "general") && LEGACY_APPEARANCE_ANCHORS.has(hashAnchor)) {
+    changed = true;
+    q.set("tab", "appearance");
+  } else if (currentTab === "extensions") {
     const extSub = q.get("extension") ?? q.get("plugin");
     if (extSub === "-channels") {
       changed = true;
@@ -217,9 +233,9 @@ function sectionOfHash(hash: string, tab: Tab): SettingsSection | null {
   if (tab === "persona" && hash === "#repositories") return "repositories";
   if (tab === "knowledge" && hash === "#knowledge-items") return "knowledge-items";
   const section = hash.startsWith("#settings-") ? hash.slice("#settings-".length) : "";
-  if (tab === "models" && (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels")) return section;
+  if (tab === "models" && (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels" || section === "execution-pools" || section === "execution-zones")) return section;
   if (tab === "agents" && (AGENT_KINDS as readonly string[]).includes(section)) return section as AgentTab;
-  if (tab === "general" && (section === "translation" || section === "seen-rows")) return section;
+  if (tab === "general" && section === "translation") return section;
   return null;
 }
 

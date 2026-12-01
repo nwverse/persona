@@ -152,6 +152,43 @@ func TestTodoRepositoryToolsAndTransportCompatibility(t *testing.T) {
 	}
 }
 
+func TestTodoRepositoryToolsExposeLinkRoles(t *testing.T) {
+	ctx := t.Context()
+	st := repositorystore.New(todoTestDB(t))
+	s, _ := newQuietServiceOn(t, st)
+	todo, err := s.createPlainTodo(ctx, "Read linked PR roles", "", db.TodoEdit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const delivery = "https://github.com/example/project/pull/17"
+	const reference = "https://github.com/example/project/pull/18"
+	if _, _, err := st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{
+		{URL: delivery}, {URL: reference, Role: repository.LinkRoleReference},
+	}, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+	args := json.RawMessage(fmt.Sprintf(`{"id":%q}`, todo.ID))
+	result, err := s.toolTodoRepositories(ctx, "", "", "todo_repositories_get", args)
+	var set repository.TaskSet
+	if err != nil || json.Unmarshal([]byte(result), &set) != nil || len(set.Repositories) != 1 || len(set.Repositories[0].Links) != 2 {
+		t.Fatalf("todo_repositories_get=%s, err=%v", result, err)
+	}
+	detail, err := s.toolTodoGet(ctx, "", "", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []repository.LinkInput{
+		{URL: delivery, Role: repository.LinkRoleDelivery}, {URL: reference, Role: repository.LinkRoleReference},
+	} {
+		if link := set.Repositories[0].Links[i]; link.CanonicalURL != want.URL || link.Role != want.Role {
+			t.Errorf("todo_repositories_get link=%+v, want URL %s and role %s", link, want.URL, want.Role)
+		}
+		if !strings.Contains(detail, want.URL+" (role: "+want.Role+")") {
+			t.Errorf("todo_get did not label %s as %s: %s", want.URL, want.Role, detail)
+		}
+	}
+}
+
 func TestTodoRepositoryAgentReportsUseUnifiedStore(t *testing.T) {
 	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
@@ -296,6 +333,11 @@ func TestTodoRepositoryLegacyPRsImportOnceBeforeFirstEdit(t *testing.T) {
 	if err != nil || len(set.Repositories) != 1 || len(set.Repositories[0].Links) != 2 {
 		t.Fatal("historical links lost", set, err)
 	}
+	for _, link := range set.Repositories[0].Links {
+		if link.Role != repository.LinkRoleReference {
+			t.Errorf("historical import granted %s role %q", link.CanonicalURL, link.Role)
+		}
+	}
 	if w := placeDo(s, "", "PUT", path, fmt.Sprintf(`{"expected_revision":%d,"expected_catalog_revision":0,"repositories":[]}`, set.Revision)); w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -304,11 +346,11 @@ func TestTodoRepositoryLegacyPRsImportOnceBeforeFirstEdit(t *testing.T) {
 	if err != nil || len(got.Repositories) != 0 {
 		t.Fatal("removed history returned on restart", got, err)
 	}
-	if old := todoNow(next, todo.ID); old.Stage != "review" || old.PRURL != "https://github.com/example/web/pull/8" {
-		t.Fatal("legacy progress changed", old)
+	if old := todoNow(next, todo.ID); old.Stage != "develop" || old.PRURL != "" || len(old.PRs) != 0 {
+		t.Fatal("canonical removal did not prune legacy stage PRs", old)
 	}
 	text, err := next.toolTodoGet(t.Context(), "", "", json.RawMessage(fmt.Sprintf(`{"id":%q}`, todo.ID)))
-	if err != nil || strings.Contains(text, "/pull/7") || strings.Contains(text, "/pull/8") || !strings.Contains(text, "stage review") {
+	if err != nil || strings.Contains(text, "/pull/7") || strings.Contains(text, "/pull/8") || !strings.Contains(text, "stage develop") {
 		t.Fatal("agent context resurrected removed legacy PR", text, err)
 	}
 	next.advanceTaskReply(t.Context(), todoNow(next, todo.ID), "", "", "Opened https://code.example.com/Example/Api/pull/17.")
@@ -323,8 +365,8 @@ func TestTodoRepositoryLegacyPRsImportOnceBeforeFirstEdit(t *testing.T) {
 			}
 		}
 	}
-	if old := todoNow(next, todo.ID); old.PRURL != "https://github.com/example/web/pull/8" {
-		t.Fatal("an unlinked report overwrote the legacy PR without ownership", old)
+	if old := todoNow(next, todo.ID); old.PRURL != "" {
+		t.Fatal("an unlinked report set the stage PR without ownership", old)
 	}
 }
 

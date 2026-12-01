@@ -171,10 +171,6 @@ func (s *Service) machineFallbackCandidate(ctx context.Context, current conversa
 		if cand == "" || cand == current.Machine {
 			continue
 		}
-		if s.isWorkMachine(cand) {
-			skipped = append(skipped, cand+": work machine")
-			continue
-		}
 		if !s.machinePhysicallyOnline(ctx, cand) {
 			skipped = append(skipped, cand+": offline")
 			continue
@@ -204,14 +200,26 @@ func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferre
 	for _, fb := range limitFallbacksOf(cfg) {
 		add(fb)
 	}
+	type discoveredFallback struct {
+		name  string
+		agent string
+	}
+	var discovered []discoveredFallback
 	if list, known := s.launchersHere(ctx, machine); known {
+		agentOf := s.candidateAgentLookup(ctx, machine, list, known)
 		for _, l := range list {
 			if l.Source != proto.ExternalLauncherSource {
-				add(l.Name)
+				discovered = append(discovered, discoveredFallback{name: l.Name, agent: cmp.Or(l.Agent, agentOf(l.Name))})
 			}
 		}
 	}
-	add("claude")
+	discovered = append(discovered, discoveredFallback{name: "claude", agent: "claude"})
+	sortReplacementOrder(discovered, func(d discoveredFallback) (string, string) {
+		return d.name, d.agent
+	})
+	for _, d := range discovered {
+		add(d.name)
+	}
 
 	var skipped []string
 	for _, name := range candidates {
@@ -478,7 +486,7 @@ func (s *Service) machineFallbackScheduleMachine(ctx context.Context, defMachine
 		return defMachine
 	}
 	for _, cand := range fallbacks {
-		if cand == "" || cand == defMachine || s.isWorkMachine(cand) {
+		if cand == "" || cand == defMachine {
 			continue
 		}
 		if s.machinePhysicallyOnline(ctx, cand) {
@@ -501,11 +509,8 @@ func (s *Service) getMachineFallbacks(ctx context.Context) (string, error) {
 	}
 	devs := s.devices(ctx)
 	if len(devs) > 0 {
-		b.WriteString("available non-work computers:\n")
+		b.WriteString("available computers:\n")
 		for _, d := range devs {
-			if s.isWorkMachine(d.ID) {
-				continue
-			}
 			status := "offline"
 			if d.Online || d.Reachable {
 				status = "online"
@@ -532,9 +537,6 @@ func (s *Service) setMachineFallbacks(ctx context.Context, raw json.RawMessage) 
 			known[d.ID] = true
 		}
 		for _, id := range value {
-			if s.isWorkMachine(id) {
-				return nil, i18n.Err("assistant-settings_tool.machine_fallback_work_machine")
-			}
 			if len(known) > 0 && !known[id] {
 				return nil, i18n.Err("assistant-settings_tool.machine_fallback_unknown_machine", i18n.Args{"machine": id})
 			}

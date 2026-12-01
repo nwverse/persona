@@ -40,7 +40,11 @@ const (
 )
 
 type conversationExecution struct {
-	Machine        string `json:"machine"`
+	Machine string `json:"machine"`
+	// Runtime and Channel with Model and Effort are the spec (docs/assistant/execution-spec.md "Execution identity");
+	// Launcher is its alias, or what an item planned before specs names alone.
+	Runtime        string `json:"runtime,omitempty"`
+	Channel        string `json:"channel,omitempty"`
 	Launcher       string `json:"launcher"`
 	Model          string `json:"model,omitempty"`
 	Effort         string `json:"effort,omitempty"`
@@ -56,6 +60,17 @@ type conversationSwitchItem struct {
 	OperationID    string                `json:"operation_id,omitempty"`
 	Outcome        string                `json:"outcome"`
 	Reason         string                `json:"reason,omitempty"`
+	Code           string                `json:"code,omitempty"`
+	// FreshSegment explicitly selects a handoff and an empty new segment even when Before and Target are the same
+	// execution. It stays on the item so restore_batch_id cannot turn that rotation back into an in-place pick.
+	FreshSegment bool `json:"fresh_segment,omitempty"`
+	// Level is how it switched (classifySwitch), once it started: a live switch or a resume keeps the epoch, a
+	// handoff (and an item saved before levels) begins the next one.
+	Level proto.SwitchLevel `json:"level,omitempty"`
+	// SummarySource and SummaryFallback report how a handoff switch obtained its continuation summary once the
+	// handoff has been built (omitted on live/resume switches, previews, and items before handoff preparation).
+	SummarySource   proto.HandoffSummarySource `json:"summary_source,omitempty"`
+	SummaryFallback string                     `json:"summary_fallback,omitempty"`
 
 	// Cancel marks a restore of an item whose switch has not activated: it cancels the original operation
 	// OperationID instead of starting a switch back. It is saved with its batch before the cancel runs, so a restart
@@ -74,7 +89,7 @@ type conversationSwitchBatch struct {
 	// summary of what went before; an activated item with none pending waits for one instead of being accepted idle.
 	// The usage-limit fallback's batches (limit_fallback.go) are made so; a batch someone asks for is not.
 	FirstTurn bool `json:"first_turn,omitempty"`
-	// Fallback marks a batch the usage-limit fallback opened (limit_fallback.go).
+	// Fallback marks a batch that moves a stopped conversation to a backup launcher (limit_fallback.go).
 	Fallback *conversationSwitchFallback `json:"fallback,omitempty"`
 	// MachineFallback marks a batch automatic cross-machine failover opened (machine_fallback.go).
 	MachineFallback *conversationSwitchMachineFallback `json:"machine_fallback,omitempty"`
@@ -109,10 +124,13 @@ func (b *conversationSwitchBook) settle(state conversationSwitchState) {
 type conversationsSwitchArgs struct {
 	ConversationIDs []string `json:"conversation_ids,omitempty"`
 	Machine         string   `json:"machine_id,omitempty"`
+	Runtime         string   `json:"runtime,omitempty"`
+	Channel         string   `json:"channel,omitempty"`
 	Launcher        string   `json:"launcher,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	Effort          string   `json:"effort,omitempty"`
 	PermissionMode  string   `json:"permission_mode,omitempty"`
+	FreshSegment    bool     `json:"fresh_segment,omitempty"`
 	Preview         bool     `json:"preview,omitempty"`
 	RestoreBatchID  string   `json:"restore_batch_id,omitempty"`
 	BatchID         string   `json:"batch_id,omitempty"`
@@ -130,6 +148,7 @@ type conversationSwitchConfirm func(string) (bool, string, error)
 func (a *conversationsSwitchArgs) validate(status bool) error {
 	a.Machine = strings.TrimSpace(a.Machine)
 	a.Launcher = strings.TrimSpace(a.Launcher)
+	a.Runtime, a.Channel = strings.TrimSpace(a.Runtime), strings.TrimSpace(a.Channel)
 	a.Model = strings.TrimSpace(a.Model)
 	a.Effort = strings.TrimSpace(a.Effort)
 	a.PermissionMode = strings.TrimSpace(a.PermissionMode)
@@ -139,7 +158,7 @@ func (a *conversationsSwitchArgs) validate(status bool) error {
 		a.ConversationIDs[i] = strings.TrimSpace(a.ConversationIDs[i])
 	}
 	if status {
-		if a.BatchID == "" || a.RestoreBatchID != "" || len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" || a.Preview {
+		if a.BatchID == "" || a.RestoreBatchID != "" || len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Runtime != "" || a.Channel != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" || a.FreshSegment || a.Preview {
 			return errors.New("batch_id alone selects a batch status")
 		}
 		return nil
@@ -148,7 +167,7 @@ func (a *conversationsSwitchArgs) validate(status bool) error {
 		return errors.New("batch_id is only for status; use restore_batch_id to restore")
 	}
 	if a.RestoreBatchID != "" {
-		if len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" {
+		if len(a.ConversationIDs) != 0 || a.Machine != "" || a.Launcher != "" || a.Runtime != "" || a.Channel != "" || a.Model != "" || a.Effort != "" || a.PermissionMode != "" {
 			return errors.New("restore_batch_id cannot be combined with conversation IDs or a target")
 		}
 		return nil
@@ -156,8 +175,8 @@ func (a *conversationsSwitchArgs) validate(status bool) error {
 	if len(a.ConversationIDs) == 0 || len(a.ConversationIDs) > 50 {
 		return errors.New("name 1 to 50 conversation_ids, or use restore_batch_id")
 	}
-	if a.Launcher == "" {
-		return errors.New("launcher is required for a forward switch")
+	if a.Launcher == "" && a.Runtime == "" && a.Channel == "" {
+		return errors.New("a runtime and channel, or a launcher, is required for a forward switch")
 	}
 	seen := map[string]bool{}
 	for _, id := range a.ConversationIDs {
@@ -199,7 +218,8 @@ func conversationSwitchStateIdle(state conversationSwitchState) bool {
 func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) conversationExecution {
 	if c != nil && c.Epoch > 1 {
 		if active, ok := c.Active(); ok {
-			return conversationExecution{Machine: active.MachineID, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
+			route := c.Route(active.ID)
+			return conversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
 		}
 	}
 	model := row.Model
@@ -211,7 +231,9 @@ func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalCo
 
 func sameConversationExecution(a, b conversationExecution) bool {
 	permission := func(v string) string { return cmp.Or(v, "default") }
-	return a.Machine == b.Machine && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
+	// An item planned before specs names no runtime or channel: its launcher alone says what it ran.
+	sameSpec := a.Runtime == "" || b.Runtime == "" || a.Runtime == b.Runtime && a.Channel == b.Channel
+	return a.Machine == b.Machine && sameSpec && a.Launcher == b.Launcher && a.Model == b.Model && a.Effort == b.Effort && permission(a.PermissionMode) == permission(b.PermissionMode)
 }
 
 func conversationSwitchPending(state conversationSwitchState, machine, id string) bool {
@@ -225,8 +247,8 @@ func conversationSwitchPending(state conversationSwitchState, machine, id string
 	return false
 }
 
-func (s *Service) planConversationSwitchItem(ctx context.Context, state conversationSwitchState, st logicalSwitchStore, machine, id string, target conversationExecution, require *conversationExecution, resolve conversationSwitchResolver) conversationSwitchItem {
-	item := conversationSwitchItem{Machine: machine, ConversationID: id, Target: target}
+func (s *Service) planConversationSwitchItem(ctx context.Context, state conversationSwitchState, st logicalSwitchStore, machine, id string, target conversationExecution, freshSegment bool, require *conversationExecution, resolve conversationSwitchResolver) conversationSwitchItem {
+	item := conversationSwitchItem{Machine: machine, ConversationID: id, Target: target, FreshSegment: freshSegment}
 	refuse := func(reason string) conversationSwitchItem {
 		item.Outcome, item.Reason = conversationSwitchRefused, reason
 		return item
@@ -266,11 +288,16 @@ func (s *Service) planConversationSwitchItem(ctx context.Context, state conversa
 	if c != nil && c.Switch != nil {
 		return refuse("another logical switch is still running")
 	}
-	if require != nil && !sameConversationExecution(item.Before, *require) {
+	if require != nil && !s.sameExecutionNow(ctx, item.Before, *require) {
 		return refuse("the conversation changed independently; its newer settings were left untouched")
 	}
 	if s.conversationSwitchBusy(machine, id, row) {
-		item.Outcome = conversationSwitchQueued
+		if freshSegment {
+			item.Outcome, item.Code = conversationSwitchRefused, assistantwire.CodeConversationBusy
+			item.Reason = logicalRefusal(ctx, "busy").Error()
+		} else {
+			item.Outcome = conversationSwitchQueued
+		}
 	} else {
 		item.Outcome = conversationSwitchReady
 	}
@@ -297,10 +324,18 @@ func (s *Service) planConversationSwitches(ctx context.Context, state conversati
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
 	if a.RestoreBatchID == "" {
-		target := conversationExecution{Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode}
+		target := conversationExecution{Runtime: a.Runtime, Channel: a.Channel, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode}
+		if !proto.IsExternalLauncher(a.Launcher) {
+			// The target is a spec: its alias and its empty dimensions are filled once, here, for every item.
+			got, err := s.execDecl(ctx).projectSpec(a.Launcher, proto.ExecutionSpec{Runtime: a.Runtime, Channel: a.Channel, Model: a.Model, Effort: a.Effort}, a.Machine)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errConversationSwitchInvalid, err)
+			}
+			target.Launcher, target.Runtime, target.Channel, target.Model, target.Effort = got.launcher, got.spec.Runtime, got.spec.Channel, got.spec.Model, got.spec.Effort
+		}
 		items := make([]conversationSwitchItem, 0, len(a.ConversationIDs))
 		for _, id := range a.ConversationIDs {
-			items = append(items, s.planConversationSwitchItem(ctx, state, st, a.Machine, id, target, nil, resolve))
+			items = append(items, s.planConversationSwitchItem(ctx, state, st, a.Machine, id, target, a.FreshSegment, nil, resolve))
 		}
 		return items, checkConversationSwitchUnique(items)
 	}
@@ -328,7 +363,7 @@ func (s *Service) planConversationSwitches(ctx context.Context, state conversati
 		if require.PermissionMode == "" {
 			require.PermissionMode = old.Before.PermissionMode
 		}
-		items = append(items, s.planConversationSwitchItem(ctx, state, st, old.Machine, old.ConversationID, old.Before, &require, resolve))
+		items = append(items, s.planConversationSwitchItem(ctx, state, st, old.Machine, old.ConversationID, old.Before, old.FreshSegment || a.FreshSegment, &require, resolve))
 	}
 	return items, checkConversationSwitchUnique(items)
 }
@@ -362,7 +397,7 @@ func (s *Service) planConversationSwitchCancel(ctx context.Context, st logicalSw
 	if err != nil {
 		return refuse(err.Error())
 	}
-	if !sameConversationExecution(conversationExecutionNow(old.Machine, row, c), old.Before) {
+	if !s.sameExecutionNow(ctx, conversationExecutionNow(old.Machine, row, c), old.Before) {
 		return refuse("the conversation changed independently; its newer settings were left untouched")
 	}
 	item.Outcome, item.Cancel = conversationSwitchReady, true
@@ -425,6 +460,52 @@ func conversationSwitchSummary(items []conversationSwitchItem, a conversationsSw
 	return "Switch Assistant conversations\n\n" + strings.Join(lines, "\n")
 }
 
+func handoffSummaryMeta(raw json.RawMessage) (proto.HandoffSummarySource, string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var meta struct {
+		SummarySource   proto.HandoffSummarySource `json:"summary_source,omitempty"`
+		SummaryFallback string                     `json:"summary_fallback,omitempty"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return "", ""
+	}
+	return meta.SummarySource, meta.SummaryFallback
+}
+
+func (s *Service) recordConversationSwitchSummary(ctx context.Context, machine, id, operationID string, source proto.HandoffSummarySource, fallback string) {
+	if operationID == "" || (source == "" && fallback == "") || s.store() == nil {
+		return
+	}
+	s.conversationSwitches.mu.Lock()
+	defer s.conversationSwitches.mu.Unlock()
+	if s.conversationSwitches.idle {
+		return
+	}
+	state, found, err := s.loadConversationSwitches(ctx)
+	if err != nil || !found {
+		return
+	}
+	changed := false
+	for bi := range state.Batches {
+		for ii := range state.Batches[bi].Items {
+			item := &state.Batches[bi].Items[ii]
+			if item.Machine == machine && item.ConversationID == id && item.OperationID == operationID {
+				if item.SummarySource != source || item.SummaryFallback != fallback {
+					item.SummarySource, item.SummaryFallback = source, fallback
+					changed = true
+				}
+			}
+		}
+	}
+	if changed {
+		if err := s.saveConversationSwitches(ctx, state); err != nil {
+			s.logf("conversations_switch %s: record summary metadata: %v", operationID, err)
+		}
+	}
+}
+
 func (s *Service) reconcileConversationSwitchItem(ctx context.Context, st logicalSwitchStore, firstTurn bool, item *conversationSwitchItem) (bool, error) {
 	op, err := st.ConversationSwitch(ctx, item.Machine, item.ConversationID, item.OperationID)
 	if err != nil {
@@ -436,6 +517,15 @@ func (s *Service) reconcileConversationSwitchItem(ctx context.Context, st logica
 			return true, nil
 		}
 		return false, nil
+	}
+	changed := false
+	if item.SummarySource == "" && item.SummaryFallback == "" {
+		if handoff, _, herr := st.ConversationPreparation(ctx, item.Machine, item.ConversationID, item.OperationID); herr == nil && len(handoff) > 0 {
+			if source, fallback := handoffSummaryMeta(handoff); source != "" || fallback != "" {
+				item.SummarySource, item.SummaryFallback = source, fallback
+				changed = true
+			}
+		}
 	}
 	switch op.Phase {
 	case "accepted":
@@ -452,7 +542,7 @@ func (s *Service) reconcileConversationSwitchItem(ctx context.Context, st logica
 	case "active":
 		c, err := st.LogicalConversation(ctx, item.Machine, item.ConversationID)
 		if err != nil {
-			return false, err
+			return changed, err
 		}
 		blocked := s.logicalBlockedInput(ctx, st, c)
 		if blocked != nil {
@@ -466,7 +556,7 @@ func (s *Service) reconcileConversationSwitchItem(ctx context.Context, st logica
 		}
 		if firstTurn {
 			// Its first input carries the summary (drainLogicalInput) and settles it as accepted or rejected.
-			return false, nil
+			return changed, nil
 		}
 		// The no-input check and acceptance share one database lock. A real
 		// input arriving concurrently therefore either keeps the original
@@ -474,7 +564,7 @@ func (s *Service) reconcileConversationSwitchItem(ctx context.Context, st logica
 		// between two separate checks.
 		accepted, err := st.AcceptIdleConversationSwitch(ctx, item.Machine, item.ConversationID, item.OperationID, item.ExpectedEpoch)
 		if err != nil {
-			return false, err
+			return changed, err
 		}
 		if accepted {
 			item.Outcome, item.Reason = conversationSwitchSwitched, ""
@@ -482,7 +572,7 @@ func (s *Service) reconcileConversationSwitchItem(ctx context.Context, st logica
 			return true, nil
 		}
 	}
-	return false, nil
+	return changed, nil
 }
 
 func conversationSwitchBusyError(err error) bool {
@@ -525,8 +615,12 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 		return true
 	}
 	// Reconcile an operation already begun even if the reset passed before its batch was saved.
-	if fb := batch.Fallback; fb != nil && !time.Now().Before(fb.ResetsAt) {
-		item.Outcome, item.Reason = conversationSwitchRefused, "the usage limit reset before the switch could start"
+	if fb := batch.Fallback; fb != nil && !time.Now().Before(batch.limitFallbackDeadline()) {
+		item.Outcome = conversationSwitchRefused
+		item.Reason = "the usage limit reset before the switch could start"
+		if !fb.FailedTurnAt.IsZero() {
+			item.Reason = "the switch could not start in the gateway recovery window"
+		}
 		return true
 	}
 	automaticRestore := batch.RestoreOf != "" && batch.FirstTurn
@@ -553,6 +647,11 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 			return true
 		}
 	}
+	if fb := batch.Fallback; fb != nil && !fb.FailedTurnAt.IsZero() &&
+		!s.gatewayFallbackStillStopped(ctx, item.Machine, item.ConversationID, row, fb.FailedTurnAt) {
+		item.Outcome, item.Reason = conversationSwitchRefused, "the conversation is no longer stopped on this gateway failure"
+		return true
+	}
 	c, err := st.LogicalConversation(ctx, item.Machine, item.ConversationID)
 	if err != nil {
 		s.logf("conversations_switch %s: epoch read: %v", item.OperationID, err)
@@ -563,7 +662,7 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 		epoch = c.Epoch
 	}
 	current := conversationExecutionNow(item.Machine, row, c)
-	if epoch != item.ExpectedEpoch || !sameConversationExecution(current, item.Before) || (automaticRestore && !limitFallbackOwnsEpoch(state, batch.RestoreOf, epoch)) {
+	if epoch != item.ExpectedEpoch || !s.sameExecutionNow(ctx, current, item.Before) || (automaticRestore && !limitFallbackOwnsEpoch(state, batch.RestoreOf, epoch)) {
 		item.Outcome, item.Reason = conversationSwitchRefused, "the conversation changed independently; its newer settings were left untouched"
 		return true
 	}
@@ -571,9 +670,15 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	if batch.RestoreOf != "" && permission == "" {
 		permission = "default"
 	}
+	target := item.Target
+	target.PermissionMode = permission
+	if level := s.execDecl(ctx).classifySwitch(current, target); !item.FreshSegment && level != switchHandoff {
+		return s.runConversationSwitchInPlace(ctx, item, level)
+	}
+	item.Level = switchHandoff
 	_, err = s.beginLogicalSwitch(ctx, item.Machine, item.ConversationID, logicalSwitchRequest{
 		OperationID: item.OperationID, ExpectedEpoch: item.ExpectedEpoch, MachineID: item.Target.Machine,
-		Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort, PermissionMode: permission,
+		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher, Model: item.Target.Model, Effort: item.Target.Effort, PermissionMode: permission,
 		AllowOfflineSource: machineFallback,
 	})
 	// The row can still be cached when the original launcher's live check finds its link down.
@@ -585,6 +690,10 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 		}
 	}
 	if conversationSwitchBusyError(err) {
+		if item.FreshSegment {
+			item.Outcome, item.Code, item.Reason = conversationSwitchRefused, assistantwire.CodeConversationBusy, err.Error()
+			return true
+		}
 		item.Outcome = conversationSwitchQueued
 		return false
 	}
@@ -596,6 +705,37 @@ func (s *Service) runConversationSwitchItem(ctx context.Context, st logicalSwitc
 	s.logicalChanged()
 	s.historyWake()
 	return true
+}
+
+// runConversationSwitchInPlace switches item without a new segment (classifySwitch: live or resume): its target goes
+// on the conversation as its pick does, so the next turn runs on it in the same session and epoch, and the computer
+// switches the running process or restarts it on the same session. No summary is made, so it is switched at once.
+func (s *Service) runConversationSwitchInPlace(ctx context.Context, item *conversationSwitchItem, level proto.SwitchLevel) bool {
+	_, err := s.pickModel(ctx, item.ConversationID, item.Machine, proto.ModelPick{
+		Runtime: item.Target.Runtime, Channel: item.Target.Channel, Launcher: item.Target.Launcher,
+		Model: item.Target.Model, Effort: item.Target.Effort,
+	}, s.lang(ctx))
+	if conversationSwitchBusyError(err) {
+		item.Outcome = conversationSwitchQueued
+		return false
+	}
+	if err != nil {
+		item.Outcome, item.Reason = conversationSwitchRefused, err.Error()
+		return true
+	}
+	item.Outcome, item.Reason, item.Level = conversationSwitchSwitched, "", level
+	s.logicalChanged()
+	s.historyWake()
+	return true
+}
+
+// epochAfter is the conversation's epoch once item switched: a handoff begins a new segment, a live switch or a
+// resume keeps the one it ran on.
+func (item conversationSwitchItem) epochAfter() int64 {
+	if item.Level == switchLive || item.Level == switchResume {
+		return item.ExpectedEpoch
+	}
+	return item.ExpectedEpoch + 1
 }
 
 func (s *Service) runConversationSwitchesLocked(ctx context.Context, state *conversationSwitchState) bool {

@@ -169,6 +169,61 @@ func userScreen(ix proto.Interaction) string {
 	return ""
 }
 
+// screenDecisionClass classifies a hub-produced terminal screen card (createScreenInteraction) that
+// stays with the owner — either because a supervisor cannot read or answer it (!supervisedScreen: unparsed
+// raw terminal screens, free-text-only prompts, or private screens) or because userScreen reserves the parsed
+// dialog for the owner — into its trusted DecisionClass. Ordinary parsed dialogs supervisors decide on
+// return "" so they keep their supervisor route; secrets and forms return "" so they keep agent_secret_form.
+func screenDecisionClass(ix proto.Interaction) proto.DecisionClass {
+	if ix.Kind != proto.IxScreen || secretOrForm(ix) {
+		return ""
+	}
+	d := ix.Dialog
+	if d == nil {
+		return proto.DecisionInPerson
+	}
+	for _, o := range d.Options {
+		label := strings.ToLower(strings.TrimSpace(o.Label))
+		trust := label == "yes, i trust this folder" || label == "yes, allow external imports"
+		bypass := label == "yes, i accept" && strings.Contains(d.Detail+" "+d.Question, "Bypass Permissions mode")
+		if trust || bypass {
+			return proto.DecisionInPerson
+		}
+	}
+	if d.Risk == screen.RiskDelete {
+		return proto.DecisionIrreversible
+	}
+	text := strings.ToLower(strings.Join([]string{d.Question, d.Command, d.Description}, "\n"))
+	if class := approvalWordsDecisionClass(text); class.Valid() {
+		return class
+	}
+	if !supervisedScreen(ix) {
+		return proto.DecisionInPerson
+	}
+	return ""
+}
+
+// approvalWordsDecisionClass maps the owner-decision risk words shared by userScreen and userApproval
+// to their trusted DecisionClass (money, irreversible, or outward), or "" when none match.
+func approvalWordsDecisionClass(text string) proto.DecisionClass {
+	for _, w := range []string{"购买", "付费", "续费", "充值"} { // i18n-ignore: matched against the card
+		if strings.Contains(text, w) {
+			return proto.DecisionMoney
+		}
+	}
+	for _, w := range []string{"删除", "delete"} { // i18n-ignore: matched against the card
+		if strings.Contains(text, w) {
+			return proto.DecisionIrreversible
+		}
+	}
+	for _, w := range []string{"发消息", "回复", "评论", "comment", "send", "发送"} { // i18n-ignore: matched against the card
+		if strings.Contains(text, w) {
+			return proto.DecisionOutward
+		}
+	}
+	return ""
+}
+
 // terminalQuestionText is the question and its choice labels, as plain text in the
 // supervisor's conversation and the bot's text fallback, with the command it asks about and the agent's warning when
 // it has them. A free-text row may contain what the user is typing, so only selectable labels are quoted.
@@ -253,12 +308,20 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if cfg.Main == "" || sid == "" {
 		return nil, "", "", false
 	}
+	// The asker is never a rung of its own card: a card that would wait on its own conversation (it supervises its
+	// own task, or its chain comes back to it) is the user's (#18719).
+	defer func() {
+		if ok {
+			ladder = slices.DeleteFunc(ladder, func(rung string) bool { return rung == "" || rung == sid })
+			ok = len(ladder) > 0
+		}
+	}()
 	if cfg.supervisorConversation(sid) {
-		if !routable(ix) || !s.internalCard(ix) {
+		if !routable(ix) || !s.internalCard(ix) || s.ownerStartedSupervisorPermission(ctx, ix) {
 			return nil, "", "", false
 		}
 		to, home := s.internalReviewer(ctx, ix)
-		if to == "" || home == "" {
+		if to == "" || home == "" || to == sid {
 			return nil, "", "", false
 		}
 		return []string{to}, "", home, true
@@ -590,12 +653,12 @@ func (s *Service) ringAsks(todo string, ids []string, d *proto.Delegate, esc esc
 			s.recordConfirmationNotification(ix)
 			s.heldAnnounced(ix.ID) // no Feishu card or channel message, now or when the channels catch up
 			if !pushed {
-				s.notifyInteractionAt(ix, s.machineName(ix.MachineID), false, esc.level, esc.key)
+				s.notifyInteractionAt(ix, s.machineName(ix.MachineID), false, esc.level, esc.key, esc.whyOwner)
 			}
 		case esc.level != "":
 			s.recordConfirmationNotification(ix)
 			if !pushed && !s.muted(ix.MachineID, ix.SessionID) {
-				s.notifyInteractionAt(ix, s.machineName(ix.MachineID), s.linkCovers(ix), esc.level, esc.key)
+				s.notifyInteractionAt(ix, s.machineName(ix.MachineID), s.linkCovers(ix), esc.level, esc.key, esc.whyOwner)
 				go s.threadAgentAsks(ix)
 			}
 			s.InteractionAnnounced(context.Background(), InteractionAnnounced{Interaction: ix})
@@ -642,8 +705,8 @@ func (s *Service) waitingCards(t Todo, terminalOnly bool) []string {
 // escalation is how an escalated card rings (ringAsks): its push level and related key, and whether low-distraction mode holds it
 // back from the phone. The zero value is a timeout's: the level the hub derives, as before.
 type escalation struct {
-	level, key string
-	held       bool
+	level, key, whyOwner string
+	held                 bool
 }
 
 // quietPushWhys are the why_owner values whose escalation still pushes in low-distraction mode: what cannot be undone, what other
@@ -676,7 +739,8 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
 		return "", fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
 	}
-	reason, recommend := clip(oneLine(a.Reason), 120), clip(oneLine(a.Recommend), 120)
+	const escalateReasonMaxRunes = 600
+	reason, recommend := clip(cleanDecisionText(a.Reason), escalateReasonMaxRunes), clip(oneLine(a.Recommend), 120)
 	if reason == "" {
 		return "", errors.New("reason is required: in a sentence, what the user is to decide")
 	}
@@ -700,7 +764,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if len(ids) == 0 {
 		return "", fmt.Errorf("task %s has no card waiting that the user has not been told of", t.ID)
 	}
-	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0)}
+	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0), whyOwner: a.WhyOwner}
 	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
 	rung := s.ringAsks(t.ID, ids, &proto.Delegate{Reason: reason, Recommend: recommend}, esc)
 	if len(rung) == 0 {
@@ -840,6 +904,28 @@ func userApproval(ix proto.Interaction) string {
 		return fmt.Sprintf("would send, reply or comment in the user's name, spend money or delete (%s)", strings.Join(hit, ", "))
 	}
 	return ""
+}
+
+// permissionDecisionClass classifies a node- or Codex-originated permission card that userApproval
+// reserves for the owner (by tool action verb or owner-decision risk word) into its trusted six-class
+// DecisionClass. Ordinary execution permissions, local file edits, Skill loads, secrets/forms, and
+// already-marked OutwardWrite/OwnerProposal cards return "" so routing and existing sources stay unchanged.
+func permissionDecisionClass(ix proto.Interaction) proto.DecisionClass {
+	if ix.Kind != proto.IxPermission || secretOrForm(ix) || ix.OutwardWrite || ix.Elicitation != nil ||
+		ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.ToolName == proto.SecretHandoffTool {
+		return ""
+	}
+	if ix.ToolName == "Skill" || localFileEditPermission(ix) {
+		return ""
+	}
+	if verb := connector.WriteVerb(ix.ToolName); slices.Contains(outboundVerbs, verb) || slices.Contains(userApprovalActionVerbs, verb) {
+		if class := proto.ConnectorVerbDecisionClass(verb); class.Valid() {
+			return class
+		}
+	}
+	text := strings.ToLower(strings.Join([]string{ix.ToolName, ix.ToolTitle, ix.Summary, ix.Reason, ix.Plan, ix.EditableText,
+		string(ix.ToolInput)}, "\n"))
+	return approvalWordsDecisionClass(text)
 }
 
 // answeredApproval allows (or denies) permission or plan card ix of task todo for its supervisor, conversation self,

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -639,6 +642,10 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := n.assistantLarkForGate(r.Context(), command)
+	if n.assistantLarkInvalid() {
+		gateRefuse(w, http.StatusServiceUnavailable, i18n.T(i18n.From(r.Context()), "node-larkgate.refresh_unavailable"))
+		return
+	}
 	gi := slices.IndexFunc(cfg.Gates, func(g proto.CommandGate) bool { return g.Command == command && g.Auth != nil })
 	if gi < 0 {
 		gateRefuse(w, http.StatusServiceUnavailable, command+" 现在用不了：提供它的扩展停用了，或者 hub 没给它凭据。")
@@ -1020,4 +1027,25 @@ func gateRefuse(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "from": "persona gate"})
+}
+
+// runnerGateSocket serves the existing credential-owning policy proxy over a
+// private local socket. Runner retries dialing it, never a dispatched API call.
+func (n *Node) runnerGateSocket(id string) (string, func(), error) {
+	root := filepath.Join(n.dir, "run", "runners")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", nil, err
+	}
+	socket := filepath.Join(root, id+".gate")
+	ln, err := osproc.Listen("unix", socket)
+	if err != nil {
+		return "", nil, err
+	}
+	if err = os.Chmod(socket, 0600); err != nil {
+		ln.Close()
+		return "", nil, err
+	}
+	server := &http.Server{Handler: n.gates(), ReadHeaderTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	go func() { _ = server.Serve(ln) }()
+	return socket, func() { _ = server.Close(); _ = os.Remove(socket) }, nil
 }

@@ -35,9 +35,17 @@ func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, s
 			if known[todo.ID] {
 				continue
 			}
-			if startErr != nil && todo.StartError != "" && todo.DoneAt != nil || startErr == nil && len(todo.Agents) == 1 {
+			if startErr == nil && len(todo.Agents) == 1 {
 				found = todo
 				return true
+			}
+			// A failed start records the to-do's failure first and the plan task's error after it (#18538), so the
+			// start result is whole only once the plan shows the error too.
+			if startErr != nil && todo.StartError != "" && todo.DoneAt != nil {
+				if p, i, err := s.currentPlanAssignment(context.Background(), todo); err == nil && p.Tasks[i].Error != "" {
+					found = todo
+					return true
+				}
 			}
 		}
 		return false
@@ -242,8 +250,9 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			}
 			staleAgent := proto.Session{MachineID: "box", SessionID: secondNow.Agents[0].SessionID, State: proto.StateWorking,
 				Status: proto.StatusWorking, UpdatedAt: time.Now().Add(-6 * time.Hour)}
-			if signals := watchSignals(secondNow, []proto.Session{staleAgent}, time.Now().Add(24*time.Hour)); len(signals) != 0 {
-				t.Fatalf("parked continuation produced needs-user signals: %+v", signals)
+			signals := watchSignals(secondNow, []proto.Session{staleAgent}, time.Now().Add(24*time.Hour))
+			if len(signals) != 1 || signals[0].Kind != sigParkContactDue {
+				t.Fatalf("parked continuation should raise only supervisor contact follow-up: %+v", signals)
 			}
 		})
 	}

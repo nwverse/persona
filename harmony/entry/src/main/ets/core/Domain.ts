@@ -78,6 +78,9 @@ export interface SessionCapabilityFlags {
   readonly approve?: boolean;
   readonly terminal?: boolean;
   readonly attach?: boolean;
+  readonly rewind?: boolean;
+  readonly rewind_code?: boolean;
+  readonly edit_in_place?: boolean;
 }
 
 export interface SessionCapabilityInput {
@@ -178,6 +181,14 @@ export interface TranscriptItem extends JsonObject {
   readonly supervision_user?: boolean;
   readonly fold?: TranscriptFold;
   readonly wake?: boolean;
+  readonly queued?: boolean;
+  readonly from?: string;
+  readonly injected?: boolean | JsonObject;
+  readonly source?: JsonObject;
+  readonly before_compact?: boolean;
+  readonly retired_segment?: boolean;
+  readonly branch_group?: JsonObject;
+  readonly branch_ref?: JsonObject;
 }
 
 export type TranscriptGap = "none" | "fill" | "reload";
@@ -907,6 +918,7 @@ function displayTranscriptItem(item: TranscriptItem): TranscriptItem {
   if (item.role === 'user' && item.kind === 'text') return displayQuestionReply(item);
   if (item.role !== 'assistant' || item.kind !== 'text' || !item.text) return item;
   const text = item.text.trim();
+  if (item.is_error === true) return { ...item, kind:'provider_error' };
   const completed = /^::browser-complete\{title=("(?:[^"\\]|\\.)*")\}$/.exec(text);
   if (completed) {
     try {

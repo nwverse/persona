@@ -128,7 +128,9 @@ func backgroundKeepsContext(cfg Settings) bool {
 // started from the first turn) or "kept" (it went in as before) with Why, and the transcript's size. A node from before
 // #7315 answers none of them, and so does any node to the same message asked again under its once_id.
 type superviseRoundReply struct {
+	holdAt          time.Time
 	SessionID       string `json:"session_id"`
+	Queued          bool   `json:"queued"`
 	Context         string `json:"context"`
 	Why             string `json:"why"`
 	TranscriptBytes int64  `json:"transcript_bytes"`
@@ -307,7 +309,7 @@ func (s *Service) isBackgroundSession(ctx context.Context, id string) bool {
 // isBackgroundCallerOn reports whether session on machine is the current background supervisor or a manager-attested
 // forked round branch of it running on the machine authorized for the background supervisor.
 func (s *Service) isBackgroundCallerOn(ctx context.Context, machine, session string) bool {
-	if machine == "" || session == "" || s.isWorkMachine(machine) {
+	if machine == "" || session == "" {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -358,7 +360,7 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" || s.isWorkMachine(machine) {
+	if base == "" {
 		return backgroundMatch{}
 	}
 	if cfgMachine == "" && bgMachine == "" {

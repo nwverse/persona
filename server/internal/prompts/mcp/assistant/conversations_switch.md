@@ -1,4 +1,4 @@
-Switch Assistant chats to another launcher/model; preview first unless confirmed. Busy chats queue at turn end without interruption. Execution saves originals and returns a batch ID; `restore_batch_id` restores completed items; `batch_id` reads status.{{template "shared/mcp_language" .}}
+Preview switches. `fresh_segment` makes a clean same-execution segment when idle; non-idle refuses `busy`. Ordinary busy chats wait. Returns batch/restore IDs.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -12,10 +12,13 @@ Switch Assistant chats to another launcher/model; preview first unless confirmed
       "uniqueItems": true
     },
     "machine_id": {"type": "string"},
+    "runtime": {"type": "string"},
+    "channel": {"type": "string"},
     "launcher": {"type": "string"},
     "model": {"type": "string"},
     "effort": {"type": "string"},
     "permission_mode": {"type": "string"},
+    "fresh_segment": {"type": "boolean"},
     "preview": {"type": "boolean"},
     "restore_batch_id": {"type": "string"},
     "batch_id": {"type": "string"}

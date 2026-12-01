@@ -1,8 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { herdrTabName } from '../entry/src/main/ets/core/SessionNaming.ts';
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.includes('/entry/src/main/ets/models/') && specifier.startsWith('./') && !/\.[a-z]+$/i.test(specifier))
+      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (!url.endsWith('.ets')) return next(url, context);
+    const code = readFileSync(new URL(url), 'utf8').replace(/@ObservedV2\s*/g, '').replace(/@Trace\s+/g, '');
+    return { format: 'module', source: stripTypeScriptTypes(code), shortCircuit: true };
+  }
+});
+const { viewPhase, viewReason, viewStatusKey } = await import('../entry/src/main/ets/models/AgentViews.ets');
+// The rows below carry the manager's view (Session.view); a row written without one reads as the hub's simplest
+// translation of its state, standing in for the core fallback these source-level tests do not load.
+const stubViews = { needs_you: { phase: 'needs_you', reason: { kind: 'terminal_dialog' }, counted: true, rank: 0 },
+  working: { phase: 'working', reason: { kind: 'turn' }, rank: 20 }, idle: { phase: 'idle', reason: { kind: 'seen' }, rank: 40 } };
+const displayView = (row) => {
+  const data = JSON.parse(row.raw);
+  if (data.view) return data.view;
+  if (data.background_waiting) return { phase:'working', reason:{ kind:'background', waiting:true }, rank:22 };
+  if (row.state === 'unread') return { phase:'done', reason:{ kind:'unread' }, rank:30 };
+  return stubViews[row.state || data.state || data.status] || stubViews.idle;
+};
 
 const source = readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets', import.meta.url), 'utf8');
 const rowBindingSource = readFileSync(new URL('../entry/src/main/ets/models/RowBinding.ets', import.meta.url), 'utf8');
@@ -48,12 +73,12 @@ function pageClass(wire, translate) {
   const familyClass = stripTypeScriptTypes(block(source.indexOf('class BoundAgentFamily {'), 'BoundAgentFamily'));
   const BoundAgentFamily = new Function('return ' + familyClass)();
   return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'BoundAgentFamily', 'Wire', 'tr', 'Colors', 'reconcileBoundRows',
-    'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'agentFamilySummary',
+    'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'agentFamilySummary', 'viewPhase', 'viewReason', 'viewStatusKey',
     stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings','syncFamilyBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowPlace','rowSpoken','subagentLine','rowTitle']
       .map(methodCode).join('\n') + '\n}\n') + '\nreturn Page;')(
         BoundAgentRow, AgentRowPresentation, BoundAgentGroup, BoundAgentFamily, wire, translate,
-        { needs: 'needs', working: 'working', unread: 'unread', secondary: 'secondary' }, reconcileBoundRows,
-        agentRowPreview, agentRowTone, runningSubagents, herdrTabName, agentFamilySummary);
+        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows,
+        agentRowPreview, agentRowTone, runningSubagents, herdrTabName, agentFamilySummary, viewPhase, viewReason, viewStatusKey);
 }
 
 function methodsClass(names, globals) {
@@ -68,7 +93,7 @@ function row(raw, fields = {}) {
 }
 
 const family = {
-  relations: {root:()=>undefined,children:()=>[]},
+  sessionDisplayView:displayView, familyView:displayView, relations: {root:()=>undefined,children:()=>[]},
   foldFamilies:()=>true, foldedChildren:()=>[], isPinned:()=>false, familyExpanded:()=>false, displayRows:group=>group.rows, familyState:row=>row.state
 };
 function fixture() {
@@ -259,17 +284,17 @@ test('row rendering reads the projection instead of parsing ResourceRow data or 
 });
 
 test('idle status uses the same localized words for the row and its spoken label',()=>{
- for(const [locale,label] of [['base','Idle'],['en_US','Idle'],['zh_CN','待机'],['ja_JP','待機']]){
+ for(const [locale,label] of [['base','Seen'],['en_US','Seen'],['zh_CN','已看'],['ja_JP','確認済み']]){
   const catalog=JSON.parse(readFileSync(new URL('../entry/src/main/resources/'+locale+'/element/string.json',import.meta.url),'utf8'));
   const labels=new Map(catalog.string.map(item=>[item.name,item.value]));const Page=pageClass({},key=>labels.get(key)||key);const page=new Page();
-  assert.equal(page.rowStatus({status:'idle'}),label);
+  assert.equal(page.rowStatus({status:'agent_group_idle'}),label);
  }
 });
 
-test('state group headers replace repeated status words, while muted and machine sections retain each Agent’s state',()=>{
+test('phase section headers replace repeated status words, while machine and space sections retain each Agent’s state',()=>{
  const {page}=fixture();
- for(const group of ['pinned','state/needs','state/idle','state/working']) assert.equal(page.needsStatusLabel(group),false);
- for(const group of ['state/muted','machine/home','space/project']) assert.equal(page.needsStatusLabel(group),true);
+ for(const group of ['pinned','state/needs','state/error','state/working','state/done','state/idle']) assert.equal(page.needsStatusLabel(group),false);
+ for(const group of ['machine/home','space/project']) assert.equal(page.needsStatusLabel(group),true);
  page.mixedMachines=true;page.workspace={groupingMode:'state'};
  const display={brand:'claude',provider:'claude',spaceName:'login-form',metadata:['Hub','MacBook']};
  assert.equal(page.rowPlace(display),'Claude · MacBook · login-form');
@@ -365,7 +390,7 @@ test('a muted row keeps Needs you but drops other marks and the bold unread titl
   page.workspace = { ...family, isMuted: () => muted };
   const bound = { identity: 's1', key: 'k', value: row({ status: 'unread', last_text: 'Done.' }, { state: 'unread' }) };
   const binding = page.bindAgentRows([], [bound], true)[0];
-  assert.equal(binding.presentation.tone, 'unread');
+  assert.equal(binding.presentation.tone, 'done');
   assert.equal(binding.presentation.muted, false);
   muted = true;
   page.bindAgentRows([binding], [bound], true);
@@ -376,7 +401,7 @@ test('a muted row keeps Needs you but drops other marks and the bold unread titl
   assert.equal(binding.presentation.tone, 'needs_you');
   assert.equal(binding.presentation.recentContent, 'Approve the plan');
   const render = source.slice(source.indexOf('  @Builder agentRow('), source.indexOf('  @Builder searchControl()'));
-  assert.match(render, /status === 'unread' && !binding\.presentation\.muted \? FontWeight\.Bold : FontWeight\.Medium/);
+  assert.match(render, /status === 'agent_group_unread' && !binding\.presentation\.muted \? FontWeight\.Bold : FontWeight\.Medium/);
   assert.match(render, /Symbols\.muted/);
   assert.match(render, /opacity\(binding\.presentation\.muted \? Tokens\.mutedOpacity : 1\)/);
   assert.match(render, /binding\.presentation\.tone === 'needs_you' && this\.active && !this\.environment\.reduceMotion[\s\S]*NeedsYouPulseDot\(/);
@@ -442,7 +467,7 @@ test('a parent row shows its family state and running count once, and a child sa
   const kids = [row({ status: 'working' }, { state: 'working', id: 'k1' }), row({ status: 'needs_you' }, { state: 'needs_you', id: 'k2' })];
   page.workspace = { ...family, isMuted: () => false, foldedChildren: (r) => r === parent ? kids : [],
     relations: { root: (r) => kids.includes(r) ? parent : undefined, children: () => kids, kind: (r) => r === kids[1] ? 'side' : 'subtask' },
-    familyState: (r) => r === parent ? 'needs_you' : r.state };
+    familyView: (r) => r === parent ? displayView(kids[1]) : displayView(r) };
   const binding = page.bindAgentRows([], [{ identity: 'p', key: 'p', value: parent }], true)[0];
   assert.equal(binding.presentation.status, 'needs_you');
   assert.equal(binding.presentation.tone, 'needs_you');

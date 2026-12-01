@@ -1,4 +1,6 @@
 {
+  "cleanup_in_progress": "保存済みのデータを削除しています。削除が完了してからもう一度お試しください。",
+  "settings_unavailable": "コネクタの設定を一時的に利用できません。もう一度お試しください。",
   "not_installed": "ハブのマシンに lark-cli がインストールされていません",
   "install_guide": "ハブのマシンに lark-cli をインストールするか、lark.cli.bin に実行ファイルを設定してください",
   "old_version": "lark-cli {got} は古すぎます。Persona には {want} 以降が必要です",
@@ -23,6 +25,8 @@
   "larkcli_placeholder_sticker": "スタンプ",
   "larkcli_placeholder_card": "カード",
   "larkcli_placeholder_message": "メッセージ",
+  "larkcli_addressed_rule": "ルール：あなた、または接続したボットを明示的に宛先とするメッセージです。",
+  "larkcli_handoff_rule": "このメッセージをメインの会話で処理するよう Persona に依頼しました。",
   "larkcli_reply_to": "ボットが「{chat}」に送信、あなたとしてではありません（チャットの全員に表示）",
   "larkcli_reply_to_topic": "ボットが「{chat}」のこのトピックに送信、あなたとしてではありません（チャットの全員に表示）",
   "larkcli_reply_to_unnamed": "ボットがこのチャットに送信、あなたとしてではありません（チャットの全員に表示）",

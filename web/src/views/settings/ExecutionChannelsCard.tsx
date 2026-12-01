@@ -1,6 +1,7 @@
 // Settings › Models › Channels (docs/web/web.md "Four dimensions in the Web"): the managed channels a model is reached through
-// — a gateway or an API, its Base URL, key and headers (write-only: a view says only whether there are any), which
-// engines run on it under which launcher names, which computers may use it — and the last ten changes, each one a
+// — a gateway or an API, its Base URL, key and headers (write-only: a view says only whether there are any), the
+// protocols it serves (every engine that speaks one runs on it), how it
+// treats a model it does not list, which computers may use it — and the last ten changes, each one a
 // point to go back to. GET / PUT / DELETE /execution/channels carry the catalog's revision: a change made on an older
 // one is refused (409) and the card reads the catalog again. Nothing here stops a running session: new sessions and
 // each running one's next turn use the change. A launcher that is a channel's alias is edited here, not in Providers.
@@ -8,9 +9,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import {
-  deleteExecutionChannel, executionChannels, isRevisionConflict, rollbackExecutionChannels, runtimeLabel, saveExecutionChannel,
-  type ChannelBinding, type ChannelCatalogView, type ChannelConfig, type ChannelRevision,
+  channelLabel, deleteExecutionChannel, detachExecutionChannelExtension, executionChannels, executionHealth, isRevisionConflict, rollbackExecutionChannels,
+  refreshExecutionChannelModels, saveExecutionChannel, syncExecutionChannelExtension,
+  type ChannelCatalogView, type ChannelConfig, type ChannelEndpoint, type ChannelRevision, type ModelPolicyMode,
 } from "../../lib/execution";
+import { launcherFailing, launcherNotLoggedIn, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { ago } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { Button, Dialog, Loading, Pill, SECRET_INPUT, toast } from "../../ui/atoms";
@@ -35,17 +38,63 @@ export const CHANNEL_PROTOCOLS = ["anthropic_messages", "openai_responses", "ope
 const NAME_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const field = "h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 
-const emptyChannel = (): ChannelConfig => ({ name: "", base_url: "", endpoints: ["anthropic_messages"], bindings: [{ runtime: "claude", alias: "" }] });
+const emptyChannel = (): ChannelConfig => ({ name: "", base_url: "", endpoints: [{ protocol: "anthropic_messages" }], model_policy: { mode: "passthrough" } });
+/** Protocols a direct API call of the hub's own can use. */
+const API_PROTOCOLS = new Set(["anthropic_messages", "openai_responses", "openai_chat"]);
+/** The mode a channel runs under: its own, else passthrough with no models listed and fixed with some. */
+const policyOf = (c: ChannelConfig): ModelPolicyMode => c.model_policy?.mode ?? ((c.models?.length ?? 0) === 0 ? "passthrough" : "fixed");
+
+function degradedReasonText(reason?: string): string {
+  switch (reason) {
+    case "extension_stopped":
+      return t("execution.ext_reason_stopped");
+    case "extension_disabled":
+      return t("execution.ext_reason_disabled");
+    case "extension_crashed":
+      return t("execution.ext_reason_crashed");
+    case "upgrade_failed":
+      return t("execution.ext_reason_upgrade_failed");
+    case "rpc_timeout":
+      return t("execution.ext_reason_rpc_timeout");
+    case "invalid_spec":
+      return t("execution.ext_reason_invalid_spec");
+    case "unconfigured":
+      return t("execution.ext_reason_unconfigured");
+    case "extension_removed":
+      return t("execution.ext_reason_removed");
+    default:
+      return t("execution.ext_reason_unknown");
+  }
+}
 
 function actionText(p: ChannelRevision): string {
   const name = p.channel || p.channels.join(", ");
   return p.action === "delete" ? t("execution.point_delete", { channel: name })
     : p.action === "rollback" ? t("execution.point_rollback")
-      : t("execution.point_save", { channel: name });
+      : p.action === "adopt" ? t("execution.point_adopt", { channel: name })
+        : p.action === "sync" ? t("execution.point_sync", { channel: name })
+          : p.action === "detach" ? t("execution.point_detach", { channel: name })
+            : t("execution.point_save", { channel: name });
 }
 
-export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }: { runtimes?: string[] }) {
+function healthPillProps(r: LauncherHealthRecord): { tone: "green" | "red" | "orange" | undefined; text: string; title?: string } {
+  if (r.state === "ok") {
+    const epNote = r.endpoints?.length ? r.endpoints.map((ep) => `${ep.protocol}: ${ep.state}`).join(" · ") : undefined;
+    return { tone: "green", text: t("execution.health_ok"), title: epNote };
+  }
+  if (launcherNotLoggedIn(r)) {
+    return { tone: undefined, text: t("execution.health_not_logged_in"), title: t("execution.not_logged_in_managed_hint") };
+  }
+  if (r.state === "repairing") {
+    return { tone: "orange", text: t("execution.health_repairing"), title: r.error };
+  }
+  return { tone: "red", text: t("execution.health_failing"), title: r.error };
+}
+
+export function ExecutionChannelsCard() {
+  const machines = useStore((s) => s.machines);
   const [view, setView] = useState<ChannelCatalogView | null>(null);
+  const [health, setHealth] = useState<LauncherHealthRecord[]>([]);
   const [error, setError] = useState("");
   const [missing, setMissing] = useState(false);
   const [editing, setEditing] = useState<ChannelConfig | "new" | null>(null);
@@ -65,6 +114,16 @@ export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }:
         if (e instanceof ApiError && e.status === 404) setMissing(true);
         else setError(errorText(e));
       });
+    return () => {
+      live = false;
+    };
+  }, [round]);
+
+  useEffect(() => {
+    let live = true;
+    executionHealth()
+      .then((r) => live && setHealth(r.records ?? []))
+      .catch(() => live && setHealth([]));
     return () => {
       live = false;
     };
@@ -113,6 +172,45 @@ export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }:
       setBusy(false);
     }
   };
+  const refreshLock = useRef(false);
+  const refresh = async (name: string) => {
+    if (refreshLock.current) return;
+    refreshLock.current = true;
+    setBusy(true);
+    try {
+      await refreshExecutionChannelModels(name, view?.revision);
+      toast(t("execution.models_refreshed"), "ok");
+      reload();
+    } catch (e) { failed(e); }
+    finally { refreshLock.current = false; setBusy(false); }
+  };
+  const syncExtension = async (name: string) => {
+    setBusy(true);
+    try {
+      const res = await syncExecutionChannelExtension(name, view?.revision);
+      toast(
+        res.health_state === "cached_degraded" ? t("execution.ext_sync_still_degraded") : t("execution.ext_synced"),
+        res.health_state === "cached_degraded" ? "error" : "ok",
+      );
+      reload();
+    } catch (e) {
+      failed(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const detachExtension = async (name: string) => {
+    setBusy(true);
+    try {
+      await detachExecutionChannelExtension(name, view?.revision);
+      toast(t("execution.ext_detached", { channel: name }), "ok");
+      reload();
+    } catch (e) {
+      failed(e);
+    } finally {
+      setBusy(false);
+    }
+  };
   const rollback = async (revision?: number) => {
     setBusy(true);
     try {
@@ -126,6 +224,14 @@ export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }:
     }
   };
 
+  const machineName = (id: string) => machines.find((m) => m.id === id)?.name || id;
+  const healthByChannel = (ch: string) => health.filter((r) => (r.channel || r.launcher) === ch);
+  const nativeChannels = [...new Map(
+    health
+      .filter((r) => r.channel_kind === "native" && r.channel)
+      .map((r) => [r.channel!, r.channel!]),
+  ).keys()].sort();
+
   if (missing) return null;
   return (
     <>
@@ -138,39 +244,126 @@ export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }:
         {!view && !error && <Loading />}
         {error && <SettingsHint alert>{error}</SettingsHint>}
         {view && view.channels.length === 0 && <SettingsHint>{t("execution.channels_empty")}</SettingsHint>}
-        {view?.channels.map((c) => (
-          <div key={c.name} data-channel={c.name} className="flex flex-col gap-1.5 px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="min-w-0 truncate text-meta font-medium text-ink">{c.display_name || c.name}</span>
-              {c.display_name && <span className="font-mono text-submeta text-ink-3">{c.name}</span>}
-              <span className="flex-1" />
-              <Pill tone={c.has_key ? "green" : undefined} size="sm">{c.has_key ? t("execution.key_saved") : t("execution.key_none")}</Pill>
-              {c.has_headers && <Pill size="sm">{t("execution.headers_saved")}</Pill>}
-            </div>
-            <div className="truncate font-mono text-submeta text-ink-3">{c.base_url}</div>
-            <div className="flex flex-wrap gap-1">
-              {c.bindings.map((b) => (
-                <Pill key={b.alias || b.runtime} size="sm">{`${runtimeLabel(b.runtime)} · ${b.alias}`}</Pill>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-submeta text-ink-3">{c.share === "selected" ? t("execution.scope_selected", { count: c.scope_machines?.length ?? 0 }) : c.share === "none" ? t("execution.scope_none") : t("execution.scope_all")}</span>
-              <span className="flex-1" />
-              {removing === c.name ? (
-                <>
-                  <Button size="sm" tone="quiet" disabled={busy} onClick={() => setRemoving(null)}>{t("common.cancel")}</Button>
-                  <Button size="sm" tone="danger" busy={busy} testId={`channel-delete-confirm-${c.name}`} onClick={() => void remove(c.name)}>{t("execution.channel_delete_confirm")}</Button>
-                </>
-              ) : (
-                <>
-                  <Button size="sm" tone="quiet" disabled={busy} testId={`channel-delete-${c.name}`} onClick={() => setRemoving(c.name)}>{t("execution.channel_delete")}</Button>
-                  <Button size="sm" disabled={busy} testId={`channel-edit-${c.name}`} onClick={() => setEditing(c)}>{t("execution.channel_edit")}</Button>
-                </>
+        {view?.channels.map((c) => {
+          const ext = c.extension_source;
+          const isLiveExt = ext?.mode === "live";
+          const isDegraded = isLiveExt && ext.health_state === "cached_degraded";
+          const chHealth = healthByChannel(c.name);
+          return (
+            <div key={c.name} data-channel={c.name} className="flex flex-col gap-1.5 px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0 truncate text-meta font-medium text-ink">{c.display_name || c.name}</span>
+                {c.display_name && <span className="font-mono text-submeta text-ink-3">{c.name}</span>}
+                {isLiveExt && !isDegraded && (
+                  <Pill tone="green" size="sm">{t("execution.ext_live_badge", { extension: ext.extension_id })}</Pill>
+                )}
+                {isDegraded && (
+                  <Pill tone="orange" size="sm">{t("execution.ext_degraded_badge")}</Pill>
+                )}
+                {ext?.mode === "detached" && (
+                  <Pill size="sm">{t("execution.ext_detached_badge")}</Pill>
+                )}
+                <span className="flex-1" />
+                <Pill tone={c.has_key ? "green" : undefined} size="sm">{c.has_key ? t("execution.key_saved") : t("execution.key_none")}</Pill>
+                {c.has_headers && <Pill size="sm">{t("execution.headers_saved")}</Pill>}
+              </div>
+              <div className="truncate font-mono text-submeta text-ink-3">{c.base_url}</div>
+              {chHealth.length > 0 && (
+                <div className="flex flex-wrap gap-1" data-testid={`channel-health-${c.name}`}>
+                  {chHealth.map((r) => {
+                    const p = healthPillProps(r);
+                    return (
+                      <span key={r.machine} title={p.title} data-machine-health={r.machine} data-state={r.state} className="inline-flex">
+                        <Pill tone={p.tone} size="sm">{machineName(r.machine)} · {p.text}</Pill>
+                      </span>
+                    );
+                  })}
+                </div>
               )}
+              {isLiveExt && !isDegraded && (
+                <div data-extension-source={ext.extension_id} className="truncate text-submeta text-ink-3">
+                  {ext.snapshot_version
+                    ? t("execution.ext_source_meta_ver", { extension: ext.extension_id, version: ext.snapshot_version })
+                    : t("execution.ext_source_meta", { extension: ext.extension_id })}
+                </div>
+              )}
+              {isDegraded && (
+                <div
+                  role="status"
+                  data-extension-degraded={c.name}
+                  className="flex flex-col gap-1.5 rounded-control bg-orange-tint/40 px-3 py-2"
+                >
+                  <div className="text-submeta text-ink">
+                    {t("execution.ext_degraded_detail", {
+                      extension: ext.extension_id,
+                      reason: degradedReasonText(ext.degraded_reason),
+                    })}
+                    {ext.last_error ? ` · ${ext.last_error}` : ""}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button size="sm" disabled={busy} testId={`channel-ext-sync-${c.name}`} onClick={() => void syncExtension(c.name)}>
+                      {t("execution.ext_retry_sync")}
+                    </Button>
+                    <Button size="sm" tone="quiet" disabled={busy} testId={`channel-ext-detach-${c.name}`} onClick={() => void detachExtension(c.name)}>
+                      {t("execution.ext_detach")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-submeta text-ink-3">{c.share === "selected" ? t("execution.scope_selected", { count: c.scope_machines?.length ?? 0 }) : c.share === "none" ? t("execution.scope_none") : t("execution.scope_all")}</span>
+                <span className="flex-1" />
+                {removing === c.name ? (
+                  <>
+                    <Button size="sm" tone="quiet" disabled={busy} onClick={() => setRemoving(null)}>{t("common.cancel")}</Button>
+                    <Button size="sm" tone="danger" busy={busy} testId={`channel-delete-confirm-${c.name}`} onClick={() => void remove(c.name)}>{t("execution.channel_delete_confirm")}</Button>
+                  </>
+                ) : (
+                  <>
+                    {isLiveExt && !isDegraded && (
+                      <Button size="sm" disabled={busy} testId={`channel-ext-sync-${c.name}`} onClick={() => void syncExtension(c.name)}>{t("execution.ext_sync")}</Button>
+                    )}
+                    <Button size="sm" disabled={busy} testId={`channel-refresh-${c.name}`} onClick={() => void refresh(c.name)}>{t("execution.refresh_models")}</Button>
+                    <Button size="sm" tone="quiet" disabled={busy} testId={`channel-delete-${c.name}`} onClick={() => setRemoving(c.name)}>{t("execution.channel_delete")}</Button>
+                    <Button size="sm" disabled={busy} testId={`channel-edit-${c.name}`} onClick={() => setEditing(c)}>{t("execution.channel_edit")}</Button>
+                  </>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </Group>
+      {nativeChannels.length > 0 && (
+        <Group title={t("execution.native_channels_title")} footer={t("execution.native_channels_footer")} anchor="native-channels">
+          {nativeChannels.map((ch) => {
+            const recs = healthByChannel(ch);
+            return (
+              <div key={ch} data-native-channel={ch} className="flex flex-col gap-1.5 px-4 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="min-w-0 truncate text-meta font-medium text-ink">{channelLabel(undefined, ch)}</span>
+                  <span className="font-mono text-submeta text-ink-3">{ch}</span>
+                </div>
+                <div className="flex flex-wrap gap-1" data-testid={`channel-health-${ch}`}>
+                  {recs.map((r) => {
+                    const p = healthPillProps(r);
+                    return (
+                      <span key={r.machine} title={p.title} data-machine-health={r.machine} data-state={r.state} className="inline-flex">
+                        <Pill tone={p.tone} size="sm">{machineName(r.machine)} · {p.text}</Pill>
+                      </span>
+                    );
+                  })}
+                </div>
+                {recs.some((r) => launcherNotLoggedIn(r)) && (
+                  <p className="text-submeta text-ink-3">{t("execution.not_logged_in_managed_hint")}</p>
+                )}
+                {recs.some((r) => launcherFailing(r)) && (
+                  <p className="text-submeta text-red">{recs.find((r) => launcherFailing(r))?.error}</p>
+                )}
+              </div>
+            );
+          })}
+        </Group>
+      )}
       {view && view.rollbacks.length > 0 && (
         <Group
           title={t("execution.history_title", { count: view.rollbacks.length })}
@@ -192,7 +385,6 @@ export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }:
         <ChannelEditor
           channel={editing === "new" ? null : editing}
           revision={view.revision}
-          runtimes={runtimes}
           onClose={() => setEditing(null)}
           onSaved={() => (setEditing(null), reload())}
           onConflict={reload}
@@ -202,10 +394,9 @@ export function ExecutionChannelsCard({ runtimes = ["claude", "codex", "agy"] }:
   );
 }
 
-export function ChannelEditor({ channel, revision, runtimes, onClose, onSaved, onConflict }: {
+export function ChannelEditor({ channel, revision, onClose, onSaved, onConflict }: {
   channel: ChannelConfig | null;
   revision: number;
-  runtimes: string[];
   onClose: () => void;
   onSaved: () => void;
   /** Another change came first (409): the card reads the catalog again. */
@@ -213,19 +404,21 @@ export function ChannelEditor({ channel, revision, runtimes, onClose, onSaved, o
 }) {
   const machines = useStore((s) => s.machines);
   const ids = useId();
-  const [draft, setDraft] = useState<ChannelConfig>(() => (channel ? { ...channel, api_key: "", headers: "", bindings: channel.bindings.map((b) => ({ ...b })) } : emptyChannel()));
+  const [draft, setDraft] = useState<ChannelConfig>(() => (channel
+    ? { ...channel, api_key: "", headers: "", endpoints: channel.endpoints.map((e) => ({ ...e })), model_policy: { ...channel.model_policy, mode: policyOf(channel) } }
+    : emptyChannel()));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [conflict, setConflict] = useState(false);
   const set = (patch: Partial<ChannelConfig>) => setDraft((d) => ({ ...d, ...patch }));
-  const setBinding = (i: number, patch: Partial<ChannelBinding>) => set({ bindings: draft.bindings.map((b, j) => (j === i ? { ...b, ...patch } : b)) });
+  const setEndpoint = (p: string, patch: Partial<ChannelEndpoint>) => set({ endpoints: draft.endpoints.map((e) => (e.protocol === p ? { ...e, ...patch } : e)) });
   const isNew = channel === null;
 
   const check = (): string => {
     if (!NAME_RE.test(draft.name.trim())) return t("execution.err_name");
     if (!draft.base_url.trim()) return t("execution.err_base_url");
     if (draft.endpoints.length === 0) return t("execution.err_endpoints");
-    if (draft.bindings.length === 0 || draft.bindings.some((b) => !b.runtime.trim() || !b.alias.trim())) return t("execution.err_bindings");
+    if (policyOf(draft) === "fixed" && (draft.models?.length ?? 0) === 0) return t("execution.err_fixed_needs_models");
     return "";
   };
   const save = async () => {
@@ -248,7 +441,8 @@ export function ChannelEditor({ channel, revision, runtimes, onClose, onSaved, o
       setBusy(false);
     }
   };
-  const toggleEndpoint = (p: string, on: boolean) => set({ endpoints: on ? [...new Set([...draft.endpoints, p])] : draft.endpoints.filter((x) => x !== p) });
+  const endpointOf = (p: string) => draft.endpoints.find((e) => e.protocol === p);
+  const toggleEndpoint = (p: string, on: boolean) => set({ endpoints: on ? (endpointOf(p) ? draft.endpoints : [...draft.endpoints, { protocol: p }]) : draft.endpoints.filter((e) => e.protocol !== p) });
   const toggleMachine = (id: string, on: boolean) => {
     const now = draft.scope_machines ?? [];
     set({ scope_machines: on ? [...new Set([...now, id])] : now.filter((x) => x !== id) });
@@ -308,31 +502,41 @@ export function ChannelEditor({ channel, revision, runtimes, onClose, onSaved, o
             <input className={field} value={draft.proxy ?? ""} disabled={busy} onChange={(e) => set({ proxy: e.target.value })} spellCheck={false} />
           </label>
         </div>
-        <fieldset className="flex flex-col gap-1">
-          <legend className="mb-1 text-label font-medium text-ink-2">{t("execution.channel_endpoints")}</legend>
-          <div className="flex flex-wrap gap-x-4 gap-y-1">
-            {CHANNEL_PROTOCOLS.map((p) => (
-              <label key={p} className="flex items-center gap-1.5 text-meta text-ink">
-                <input type="checkbox" data-testid={`channel-endpoint-${p}`} checked={draft.endpoints.includes(p)} disabled={busy} onChange={(e) => toggleEndpoint(p, e.target.checked)} />
-                {protocolLabel(p)}
-              </label>
-            ))}
-          </div>
-        </fieldset>
         <fieldset className="flex flex-col gap-2">
-          <legend className="mb-1 text-label font-medium text-ink-2">{t("execution.channel_bindings")}</legend>
-          {draft.bindings.map((b, i) => (
-            <div key={i} data-binding={i} className="grid grid-cols-2 gap-2 rounded-control border border-line p-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
-              <select aria-label={t("execution.runtime")} className={field} value={b.runtime} disabled={busy} onChange={(e) => setBinding(i, { runtime: e.target.value })}>
-                {[...new Set([b.runtime, ...runtimes].filter(Boolean))].map((r) => <option key={r} value={r}>{runtimeLabel(r)}</option>)}
-              </select>
-              <input aria-label={t("execution.binding_alias")} data-testid={`binding-alias-${i}`} placeholder={t("execution.binding_alias")} className={field} value={b.alias} disabled={busy} onChange={(e) => setBinding(i, { alias: e.target.value })} spellCheck={false} />
-              <input aria-label={t("execution.binding_model")} placeholder={t("execution.binding_model")} className={field} value={b.model ?? ""} disabled={busy} onChange={(e) => setBinding(i, { model: e.target.value })} spellCheck={false} />
-              <Button size="sm" tone="quiet" disabled={busy || draft.bindings.length <= 1} onClick={() => set({ bindings: draft.bindings.filter((_, j) => j !== i) })}>{t("execution.binding_remove")}</Button>
-            </div>
-          ))}
-          <Button size="sm" tone="quiet" icon="plus" className="self-start" disabled={busy} onClick={() => set({ bindings: [...draft.bindings, { runtime: runtimes[0] ?? "claude", alias: "" }] })}>{t("execution.binding_add")}</Button>
+          <legend className="mb-1 text-label font-medium text-ink-2">{t("execution.channel_endpoints")}</legend>
+          <p className="text-submeta text-ink-3">{t("execution.channel_endpoints_note")}</p>
+          {CHANNEL_PROTOCOLS.map((p) => {
+            const e = endpointOf(p);
+            return (
+              <div key={p} data-endpoint={p} className="flex flex-col gap-1.5">
+                <label className="flex items-center gap-1.5 text-meta text-ink">
+                  <input type="checkbox" data-testid={`channel-endpoint-${p}`} checked={!!e} disabled={busy} onChange={(ev) => toggleEndpoint(p, ev.target.checked)} />
+                  {protocolLabel(p)}
+                </label>
+                {e && (
+                  <div className="grid grid-cols-1 gap-2 pl-5 sm:grid-cols-[1fr_auto]">
+                    <input aria-label={t("execution.endpoint_base_url")} data-testid={`endpoint-base-url-${p}`} placeholder={t("execution.endpoint_base_url")} className={field}
+                      value={e.base_url ?? ""} disabled={busy} onChange={(ev) => setEndpoint(p, { base_url: ev.target.value })} spellCheck={false} inputMode="url" />
+                    {API_PROTOCOLS.has(p) && (
+                      <label className="flex items-center gap-1.5 whitespace-nowrap text-meta text-ink">
+                        <input type="checkbox" data-testid={`endpoint-api-${p}`} checked={!!e.api} disabled={busy} onChange={(ev) => setEndpoint(p, { api: ev.target.checked })} />
+                        {t("execution.endpoint_api")}
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </fieldset>
+        <label className="block">
+          {label("policy", t("execution.model_policy"))}
+          <select data-testid="channel-model-policy" className={field} value={policyOf(draft)} disabled={busy}
+            onChange={(e) => set({ model_policy: { ...draft.model_policy, mode: e.target.value as ModelPolicyMode } })}>
+            <option value="passthrough">{t("execution.model_policy_passthrough")}</option>
+            <option value="fixed">{t("execution.model_policy_fixed")}</option>
+          </select>
+        </label>
         <fieldset className="flex flex-col gap-1">
           <legend className="mb-1 text-label font-medium text-ink-2">{t("execution.channel_scope")}</legend>
           <select className={field} value={draft.share || "all"} disabled={busy} onChange={(e) => set({ share: e.target.value })}>

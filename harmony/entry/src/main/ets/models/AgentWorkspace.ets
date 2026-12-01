@@ -1,4 +1,7 @@
-import type { AgentDecisionQueue } from './AgentDecisionQueue';
+import type { AgentDecisionCard, AgentDecisionQueue } from './AgentDecisionQueue';
+import { interactionIsDelegated } from './InteractionDecision';
+import type { AgentView } from './AgentViewWire';
+import { AgentViewCard, agentViews, displayView, rowView, viewPhase } from './AgentViews';
 import type { ClientModel } from './ClientModel';
 import { SessionRelations, sessionRelations, unavailableSessionSources } from './SessionRelations';
 import { ResourceRow, Wire } from './Wire';
@@ -71,7 +74,7 @@ export class AgentWorkspaceGroup {
 
 /** The Needs you section above every grouping but By Status, which has its own (DESIGN_SYSTEM 3.4). */
 export const NEEDS_GROUP: string = 'state/needs';
-const STATE_COUNT_KEYS: string[] = ['needs_you', 'working', 'unread', 'idle'];
+const STATE_COUNT_KEYS: string[] = ['needs_you', 'error', 'working', 'unread', 'idle'];
 /** Groups Collapse All leaves open (DESIGN_SYSTEM 3.4). */
 const STAYS_OPEN: string[] = [NEEDS_GROUP];
 
@@ -158,7 +161,6 @@ export class AgentWorkspace {
   private actionEpoch: number = 0;
   revokeRowActions(): void { this.actionEpoch++; this.busy = false; }
   private supervisorQueue: AgentDecisionQueue | undefined;
-  private hidSupervisorRows: boolean = false;
   @Trace relations: SessionRelations = new SessionRelations([]);
   @Trace expandedFamilies: Set<string> = new Set<string>();
   @Trace private searchFamilyHits: Set<string> | undefined = undefined;
@@ -188,6 +190,7 @@ export class AgentWorkspace {
     }
     return rows;
   }
+  private displayViews: Map<ResourceRow, AgentView> = new Map<ResourceRow, AgentView>();
   private sourceRows: ResourceRow[] = [];
   private latestSourceRows: ResourceRow[] = [];
   private externalSelection: ResourceRow | undefined;
@@ -277,7 +280,7 @@ export class AgentWorkspace {
     this.openingView = true; this.loading = true; this.busy = false; this.error = '';
     this.expandedFamilies = new Set<string>(); this.searchFamilyHits = undefined; this.relations = new SessionRelations([]);
     this.externalSelection = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.projectRows = undefined; this.historyRows = []; this.historyLoaded = false; this.frozenGroups = undefined;
-    this.supervisorQueue = undefined; this.hidSupervisorRows = false;
+    this.supervisorQueue = undefined;
     this.quickFilter = 'all'; this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = [];
     this.preferredGrouping = this.defaultGrouping; this.groupingMode = this.defaultGrouping;
     this.supportsTodos = false; this.supportsDirections = false;
@@ -324,7 +327,7 @@ export class AgentWorkspace {
 
   hide(): void {
     this.expandedFamilies = new Set<string>(); this.searchFamilyHits = undefined; this.relations = new SessionRelations([]);
-    this.supervisorQueue = undefined; this.hidSupervisorRows = false;
+    this.supervisorQueue = undefined; this.displayViews.clear();
     this.projectRows = undefined;
     this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = [];
     this.revision++; this.openingView = false; this.client = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.historyRows = []; this.historyLoaded = false;
@@ -1042,31 +1045,10 @@ export class AgentWorkspace {
 
   updateSupervisorCards(client: ClientModel, queue?: AgentDecisionQueue): void {
     if (!this.isBoundTo(client)) return;
+    const had = this.supervisorQueue?.cards?.length || 0;
     this.supervisorQueue = queue;
-    if (this.hidSupervisorRows || queue?.hasSupervisorCards) this.rebuild();
-  }
-
-  private applySupervisorHolds(matches:string[]):void {
-    this.hidSupervisorRows = false;
-    if (this.history || !this.client || !this.supervisorQueue?.hasSupervisorCards) return;
-    const held = this.supervisorQueue.heldOnlyRows(this.client,this.sourceRows);
-    if (!held.size) return;
-    this.hidSupervisorRows = true;
-    const ids = new Set(Array.from(held).map((row:ResourceRow) => coreRowId(row)));
-    const visible = (id:string):boolean => !ids.has(id);
-    const quick = this.quickFilter === 'needsYou';
-    const affected = matches.filter((id:string) => ids.has(id)).length;
-    if (typeof this.filterCounts['needsYou'] === 'number') {
-      this.filterCounts['needsYou'] = Math.max(0, Wire.number(this.filterCounts,'needsYou') - affected);
-    }
-    if (quick) this.unpinnedRows = this.unpinnedRows.filter((row:ResourceRow) => visible(coreRowId(row)));
-    this.groups = this.groups.filter((group:AgentWorkspaceGroup):boolean => {
-      if (!quick && group.id !== 'state/needs') return true;
-      group.memberIds = group.memberIds.filter(visible);
-      group.totalRowCount = group.memberIds.length;
-      group.rows = group.rows.filter((row:ResourceRow) => visible(coreRowId(row)));
-      return group.totalRowCount > 0;
-    });
+    // Only a session from an older manager is decided with these cards; its own view already is.
+    if ((had || queue?.cards?.length) && this.latestSourceRows.some((row: ResourceRow): boolean => !rowView(row))) this.rebuild();
   }
 
   private effectiveKept(): string[] {
@@ -1089,15 +1071,14 @@ export class AgentWorkspace {
     let counts: Record<string, Object>;
     const byId = new Map<string, ResourceRow>();
     let unpinned: string[];
-    let matches: string[];
     let unreadIds: string[];
     let matchedMembers: string[] | undefined;
+    const previousViews = this.displayViews;
     try {
       const relations = sessionRelations(this.latestSourceRows, unavailableSessionSources(this.client?.directoryOwners() || []), this.relations);
       relations.rows.forEach(row => byId.set(coreRowId(row), row));
       const input = this.makeListInput(relations);
       const projection = this.adapter.project(input);
-      matches = projection.queryMatches || [];
       groups = phoneAgentGroups(input,projection);
       unpinned = projection.unpinned || [];
       unreadIds = projection.unread_shown || [];
@@ -1119,6 +1100,7 @@ export class AgentWorkspace {
       this.relations = relations;
     } catch (_) {
       // Preserve both rows and action authority from the same successful snapshot.
+      this.displayViews = previousViews;
       this.error = 'failed';
       return;
     }
@@ -1141,7 +1123,6 @@ export class AgentWorkspace {
     ['needsYou', 'unread', 'working', 'backgroundWaiting'].forEach((key: string) => {
       nextCounts[key] = Wire.number(this.filterCounts, key, Wire.number(counts, key));
     });
-    if (needs) nextCounts['needsYou'] = needs.rows.length;
     if (JSON.stringify(nextCounts) !== JSON.stringify(this.counts)) this.counts = nextCounts;
     if (this.readingDetail && !this.freezeSuppressed && this.frozenGroups) {
       const frozenIds = new Set<string>(this.frozenGroups.flatMap((group) => group.memberIds));
@@ -1161,7 +1142,6 @@ export class AgentWorkspace {
         }
         return copy;
       }).filter((group) => group.rows.length > 0 || group.totalRowCount > 0);
-      this.applySupervisorHolds(matches);
       return;
     }
     this.unpinnedRows = unpinned.flatMap((id:string):ResourceRow[]=>{ const row=byId.get(id); return row ? [row] : []; });
@@ -1180,7 +1160,6 @@ export class AgentWorkspace {
     });
     if (needs && !this.groups.some((group: AgentWorkspaceGroup) => group.id === NEEDS_GROUP)) this.groups.unshift(needs);
     if (this.readingDetail && this.sourceReady() && !this.freezeSuppressed && !this.frozenGroups) this.frozenGroups = this.copyGroups(this.groups);
-    this.applySupervisorHolds(matches);
   }
 
   // Project search renders the same Agent groups, with its own query, machine and quick filter.
@@ -1205,7 +1184,8 @@ export class AgentWorkspace {
       ({ 'id':row.id, 'name':row.title, 'group':row.group, 'manager':row.manager }));
     return this.adapter.project({
       rows:this.listRows(sessions), includeSourceFilters:true, grouping:'repo', quick, query, machineFilter:machine,
-      kept:[], history:false, reading:false, machines, coreSettings:{ 'sort':'state', 'include_filter_counts':true },
+      kept:[], history:false, reading:false, machines, coreSettings:{ 'sort':'state', 'include_filter_counts':true, 'agent_view':true },
+      interactions:this.viewCards(),
       preferencesFor:(row:AgentListRow):AgentListPreferences => bound ? this.preferencesFor(row.source as ResourceRow) : new AgentPreferences(),
       machineIdentity:(row:AgentListRow):string => rowMachine(row.source as ResourceRow),
       machineName:(row:AgentListRow):string => root.machineName(rowMachine(row.source as ResourceRow))
@@ -1221,22 +1201,64 @@ export class AgentWorkspace {
     });
   }
 
-  /** The state a row shows in the list: a folded family shows its children's too (protocol "Folded state"). */
+  // The pending cards a session from an older manager is decided with (the core's AgentView fallback); the
+  // manager's own Session.view already carries them.
+  private viewCards(): Record<string, Object>[] {
+    const queue = this.supervisorQueue;
+    if (!queue) return [];
+    return queue.cards.map((card: AgentDecisionCard): Record<string, Object> => ({
+      'app_hub_group': card.owner.profile.id, 'manager': card.manager, 'machine_id': card.machine, 'session_id': card.session,
+      'id': card.request.id, 'kind': card.request.kind, 'delegating': interactionIsDelegated(card.request) }));
+  }
+
+  sessionDisplayView(row: ResourceRow): AgentView {
+    return this.displayViews.get(row) || displayView(row);
+  }
+
+  /** The most urgent phase of the folded family. A parent's own reason survives a tie. */
+  familyView(row: ResourceRow, relations: SessionRelations = this.relations): AgentView {
+    let view = this.sessionDisplayView(row);
+    for (const child of relations.children(row)) {
+      if (this.isPinned(child)) continue;
+      const childView = this.sessionDisplayView(child);
+      if (childView.phase !== view.phase && childView.rank < view.rank) view = childView;
+    }
+    return view;
+  }
+
   familyState(row: ResourceRow, relations: SessionRelations = this.relations): string {
-    const children = relations.children(row).filter(child => !this.isPinned(child));
-    if (!children.length) return row.state;
-    if (children.some(child => child.state === 'needs_you')) return 'needs_you';
-    const quiet = ['idle', 'offline', 'unknown'].includes(row.state);
-    if (quiet && children.some(child => child.state === 'working')) return 'working';
-    if (quiet && children.some(child => child.state === 'unread')) return 'unread';
-    if (row.state === 'offline' && children.some(child => child.state === 'idle')) return 'idle';
-    return row.state;
+    const phase = viewPhase(this.familyView(row, relations));
+    return phase === 'done' ? 'unread' : phase === 'idle' && row.state === 'offline' ? 'offline' : phase;
+  }
+
+  /** Batch legacy fallback per manager with the same pending cards and mutes the core list reads. */
+  private updateDisplayViews(rows: ResourceRow[]): void {
+    const managers = new Map<string, ResourceRow[]>();
+    for (const row of rows) {
+      const key = JSON.stringify([row.group, row.manager]);
+      const group = managers.get(key);
+      if (group) group.push(row);
+      else managers.set(key, [row]);
+    }
+    const views = new Map<ResourceRow, AgentView>();
+    managers.forEach((group: ResourceRow[]) => {
+      const first = group[0];
+      const cards: AgentViewCard[] = (this.supervisorQueue?.cards || [])
+        .filter((card: AgentDecisionCard): boolean => card.manager === first.manager && (card.owner.profile.id || '') === first.group)
+        .map((card: AgentDecisionCard): AgentViewCard => ({
+          machine_id: card.machine, session_id: card.session, id: card.request.id, kind: card.request.kind,
+          delegating: interactionIsDelegated(card.request)
+        }));
+      const resolved = agentViews(group, cards, (row: ResourceRow): boolean => this.isMuted(row), new Set<string>());
+      group.forEach((row: ResourceRow, index: number) => views.set(row, resolved[index]));
+    });
+    this.displayViews = views;
   }
 
   /** Every agent that waits for the user, once, above the computers and spaces whose folds could hide it.
    * A family whose folded side chat or subtask waits is listed by its parent row, as the core sorts it. */
   private needsGroup(groups: CoreAgentListGroup[], byId: Map<string, ResourceRow>): AgentWorkspaceGroup | undefined {
-    if (this.groupingMode === 'state' || this.search.trim() || (this.quickFilter !== 'all' && this.quickFilter !== 'needsYou')) return undefined;
+    if (groups.some((group: CoreAgentListGroup) => group.id === NEEDS_GROUP) || this.groupingMode === 'state' || this.search.trim() || (this.quickFilter !== 'all' && this.quickFilter !== 'needsYou')) return undefined;
     const ids: string[] = [], rows: ResourceRow[] = [], seen = new Set<string>();
     groups.forEach((group: CoreAgentListGroup) => group.rows.forEach((id: string) => {
       const row = byId.get(id);
@@ -1263,14 +1285,17 @@ export class AgentWorkspace {
   }
 
   private makeListInput(relations: SessionRelations = this.relations): AgentListInput {
+    this.updateDisplayViews(relations.rows);
     const rows: AgentListRow[] = relations.rows.map((row: ResourceRow): AgentListRow => {
       const raw = row.data();
       raw['machine_id'] = rowMachine(row); raw['session_id'] = rowSession(row); raw['title'] = row.title;
       raw['cwd'] = row.path; raw['state'] = row.state; raw['manager'] = row.manager; raw['app_hub_group'] = row.group;
       const root = relations.root(row);
-      const state = this.familyState(row, relations);
+      const view = this.familyView(row, relations);
+      const own = this.sessionDisplayView(row);
+      raw['view'] = own as Object;
       return {id: coreRowId(row), raw, source: row, familyRoot: root && !this.isPinned(row) ? coreRowId(root) : undefined,
-        familyState: state === row.state ? undefined : state};
+        familyView: view === own ? undefined : view as Object as Record<string, Object>};
     });
     return {rows, includeSourceFilters:true, history: this.history, grouping: this.groupingMode, quick: this.quickFilter,
       machineFilter: this.machineFilter, query: this.search, reading: this.readingDetail,
@@ -1288,7 +1313,9 @@ export class AgentWorkspace {
         return current;
       }),
       coreSettings: { 'inventory': !!this.search.trim(), 'sort': 'state', 'folded': this.quickFilter !== 'all' && this.filterKept.length > 0 && !this.folded.includes('state/idle') && !this.folded.includes('!state/idle') ? this.folded.concat(['!state/idle']) : this.folded, 'expanded_idle': this.expandedIdle, 'expanded_quiet': this.expandedQuiet,
-        'compact': this.compactDisplay, 'history': this.history, 'include_filter_counts': true, 'now': new Date().toISOString(), 'held': this.heldSession },
+        'compact': this.compactDisplay, 'history': this.history, 'include_filter_counts': true, 'now': new Date().toISOString(), 'held': this.heldSession,
+        'agent_view': true },
+      interactions: this.viewCards(),
       preferencesFor: (row: AgentListRow): AgentListPreferences => this.preferencesFor(row.source as ResourceRow),
       machineIdentity: (row: AgentListRow): string => this.machineIdentity(row.source as ResourceRow),
       machineName: (row: AgentListRow): string => {

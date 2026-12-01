@@ -49,6 +49,8 @@ type NodeSession struct {
 	Launcher         string          `json:"launcher"`
 	Cwd              string          `json:"cwd"`
 	StartedAt        time.Time       `json:"started_at"`
+	ExternalResume   bool            `json:"external_resume,omitempty"`
+	LaunchTranscript string          `json:"launch_transcript,omitempty"`
 	StopCause        proto.StopCause `json:"stop_cause,omitempty"`
 	StopCauseAt      int64           `json:"stop_cause_at,omitempty"`
 	RanAt            int64           `json:"ran_at,omitempty"` // the node's last sighting of it running (node interrupted.go)
@@ -57,6 +59,7 @@ type NodeSession struct {
 	// AppModeExplicit says the mode was a deliberate conversation choice rather than a legacy/default value.
 	AppMode         string `json:"app_mode,omitempty"`
 	AppModeExplicit bool   `json:"app_mode_explicit,omitempty"`
+	AppModeAt       int64  `json:"app_mode_at,omitempty"`
 	AppEffort       string `json:"app_effort,omitempty"`
 	// Requested initial Codex App settings still awaiting desktop readback before first-message delivery.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
@@ -106,12 +109,14 @@ type NodeSession struct {
 }
 
 func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
+	ctx = Background(ctx) // the node state writer's: the background pool (#18578)
 	// The table needs a timestamp for retention, but a row stored without a start time
 	// next to an ultracode observation returns without one: the node tells the rows
 	// #3782 wrote for sessions the user started by that (node.observationOnly).
 	unknownStart := s.StartedAt.IsZero() && len(s.UltracodeProcess) > 0
-	if s.StartedAt.IsZero() {
-		s.StartedAt = time.Now()
+	var startedAt *time.Time
+	if !s.StartedAt.IsZero() {
+		startedAt = &s.StartedAt
 	}
 	tasks := s.Tasks
 	if tasks == nil {
@@ -133,8 +138,11 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 	}
 	_, err = d.pool.Exec(ctx, `WITH saved AS (
 		INSERT INTO node_sessions (machine_id, session_id, pane, launcher, cwd, started_at, tasks, updated_at, creation_id, incarnation)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $15, $16)
-		ON CONFLICT (machine_id, session_id) DO UPDATE SET pane = $3, launcher = $4, cwd = $5, started_at = $6, tasks = $7, updated_at = now(),
+		VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()), $7, now(), $15, $16)
+		ON CONFLICT (machine_id, session_id) DO UPDATE SET pane = EXCLUDED.pane,
+		launcher = COALESCE(NULLIF(EXCLUDED.launcher, ''), node_sessions.launcher),
+		cwd = COALESCE(NULLIF(EXCLUDED.cwd, ''), node_sessions.cwd),
+		started_at = COALESCE($6::timestamptz, node_sessions.started_at), tasks = EXCLUDED.tasks, updated_at = now(),
 		creation_id = CASE WHEN node_sessions.creation_id = '' THEN EXCLUDED.creation_id ELSE node_sessions.creation_id END,
 		incarnation = CASE WHEN node_sessions.incarnation = '' THEN EXCLUDED.incarnation ELSE node_sessions.incarnation END
 		RETURNING machine_id, session_id
@@ -151,7 +159,8 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			'desktop_pending_model', $33::text, 'desktop_pending_effort', $34::text,
 			'app_mode_explicit', $35::boolean, 'ran_at', $36::bigint, 'start_op_id', $37::text, 'remote_agent', $38::boolean,
 			'segment_inputs', $39::jsonb, 'orca_terminal', $40::jsonb, 'runtime_assistant', $41::boolean,
-			'agy_idle_uncompactable', $42::jsonb), now() FROM saved
+			'agy_idle_uncompactable', $42::jsonb, 'external_resume', $43::boolean, 'launch_transcript', $44::text,
+			'app_mode_at', $45::bigint), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -161,8 +170,12 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			ELSE EXCLUDED.value END)
 			-- ran_at only moves forward; an older node omitting a role cannot clear it.
 			|| jsonb_build_object('ran_at', GREATEST(COALESCE((settings.value->>'ran_at')::bigint, 0), $36::bigint),
+				'started_at_unknown', CASE WHEN $6::timestamptz IS NULL
+					THEN COALESCE(settings.value->'started_at_unknown', 'false'::jsonb) ELSE 'false'::jsonb END,
 				'remote_agent', COALESCE((settings.value->>'remote_agent')::boolean, false) OR $38::boolean,
-				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean)
+				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean,
+				'external_resume', COALESCE((settings.value->>'external_resume')::boolean, $43::boolean),
+				'launch_transcript', COALESCE(NULLIF(settings.value->>'launch_transcript', ''), $44::text))
 			-- start_op_id is immutable once recorded: a later update carrying "" keeps the original op id.
 			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> '' AND $37::text = ''
 				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
@@ -192,11 +205,11 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 				))
 				ELSE '{}'::jsonb END,
 			updated_at = now()`,
-		machine, id, s.Pane, s.Launcher, s.Cwd, s.StartedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
+		machine, id, s.Pane, s.Launcher, s.Cwd, startedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
 		modelRecovery, s.FollowsSetting, string(s.StopCause), s.StopCauseAt, s.AwaitingFirstMessage, jsonOrNil(s.IdleCompaction), s.Origin, s.OriginKnown,
 		s.EngineRuntime, jsonOrNil(s.ModelSource), s.DesktopPendingModel, s.DesktopPendingEffort, s.AppModeExplicit, s.RanAt, s.StartOpID, s.RemoteAgent,
-		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable))
+		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt)
 	return err
 }
 
@@ -219,6 +232,7 @@ type nodeModel struct {
 	OriginKnown          bool            `json:"origin_known"`
 	AppMode              string          `json:"app_mode"`
 	AppModeExplicit      bool            `json:"app_mode_explicit"`
+	AppModeAt            int64           `json:"app_mode_at"`
 	AppEffort            string          `json:"app_effort"`
 	DesktopPendingModel  string          `json:"desktop_pending_model"`
 	DesktopPendingEffort string          `json:"desktop_pending_effort"`
@@ -228,6 +242,8 @@ type nodeModel struct {
 	// without a start time (see PutNodeSession).
 	UltracodeProcess     json.RawMessage `json:"ultracode_process"`
 	StartedAtUnknown     bool            `json:"started_at_unknown"`
+	ExternalResume       bool            `json:"external_resume"`
+	LaunchTranscript     string          `json:"launch_transcript"`
 	Guest                []string        `json:"guest"`
 	GuestKind            string          `json:"guest_kind"`
 	PendingSwitch        json.RawMessage `json:"pending_switch"`
@@ -278,9 +294,12 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		}
 		s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort = m.Model, m.ModelFingerprint, m.ModelEffort, m.AppMode, m.AppEffort
 		s.AppModeExplicit = m.AppModeExplicit
+		s.AppModeAt = m.AppModeAt
 		s.DesktopPendingModel, s.DesktopPendingEffort = m.DesktopPendingModel, m.DesktopPendingEffort
 		s.Origin = m.Origin
 		s.OriginKnown = m.OriginKnown
+		s.ExternalResume = m.ExternalResume
+		s.LaunchTranscript = m.LaunchTranscript
 		s.ModelSource = jsonOrNil(m.ModelSource)
 		s.Guest, s.GuestKind = m.Guest, m.GuestKind
 		s.ConfigDir = m.ConfigDir
@@ -305,4 +324,30 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		out[id] = s
 	}
 	return out, rows.Err()
+}
+
+// OlderPersonaStarts keeps launch provenance beyond the window for loading full session state.
+func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, error) {
+	rows, err := d.pool.Query(ctx, `SELECT origin.id
+		FROM node_sessions n
+		LEFT JOIN LATERAL (SELECT s.value FROM settings s
+			WHERE s.key = 'node_model.' || n.machine_id || '.' || n.session_id LIMIT 1) model ON true
+		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
+		WHERE n.machine_id = $1 AND n.started_at <= now() - interval '60 days' AND n.creation_id = ''
+		AND (model.value->>'external_resume') IS DISTINCT FROM 'true'
+		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
+		AND origin.id <> ''`, machine)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }

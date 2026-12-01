@@ -134,4 +134,30 @@ struct CarPlayWiringSourceTests {
         #expect(intent.contains("CarPlayVoiceSession"))
         #expect(!intent.contains("DuplexVoiceSession"))
     }
+
+    /// CarPlay resolves through `AppModel`'s route/tunnel recovery instead of falling back to direct-HTTPS
+    /// `IntentSupport.client()`, keeps tunnels open while a CarPlay call runs, closes them when it ends in the
+    /// background, and cancels any in-flight start when leaving the CarPlay screen (#18572).
+    @Test func theCarUsesAppModelTunnelsInsteadOfIntentSupportBypass() throws {
+        let session = try Self.code("Persona/CarPlay/CarPlayVoiceSession.swift").joined(separator: "\n")
+        #expect(!session.contains("IntentSupport.client"), "CarPlay must not bypass tunnels via raw HTTPS IntentSupport.client()")
+        #expect(!session.contains("IntentSupport.host"), "CarPlay must read host from AppModel instead of keychain IntentSupport.host()")
+        #expect(session.contains("model.ensureRoute("))
+        #expect(session.contains("model.keepingTunnels("))
+        #expect(session.contains("CarPlayMicPermission()"), "CarPlay must never show a phone microphone prompt")
+
+        let tunnels = try Self.code("Persona/App/HubTunnels.swift")
+        let callGroup = try #require(Self.body(tunnels, "var callTunnelGroup: String?"))
+        #expect(callGroup.contains("call.surface == .carPlay"), "background tunnel cleanup must keep live CarPlay tunnels open")
+
+        let voiceCalls = try Self.code("Persona/Voice/VoiceCalls.swift")
+        let startBody = try #require(Self.body(voiceCalls, "func start(_ key: SessionKey"))
+        #expect(startBody.contains("surface == .carPlay"), "ending a CarPlay call in the background must release its tunnels")
+
+        let delegateLines = try Self.code(Self.delegate)
+        let background = try #require(Self.body(delegateLines, "func sceneDidEnterBackground("))
+        #expect(background.contains("startTask?.cancel()"))
+        let disconnect = try #require(Self.body(delegateLines, "didDisconnectInterfaceController"))
+        #expect(disconnect.contains("startTask?.cancel()"))
+    }
 }

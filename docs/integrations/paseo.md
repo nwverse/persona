@@ -42,6 +42,12 @@ The bridge carries Paseo's `pinnedAt` as optional `pinned_at` (an RFC3339 timest
 omitting it means unpinned. The existing catalog snapshot preserves it while its computer is unreachable; a successful
 refresh replaces it, including removals. There is no new setting or model dependency.
 
+Orca's pinned worktrees follow the same rule (#19323, `docs/integrations/orca.md`, "Mapping"). Orca keeps no pin time, so
+the server decides one order for every client: each native pin's `pin_order` (`docs/protocol/protocol.md`, "Workspace
+catalog lineage (#1399)"). Paseo's pins keep their order among themselves, newest first. On a computer that runs both
+engines, the default engine's pins come first. A client that does not read `pin_order` yet still orders Paseo's pins by
+`pinned_at`.
+
 ## Which sessions appear
 
 - **Listed Agents**: all unarchived Paseo Agents, up to 300. Running Agents, those waiting for you, and Agents in natively pinned workspaces are always included.
@@ -374,7 +380,13 @@ launcher ran on another account, and a provider added in Persona never applied i
   in place of what was asked (`instead`), which the node passes on with the session. The hub turns it into the app's note,
   the manager into the task's; launcher health and a picked model's use are recorded under the launcher that ran.
 - **A computer with a terminal engine and Paseo**: the start's host decides. In the terminal the login shell's launchers run
-  as before; in Paseo, its providers alone, as above.
+  as before; in Paseo, its providers alone, as above. New Agent lists what the chosen host runs (#19313): picking the other
+  engine in Open in on the web, or a workspace of it on the web and Android, reads that host's launchers
+  (`GET /api/v1/machines/{mid}/launchers?host=`; the default's without `host`), once per computer and host while the form is
+  open. The choice stays shown, waiting, until they are in; a launcher picked that the new list has stays, one it lacks gives
+  way to that host's default and the form says so ("Codex can't run in Paseo, so its default is used"), and it comes back
+  on a host that has it until something else is picked. Model, effort and permission mode are checked against the
+  launcher that will run, as for any launcher change.
 
 ## How the bridge runs
 
@@ -537,7 +549,7 @@ launcher ran on another account, and a provider added in Persona never applied i
     directory lists under the session's ID if there is one, and asks again otherwise; within the 25 seconds the start answers as
     usual, later as above. Before, the phone was told the start failed while Paseo made the Agent, and a retry made a second one.
   - **Agent MCP tools** (#3655): the bridge reads the node's `mcp.json` (the one terminal Agents load) at each creation and puts its stdio servers (`personad mcp`) into the request's `config.mcpServers`.
-    The tool list is the hub's, as for terminal Agents: it decides per computer (personal machine: phone, connector and agent tools; work machine: agent tools only), and the bridge adds no filter.
+    The tool list is the hub's, as for terminal Agents: it decides per session (phone, connector and agent tools), and the bridge adds no filter.
     Each server's environment gets `PERSONA_SESSION_ID` set to that Agent's own `persona.session` label (the ID the hub named, else `paseo-<uuid>` from the first Paseo agent ID of that start), not the provider's session ID, so `report_to_supervisor` and the other
     tools resolve the same task link as for terminal Agents. Paseo keeps `mcpServers` when it reloads the Agent. If `mcp.json` is missing or has no stdio server, the Agent is created without the tools and the bridge logs why.
     Only new Agents are given them: taken-over sessions (`import_agent`) and Agents created in Paseo itself are left as they are.
@@ -578,10 +590,10 @@ launcher ran on another account, and a provider added in Persona never applied i
 
 - No terminal: no keystrokes, screen reading, live terminal view, or phone takeover. The App hides these entry points based on session capabilities.
 - Persona's MCP tools (phone, connector and agent tools) reach only Agents created through Persona; taken-over sessions and Agents created in Paseo itself are not given them (what they already have stays; see "Create").
-- New Agent's list follows the computer's default engine (#8140): the apps ask for the launchers once per computer. On a computer with a
-  terminal engine and Paseo, picking the other one in "Start in" keeps the default's list; a launcher the chosen engine does not have then
-  goes by "A launcher Paseo does not have" (the same kind, said, or a refusal) in Paseo, and as before in the terminal. The hub's
-  `GET /api/v1/machines/{mid}/launchers?host=` already answers per host for an app that asks again when the host changes.
+- iOS's New Agent still lists the computer's default engine's launchers (#8140): on a computer with a terminal engine and Paseo, a
+  workspace of the other one keeps the default's list, and a launcher the chosen engine does not have goes by "A launcher Paseo does not
+  have" (the same kind, said, or a refusal) at start. The web and Android read the chosen engine's list (#19313, "A computer with a
+  terminal engine and Paseo" above); iOS follows with engine sets (#17056).
 - On a computer whose engine is Paseo, a name the login shell and Paseo both have is Paseo's provider in an Agent picker's models and Test.
   Assistant pickers send `purpose=assistant` for model discovery and Test, which use the shell launcher or the runtime that actually runs
   assistant conversations. Older clients without that parameter still receive the Agent engine's models and Test result.

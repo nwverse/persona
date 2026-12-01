@@ -29,7 +29,7 @@ registerHooks({
       return { url: new URL('./Wire.ets', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.includes('/entry/src/main/ets/')) {
       const resolved = new URL(specifier, context.parentURL);
-      if (['/SessionRelations','/Wire','/AgentActivityGroups','/AgentRepositoryPlace','/MachineDashboard','/InteractionDecision'].some(name=>resolved.pathname.endsWith(name))) resolved.pathname += '.ets';
+      if (['/SessionRelations','/Wire','/AgentActivityGroups','/AgentRepositoryPlace','/MachineDashboard','/InteractionDecision','/AgentViews','/AgentViewWire'].some(name=>resolved.pathname.endsWith(name))) resolved.pathname += '.ets';
       else if (!/\.[a-z]+$/i.test(resolved.pathname)) resolved.pathname += '.ts';
       return { url: resolved.href, shortCircuit: true };
     }
@@ -47,6 +47,9 @@ registerHooks({
 });
 
 const { SessionArchive } = await import('../entry/src/main/ets/models/SessionArchive.ets');
+const { AgentViewCore } = await import('../entry/src/main/ets/models/AgentViews.ets');
+const { hostAgentViews } = await import('./agent-view-core.mjs');
+AgentViewCore.fallback = hostAgentViews;
 const { AgentWorkspace, coreRowId } = await import('../entry/src/main/ets/models/AgentWorkspace.ets');
 const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
 
@@ -115,7 +118,7 @@ async function opened(options = {}) {
   return { ...fixture, workspace };
 }
 
-test('Needs You omits only waiting rows with solely supervisor-held cards, including a folded child',async()=>{
+test('Needs You leaves out a waiting row whose every card its supervisor holds, through the core fallback',async()=>{
   const {AgentDecisionQueue}=await import('../entry/src/main/ets/models/AgentDecisionQueue.ets');
   const waiting=id=>agent(id,{state:'needs_you',status:'idle'});
   const {workspace,client,repo}=await opened({sessions:['bare','held','mixed','parent'].map(waiting)});
@@ -125,19 +128,38 @@ test('Needs You omits only waiting rows with solely supervisor-held cards, inclu
   repo.decisions=async()=>structuredClone(cards);
   const queue=new AgentDecisionQueue();
   async function refresh(){await queue.reload(client);workspace.updateSupervisorCards(client,queue);}
-  const needs=()=>workspace.groups.find(g=>g.id==='state/needs')?.rows.map(r=>r.id).sort();
+  const section=id=>workspace.groups.find(g=>g.id===id)?.rows.map(r=>r.id).sort();
   await refresh();
-  assert.deepEqual(needs(),['bare','mixed']);
-  assert.equal(workspace.filterCounts.needsYou,2);
+  // The older manager sends no view: the shared core decides it with the cards (D11). A card of a session the list
+  // does not have decides nothing, so the parent still waits in its terminal.
+  assert.deepEqual(section('state/needs'),['bare','mixed','parent']);
+  assert.deepEqual(section('state/working'),['held']);
+  assert.equal(workspace.filterCounts.needsYou,3);
   workspace.setQuickFilter('needsYou');
-  assert.deepEqual(workspace.visibleRows().map(r=>r.id).sort(),['bare','mixed']);
+  assert.deepEqual(workspace.visibleRows().map(r=>r.id).sort(),['bare','mixed','parent']);
   workspace.setSearch('parent');
-  assert.equal(workspace.filterCounts.needsYou,0);
+  assert.equal(workspace.filterCounts.needsYou,1);
   workspace.setSearch('');workspace.setQuickFilter('all');
   cards=cards.map(c=>({...c,delegating:false}));
   await refresh();
-  assert.deepEqual(needs(),['bare','held','mixed','parent']);
+  assert.deepEqual(section('state/needs'),['bare','held','mixed','parent']);
   assert.equal(workspace.filterCounts.needsYou,4);
+});
+
+test('the Agents list reads the manager\'s view over the frozen state and cards', async () => {
+  const view = (phase, reason, rank, counted) => ({ phase, reason, rank, ...(counted ? { counted } : {}) });
+  const sessions = [
+    agent('held', { state: 'needs_you', view: view('working', { kind: 'turn' }, 20) }),
+    agent('asks', { state: 'idle', view: view('done', { kind: 'asks', question: 'Tuesday?' }, 31) }),
+    agent('failed', { state: 'unread', view: view('error', { kind: 'restart_interrupted', resumable: true }, 10) }),
+    agent('dialog', { state: 'working', view: view('needs_you', { kind: 'terminal_dialog' }, 0, true) }),
+    agent('muted', { state: 'needs_you', view: view('needs_you', { kind: 'cards', n: 1 }, 1) }),
+  ];
+  const { workspace } = await opened({ sessions });
+  assert.deepEqual(workspace.groups.map((group) => [group.id, group.rows.map((row) => row.id)]), [
+    ['state/needs', ['dialog', 'muted']], ['state/error', ['failed']], ['state/working', ['held']], ['state/done', ['asks']]
+  ]);
+  assert.equal(workspace.filterCounts.needsYou, 2);
 });
 
 test('the phone app and recent groupings read the native filtered inventory, retain history and use deterministic local folds', async () => {
@@ -256,7 +278,7 @@ test('a Just finished row uses the existing seen route and leaves its section im
     state: 'idle', status: 'done', work: { phase: 'done', just_finished: true }
   });
   const { workspace, state } = await opened({ sessions: [finished] });
-  assert.deepEqual(workspace.groups.map((group) => group.id), ['state/just_finished']);
+  assert.deepEqual(workspace.groups.map((group) => group.id), ['state/done']);
   assert.equal(workspace.canMarkSeen(finished), true);
   state.calls.length = 0;
 
@@ -268,17 +290,24 @@ test('a Just finished row uses the existing seen route and leaves its section im
   const current = workspace.latestSourceRows.find((row) => row.id === 'finished');
   assert.equal(current.data().work.just_finished, false);
   assert.equal(workspace.canMarkSeen(current), false);
-  assert.equal(workspace.groups.some((group) => group.id === 'state/just_finished'), false);
+  assert.equal(workspace.groups.some((group) => group.id === 'state/done'), false);
   assert.equal(workspace.visibleRows().some((row) => row.id === 'finished'), false);
 });
 
-test('the Just finished group has a native label in every resource set', () => {
+test('every five-phase section has a native label in every resource set', () => {
   const source = readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets', import.meta.url), 'utf8');
-  assert.ok(source.includes("'state/just_finished': 'agent_group_just_finished'"));
-  const expected = { base: 'Just finished', en_US: 'Just finished', zh_CN: '刚做完待看', ja_JP: '完了したばかり' };
-  for (const [locale, value] of Object.entries(expected)) {
-    const resources = JSON.parse(readFileSync(new URL(`../entry/src/main/resources/${locale}/element/string.json`, import.meta.url), 'utf8'));
-    assert.equal(resources.string.find((entry) => entry.name === 'agent_group_just_finished')?.value, value, locale);
+  const expected = {
+    'state/needs': ['needs_you'], 'state/error': ['agent_group_error', 'Errors', 'Errors', '出错', 'エラー'],
+    'state/working': ['working'], 'state/done': ['agent_group_done', 'Done', 'Done', '已完成', '完了'], 'state/idle': ['agent_group_idle'],
+  };
+  for (const [group, [key, ...values]] of Object.entries(expected)) {
+    assert.ok(source.includes(`'${group}': '${key}'`), group);
+    ['base', 'en_US', 'zh_CN', 'ja_JP'].forEach((locale, index) => {
+      const resources = JSON.parse(readFileSync(new URL(`../entry/src/main/resources/${locale}/element/string.json`, import.meta.url), 'utf8'));
+      const value = resources.string.find((entry) => entry.name === key)?.value;
+      assert.ok(value, `${locale} ${key}`);
+      if (values.length) assert.equal(value, values[index], `${locale} ${key}`);
+    });
   }
 });
 
@@ -1204,6 +1233,21 @@ test('a folded side chat that needs you puts its parent in Needs you, the header
   workspace.setQuickFilter('needsYou');
   assert.equal(workspace.familyState(main), 'needs_you');
   assert.deepEqual(workspace.groups[0].rows.map((row) => row.id), ['main']);
+});
+
+test('folded rows use the most urgent manager view, preserve parent attention and match children individually', async () => {
+  const view = (phase, kind, rank) => ({ phase, reason: { kind }, rank });
+  const main = agent('root', { state: 'needs_you', view: view('idle', 'seen', 40) });
+  const child = agent('side', { parent_agent_id: 'root', state: 'idle', view: view('error', 'restart_interrupted', 10) });
+  const { workspace } = await opened({ sessions: [main, child] });
+  assert.deepEqual(workspace.groups.find(group => group.id === 'state/error').rows.map(row => row.id), ['root']);
+  assert.equal(workspace.familyView(main).phase, 'error');
+  assert.equal(workspace.sessionDisplayView(main).phase, 'idle');
+  assert.equal(workspace.sessionDisplayView(child).phase, 'error');
+  const urgent = agent('root', { view: { ...view('needs_you', 'terminal_dialog', 0), counted: true } });
+  const { workspace: waiting } = await opened({ sessions: [urgent, child] });
+  assert.equal(waiting.familyView(urgent).reason.kind, 'terminal_dialog');
+  assert.deepEqual(waiting.groups.find(group => group.id === 'state/needs').rows.map(row => row.id), ['root']);
 });
 
 test('Interrupt is offered on a running or waiting turn its source can stop, and posts the existing route', async () => {

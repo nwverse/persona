@@ -1,6 +1,8 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
+import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
+import { parseBranchGroup } from '../core/RewindEdit';
 import type { HubAccess } from '../core/HubAccess';
 import { liftedMessageWords } from '../core/Markdown';
 import type { ConversationRecapItem } from './Wire';
@@ -318,6 +320,10 @@ export class ClientModel {
   setWorkspace(workspace: SessionWorkspace | undefined): void { if (this.workspace && this.workspace !== workspace) this.workspace.hide(); this.workspace = workspace; }
   selectWorkspaceTab(index: number): void { this.workspace?.selectTab(index); }
   @Trace transcriptHistoryReady: boolean = false;
+  @Trace tailBranches: TailBranchSummary[] = [];
+  viewerRole: ViewerRole = 'full';
+  private revisionHistory: string = '';
+  private publishedBranchSource?: readonly TailBranchSummary[];
   @Trace chatHistoryLoading: boolean = false;
   private transcript: TranscriptModel | undefined;
   private transcriptKey: string = '';
@@ -342,6 +348,14 @@ export class ClientModel {
     return transcript.readPlanDetails(plan, () => stillOpen() && this.transcript === transcript && this.target() === target);
   }
   transcriptItems(): readonly TranscriptItem[] { return this.revisionItems.slice(); }
+  transcriptHistory(): string { return this.revisionHistory; }
+  hasLocalSendInFlight(): boolean { return this.operationState === 'pending' || this.activeMessages.size > 0; }
+  revisionSessionRow(row: ResourceRow = this.selected): ResourceRow { return this.sessionRow(row); }
+  revisionConversationRow(row: ResourceRow = this.selected): ResourceRow | undefined {
+    const sid = row.session || row.id;
+    return this.conversations.find((item: ResourceRow) => (item.session || item.id) === sid &&
+      (!row.machine || !item.machine || item.machine === row.machine));
+  }
 
   private activityOwner: string = '';
   private activityRounds: readonly BackgroundRound[] = [];
@@ -759,7 +773,7 @@ export class ClientModel {
       }
       if (error.status === 401 || error.status === 403) this.stopReconnect();
       if (error.status === 401) { this.pairingRequired = true; this.reconnectPaused = true; }
-      this.error = error.resultPending ? 'pending' : error.resultUnknown ? 'result_unknown' : error.code === 'response_too_large' ? 'hub_sync_too_large' : error.status === 401 ? 'welcome' :
+      this.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.code === 'response_too_large' ? 'hub_sync_too_large' : error.status === 401 ? 'welcome' :
         error.status === 403 ? 'permission_denied' : error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else this.error = ['offline', 'pending_action'].includes(error.message) ? error.message : 'failed';
   }
@@ -1669,10 +1683,17 @@ export class ClientModel {
   rememberDictationLocale(locale: string): void { dictationPreference.remember(locale); }
   private publishTranscript(items: readonly TranscriptItem[], running: boolean, fromStart: boolean = !this.hasMoreMessages, stableItems: boolean = false): void {
     const changed = !stableItems || items !== this.publishedSource, working = running || !!this.transcript?.liveActive;
+    const history = this.transcript?.historyKey || '';
+    const branches = this.transcript?.tailBranches?.();
+    const branchesChanged = branches !== this.publishedBranchSource && (!!branches?.length || this.tailBranches.length > 0);
+    if (changed || this.revisionHistory !== history || branchesChanged) this.revisionItemsVersion++;
+    this.revisionHistory = history;
+    this.publishedBranchSource = branches;
+    if (branchesChanged) this.tailBranches = branches ? branches.slice() : [];
     if (changed || this.planFromStart !== fromStart) this.planReplay = undefined;
     this.planFromStart = fromStart;
     if (changed) {
-      this.publishedSource = stableItems ? items : undefined; this.revisionItems = items.slice(); this.revisionItemsVersion++;
+      this.publishedSource = stableItems ? items : undefined; this.revisionItems = items.slice();
       this.echoedMessages = new Set(items.filter((item: TranscriptItem) => item.role === 'user').map((item: TranscriptItem) => Wire.text(Wire.record(item as Object), 'client_msg_id')).filter((id: string) => !!id));
     }
     if (changed || this.publishedRunning !== working) {
@@ -1822,15 +1843,19 @@ export class ClientModel {
     if (current()) void this.acknowledgeVisibleSession(row);
     await decisions;
   }
-  private projectMessages(items: readonly TranscriptItem[], running: boolean): ChatMessage[] {
+  projectTranscriptItems(items: readonly TranscriptItem[], running: boolean = false, historical: boolean = false): ChatMessage[] {
+    return this.projectMessages(items, running, historical);
+  }
+  private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
     const target = this.target();
     const session = this.sessionRow().data();
     const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript';
-    const messages = projectTranscriptRows(items, running || !!this.transcript?.liveActive, this.transcript?.liveTools, Wire.text(session, 'agent'),
+    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
       (action: string): string => tr('next_step_' + action),
-      (): number => this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
+      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
       if (row.kind === 'work') {
         const summary = new ChatMessage(row.id, 'work');
+        summary.historical = historical;
         summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work); summary.ownerTarget = target;
         summary.at = row.work.userMessages.length ? this.itemTime(row.work.userMessages[0]) : 0;
         summary.running = row.work.running; summary.toolCount = row.work.toolCount; summary.thoughtCount = row.work.thoughtCount;
@@ -1839,6 +1864,12 @@ export class ClientModel {
       const item = row.item;
       const message = new ChatMessage(row.id);
       message.ownerTarget = target; message.itemId = item.id; message.at = this.itemTime(item);
+      message.historical = historical;
+      if (item.role === 'user') {
+        message.branchGroup = parseBranchGroup(item['branch_group']);
+        message.beforeCompact = item['before_compact'] === true;
+        message.retiredSegment = item['retired_segment'] === true;
+      }
       message.sourceFingerprint = typeof item['source_fingerprint'] === 'string' ? item['source_fingerprint'] as string : '';
       if (row.kind === 'next_step') {
         message.role = 'next_step'; message.nextStep = row.proposal;
@@ -1851,7 +1882,7 @@ export class ClientModel {
         message.userTextClipped = Number(item.full_size) > 0 || item.question_replies_cut === true;
         const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped, !delegated);
         message.role = 'user'; message.text = content.text; message.source = display.sources;
-        const expanded = message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
+        const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
         const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
           expanded.at === message.at && expanded.preview === item.text;
         if (same && expanded!.attachmentOnly) message.text = '';
@@ -1875,7 +1906,7 @@ export class ClientModel {
       if (item?.kind === 'recap' && item.role === 'system' && item.id && item.text?.trim()) {
         const previous = combined[combined.length - 1];
         const recap = previous?.role === 'recap' ? previous : new ChatMessage('recap:' + item.id, 'recap');
-        if (recap !== previous) { recap.ownerTarget = target; recap.at = this.itemTime(item); recap.itemId = item.id; combined.push(recap); }
+        if (recap !== previous) { recap.historical = historical; recap.ownerTarget = target; recap.at = this.itemTime(item); recap.itemId = item.id; combined.push(recap); }
         recap.text = item.text; recap.recaps.push({id:item.id, at:this.itemTime(item), text:item.text});
       } else combined.push(message);
     });
@@ -1887,7 +1918,7 @@ export class ClientModel {
     const value = item['ts']; const parsed = typeof value === 'string' ? Date.parse(value) : 0;
     return Number.isFinite(parsed) ? parsed : 0;
   }
-  private closeTranscript(): void { this.expandedAttachments.clear();this.transcriptHistoryReady = false; this.transcript?.close(); this.liveTranscriptText = ''; this.transcript = undefined; this.transcriptKey = ''; this.planReplay = undefined; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; }
+  private closeTranscript(): void { this.expandedAttachments.clear();this.transcriptHistoryReady = false; this.transcript?.close(); this.liveTranscriptText = ''; this.transcript = undefined; this.transcriptKey = ''; this.planReplay = undefined; this.publishedSource = undefined; this.publishedBranchSource = undefined; this.revisionHistory = ''; this.tailBranches = []; this.revisionItems = []; this.revisionItemsVersion++; }
   showConversation(row: ResourceRow): Promise<void> {
     this.chatVisible = true; this.feedbackChanged(); this.chatHistoryLoading = true;
     void this.acknowledgeVisibleSession(row);
@@ -2189,7 +2220,8 @@ export class ClientModel {
     return true;
   }
   async useMessageContext(message: ChatMessage): Promise<void> {
-    if (!message.text || message.ownerTarget !== this.target() || !this.messages.some((item: ChatMessage) => item.id === message.id && item.text === message.text)) return;
+    if (!message.text || message.ownerTarget !== this.target() ||
+      (!message.historical && !this.messages.some((item: ChatMessage) => item.id === message.id && item.text === message.text))) return;
     const generation = this.generation, scope = this.scope(), target = this.target();
     if (utf8Bytes(message.text) > 100000) { this.error = 'chat_attachment_text_too_large'; return; }
     this.sourceContext = JSON.stringify(Wire.payload(['kind', 'title', 'item_id', 'machine_id', 'session_id', 'manager', 'text'],
@@ -2200,7 +2232,7 @@ export class ClientModel {
   async quoteMessageContext(message: ChatMessage, author: string, selection?: string): Promise<boolean> {
     const target=this.target(),generation=this.generation,scope=this.scope();
     if (this.draftLoading || !message.text || message.ownerTarget!==target ||
-      !this.messages.some((item:ChatMessage) => item.id===message.id && item.text===message.text)) return false;
+      (!message.historical && !this.messages.some((item:ChatMessage) => item.id===message.id && item.text===message.text))) return false;
     const text=selection===undefined ? message.text : selection.trim();
     if (!text || selection!==undefined && !liftedMessageWords(message.text,message.role==='user').includes(text)) return false;
     const previous=this.sourceContext,previousRevision=this.draftRevision,refs=this.draftContexts(previous);

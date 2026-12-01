@@ -40,6 +40,11 @@ func (r a2aRun) lay(params map[string]any) {
 			params[k] = v
 		}
 	}
+	if r.Model != "" {
+		// The tier names this model as concretely as a caller would (applyStartTier): a managed gateway node keeps
+		// an explicit Claude ID instead of replacing it with its non-Claude dispatch fallback (node control.go).
+		params["explicit_model"] = r.Model
+	}
 }
 
 // runs is r in a line, as a tier's is said (ModelTier.runs).
@@ -60,7 +65,7 @@ func (s *Service) agentStartTier(ctx context.Context, m Device, tier, launcher s
 	if tier == "" {
 		return a2aRun{}, nil
 	}
-	pick, err := s.pickTierCandidate(ctx, tier, tierFacts{Machine: m.ID}) // the tier's candidate for the computer it starts on
+	pick, err := s.pickTierCandidate(ctx, tier, tierFacts{Machine: m.ID, Launcher: launcher}) // the tier's candidate for the computer it starts on
 	if err != nil {
 		return a2aRun{}, err
 	}

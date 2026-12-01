@@ -1,36 +1,33 @@
 // One manager-scoped read serves all connector panels, including their startup polling.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText, invalidateInFlightGets } from "../../../lib/api";
-import { isStarting, listConnectors, type HubConnector } from "../../../lib/connectors";
+import { errorText } from "../../../lib/api";
+import { connectorStartPollMode, type HubConnector } from "../../../lib/connectors";
 import { projectedConnectorsResource, readProjectedConnectors } from "../../../lib/integrations-projection";
-import { sameManager } from "../../../lib/manager-choice";
-import { currentAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
+import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { useScopedAssistant } from "./useScopedAssistant";
 
 const EMPTY: HubConnector[] = [];
 
-export function useDetailConnectors(ids: readonly string[], manager?: string, projected = false) {
+export function useDetailConnectors(ids: readonly string[], manager: string, projected = false) {
   const [connectors, setConnectors] = useState<HubConnector[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const sequence = useRef(0);
   const pending = useRef(false);
   const key = JSON.stringify(ids);
-  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, projectedConnectorsResource, "");
-  const scoped = projected ? client : undefined;
+  const { client } = useScopedAssistant(ownedAssistant(manager), projectedConnectorsResource, "");
 
-  const load = useCallback(async (options?: { fresh?: boolean }) => {
+  const load = useCallback(async (options?: { fresh?: boolean; quiet?: boolean }) => {
     const wanted: string[] = JSON.parse(key);
     if (!wanted.length) return;
     const read = ++sequence.current;
     pending.current = true;
-    setLoading(true);
+    if (!options?.quiet) setLoading(true);
     try {
-      if (!scoped && options?.fresh) invalidateInFlightGets("/connectors");
-      const list = scoped ? await readProjectedConnectors(scoped, options?.fresh) : await listConnectors();
+      const list = projected ? await readProjectedConnectors(client, options?.fresh)
+        : (await client.read<{ connectors?: HubConnector[] }>("/connectors", { fresh: options?.fresh })).connectors ?? [];
       if (sequence.current !== read) return;
-      const found = wanted.flatMap((id) => list.find((c) => c.id === id &&
-        (scoped ? (!c.manager || c.manager === scoped.managerId) : sameManager(c.manager, manager))) ?? []);
+      const found = wanted.flatMap((id) => list.find((c) => c.id === id && (!c.manager || c.manager === client.managerId)) ?? []);
       setConnectors(found);
       setError("");
     } catch (e) {
@@ -41,7 +38,7 @@ export function useDetailConnectors(ids: readonly string[], manager?: string, pr
         setLoading(false);
       }
     }
-  }, [key, manager, scoped]);
+  }, [key, client, projected]);
 
   useEffect(() => {
     setConnectors(null);
@@ -54,19 +51,30 @@ export function useDetailConnectors(ids: readonly string[], manager?: string, pr
     };
   }, [load]);
 
-  const starting = connectors?.some(isStarting);
+  const pollMode = connectors?.some((c) => connectorStartPollMode(c) === "undescribed")
+    ? "undescribed"
+    : connectors?.some((c) => connectorStartPollMode(c) === "starting")
+      ? "starting"
+      : null;
   useEffect(() => {
-    if (!starting) return;
+    if (!pollMode) return;
+    const every = pollMode === "undescribed" ? 1000 : 3000;
+    const maxTicks = pollMode === "undescribed" ? 15 : 60;
     let ticks = 0;
     const timer = setInterval(() => {
-      if (++ticks === 15) clearInterval(timer);
-      if (!pending.current) void load();
-    }, 1000);
+      if (document.visibilityState === "hidden") return;
+      if (++ticks === maxTicks) clearInterval(timer);
+      if (!pending.current) void load({ fresh: true, quiet: true });
+    }, every);
     return () => clearInterval(timer);
-  }, [starting, load]);
+  }, [pollMode, load]);
 
   function onSaved(next: HubConnector) {
-    setConnectors((cur) => cur?.map((c) => c.id === next.id && sameManager(c.manager, next.manager) ? next : c) ?? null);
+    if (next.manager && next.manager !== client.managerId) return;
+    sequence.current++;
+    pending.current = false;
+    setLoading(false);
+    setConnectors((cur) => cur?.map((c) => c.id === next.id ? next : c) ?? null);
   }
   return { connectors: connectors ?? EMPTY, loaded: connectors !== null, load, loading, error, onSaved };
 }

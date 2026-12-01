@@ -108,6 +108,7 @@ type Host interface {
 	Delivery() DeliveryPort
 	DayRecap() DayRecapPort
 	Prompts() PromptPort
+	WeeklyReview() WeeklyReviewPort
 }
 
 // BackgroundJob is a module-owned loop. Run inherits Service.Run's cancellation; an off module never starts it.
@@ -166,6 +167,13 @@ type WaitRules interface {
 // (internal/modules/all checks that no built-in module is listed).
 func ClientModules() []string {
 	return []string{"glasses"}
+}
+
+// OptInModules are the ids of the built-in modules that are off until the owner turns them on: the modules setting
+// loads one only while its enabled list names it (docs/architecture/core-and-modules.md "The switch"). Every other
+// module is on until the setting's disabled list names it. Only the host adds to this list.
+func OptInModules() []string {
+	return []string{"execution-pools"}
 }
 
 // ExtensionModule is a module an approved installed extension may supply (docs/architecture/core-and-modules.md

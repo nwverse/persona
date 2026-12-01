@@ -14,7 +14,7 @@ import {
 import { canSendStep, fieldInput } from "../../lib/connectors";
 import { ConnectorExternalSourceSettings } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import { lazyPage } from "../../lib/lazy-page";
-import { otherManager, ownedSub, useChosenManager } from "../../lib/manager-choice";
+import { otherManager, useChosenManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
 import { ago, safeWebURL } from "../../lib/format";
 import { useStore } from "../../lib/store";
@@ -99,7 +99,7 @@ export function ChannelLink({ id, manager, onOpen }: { id: string; manager?: str
  *  its state under its name, so the narrow column shows the name whole. */
 export function ChannelList({ onOpen, onMarketItem, openBeside, manager }: { onOpen: (id: string) => void; onMarketItem: (market: string, plugin: string) => void; openBeside?: string | null; manager?: string }) {
   // the current assistant's channels (docs/assistant/managers.md "The current assistant"), asked of it by name (none for
-  // the default); a row opens its copy (`<id>@<manager>`)
+  // the default). Settings keeps the list's scope when a row opens.
   const chosen = useChosenManager();
   const picked = manager ?? chosen;
   const owner = manager ?? otherManager(chosen ?? undefined);
@@ -157,7 +157,7 @@ export function ChannelList({ onOpen, onMarketItem, openBeside, manager }: { onO
                 key={c.id}
                 type="button"
                 aria-current={current || undefined}
-                onClick={() => (c.source === "market" && c.market && c.plugin ? onMarketItem(c.market, c.plugin) : onOpen(ownedSub(c.id, owner)))}
+                onClick={() => (c.source === "market" && c.market && c.plugin ? onMarketItem(c.market, c.plugin) : onOpen(c.id))}
                 className={cx("flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors", current ? "bg-accent-tint" : "hover:bg-hover")}
                 style={{ animation: `fade-up 320ms ${EASE} ${Math.min(i, 8) * 30}ms both` }}
               >
@@ -186,10 +186,11 @@ export function ChannelList({ onOpen, onMarketItem, openBeside, manager }: { onO
 // ── one channel ──────────────────────────────────────────
 
 /** Binding card rendered for editable channels that bind directly (used by ChannelPage and IntegrationDetail). */
-export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = false }: {
+export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = false, hideHeader = false }: {
   ctl: ChannelController;
   showAccountMark?: boolean;
   hideUnbind?: boolean;
+  hideHeader?: boolean;
 }) {
   const [unbinding, setUnbinding] = useState(false);
   const d = ctl.detail;
@@ -204,7 +205,7 @@ export function ChannelBindingBlock({ ctl, showAccountMark = true, hideUnbind = 
     <>
       {canBind(d) && <BindSteps key={ctl.resourceKey} c={d} bind={ctl.bind} onDone={ctl.load} />}
       {isBound(d) && (
-        <Group title={t("settings-channels.binding")} footer={t("settings-channels.binding_footer")}>
+        <Group title={hideHeader ? undefined : t("settings-channels.binding")} footer={t("settings-channels.binding_footer")}>
           <Row label={t("settings-channels.bound_account")}>
             {showAccountMark ? (
               <span className="flex items-center gap-2">
@@ -273,26 +274,28 @@ export function ChannelTargetControls({ ctl, onSettings, embedded = false }: {
   const rows = editable && d.target ? (
     <>
       <Row label={t("settings-channels.target_row")} onClick={() => !ctl.busy && setPicking(true)}>
-        <span className="max-w-[220px] truncate">{targetText(d.target)}</span>
+        <span className="max-w-[220px] truncate" data-channel-saved-target={d.target.kind}>{targetText(d.target)}</span>
       </Row>
       {d.target_override && (
-        <SettingsHint>
-          {targetOverrideText(d.target_override)}
-          {d.settings_url && onSettings && (
-            <>
-              {" "}
-              <button
-                type="button"
-                onClick={() => onSettings(d.settings_url!)}
-                className="font-medium whitespace-nowrap text-accent-ink hover:underline"
-              >
-                {d.source === "plugin"
-                  ? t("settings-channels.target_override_extension_settings")
-                  : t("settings-channels.target_override_settings")}
-              </button>
-            </>
-          )}
-        </SettingsHint>
+        <div data-target-override={d.target_override.mode}>
+          <SettingsHint>
+            {targetOverrideText(d.target_override)}
+            {d.settings_url && onSettings && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  onClick={() => onSettings(d.settings_url!)}
+                  className="font-medium whitespace-nowrap text-accent-ink hover:underline"
+                >
+                  {d.source === "plugin"
+                    ? t("settings-channels.target_override_extension_settings")
+                    : t("settings-channels.target_override_settings")}
+                </button>
+              </>
+            )}
+          </SettingsHint>
+        </div>
       )}
     </>
   ) : null;
@@ -336,6 +339,26 @@ export function ChannelDeliveryControls({
 
   return (
     <>
+      {ctl.conflict && (
+        <div
+          data-channel-conflict
+          className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-card bg-surface px-4 py-2.5 shadow-card"
+        >
+          <p role="alert" className="min-w-0 flex-1 text-meta leading-snug text-red">{ctl.conflict}</p>
+          <Button
+            size="sm"
+            tone="secondary"
+            icon="retry"
+            busy={ctl.loading}
+            className="whitespace-nowrap"
+            data-channel-conflict-refresh
+            onClick={() => void ctl.load()}
+          >
+            {t("settings-channels.refresh")}
+          </Button>
+        </div>
+      )}
+
       {d.state === "error" && d.error && (
         <div role="alert" className="mb-4 flex items-start gap-2 rounded-card bg-red-tint px-3.5 py-2.5 text-meta text-red">
           <Icon name="info" size={14} className="mt-px shrink-0" />

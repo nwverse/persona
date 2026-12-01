@@ -215,7 +215,8 @@ func TestDeployedWorkKeepsPleaseVerifyWithTheVerdictOnTop(t *testing.T) {
 	f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	s.setTaskStage(t.Context(), todo.ID, "", "https://github.com/o/r/pull/9")
-	agentTurn(s, f, proto.StatusDone, deployedReply+"\n交付：已上线并实测", 0)
+	s.setTaskDelivery(t.Context(), todo.ID, TodoDelivery{State: deliveryLive, At: time.Now()})
+	turnWithRecordedDeployment(t, s, f)
 	waitFor(t, "the 请验收 card", func() bool { a := askOf(s, todo.ID); return a != nil && a.MessageID != "" })
 	card := acceptCardOf(posts())
 	top, lines := strings.Index(card, "✅ 做完了：已部署，按下面验收"), strings.Index(card, "改了什么")
@@ -269,8 +270,8 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	if !strings.Contains(res, "sent back 2 times") || !strings.Contains(res, "went to them in Lark") {
 		t.Fatalf("answer: %s", res)
 	}
-	cards := cardsWith(posts(), "结论：")
-	if len(cards) != 1 || !strings.Contains(cards[0], "🤔 要你拍板：返工了 2 轮还没做完，接下来怎么办") || strings.Contains(cards[0], "深色截图补上") {
+	cards := cardsWith(posts(), "拍板：")
+	if len(cards) != 1 || !strings.Contains(cards[0], "🤔 要你拍板：返工了 2 轮还没做完，接下来怎么办") || !strings.Contains(cards[0], `"content":"待拍板"`) || strings.Contains(cards[0], "深色截图补上") {
 		t.Fatalf("cards %q", cards)
 	}
 	// The recommended option is listed first whatever order the review gave them in.
@@ -290,11 +291,11 @@ func TestDecisionCarriesTheRecommendationAndOKTakesIt(t *testing.T) {
 	if !strings.Contains(res, `"OK" takes the recommendation`) {
 		t.Fatalf("answer: %s", res)
 	}
-	cards := cardsWith(posts(), "结论：")
+	cards := cardsWith(posts(), "拍板：")
 	if len(cards) != 1 {
-		t.Fatalf("%d conclusion cards", len(cards))
+		t.Fatalf("%d decision cards", len(cards))
 	}
-	for _, want := range []string{"🤔 要你拍板：先灰度还是直接全量", "推荐：先灰度 10%", "按推荐来", "回「OK」就按推荐来"} {
+	for _, want := range []string{"待拍板", "🤔 要你拍板：先灰度还是直接全量", "推荐：先灰度 10%", "按推荐来", "回「OK」就按推荐来"} {
 		if !strings.Contains(cards[0], want) {
 			t.Errorf("card lacks %q:\n%s", want, cards[0])
 		}
@@ -848,36 +849,82 @@ func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 	}
 }
 
-// askConclusion preserves a needs_user decision's Reason up to readDecision's 200-rune limit instead of re-clipping it
-// to 120 runes (#14659), while still capping values beyond 200 runes at 200.
-func TestAskConclusionPreservesDecisionReasonUpTo200Runes(t *testing.T) {
+// askConclusion preserves a legacy needs_user decision's full multi-paragraph Reason up to decisionReasonMaxRunes (2000)
+// for API clients, splits out a concise <=120-rune Headline plus collapsible EvidenceDetail, tightens leads_to and
+// cost_of_waiting to <=80 runes (routing overflow into EvidenceDetail without loss), and keeps summaries compact.
+func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "MR is ready and waiting on reviewer assignment.")
-	reason180 := strings.Repeat("a", 180)
+	para1 := "Context: " + strings.Repeat("a", 180)
+	para2 := "Question: " + strings.Repeat("b", 180)
+	rawReason := "  " + para1 + "\r\n\r\n\r\n  " + para2 + "  \n"
+	wantReason := para1 + "\n\n" + para2
+	longLeads := "Assigns service-alpha reviewers now and enables automated checks across every release branch immediately without waiting."
+	longCost := "Leaving the release train paused delays downstream verification and extends the freeze window across two cycles."
 	reviewTask(t, s, todo.ID, map[string]any{
-		"verdict":   "needs_user",
-		"reason":    reason180,
-		"recommend": "Assign reviewers now",
+		"verdict":         "needs_user",
+		"reason":          rawReason,
+		"recommend":       "Assign reviewers now",
+		"cost_of_waiting": longCost,
+		"options": []map[string]any{
+			{"label": "Assign reviewers now", "leads_to": longLeads},
+			{"label": "Wait until tomorrow", "leads_to": "Delays release by one day."},
+		},
 	})
 	a := askOf(s, todo.ID)
-	if a == nil || a.Reason != reason180 {
-		t.Fatalf("decision reason clipped early: len=%d got=%q", utf8.RuneCountInString(a.Reason), a.Reason)
+	if a == nil || a.Reason != wantReason {
+		t.Fatalf("decision reason = %q (len=%d), want %q (len=%d)", a.Reason, utf8.RuneCountInString(a.Reason), wantReason, utf8.RuneCountInString(wantReason))
+	}
+	if n := utf8.RuneCountInString(a.Headline); n == 0 || n > decisionHeadlineMaxRunes {
+		t.Fatalf("headline len=%d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, a.Headline)
+	}
+	if n := utf8.RuneCountInString(a.CostOfWaiting); n == 0 || n > decisionCostOfWaitingMaxRunes {
+		t.Fatalf("cost_of_waiting len=%d, want 1..%d (%q)", n, decisionCostOfWaitingMaxRunes, a.CostOfWaiting)
+	}
+	if len(a.Options) < 1 || utf8.RuneCountInString(a.Options[0].LeadsTo) > decisionOptionLeadsToMaxRunes {
+		t.Fatalf("option[0].LeadsTo len=%d, want <= %d (%q)", utf8.RuneCountInString(a.Options[0].LeadsTo), decisionOptionLeadsToMaxRunes, a.Options[0].LeadsTo)
+	}
+	// Overflow from long reason stays in EvidenceDetail, while long leads_to and cost_of_waiting keep their full
+	// untruncated text in OptionLeadsFull/CostOfWaitingFull for the collapsible panel and Web/API clients.
+	if !strings.Contains(a.EvidenceDetail, para2) {
+		t.Errorf("EvidenceDetail missing reason overflow %q:\n%s", para2, a.EvidenceDetail)
+	}
+	if fullOptionLeadsTo(a, 0) != longLeads {
+		t.Errorf("fullOptionLeadsTo(0) = %q, want %q", fullOptionLeadsTo(a, 0), longLeads)
+	}
+	if fullCostOfWaiting(a) != longCost {
+		t.Errorf("fullCostOfWaiting = %q, want %q", fullCostOfWaiting(a), longCost)
 	}
 	ask := listedAsk(t, s, todo.ID)
-	if ask == nil || ask["question"] != reason180 {
-		t.Fatalf("listed ask.question = %v, want 180-rune reason", ask["question"])
+	if ask == nil || ask["question"] != wantReason {
+		t.Fatalf("listed ask.question = %v, want multi-paragraph full reason", ask["question"])
+	}
+	if ask["cost_of_waiting"] != longCost {
+		t.Fatalf("listed ask.cost_of_waiting = %v, want full %q", ask["cost_of_waiting"], longCost)
+	}
+	if opts, _ := ask["options"].([]any); len(opts) < 1 || opts[0].(map[string]any)["leads_to"] != longLeads {
+		t.Fatalf("listed ask.options[0].leads_to = %v, want full %q", ask["options"], longLeads)
+	}
+	// Single-line summary / push fallback stays compact and free of newlines.
+	summary := askSummary(i18n.En, a)
+	if strings.Contains(summary, "\n") {
+		t.Fatalf("askSummary should stay single-line, got %q", summary)
+	}
+	if n := utf8.RuneCountInString(summary); n > decisionSummaryMaxRunes+1 {
+		t.Fatalf("askSummary len=%d exceeds compact limit %d", n, decisionSummaryMaxRunes+1)
 	}
 
-	reason240 := strings.Repeat("b", 240)
+	// Over-limit values still clip cleanly at decisionReasonMaxRunes.
+	overLimit := strings.Repeat("x", decisionReasonMaxRunes+100)
 	reviewTask(t, s, todo.ID, map[string]any{
 		"verdict":   "needs_user",
-		"reason":    reason240,
+		"reason":    overLimit,
 		"recommend": "Assign reviewers now",
 	})
 	a = askOf(s, todo.ID)
-	wantClipped := clip(reason240, decisionReasonMaxRunes)
+	wantClipped := clip(overLimit, decisionReasonMaxRunes)
 	if a == nil || a.Reason != wantClipped {
-		t.Fatalf("over-limit decision reason = %q (len=%d), want %q (len=%d)", a.Reason, utf8.RuneCountInString(a.Reason), wantClipped, utf8.RuneCountInString(wantClipped))
+		t.Fatalf("over-limit decision reason len=%d, want %d", utf8.RuneCountInString(a.Reason), utf8.RuneCountInString(wantClipped))
 	}
 }
 
@@ -970,5 +1017,71 @@ func TestConclusionLinkFallbackOrderIncludesRepositoryDeliveryPRs(t *testing.T) 
 	cur.Agents = nil
 	if got := s.conclusionLink(ctx, cur, conclusionInput{}); got != "https://hub.example.com/todos/"+plainTodo.ID {
 		t.Fatalf("todo page fallback: got %q", got)
+	}
+}
+
+// Multi-paragraph long needs_user reasons stay single-line and bounded in boardRows / briefing summaries
+// while the decision card API (listedAsk) still delivers the full multi-paragraph text.
+func TestBoardRowsAndBriefAskKeepLongDecisionSummaryCompactSingleLine(t *testing.T) {
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "Release candidate is ready for owner decision.")
+	para1 := "Background: " + strings.Repeat("a", 280)
+	para2 := "Decision needed: " + strings.Repeat("b", 280)
+	fullReason := para1 + "\n\n" + para2
+	reviewTask(t, s, todo.ID, map[string]any{
+		"verdict":   "needs_user",
+		"reason":    fullReason,
+		"recommend": "Ship today",
+		"options": []map[string]any{
+			{"label": "Ship today", "leads_to": "Deploys to production tonight."},
+			{"label": "Hold", "leads_to": "Waits for tomorrow morning."},
+		},
+	})
+
+	// Full multi-paragraph text is preserved in TodoAsk.Question, while wire TodoAsk.Verdict stays compact and single-line.
+	ask := listedAsk(t, s, todo.ID)
+	if ask == nil || ask["question"] != fullReason {
+		t.Fatalf("listed ask.question = %v, want full multi-paragraph reason", ask["question"])
+	}
+	verdict, _ := ask["verdict"].(string)
+	if verdict == "" || strings.Contains(verdict, "\n") {
+		t.Fatalf("listed ask.verdict must be non-empty single-line, got %q", verdict)
+	}
+	if n := utf8.RuneCountInString(verdict); n > decisionSummaryMaxRunes+1 {
+		t.Fatalf("listed ask.verdict len=%d exceeds decisionSummaryMaxRunes+1 (%d): %q", n, decisionSummaryMaxRunes+1, verdict)
+	}
+
+	// Board rows (used by boardRowMarkdown, boardCard, briefing, workbench) stay single-line and compact.
+	rows := s.boardRows(t.Context(), i18n.En, "https://hub.example.com", time.Now())
+	var found *boardRow
+	for i := range rows {
+		if rows[i].id == todo.ID {
+			found = &rows[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("todo %s missing from boardRows", todo.ID)
+	}
+	if strings.Contains(found.summary, "\n") || strings.Contains(found.detail, "\n") {
+		t.Fatalf("boardRow must stay single-line: summary=%q detail=%q", found.summary, found.detail)
+	}
+	if n := utf8.RuneCountInString(found.detail); n > decisionSummaryMaxRunes+1 {
+		t.Fatalf("boardRow.detail len=%d exceeds decisionSummaryMaxRunes+1 (%d)", n, decisionSummaryMaxRunes+1)
+	}
+	if n := utf8.RuneCountInString(found.summary); n > decisionSummaryMaxRunes+80 {
+		t.Fatalf("boardRow.summary len=%d unexpectedly large: %q", n, found.summary)
+	}
+
+	// BriefAsk port stays single-line and compact too.
+	briefAsk, ok := (briefTaskPort{s: s}).AskCopy(todo.ID, string(i18n.En))
+	if !ok {
+		t.Fatalf("briefTaskPort.AskCopy returned !ok for %s", todo.ID)
+	}
+	if strings.Contains(briefAsk.Verdict, "\n") {
+		t.Fatalf("briefAsk.Verdict must stay single-line, got %q", briefAsk.Verdict)
+	}
+	if n := utf8.RuneCountInString(briefAsk.Verdict); n > decisionSummaryMaxRunes+1 {
+		t.Fatalf("briefAsk.Verdict len=%d exceeds decisionSummaryMaxRunes+1 (%d)", n, decisionSummaryMaxRunes+1)
 	}
 }
