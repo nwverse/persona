@@ -63,7 +63,7 @@ func (p weeklyReviewPort) Push(ctx context.Context, title, body, link string) er
 	if !assistantwire.PushLinkOK(link) {
 		return errors.New("weekly review push: not an app path: " + link)
 	}
-	_, err := p.s.pushResult(ctx, Notification{Subtitle: "Persona", Title: title, Body: body, Level: assistantwire.LevelP2,
+	_, err := p.s.pushResult(withCard(ctx, cardWeeklyReview), Notification{Subtitle: "Persona", Title: title, Body: body, Level: assistantwire.LevelP2,
 		RelatedKey: "weekly-review:" + link, Link: link})
 	return err
 }
