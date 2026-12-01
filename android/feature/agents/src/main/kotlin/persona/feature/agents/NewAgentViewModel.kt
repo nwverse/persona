@@ -90,11 +90,11 @@ internal sealed interface NewAgentModelConfig {
 internal data class NewAgentModels(
     val machineId: String = "",
     val launcher: String = "",
-    /** The engine host the list was asked for (#19313): "" the computer's default. */
-    val host: String = "",
     val list: LauncherModels? = null,
     val loading: Boolean = false,
     val error: UiText? = null,
+    /** The engine host the list was asked for (#19313): "" the computer's default. */
+    val host: String = "",
 )
 
 internal data class NewAgentState(
@@ -631,21 +631,21 @@ internal class NewAgentViewModel(
         if (same && !refresh) return
         modelsJob?.cancel()
         if (machine.isEmpty() || launcher.isEmpty()) {
-            mutable.update { it.copy(models = NewAgentModels(machine, launcher, host)) }
+            mutable.update { it.copy(models = NewAgentModels(machine, launcher, host = host)) }
             return
         }
-        mutable.update { it.copy(models = NewAgentModels(machine, launcher, host, list = it.models.list.takeIf { same }, loading = true)) }
+        mutable.update { it.copy(models = NewAgentModels(machine, launcher, host = host, list = it.models.list.takeIf { same }, loading = true)) }
         modelsJob = viewModelScope.launch {
             val next = try {
                 val nativeOmp = current.nativeOmpLauncher
                 // Its catalogue and lock come from herdr, including on a multi-host computer.
                 val list = service.launcherModels(machine, launcher, refresh, if (nativeOmp) "herdr" else host.ifEmpty { null })
-                NewAgentModels(machine, launcher, host, list = list)
+                NewAgentModels(machine, launcher, host = host, list = list)
             } catch (e: CancellationException) { throw e }
             catch (error: Exception) {
                 // A previous native capability cannot authorize a pick after this node no longer confirms it.
                 val cached = state.value.models.list.takeIf { same && !current.nativeOmpLauncher }
-                NewAgentModels(machine, launcher, host, list = cached, error = failureReasonText(error))
+                NewAgentModels(machine, launcher, host = host, list = cached, error = failureReasonText(error))
             }
             mutable.update { if (it.machineId == machine && it.modelLauncher == launcher && it.launchersHost == host) it.copy(models = next).settled() else it }
         }

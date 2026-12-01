@@ -2,7 +2,8 @@
 """End-to-end check of engine host sets on the web (#2576, docs/integrations/engines.md "Host sets"): the machine page's "Engine" is a
 checklist with a default (check / uncheck, "Make default", none at all, "Revert", "Save" sends {hosts, default}); "New Agent"
 offers "Open in" only for a machine with more than one engine that can start sessions, and sends the host when it is not
-the default; a session live in another host too shows "Also open in …" above the composer. The page runs in zh-CN, as
+the default; its launchers follow the engine picked there (#19313: Paseo's own list, a pick Paseo lacks back to its default
+with a note, the pick back with Orca); a session live in another host too shows "Also open in …" above the composer. The page runs in zh-CN, as
 the other web e2e checks, so the selectors use the Chinese labels.
 
 Needs a running web page against the fake hub with MOCK_ENGINE_SETS=1, and Playwright for Python:
@@ -17,6 +18,7 @@ widths; --shots saves each state there. --channel msedge where there is no Chrom
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.request
 
@@ -111,10 +113,51 @@ def run(browser, base, hub, token, size, theme, shots):
     expect(hosts.get_by_role("radio")).to_have_count(3)
     expect(hosts.get_by_role("radio", name="Orca · 默认")).to_have_attribute("aria-checked", "true")
     shot("new-agent")
+    ok(f"{tag}: New Agent offers Open in with the default picked")
+
+    # Open in Paseo (#19313): its launchers are read for that host, the choice shown and waiting meanwhile; Codex, picked by
+    # hand, is not Paseo's, so the form goes back to Paseo's default and says so, and Orca brings Codex back.
+    pill = page.locator('[data-testid="new-agent-model"] [data-model-pill]')
+    panel = page.locator("[data-model-panel]")
+    row = lambda key: panel.locator(f'[data-panel-row^="{key}"]')  # a row's key is "model:<launcher>\n<model>"
+
+    def open_panel():
+        expect(pill).to_be_enabled()
+        pill.click()
+        expect(panel).to_be_visible()
+        while panel.locator('[data-panel-launcher][aria-expanded="false"]').count():
+            panel.locator('[data-panel-launcher][aria-expanded="false"]').first.click()
+
+    def close_panel():  # Esc closes the flyout, then the panel; never once the panel is gone (it would close New Agent)
+        for _ in range(3):
+            if not panel.count():
+                break
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(250)
+        expect(panel).to_have_count(0)
+
+    open_panel()
+    row("model:codex\\a gpt-5.5").first.click(position={"x": 48, "y": 12})
+    expect(panel).to_have_count(0)
+    hosts.get_by_role("radio", name="Paseo").click()
+    expect(pill).to_be_disabled()
+    if shots:
+        page.screenshot(path=os.path.join(shots, f"engine-hosts-{size}-{theme}-new-agent-paseo-loading.png"))
+    note = page.locator('[data-testid="new-agent-dropped"]')
+    expect(note).to_contain_text("Paseo")
+    shot("new-agent-paseo")
+    open_panel()
+    expect(row("model:claude-sub\\a ").first).to_be_visible()
+    expect(row("model:codex\\a ")).to_have_count(0)
+    shot("new-agent-paseo-panel")
+    close_panel()
+    hosts.get_by_role("radio", name="Orca · 默认").click()
+    expect(note).to_have_count(0)
+    expect(pill).to_have_attribute("title", re.compile("GPT-5.5"))
+    ok(f"{tag}: Open in Paseo lists Paseo's launchers, says what went back to its default, and Orca brings the pick back")
     page.keyboard.press("Escape")
     expect(hosts).to_have_count(0)  # closed (and any navigation it made settled) before the next page
     page.wait_for_load_state()
-    ok(f"{tag}: New Agent offers Open in with the default picked")
 
     # A session live in Herdr App too: the note above the composer.
     page.goto(base + f"/s/macbook/{WIDGET}")
