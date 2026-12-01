@@ -49,6 +49,52 @@ func TestRejectUnsafeOrAmbiguousRemote(t *testing.T) {
 	}
 }
 
+func TestParseReference(t *testing.T) {
+	for _, tc := range []struct{ remote, canonical string }{
+		{"https://Code.Example.test:443/Team/Sub/Project.GIT/", "https://code.example.test/Team/Sub/Project"},
+		{"git@" + "CODE.EXAMPLE.TEST:Team/Sub/Project.git", "https://code.example.test/Team/Sub/Project"},
+		{"git@" + "code.example.test:/Team/Sub/Project.git", "https://code.example.test/Team/Sub/Project"},
+		{"ssh://git@code.example.test:22/Team/Sub/Project", "https://code.example.test/Team/Sub/Project"},
+		{"ssh://git@code.example.test:2222/Team/Sub/Project.git", "https://code.example.test/Team/Sub/Project"},
+		{"https://code.example.test:8443/Team/Sub/Project", "https://code.example.test:8443/Team/Sub/Project"},
+		{"https://code.example.test/Project", "https://code.example.test/Project"},
+		{"ssh://git@" + "ssh.github.com:443/Team/Project.git", "https://github.com/team/project"},
+	} {
+		t.Run(tc.remote, func(t *testing.T) {
+			got, err := ParseReference(tc.remote)
+			if err != nil || got.Provider != ReferenceProvider || got.CanonicalURL != tc.canonical ||
+				got.InstanceURL+"/"+got.Path != tc.canonical {
+				t.Fatalf("ParseReference: %+v, %v", got, err)
+			}
+			again, err := ParseReference(got.CanonicalURL)
+			if err != nil || again != got {
+				t.Fatalf("canonical root does not round-trip: %+v, %v", again, err)
+			}
+		})
+	}
+}
+
+func TestRejectUnsafeReference(t *testing.T) {
+	for _, remote := range []string{
+		"http://code.example.test/Team/Project", "file:///Team/Project",
+		"https://user@code.example.test/Team/Project", "https://code.example.test/Team/Project?%74oken=secret",
+		"ssh://git:password@code.example.test/Team/Project", "ssh://other@code.example.test/Team/Project",
+		"ssh://git@code.example.test/Team/Project?token=secret", "git@" + "code.example.test:Team/Project#readme",
+		"ssh://git@code.example.test:65536/Team/Project", "https://code.example.test:/Team/Project",
+		"https://[code.example.test]/Team/Project", "https://code..example.test/Team/Project",
+		"https://code.example.test/", "https://code.example.test/Team/%2e%2e/Project",
+		"https://code.example.test/Team%2FProject", "https://code.example.test/Team//Project",
+		"https://code.example.test/Team/Project.git.git", "https://github.com/team/project/pull/1",
+		"https://code.example.test/Team/Project/-/merge_requests/1",
+	} {
+		t.Run(remote, func(t *testing.T) {
+			if got, err := ParseReference(remote); err != ErrRemote {
+				t.Fatalf("expected an invalid remote, got %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 // Both parsers consume this contract so local preview cannot drift from save.
 // Prefix + URL keeps Git transport users separate from email-like fixture text.
 func TestSharedRemoteFixtures(t *testing.T) {

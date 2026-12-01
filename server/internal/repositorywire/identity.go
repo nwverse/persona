@@ -20,10 +20,20 @@ type Identity struct {
 
 var ErrRemote = errors.New("invalid repository remote")
 
+// ReferenceProvider identifies an address saved without a provider.
+const ReferenceProvider = "reference"
+
+// ParseReference normalizes an HTTPS or Git SSH repository root without consulting a provider.
+func ParseReference(remote string) (Identity, error) { return parse(remote, "", true) }
+
 // Parse accepts web and git SSH references. Provider-specific page boundaries
 // determine the repository root; GitLab namespaces are never truncated to two
 // segments. Custom instances require an explicit provider. No network runs here.
 func Parse(remote, provider string) (Identity, error) {
+	return parse(remote, provider, false)
+}
+
+func parse(remote, provider string, reference bool) (Identity, error) {
 	bad := func() (Identity, error) { return Identity{}, ErrRemote }
 	if len(remote) > 2048 || remote == "" || strings.ContainsAny(remote, " \t\r\n\\") {
 		return bad()
@@ -33,10 +43,16 @@ func Parse(remote, provider string) (Identity, error) {
 		if !ok || strings.ContainsAny(host, "/:@") {
 			return bad()
 		}
+		if reference {
+			path = strings.TrimPrefix(path, "/")
+		}
 		remote = "ssh://git@" + host + "/" + path
 	}
 	u, err := url.Parse(remote)
 	if err != nil || u.Opaque != "" || u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return bad()
+	}
+	if reference && (u.Scheme == "http" || u.RawQuery != "" || u.ForceQuery || strings.Contains(remote, "#")) {
 		return bad()
 	}
 	switch u.Scheme {
@@ -61,7 +77,8 @@ func Parse(remote, provider string) (Identity, error) {
 		return bad()
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "" || strings.HasSuffix(host, ".") || len(host) > 253 {
+	if host == "" || strings.HasSuffix(host, ".") || len(host) > 253 ||
+		strings.HasPrefix(u.Host, "[") != strings.Contains(host, ":") {
 		return bad()
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -81,7 +98,8 @@ func Parse(remote, provider string) (Identity, error) {
 	port, scheme := u.Port(), u.Scheme
 	if scheme == "ssh" {
 		alternative := host == "ssh.github.com" || host == "altssh.gitlab.com"
-		if port != "" && port != "22" && !(alternative && port == "443") {
+		if port != "" && port != "22" && !(alternative && port == "443") &&
+			(!reference || !validRemotePort(port, 1)) {
 			return bad()
 		}
 		if host == "ssh.github.com" {
@@ -99,8 +117,11 @@ func Parse(remote, provider string) (Identity, error) {
 	}
 	defaultPort := map[string]string{"http": "80", "https": "443"}[scheme]
 	if port != "" && port != defaultPort {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1024 || n > 65535 || strconv.Itoa(n) != port {
+		minimum := 1024
+		if reference {
+			minimum = 1
+		}
+		if !validRemotePort(port, minimum) {
 			return bad()
 		}
 	} else {
@@ -128,7 +149,7 @@ func Parse(remote, provider string) (Identity, error) {
 	if provider == "" {
 		provider = known
 	}
-	if provider != "github" && provider != "gitlab" || known != "" && provider != known {
+	if !reference && (provider != "github" && provider != "gitlab" || known != "" && provider != known) {
 		return bad()
 	}
 	// Validate before trimming pages, including encoded traversal that browsers
@@ -146,7 +167,7 @@ func Parse(remote, provider string) (Identity, error) {
 		}
 		parts = parts[1:]
 	}
-	if u.Scheme != "ssh" {
+	if !reference && u.Scheme != "ssh" {
 		if provider == "github" && len(parts) > 2 {
 			if !slices.Contains(strings.Fields("tree blob raw blame commit commits pull pulls issues actions releases tags branches compare discussions wiki projects settings security network deployments packages graphs stargazers watchers forks"), parts[2]) {
 				return bad()
@@ -158,27 +179,45 @@ func Parse(remote, provider string) (Identity, error) {
 			}
 		}
 	}
-	if len(parts) > 0 {
-		last := parts[len(parts)-1]
-		if strings.HasSuffix(strings.ToLower(last), ".git") {
-			parts[len(parts)-1] = last[:len(last)-4]
-		}
-	}
-	path = strings.Join(parts, "/")
-	if len(parts) < 2 || provider == "github" && len(parts) != 2 || len(parts) > 20 || len(path) > 512 {
+	path = rootPath(parts, provider)
+	if path == "" {
 		return bad()
 	}
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." || strings.HasSuffix(strings.ToLower(part), ".git") || strings.HasPrefix(part, "-") || strings.HasPrefix(part, ".") {
-			return bad()
-		}
-		for _, r := range part {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_.-", r)) {
-				return bad()
-			}
-		}
+	if reference {
+		provider = ReferenceProvider
 	}
-	path = strings.ToLower(path)
 	instance := scheme + "://" + authority
 	return Identity{Provider: provider, InstanceURL: instance, Path: path, CanonicalURL: instance + "/" + path}, nil
+}
+
+func validRemotePort(port string, minimum int) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= minimum && n <= 65535 && strconv.Itoa(n) == port
+}
+
+func rootPath(parts []string, provider string) string {
+	if len(parts) == 0 || provider == "github" && len(parts) != 2 || provider == "gitlab" && len(parts) < 2 {
+		return ""
+	}
+	last := parts[len(parts)-1]
+	if strings.HasSuffix(strings.ToLower(last), ".git") {
+		parts[len(parts)-1] = last[:len(last)-4]
+	}
+	path := strings.Join(parts, "/")
+	if !PlainPath(path, 20) || strings.HasSuffix(strings.ToLower(path), ".git") {
+		return ""
+	}
+	if provider == "" {
+		if strings.Contains("/"+path, "/-/") {
+			return ""
+		}
+		return path // a custom host can distinguish paths by case
+	}
+	for _, part := range parts {
+		if strings.HasSuffix(strings.ToLower(part), ".git") || strings.HasPrefix(part, "-") ||
+			strings.HasPrefix(part, ".") || strings.Contains(part, "~") {
+			return ""
+		}
+	}
+	return strings.ToLower(path)
 }

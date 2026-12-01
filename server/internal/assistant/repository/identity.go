@@ -8,4 +8,8 @@ type Identity = repositorywire.Identity
 
 var ErrRemote = repositorywire.ErrRemote
 
+const ReferenceProvider = repositorywire.ReferenceProvider
+
 func Parse(remote, provider string) (Identity, error) { return repositorywire.Parse(remote, provider) }
+
+func ParseReference(remote string) (Identity, error) { return repositorywire.ParseReference(remote) }
