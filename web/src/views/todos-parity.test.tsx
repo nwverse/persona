@@ -51,11 +51,12 @@ describe("the todos page", () => {
     expect(html.match(/新建待办/g)?.length).toBe(4);
   });
 
-  it("dates a row by its last update", () => {
+  it("dates no row: a to-do with nothing to act on and no due date is its title alone (D-5)", () => {
     seed({ todos: [todo()], todosLoaded: true });
     const html = renderToStaticMarkup(<TodosView />);
-    expect(html).toContain("2小时前");
+    expect(html).not.toContain("2小时前");
     expect(html).not.toContain("3天前");
+    expect(html).toContain('<div class="sr-only" data-testid="todo-row-line2">');
   });
 
   it("on a narrow screen shows an opened todo's detail instead of the list, with a way back", () => {

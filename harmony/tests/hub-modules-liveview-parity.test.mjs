@@ -165,6 +165,9 @@ registerHooks({
           export const segment = encodeURIComponent;
           export const withSourceContext = text => text;
           export const messageDisplay = text => text;
+          export function decodeContinuationState() { return undefined; }
+          export async function clearWidgetSnapshot() {}
+          export function scheduleWidgetSnapshotSync() {}
         `
       };
     }

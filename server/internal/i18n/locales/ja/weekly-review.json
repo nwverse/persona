@@ -46,5 +46,7 @@
   "meeting_todo_title": "週次振り返りミーティング・第 {week} 週",
   "meeting_todo_notes": "Persona が今週（{from}〜{to}）を一緒に振り返ります。時間を変えるにはこの ToDo を移動し、取り消すには削除してください。",
   "meeting_not_ready": "この振り返りはまだミーティングを予約できる状態ではありません。",
-  "meeting_slot_gone": "その時間はもう空いていません。別の時間を選んでください。"
+  "meeting_slot_gone": "その時間はもう空いていません。別の時間を選んでください。",
+  "ready_push_title": "第 {week} 週の振り返りができました",
+  "ready_push_body": "Persona と一緒に振り返る時間を選ぶか、自分で読んでください。"
 }

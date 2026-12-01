@@ -70,6 +70,9 @@ registerHooks({
         export function projectToolTurn(){return {};}
         export class TranscriptReducer { items=[]; restore(){} }
         export const common={};
+        export function decodeContinuationState(){return undefined;}
+        export async function clearWidgetSnapshot(){}
+        export function scheduleWidgetSnapshotSync(){}
       `
     };
     if (url.endsWith('.ets')) return {
