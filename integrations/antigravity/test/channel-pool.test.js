@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -44,10 +46,9 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
 let seq = 0
 let authed = ''
 
-process.on('SIGTERM', () => {
-  record({ kind: 'exit', signal: 'SIGTERM' })
-  process.exit(0)
-})
+// EOF can end the worker before SIGTERM reaches its handler. Record every exit.
+process.on('exit', code => record({ kind: 'exit', code }))
+process.on('SIGTERM', () => process.exit(0))
 
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const msg = JSON.parse(line)
@@ -727,6 +728,15 @@ test('non-Assistant workers isolate resolved cwd and reuse the same directory wo
     const cwds = new Set(newCalls.filter(call => call.pid === pid).map(call => call.params.cwd))
     assert.equal(cwds.size, 1, `ACP pid ${pid} accumulated multiple workspace directories`)
   }
+})
+
+test('fake pool records a worker that exits gracefully on stdin EOF', async t => {
+  const { bin, events } = await poolFixture(t, { sharedAcpIdleMs: 0 })
+  const child = spawn(bin, ['acp'], { stdio: ['pipe', 'ignore', 'ignore'] })
+  const exited = once(child, 'exit')
+  child.stdin.end()
+  await exited
+  assert.equal(events().filter(event => event.kind === 'exit' && event.pid === child.pid).length, 1)
 })
 
 test('idle retirement reaps every non-Assistant directory worker', async t => {
