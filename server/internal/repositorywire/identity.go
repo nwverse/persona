@@ -28,8 +28,11 @@ func ParseReference(remote string) (Identity, error) { return parse(remote, "", 
 
 // Parse accepts web and git SSH references. Provider-specific page boundaries
 // determine the repository root; GitLab namespaces are never truncated to two
-// segments. Custom instances require an explicit provider. No network runs here.
+// segments. A reference provider accepts repository roots without a provider check. No network runs here.
 func Parse(remote, provider string) (Identity, error) {
+	if provider == ReferenceProvider {
+		return ParseReference(remote)
+	}
 	return parse(remote, provider, false)
 }
 
