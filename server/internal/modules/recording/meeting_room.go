@@ -231,7 +231,7 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 		Kind     string `json:"kind"`
 		StartIDs bool   `json:"start_ids"`
 	}
-	dir := path.Join(meetingRoomDir, r.ID)
+	dir := path.Join(meetingRoomDir, string(r.ID))
 	if err := s.call(ctx, machine, DeviceAssistantGuestPrepare, map[string]any{"dir": dir, "claude_md": md, "kind": guestKindMeeting}, &prep); err != nil {
 		if unknownMethod(err) {
 			return "", recordingwire.RoomNodeTooOld, nil
@@ -244,10 +244,10 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 	if prep.Kind != guestKindMeeting || !prep.StartIDs || prep.Cwd == "" {
 		return "", recordingwire.RoomNodeTooOld, nil // an older node: it would start an ordinary guest, with the owner's setup
 	}
-	if err := s.guestSetRoom(ctx, machine, sid, r.ID); err != nil {
+	if err := s.guestSetRoom(ctx, machine, sid, string(r.ID)); err != nil {
 		return "", "", err // its tool calls could not be told from an ordinary guest's
 	}
-	s.originSet(ctx, machine, sid, OriginMeeting, r.ID, "")
+	s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
 	s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
 	text := prompts.RenderMeetingRoomHeader(roomHeader(r, lang, s.location(ctx)))
 	params := map[string]any{"cwd": prep.Cwd, "text": text, "new_session_id": sid, "is_main": false,
@@ -538,7 +538,7 @@ func (s *Recordings) meetingRoomsSweep(ctx context.Context, e *kb.Engine) {
 	for _, r := range writersOf(e).RoomMeetings() {
 		rm := r.Conv.Room
 		if r.Trimmed() && rm.SessionID != "" && rm.State != recordingwire.RoomDeleted {
-			rooms = append(rooms, room{r.ID, rm.MachineID, rm.SessionID})
+			rooms = append(rooms, room{string(r.ID), rm.MachineID, rm.SessionID})
 			seen[rm.SessionID] = true
 		}
 	}
