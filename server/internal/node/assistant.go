@@ -152,6 +152,10 @@ type assistantProc struct {
 	compacted     bool // compactIdle ran in this process: it is let go when idle again
 	manual        bool // an explicit /compact (manual or idle-aware delivery): its end is reported
 	requested     bool // its first request was logged
+
+	compactLang     i18n.Lang
+	compactCanceled bool // Claude reported a local cancellation before the command's result
+
 	// release: the main conversation's release policy as the reaper last read it from its record (assistant_reap.go).
 	release           assistantRelease
 	releaseCompaction bool // the main-chat compaction before releasing the process reports its end
@@ -222,8 +226,10 @@ type assistantProc struct {
 	// starts the turn of the message that started the process, already busy, and every later one starts a turn the
 	// node may not have asked for (readAssistant).
 	initSeen bool
-	// staleLooked: when its turn was last checked against Claude Code's own record (assistant_stale_turn.go).
+	// staleLooked: when its turn was last checked against runtime state (assistant_stale_turn.go).
 	staleLooked time.Time
+	// staleProbing: an asynchronous Codex stale-turn probe is currently in flight (assistant_stale_turn.go).
+	staleProbing bool
 }
 
 func (p *assistantProc) write(line []byte) error {
@@ -364,8 +370,10 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 	return false
 }
 
+// pendingAutoCompanionRuntime is the built-in companion (agy, opencode) whose own id prefixes id ("agy-…") when this
+// node supervises the built-in companions; it does not say whether that companion is connected now.
 func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
-	if !n.autoCompanions || !runtimeSessionID(id) {
+	if !n.autoCompanionsOn() || !runtimeSessionID(id) {
 		return "", false
 	}
 	for _, rtID := range []string{agyRuntimeID, opencodeRuntimeID} {
@@ -374,6 +382,12 @@ func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// autoCompanionsOn: this node supervises the built-in companions: a stdio node sets it on itself, a resident node
+// (`personad node --attach`) on the runtime host its connections share.
+func (n *Node) autoCompanionsOn() bool {
+	return n.autoCompanions || (n.runtimeHost != nil && n.runtimeHost.autoCompanions)
 }
 
 // runtimeResumablePending reports whether id looks like an existing runtime conversation whose runtime has not yet
@@ -1241,6 +1255,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if otherTools && !active && alive && !restartForRecovery {
 			active = !n.stopSettled(ctx, p) // once it settled: one that began to work meanwhile is not cut
 		}
+		// #20009: a done resident Claude can retain a stale non-empty task inventory when the
+		// empty background_tasks_changed that cleared its finished tasks was missed in a long-lived
+		// conversation. The categories branch above then keeps the process "active" via workingLocked
+		// and every later message is refused with assistant_categories_busy until the process is killed.
+		// Re-sync the authoritative inventory; an empty result makes the idle process replaceable so
+		// the restart below starts it with the new PERSONA_CATEGORIES. A still-listed task keeps the
+		// busy refusal (the #13246 work-protection guard).
+		if categoriesStale && active && !restartForRecovery && p.agent == "claude" && n.categoriesIdleRecycleAllowed(ctx, p) {
+			active = false
+			n.logf("assistant %s: idle resident with stale categories task inventory re-synced empty; recycling with updated categories (#20009)", short(id))
+		}
 		if active && p.alive() && !restartForRecovery { // a recovery's busy is its own hold on the failed turn
 			if originChanged {
 				// Unlike a model switch, an origin change cannot queue onto the old process: its built-in tools are the
@@ -1441,6 +1466,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
+		p.printed()
 		p.turnInterrupted = false
 		p.turnError = ""
 		p.turnErrorKind = ""
@@ -1740,6 +1766,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			IsError         bool                        `json:"is_error"`
 			Result          string                      `json:"result"`
 			Errors          json.RawMessage             `json:"errors"`
+			LocalCommand    string                      `json:"local_command_source"`
 			Reason          string                      `json:"reason"` // tuiFallbackSubtype: why interactive did not start
 			ModelUsage      map[string]claudeModelUsage `json:"modelUsage"`
 		}
@@ -1928,6 +1955,13 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.mu.Unlock()
 				n.emitDelta(p.id, text)
 			}
+		case "assistant":
+			// Claude Code reports local command output here, then sends a successful result with no text.
+			if ev.LocalCommand == claudeCompactionCanceled {
+				p.mu.Lock()
+				p.compactCanceled = p.manual || p.releaseCompaction
+				p.mu.Unlock()
+			}
 		case "result":
 			n.ttft.clearPending(p.id)
 			var kinds []string
@@ -1949,8 +1983,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			}
 			p.mu.Lock()
 			reportCompaction := p.manual || p.releaseCompaction
+			compactLang, compactCanceled := p.compactLang, p.compactCanceled
 			contextTokens := p.context
 			p.manual, p.releaseCompaction = false, false
+			p.compactLang, p.compactCanceled = "", false
 			window := reportedWindow(ev.ModelUsage, p.replyModel)
 			changed, idleAt := p.followWindow(window), p.compactIdleAt
 			p.compacting = false
@@ -1977,7 +2013,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if reportCompaction { // /compact ended without a boundary
 				var details []string
 				_ = json.Unmarshal(ev.Errors, &details)
-				n.compactionEnded(p.id, compactFailure(ev.IsError, ev.Result, details...))
+				n.compactionEnded(p.id, compactFailure(compactLang, compactCanceled, ev.IsError, ev.Result, details...))
 			}
 			if f, err := n.file(p.id); err == nil {
 				n.refresh(p.id, f)

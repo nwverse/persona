@@ -69,13 +69,19 @@ func (s *Service) canReviewLedger(ctx context.Context, self string, t Todo, v *S
 	return isMain && isFormerMain(cfg, sup)
 }
 
+type taskReviewOption struct {
+	DecisionOption
+	FollowUpMessage *compositeBotMessage `json:"follow_up_message,omitempty"`
+}
+
 func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
-		TodoID     string        `json:"todo_id"`
-		Verdict    string        `json:"verdict"`
-		ReworkKind string        `json:"rework_kind"`
-		Checks     []ReviewCheck `json:"checks"`
-		Note       string        `json:"note"`
+		TodoID                string        `json:"todo_id"`
+		OwnerCancelDecisionID string        `json:"owner_cancel_decision_id"`
+		Verdict               string        `json:"verdict"`
+		ReworkKind            string        `json:"rework_kind"`
+		Checks                []ReviewCheck `json:"checks"`
+		Note                  string        `json:"note"`
 		// The conclusion card's (conclusion.go): accepted's outcome (done, or cannot be done), its one sentence of why and
 		// its one link; needs_user's concise first-screen headline, optional collapsible evidence_detail, and recommended option.
 		Outcome        string `json:"outcome"`
@@ -92,10 +98,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		UserCheck bool `json:"user_check"`
 		// needs_user's decision (#3804, decision.go): why only the owner can decide, the options (the recommended first,
 		// each with what it leads to) and what waiting costs.
-		WhyOwner      string           `json:"why_owner"`
-		Options       []DecisionOption `json:"options"`
-		CostOfWaiting string           `json:"cost_of_waiting"`
-		QuestionQuote string           `json:"question_quote"`
+		WhyOwner      string             `json:"why_owner"`
+		Options       []taskReviewOption `json:"options"`
+		CostOfWaiting string             `json:"cost_of_waiting"`
+		QuestionQuote string             `json:"question_quote"`
 		// needs_user: the decision can wait for the next daily briefing instead of a push now (#4930, decision_wait.go).
 		CanWait bool `json:"can_wait"`
 		// accepted: what was done beyond the brief (#3822, task_brief_result.go).
@@ -159,20 +165,28 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var decision reviewDecision
 	decided := false
 	if a.Verdict == reviewNeedsUser || a.Verdict == reviewRework && (a.WhyOwner != "" || len(a.Options) > 0) {
+		options := make([]DecisionOption, len(a.Options))
+		followUps := make([]*compositeBotMessage, len(a.Options))
+		for i, opt := range a.Options {
+			options[i] = opt.DecisionOption
+			followUps[i] = opt.FollowUpMessage
+		}
 		d, err := readDecisionSpec(decisionSpec{
-			WhyOwner:       a.WhyOwner,
-			Headline:       a.Headline,
-			Reason:         a.Reason,
-			EvidenceDetail: a.EvidenceDetail,
-			Recommend:      a.Recommend,
-			CostOfWaiting:  a.CostOfWaiting,
-			Options:        a.Options,
+			WhyOwner:        a.WhyOwner,
+			Headline:        a.Headline,
+			Reason:          a.Reason,
+			EvidenceDetail:  a.EvidenceDetail,
+			Recommend:       a.Recommend,
+			CostOfWaiting:   a.CostOfWaiting,
+			Options:         options,
+			OptionFollowUps: followUps,
 		}, modelLed)
 		if err != nil {
 			return "", err
 		}
 		decision, decided = d, true
 	}
+	recommendedHasFollowUp := decided && len(decision.OptionFollowUps) > 0 && decision.OptionFollowUps[0] != nil
 	if a.CanWait && !decided {
 		return "", fmt.Errorf("can_wait applies to needs_user only")
 	}
@@ -198,6 +212,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("deadline: say whether the recommendation can be undone (reversible); deleting, sending to other people, spending money and production changes cannot")
 	case *a.Reversible && neverDefault(decision.WhyOwner):
 		return "", fmt.Errorf("deadline: a decision whose why_owner is %s is never taken by default: reversible must be false (the user is only reminded at the deadline)", decision.WhyOwner)
+	case *a.Reversible && recommendedHasFollowUp:
+		return "", fmt.Errorf("deadline: a decision option with follow_up_message is never taken by default: reversible must be false")
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
@@ -224,6 +240,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	background := s.backgroundSupervises(ctx, self, t)
 	if !s.canReviewLedger(ctx, self, t, t.Supervision) {
 		return "", fmt.Errorf("task %s was not handed out from this conversation", t.ID)
+	}
+	if a.OwnerCancelDecisionID != "" {
+		if a.Verdict != reviewCancelled || a.Note == "" {
+			return "", errors.New("owner_cancel_decision_id requires cancelled and a note explaining the owner's choice")
+		}
 	}
 	if a.Verdict == reviewFindings {
 		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, self, func(cur Todo) bool {
@@ -390,7 +411,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var priorReply *decisionAgentReply
 	reworkOverPre, _, _ := t.Supervision.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap)
 	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
-	if mayRaiseDecision && scheduledCheckOf(ctx) == "" {
+	_, findingDrop := findingDropID(decision.Reason)
+	if mayRaiseDecision && !findingDrop && scheduledCheckOf(ctx) == "" {
 		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(
 			strings.TrimSpace(a.QuestionQuote),
 			strings.TrimSpace(a.Reason),
@@ -404,7 +426,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	switch {
 	case !deadline.IsZero():
 		reversible = *a.Reversible
-	case !neverDefault(decision.WhyOwner):
+	case !neverDefault(decision.WhyOwner) && !recommendedHasFollowUp:
 		decisionDeadline = time.Now().Add(decisionDefaultAfter).UTC()
 		reversible = a.Reversible == nil || *a.Reversible
 	}
@@ -436,6 +458,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			reason = "取消：" + cmp.Or(clip(oneLine(note), 80), "不做了")
 		}
 		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: delivery.guard(db.TodoReviewGuard{Run: run})}
+	}
+	if a.OwnerCancelDecisionID != "" {
+		if err := s.recordFollowUpAbandonment(ctx, self, t, strings.TrimSpace(a.OwnerCancelDecisionID)); err != nil {
+			return "", err
+		}
 	}
 	var findingErr error
 	var parkTargetErr error
@@ -490,7 +517,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					ownerResultChanged = true
 					return false
 				}
-				if !(verdict == reviewCancelled && staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone)) {
+				if !(verdict == reviewCancelled && (currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone))) {
 					findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
 				}
 				if findingErr == nil && verdict != reviewParked {
@@ -498,7 +525,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					if verdict == reviewAccepted && a.Outcome != outcomeCannot {
 						acceptedChecks = checks
 					}
-					findingErr = s.receivedFindingsCloseError(cur, acceptedChecks)
+					if verdict == reviewCancelled {
+						findingErr = s.receivedFindingsCancelError(ctx, cur)
+					} else {
+						findingErr = s.receivedFindingsCloseError(cur, acceptedChecks)
+					}
 				}
 				return findingErr == nil
 			}
@@ -755,6 +786,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		backlogHint := s.supervisorBacklogHint(ctx, self, t.ID)
 		if verdict == reviewCancelled {
+			s.revokeCompositeOneShotsForTodo(t.ID)
 			return fmt.Sprintf("Task %s is cancelled and closed; its Agent conversations stay usable. They will be stopped and "+
 				"archived only when idle and the user has been inactive for 10 minutes (their terminals stay). "+
 				"Tell the user only if they need to know.", t.ID) + backlogHint, nil
@@ -1126,8 +1158,8 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 func (s *Service) reviewInvestigationCloseError(ctx context.Context, t Todo, allowStaleCancellation bool) error {
 	if allowStaleCancellation {
 		checked, gone := s.checkStaleInvestigationCancelWorkers(ctx, t)
-		if staleInvestigationCancelAllowed(t, checked, gone) {
-			return s.receivedFindingsCloseError(t, nil)
+		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, checked, gone) {
+			return s.receivedFindingsCancelError(ctx, t)
 		}
 	}
 	return s.investigationCloseError(ctx, t)

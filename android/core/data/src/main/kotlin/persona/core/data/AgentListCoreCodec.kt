@@ -85,6 +85,7 @@ internal object AgentListCoreCodec {
         putJsonArray("folded") { settings.folded.forEach { add(JsonPrimitive(it.coreGroupPreference())) } }
         putJsonArray("expanded_idle") { settings.expandedIdle.forEach { add(JsonPrimitive(it.coreGroupPreference())) } }
         putJsonArray("expanded_quiet") { settings.expandedQuiet.forEach { add(JsonPrimitive(it.coreGroupPreference())) } }
+        if (!settings.revealAgentIntroducedUnread && settings.hideAgentIntroducedUnread) put("hide_agent_introduced_unread", true)
         held?.let { put("held", it.corePreference()) }
         put("now", now)
     }

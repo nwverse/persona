@@ -53,6 +53,10 @@ func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 	if r.State != assistantwire.WeeklyReviewStateReady || (r.Meeting == nil && !newest) {
 		return r
 	}
+	if !newest && r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked {
+		r.Meeting = nil
+		return r
+	}
 	m := assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
 	if r.Meeting != nil {
 		m = *r.Meeting
@@ -158,6 +162,11 @@ func (s *service) slots(ctx context.Context, loc *time.Location, todos []modapi.
 // overlapsQuiet says whether a meeting starting at at overlaps the quiet hours [start, end) (minutes after local
 // midnight; start after end spans midnight).
 func overlapsQuiet(at time.Time, start, end int) bool {
+	start = ((start % 1440) + 1440) % 1440
+	end = ((end % 1440) + 1440) % 1440
+	if start == end {
+		return false
+	}
 	in := func(m int) bool {
 		m = ((m % 1440) + 1440) % 1440
 		if start < end {
@@ -219,7 +228,7 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	if err != nil {
 		return r, err
 	}
-	if !newest && r.Meeting == nil {
+	if !newest && (r.Meeting == nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked) {
 		return r, errMeetingNotReady // an older review offers no meeting
 	}
 	todos, err := s.port.Todos(ctx)
@@ -228,12 +237,20 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	}
 	var booked wireids.TodoID
 	if r.Meeting != nil && r.Meeting.State == assistantwire.WeeklyReviewMeetingStateBooked {
-		booked = r.Meeting.TodoID
+		if t, ok := todoOf(todos, r.Meeting.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
+			booked = r.Meeting.TodoID
+		}
+	}
+	if !newest && booked == "" {
+		return r, errMeetingNotReady
 	}
 	loc := s.port.Location(ctx)
 	l := s.lang(ctx)
 	switch p.Choice {
 	case assistantwire.WeeklyReviewMeetingChoiceSlot:
+		if !newest {
+			return r, errMeetingNotReady
+		}
 		at, err := time.Parse(time.RFC3339, p.At)
 		if err != nil {
 			return r, errPickInvalid
@@ -257,10 +274,17 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 		r.Meeting = &assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateBooked, At: stamp(at, loc),
 			TodoID: todo, Minutes: meetingMinutes}
 	case assistantwire.WeeklyReviewMeetingChoiceDocument, assistantwire.WeeklyReviewMeetingChoiceSkip:
+		if p.At != "" {
+			return r, errPickInvalid
+		}
 		if booked != "" {
 			if err := s.port.CancelMeeting(ctx, booked); err != nil {
 				return r, err
 			}
+		}
+		if !newest {
+			r.Meeting = nil
+			break
 		}
 		state := assistantwire.WeeklyReviewMeetingStateDocument
 		if p.Choice == assistantwire.WeeklyReviewMeetingChoiceSkip {

@@ -80,3 +80,21 @@ test("the route table's app links (spec/fixtures/deep-links): the route handed t
   assert.equal(parseDeepLink("persona://open/settings?tab=extensions&extension=gh&add=1")?.route, "/settings?tab=extensions&extension=gh");
   assert.equal(parseDeepLink("persona://open/s/m/%2F%2Fevil")?.route, "/s/m/%2F%2Fevil"); // escaped: still a path of the hub
 });
+
+test("hubRoute preserves query strings, parseDeepLink handles slash/query open forms, and inHub rejects credentials", () => {
+  const rootHub = parseHubAddress("https://hub.example/");
+  const subpathHub = parseHubAddress("https://hub.example/persona");
+  assert.equal(hubRoute(subpathHub, "/settings?tab=extensions&extension=github"), "https://hub.example/persona/settings?tab=extensions&extension=github");
+  assert.equal(hubRoute(rootHub, "/s/mac-1/0b5c7e2a?at=uuid%232"), "https://hub.example/s/mac-1/0b5c7e2a?at=uuid%232");
+  assert.throws(() => hubRoute(subpathHub, "//evil.test"));
+
+  assert.equal(parseDeepLink("persona://open/?route=%2Fpersona%2Fc-7f3a")?.route, "/persona/c-7f3a");
+  assert.equal(parseDeepLink("persona://open/?route=%2Fsettings%3Ftab%3Dmodels%26add%3D1")?.route, "/settings?tab=models");
+  assert.equal(parseDeepLink("persona://open?machine=mac-1&session=0b5c7e2a")?.route, "/s/mac-1/0b5c7e2a");
+  assert.equal(parseDeepLink("persona://open/?machine=studio%20mac&session=0b5c7e2a&at=msg-1&token=secret")?.route, "/s/studio%20mac/0b5c7e2a?at=msg-1");
+  assert.equal(parseDeepLink("persona://open?machine=..&session=0b5c7e2a"), undefined);
+
+  assert.equal(inHub(rootHub, "https://user:pw@hub.example/s/mac-1/0b5c7e2a"), false);
+  assert.equal(inHub(subpathHub, "https://user@hub.example/persona/settings"), false);
+  assert.equal(allowHubPermission(rootHub, "media", true, "https://user:pw@hub.example/settings"), false);
+});

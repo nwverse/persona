@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -76,24 +77,24 @@ func ReadModuleSwitch(ctx context.Context, st Store, logf func(format string, ar
 // enabled list back so deleting the last pool later does not turn the module off. A failed read of the pools or write
 // of the switch keeps the module on for this start only: a hub that may have saved pools never starts without them.
 func keepSavedPoolsOn(ctx context.Context, st Store, sw ModuleSwitch, logf func(format string, args ...any)) ModuleSwitch {
-	if slices.Contains(sw.Enabled, executionPoolsModule) || slices.Contains(sw.Disabled, executionPoolsModule) {
+	if slices.Contains(sw.Enabled, execpoolhost.ModuleID) || slices.Contains(sw.Disabled, execpoolhost.ModuleID) {
 		return sw
 	}
 	var pools []json.RawMessage
-	found, err := st.Setting(ctx, execPoolsKey, &pools)
+	found, err := st.Setting(ctx, execpoolhost.PoolsSettingKey, &pools)
 	if err == nil && (!found || len(pools) == 0) {
 		return sw
 	}
-	sw.Enabled = append(slices.Clone(sw.Enabled), executionPoolsModule)
+	sw.Enabled = append(slices.Clone(sw.Enabled), execpoolhost.ModuleID)
 	sw = canonicalModuleSwitch(sw)
 	if err != nil {
 		if logf != nil {
-			logf("modules: reading %s: %v; keeping %s on for this start", execPoolsKey, err, executionPoolsModule)
+			logf("modules: reading %s: %v; keeping %s on for this start", execpoolhost.PoolsSettingKey, err, execpoolhost.ModuleID)
 		}
 		return sw
 	}
 	if err := st.PutSetting(ctx, modulesKey, sw); err != nil && logf != nil {
-		logf("modules: keeping %s on for the saved pools: %v", executionPoolsModule, err)
+		logf("modules: keeping %s on for the saved pools: %v", execpoolhost.ModuleID, err)
 	}
 	return sw
 }
@@ -443,15 +444,21 @@ func (s *Service) moduleSettingSet(key, cardKey, applied string) func(ctx contex
 		if s.store() == nil {
 			return nil, errors.New("no database on this hub")
 		}
-		change := &ownChange{cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": m.Describe(before), "after": m.Describe(after)})
-		}, apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { return moduleStore(v, key, next) }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return applied, nil
-		}}
+		change := &ownChange{
+			preview: &settingChangePreview{
+				before: redactJSONForPreview(before),
+				after:  redactJSONForPreview(after),
+			},
+			proposalDigest: settingProposalDigest(key, "set", string(beforeRaw), string(afterRaw)),
+			cardText: func(l i18n.Lang) string {
+				return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": m.Describe(before), "after": m.Describe(after)})
+			}, apply: func(ctx context.Context) (string, error) {
+				if _, err := s.updateSettings(ctx, func(v *Settings) error { return moduleStore(v, key, next) }); err != nil {
+					return "", err
+				}
+				s.settingsChanged(ctx)
+				return applied, nil
+			}}
 		if reversibleSettingAutoApproved(key) {
 			change.reversible = &reversibleSetting{
 				before: beforeRaw,

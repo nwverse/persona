@@ -34,6 +34,23 @@ type ResolvedBinding struct {
 	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
 }
 
+// ResolvedPermission describes what permission mode a launcher-backed purpose actually resolves to and why,
+// making Global default fallback, parent inheritance breaks, and Safety boundaries visible in Settings › Safety & approvals.
+type ResolvedPermission struct {
+	Mode                   string `json:"mode,omitempty"`
+	SourceKind             string `json:"source_kind"` // "explicit" | "parent" | "safety_boundary" | "global_default" | "implicit_fallback" | "launcher_default"
+	SourceLabel            string `json:"source_label"`
+	SourcePurposeID        string `json:"source_purpose_id,omitempty"`
+	ParentBroken           bool   `json:"parent_broken,omitempty"`
+	BrokenParentID         string `json:"broken_parent_id,omitempty"`
+	BrokenParentName       string `json:"broken_parent_name,omitempty"`
+	ImplicitBypass         bool   `json:"implicit_bypass,omitempty"`
+	FallbackMode           string `json:"fallback_mode,omitempty"`
+	FallbackSourceKind     string `json:"fallback_source_kind,omitempty"`
+	FallbackSourceLabel    string `json:"fallback_source_label,omitempty"`
+	FallbackImplicitBypass bool   `json:"fallback_implicit_bypass,omitempty"`
+}
+
 const (
 	localDefaultTTL          = 30 * time.Second
 	localDefaultProbeTimeout = 1500 * time.Millisecond
@@ -558,14 +575,16 @@ func (s *Service) resolveBindingFacts(
 		effort = ""
 	} else if effort == "" && !noEffort {
 		switch {
-		case effProvider != nil && effProvider.Effort != "":
+		case effProvider != nil && effortAllowedForModel(effProvider.Effort, modelEfforts):
 			effort = effProvider.Effort
-		case local != nil && local.Effort != "":
+		case localEffortAppliesToModel(agent, model, local, modelEfforts):
 			effort = local.Effort
 		case rowDefaultEffort != "":
 			effort = rowDefaultEffort
 		case catalogDefaultEffort != "":
 			effort = catalogDefaultEffort
+		case agent == "agy":
+			effort = agyModelEffortSuffix(model)
 		}
 	}
 	if modelEfforts == nil && effProvider != nil && effProvider.Kind == "launcher" && agent == "codex" && model == "" {
@@ -673,6 +692,174 @@ func (s *Service) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p Mode
 		p.Override, p.Effective, p.InheritedFrom,
 		slices.Contains(p.Fields, "effort"), providers, s.storedLaunchers(ctx),
 	)
+}
+
+func (s *Service) resolvePurposePermission(ctx context.Context, l i18n.Lang, p ModelPurpose, base ModelBinding, providers []ModelProvider, stored []storedLauncher) *ResolvedPermission {
+	if p.Kind != "launcher" || p.ID == purposeMeetingRoom || !slices.Contains(p.Fields, "permission_mode") {
+		return nil
+	}
+	name, isLauncher := strings.CutPrefix(p.Effective.Provider, "launcher.")
+	var agent string
+	var listed proto.PermissionModeSet
+	if isLauncher && name != "" {
+		for i := range providers {
+			if providers[i].ID == p.Effective.Provider {
+				agent = providers[i].Agent
+				listed = providers[i].PermissionModes
+				break
+			}
+		}
+		for _, st := range stored {
+			if st.Name == name {
+				agent = cmp.Or(agent, st.AgentType())
+				break
+			}
+		}
+		if p.MachineID != "" {
+			for _, c := range s.hello(ctx).Models.Launchers[p.MachineID] {
+				if c.Name == name {
+					if c.AgentType != "" {
+						agent = c.AgentType
+					}
+					if c.PermissionModes != 0 {
+						listed = c.PermissionModes
+					}
+					break
+				}
+			}
+		}
+		if agent == "" {
+			agent = inferAgentFromLauncherName(name)
+		}
+		if agent == "" && (name == "traex" || name == "pi" || name == "cursor") {
+			agent = name
+		}
+	}
+	purposeDisplay := cmp.Or(p.Name, purposeName(l, p.ID), p.ID)
+	parentBroken := p.ID != purposeAgent && p.Parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
+	var brokenParentID, brokenParentName string
+	if parentBroken {
+		brokenParentID = p.Parent
+		brokenParentName = cmp.Or(purposeName(l, p.Parent), p.Parent)
+	}
+	resolveUnpinned := func() ResolvedPermission {
+		if p.ID == purposeAgent {
+			return ResolvedPermission{
+				Mode:        proto.ModeDefault,
+				SourceKind:  "safety_boundary",
+				SourceLabel: mc(l, "perm_source_safety_boundary"),
+			}
+		}
+		// Human New Agent starts (agents_start.go) do not read Settings.DefaultPermissionMode; when agent.new has no
+		// explicit mode override, the chosen launcher/CLI default governs.
+		if p.ID == "agent.new" {
+			return ResolvedPermission{
+				SourceKind:  "launcher_default",
+				SourceLabel: mc(l, "perm_source_launcher_default"),
+			}
+		}
+		if p.Parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
+			if permissionModeSupportedForPurpose(p.ID, agent, listed, base.PermissionMode) {
+				parentName := cmp.Or(purposeName(l, p.Parent), p.Parent)
+				return ResolvedPermission{
+					Mode:            base.PermissionMode,
+					SourceKind:      "parent",
+					SourceLabel:     mc(l, "perm_source_parent", i18n.Args{"parent": parentName}),
+					SourcePurposeID: p.Parent,
+				}
+			}
+		}
+		if len(permissionModesForAgent(agent, listed)) == 0 {
+			return ResolvedPermission{
+				SourceKind:       "launcher_default",
+				SourceLabel:      mc(l, "perm_source_launcher_default"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+			}
+		}
+		if globalMode := s.settings(ctx).DefaultPermissionMode; globalMode != "" {
+			if permissionModeSupportedForPurpose(p.ID, agent, listed, globalMode) {
+				return ResolvedPermission{
+					Mode:             globalMode,
+					SourceKind:       "global_default",
+					SourceLabel:      mc(l, "perm_source_global_default"),
+					ParentBroken:     parentBroken,
+					BrokenParentID:   brokenParentID,
+					BrokenParentName: brokenParentName,
+				}
+			}
+			return ResolvedPermission{
+				SourceKind:       "launcher_default",
+				SourceLabel:      mc(l, "perm_source_launcher_default"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+			}
+		}
+		if permissionModeSupportedForPurpose(p.ID, agent, listed, proto.ModeBypass) {
+			return ResolvedPermission{
+				Mode:             proto.ModeBypass,
+				SourceKind:       "implicit_fallback",
+				SourceLabel:      mc(l, "perm_source_implicit_bypass"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+				ImplicitBypass:   true,
+			}
+		}
+		return ResolvedPermission{
+			SourceKind:       "launcher_default",
+			SourceLabel:      mc(l, "perm_source_launcher_default"),
+			ParentBroken:     parentBroken,
+			BrokenParentID:   brokenParentID,
+			BrokenParentName: brokenParentName,
+		}
+	}
+
+	unpinned := resolveUnpinned()
+	if p.Override.PermissionMode != "" {
+		if p.ID == purposeAgent {
+			if permissionModeSupportedForPurpose(purposeAgent, agent, listed, p.Override.PermissionMode) {
+				return &ResolvedPermission{
+					Mode:                   p.Override.PermissionMode,
+					SourceKind:             "explicit",
+					SourceLabel:            mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
+					FallbackMode:           unpinned.Mode,
+					FallbackSourceKind:     unpinned.SourceKind,
+					FallbackSourceLabel:    unpinned.SourceLabel,
+					FallbackImplicitBypass: unpinned.ImplicitBypass,
+				}
+			}
+			return &unpinned
+		}
+		if !permissionModeSupportedForPurpose(p.ID, agent, listed, p.Override.PermissionMode) {
+			return &ResolvedPermission{
+				SourceKind:             "launcher_default",
+				SourceLabel:            mc(l, "perm_source_launcher_default"),
+				ParentBroken:           parentBroken,
+				BrokenParentID:         brokenParentID,
+				BrokenParentName:       brokenParentName,
+				FallbackMode:           unpinned.Mode,
+				FallbackSourceKind:     unpinned.SourceKind,
+				FallbackSourceLabel:    unpinned.SourceLabel,
+				FallbackImplicitBypass: unpinned.ImplicitBypass,
+			}
+		}
+		return &ResolvedPermission{
+			Mode:                   p.Override.PermissionMode,
+			SourceKind:             "explicit",
+			SourceLabel:            mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
+			ParentBroken:           parentBroken,
+			BrokenParentID:         brokenParentID,
+			BrokenParentName:       brokenParentName,
+			FallbackMode:           unpinned.Mode,
+			FallbackSourceKind:     unpinned.SourceKind,
+			FallbackSourceLabel:    unpinned.SourceLabel,
+			FallbackImplicitBypass: unpinned.ImplicitBypass,
+		}
+	}
+	return &unpinned
 }
 
 func (s *Service) resolveProfilePurposeBinding(
@@ -833,20 +1020,45 @@ func (s *Service) resolveConcreteModelAndEffort(ctx context.Context, effective M
 			}
 		}
 	}
-	if supportsEffort && effort == "" {
-		switch {
-		case providerEffort != "":
-			effort = providerEffort
-		case local != nil && local.Effort != "":
-			effort = local.Effort
-		case model != "" && len(rows) > 0:
+	if supportsEffort && effort == "" && !proto.IsOrchestratorModelID(model) {
+		var rowEfforts []string
+		var rowDefaultEffort string
+		if model != "" && len(rows) > 0 {
 			for _, row := range rows {
 				if row.ID == model || row.Resolved == model {
-					effort = row.DefaultEffort
+					rowEfforts = row.Efforts
+					rowDefaultEffort = row.DefaultEffort
 					break
 				}
 			}
 		}
+		switch {
+		case effortAllowedForModel(providerEffort, rowEfforts):
+			effort = providerEffort
+		case localEffortAppliesToModel(agent, model, local, rowEfforts):
+			effort = local.Effort
+		case rowDefaultEffort != "":
+			effort = rowDefaultEffort
+		case agent == "agy":
+			effort = agyModelEffortSuffix(model)
+		}
 	}
 	return model, effort
+}
+
+func effortAllowedForModel(effort string, allowed []string) bool {
+	return effort != "" && (len(allowed) == 0 || slices.Contains(allowed, effort))
+}
+
+func localEffortAppliesToModel(agent, model string, local *proto.LocalCLIDefault, allowed []string) bool {
+	if local == nil || local.Effort == "" {
+		return false
+	}
+	// Antigravity (agy) has no independent effort setting in settings.json; local.Effort
+	// comes purely from local.Model's variant suffix. When a binding resolves to another
+	// model, inheriting local.Model's effort misreports the selected model's real level.
+	if agent == "agy" && model != "" && local.Model != model {
+		return false
+	}
+	return effortAllowedForModel(local.Effort, allowed)
 }

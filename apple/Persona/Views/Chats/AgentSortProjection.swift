@@ -447,6 +447,14 @@ nonisolated final class AgentSortShadow: @unchecked Sendable {
             report(.init(rule: "space-order-scope", input: input, presentation: presentation))
             return
         }
+        // Mixed multi-hub hide_agent_introduced_unread settings cannot be expressed as a single global flag in core.
+        if !settings.revealAgentIntroducedUnread && !settings.hideAgentIntroducedUnreadGroups.isEmpty {
+            let groups = Set(input.sessions.map(\.group))
+            if groups.contains(where: { !settings.hideAgentIntroducedUnreadGroups.contains($0) }) {
+                report(.init(rule: "agent-introduced-scope", input: input, presentation: presentation))
+                return
+            }
+        }
         lock.lock()
         compared += 1
         lock.unlock()
@@ -589,6 +597,7 @@ nonisolated private enum AgentSortCoreInput {
                 "kept": settings.kept.map(\.path).sorted(), "folded": presentation.folded.sorted(),
                 "expanded_idle": presentation.expandedIdle.sorted(), "expanded_quiet": presentation.expandedQuiet.sorted(),
                 "compact": presentation.compact, "presentation_rows": presentation.compact,
+                "hide_agent_introduced_unread": !settings.revealAgentIntroducedUnread && !settings.hideAgentIntroducedUnreadGroups.isEmpty,
                 "inventory": true,
                 "held": held.unread?.path as Any, "now": referenceTime.map(AgentSortProjectionAdapter.coreTimestamp) as Any,
             ],

@@ -484,7 +484,11 @@ func (s *Service) todoDecisionVerdict(n todoNotice) todoVerdict {
 		}
 		ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
 		defer cancel()
-		return s.todoVerdicts(ctx, []string{p.ID}, nil, nil)[p.ID]
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return todoUntold
+		}
+		id := p.ID.String()
+		return s.todoVerdicts(ctx, []string{id}, nil, nil)[id]
 	case assistantwire.LeaderReportEvent:
 		return s.leaderReportVerdict(p)
 	default:
@@ -513,6 +517,9 @@ func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVer
 	defer cancel()
 	verdict := todoShown
 	if r.Todo != "" {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return todoUntold
+		}
 		verdict = max(verdict, s.todoVerdicts(ctx, []string{r.Todo}, nil, nil)[r.Todo])
 		if verdict == todoHidden {
 			return todoHidden
@@ -555,7 +562,8 @@ func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVer
 
 // todoTakeRefused says whether an extension's token may not take run c of computer mid onto a to-do (PUT
 // …/agents/{mid}/{sid}, and each run a PUT …/spaces brings): one in a space hidden from extensions, as /sessions answers
-// 404 for a chat of the space, and one linked to a to-do it is not shown, since the link would move the run off it.
+// 404 for a chat of the space, and one ever linked (active, released, or dismissed) to a to-do it is not shown, so
+// taking a run off a hidden to-do cannot expose that run to an extension (#12216).
 func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Session) bool {
 	if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
 		return true
@@ -564,12 +572,15 @@ func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Sessi
 	s.todos.mu.RLock()
 	for id, t := range s.todos.todos {
 		if slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.MachineID == mid && a.SessionID == c.SessionID && a.ReleasedAt == nil
+			return a.MachineID == mid && a.SessionID == c.SessionID
 		}) {
 			holders = append(holders, id)
 		}
 	}
 	s.todos.mu.RUnlock()
+	if len(holders) == 0 {
+		return false
+	}
 	hidden := s.todosHidden(ctx, holders, nil)
 	return slices.ContainsFunc(holders, func(id string) bool { return hidden[id] })
 }

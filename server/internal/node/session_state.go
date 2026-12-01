@@ -41,16 +41,19 @@ type sessionState struct {
 	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
 	// last retirement named, and the lowest epoch a restore or send may still name once an activation sealed it.
 	// A manager from before sends no segment_epoch and is never refused by them; neither ever goes down.
-	RetiredAtEpoch          int64           `json:"retired_at_epoch,omitempty"`
-	MinSegmentEpoch         int64           `json:"min_segment_epoch,omitempty"`
-	SegmentOperation        string          `json:"segment_operation,omitempty"`
-	SegmentInputs           []string        `json:"segment_inputs,omitempty"`
-	TaskInstructions        string          `json:"task_instructions,omitempty"`
-	TaskInstructionFile     string          `json:"task_instruction_file,omitempty"`
-	TaskInstructionChannel  string          `json:"task_instruction_channel,omitempty"`
-	CreationID              string          `json:"creation_id,omitempty"`
-	Incarnation             string          `json:"incarnation,omitempty"`
-	Pane                    string          `json:"pane,omitempty"`
+	RetiredAtEpoch         int64    `json:"retired_at_epoch,omitempty"`
+	MinSegmentEpoch        int64    `json:"min_segment_epoch,omitempty"`
+	SegmentOperation       string   `json:"segment_operation,omitempty"`
+	SegmentInputs          []string `json:"segment_inputs,omitempty"`
+	TaskInstructions       string   `json:"task_instructions,omitempty"`
+	TaskInstructionFile    string   `json:"task_instruction_file,omitempty"`
+	TaskInstructionChannel string   `json:"task_instruction_channel,omitempty"`
+	CreationID             string   `json:"creation_id,omitempty"`
+	Incarnation            string   `json:"incarnation,omitempty"`
+	Pane                   string   `json:"pane,omitempty"`
+	// PersonaTab reports that Pane was opened by Persona itself (not adopted via Run Agent Here), so a herdr restart
+	// that drops pane metadata tokens can safely restore persona_tab while the Agent is live there.
+	PersonaTab              bool            `json:"persona_tab,omitempty"`
 	Launcher                string          `json:"launcher"`
 	Model                   string          `json:"model,omitempty"`
 	ModelFingerprint        string          `json:"model_fingerprint,omitempty"`
@@ -83,6 +86,11 @@ type sessionState struct {
 	// SideOf: this session is a side chat opened from that session (fork_side.go, #19005); the list names it as the
 	// row's parent_agent_id while both are listed, so it folds under it.
 	SideOf string `json:"side_of,omitempty"`
+	// Explicit subagent provenance supplied on session.start (e.g. POST /api/v1/sessions with is_subagent=true).
+	IsSubagent      bool   `json:"is_subagent,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	ParentMachineID string `json:"parent_machine_id,omitempty"`
+	SubagentOrigin  string `json:"subagent_origin,omitempty"`
 	// AwaitingFirstMessage: an empty start reserved this conversation without sending
 	// a model input. Runtime instructions and the idle state wait for actual delivery.
 	AwaitingFirstMessage bool `json:"awaiting_first_message,omitempty"`
@@ -121,6 +129,9 @@ type sessionState struct {
 	// session error, so node restarts do not re-trigger fruitless compactions until the session advances or drops below
 	// its token threshold.
 	AgyIdleUncompactable *agyIdleUncompactableState `json:"agy_idle_uncompactable,omitempty"`
+	// AgyIdleCompacted records the last row timestamp at which idle auto-compaction already succeeded, so node
+	// restarts do not immediately re-compact stale sessions whose reported context_tokens stay above threshold.
+	AgyIdleCompacted *agyIdleCompactedState `json:"agy_idle_compacted,omitempty"`
 	// Guest: a guest conversation's tools (assistant_guest.go): every process it runs in has no built-in tools and
 	// only these of Persona's. Nil is an ordinary conversation.
 	Guest []string `json:"guest,omitempty"`
@@ -627,9 +638,16 @@ func (s *stateFile) put(id string, v sessionState) bool {
 			v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 		}
 		// Owned by state.update: older process snapshots cannot replace the
-		// idle clock, the latest compaction result, or the unreadable-session latch.
+		// idle clock, the latest compaction result, or the compaction latches.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
+		v.AgyIdleCompacted = old.AgyIdleCompacted
+		if old.IsSubagent && !v.IsSubagent {
+			v.IsSubagent = true
+			v.ParentSessionID = cmp.Or(v.ParentSessionID, old.ParentSessionID)
+			v.ParentMachineID = cmp.Or(v.ParentMachineID, old.ParentMachineID)
+			v.SubagentOrigin = cmp.Or(v.SubagentOrigin, old.SubagentOrigin)
+		}
 		if v.OrcaTerminal == nil && v.Pane == old.Pane {
 			v.OrcaTerminal = old.OrcaTerminal
 		}

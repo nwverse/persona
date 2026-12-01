@@ -47,7 +47,7 @@ var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "no
 	"conversation_tags_set",
 	"conversation_new", "conversation_send", "task_plan", "task_plan_withdraw", "task_review", "task_scope", "task_decided", "task_start_screen", "task_start_keys", "task_retry",
 	"todo_workspace", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_set", "todo_repository_links_add", "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "concern_report",
-	"direction_name", "leader_progress", "decision_record", "decisions_query"}
+	"direction_name", "leader_progress", "decision_record", "decisions_query", "rulebook_read"}
 
 // Tools are the assistant's tools (assistant.tools).
 func (s *Service) Tools(ctx context.Context) []proto.Tool {
@@ -175,6 +175,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	switch name {
 	case "decision_record", "decisions_query":
 		return s.toolEntries(ctx, machine, self, name, args)
+	case "rulebook_read":
+		return s.toolRulebookRead(ctx, machine, self, args, time.Now()) // rulebook_tool.go
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -706,20 +708,25 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			inputID = "wait_" + randomHex(16)
 			params["client_msg_id"] = inputID
 		}
-		finish := func(sendCtx context.Context, receipt string) (string, error) {
-			s.clearSpawnedDone(am.ID, c.SessionID)
-			receipt, err := persistInbox(sendCtx, receipt)
-			if err != nil {
-				return receipt, err
-			}
-			return s.waitAgentReply(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID)), nil
-		}
 		var handed handedAttachments
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Text, atts); len(atts)+len(mentioned) > 0 {
 			handed = s.handAttachments(ctx, machine, am.ID, atts, mentioned)
 			params["text"] = withAttachments(text, handed)
 		}
 		sending, _ := params["text"].(string)
+		sentAt := time.Now()
+		finish := func(sendCtx context.Context, receipt string) (string, error) {
+			s.clearSpawnedDone(am.ID, c.SessionID)
+			receipt, err := persistInbox(sendCtx, receipt)
+			if err != nil {
+				return receipt, err
+			}
+			out, observed := s.waitAgentReplyWithOutcome(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID))
+			if handoff == nil && self != "" && shouldTrackAgentSendWake(a.Text, len(atts), observed) {
+				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt)
+			}
+			return out, nil
+		}
 		// A resume goes through the user's Resume's node call, the text as its first message (agent_resume.go).
 		if resume != "" {
 			result, err := s.resumeAndSend(ctx, self, am, c, params, resume, a.Text, handed.said(), task)
@@ -2196,6 +2203,12 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 		}
 		if c.Archived {
 			b.WriteString(" · archived")
+			if by := formatArchiveSourceText(c.ArchiveSource()); by != "" {
+				fmt.Fprintf(&b, " (%s)", by)
+			}
+			if c.ArchiveChangedAt != nil && !c.ArchiveChangedAt.IsZero() {
+				fmt.Fprintf(&b, " · archived_at=%s", c.ArchiveChangedAt.UTC().Format(time.RFC3339))
+			}
 		}
 		if c.Launcher != "" && c.SourceKind == "" && !c.Assistant { // what agent_switch moves it from (agent_switch.go)
 			fmt.Fprintf(&b, " · launcher=%s", c.Launcher)
@@ -2295,7 +2308,52 @@ func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns i
 		state = agentsListLabel(c)
 	}
 	head := fmt.Sprintf("%s on %s (%s, %s)", agentLabel(c), m.Name, state, c.Cwd)
+	if c.Archived {
+		head += " · archived"
+		if by := formatArchiveSourceText(c.ArchiveSource()); by != "" {
+			head += " (" + by + ")"
+		}
+		if c.ArchiveChangedAt != nil && !c.ArchiveChangedAt.IsZero() {
+			head += " · archived_at=" + c.ArchiveChangedAt.UTC().Format(time.RFC3339)
+		}
+	}
 	return transcriptText(head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items), nil
+}
+
+// formatArchiveSourceText renders a concise, machine- and model-readable provenance summary for archived sessions.
+func formatArchiveSourceText(src *proto.ArchiveSource) string {
+	if src.Empty() {
+		return ""
+	}
+	var parts []string
+	if src.Kind != "" {
+		parts = append(parts, "by="+string(src.Kind))
+	}
+	if src.Action != "" && string(src.Action) != string(src.Kind) {
+		parts = append(parts, "action="+string(src.Action))
+	}
+	if src.Client != "" {
+		parts = append(parts, "client="+src.Client)
+	}
+	if src.Device != "" {
+		parts = append(parts, "device="+oneLine(src.Device))
+	}
+	if src.Tool != "" {
+		parts = append(parts, "tool="+src.Tool)
+	}
+	if src.Extension != "" {
+		parts = append(parts, "extension="+src.Extension)
+	}
+	if src.SessionID != "" {
+		parts = append(parts, "from="+string(src.SessionID))
+	}
+	if src.TodoID != "" {
+		parts = append(parts, "todo="+string(src.TodoID))
+	}
+	if src.Reason != "" {
+		parts = append(parts, "reason="+clip(oneLine(src.Reason), 120))
+	}
+	return strings.Join(parts, " ")
 }
 
 // questionSummary is every question of an interaction with its options, so agents_list carries what answering one

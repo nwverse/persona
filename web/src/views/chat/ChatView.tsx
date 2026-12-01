@@ -87,7 +87,8 @@ import { isWorker, recordTeam, shownWorker, teamPanelOf, teamWorkers, useTeamRev
 import { hubSides, isSide, sidesAmong, SESSIONS_SIDE_FOLD_FEATURE } from "../../lib/side-fold";
 import { doneSideAsk, shownSide, sidesPanelOf, toggleSides, useSideAsk } from "../../lib/side-panel";
 import { canAskOnTheSide } from "../../lib/side-chat";
-import { RunningStatusBar } from "./RunningStatusBar";
+import { RunningStatusBar, statusWords } from "./RunningStatusBar";
+import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
@@ -255,8 +256,8 @@ const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()
 
 // An earlier A page in A → B → A does not change the live stretch. Read the rendered stretch
 // rather than the raw session or the parent's last report, which can trail the child DOM.
-function visibleHistoryFront(scroller: HTMLElement, live: number) {
-  const oldest = scroller.querySelector<HTMLElement>("[data-stretch-index]");
+function visibleHistoryFront(scroller: HTMLElement, live: number, hasStretches: boolean) {
+  const oldest = hasStretches ? scroller.querySelector<HTMLElement>("[data-stretch-index]") : null;
   return {
     live,
     stretch: oldest ? Number(oldest.dataset.stretchIndex) : Infinity,
@@ -439,6 +440,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const decisionDeferred = useFeed((s) => decisionTodo ? Boolean(s.later[decisionLaterKey(decisionTodo)]) : false);
   // The main conversation is always Persona (#1313): not its first message, the node's title for it.
   const assistantInfo = useStore((s) => s.assistant);
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const mainConversation = assistantInfo?.main;
   const isMain = Boolean(assistant && (mainCache || sid === mainConversation));
   // Full Agent pages and non-main Persona conversations may offer a way back; side panels, Team panels and the main chat do not.
@@ -1086,49 +1088,43 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const lastTop = useRef(0);
   const dragging = useRef(false);
   const firstLiveSeq = earlier.liveItems[0]?.seq ?? Infinity;
-  const liveFront = useRef(firstLiveSeq);
-  liveFront.current = firstLiveSeq;
+  const hasStretches = Boolean(earlier.host);
   const historyScope = `${sessionKey}/${windowKey ?? 0}`;
   const historyNow = tr.history ?? "";
   const scopeNow = useRef({ scope: historyScope, history: historyNow });
   scopeNow.current = { scope: historyScope, history: historyNow };
-  const settledHistory = useRef<{ session: string; history: string; replaceEpoch: number }>({
-    session: sessionKey,
-    history: historyNow,
-    replaceEpoch: tr.replaceEpoch ?? 0,
-  });
+  const settledHistory = useRef<{
+    el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number;
+    front: ReturnType<typeof visibleHistoryFront>; height: number;
+  } | null>(null);
   const suppressAutoEarlier = useRef(false);
-  type HistoryScrollAnchor = {
-    el: HTMLDivElement; scope: string; history: string; front: ReturnType<typeof visibleHistoryFront>;
-    h: number; top: number; readers: number; pages: Set<symbol>;
+  type EarlierRead = {
+    el: HTMLDivElement; scope: string; history: string; readers: number; pages: Set<symbol>;
   };
-  const matchAnchor = (el: HTMLDivElement, { scope, history }: { scope: string; history: string }) => {
-    const a = before.current;
+  const earlierRead = useRef<EarlierRead | null>(null);
+  const matchEarlierRead = (el: HTMLDivElement, { scope, history }: { scope: string; history: string }) => {
+    const a = earlierRead.current;
     if (!a || a.el !== el || a.scope !== scope || (a.history && history && a.history !== history)) return null;
     if (!a.history && history) a.history = history;
     return a;
   };
   const fitsViewport = (el: HTMLDivElement) => el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 1;
-  const before = useRef<HistoryScrollAnchor | null>(null);
   const projectedPages = useRef<(symbol | undefined)[]>([]);
   const loadWithScrollAnchor = useCallback(async (load: () => Promise<symbol | undefined>) => {
     const el = scroller.current;
     if (!el) { await load(); return; }
-    // Scroll, search and the rail may all wait for the same page. A join can establish the anchor
-    // if the read had none, and a caller returning early must not clear it for the others.
+    // Scroll, search and the rail may all wait for the same page. Track it through projection even
+    // when one caller finishes early.
     const cur = scopeNow.current;
-    const saved = matchAnchor(el, cur) ?? (before.current = {
-      el, ...cur, front: visibleHistoryFront(el, liveFront.current),
-      h: el.scrollHeight, top: el.scrollTop, readers: 0, pages: new Set(),
-    });
+    const saved = matchEarlierRead(el, cur) ?? (earlierRead.current = { el, ...cur, readers: 0, pages: new Set() });
     saved.readers++;
     try {
       const page = await load();
       if (page && !projectedPages.current.includes(page)) saved.pages.add(page);
     } finally {
       saved.readers--;
-      // A successful read can finish before its rows are visible. Only a no-op can release the anchor here.
-      if (!saved.readers && !saved.pages.size && before.current === saved) before.current = null;
+      // A successful read can finish before its rows are visible.
+      if (!saved.readers && !saved.pages.size && earlierRead.current === saved) earlierRead.current = null;
     }
   }, []);
   const first = useRef(true);
@@ -1146,8 +1142,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [assistant, mid, sid]);
 
   useEffect(() => {
-    lastTop.current = 0;
-    before.current = null;
+    lastTop.current = scroller.current?.scrollTop ?? 0;
+    earlierRead.current = null;
     readingAnchor.current = null;
     suppressAutoEarlier.current = false;
     if (kept.current.back) {
@@ -1181,19 +1177,28 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const { projectedLivePage, projectedOtherPage } = earlier;
     projectedPages.current = [projectedLivePage, projectedOtherPage];
     const prevHistory = settledHistory.current;
-    const nextHistory = historyNow;
     const nextReplaceEpoch = tr.replaceEpoch ?? 0;
-    const historyRewritten = prevHistory.session === sessionKey && (
-      (prevHistory.history !== "" && nextHistory !== "" && prevHistory.history !== nextHistory) ||
+    const historyRewritten = prevHistory?.session === sessionKey && (
+      (prevHistory.history !== "" && historyNow !== "" && prevHistory.history !== historyNow) ||
       nextReplaceEpoch !== prevHistory.replaceEpoch
     );
-    settledHistory.current = { session: sessionKey, history: nextHistory, replaceEpoch: nextReplaceEpoch };
-    let saved = matchAnchor(el, scopeNow.current);
-    if (!saved) before.current = null;
+    // Paging and the first HTTP or socket page can all insert history above the reader.
+    const front = visibleHistoryFront(el, firstLiveSeq, hasStretches);
+    const height = el.scrollHeight;
+    const prepended = prevHistory?.el === el && prevHistory.scope === historyScope && (
+      front.live < prevHistory.front.live || front.stretch < prevHistory.front.stretch ||
+      (front.stretch === prevHistory.front.stretch && front.stretchSeq < prevHistory.front.stretchSeq)
+    );
+    settledHistory.current = { el, session: sessionKey, scope: historyScope, history: historyNow, replaceEpoch: nextReplaceEpoch, front, height };
+    const saved = matchEarlierRead(el, scopeNow.current);
     const liveCommitted = Boolean(saved && projectedLivePage !== undefined && saved.pages.delete(projectedLivePage));
     const otherCommitted = Boolean(saved && projectedOtherPage !== undefined && saved.pages.delete(projectedOtherPage));
+    if (!saved || historyRewritten || ((liveCommitted || otherCommitted) && !saved.readers && !saved.pages.size)) earlierRead.current = null;
+    if (historyRewritten) suppressAutoEarlier.current = true;
+
     const pinEnd = () => {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = height;
+      lastTop.current = el.scrollTop;
       if (tr.items.length) first.current = false;
     };
     const findLine = (line: string) =>
@@ -1201,59 +1206,35 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const alignRow = (row: Element, offset: number) => {
       el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
     };
-    const front = saved && visibleHistoryFront(el, firstLiveSeq);
-    const prepended = saved && front && (front.live < saved.front.live || front.stretch < saved.front.stretch ||
-      (front.stretch === saved.front.stretch && front.stretchSeq < saved.front.stretchSeq));
-    if (historyRewritten || prepended) {
-      if (historyRewritten || (!saved!.readers && !saved!.pages.size)) before.current = null;
-      if (historyRewritten) suppressAutoEarlier.current = true;
-      if (atEnd.current || first.current) {
-        pinEnd();
-      } else {
-        const savedAnchor = readingAnchor.current?.session === sessionKey ? readingAnchor.current : null;
-        const anchorRow = savedAnchor && findLine(savedAnchor.line);
-        if (savedAnchor && anchorRow) {
-          alignRow(anchorRow, savedAnchor.offset);
-          if (historyRewritten) land(anchorRow, savedAnchor.offset);
-        } else if (saved && !historyRewritten) {
-          el.scrollTop = saved.top + (el.scrollHeight - saved.h);
-        } else {
-          follow(true);
-          pinEnd();
-        }
-      }
-      lastTop.current = el.scrollTop;
-      if (!historyRewritten && saved && front && before.current === saved) {
-        saved.front = front;
-        saved.h = el.scrollHeight;
-        saved.top = el.scrollTop;
-      }
-      return;
-    }
-    if (saved && (liveCommitted || otherCommitted) && !saved.readers && !saved.pages.size) before.current = saved = null;
     const place = kept.current.place;
     const row = place && findLine(place.line!);
     if (place && row) {
-      before.current = null;
+      earlierRead.current = null;
       kept.current.place = undefined;
       alignRow(row, place.offset);
+      lastTop.current = el.scrollTop;
       first.current = false;
       follow(false);
       land(row, place.offset);
-      return;
-    }
-    if (atEnd.current || first.current) {
+    } else if (atEnd.current || first.current) {
       pinEnd();
-    } else if (!saved && (!readingAnchor.current || readingAnchor.current.session !== sessionKey)) {
+    } else if (historyRewritten || prepended) {
+      const savedAnchor = readingAnchor.current?.session === sessionKey ? readingAnchor.current : null;
+      const anchorRow = savedAnchor && findLine(savedAnchor.line);
+      if (savedAnchor && anchorRow) {
+        alignRow(anchorRow, savedAnchor.offset);
+        if (historyRewritten) land(anchorRow, savedAnchor.offset);
+      } else if (!historyRewritten && prepended) {
+        el.scrollTop += height - prevHistory.height;
+      } else {
+        follow(true);
+        pinEnd();
+      }
+      lastTop.current = el.scrollTop;
+    } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
-    // Live updates below the viewport can change the height while a history page is held.
-    // Record that change without spending the anchor needed for the eventual prepend.
-    if (saved) {
-      saved.h = el.scrollHeight;
-      saved.top = el.scrollTop;
-    }
-  }, [tr.items, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, pending, outbox, tr.streaming, interactions.length, historyScope, historyNow, firstLiveSeq, sessionKey, tr.replaceEpoch, follow, land, captureReadingAnchor]);
+  }, [scrollEl, tr.items, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, pending, outbox, tr.streaming, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, follow, land, captureReadingAnchor]);
 
   // A card that unfolds (#1124): following holds off for UNFOLD_PAUSE while the clicked row stays where it was on
   // screen (anchoredScroll), then picks up again if the end is still near; a long card opened at the end stays put to
@@ -1318,6 +1299,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (!sc) return;
     if (gliding.current) return;
+    const height = sc.scrollHeight;
+    const settled = settledHistory.current;
+    if (settled?.el === sc) settled.height = height;
     const viewTop = sc.getBoundingClientRect().top;
     const l = landing.current;
     if (l && (l.row instanceof Range ? l.row.startContainer : l.row).isConnected) {
@@ -1332,7 +1316,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (a && a.el.isConnected) {
       const r = a.el.getBoundingClientRect();
       const next = anchoredScroll(a, {
-        scrollTop: sc.scrollTop, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight,
+        scrollTop: sc.scrollTop, scrollHeight: height, clientHeight: sc.clientHeight,
         viewTop: sc.getBoundingClientRect().top, edgeAt: r.top, elTop: r.top,
       });
       if (Math.abs(next.scrollTop - sc.scrollTop) >= 0.5) sc.scrollTop = next.scrollTop;
@@ -1340,7 +1324,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       a.quiet = window.setTimeout(() => (anchor.current = null), 600);
       return;
     }
-    if (atEnd.current) sc.scrollTop = sc.scrollHeight;
+    if (atEnd.current) sc.scrollTop = height;
     else {
       const shift = shiftAbove(changes, viewTop);
       if (shift) sc.scrollTop += shift;
@@ -1414,6 +1398,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (dragging.current) cancelNavigation();
     };
     const up = () => (dragging.current = false);
+    // a press the browser takes over (touch, pen, a scroll bar) can end in pointercancel instead of pointerup
+    sc.addEventListener("pointercancel", up);
     sc.addEventListener("wheel", wheel, { passive: true });
     sc.addEventListener("touchstart", touchStart, { passive: true });
     sc.addEventListener("touchmove", touchMove, { passive: true });
@@ -1425,6 +1411,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       sc.removeEventListener("touchstart", touchStart);
       sc.removeEventListener("touchmove", touchMove);
       sc.removeEventListener("pointerdown", down);
+      sc.removeEventListener("pointercancel", up);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("keydown", key);
     };
@@ -1433,7 +1420,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const loadEarlierNearTop = () => {
     const el = scroller.current;
     if (!el || detached || el.scrollTop >= 300 || !earlier.hasMore || earlier.loadingEarlier || tr.loading || tr.replacing || first.current || suppressAutoEarlier.current || anchor.current) return;
-    const saved = matchAnchor(el, scopeNow.current);
+    const saved = matchEarlierRead(el, scopeNow.current);
     if (saved && (saved.readers > 0 || saved.pages.size > 0)) return;
     if (!atEnd.current && !jumping.current && fitsViewport(el)) follow(true);
     void loadWithScrollAnchor(earlier.loadEarlier);
@@ -1442,16 +1429,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
-    const saved = matchAnchor(el, scopeNow.current);
-    if (saved) saved.top = el.scrollTop;
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const height = el.scrollHeight;
+    const settled = settledHistory.current;
+    if (settled?.el === el) settled.height = height;
+    const gap = height - el.scrollTop - el.clientHeight;
     const delta = el.scrollTop - lastTop.current;
     lastTop.current = el.scrollTop;
     const nonScrollable = fitsViewport(el);
     if (delta < 0 && !nonScrollable) suppressAutoEarlier.current = false;
     holdLanding(600);
     if (atEnd.current) {
-      if (leavesOnScrollbarDrag({ dragging: dragging.current, delta })) follow(false);
+      if (leavesOnScrollbarDrag({ dragging: dragging.current, delta, gap })) follow(false);
     } else if (!detached && !anchor.current && !jumping.current && (nonScrollable || followsAgain({ gap, delta }))) follow(true);
     captureReadingAnchor(el);
     loadEarlierNearTop();
@@ -2119,7 +2107,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (indexed && !containsInput(trNow.current.items, indexed.input)) {
         const switchView = () => {
           follow(false);
-          before.current = null;
+          earlierRead.current = null;
           readingAnchor.current = null;
           first.current = false;
           suppressAutoEarlier.current = true;
@@ -2445,10 +2433,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       return page;
     });
   }, [findSource, sourceTarget, tr.firstRead, tr.loading, tr.loadingEarlier, tr.items, tr.hasMore, tr.loadEarlier, loadWithScrollAnchor]);
-  const landTarget = useCallback((target: string, fromLink: boolean, current: () => boolean, comment?: { anchor: TextAnchor; flash: () => void }) => {
+  const landTarget = useCallback((target: string, fromLink: boolean, current: () => boolean, comment?: { anchor?: TextAnchor; quote: string; flash: (range?: Range) => void }) => {
     void import("./land-message").then(({ landMessage, landComment }) => {
       const options = { target, mid, sid, view: messageView, fromLink, current, loadEarlier: (stop: () => boolean) => loadForSearch(() => {}, stop) };
-      return comment ? landComment(options, comment.anchor, landRow, lightRow, comment.flash) : landMessage(options);
+      return comment ? landComment(options, comment.anchor, comment.quote, landRow, lightRow, comment.flash) : landMessage(options);
     }, () => { if (current()) toast(t("chat-chatview.search_not_found")); });
   }, [mid, sid, messageView, loadForSearch, landRow, lightRow]);
   const openDecisionSource = useCallback((card: DecisionCard, target?: string) => {
@@ -2458,9 +2446,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (target) landTarget(target, false, beginNavigation());
   }, [beginNavigation, landTarget]);
-  const visitCommentMessage = useCallback<NonNullable<ComponentProps<typeof CommentMarksComponent>["visitMessage"]>>((anchor, flash, active) => {
+  const visitCommentMessage = useCallback<NonNullable<ComponentProps<typeof CommentMarksComponent>["visitMessage"]>>((anchor, flash, active, quote) => {
     const current = beginNavigation();
-    landTarget(anchor.item, true, () => current() && active(), { anchor, flash });
+    landTarget(anchor?.item ?? "", true, () => current() && active(), { anchor, quote, flash });
   }, [beginNavigation, landTarget]);
   const jumpToTopicItem = useCallback((itemId: string) => {
     landTarget(itemId, true, beginNavigation());
@@ -2639,20 +2627,25 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const waitingPending = shownPending.some((p) => p.waits);
   const postingPending = shownPending.some((p) => p.posting);
   const acceptedPending = !postingPending && shownPending.length > 0 && state !== "working" && !liveSeg;
+  const feedbackOwnedByLive = Boolean(liveSeg);
+  const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
   const hasFeedback = Boolean(
-    waitingPending ||
-    (sendFeedback !== undefined ? Boolean(sendFeedback) : postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)),
+    (!feedbackOwnedByLive && waitingPending) ||
+    (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
   );
+  const isAssistantMode = Boolean(assistant || session?.assistant);
   // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
   const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback;
-  const processing = !hasFeedback && !loadingChat && Boolean(assistant || session?.assistant) && state === "working" && !backgroundOnly &&
+  const processing = !hasFeedback && !loadingChat && isAssistantMode && state === "working" && !backgroundOnly &&
     !liveSeg && (tr.loading || (opening && !tr.streaming) || outgoing > 0);
-  const feedbackProcessing = sendFeedback === "processing" || processing || (sendFeedback === undefined && acceptedPending);
+  const feedbackProcessing = sendFeedbackShown === "processing" || processing || (sendFeedback === undefined && acceptedPending);
   const runStart = (liveSeg ? turnStart(liveSeg) : undefined) ?? stateSince;
   // what the turn is doing, for the bar's words (cindy's status): kept as it was while it says the same
   const lastStep = useRef<RunStep | undefined>(undefined);
   const step = useMemo(() => sameStep(lastStep.current, runStep(liveSeg, streaming, subagents, callsAnswered)), [liveSeg, streaming, subagents, callsAnswered]);
   lastStep.current = step;
+  const turnMode = isAssistantMode ? "assistant" : "agents";
+  const liveLabel = liveSeg ? statusWords(null, step, isAssistantMode).text : undefined;
   // as cindy's: gone once every step is done or a later message of the user's started another turn
   const planPill = plan && planOut && !plan.superseded && !planClosed && !planProgress(plan.todos).allDone ? (
     <Suspense key={plan.id} fallback={null}>
@@ -2663,7 +2656,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const background = useMemo(() => backgroundLine(session), [session]);
   // ✓ Done only for a turn that finished: one waiting on you, stopped or cut off by an error keeps its last words
   const done = !detached && turnDone(state, session, lastLine, tr.items);
-  const running = session && dockBarShown ? <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} onStop={canStopForeground ? interrupt : undefined} /> : null;
+  const running = session && dockBarShown ? <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} /> : null;
   // at the top of the composer's card, as cindy's pending queue (#5327); a phone on its side keeps it to one line beside
   // the run's status. The same element while nothing in it changes: the composer is memoized.
   const queue = useMemo(
@@ -3042,7 +3035,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             )}
             {/* also over a chat whose first page came back empty (#2450): it reads as loaded and empty, not as still loading;
                 not under a notice that the chat's details are missing */}
-            {((!earlier.hasMore && !tr.loading && (tr.items.length > 0 || earlier.stretches.length > 0 || (!tr.error && !starting && !session?.start_error && !noDetails))) || opening) && <div className="text-center text-[11.5px] text-ink-3">{session?.cwd && !assistant ? t("chat-chatview.started_in", { path: shortPath(session.cwd) }) : t("chat-chatview.chat_start")}</div>}
+            {/* a Persona chat starts with its first day's line, which says the same: no second label over it */}
+            {((!earlier.hasMore && !tr.loading && (tr.items.length > 0 || earlier.stretches.length > 0 || (!tr.error && !starting && !session?.start_error && !noDetails))) || opening) && !(assistant && (groupedAssistantLines[0]?.kind === "day" || opening)) && <div className="text-center text-[11.5px] text-ink-3">{session?.cwd && !assistant ? t("chat-chatview.started_in", { path: shortPath(session.cwd) }) : t("chat-chatview.chat_start")}</div>}
             {opening && !dayTaken.has(new Date().toLocaleDateString("sv")) && <DayLine date={startOfDay(Date.now())} />}
             {waitsFirst && !tr.items.length && (
               // a Codex opened with no first message (lib/codex-waiting.ts): it waits for one, from here or its terminal
@@ -3108,6 +3102,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         busy={!viewingHistory && d.line.id === busySegment || undefined}
                         retryEmpty={!detached && !viewingHistory && d.line.kind === "segment" && d.line.seg.emptyResponse && d.line.id === lastLine?.id ? emptyAction : undefined}
                         dockTurnClock={!viewingHistory && ("live" in d.line && d.line.live && dockTurnClock) || undefined}
+                        liveLabel={!viewingHistory && ("live" in d.line && d.line.live && liveLabel) || undefined}
                       />
                     ),
                   ])
@@ -3135,6 +3130,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   busy={!viewingHistory && row.line.id === busySegment || undefined}
                   retryEmpty={!detached && !viewingHistory && row.line.kind === "segment" && row.line.seg.emptyResponse && row.line.id === lastLine?.id ? emptyAction : undefined}
                   dockTurnClock={!viewingHistory && ("live" in row.line && row.line.live && dockTurnClock) || undefined}
+                  liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                 />
               )])}
               </CardConversation.Provider>
@@ -3161,8 +3157,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               .map((x) => x.el)}
             {pendingReply && <Answer streaming={replyPreview} mid={mid} sid={sid} />}
             {!detached && !viewingHistory && !loadingChat && !pendingReply && (hasFeedback || processing) && (
-              <div className="flex items-center gap-2.5" data-message-feedback={sendFeedback || (feedbackProcessing ? "processing" : "sending")}>
-                {sendFeedback === "unknown" ? <span role="status" className="text-ink-3">{t("lib-outbox.delivery_unknown")}</span> : <Loading label={waitingPending ? t("ultracode.send_waits") : feedbackProcessing ? t("chat-segmentview.processing") : starting ? t("chat-chatview.preparing") : online ? t("chat-segmentview.sending") : t("chat-chatview.waiting_for_hub")} />}
+              <div className="flex items-center gap-2.5" data-message-feedback={sendFeedbackShown || (feedbackProcessing ? "processing" : "sending")}>
+                {sendFeedbackShown === "unknown" ? (
+                  <span role="status" className="text-ink-3">{t("lib-outbox.delivery_unknown")}</span>
+                ) : (
+                  <TurnStatusCapsule
+                    mode={turnMode}
+                    phase={feedbackProcessing ? "processing" : "sending"}
+                    tone="neutral"
+                    label={waitingPending ? t("ultracode.send_waits") : feedbackProcessing ? t("chat-segmentview.processing") : starting ? t("chat-chatview.preparing") : online ? t("chat-segmentview.sending") : t("chat-chatview.waiting_for_hub")}
+                  />
+                )}
               </div>
             )}
             {reCtl?.tailRow}
@@ -3334,7 +3339,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             />
           </Suspense>
         )}
-        {stoppedLine && !codexStoppedTakeover ? (
+        {readOnlySession ? (
+          <div role="status" data-readonly-session-composer className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
+            <span className="min-w-0 flex-1 break-words">{t("chat-chatview.readonly_session_notice")}</span>
+          </div>
+        ) : stoppedLine && !codexStoppedTakeover ? (
           <Suspense fallback={null}><StoppedAgentLine mid={mid} sid={sid} onTerminal={openTerminal} reason={session?.read_only_reason} /></Suspense>
         ) : !codexFooterTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && (embedded || session.is_subagent || Boolean(embeddedSub)) ? (
           <div role="status" data-subagent-readonly-line className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
@@ -3344,7 +3353,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <Composer
           draftKey={draftKey}
           commentImagesRef={commentImagesRef}
-          placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? t("chat-chatview.ask_placeholder", { name: persona.name }) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
+          placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
           machineId={mid}
           agent={session?.agent}
           uploadDest={session?.space === "health" ? "health" : undefined}
@@ -3904,16 +3913,14 @@ export const Header = memo(function Header({
   );
   const showNewChatButton = Boolean(assistant && !chrome && session?.space !== "health");
   const hasAlwaysVisibleToolbar = Boolean(
-    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton,
+    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton,
   );
   const hasSmToolbar = Boolean(showFiles || tasks);
-  const moreDividerClass = hasAlwaysVisibleToolbar || (hasSmToolbar && showNewChatButton)
+  const moreDividerClass = hasAlwaysVisibleToolbar
     ? moreHiddenOnWide ? "lg:hidden" : undefined
     : hasSmToolbar
       ? moreHiddenOnWide ? "hidden sm:block lg:hidden" : "hidden sm:block"
-      : showNewChatButton
-        ? "lg:hidden"
-        : null;
+      : null;
   const menuAlign = assistantTitleMenu && !(topCenter && mediaMatches(NARROW)) ? "left" : "right";
   const titleClass = "min-w-0 text-[14px] font-medium text-ink";
   const sideLabel = sides ? [t("chat-chatview.side_sessions_count", { count: sides.count }), sides.needs ? t("chat-chatview.side_sessions_needs_you") : ""].filter(Boolean).join(" · ") : "";
@@ -4023,8 +4030,8 @@ export const Header = memo(function Header({
           {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-attention" />}
         </span>
       )}
-      {/* wide screens have New chat at the top of the sidebar; a phone's sidebar is a drawer */}
-      {showNewChatButton && <IconButton icon="compose" label={t("chat-chatview.new_chat")} onClick={() => navigate({ name: "persona-new" })} className="lg:hidden" />}
+      {/* New chat at every width, where people look for it beside a chat's title (the sidebar's Persona chats has one too) */}
+      {showNewChatButton && <IconButton icon="compose" label={t("chat-chatview.new_chat")} onClick={() => navigate({ name: "persona-new" })} />}
       {tasks && <IconButton icon="todo" label={t("sidepanel.conversation_tasks")} active={tasks.open} onClick={tasks.onToggle} className="hidden sm:flex" />}
       {!chrome && actions}
       {showTakeoverButton && session &&

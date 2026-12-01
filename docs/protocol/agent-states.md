@@ -24,6 +24,10 @@ The Web, iOS / Mac and Android Agents lists use `Session.view.rank` ("Five phase
 Sort priority of a folded row or tab (which agent it speaks for and which pane it opens on; web `lib/herdr-tree.ts`, Android `tabUrgency`): Needs you → Working → Unread → Seen → Unknown → Not running, with Awaiting reply and then Just finished right after Unread on Android.
 iOS / Mac tab rows (`TabPanes.swift`) go by `AgentState.priority` instead: Needs you → Unread → Working → Seen → Unknown → Not running.
 
+### Quiet Agent-introduced Unread (#19545)
+
+Sessions started by another agent or Persona Manager carry `Session.agent_introduced: true` (distinct from sessions opened directly by the user). The hub-synced preference `hide_agent_introduced_unread` (`GET`/`PUT /api/v1/agents/display-settings`) defaults to `false`, leaving fresh and upgraded installs unchanged while clients surface a dismissible discovery tip when agent-introduced sessions appear in Unread. When opted in (`true`), normal finished-turn push notifications and Live Activity Unread counts skip agent-introduced sessions and Unread views hide them by default with an inline Show/Hide filter toggle; `Needs you` approvals, unanswered questions (`awaits_reply`), and turn errors are never suppressed.
+
 ### Needs you that is not counted
 
 D6 and D11 of `docs/plans/plan-derived-counts.md` ("6. Decisions") decided this; `spec/fixtures/needs-you` pins the
@@ -58,7 +62,12 @@ forgotten. So a stopped session carries `awaits_reply` (`state` is unchanged; ol
   phrase when the close says there is nothing to decide (没有需要你拍板的问题; a real question mark before it still counts), nor a reply a newer message came after (the user already
   answered; a host's answer such as botmux's counts the same way when the host gives its time). Marks inside inline code and links end no sentence (`user?.name`,
   `…?w=1` ask nothing; the question keeps their words), an ASCII `?` only ends a sentence before a space or the line's end, and a Chinese sentence ending in
-  吗 asks even without its question mark (not 么 / 呢: "…为什么。" is a statement). A reply whose closeout
+  吗 asks even without its question mark (not 么 / 呢: "…为什么。" is a statement). Quoted lines (`> …`), Markdown
+  headings, table rows, `~~~` blocks and a code block left open to the reply's end are not the Agent's own question
+  either, and a courtesy closer that offers more but names no step or choice ("Let me know if you have any questions.",
+  "Anything else?", "有问题随时告诉我。", "还有什么需要帮忙的吗？", "他に何かあれば教えてください。", "Would you like me to explain
+  further?") asks nothing (#4110, `askCourtesy`, matched on the whole sentence): "Let me know if you want me to merge it.",
+  "Would you like me to deploy it?" and a question before the courtesy line still ask. A reply whose closeout
   (`../assistant/agent-work.md` "Closeout") says `status="done"` with no `missing` and no `waiting` line asks nothing,
   wherever its question stands (#4110, `closeout.WaitsOnNobody`): it is the Agent's own word that the turn waits on
   nobody, so a closing question is conversation or an offer, as triage reads the same closeout. `not_done`, `blocked`,
@@ -340,38 +349,39 @@ last in its phase. Equal ranks go by the shared tie-break: newest first by `stat
 
 | Rank | Phase | Reason |
 | --- | --- | --- |
-| 0 | `needs_you` | counted |
-| 1 | `needs_you` | not counted (muted, quiet, held, no row of its own) |
-| 10 | `error` | `model`, `start_refused`, `restart_interrupted`, `usage_limit` that does not resume by itself |
-| 11 | `error` | `usage_limit` whose CLI goes on by itself once it resets |
-| 19 | `error` | muted |
-| 20 | `working` | `turn` |
-| 21 | `working` | `background` |
-| 22 | `working` | `background`, only waiting |
-| 29 | `working` | muted |
-| 30 | `done` | `unseen`, and `asks` the owner has not seen |
-| 31 | `done` | `asks`, seen |
-| 32 | `done` | `just_finished` |
-| 39 | `done` | muted |
+| 0 | `error` | `model`, `start_refused`, `restart_interrupted`, `usage_limit` that does not resume by itself |
+| 1 | `error` | `usage_limit` whose CLI goes on by itself once it resets |
+| 9 | `error` | muted |
+| 10 | `needs_you` | counted |
+| 11 | `needs_you` | not counted (muted, quiet, held, no row of its own) |
+| 20 | `done` | `unseen`, and `asks` the owner has not seen |
+| 21 | `done` | `asks`, seen |
+| 22 | `done` | `just_finished` |
+| 29 | `done` | muted |
+| 30 | `working` | `turn` |
+| 31 | `working` | `background` |
+| 32 | `working` | `background`, only waiting |
+| 39 | `working` | muted |
 | 40 | `idle` | `seen` (muted or not) |
 | 41 | `idle` | `host_unknown` |
 | 42 | `idle` | `not_running` |
 
-Why this order: the phases go by how soon the owner has to act. A counted Needs you row waits for them now; an error
-stopped the work until they fix it or say Continue; working is moving on its own; done has a result to read but asks
-nothing more (D-A); idle has nothing. Within a phase the reasons keep the order the three clients' lists have today
-(Unread → Awaiting reply → Just finished; Working → Waiting in the background; Seen → Unknown → Not running), and
-muted rows go last in their phase, as each client's Muted section does today. Each phase starts at a multiple of ten,
-so a reason added later takes a place without renumbering the others. Two changes against today's lists, which each
-client takes with its own change and screenshots (P5a–d): errors move up out of Unread and Seen, and Working now sorts
-ahead of Unread and Awaiting reply, since done asks nothing of the owner that Needs you does not already show.
+Why this order (decided by the owner on 2026-12-01, #19617): first what stopped and what has something for the owner,
+then what goes on alone. An error stopped the work until they fix it or say Continue, and is what most often needs a
+decision; a counted Needs you row waits for their answer; done has a result to read (D-A); working is moving on its
+own; idle has nothing. Within a phase the reasons keep the order the clients' lists had before (Unread → Awaiting reply →
+Just finished; Working → Waiting in the background; Seen → Unknown → Not running), and muted rows go last in their
+phase, as each client's Muted section did. Each phase starts at a multiple of ten, so a reason added later takes a place
+without renumbering the others, and a client finds a rank's phase by its tens. Until #19617 the order was Needs you,
+Error, Working, Done, Idle (#15397), which put Working ahead of a result nobody had read; #19617 moved only each
+phase's tens, so the ones (the reasons) and the muted rule did not change.
 
 Older hubs send no `view` (no `agent_view` in the features) and a hub's older manager may send rows without one. The
 fallback, inferring a view from `state`, `status` and the fields above, is written once, in the Rust core
 (`native/app-core`, `state.rs`: `legacy_views` for one manager's snapshot, `infer_view` for a session read alone) with
 its TypeScript output for the web, never per client (the plan's 2.4); every `spec/fixtures/agent-view` case replays
 through it. HarmonyOS (P5d) reaches it through the NAPI `coreProjectAgentViews`, and its Agents list asks the core's sort
-for the five-phase mode (`settings.agent_view`): By Status groups Needs you, Error, Working, Done and Idle, every list
+for the five-phase mode (`settings.agent_view`): By Status groups Error, Needs you, Done, Working and Idle, every list
 orders by `rank`, and Needs you, the Agents badge and the Projects search count `counted`. The sort's nine legacy
 sections stay for the native iOS and Android replays of `spec/fixtures/sort` until they move to `view`.
 
@@ -437,10 +447,9 @@ view (`server/internal/assistant/spaceorder`, its adapter `spaceorderadapt`):
 - **A manager that is away** leaves its computers the order of its last list, as their rows keep their `view`, until it
   tells their lists again.
 
-Why it is not `rank`: `rank` orders rows, and puts Working ahead of Unread because a finished turn asks nothing of the
-owner that Needs you does not already show ("Rank" above). The space order is which space to open next: a space with
-a result nobody has seen waits for the owner, while one at work goes on alone, so unseen comes ahead of working, and
-an error counts with the others, as the iPhone draws its spaces. `rank` itself does not change.
+Why it is not `rank`: `rank` orders rows, an error first ("Rank" above). The space order is which space to open next:
+a space with a result nobody has seen waits for the owner, while one at work goes on alone, so unseen comes ahead of
+working, and an error counts with the others, as the iPhone draws its spaces. Changing `rank` (#19617) did not change it.
 
 The manager tells each computer's spaces in order with its list (`fleet.sessions`' `spaces`, each with a key), and
 the hub orders the spaces of all the computers a page covers by those keys, compared byte by byte

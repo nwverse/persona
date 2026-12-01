@@ -2,6 +2,8 @@
 
 package persona.core.contracts
 
+import persona.core.contracts.api.SidebarPrefs
+import persona.core.contracts.api.decodeSidebarPrefsOrNull
 import persona.core.contracts.stream.NativeStreamSchema
 import persona.core.contracts.generated.ExtensionNotification
 import persona.core.contracts.generated.ExtensionUIStreamServerEnvelope
@@ -11,6 +13,9 @@ import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -124,9 +129,25 @@ data class MessageSendStateEvent(
     @kotlinx.serialization.Transient val socketGeneration: Long? = null,
 ) : ServerEvent
 
+/** Decodes an optional boolean flag tolerantly: only JSON boolean `true` reads as true; other shapes read as false. */
+object LenientTrueBooleanSerializer : KSerializer<Boolean> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("LenientTrueBoolean", PrimitiveKind.BOOLEAN)
+    override fun deserialize(decoder: Decoder): Boolean {
+        val jsonDecoder = decoder as? JsonDecoder ?: return runCatching { decoder.decodeBoolean() }.getOrDefault(false)
+        val primitive = jsonDecoder.decodeJsonElement() as? JsonPrimitive ?: return false
+        return !primitive.isString && primitive.booleanOrNull == true
+    }
+    override fun serialize(encoder: Encoder, value: Boolean) = encoder.encodeBoolean(value)
+}
+
 /** A bounded runtime list invalidation hint, never a completed HTTP baseline. */
 @Serializable
-data class SessionsListEvent(val revision: String) : ServerEvent
+data class SessionsListEvent(
+    val revision: String,
+    @SerialName("space_order")
+    @Serializable(with = LenientTrueBooleanSerializer::class)
+    val spaceOrder: Boolean = false,
+) : ServerEvent
 
 @KeepGeneratedSerializer
 @Serializable(with = MachinesEventSerializer::class)
@@ -272,6 +293,10 @@ data class SavedPromptsEvent(val manager: String? = null) : ServerEvent
 @Serializable
 data class StarredMessagesEvent(val manager: String? = null) : ServerEvent
 
+/** Content-free invalidation for one logical conversation's Conversation Topics board. */
+@Serializable
+data class ConversationTopicsEvent(val conversation: String, val version: Long = 0) : ServerEvent
+
 /**
  * An extension's install, upgrade or uninstall moved on (docs/protocol/protocol.md "Extension install, upgrade and uninstall progress"): only to a client
  * that says `extension_operations`, and not replayed after a reconnect (the page lists them again).
@@ -303,6 +328,17 @@ data object DirectionsEvent : ServerEvent
 data object AssistantPagesEvent : ServerEvent
 
 /**
+ * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
+ * carries whichever of `start`, `pages`, and `overview` changed so every device updates at once.
+ */
+@Serializable
+data class NavigationEvent(
+    val start: String? = null,
+    val pages: SidebarPrefs? = null,
+    val overview: JsonElement? = null,
+) : ServerEvent
+
+/**
  * Whose an extension push is (`extension_ui`, `extension_operation`, `extension_auth`): the hub puts a top-level
  * `manager` on every manager's but the assistant's it starts, so none is the assistant's (docs/assistant/managers.md,
  * the same extension id under several managers, #1834).
@@ -316,6 +352,13 @@ fun pushManager(manager: String?): String = manager?.takeIf { it.isNotBlank() } 
 data object ManagersEvent : ServerEvent
 
 data object UnknownEvent : ServerEvent
+
+/** A malformed optional `pages` payload is ignored instead of wiping the arrangement or dropping the event. */
+private fun decodeNavigationEvent(obj: JsonObject): NavigationEvent = NavigationEvent(
+    start = (obj["start"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+    pages = decodeSidebarPrefsOrNull(obj["pages"]),
+    overview = obj["overview"]?.takeUnless { it is JsonNull },
+)
 
 /** A malformed optional extension payload degrades to the ordinary alert instead of dropping the whole event. */
 private fun decodeNotifyEvent(json: Json, obj: JsonObject): NotifyEvent {
@@ -393,8 +436,12 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "assistant_feed" -> input.json.decodeFromJsonElement<AssistantFeedEvent>(obj)
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
             "assistant_starred" -> input.json.decodeFromJsonElement<StarredMessagesEvent>(obj)
+            "conversation_topics" -> input.json.decodeFromJsonElement<ConversationTopicsEvent>(obj).also {
+                require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
+            }
             "directions" -> DirectionsEvent
             "assistant_pages" -> AssistantPagesEvent
+            "navigation" -> decodeNavigationEvent(obj)
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
             "assistant_view" -> input.json.decodeFromJsonElement<AssistantViewEvent>(obj)
             "assistant_view_action" -> input.json.decodeFromJsonElement<AssistantViewActionEvent>(obj)
@@ -455,6 +502,8 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is AssistantFeedEvent -> "assistant_feed" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
+            is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
+            is NavigationEvent -> "navigation" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)

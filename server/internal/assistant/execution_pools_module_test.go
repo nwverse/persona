@@ -8,21 +8,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // needsPoolsModule skips a test of the pools themselves in a build without the execution-pools module
 // (persona_without_execution_pools, persona_core_only), where every pool surface is off.
 func needsPoolsModule(t testing.TB) {
 	t.Helper()
-	for _, m := range kernel.Builtin() {
-		if m.Info().ID == executionPoolsModule {
-			return
-		}
+	if !execpoolhost.InBuild(moduleswitch.Set{}) {
+		t.Skip("the execution-pools module is not in this build")
 	}
-	t.Skip("the execution-pools module is not in this build")
 }
 
 // withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
@@ -35,13 +33,13 @@ func withOptIn(disabled ...string) []string {
 func TestExecutionPoolsModuleIsOptIn(t *testing.T) {
 	ctx := context.Background()
 	st := &memStore{}
-	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{executionPoolsModule}) {
-		t.Fatalf("new hub switched off %v, want [%s]", got, executionPoolsModule)
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{execpoolhost.ModuleID}) {
+		t.Fatalf("new hub switched off %v, want [%s]", got, execpoolhost.ModuleID)
 	}
-	if got := ReadModuleSwitch(ctx, nil, t.Logf); !slices.Equal(got, []string{executionPoolsModule}) {
-		t.Fatalf("no store switched off %v, want [%s]", got, executionPoolsModule)
+	if got := ReadModuleSwitch(ctx, nil, t.Logf); !slices.Equal(got, []string{execpoolhost.ModuleID}) {
+		t.Fatalf("no store switched off %v, want [%s]", got, execpoolhost.ModuleID)
 	}
-	if err := st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{"briefing"}, Enabled: []string{executionPoolsModule}}); err != nil {
+	if err := st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{"briefing"}, Enabled: []string{execpoolhost.ModuleID}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{"briefing"}) {
@@ -74,7 +72,7 @@ func TestSavedPoolsKeepExecutionPoolsOn(t *testing.T) {
 	if err := st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{"briefing"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutSetting(ctx, execPoolsKey, []map[string]any{{"id": "dev"}}); err != nil {
+	if err := st.PutSetting(ctx, execpoolhost.PoolsSettingKey, []map[string]any{{"id": "dev"}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{"briefing"}) {
@@ -84,10 +82,10 @@ func TestSavedPoolsKeepExecutionPoolsOn(t *testing.T) {
 	if _, err := st.Setting(ctx, modulesKey, &sw); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(sw.Enabled, []string{executionPoolsModule}) || !slices.Equal(sw.Disabled, []string{"briefing"}) {
+	if !slices.Equal(sw.Enabled, []string{execpoolhost.ModuleID}) || !slices.Equal(sw.Disabled, []string{"briefing"}) {
 		t.Fatalf("stored switch = %+v", sw)
 	}
-	if err := st.PutSetting(ctx, execPoolsKey, []map[string]any{}); err != nil {
+	if err := st.PutSetting(ctx, execpoolhost.PoolsSettingKey, []map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{"briefing"}) {
@@ -96,7 +94,7 @@ func TestSavedPoolsKeepExecutionPoolsOn(t *testing.T) {
 
 	// A pools row that cannot be read may hold pools: the module stays on for this start, and nothing is written.
 	unread := &memStore{}
-	unread.failKey(execPoolsKey, errors.New("database hiccup"))
+	unread.failKey(execpoolhost.PoolsSettingKey, errors.New("database hiccup"))
 	if got := ReadModuleSwitch(ctx, unread, t.Logf); len(got) != 0 {
 		t.Fatalf("unreadable pools row switched off %v, want nothing", got)
 	}
@@ -105,32 +103,55 @@ func TestSavedPoolsKeepExecutionPoolsOn(t *testing.T) {
 	}
 
 	off := &memStore{}
-	if err := off.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{executionPoolsModule}}); err != nil {
+	if err := off.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{execpoolhost.ModuleID}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := off.PutSetting(ctx, execPoolsKey, []map[string]any{{"id": "dev"}}); err != nil {
+	if err := off.PutSetting(ctx, execpoolhost.PoolsSettingKey, []map[string]any{{"id": "dev"}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := ReadModuleSwitch(ctx, off, t.Logf); !slices.Equal(got, []string{executionPoolsModule}) {
-		t.Fatalf("owner-disabled pools switched off %v, want [%s]", got, executionPoolsModule)
+	if got := ReadModuleSwitch(ctx, off, t.Logf); !slices.Equal(got, []string{execpoolhost.ModuleID}) {
+		t.Fatalf("owner-disabled pools switched off %v, want [%s]", got, execpoolhost.ModuleID)
 	}
 }
 
-// Without the module the pools are gone from every surface, and the saved ones stay stored.
+// Without the module the pools are gone from every surface, and the saved pools, state and ledger stay stored.
 func TestExecutionPoolsOffWithoutTheModule(t *testing.T) {
 	ctx := context.Background()
 	st := &memStore{}
 	saved := []map[string]any{{"id": "dev"}}
-	if err := st.PutSetting(ctx, execPoolsKey, saved); err != nil {
+	savedState := map[string]any{"revision": 3}
+	savedLedger := []map[string]any{{"id": "dev", "point": 2}}
+	if err := st.PutSetting(ctx, execpoolhost.PoolsSettingKey, saved); err != nil {
 		t.Fatal(err)
 	}
-	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{}})
+	if err := st.PutSetting(ctx, "execution.pools.state", savedState); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, "execution.pools.ledger", savedLedger); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: []string{execpoolhost.ModuleID}})
 	if s.poolsOn() {
 		t.Fatal("pools on without the module")
 	}
-	for _, path := range []string{"/api/v1/execution/pools", "/api/v1/execution/pools/dev", "/api/v1/execution/topology"} {
-		if code, raw := launcherCall(t, s, "GET", path, ""); code != 404 || !strings.Contains(raw, "execution-pools module") {
-			t.Errorf("GET %s = %d %s, want 404 saying the module is off", path, code, raw)
+	if !slices.Contains(s.Routes(), "GET /api/v1/entities/resources") {
+		t.Fatal("core entity links route disappeared when execution-pools was off")
+	}
+	for _, route := range []struct{ method, path, pattern string }{
+		{"GET", "/api/v1/execution/pools", "GET /api/v1/execution/pools"},
+		{"GET", "/api/v1/execution/pools/dev", "GET /api/v1/execution/pools/{id}"},
+		{"PUT", "/api/v1/execution/pools/dev", "PUT /api/v1/execution/pools/{id}"},
+		{"DELETE", "/api/v1/execution/pools/dev", "DELETE /api/v1/execution/pools/{id}"},
+		{"POST", "/api/v1/execution/pools/rollback", "POST /api/v1/execution/pools/rollback"},
+		{"POST", "/api/v1/execution/pools/resolve", "POST /api/v1/execution/pools/resolve"},
+		{"GET", "/api/v1/execution/topology", "GET /api/v1/execution/topology"},
+		{"PUT", "/api/v1/execution/topology", "PUT /api/v1/execution/topology"},
+	} {
+		if slices.Contains(s.Routes(), route.pattern) {
+			t.Errorf("module route %s stayed listed while off", route.pattern)
+		}
+		if code, raw := launcherCall(t, s, route.method, route.path, `{}`); code != 404 {
+			t.Errorf("%s %s = %d %s, want 404", route.method, route.path, code, raw)
 		}
 	}
 	if err := s.applyTaskPool(ctx, &PlanTask{Pool: "dev"}); err != errPoolsOff {
@@ -138,6 +159,19 @@ func TestExecutionPoolsOffWithoutTheModule(t *testing.T) {
 	}
 	if err := s.applyTaskPool(ctx, &PlanTask{}); err != nil {
 		t.Errorf("task without a pool = %v", err)
+	}
+	for _, method := range []string{assistantwire.MethodExecutionPoolResolve, assistantwire.MethodExecutionPoolReserve} {
+		if _, err := s.handleExecPoolBus(ctx, method, func(any) error { return nil }); err == nil || !strings.Contains(err.Error(), "execution-pools module") {
+			t.Errorf("bus %s = %v, want errPoolsOff", method, err)
+		}
+	}
+	if res, err := s.handleExecPoolBus(ctx, assistantwire.MethodExecutionPoolRelease, func(v any) error {
+		return json.Unmarshal([]byte(`{"reservation_id":"res-1"}`), v)
+	}); err != nil || res == nil {
+		t.Errorf("bus release while off = (%v, %v)", res, err)
+	}
+	if lim := s.withPoolLimit(ctx, admissionLimits{directionCap: 4}, "dev", "claude"); lim.grouped {
+		t.Errorf("withPoolLimit grouped while off: %+v", lim)
 	}
 	caps := []string{assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve}
 	if got := withPools(slices.Clone(caps), s); !slices.Equal(got, []string{assistantwire.CapabilityEntityLinks}) {
@@ -147,8 +181,16 @@ func TestExecutionPoolsOffWithoutTheModule(t *testing.T) {
 		t.Errorf("hello capabilities before the service = %v", got)
 	}
 	var kept []map[string]any
-	if _, err := st.Setting(ctx, execPoolsKey, &kept); err != nil || len(kept) != 1 {
+	if _, err := st.Setting(ctx, execpoolhost.PoolsSettingKey, &kept); err != nil || len(kept) != 1 {
 		t.Errorf("saved pools = %v (%v), want kept", kept, err)
+	}
+	var keptState map[string]any
+	if _, err := st.Setting(ctx, "execution.pools.state", &keptState); err != nil || keptState["revision"] != float64(3) {
+		t.Errorf("saved state = %v (%v), want kept", keptState, err)
+	}
+	var keptLedger []map[string]any
+	if _, err := st.Setting(ctx, "execution.pools.ledger", &keptLedger); err != nil || len(keptLedger) != 1 {
+		t.Errorf("saved ledger = %v (%v), want kept", keptLedger, err)
 	}
 
 	needsPoolsModule(t)

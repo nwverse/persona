@@ -284,7 +284,7 @@ nonisolated struct MachineEngine: RawRepresentable, Codable, Hashable, CaseItera
         case .herdr: String(localized: "herdr in a terminal")
         case .herdrApp: String(localized: "Terminals in the desktop app")
         case .herdrBoth: String(localized: "Sessions from both the terminal and the desktop app")
-        case .orca: String(localized: "Terminals in Orca")
+        case .orca: String(localized: "Terminals and chats in Orca")
         case .tern: String(localized: "Terminals in Tern")
         case .rex: String(localized: "Terminals in Rex")
         case .paseo: String(localized: "Agents in Paseo")
@@ -293,6 +293,22 @@ nonisolated struct MachineEngine: RawRepresentable, Codable, Hashable, CaseItera
         case .noEngine: String(localized: "Sessions of the desktop apps only")
         default: nil
         }
+    }
+
+    /// The hosts a single engine stands for, as the hub's `EngineHostsOf`: herdr and Herdr App for herdr + Herdr App,
+    /// else itself.
+    static func hosts(of engine: Self) -> [String] {
+        engine == .herdrBoth ? [Self.herdr.rawValue, Self.herdrApp.rawValue] : [engine.rawValue]
+    }
+
+    /// The default host a single engine stands for: herdr for herdr + Herdr App, else itself.
+    static func defaultHost(of engine: Self) -> String { engine == .herdrBoth ? Self.herdr.rawValue : engine.rawValue }
+
+    /// An engine's or a terminal host's name as people see it ("Orca", "Herdr App"), never its raw id: host badges and
+    /// the words that name a session's engine (#17056, the web's `engineName`). A host this app does not know keeps its id.
+    static func displayName(_ id: String) -> String {
+        guard !id.isEmpty, id != Self.noEngine.rawValue else { return id }
+        return Self(rawValue: id).name
     }
 
     init(from decoder: Decoder) throws {
@@ -659,8 +675,47 @@ nonisolated struct ComputerJob: Codable, Hashable, Sendable {
 }
 
 extension Machine {
-    var engineName: String {
+    nonisolated var engineName: String {
         engineHosts?.isEmpty == true ? MachineEngine.noEngine.name : engines.first { $0.id == engine.rawValue }?.name ?? engine.name
+    }
+
+    /// An engine's name on this computer: the node's own words, else this app's (`MachineEngine.displayName`).
+    nonisolated func engineName(_ id: String) -> String {
+        if let named = engines.first(where: { $0.id == id })?.name, !named.isEmpty { return named }
+        return MachineEngine.displayName(id)
+    }
+
+    /// The computer enables several engines that no single choice stands for (herdr, Orca and Paseo checked on the web,
+    /// #17052): Choose Engine can show only one, so it names the set, points to the web to edit it, and a pick inside it
+    /// only moves the default (`EngineSelectionModel.saveOf`). herdr with Herdr App and herdr the default is the
+    /// herdr + Herdr App choice, not a set. The same rule as Android's `Engines.isSet`.
+    nonisolated var isEngineSet: Bool {
+        guard let hosts = engineHosts, hosts.count >= 2 else { return false }
+        let fallback = engine.rawValue
+        let chosen = engineDefault.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        return Set(hosts) != Set(MachineEngine.hosts(of: engine)) || chosen != MachineEngine.defaultHost(of: engine)
+    }
+
+    /// A set's default engine, where new sessions from the phone start; the computer's engine from a hub that sent none.
+    nonisolated var engineSetDefault: String {
+        if let engineDefault, !engineDefault.isEmpty, engineHosts?.contains(engineDefault) == true { return engineDefault }
+        return engine.rawValue.isEmpty ? MachineEngine.herdr.rawValue : engine.rawValue
+    }
+
+    /// A set's engines by name, in the hub's order: "herdr + Orca + Paseo".
+    nonisolated var engineSetNames: String { (engineHosts ?? []).map { engineName($0) }.joined(separator: " + ") }
+
+    /// What the machine page says the computer runs: the whole set when no single choice stands for it, else its engine.
+    nonisolated var engineSummary: String { isEngineSet ? engineSetNames : engineName }
+
+    /// The engines the computer enables: its host set, else the set its single engine stands for (an older hub).
+    nonisolated var enabledHosts: [String] { engineHosts ?? MachineEngine.hosts(of: engine) }
+
+    /// The engine its new sessions start in, by name, for words that say where to start one ("in Orca on this machine");
+    /// herdr for a computer with no terminal engine, as Android says it.
+    nonisolated var startEngineName: String {
+        guard engineHosts?.isEmpty != true else { return MachineEngine.herdr.name }
+        return engineName(isEngineSet ? engineSetDefault : (defaultStartHost ?? engine.rawValue))
     }
 
     /// The host a new session uses without a workspace. Older hubs report only the legacy engine.
@@ -1246,6 +1301,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// conversation at the top of its tree (`root_session_id`). The Agents list folds it under that session, as the Codex
     /// App and Android do (`Session.isSubtask`, `CodexTasks`). Nil from older nodes.
     var isSubagent: Bool? = nil
+    /// Introduced by an agent (Codex, Antigravity, Claude, or Persona manager) rather than opened directly by the user.
+    var agentIntroduced: Bool? = nil
+    nonisolated var isAgentIntroduced: Bool { agentIntroduced == true || isSubagent == true }
     var parentSessionID: String? = nil
     /// The parent's computer when `parent_session_id` lives on another computer (cross-machine A2A / dispatch subagent).
     var parentMachineID: String? = nil
@@ -1352,6 +1410,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var spaceKind: String?
     /// Terminal host reported by the hub ("herdr", "herdr-core", "orca", "tern", "rex", "botmux"); optional on older hubs.
     var host: String? = nil
+    /// The other engine hosts that have this session open too (docs/integrations/engines.md "Host sets"): this row's host
+    /// owns it and takes its messages; nil when none, and from older nodes.
+    var alsoOpenIn: [String]? = nil
     var spaceID: String?
     var spaceName: String?
     var spaceIndex: Int?
@@ -1654,20 +1715,41 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The host tool it lives in, from its pane ref: `botmux:…`, `orca:…`, `herdr-core:…`, `tern:…`; any other pane is
     /// herdr's (its ids go bare and may hold a colon); nil without a pane. Keep the kinds in step with Kinds in
     /// server/internal/host/host.go.
-    var hostKind: String? {
-        guard let paneID, !paneID.isEmpty else { return nil }
+    var hostKind: String? { paneID.flatMap(Self.hostKind(pane:)) }
+
+    /// `hostKind` of a pane id; nil for an empty one.
+    static func hostKind(pane paneID: String) -> String? {
+        guard !paneID.isEmpty else { return nil }
         let kind = paneID.firstIndex(of: ":").map { String(paneID[..<$0]) } ?? ""
         return ["orca", "herdr-core", "botmux", "tern", "rex"].contains(kind) ? kind : "herdr"
     }
 
-    /// Where it was opened (#2526): a botmux session is a Feishu group's topic, a herdr, Tern or Rex pane a terminal; nil
-    /// for the rest (Orca, runtimes, apps), which carry no source label.
+    /// Where it was opened (#2526): a botmux session is a Feishu group's topic, a terminal engine's pane (herdr, Herdr
+    /// App, Orca, Tern, Rex) a terminal, an Orca chat (Orca's own conversation, no terminal) a desktop app (#17056, the
+    /// web's `sessionSource`); nil for the rest (other runtimes and apps), which carry no source label.
     var source: SessionSource? {
+        if isOrcaChat { return .desktop }
         switch hostKind {
-        case "botmux": .feishu
-        case "herdr", "herdr-core", "tern", "rex": .terminal
-        default: nil
+        case "botmux": return .feishu
+        case "herdr", "herdr-core", "orca", "tern", "rex": return .terminal
+        default: return nil
         }
+    }
+
+    /// An Orca chat: Orca's own conversation around an agent, listed by the node's Orca bridge with no terminal (#17056,
+    /// Android's `isOrcaChat`).
+    var isOrcaChat: Bool { sourceKind == "runtime" && sourceInstanceID == MachineEngine.orca.rawValue }
+
+    /// The engine its terminal or its workspace is in, by name, for the words that say where its tab or workspace is
+    /// renamed or that it isn't running there (#17056, the web's `sessionEngineName`): its pane's host, else its space's
+    /// kind when that is an engine (an Orca chat has no pane), else herdr.
+    var engineName: String { Self.engineName(host: hostKind, spaceKind: spaceKind) }
+
+    /// `engineName` for a pane's host or a space's kind, either of which may be missing.
+    static func engineName(host: String?, spaceKind: String?) -> String {
+        let kind = host ?? spaceKind ?? ""
+        let known = MachineEngine.allCases.contains(MachineEngine(rawValue: kind))
+        return MachineEngine.displayName(known ? kind : MachineEngine.herdr.rawValue)
     }
 
     var isCodex: Bool { agent == "codex" || sourceKind == "codex_app_server" || sourceKind == "codex_history" }
@@ -1766,7 +1848,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
-        case isSubagent = "is_subagent", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
+        case isSubagent = "is_subagent", agentIntroduced = "agent_introduced", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
         case askingParentSessionID = "asking_parent_session_id", foldedUnder = "folded_under", foldedUnderMachineID = "folded_under_machine_id", foldedAs = "folded_as"
         case a2aTaskID = "a2a_task_id", subagentOrigin = "subagent_origin"
         case children, startedAt = "started_at", foldedSide = "folded_side", parentAgentID = "parent_agent_id"
@@ -1780,7 +1862,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case machineID = "machine_id", sessionID = "session_id", paneID = "pane_id", tabID = "tab_id",
              workspaceID = "workspace_id", agentName = "agent_name", startedByPersona = "started_by_persona", assistant, archived, guest, switching, pendingInput = "pending_input", state, view,
              assistantSpace = "space",
-             spaceKind = "space_kind", host, spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
+             spaceKind = "space_kind", host, alsoOpenIn = "also_open_in", spaceID = "space_id", spaceName = "space_name", spaceIndex = "space_index", parentSpaceID = "parent_space_id",
              slotID = "slot_id", slotName = "slot_name", slotIndex = "slot_index", paneIndex = "pane_index", seenAt = "seen_at", stateSince = "state_since", queued, background, loop, goal, subagents, workflows, ports,
              updatedAt = "updated_at", lastText = "last_text", asks, awaitsReply = "awaits_reply", backgroundWaiting = "background_waiting", backgroundWorking = "background_working", activity, activityAt = "activity_at", pendingInteractions = "pending_interactions", rev, suggestion, suggestionRisky = "suggestion_risky",
              starting, awaitingFirstMessage = "awaiting_first_message", startError = "start_error", startErrorCode = "start_error_code", startErrorArgs = "start_error_args", todo, quiet, hubGroup = "app_hub_group",
@@ -1814,6 +1896,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         sourceInstanceID = try c.decodeIfPresent(String.self, forKey: .sourceInstanceID)
         parentThreadID = try c.decodeIfPresent(String.self, forKey: .parentThreadID)
         isSubagent = try c.decodeIfPresent(Bool.self, forKey: .isSubagent)
+        agentIntroduced = try c.decodeIfPresent(Bool.self, forKey: .agentIntroduced)
         parentSessionID = try c.decodeIfPresent(String.self, forKey: .parentSessionID)
         parentMachineID = Self.lenientText(c, .parentMachineID)
         rootSessionID = try c.decodeIfPresent(String.self, forKey: .rootSessionID)
@@ -1870,6 +1953,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
+        alsoOpenIn = (try? c.decodeIfPresent([String].self, forKey: .alsoOpenIn)).flatMap { $0.isEmpty ? nil : $0 }
         spaceID = try c.decodeIfPresent(String.self, forKey: .spaceID)
         spaceName = try c.decodeIfPresent(String.self, forKey: .spaceName)
         spaceIndex = try c.decodeIfPresent(Int.self, forKey: .spaceIndex)
@@ -3327,7 +3411,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var delegate: Delegate?
     /// A standing rule the hub suggests on a question a supervisor passed up (#4929, #5802); the card comes again
     /// without it once it was answered. Absent on every other card and from a hub before it.
-    var suggestion: RuleSuggestion?
+    var suggestion: TodoDecisionRuleSuggestion?
     /// The manager that reported it (docs/protocol/protocol.md "Per-manager routing"). Once it is no longer pending
     /// the hub routes by the manager a request names, so Change Answer names this one.
     var manager: String?
@@ -3475,7 +3559,8 @@ nonisolated extension Interaction {
         mutedFlag = try c.decodeIfPresent(Bool.self, forKey: .mutedFlag)
         delegating = try c.decodeIfPresent(Bool.self, forKey: .delegating)
         delegate = try c.decodeIfPresent(Delegate.self, forKey: .delegate)
-        suggestion = try c.decodeIfPresent(RuleSuggestion.self, forKey: .suggestion)
+        // One in a shape this build does not know never takes the card with it (`TodoDecisionRuleSuggestion`).
+        suggestion = (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil
         manager = try c.decodeIfPresent(String.self, forKey: .manager)
         mirrorOf = try c.decodeIfPresent(String.self, forKey: .mirrorOf)
         elicitation = try c.decodeIfPresent(ElicitationRequest.self, forKey: .elicitation)
@@ -4091,10 +4176,17 @@ nonisolated enum DeleteSessionText {
     }
 }
 
-/// Where an agent was opened (`Session.source`, #2526).
+/// Where an agent was opened (`Session.source`, #2526): a Lark group, a terminal's tab, or a desktop app's own chat (an
+/// Orca chat, #17056). Only the first two are filters of the Agents list.
 nonisolated enum SessionSource: String, Sendable {
-    case feishu, terminal
-    var label: String { self == .feishu ? String(localized: "Lark Group [Models e86099]") : String(localized: "In a Tab") }
+    case feishu, terminal, desktop
+    var label: String {
+        switch self {
+        case .feishu: String(localized: "Lark Group [Models e86099]")
+        case .terminal: String(localized: "In a Tab")
+        case .desktop: String(localized: "Desktop App [Session Source]", comment: "Where an Agent was opened: a desktop app's own chat, such as Orca's")
+        }
+    }
 }
 
 nonisolated extension Int64 {

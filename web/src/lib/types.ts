@@ -467,6 +467,8 @@ export interface Session {
   parent_machine_id?: string;
   root_session_id?: string;
   is_subagent?: boolean;
+  /** Introduced by an agent or Persona manager rather than opened directly by the user. */
+  agent_introduced?: boolean;
   /** The listed session this child folds under (an Agent another Agent started: a Codex subagent, an Agent a Paseo Agent
    *  created, or an A2A subagent), set by the hub's manager (docs/protocol/protocol.md "Session hierarchy", #5120): the
    *  web never lists or counts it on its own, and draws it under that session. */
@@ -518,6 +520,10 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Monotonic timestamp when this Agent session's archive state last changed. */
+  archive_changed_at?: string;
+  /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
+  archive_source?: ArchiveSource;
   /** Manager-owned visibility policy; recording and direct session access remain available. */
   hidden_by_directory?: boolean;
   /** The user-defined labels of an assistant conversation (docs/assistant/assistant.md "Conversation tags"), newest
@@ -603,6 +609,15 @@ export interface GoalInfo {
   updated_at?: string;
 }
 
+/** Closed set of checklist step statuses carried by PlanInfo.items (proto.PlanStepStatus). */
+export type PlanStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+
+/** One lightweight step in an agent's live PlanInfo checklist (proto.PlanStep). */
+export interface PlanStep {
+  text: string;
+  status: PlanStepStatus;
+}
+
 /** An agent's own task list, counted (proto.PlanInfo): done of total items, and the one in progress. */
 export interface PlanInfo {
   done: number;
@@ -610,6 +625,8 @@ export interface PlanInfo {
   /** The item in progress (its activeForm), one line; absent when none is. */
   current?: string;
   at?: string;
+  /** Optional bounded snapshot of lightweight checklist steps (at most 12 entries); absent on older nodes. */
+  items?: PlanStep[];
 }
 
 /** A /loop: Claude re-runs a prompt on its own, scheduling each wakeup ("wakeup") or by cron ("cron"). */
@@ -898,6 +915,19 @@ export interface BranchRef {
   total: number;
 }
 
+/** Records who or what last archived or restored an Agent session. */
+export interface ArchiveSource {
+  kind: string;
+  action?: string;
+  client?: string;
+  device?: string;
+  tool?: string;
+  extension?: string;
+  session_id?: string;
+  todo_id?: string;
+  reason?: string;
+}
+
 /** A feed entry returned inside a read-only historical branch payload (#18238). */
 export interface BranchFeedItem {
   id: string;
@@ -989,8 +1019,10 @@ export interface ItemsPage {
   history?: string;
   to_seq?: number;
   from_seq?: number;
-  /** Degraded durable-history fallback when the live source read failed or the machine is offline. */
+  /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh pages can be partial. */
   partial?: boolean;
+  /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
+  fallback?: boolean;
   /** Detached rewound branches at the tail when no replacement message has been sent yet (#18238). */
   tail_branches?: BranchSummary[];
 }
