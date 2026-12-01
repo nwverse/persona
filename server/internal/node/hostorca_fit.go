@@ -79,7 +79,7 @@ func (h *orcaHost) Fit(ctx context.Context, pane host.PaneRef, cols, rows int, t
 		return 0, 0, "", orcaErr(err)
 	}
 	if !t.IsLocal() || !t.Connected {
-		return 0, 0, "", fmt.Errorf("orca: the terminal in %s cannot take the phone's size now", pane.ID)
+		return 0, 0, "", host.Mark(fmt.Errorf("orca: the terminal in %s cannot take the phone's size now", pane.ID), host.ErrUnsupported)
 	}
 	o := orcaFitHold{Pane: pane.ID, Handle: t.Handle, Incarnation: t.IncarnationID}
 	mode, phone, err := h.c.DisplayMode(ctx, t.Target())
