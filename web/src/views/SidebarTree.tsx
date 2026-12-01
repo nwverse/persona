@@ -586,7 +586,20 @@ function SpaceMenuButton({ sp, onMenu, add }: { sp: Space; onMenu: (sp: Space, a
 }
 
 export type SpaceMenuFn = (sp: Space, anchor: HTMLElement, at?: MenuAt, fold?: MenuNode["fold"]) => void;
-type TreeProps = { machines: Machine[]; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; mutes: AgentMutes; onSpaceMenu: SpaceMenuFn; onRowMenu: RowMenuFn; onNodeMenu: NodeMenuFn; onNavigate?: () => void };
+type TreeProps = { machines: Machine[]; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; mutes: AgentMutes; onSpaceMenu: SpaceMenuFn; onRowMenu: RowMenuFn; onNodeMenu: NodeMenuFn; onNavigate?: () => void; /** The pointer over the list or focus in it (#11801): what is busy and what idle keeps its members. */ held?: boolean; /** The last list, drawn until the hub answers (lib/agents-snapshot.ts): nothing in it starts anything. */ stale?: boolean };
+
+/** `items` split into busy and quiet, each keeping the side it was on while `held` (the pointer over the list or focus
+ *  in it, #11801), so a space or a row does not jump into or out of a fold under the pointer; worked out again once
+ *  released. One met for the first time while held is placed by `quiet`. */
+function useHeldSplit<T>(items: readonly T[], keyOf: (x: T) => string, quiet: (x: T) => boolean, held: boolean): { busy: T[]; idle: T[] } {
+  const last = useRef(new Map<string, boolean>());
+  const side = items.map((x) => {
+    const k = keyOf(x);
+    return [x, held && last.current.has(k) ? last.current.get(k)! : quiet(x)] as const;
+  });
+  if (!held) last.current = new Map(side.map(([x, q]) => [keyOf(x), q]));
+  return { busy: side.filter(([, q]) => !q).map(([x]) => x), idle: side.filter(([, q]) => q).map(([x]) => x) };
+}
 
 // "By machine" (lib/herdr-tree.ts): one machine as herdr lays it out, its workspaces (unifying active non-Agent shell
 // tabs alongside Agent sessions under their owning workspace), then "Other". A machine that is away starts folded;
@@ -600,10 +613,8 @@ export function MachineSection({ m, shells, ...p }: { m: HerdrMachine; shells?: 
   // a workspace where nothing goes on (every agent quiet, not pinned, no shell) is listed under Idle spaces
   const mutes = useStore((st) => st.mutes);
   const heldOrder = useHeldSeenOrder();
-  const { busy, quiet } = useMemo(() => {
-    const isIdle = (sp: HerdrSpace) => !sp.pinned && sp.tree.length > 0 && !matched.get(sp.key)?.length && sp.tree.every((x) => isQuiet(x, mutes, heldOrder));
-    return { busy: m.spaces.filter((sp) => !isIdle(sp)), quiet: m.spaces.filter(isIdle) };
-  }, [m.spaces, matched, mutes, heldOrder]);
+  const isIdle = (sp: HerdrSpace) => !sp.pinned && sp.tree.length > 0 && !matched.get(sp.key)?.length && sp.tree.every((x) => isQuiet(x, mutes, heldOrder));
+  const { busy, idle: quiet } = useHeldSplit(m.spaces, (sp) => sp.key, isIdle, Boolean(p.held));
   return (
     // the list's top level, a size above the workspaces under it as the phone's compact list draws it: the computer's
     // mark in a tile, its name, its states on the right and the chevron at the end; machines stand well apart
@@ -718,10 +729,8 @@ const itemSessions = (x: TreeItem) => ("lead" in x ? x.sessions : [x]);
 function IdleSplit({ foldKey, items, off, ...p }: { foldKey: string; items: TreeItem[]; off?: boolean } & TreeProps) {
   const mutes = useStore((st) => st.mutes);
   const heldOrder = useHeldSeenOrder();
-  const { busy, idle } = useMemo(() => {
-    const quiet = (x: TreeItem) => !off && itemSessions(x).every((s) => isQuiet(s, mutes, heldOrder));
-    return { busy: items.filter((x) => !quiet(x)), idle: items.filter(quiet) };
-  }, [items, off, mutes, heldOrder]);
+  const quiet = (x: TreeItem) => !off && itemSessions(x).every((s) => isQuiet(s, mutes, heldOrder));
+  const { busy, idle } = useHeldSplit(items, (x) => ("lead" in x ? x.key : `${x.machine_id}/${x.session_id}`), quiet, Boolean(p.held));
   const [folded, toggle] = useVisitFold(`${foldKey}/idle-rows`, idle.some((x) => holdsRow(itemSessions(x), p.activeKey)));
   const rows = (list: TreeItem[]) => (
     <WindowedRows<TreeItem>
@@ -735,7 +744,7 @@ function IdleSplit({ foldKey, items, off, ...p }: { foldKey: string; items: Tree
     <>
       {busy.length > 0 && rows(busy)}
       {!folded && rows(idle)}
-      <button type="button" aria-expanded={!folded} onClick={toggle} data-idle-fold className="flex h-7 min-w-0 items-center gap-2 rounded-[7px] px-2 text-left text-label text-ink-3 hover:bg-hover hover:text-ink-2">
+      <button type="button" aria-expanded={!folded} onClick={toggle} data-idle-fold className="flex min-w-0 items-center gap-2 rounded-[7px] px-2 sidebar-row text-left text-label text-ink-3 hover:bg-hover hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
         <Icon name="unfold" size={12} stroke={2.2} className="shrink-0" />
         <span className="shrink-0">{folded ? t("sidebar.more_idle", { count: idle.length }) : t("sidebar.hide_idle", { count: idle.length })}</span>
         {folded && <span className="min-w-0 truncate opacity-80">{idle.slice(0, 6).map((x) => sessionTitle("lead" in x ? x.lead : x)).join(" · ")}</span>}
@@ -749,7 +758,7 @@ function WorkspaceBlock({ sp, online, shellsBySpace, foldIdle, ...p }: { sp: Her
   const wsShells = shellsBySpace?.get(sp.key);
   // New agent in this space: on its computer, in its folder (its terminal's, else where its agents work), as the ⋯ offers
   const cwd = wsShells?.find((x) => x.cwd)?.cwd ?? sp.sessions.find((x) => x.cwd)?.cwd;
-  const add = online && cwd ? () => openNewAgent({ machineId: sp.machineId, cwd }) : undefined;
+  const add = online && cwd && !p.stale ? () => openNewAgent({ machineId: sp.machineId, cwd }) : undefined;
   return (
     <TreeBlock
       foldKey={sp.foldKey}

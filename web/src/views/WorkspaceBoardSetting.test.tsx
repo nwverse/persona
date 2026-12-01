@@ -54,6 +54,7 @@ const sidebarEntry = () => host.querySelector('a[href="/workspace-board"]');
 
 beforeEach(() => {
   enabled = false;
+  localStorage.setItem("fold:pages:more", "0"); // More open: a page that waits under it is drawn
   calls = [];
   resetWorkspaceBoardSettingForTest();
   vi.stubGlobal("fetch", vi.fn(hub));

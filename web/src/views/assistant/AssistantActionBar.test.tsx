@@ -1259,7 +1259,8 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(needs.disabled).toBe(false);
     expect(needs.classList).toContain("text-ink-3");
     expect(needs.querySelector("[aria-hidden]")?.classList).toContain("bg-ink-3");
-    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-accent");
+    // In progress with work going on draws the agents' working arc, not a dot
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
     act(() => needs.click());
     expect(host.textContent).toContain(t("assistant-tasks.tray_empty_pending"));
   });
@@ -1279,9 +1280,10 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(emptyHost.textContent).toContain(t("assistant-tasks.tray_empty_progress"));
     act(() => emptyRoot.unmount());
     emptyHost.remove();
-    // one with work going on is drawn as before
+    // one with work going on is drawn as before: its working arc, never the quiet grey dot
     expect(entry("running").classList).toContain("text-ink");
-    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-accent");
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+    expect(entry("running").querySelector(".bg-ink-3")).toBeNull();
   });
 
   it("closes an open tray on Esc, from its entry or from inside it, with the focus back on the entry and the chat's Esc untouched", () => {

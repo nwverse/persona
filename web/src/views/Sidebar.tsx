@@ -4,6 +4,9 @@ import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowSt
 import { useBotmuxMode } from "../lib/botmux-mode";
 import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
 import { useSpaceOrder } from "../lib/space-order";
+import { useSidebarPrefs } from "../lib/sidebar-pages";
+import { arrangePageList, SidebarPageList } from "./SidebarPageList";
+import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../lib/agents-snapshot";
 import { useSidebarEngaged } from "../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../lib/agent-chat-list";
 import { SectionAdd } from "./SectionAdd";
@@ -89,7 +92,8 @@ import { heldSidesOf, useHeldVersion } from "../lib/use-child-sessions";
 import { NoComputers, useAddComputer } from "./machines/AddComputerEntry";
 import { BADGE_CLASS, DOT_CLASS, splitMenuPages, type GoFn, GroupCount, HISTORY_ICON, holdsRow, morePagesMenu, type NavPage, type NodeMenuFn, pageIconStyle, pageLabel, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup, GroupFoldButton, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
-import { InGroupFill, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
+import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
+import { SnapshotMenu, SnapshotNote } from "./SidebarSnapshot";
 import { GROUP_FILL, groupFill } from "./SidebarTree";
 import { GroupBranch, LooseSection, MachineSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView } from "./SidebarTree";
 import { CollapseButton, PagesTally } from "./SidebarRail";
@@ -344,6 +348,10 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // the built-in pages are a fixed few (icons); the extensions' pages grow with what is installed (rows)
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
+  // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
+  const pagePrefs = useSidebarPrefs();
+  const pageList = useMemo(() => arrangePageList(sections, gridPages, gridMore, pagePrefs), [sections, gridPages, gridMore, pagePrefs]);
+  const pageNotice = useMemo(() => (active ? <HubNoticeLine /> : null), [active]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   // a phone's drawer has the pages as two rows of icons, so its first screen reaches the Agents (#1996)
   const narrow = useMedia(NARROW);
@@ -465,6 +473,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   ) : null;
 
   return (
+    <InSidebarRoot.Provider value>
     <aside data-sidebar-root className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
         {/* the head: the assistant (its menu holds the pages used now and then: Scheduled tasks, Knowledge, Machines,
@@ -490,17 +499,21 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       <div ref={nav} data-sidebar-rows onMouseLeave={() => hover(null)} className="relative isolate flex min-h-0 flex-1 flex-col scroll-pt-16 px-2.5">
         <div ref={track} data-row-scroller data-sidebar-scroller className="relative min-h-0 flex-1 -mx-2.5 overflow-y-auto overscroll-contain px-2.5 pb-3">
         {highlight}
-        {/* Pages are a grid of icons, on a wide screen as in a phone's drawer; every other group (#9071) is a section */}
-        <NavGrid showHubNotice={active} pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
-        {/* extensions' pages (there may be any number) as rows under the built-in icons: each its own line with its whole
-            name and its count at the end, so a new one adds a line instead of crowding the icons or hiding in More */}
-        {extensionPages.length > 0 && (
-          <div className="mb-1 flex flex-col gap-px">
-            {extensionPages.map((p) => <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />)}
-          </div>
+        {narrow ? (
+          <>
+            {/* a phone's drawer: the built-in pages as a grid of icons, so its first screen reaches the Agents (#1996) */}
+            <NavGrid showHubNotice={active} pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
+            {extensionPages.length > 0 && (
+              <div className="mb-1 flex flex-col gap-px">
+                {extensionPages.map((p) => <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />)}
+              </div>
+            )}
+          </>
+        ) : (
+          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} notice={pageNotice} />
         )}
         <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>
-        {sections
+        {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup showHubNotice={active} key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
 
@@ -596,6 +609,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
       <SidebarUsage />
     </aside>
+    </InSidebarRoot.Provider>
   );
 }
 
@@ -845,6 +859,13 @@ function AgentsBlock(props: AgentsBlockProps) {
   // several assistants: the list is the current one's (docs/assistant/managers.md "Clients"), which the hub's paged list
   // cannot ask for, so the complete list is read and filtered here
   const several = useScope().several;
+  // a reload: the last list this browser showed, at once, until the hub answers (lib/agents-snapshot.ts). By to-do and
+  // Highlights need what the hub sends with it, so the snapshot is drawn by machine
+  const snapshot = useAgentsSnapshot();
+  if (snapshot) {
+    const kept: OrdinaryAgentGrouping = grouping === "highlights" || grouping === "todo" ? "machine" : grouping;
+    return <LegacyAgentsBlock {...props} {...display} grouping={kept} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} snapshot={snapshot} />;
+  }
   if (grouping === "highlights") {
     return (
       <HighlightsAgentsBlock
@@ -1068,6 +1089,8 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const heldOrder = useMemo(() => heldOrderFor(visit), [visit]);
   const rootAgents = useSyncExternalStore(runtimeAgents.subscribe, runtimeAgents.getSnapshot, runtimeAgents.getSnapshot);
   const rootRows = rootAgents.rows;
+  // the rows read so far, kept for the next reload (lib/agents-snapshot.ts)
+  useEffect(() => { if (rootAgents.loaded) keepAgentsSnapshot(machines, rootRows); }, [rootAgents.loaded, machines, rootRows]);
   useEffect(() => {
     if (!folded && rootRows.length) noteShownUnseen(needsSeenOf(rootRows, mutes), rootRows);
   }, [folded, rootRows, mutes]);
@@ -1360,7 +1383,7 @@ function retainedActiveSpaces(): ReadonlySet<string> | undefined {
   }
 }
 
-function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, workspaceActions, add = true, foldable = false, grouping, hubUnreachable, chooseGrouping, dimFilters, chatList, displayValue }: AgentsBlockProps & AgentsDisplayProps & { grouping: OrdinaryAgentGrouping; /** useHubUnreachable */ hubUnreachable: boolean; chooseGrouping: (g: AgentGrouping) => void }) {
+function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, workspaceActions, add = true, foldable = false, grouping, hubUnreachable, chooseGrouping, dimFilters, chatList, displayValue, snapshot }: AgentsBlockProps & AgentsDisplayProps & { grouping: OrdinaryAgentGrouping; /** useHubUnreachable */ hubUnreachable: boolean; chooseGrouping: (g: AgentGrouping) => void; /** The last list, drawn until the hub answers: read only. */ snapshot?: AgentsSnapshot }) {
   // the current assistant's computers, agents and to-dos (all of them with one assistant)
   const scope = useScope();
   const sidebarMachines = useStore(selectSidebarMachines);
@@ -1368,17 +1391,20 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   // memory leaves them equal and doesn't draw the block again
   const ownIds = useStore((s) => (scope.several ? scoped(s.machines, scope).map((m) => m.id) : null));
   const machines = useMemo(() => {
+    if (snapshot) return snapshot.machines;
     if (!ownIds) return sidebarMachines;
     const own = new Set(ownIds);
     return sidebarMachines.filter((m) => own.has(m.id));
-  }, [ownIds, sidebarMachines]);
+  }, [ownIds, sidebarMachines, snapshot]);
   const structuralOrder = useMemo(() => machineSessionOrder(machines), [machines]);
   const pagedTransport = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
   // the whole block folds under its title in the sidebar (#2524); the phone's Agents page is the block, it doesn't
   // and opens by itself when ⌘K puts words on the list, so what was asked for is in view (#6589)
   const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" });
   const folded = foldable && blockFolded;
-  const { sessions: every, loaded, error: listError } = useFullAgentSessions(!folded || !pagedTransport);
+  const full = useFullAgentSessions(!folded || !pagedTransport);
+  const { loaded, error: listError } = full;
+  const every = snapshot?.sessions ?? full.sessions;
   const summaryAgents = useAgentSessions();
   const allLaunches = useStore((s) => s.launches);
   const launches = useMemo(() => Object.values(allLaunches).filter((launch) => launch.phase !== "ready"), [allLaunches]);
@@ -1398,6 +1424,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   }, [every, summaryAgents, pagedTransport, folded, inFlightLaunchKeys]);
   const all = useScoped(agents);
   const previewAll = useScoped(previewAgents);
+  // the list as the hub has it now, kept for the next reload (lib/agents-snapshot.ts)
+  useEffect(() => { if (!snapshot && loaded && !hubUnreachable) keepAgentsSnapshot(machines, agents); }, [snapshot, loaded, hubUnreachable, machines, agents]);
   const mutes = useStore((s) => s.mutes);
   const pins = useStore((s) => s.pins);
   const interactions = useStore((s) => s.interactions);
@@ -1553,7 +1581,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const loadingPreview = !loaded && !todosPending && !chatList && !filtered && !hubUnreachable && !listError && previewListed.length > 0;
   // Keep showing progress until the grouping inputs and session list are ready. On an older hub the socket's rows
   // can already be shown while the first GET /sessions is still in flight (#2812).
-  const listNote = hubUnreachable ? <p className="px-2 py-1 text-xs leading-normal text-ink-3">{t("sidebar.agents_offline")}</p>
+  const listNote = snapshot ? null : hubUnreachable ? <p className="px-2 py-1 text-xs leading-normal text-ink-3">{t("sidebar.agents_offline")}</p>
     : !loaded && listError ? <ListError text={agentsReadFailed(listError)} onRetry={retryFullAgentSessions} />
     : shownGrouping === "repo" && !chatList && agentRepos.error ? (
       agentRepos.error.chunk
@@ -1677,7 +1705,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     } catch { /* A blocked or full store still keeps this mount's in-memory placement. */ }
   }, [arrangedSpaces, filtered, shownGrouping, loaded]);
   const { active, idle } = arrangedSpaces;
-  const tree = { machines, reg, hover, activeKey, go, mutes, onSpaceMenu, onRowMenu, onNodeMenu, onNavigate };
+  // `held`: the pointer over the list or focus in it (#11801): busy and idle keep their members while it lasts
+  const tree = { machines, reg, hover, activeKey, go, mutes, onSpaceMenu, onRowMenu, onNodeMenu, onNavigate, held: engaged, stale: Boolean(snapshot) };
 
   // the list menu, the paged list's too (agentListItems); with nothing in it the menu's button goes
   const listItems = agentListItems({
@@ -1708,7 +1737,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         {listItems.length > 0 && (
           <ListMenuButton open={Boolean(listMenu.anchor)} onClick={listMenu.open} />
         )}
-        {add && <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} className={TITLE_ICON_TOUCH} />}
+        {add && !snapshot && <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} className={TITLE_ICON_TOUCH} />}
       </div>
       <Collapse open={!folded} sidebarFold>
         <FilterBar selection={filter} counts={filterTotals} onChoose={choose} />
@@ -1718,14 +1747,15 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {listMenu.anchor && <Menu anchor={listMenu.anchor} onClose={listMenu.close} align="right" items={listItems} />}
       <FoldScope.Provider value={AGENTS_FOLD}>
       <Collapse open={!folded} sidebarFold unclipped>
-      <div inert={folded || undefined}>
+      <div inert={folded || undefined} className={snapshot && !loadingPreview ? "opacity-80" : undefined}>
+      {snapshot && !loadingPreview && <SnapshotNote at={snapshot.at} offline={hubUnreachable} />}
       {/* what filters the list, only while something does: the chips and Reset, Search as Code's plan bar */}
       <AgentFilterChips filters={dimFilters} onChange={setDimFilters} facets={facets} plan={searchPlan} />
       {/* "herdr is not running on <computer>" with "Start" (#1916): before a message to an agent there fails */}
       {/* a GitHub star, once this browser started enough Agents and nothing waits (#5761) */}
       {!folded && <HerdrNotices />}
 
-      {unreadShown.length > 0 && (
+      {unreadShown.length > 0 && !snapshot && (
         <button type="button" onClick={() => setConfirmSeen({ list: unreadShown, release: shown })} className="relative z-10 mt-1 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row text-left transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98] [@media(pointer:coarse)]:min-h-11">
           <span className="flex size-3.5 shrink-0 items-center justify-center text-green"><Icon name="check" size={13} stroke={2.4} /></span>
           <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{markAllSeenLabel()}</span>
@@ -1842,8 +1872,15 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     </SidebarGroup>
       {/* the row's ⋯ (and its right click): pin, rename, mute, the todo it hangs on, close, delete — a long press on iOS
           Safari sends no contextmenu, so nothing lives only there */}
-      {rowMenu && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTargetSession} />}
-      {spaceMenu && (
+      {/* the last list (snapshot): every ⋯ says it waits for the hub; nothing it shows can be changed yet */}
+      {snapshot && (rowMenu || spaceMenu || nodeMenu) && (
+        <SnapshotMenu
+          at={nodeMenu?.at ?? (rowMenu ? rowMenu.at ?? { anchor: rowMenu.anchor } : spaceMenu ? spaceMenu.at ?? { anchor: spaceMenu.anchor } : {})}
+          onClose={() => { setRowMenu(null); setSpaceMenu(null); setNodeMenu(null); }}
+        />
+      )}
+      {rowMenu && !snapshot && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTargetSession} />}
+      {spaceMenu && !snapshot && (
         <SpaceMenu
           sp={spaceMenu.sp}
           anchor={spaceMenu.anchor}
@@ -1855,7 +1892,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
           onLinkTodo={(sp) => setLinkTargetSpace({ machineId: sp.machineId, space: sp.name })}
         />
       )}
-      {nodeMenu && <NodeMenu node={nodeMenu.node} at={nodeMenu.at} header={nodeMenu.header} onClose={() => setNodeMenu(null)} changed={() => { void refresh().catch(() => {}); void refreshPanes(); }} />}
+      {nodeMenu && !snapshot && <NodeMenu node={nodeMenu.node} at={nodeMenu.at} header={nodeMenu.header} onClose={() => setNodeMenu(null)} changed={() => { void refresh().catch(() => {}); void refreshPanes(); }} />}
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
       {renamingSpace && <RenameSpaceDialog open session={renamingSpace} onClose={() => setRenamingSpace(null)} />}
       {deleting && <DeleteSessionDialog open session={deleting} machineName={machineWithHub(deleting.machine_id, machines)} onClose={() => setDeleting(null)} />}

@@ -6,7 +6,8 @@ import { AssistantAvatar } from "../ui/AssistantAvatar";
 import { Menu, type MenuItem } from "../ui/atoms";
 import { type IconName } from "../ui/icons";
 import { ASSISTANT_MENU_WIDTH } from "../ui/menu-model";
-import type { NavPage } from "./SidebarParts";
+import { pageIconStyle, type NavPage } from "./SidebarParts";
+import { NavPageIcon } from "./extensions/NavPageIcon";
 import { setTheme, useTheme, type Theme } from "./theme";
 
 interface BaseProps {
@@ -87,7 +88,12 @@ function SidebarMenu(props: SidebarProps) {
   const pageRows: MenuItem[] = pages.map((p, i) => ({
     key: `page:${p.k}`,
     label: p.label,
-    icon: p.icon,
+    // its icon in its color (#10822); the open one keeps the open row's ink
+    lead: (
+      <span className={p.k === activeKey ? "text-ink" : "text-ink-3"} style={pageIconStyle(p.color, p.k === activeKey)}>
+        <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} manager={p.manager} size={14} templateSize={15} />
+      </span>
+    ),
     hint: p.hint,
     badge: typeof p.badge === "number" ? p.badge : undefined,
     badgeLabel: p.badgeLabel,

@@ -64,18 +64,21 @@ describe("sidebar count explanations", () => {
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
 
+    // the page list's row: the count at its end in the attention tone (the digit hidden from a screen reader), its words
+    // in the tooltip and, unseen, after the page's name, so the row is spoken as the name and what the count means
+    const badge = (a: HTMLAnchorElement) => [...a.querySelectorAll("span[aria-hidden]")].find((el) => el.textContent === "1" && el.childElementCount === 0)?.parentElement;
     const home = link("/overview");
     expect(home.title).toBe(said);
     expect(home.querySelector(".sr-only")?.textContent).toBe(said);
-    expect(home.querySelector(".sr-only")?.previousElementSibling?.getAttribute("aria-hidden")).toBe("true");
-    expect(home.querySelector(".sr-only")?.previousElementSibling?.textContent).toBe("1");
-    expect(home.querySelector(".sr-only")?.parentElement?.className).toContain("text-attention");
+    expect(home.textContent).toBe(`${page}1${said}`);
+    expect(badge(home)?.className).toContain("text-attention");
 
     const inboxSaid = t("sidebar.inbox_badge_title", { count: 1 });
     const inbox = link("/inbox");
     expect(inbox.title).toBe(inboxSaid);
     expect(inbox.querySelector(".sr-only")?.textContent).toBe(inboxSaid);
-    expect(inbox.querySelector(".sr-only")?.previousElementSibling?.getAttribute("aria-hidden")).toBe("true");
+    expect(inbox.textContent).toBe(`${t("sidebar.nav_inbox")}1${inboxSaid}`);
+    expect(badge(inbox)?.className).toContain("text-attention");
 
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();

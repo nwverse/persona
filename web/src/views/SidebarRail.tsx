@@ -14,6 +14,8 @@ import { takeFocusHandoff, toggleSidebarColumn } from "../lib/layout";
 import { CURRENT_ROW, DOT_CLASS, morePagesMenu, pageLabel, type NavPage, pageIconStyle, splitMenuPages, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { AssistantSwitcher } from "./AssistantSwitcher";
 import { NavPageIcon } from "./extensions/NavPageIcon";
+import { useSidebarPrefs } from "../lib/sidebar-pages";
+import { arrangePageList, railPageRuns } from "./SidebarPageList";
 import { requestDirectWaiting } from "../lib/direct-waiting";
 import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { useMainWaiting } from "./assistant/use-main-waiting";
@@ -69,10 +71,14 @@ const RAIL_ITEM = "touch-hit relative flex size-9 shrink-0 items-center justify-
  * conversations are what fold away; ⌘K finds any of them.
  */
 export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean }) {
-  const { phase, online, total, main, pages: allPages, more: allMore } = useNavPages();
+  const { phase, online, total, main, pages: allPages, more: allMore, sections } = useNavPages();
   // the open sidebar's order, standing up: the assistant (its menu holds the pages used now and then), search, the main
-  // chat and a new chat, then the daily pages; the menu's pages are not repeated as icons
-  const { gridPages: pages, gridMore: more, menuPages } = splitMenuPages(allPages, allMore);
+  // chat and a new chat, then the pages in the open sidebar's groups, a line between groups (P-D4); a folded group's
+  // pages and More wait behind the rail's More; the menu's pages are not repeated as icons
+  const { menuPages } = splitMenuPages(allPages, allMore);
+  const prefs = useSidebarPrefs();
+  const { gridPages, gridMore } = splitMenuPages(sections.find((g) => !g.id)?.pages ?? [], allMore);
+  const { runs, tucked: more } = railPageRuns(arrangePageList(sections, gridPages, gridMore, prefs));
   const hasAssistant = useStore((s) => Boolean(s.assistant));
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
@@ -130,7 +136,9 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
       </div>
       <span aria-hidden className="my-2 h-px w-6 shrink-0 bg-line" />
       <nav aria-label={t("sidebar.pages")} className="flex min-h-0 w-full flex-1 flex-col items-center gap-0.5 overflow-y-auto overscroll-contain">
-        {pages.map((p) => link(
+        {runs.flatMap((run, i) => [
+          ...(i > 0 ? [<span key={`rule:${i}`} aria-hidden className="my-1 h-px w-5 shrink-0 bg-line" />] : []),
+          ...run.map((p) => link(
           p.k,
           p.to,
           pageLabel(p),
@@ -138,7 +146,8 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
           p.badge !== undefined ? <span aria-hidden className={cx("absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-canvas", DOT_CLASS[p.badgeTone ?? "accent"])} /> : null,
           [p.title ?? p.label, p.badge ?? p.hint].filter((x) => x !== undefined).join(" · "),
           p.color,
-        ))}
+        )),
+        ])}
         {more.length > 0 && (
           <button
             type="button"

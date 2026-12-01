@@ -130,6 +130,9 @@ type NavRowProps = { onMenu?: (at: MenuAt, el: HTMLElement, button: boolean) => 
 /** Rows on a group's fill (SidebarTree GROUP_FILL): the sidebar's gliding hover box is drawn behind the fill, so such a
  *  row lights itself on hover, the same colour. */
 export const InGroupFill = createContext(false);
+/** Rows inside the sidebar (data-sidebar-root), where a pointer's hover card (SidebarRowHover) names an Agent's tab; any
+ *  other list of rows (the Agents page) has no card, so the row's end names it. */
+export const InSidebarRoot = createContext(false);
 
 /** State cards' stripe down a card's side: its state's colour, grey when nothing goes on. */
 type Stripe = "needs" | "error" | "working" | "done" | "idle";
@@ -460,9 +463,12 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   const associatedTab = hasTabAssociation && !primaryTab ? tabLabel(s) : "";
   // A structural tab row keeps its old plain-text fallback.
   const structuralTabHint = !hasTabAssociation && tabFallback || (tab && !primaryTab ? tabLabel(s) : "");
-  // the tab an Agent is associated with is in its hover card, not the row's end: capped beside the source mark it only
-  // ever read as one character and an ellipsis ("标…"), and it took the title's room
-  const tail = [hintFull ? hint : "", structuralTabHint].filter(Boolean).join(" · ");
+  // the tab an Agent is associated with is in the sidebar's hover card, not the row's end: capped beside the source mark
+  // it only ever read as one character and an ellipsis ("标…"), and it took the title's room. Lists without the card
+  // (the Agents page, wide) keep it at the end.
+  const hoverCard = useContext(InSidebarRoot);
+  const tabIdentity = associatedTab && !hoverCard ? t("sidebar.tab_named", { label: associatedTab }) : "";
+  const tail = [hintFull ? hint : "", tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -601,7 +607,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {/* with the mark, the title sits in the column whether a second line shows or not: the same element through a
           workflow's start and end, so the mark does not fade in again */}
       {holdSides && <HoldSides mid={row.machine_id} sid={row.session_id} />}
-      {ultra || detail.length > 0 || stall || undelivered || style !== "list" || !thin && (workflow || line || sideLine || childLine || plan) ? (
+      {ultra || detail.length > 0 || stall || undelivered || style !== "list" || (thin && subline) || !thin && (workflow || line || sideLine || childLine || plan) ? (
         <span className={cx("flex flex-1 flex-col", titleMin, titleFirst)}>
           {ultra ? (
             <span className="flex min-w-0 items-center gap-1">
@@ -624,7 +630,8 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {style === "avatar" && (s.space_name || s.cwd) && <span className="truncate text-submeta leading-4 text-ink-3">{s.space_name || baseName(s.cwd)}</span>}
           {/* one line per Agent: what it said, a question's lead, side sessions and sub-agents are in its hover card; what
               went wrong (a stall, an undelivered message) and the details asked for in Settings still show */}
-          {!thin && line && <SecondLine line={line} draft={!!draft} />}
+          {/* a one-line row keeps only a line its list asks for (Highlights' reason) */}
+          {(!thin || subline) && line && <SecondLine line={line} draft={!!draft} />}
           {!thin && sideLine && <SideUnreadLine sides={sidesUnread} count={sideCount} open={openSide} />}
           {!thin && rollup && childLine && (
             <span
@@ -697,13 +704,13 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         </span>
       ) : after ? (
         <span className={cx("flex flex-1 items-baseline gap-1.5", titleMin, titleFirst)}>
-          <span className={cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", (st === "unread" || st === "needs_you") && !active && "font-medium text-ink")}>
+          <span className={cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink")}>
             {displayTitle}
           </span>
           {after}
         </span>
       ) : (
-        <span className={cx("flex-1 truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", (st === "unread" || st === "needs_you") && !active && "font-medium text-ink")}>
+        <span className={cx("flex-1 truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink")}>
           {displayTitle}
         </span>
       )}
