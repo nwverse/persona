@@ -684,6 +684,11 @@ type codexListPass struct {
 	// agentKinds maps a session id listed in this pass to its row's agent kind. Transcript lookup uses it to skip a TRAE
 	// probe for a row sessionListIn already knows belongs to another agent. Nil/untagged ids keep the probe.
 	agentKinds map[string]string
+	// liveClaudes holds a single liveClaudes() scan for the whole pass so decorateIn and claudeSessions
+	// do not re-glob and re-stat every sessions/<pid>.json for each row in the list (#19312).
+	liveClaudesSet bool
+	liveClaudes    []claudeProc
+	liveClaudeByID map[string]claudeProc
 }
 
 func (p *codexListPass) markHomeUnavailable(home string) {
@@ -1059,6 +1064,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 			s.Capabilities.Send, s.Capabilities.Attach = t.parent == "", t.parent == ""
 			s.Capabilities.Approve, s.Capabilities.Interrupt = t.joined, t.turn != "" && t.parent == ""
+			if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
+				s.SetExternalTurn(true)
+			}
 			s.ReadOnlyReason = ""
 			if t.parent != "" {
 				s.ReadOnlyReason = "仅查看：这个子 Agent 由父 Agent 驱动"
@@ -1071,6 +1079,28 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			n.codexRewindRow(id, &s)
 		} else if err != errCodexNoOwner {
 			ownerAmbiguous = true
+			if err == errCodexMultipleOwners {
+				if summary, ok := n.codexLoadedSummary(id); ok {
+					if summary.status != "" && summary.status != proto.StatusOffline {
+						s.Status = summary.status
+					}
+					if summary.title != "" {
+						s.Title = summary.title
+					}
+					if summary.cwd != "" {
+						s.Cwd = summary.cwd
+					}
+					if summary.model != "" {
+						s.Model = summary.model
+					}
+					if summary.parent != "" && s.ParentThreadID == "" {
+						s.ParentThreadID = summary.parent
+					}
+					if (summary.status == proto.StatusWorking || summary.status == proto.StatusBlocked) && summary.externalTurn {
+						s.SetExternalTurn(true)
+					}
+				}
+			}
 			s.ReadOnlyReason = err.Error()
 		} else if codexDesktopChatIn(src, pass) {
 			// Retain App identity and grouping when an update removes its bus, including database-only chats.

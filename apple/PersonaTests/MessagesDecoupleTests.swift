@@ -257,7 +257,7 @@ struct MessagesDecoupleTests {
     }
 
     @Test("AppTab.messages acts as first-class tab while preserving legacy .feishu alias and persisted rawValue")
-    func firstClassMessagesTabAndShellRouting() {
+    @MainActor func firstClassMessagesTabAndShellRouting() {
         #expect(AppTab.messages == .feishu)
         #expect(AppTab(rawValue: "feishu") == .messages)
 
@@ -280,7 +280,7 @@ struct MessagesDecoupleTests {
     }
 
     @Test("LarkChatView.client preserves non-primary messaging source for outbox sends and chat-scoped actions")
-    func chatClientPreservesExplicitNonPrimarySource() throws {
+    @MainActor func chatClientPreservesExplicitNonPrimarySource() throws {
         let hubURL = URL(string: "https://multisource-send-\(UUID().uuidString.lowercased()).example.test")!
         let base = APIClient(config: ServerConfig(url: hubURL, token: "test-token"))
         let primary = try JSON.decoder.decode(

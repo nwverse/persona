@@ -116,8 +116,19 @@
   "manager_older_version": "版本落后",
   "manager_version_lag_hint": "该助手仍在运行低于本机 node 的旧版本，请重启其管理服务以应用更新。",
   "configuration": "配置",
+  "persona_sessions_only": "仅显示 Persona 会话",
+  "persona_sessions_hint": "适用于此 Hub 上的所有机器。在 Agents 和历史记录中，仅显示 Persona 启动或派生的会话。",
+  "persona_sessions_defaults": "首次更改后，此开关会覆盖各机器的配置文件默认值。",
+  "persona_sessions_load_failed": "无法读取会话显示设置：{error}",
+  "persona_sessions_save_failed": "无法保存会话显示设置：{error}",
   "other_workspaces": "其他工作空间",
   "no_other_workspaces": "暂无其他工作空间",
   "workspaces_loading": "正在加载工作空间…",
-  "workspaces_failed": "无法加载全部工作空间，稍后将自动重试。"
+  "workspaces_failed": "无法加载全部工作空间，稍后将自动重试。",
+  "channel_health": "渠道状态",
+  "channel_ok": "可用",
+  "channel_not_logged_in": "未登录",
+  "channel_failing": "异常",
+  "channel_repairing": "修复中",
+  "channel_not_logged_in_hint": "仍可通过托管渠道继续使用该引擎。"
 }

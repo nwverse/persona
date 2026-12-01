@@ -83,6 +83,23 @@ describe("ultracode on the plan card", () => {
     expect(sent()).toBeUndefined();
   });
 
+  it("distinguishes an inherited default from explicit off and on", async () => {
+    await render(<PlanCard plan={plan([task({ launcher: "claude" }), task({ launcher: "claude", ultracode: false })])} />);
+    expect(chips()[0]?.textContent).toBe("ultracode 默认");
+    expect(chips()[1]?.textContent).toBe("ultracode 已关闭");
+    await click(chips()[0]);
+    expect(chips()[0]?.textContent).toBe("ultracode 已开启");
+  });
+
+  it("does not offer Claude Code ultracode for a known Codex launch", async () => {
+    await render(<PlanCard plan={plan([task({ launcher: "codex", effort: "high" })])} />);
+    expect(chips()).toHaveLength(0);
+    await click(byText("编辑")[0]);
+    expect(editSwitches()).toHaveLength(0);
+    await click(startInDialog());
+    expect(sent()?.[0]).not.toHaveProperty("ultracode");
+  });
+
   it("sends true / false for the tasks whose chip changed, nothing for the others", async () => {
     await render(<PlanCard plan={plan([task(), task({ title: "重构", ultracode: true }), task({ title: "文档" })])} />);
     await click(chips()[0]);
@@ -149,12 +166,12 @@ describe("ultracode on the plan card", () => {
   });
 
   it("does not count the card's own choice as a change to throw away in 改一下", async () => {
-    const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
     await render(<PlanCard plan={plan([task()])} />);
     await click(chips()[0]);
     await click(byText("编辑")[0]);
     await click(byText("取消")[0]);
-    expect(ask).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="plan-edit"]')).toBeNull();
+    expect(document.querySelector("[data-confirm-message]")).toBeNull();
     expect(chips()[0].getAttribute("aria-pressed")).toBe("true"); // the card keeps it
   });
 });

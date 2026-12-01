@@ -20,6 +20,7 @@ import kotlinx.serialization.json.int
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.StandingMemoryBytes
 
@@ -176,5 +177,67 @@ class AssistantSetupTest {
 
         val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
         assertFalse("memory_extension_standing_bytes" in emptyUpdate)
+    }
+
+    @Test fun memoryDreamingDecodesBooleanOrAbsentAndWritesSparseUpdate() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.memoryDreaming)
+        val explicitNull = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("memory_dreaming", kotlinx.serialization.json.JsonNull)
+        })
+        assertNull(explicitNull.memoryDreaming)
+
+        for (value in listOf(false, true)) {
+            val read = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+                put("memory_dreaming", value)
+            })
+            assertEquals(value, read.memoryDreaming)
+
+            val update = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(memoryDreaming = value)).jsonObject
+            assertEquals(setOf("memory_dreaming"), update.keys)
+            assertEquals(value, update.getValue("memory_dreaming").jsonPrimitive.boolean)
+        }
+
+        val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("memory_dreaming" in emptyUpdate)
+    }
+
+    @Test fun orchestrationPolicyDecodesKnownUnknownAbsentAndWritesSparseUpdate() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.orchestrationPolicy)
+        assertNull(older.effectiveOrchestrationPolicy)
+
+        val blank = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "")
+        })
+        assertEquals(OrchestrationPolicy.Unknown(""), blank.orchestrationPolicy)
+        assertNull(blank.effectiveOrchestrationPolicy)
+
+        val guided = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "guided")
+        })
+        assertEquals(OrchestrationPolicy.Guided, guided.orchestrationPolicy)
+        assertEquals(OrchestrationPolicy.Guided, guided.effectiveOrchestrationPolicy)
+
+        val modelLed = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "model_led")
+        })
+        assertEquals(OrchestrationPolicy.ModelLed, modelLed.orchestrationPolicy)
+        assertEquals(OrchestrationPolicy.ModelLed, modelLed.effectiveOrchestrationPolicy)
+
+        val future = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+            put("orchestration_policy", "custom_future")
+        })
+        assertEquals(OrchestrationPolicy.Unknown("custom_future"), future.orchestrationPolicy)
+        assertEquals(OrchestrationPolicy.Unknown("custom_future"), future.effectiveOrchestrationPolicy)
+
+        for (policy in OrchestrationPolicy.OPTIONS) {
+            val update = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(orchestrationPolicy = policy)).jsonObject
+            assertEquals(setOf("orchestration_policy"), update.keys)
+            assertEquals(policy.wire, update.getValue("orchestration_policy").jsonPrimitive.content)
+        }
+
+        val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
+        assertFalse("orchestration_policy" in emptyUpdate)
     }
 }

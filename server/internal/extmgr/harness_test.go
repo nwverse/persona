@@ -103,6 +103,8 @@ func (tm *testModels) launcher(name, base, key string) {
 func (tm *testModels) answer(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 	var out any
 	switch method {
+	case assistantwire.MethodOutboundPrivacy:
+		out = assistantwire.OutboundPrivacyResult{Clear: true}
 	case assistantwire.MethodModelsUsable:
 		out = map[string]any{"usable": tm.usable.Load()}
 	case assistantwire.MethodModelsLauncherHTTP:
@@ -376,6 +378,11 @@ func (h *Manager) routes() http.Handler {
 		}
 		set(extwire.HeaderLang, string(i18n.FromRequest(r).Or(h.userLang())))
 		set(extwire.HeaderRemote, remoteIP(r).String())
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/-/auth/loopback") && remoteIP(r).IsLoopback() && r.TLS == nil {
+			if origin, ok := extwire.LoopbackOriginFromHost(r.Host); ok {
+				set(extwire.HeaderLoopbackOrigin, origin)
+			}
+		}
 		r.Header.Del("Authorization") // the hub's credentials stay with the hub (relayToManager)
 		r.Header.Del("Cookie")
 		q := r.URL.Query()
@@ -450,6 +457,24 @@ func (s *memStore) PutSetting(_ context.Context, key string, v any) error {
 	}
 	s.settings[key] = raw
 	return nil
+}
+
+func (s *memStore) UpdateSetting(_ context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.settings[key]
+	next, err := edit(current)
+	switch {
+	case err != nil:
+		return nil, err
+	case next == nil:
+		return current, nil
+	}
+	if s.settings == nil {
+		s.settings = map[string]json.RawMessage{}
+	}
+	s.settings[key] = next
+	return next, nil
 }
 
 // fakeAssistant is the assistant in the manager's process, for the tests that need one: what it was asked (method →

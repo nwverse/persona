@@ -5,16 +5,19 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { formatDate, t } from "../../i18n";
 import { getFeedState, loadFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { setAgentOpenMode } from "../../lib/agent-open";
 import { closePanel, getPanel } from "../../lib/panel";
 import { loadPages } from "../../lib/lazy-page";
-import { getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
+import { getSession, getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
 import { interactionID } from "../../lib/ids-wire";
 import type { Todo } from "../../lib/todos";
 import { stateName } from "../../lib/state-labels";
+import { ago } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
+import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
 import { AssistantActionBar, DOCK_CAPSULE, FeedLineView, TaskDock } from "./Tasks";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -34,6 +37,9 @@ let moreTodos: Todo[];
 let moreSessions: Session[];
 let moreInteractions: Interaction[];
 let mainChat: string | undefined;
+/** The assistant's conversations and other fields of GET /assistant, answered once a test sets `mainChat`. */
+let moreConversations: Session[];
+let assistantExtra: Record<string, unknown>;
 const feed: FeedItem[] = [
   { id: "tray-plan-event", conversation, at, kind: "plan", ref: plan.id },
   { id: "tray-task-event", conversation, at, kind: "task", ref: "tray-task" },
@@ -49,11 +55,13 @@ beforeEach(async () => {
   moreSessions = [];
   moreInteractions = [];
   mainChat = undefined;
+  moreConversations = [];
+  assistantExtra = {};
   todo = { id: "tray-task", title: "Demo task", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, pr_url: "https://github.com/example/demo/pull/42", agents: [{ machine_id: "demo", session_id: "worker", linked_at: at }], supervision: { supervisor: conversation, progress: { kind: "progress", step: 2, steps: 5, text: "Run the checks", at } } };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
     if (init?.method && init.method !== "GET") writes.push(path);
-    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: [] } : {};
+    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
   await act(async () => {
@@ -74,6 +82,8 @@ afterEach(() => {
   setAgentOpenMode("panel");
   closePanel();
   reset();
+  resetRoster();
+  resetManagerChoice();
   delete getFeedState().plans[plan.id];
   delete getFeedState().feeds[conversation];
   delete getFeedState().taskCards[conversation];
@@ -534,9 +544,9 @@ describe("Assistant Needs you / In progress trays", () => {
   it("draws the dispatched Agent as a hand-off card that opens it in the side panel, or its page set to Full page, not the In progress tray (#3700, #5096, #5424)", () => {
     const card = host.querySelector<HTMLButtonElement>('[data-handoff-card="demo/worker"]')!;
     expect(card.tagName).toBe("BUTTON");
-    // the Agent's own title, New (the plan started it), and its state
+    // the Agent's own title, Started, and its state
     expect(card.textContent).toContain("Demo agent");
-    expect(card.querySelector('[data-handoff-wake="created"]')?.textContent).toBe(t("assistant-tasks.handoff_wake_created"));
+    expect(card.querySelector('[data-handoff-wake="started"]')?.textContent).toBe(t("assistant-tasks.handoff_wake_started"));
     expect(card.querySelector('[data-handoff-state="working"]')).not.toBeNull();
     act(() => card.click());
     expect(getPanel()).toEqual({ kind: "agent", mid: "demo", sid: "worker" });
@@ -871,6 +881,66 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(writes.filter((path) => path.includes("message"))).toEqual([]);
   });
 
+  it("tells on a folded Needs you row when it was asked and its deadline, amber before it and red past it (#18758)", async () => {
+    const row = () => host.querySelector<HTMLElement>('button[data-needs-row="task:tray-task"] [data-needs-time]');
+    const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
+    // half an hour left on a decision asked an hour ago
+    todo = { ...todo, ask: { ...ask, deadline: "2026-11-10T09:30:00Z", default: "taken" }, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const asked = t("assistant-tasks.time_asked", { when: ago(at, now.getTime()) });
+    expect(row()?.textContent).toBe(`${asked} · ${t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 30 }) })}`);
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.className).toContain("text-orange");
+    // past its deadline, one that is never taken by default says it still waits, in red
+    todo = { ...todo, ask: { ...ask, deadline: "2026-11-10T07:00:00Z", default: "never" } };
+    await act(async () => putTodo(todo));
+    expect(row()?.textContent).toBe(`${asked} · ${t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 2 }) })} · ${t("assistant-tasks.time_still_waiting")}`);
+    expect([...row()!.querySelectorAll('[data-time-tone="overdue"]')].every((el) => el.className.includes("text-red"))).toBe(true);
+    // an opened row answers in place: its time line is folded away with its summary line
+    await openRows("task:tray-task");
+    expect(host.querySelector("[data-needs-time]")).toBeNull();
+    // folded again later, it reads the clock at once rather than a minute later
+    vi.setSystemTime(new Date("2026-11-10T11:00:00Z"));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-needs-open] button[aria-expanded="true"]')!.click());
+    expect(row()?.textContent).toContain(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 4 }) }));
+  });
+
+  it("turns a folded row's last minute to past due when its deadline passes, without reopening it (#18758)", async () => {
+    const row = () => host.querySelector<HTMLElement>('button[data-needs-row="task:tray-task"] [data-needs-time]');
+    // 61 s before: a whole minute left; it turns to under a minute at the minute's turn, not at the next tick
+    todo = { ...todo, ask: { outcome: "decide" as const, verdict: "Choose", recommend: "A", asked_at: at, deadline: "2026-11-10T09:01:00.300Z", default: "never" }, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => entry("needs").click());
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.textContent).toBe(t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 1 }) }));
+    vi.setSystemTime(new Date("2026-11-10T09:00:10Z"));
+    await act(() => new Promise((done) => setTimeout(done, 600)));
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.textContent).toBe(t("assistant-tasks.time_left_under_minute"));
+    // and at the deadline itself to past due (a deadline 0.3 s ahead, so the turn's timer fires within the test)
+    todo = { ...todo, ask: { ...todo.ask!, deadline: "2026-11-10T09:00:10.300Z" } };
+    await act(async () => putTodo(todo));
+    vi.setSystemTime(new Date("2026-11-10T09:00:11Z"));
+    await act(() => new Promise((done) => setTimeout(done, 600)));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_just_overdue"));
+    // a refresh that brings a deadline already passed reads the clock then, not at the last minute's tick
+    todo = { ...todo, ask: { ...todo.ask!, asked_at: "2026-11-10T08:30:00Z", deadline: "2026-11-10T08:55:00Z" } };
+    vi.setSystemTime(new Date("2026-11-10T09:10:00Z"));
+    await act(async () => putTodo(todo));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_minutes", { count: 15 }) }));
+  });
+
+  it("dates a Needs you row by its card, and an expired question by when it was asked, not when it became a to-do (#18758)", async () => {
+    moreInteractions = [{ id: "ix-1", machine_id: "demo", session_id: "worker", kind: "permission", created_at: "2026-11-10T08:48:00Z", tool_name: "Bash", summary: "npm test" } as Interaction];
+    const question = { id: "todo_ask_q1", title: "Merge the release PR now?", origin: conversation, created_at: "2026-11-10T08:55:00Z", updated_at: "2026-11-10T08:55:00Z",
+      ask: { outcome: "decide" as const, verdict: "Merge the release PR now?", question: "Merge the release PR now?", asked_at: "2026-11-08T14:05:00Z", questions: [{ question: "Merge the release PR now?" }] } } as Todo;
+    moreTodos = [question];
+    await act(async () => { await refresh(); await refreshTodos(); });
+    await act(async () => entry("needs").click());
+    const time = (key: string) => host.querySelector(`button[data-needs-row="${key}"] [data-needs-time]`)?.textContent;
+    expect(time("task:tray-task")).toBe(ago("2026-11-10T08:48:00Z", now.getTime()));
+    const yesterday = formatDate(Date.parse("2026-11-08T14:05:00Z"), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    expect(time("task:todo_ask_q1")).toBe(t("assistant-tasks.time_asked", { when: yesterday }));
+  });
+
   it("removes a directly finished decision from Needs you without sending or accepting anything", async () => {
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
@@ -1138,6 +1208,37 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => titleButton.click());
     expect(opened()).toBe(`/s/demo/${sid}`);
     expect(writes).toEqual([]);
+  });
+
+  it.each([
+    { configuration: "one manager", manager: "assistant", search: "?machine=review-box" },
+    { configuration: "two managers", manager: "review-manager", search: "?machine=review-box&manager=review-manager" },
+  ])("opens the background supervisor outside the paged sessions list with $configuration", async ({ manager, search }) => {
+    const sid = "background-supervisor";
+    const mid = "review-box";
+    const managers = [{ id: "assistant", name: "Persona", online: true }];
+    if (manager !== "assistant") managers.push({ id: manager, name: "Review assistant", online: true });
+    mainChat = conversation;
+    assistantExtra = { background_supervisor: sid };
+    moreInteractions = [{
+      id: "ix-supervisor", machine_id: mid, session_id: sid, manager, kind: "question", created_at: at,
+      questions: [{ question: "Which change should be reviewed?", options: null }],
+    }];
+    await act(async () => {
+      setRoster({ managers, default: "assistant" });
+      chooseManager(manager);
+      Object.assign(getState(), { features: ["sessions_list"] });
+      await refresh();
+    });
+    expect(getState().sessionSummaries.map((session) => session.session_id)).toEqual(["worker"]);
+    expect(getSession(mid, sid)).toBeUndefined();
+
+    const key = `agent:${mid}/${sid}`;
+    act(() => entry("needs").click());
+    await openRows(key);
+    const title = host.querySelector<HTMLButtonElement>(`[data-needs-row="${key}"] button[data-needs-title]`)!;
+    act(() => title.click());
+    expect(opened()).toBe(`/persona/${sid}${search}`);
   });
 
   it("keeps an expanded task question's free-text draft editable without sending it", async () => {
@@ -1655,5 +1756,107 @@ describe("Assistant Needs you / In progress trays", () => {
       dockHost.remove();
       act(() => resetManagerChoice());
     }
+  });
+});
+
+describe("Task rows opened by another conversation (#18618)", () => {
+  const side = { machine_id: "demo", session_id: "side-chat", title: "Quarterly pricing research", cwd: "/demo", state: "idle", status: "idle", updated_at: at, assistant: true } as Session;
+  const shortName = "Quarterly p…";
+  const sources = (row: Element) => [...row.querySelectorAll<HTMLElement>("[data-task-source]")];
+  const slot = (title: string) => [...host.querySelectorAll("[data-task-slot]")].find((r) => r.querySelector(".font-semibold")?.textContent === title)!;
+  const needsRow = (id: string) => host.querySelector(`[data-needs-row="task:${id}"]`)!;
+  const decision = (id: string, origin: string, supervisor = origin): Todo => ({
+    id, title: `Decide ${id}`, origin, quiet: true, created_at: at, updated_at: at,
+    supervision: { state: "needs_user", supervisor },
+    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A" }, { label: "B" }] },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  });
+
+  it("labels the main chat's In progress rows another conversation opened, before the To-do chip, and opens it there", async () => {
+    mainChat = conversation;
+    const trip = { ...side, session_id: "trip-chat", title: "Trip", space: "trips" } as Session;
+    moreConversations = [side, trip];
+    const agents = [{ machine_id: "demo", session_id: "quiet-worker", linked_at: at }];
+    moreTodos = [
+      { ...todo, id: "side-task", title: "Rank tuning", origin: "side-chat", plan_id: undefined, stage: "merge", agents, supervision: undefined },
+      // no origin: the supervising conversation is the source
+      { ...todo, id: "supervised-task", title: "Supervised elsewhere", origin: undefined, plan_id: undefined, agents, supervision: { supervisor: "side-chat" } },
+      { ...todo, id: "trip-task", title: "Book the trip", origin: "trip-chat", plan_id: undefined, agents, supervision: undefined },
+    ];
+    await act(async () => {
+      await refresh();
+      await refreshTodos();
+      upsertSession({ machine_id: "demo", session_id: "quiet-worker", title: "Quiet agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    act(() => entry("running").click());
+    const row = slot("Rank tuning");
+    // one beside the title, one leading the subtitle line; the row's width shows one of them
+    const [inline, narrow] = sources(row);
+    expect(sources(row)).toHaveLength(2);
+    expect(inline.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    expect(inline.title).toBe(t("assistant-tasks.source_from", { name: side.title }));
+    expect(inline.getAttribute("role")).toBe("link");
+    expect(narrow.textContent).toBe(inline.textContent);
+    const chip = row.querySelector("[data-task-todo-state]")!;
+    expect(chip.textContent).toBe(t("assistant-tasks.todo_chip", { state: t("assistant-tasks.todo_waiting_merge") }));
+    expect(inline.parentElement).toBe(chip.parentElement);
+    expect(inline.compareDocumentPosition(chip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(narrow.parentElement).not.toBe(chip.parentElement);
+    // the row's width shows one of the two (a container query jsdom does not evaluate)
+    expect(inline.className).toContain(SOURCE_INLINE);
+    expect(narrow.className).toContain(SOURCE_NARROW);
+    expect(sources(slot("Supervised elsewhere"))[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    // this conversation's own task says nothing
+    expect(sources(slot("Demo task"))).toHaveLength(0);
+    act(() => inline.click());
+    expect(opened()).toContain("/side-chat");
+    expect(getPanel()).toBeNull();
+    // a space's conversation opens on its track, where its tasks show
+    act(() => sources(slot("Book the trip"))[0].click());
+    expect(opened()).toContain("/tracks/trips/trip-chat");
+    expect(getPanel()).toBeNull();
+  });
+
+  it.each([true, false])("does not repeat the source inside a Needs you group headed by it (grouping on=%s)", async (folded) => {
+    mainChat = conversation;
+    moreConversations = [side];
+    assistantExtra = { main_background_folded: folded };
+    // the third is supervised by another conversation than the one that opened it: its heading names the supervisor
+    moreTodos = [decision("side-review", "side-chat"), decision("gone-review", "gone-chat"), decision("handed-review", "side-chat", "gone-chat")];
+    await act(async () => refresh());
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const row = needsRow("side-review");
+    expect(row).not.toBeNull();
+    const gone = needsRow("gone-review");
+    const handed = needsRow("handed-review");
+    expect(sources(handed)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    if (folded) {
+      expect(row.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("side-chat");
+      expect(sources(row)).toHaveLength(0);
+      expect(sources(gone)).toHaveLength(0);
+      expect(handed.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("gone-chat");
+    } else {
+      expect(row.closest("[data-needs-supervisor]")).toBeNull();
+      expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+      // a conversation the page knows nothing of: the groups' word, and nothing to open
+      const unknown = sources(gone)[0];
+      expect(unknown?.textContent).toBe(t("assistant-tasks.source_from", { name: t("assistant-tasks.needs_group_another") }));
+      expect(unknown?.getAttribute("role")).toBeNull();
+    }
+  });
+
+  it("labels a verification the main chat opened in the conversation supervising it", async () => {
+    mainChat = "main-chat";
+    moreTodos = [{
+      id: "verify-from-main", title: "Check the main chat's work", quiet: true, origin: "main-chat", created_at: at, updated_at: at,
+      supervision: { state: "user_check", supervisor: conversation },
+      ask: { verdict: "Please verify the result", asked_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 },
+    }];
+    await act(async () => refresh());
+    await act(async () => entry("needs").click());
+    const row = needsRow("verify-from-main");
+    expect(row.closest("[data-needs-supervisor]")).toBeNull();
+    expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: t("sidebar.main_chat") }));
   });
 });

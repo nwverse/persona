@@ -23,6 +23,8 @@ type Ports struct {
 	Delivery DeliveryPort
 	DayRecap DayRecapPort
 	Prompts  PromptPort
+	// WeeklyReview is the weekly-review module's (weekly_review.go).
+	WeeklyReview WeeklyReviewPort
 }
 
 // TaskPort reads task/board/direction/metric state and weekly setup suggestions from the core.
@@ -90,8 +92,9 @@ type FeedPort interface {
 	AppendOnce(ctx context.Context, id, session, kind, ref string, body any) error
 }
 
-// DeliveryPort delivers briefing fallbacks and notifies acceptance holds when a briefing reaches the owner.
+// DeliveryPort posts briefing mirrors, delivers fallbacks and notifies acceptance holds when a briefing reaches the owner.
 type DeliveryPort interface {
+	PostMirror(ctx context.Context, to assistantwire.LarkMirror, lang string, cards []*assistantwire.BotCard, fallbacks []string, key string, sent func())
 	SendFallback(ctx context.Context, req BriefFallbackSend)
 	MarkListed(f *BriefSnapshot)
 }
@@ -118,6 +121,8 @@ type PromptPort interface {
 type ScheduleFactsRunner interface {
 	// RenderCards builds the delivery pages, complete plain notification and IDs with visible Accept buttons.
 	RenderCards(f *BriefSnapshot, label, answer, header, openLabel, openURL string) ([]BriefCardPage, string, []string)
+	// PostMirror sends rendered pages through DeliveryPort, preserving their order, fallbacks, key and completion callback.
+	PostMirror(ctx context.Context, to assistantwire.LarkMirror, lang string, pages []BriefCardPage, key string, sent func())
 	Start(ctx context.Context, task BriefTaskInfo, now time.Time) string
 	StartReport(ctx context.Context, task BriefTaskInfo, now time.Time) string
 	Sent(BriefScheduleRun)
@@ -240,6 +245,18 @@ type BriefLeader struct {
 	Name                     string
 	Open, Waiting, Stuck     int
 	Reached, Doing, NeedsYou string
+	// UpdatedAt is the owner-zone "01-02 15:04" time of the direction's latest leader_progress
+	// summary, "" when the leader never wrote one.
+	UpdatedAt string
+	// Stale says a summary exists but is at least 24 hours old: the line names its last update
+	// instead of presenting it as the current summary.
+	Stale bool
+	// StuckWait is the localized longest time without activity among the tasks counted in Stuck.
+	StuckWait string
+	// ParkedLong counts open tasks parked for at least 24 hours; ParkedWait is the localized
+	// longest park wait, "" when ParkedLong is zero.
+	ParkedLong int
+	ParkedWait string
 }
 
 // BriefDirection is one direction's open-work count and deterministic wait rows.
@@ -531,11 +548,12 @@ type BriefSnapshot struct {
 
 // BriefRun is one retained routine snapshot, kept until its turn is mirrored and pushed.
 type BriefRun struct {
-	Facts        *BriefSnapshot
-	Label        string
-	FallbackOnly bool
-	MirrorTurn   string
-	Pushed       bool
+	Facts         *BriefSnapshot
+	Label         string
+	FallbackLabel string // safe label for a model-failure fallback; Label stays the normal display label
+	FallbackOnly  bool
+	MirrorTurn    string
+	Pushed        bool
 }
 
 // BriefTaskInfo is the narrow slice of a scheduled Task the briefing needs.
@@ -543,6 +561,7 @@ type BriefTaskInfo struct {
 	Contributions []RoutineContribution
 	ID            string
 	Label         string
+	FallbackLabel string // safe label for a model-failure fallback
 	Facts         bool
 	Report        bool
 	SessionID     string
@@ -572,7 +591,7 @@ type BriefFallbackSend struct {
 	Run    BriefScheduleRun
 	Task   BriefTaskInfo
 	Device BriefDevice
-	Label  string
+	Label  string // safe label for this fallback's feed, card, Lark and notification
 	Header string
 	ID     string
 	Facts  *BriefSnapshot

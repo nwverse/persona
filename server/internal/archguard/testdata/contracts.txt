@@ -8,6 +8,7 @@ internal/aiwire
 internal/assistantwire
 internal/buswire
 internal/cliwire
+internal/collabwire
 internal/connectorwire
 internal/devicewire
 internal/dialogwire
@@ -20,7 +21,7 @@ internal/linkwire
 internal/mailwire
 internal/modapi
 internal/nodeproto
-internal/peerwire
+internal/noderunner/runnerproto
 internal/proto
 internal/recordingwire
 internal/relayproto

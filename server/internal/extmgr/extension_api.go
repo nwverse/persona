@@ -56,6 +56,9 @@ func (h *Manager) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Hand
 			next.ServeHTTP(w, r) // the hub's (and the manager's) own API is not a plugin's to take, any of it
 			return
 		}
+		if item.Prefix == "lark" && refuseMessagingWrite(w, r) { // the old Lark API's sends: the user's own device only
+			return
+		}
 		end, err := hp.proc.BeginHTTP(r.Context())
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
@@ -160,7 +163,8 @@ func (ps *extensions) apiBroadcast(id string, params json.RawMessage) {
 			return
 		}
 	}
-	ps.logf("plugin %s: api.broadcast of a type it did not declare (%q): dropped", id, typ)
+	ps.logDrop(dropLogKey{extension: id, kind: dropLogAPIBroadcast, target: typ},
+		"plugin %s: api.broadcast of a type it did not declare (%q): dropped", id, typ)
 }
 
 // hubOwns says whether the hub has any route under /api/v1/<prefix>: probed once per prefix.

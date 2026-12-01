@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { type InboxItem } from "../../lib/inbox";
-import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { parse } from "../../lib/router";
 import { getState } from "../../lib/store";
 import { TodosView } from "../../views/Todos";
@@ -12,8 +13,10 @@ import { InboxDetail } from "../../views/inbox/InboxDetail";
 import { ChannelPage } from "../../views/settings/Channels";
 import { IntegrationDetail } from "../../views/settings/IntegrationDetail";
 import { SourcesUI } from "../../views/subscriptions/SourcesUI";
-import { normalizeExternalBindingSummary, type BindingInput, type BindingMatch, type ExternalBinding, type ExternalPolicy, type ExternalRef } from "./api";
+import { normalizeExternalBindingSummary, readExternalPolicy, saveExternalPolicy, type BindingInput, type BindingMatch, type ExternalBinding, type ExternalPolicy, type ExternalRef } from "./api";
 import { ExternalSourceSettings } from "./ExternalSourceSettings";
+import { referenceDraft, referenceInput, type ReferenceDraft } from "./draft";
+import { ReferenceFields } from "./ReferenceFields";
 
 const assistant = "assistant";
 const direction = { id: "launch-direction", name: "Product launch" };
@@ -47,6 +50,15 @@ const before = { ...getState() };
 const globals = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean };
 globals.IS_REACT_ACT_ENVIRONMENT = true;
 
+function ManualReference({ onChange }: { onChange: (draft: ReferenceDraft) => void }) {
+  const [value, setValue] = useState(() => referenceDraft());
+  return (
+    <div role="dialog">
+      <ReferenceFields value={value} sources={[]} onChange={(next) => { setValue(next); onChange(next); }} />
+    </div>
+  );
+}
+
 interface Request {
   path: string;
   query: URLSearchParams;
@@ -66,7 +78,10 @@ const ok = (data: unknown, status = 200) => Response.json(data, { status });
 beforeEach(async () => {
   await initI18n("en");
   resetManagerChoice();
-  setRosterDefault(assistant);
+  setRoster({ default: assistant, managers: [
+    { id: assistant, name: "Home", online: true },
+    { id: "other-assistant", name: "Work", online: true },
+  ] });
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: false, media: query, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {},
   }));
@@ -153,8 +168,28 @@ afterEach(async () => {
   host.remove();
   Object.assign(getState(), before);
   vi.unstubAllGlobals();
+  resetRoster();
   resetManagerChoice();
   await initI18n("zh-Hans");
+});
+
+it("keeps a default assistant's policy baseline and save on that assistant when the hub default changes", async () => {
+  let hubDefault = assistant;
+  const scopedCalls: (string | null)[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
+    if (!url.includes("/assistant/external-source-policies?")) return ok({});
+    const owner = new Headers(options.headers).get("X-Persona-Manager");
+    scopedCalls.push(owner);
+    return ok({ external_ref: channel, policy: {
+      mode: options.method === "PUT" ? JSON.parse(options.body as string).mode
+        : (owner ?? hubDefault) === assistant ? "realtime" : "off",
+    } });
+  }));
+  hubDefault = "other-assistant"; // The browser has yet to receive the new roster.
+  expect((await readExternalPolicy(assistant, channel)).policy.mode).toBe("realtime");
+  chooseManager("other-assistant");
+  expect((await saveExternalPolicy(assistant, channel, { mode: "digest" })).policy.mode).toBe("digest");
+  expect(scopedCalls).toEqual([assistant, assistant]);
 });
 
 const render = (node: ReactNode) => act(async () => root.render(node));
@@ -177,12 +212,18 @@ const fill = async (label: string, value: string) => act(async () => {
 });
 const options = (label: string) => [...field<HTMLSelectElement>(label).options].map((option) => option.value);
 const description = (label: string) => document.getElementById(field(label).getAttribute("aria-describedby")!)?.textContent;
-const policyOptions = () => ["Forwarding", "Responsibility", "New work", "Filter updates"].map(options);
+const policyOptions = () => ["Forwarding", "Responsibility", "New work"].map(options);
 const request = (end: string, method: string) => calls.find((c) => c.path.endsWith(end) && c.method === method);
+const advanced = (kind: "policy" | "reference") => dialog().querySelector<HTMLButtonElement>(`[data-advanced-settings="${kind}"] button[aria-expanded]`)!;
+const toggleAdvanced = async (kind: "policy" | "reference") => {
+  await wait(() => expect(advanced(kind)).toBeTruthy());
+  await act(async () => advanced(kind).click());
+};
 
 describe("external sources in work and Inbox", () => {
   it.each([false, true])("shows one work section with explicit bindings and the saved PR and issue for todos_v2=%s", async (todosV2) => {
     Object.assign(getState(), { assistant: { manager: assistant, todos_v2: todosV2 } });
+    bindings = [{ ...initialBinding, policy: { pre_filter: { keywords: ["release"] } } }, directionBinding];
     await render(<TodosView selectedId={todo.id} />);
     const section = await vi.waitFor(() => {
       const section = host.querySelector<HTMLElement>('section[aria-label="External sources"]');
@@ -198,9 +239,29 @@ describe("external sources in work and Inbox", () => {
     expect(request("/external-source-bindings", "GET")?.query.get("target_kind")).toBe("todo");
     await click("Edit", section);
     await wait(() => expect(dialog().textContent).toContain("Channel default"));
+    expect(advanced("reference").getAttribute("aria-expanded")).toBe("false");
+    expect(advanced("policy").getAttribute("aria-expanded")).toBe("false");
+    expect(advanced("policy").textContent).toContain("Configured");
     await fill("Responsibility", "owner");
     await click("Save", dialog());
-    expect(request("/connection-1", "PUT")?.body).toEqual({ ...initialBinding, id: undefined, policy: { action_role: "owner" } });
+    expect(request("/connection-1", "PUT")?.body).toEqual({ ...initialBinding, id: undefined,
+      policy: { action_role: "owner", pre_filter: { keywords: ["release"] } } });
+  });
+
+  it("keeps blank manual-source fields visible and opens the source ID only when its scope needs it", async () => {
+    const drafts: ReferenceDraft[] = [];
+    await render(<ManualReference onChange={(draft) => drafts.push(draft)} />);
+    expect(field("Service")).toBeTruthy();
+    expect(field("Account or connection ID")).toBeTruthy();
+    expect(host.querySelector('[data-advanced-settings="reference"]')).toBeNull();
+    await fill("Service", "lark");
+    await fill("Account or connection ID", "2");
+    await fill("Scope", "container");
+    expect(advanced("reference").getAttribute("aria-expanded")).toBe("true");
+    await fill("Source ID", "oc_new");
+    expect(referenceInput(drafts.at(-1)!)).toEqual({
+      provider: "lark", channel: "2", container: { kind: "chat", id: "oc_new" },
+    });
   });
 
   it("opens a direction detail, confirms removal, and re-reads the binding list", async () => {
@@ -222,7 +283,7 @@ describe("external sources in work and Inbox", () => {
     await wait(() => expect(dialog().textContent).toContain("Forwarding"));
     const workOptions = policyOptions();
     expect(workOptions).toEqual([
-      ["", "off", "realtime", "digest", "on_demand"], ["", "owner", "fyi"], ["", "ask_owner", "auto_todo"], ["inherit", "replace"],
+      ["", "off", "realtime", "digest", "on_demand"], ["", "owner", "fyi"], ["", "ask_owner", "auto_todo"],
     ]);
     const workScope = options("Scope");
     const workTargets = options("Destination type");
@@ -237,9 +298,20 @@ describe("external sources in work and Inbox", () => {
     expect(field("Scope").value).toBe("item");
     expect(description("Forwarding")).toBe("Send a digest · Channel default");
     expect(field<HTMLInputElement>("Digest interval (minutes)").placeholder).toBe("60");
-    expect(dialog().textContent).toContain("Source setting");
-    expect(dialog().textContent).toContain("release");
     expect(description("New work")).toBe("Ask me first · Persona default");
+    expect(advanced("reference").getAttribute("aria-expanded")).toBe("false");
+    expect(advanced("policy").getAttribute("aria-expanded")).toBe("false");
+    expect(advanced("reference").textContent).toContain("source");
+    expect(advanced("policy").textContent).toContain("filters");
+    expect(advanced("policy").textContent).toContain("Configured");
+    expect([...dialog().querySelectorAll("label")].some((label) => label.textContent === "Source ID" || label.textContent === "Filter updates")).toBe(false);
+    const referencePanel = advanced("reference").getAttribute("aria-controls")!;
+    expect(document.getElementById(referencePanel)).toBeTruthy();
+    await toggleAdvanced("reference");
+    expect(document.getElementById(referencePanel)).toBeTruthy();
+    expect(field<HTMLInputElement>("Source ID").value).toBe(chat.id);
+    await fill("Source ID", "chat/Edited");
+    await toggleAdvanced("reference");
 
     await fill("Scope", "container");
     await fill("Destination type", "todo");
@@ -249,21 +321,28 @@ describe("external sources in work and Inbox", () => {
     await fill("Digest interval (minutes)", "45");
     await fill("Responsibility", "owner");
     await fill("New work", "auto_todo");
+    await toggleAdvanced("policy");
+    expect(dialog().textContent).toContain("Source setting");
+    expect(dialog().textContent).toContain("release");
+    expect(options("Filter updates")).toEqual(["inherit", "replace"]);
     await fill("Filter updates", "replace");
     await fill("Keywords", "release\nreview");
     await fill("Senders", "launch-team");
     await fill("Mentions", "project-owner");
+    await toggleAdvanced("policy");
     refuseNextSave = true;
     await click("Save", dialog());
     await wait(() => expect(dialog().textContent).toContain("That destination is no longer available."));
+    await toggleAdvanced("policy");
     expect(field("Keywords").value).toBe("release\nreview");
+    await toggleAdvanced("policy");
     await click("Save", dialog());
     await wait(() => expect(dialog()).toBeNull());
     const posts = calls.filter((c) => c.method === "POST" && c.path.endsWith("/external-source-bindings"));
     expect(posts).toHaveLength(2);
     expect(posts[1]).toMatchObject({
       manager: assistant,
-      body: { external_ref: { ...channel, container: chat }, target_kind: "todo", target_id: todo.id,
+      body: { external_ref: { ...channel, container: { ...chat, id: "chat/Edited" } }, target_kind: "todo", target_id: todo.id,
         policy: { mode: "digest", digest_interval_minutes: 45, action_role: "owner", new_item_policy: "auto_todo",
           pre_filter: { keywords: ["release", "review"], senders: ["launch-team"], mentions: ["project-owner"] } },
       },
@@ -274,7 +353,7 @@ describe("external sources in work and Inbox", () => {
 describe("external sources in Settings", () => {
   it.each([
     ["legacy Channels", () => <ChannelPage id="feishu" onBack={() => {}} onSettings={() => {}} />],
-    ["unified Integration detail", () => <IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "chat-fixture", channelId: "feishu", connectorId: null }} />],
+    ["unified Integration detail", () => <IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "chat-fixture", channelId: "feishu", connectorId: null, manager: "assistant" }} />],
     ["legacy Sources", () => <SourcesUI title="Sources" />],
     ["unified Data Flow", () => <SourcesUI title="Data Flow" initialView="graph" />],
   ] as const)("edits only channel defaults and links to work in %s", async (_name, view) => {
@@ -287,7 +366,9 @@ describe("external sources in Settings", () => {
       ? expect.stringContaining("Repository link") : "");
     expect(button("Connect external source", panel)).toBeUndefined();
     expect(button("Disconnect", panel)).toBeUndefined();
-    await click("Edit defaults", panel);
+    const policyRow = panel.querySelector<HTMLButtonElement>("[data-policy-summary-row] button");
+    if (policyRow) await act(async () => policyRow.click());
+    else await click("Edit defaults", panel);
     await wait(() => expect(dialog().textContent).toContain("Forwarding"));
     expect(dialog().textContent).not.toContain("Destination type");
     expect(dialog().textContent).not.toContain("Scope");
@@ -504,8 +585,8 @@ describe("external sources in Settings", () => {
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
     await click("Show finished work (2)", host);
     expect(requests).toEqual([
-      { query: "?provider=github&channel=work", manager: "other-assistant" },
-      { query: "?provider=github&channel=work&done_only=true", manager: "other-assistant" },
+      { query: "?provider=github&channel=work&limit=5&offset=0", manager: "other-assistant" },
+      { query: "?provider=github&channel=work&done_only=true&limit=5&offset=0", manager: "other-assistant" },
     ]);
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(15);
     expect(button("Hide finished work", host)).toBeTruthy();
@@ -561,14 +642,14 @@ describe("external sources in Settings", () => {
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(7);
     await click("Show finished work (2)", host);
     await wait(() => expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(9));
-    expect(summaryRequests.at(-1)).toEqual({ manager: null, provider: "github", includeDone: "true" });
+    expect(summaryRequests.at(-1)).toEqual({ manager: assistant, provider: "github", includeDone: "true" });
 
     // Switching provider resets both expansion and include_done immediately without issuing an include_done=true fetch.
     await render(<ExternalSourceSettings manager={assistant} provider="lark" />);
     await wait(() => expect(host.textContent).toContain(`${assistant}:lark open task 1`));
     expect(host.querySelectorAll("[data-external-source-settings] ul li")).toHaveLength(5);
     expect(summaryRequests.filter((req) => req.provider === "lark")).toEqual([
-      { manager: null, provider: "lark", includeDone: null },
+      { manager: assistant, provider: "lark", includeDone: null },
     ]);
 
     // Expand again, then switch manager and verify reset + manager-scoped links.

@@ -57,13 +57,13 @@ yet. A module that declares a slot the host does not serve is not loaded.
 `schema/module-classification.txt` (#13843) is the one list of what is Persona Core and what belongs to a module. It
 classifies every unit as `core` or a module id: each Go package directory under `server/` and `sdk/go/`, each Apple
 directory `apple/<name>`, `apple/Persona/<name>` and `apple/Packages/<name>`, each Gradle project
-`android/settings.gradle.kts` includes, and each directory under `web/src` one and two levels deep. A unit that is a
+`android/settings.gradle.kts` includes, and each directory under `web/src`. A unit that is a
 module's future home gets the module id even while it still lives in a core path (`server/internal/lark` is `lark`), so
 the list shows how far each module is from its own directory.
 
 One line per unit, `<kind> <unit> <core|module id>`, with `module <id>` lines declaring the ids (#13430 section 2 plus
 the modules already built). The most specific line wins. `<dir>/... <id>` gives a whole subtree to a module, and the
-module roots (`server/internal/modules/*/...`, `web/src/modules/*`, `:module:*`) give each directory below them the
+module roots (`server/internal/modules/*/...`, `web/src/modules/*/...`, `:module:*`) give each directory below them the
 module its name says. Core is never inherited: each core unit has its own line, so nothing becomes core without
 someone writing it down. A line may also name a directory deeper than the units (`apple/Persona/Views/Mail mail`).
 
@@ -178,10 +178,14 @@ Because a missing flag means off, every flag a client gates on has to be announc
   passes with `persona_core_only` too: the `core-node`, `core-managers` and `core-other` lanes run the whole suite
   with it ("How to build and run the core alone" below).
 - **At run time**: the settings row `modules` (the `settings` table, as every other setting; no state file) holds
-  `{"disabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
-  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules` and the ones
-  installed extensions may supply, `modapi.ExtensionModules`, on any build) before showing the existing owner approval card; `null` or an empty disabled list
-  restores the default. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
+  `{"disabled": ["<id>", …], "enabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
+  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules`, the opt-in ones
+  of `modapi.OptInModules` and the ones installed extensions may supply, `modapi.ExtensionModules`, on any build) before
+  showing the existing owner approval card; `null` or empty lists restore the default. Every module is on until
+  `disabled` names it, except an **opt-in** module (`modapi.OptInModules`: `execution-pools`), which is off until
+  `enabled` names it; `enabled` takes only opt-in ids, and an id in both lists is refused. A hub that saved execution
+  pools before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
+  `disabled` names it. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
   next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
   manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
@@ -201,9 +205,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   call the root's `init` makes must be such a seam. The only calls allowed otherwise are the root's own
   (`kernel.Provide`) and the binary-only ones below; an entry no longer called fails.
 - **Checked on a running hub**: `python3 scripts/ci/core-only-smoke.py --switched-off <ids>` builds by default, starts
-  a hub on a disposable Postgres, writes the row, restarts and checks the ids are gone (the manager's loaded modules,
-  their flags, programs' extensions, connectors, routes) while every other module stays, then clears the row,
-  restarts and checks they return.
+  a hub on a disposable Postgres, checks every module but the opt-in ones is on, writes the row (enabling the opt-in
+  modules the ids leave out), restarts and checks the ids are gone (the manager's loaded modules, their flags,
+  programs' extensions, connectors, routes) while every other module stays, then writes a row that switches nothing
+  off, restarts and checks they return.
 
 What switched off means, by seam (each port follows `Set.On`; a build without the module provides nothing at all):
 
@@ -221,6 +226,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/knowledgeuihost` | `knowledge-ui` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, days carry no sent marks |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `execution-pools` (the assistant checks the kernel, `poolsOn`) | `execution-pools` | Off by default (opt-in). The pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
 | `server/internal/node/imessageport` | `imessage` | The node answers as a computer without Messages; the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs |
 | `server/internal/node/iphoneport` | `phone-extra` | The node lists no `iphone` program and has none of its methods; the manager drops `iphone` from the node's built-in programs, so it offers and calls no phone control |
 | `server/internal/node/screenport` | `screen-share` | The node offers no screen session: a live screen is the plain relayed stream; the clients hide screen sharing (flag gone) |
@@ -907,6 +913,20 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   notes and thread lines are dropped; the chat takes nothing, nothing waits in it, and its records are empty.
   Switched off in the `modules` row it is the same: `larkhost`, `botport` and `cliport` all follow the switch ("The
   switch").
+
+### Weekly review
+
+The weekly review is a built-in module (`server/internal/modules/weekly-review`, #19125; `docs/assistant/weekly-review.md`).
+It was written as a module from its first line, so it reaches the core only through `modapi`:
+
+- **The module owns** its setting's meaning (`assistant.weekly_review`: defaults, validation, card text), the five
+  routes under `/api/v1/weekly-reviews` and `/api/v1/weekly-review/settings`, the `weekly-review` job that prepares the
+  scheduled and requested reviews, and every page's numbers and words.
+- **The core keeps** the stored setting (`Settings.WeeklyReview`, byte for byte), the to-dos and the reply-wait events it
+  reads, and the module's records as settings rows under `weekly_review.`, all behind `modapi.WeeklyReviewPort`
+  (`server/internal/assistant/modules_weekly_review.go`).
+- **With the module absent** the routes answer 404, no review is prepared, `module.weekly-review` is not announced and
+  `assistant.weekly_review` is hidden from persona_settings; the stored setting and the kept reviews stay.
 
 ### How to add a module
 

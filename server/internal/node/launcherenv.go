@@ -338,17 +338,34 @@ func anthropicEndpoint(base string) bool {
 // tierAliasFields are the provider's own field for each tier alias (#10365): opus, best and opusplan run the Opus
 // tier, haiku the Haiku one (else the small model, as providerEnv's Haiku tier), default and inherit none.
 func tierAliasFields(l proto.ManagedLauncher, alias string) []string {
-	switch strings.ToLower(strings.TrimSuffix(alias, oneMillionSuffix)) {
-	case "opus", "best", "opusplan":
+	return claudeRouteFields(l, tierAliasVars[strings.ToLower(strings.TrimSuffix(planTier(alias), oneMillionSuffix))])
+}
+
+func claudeRouteFields(l proto.ManagedLauncher, key string) []string {
+	switch key {
+	case "ANTHROPIC_DEFAULT_OPUS_MODEL":
 		return []string{l.OpusModel}
-	case "sonnet":
+	case "ANTHROPIC_DEFAULT_SONNET_MODEL":
 		return []string{l.SonnetModel}
-	case "haiku":
+	case "ANTHROPIC_DEFAULT_HAIKU_MODEL":
 		return []string{l.HaikuModel, l.SmallModel}
-	case "fable":
+	case "ANTHROPIC_DEFAULT_FABLE_MODEL":
 		return []string{l.FableModel}
+	case "ANTHROPIC_SMALL_FAST_MODEL":
+		return []string{l.SmallModel}
+	case "CLAUDE_CODE_SUBAGENT_MODEL":
+		return []string{l.SubagentModel}
 	}
 	return nil
+}
+
+func configuredClaudeRoute(l proto.ManagedLauncher, key string, gateway bool) string {
+	for _, m := range claudeRouteFields(l, key) {
+		if m != "" && !(gateway && isTierAlias(m)) {
+			return m
+		}
+	}
+	return ""
 }
 
 // providerAliasModel is m for provider l behind a gateway (#10365): a model ID as it is; a tier alias (opus, sonnet…),
@@ -630,9 +647,11 @@ func providerModel(l proto.ManagedLauncher, m string) (proto.ProviderModel, bool
 	return proto.ProviderModel{}, false
 }
 
-// sdkModel is the name Claude Code runs m (pm what is known of it) as: with [1m] for a window over 200K.
-func sdkModel(m string, pm proto.ProviderModel) string {
-	if pm.ContextWindow > standardWindow && !strings.HasSuffix(m, oneMillionSuffix) {
+// sdkModel is the name Claude Code runs m (pm what is known of it) as: with [1m] for a window over 200K, unless the
+// launcher's gateway does not use the name marker (DisableOneMillionSuffix): the stored id is then passed through and
+// the window is carried by the numeric context environment instead.
+func sdkModel(l proto.ManagedLauncher, m string, pm proto.ProviderModel) string {
+	if !l.DisableOneMillionSuffix && pm.ContextWindow > standardWindow && !strings.HasSuffix(m, oneMillionSuffix) {
 		return m + oneMillionSuffix
 	}
 	return m
@@ -642,10 +661,11 @@ func sdkModel(m string, pm proto.ProviderModel) string {
 // (#5149): with [1m] when l's models give it a window of 1M or more (Claude Code drops the marker before it calls the
 // gateway). A marked model counts as 1M whatever CLAUDE_CODE_MAX_CONTEXT_TOKENS says, and that and the compact window
 // are one value per process, the session model's: a window over 200K but under 1M stays unmarked, as before, rather
-// than be counted as 1M with nothing holding it to its size.
+// than be counted as 1M with nothing holding it to its size. A launcher that disables the marker keeps every stored id
+// bare; its numeric windows still set the context and compact variables.
 func tierModel(l proto.ManagedLauncher, m string) string {
 	if pm, _ := providerModel(l, m); pm.ContextWindow >= markedWindow {
-		return sdkModel(m, pm)
+		return sdkModel(l, m, pm)
 	}
 	return m
 }
@@ -745,25 +765,20 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 		m = providerAliasModel(l, m) // a tier alias is the provider's own model for it, or none (#10365)
 	}
 	pm, _ := providerModel(l, m)
-	run := sdkModel(m, pm)
+	run := sdkModel(l, m, pm)
 	// A tier, the small model or the subagent model set explicitly runs by its own window, else as the session's model.
 	// Behind a gateway a tier alias in one of them counts as unset: Claude Code would send it as the model's name.
-	tier := func(explicit ...string) string {
-		for _, e := range explicit {
-			if e != "" && !(gateway && isTierAlias(e)) {
-				return tierModel(l, e)
-			}
-		}
-		return run
-	}
 	set("ANTHROPIC_MODEL", run)
-	set("ANTHROPIC_DEFAULT_OPUS_MODEL", tier(l.OpusModel))
-	set("ANTHROPIC_DEFAULT_SONNET_MODEL", tier(l.SonnetModel))
-	set("ANTHROPIC_DEFAULT_FABLE_MODEL", tier(l.FableModel))
-	set("ANTHROPIC_DEFAULT_HAIKU_MODEL", tier(l.HaikuModel, l.SmallModel))
-	set("ANTHROPIC_SMALL_FAST_MODEL", tier(l.SmallModel))
-	// Subagents follow the model unless the provider says otherwise (workflows, multi-agent runs).
-	set("CLAUDE_CODE_SUBAGENT_MODEL", tier(l.SubagentModel))
+	for _, key := range tierModelVars {
+		if key == "ANTHROPIC_MODEL" {
+			continue
+		}
+		value := run
+		if explicit := configuredClaudeRoute(l, key, gateway); explicit != "" {
+			value = tierModel(l, explicit)
+		}
+		set(key, value)
+	}
 	if l.SubagentForce {
 		env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
 	}

@@ -16,6 +16,8 @@ func init() {
 	Routes = append(Routes,
 		"GET /api/v1/assistant/machine-resources",
 		"GET /api/v1/assistant/placement/pending",
+		"PUT /api/v1/assistant/placement/machine-verdicts",
+		"GET /api/v1/assistant/placement/audit",
 		"POST /api/v1/assistant/placement/{todo_id}/assign",
 		"POST /api/v1/assistant/placement/{todo_id}/defer",
 	)
@@ -108,6 +110,8 @@ type MachineResourceSummary struct {
 	MemoryTotalBytes     *int64               `json:"memory_total_bytes"`
 	DiskFreeBytes        *int64               `json:"disk_free_bytes"`
 	DiskTotalBytes       *int64               `json:"disk_total_bytes"`
+	RxBytesPerSec        *float64             `json:"rx_bytes_per_sec"`
+	TxBytesPerSec        *float64             `json:"tx_bytes_per_sec"`
 	SampleAgeSeconds     *float64             `json:"sample_age_seconds"`
 	WorkingAgents        *int                 `json:"working_agents"`
 	FailingLaunchers     []string             `json:"failing_launchers"`

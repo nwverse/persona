@@ -122,6 +122,26 @@ func stopCardlessManager(s *Service) {
 	stopSupervisionTimers(s)
 }
 
+// drainMainRelays gives s the idle main conversation as the hub's next session list does (SessionsChanged drains the
+// relay queues of idle conversations, drainRelays) and waits until that queue has gone out. A manager stopped during a
+// direct send keeps the digest in the main conversation's durable relay queue (queueDigest); after a restart the
+// restored claim waits there too, and production sends it with the first session list or when the conversation goes
+// idle. An in-process restart gets no such list, so the test hands it one (#19331).
+func drainMainRelays(t *testing.T, s *Service) {
+	t.Helper()
+	c, ok := s.session(context.Background(), "server", "conv1")
+	if !ok {
+		t.Fatal("the main conversation is not listed")
+	}
+	s.drainRelays("server", []proto.Session{c})
+	waitFor(t, "the main conversation's relay queue to go out", func() bool {
+		b := &s.relays
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.st.Queue["conv1"]) == 0 && !b.draining["conv1"]
+	})
+}
+
 func flushCardlessClaim(s *Service) {
 	s.supervise.mu.Lock()
 	s.supervise.last = time.Time{}
@@ -161,6 +181,17 @@ func queueAndDeliverCardlessDigest(s *Service, g superviseSignal) bool {
 	return s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{})
 }
 
+// legacyLedgerRow is v's row with its UpdatedAt put back to stamp, as a manager from before PendingSince left it.
+// The write is guarded by the ledger's stored time (#18538), so the row names the time it replaces, not the
+// back-dated one.
+func legacyLedgerRow(v *Supervision, todoID string, stamp time.Time) db.TodoSupervisionRow {
+	stored := v.UpdatedAt
+	v.UpdatedAt = stamp
+	row := v.row(todoID)
+	row.StateGuard.PriorAt = &stored
+	return row
+}
+
 func cardlessNotices(f *fakeHub) int {
 	count := 0
 	for _, text := range f.notices() {
@@ -186,8 +217,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 				s.todos.mu.Lock()
 				v := s.todos.todos[todo.ID].Supervision
 				v.PendingSince = nil
-				v.UpdatedAt = time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
-				row := v.row(todo.ID)
+				row := legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
 				s.todos.mu.Unlock()
 				if err := store.DB.PutTodoSupervision(context.Background(), row); err != nil {
 					t.Fatal(err)
@@ -222,8 +252,14 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			store.mu.Unlock()
 			again, nextHub := restartCardlessClaim(t, store)
 			flushCardlessClaim(again)
-			if got := cardlessNotices(nextHub); got != 1 {
-				t.Fatalf("restored claim sent %d cardless messages, want 1; ledger=%+v, pending=%+v", got, todoNow(again, todo.ID).Supervision, storedSupervisePending(t, again))
+			drainMainRelays(t, again)
+			// The in-process restart has two timings, each one message in all (#19331). A stop that cancels the stopped
+			// manager's direct send leaves the digest in the main conversation's relay queue; drainMainRelays sends it, as
+			// production's first session list after the restart does. A stop right after the live digest timer sent the
+			// claim (after the check above) leaves the message with the stopped manager's hub, and the restarted manager,
+			// knowing it went, sends nothing. So once is counted over both managers.
+			if got := cardlessNotices(f) + cardlessNotices(nextHub); got != 1 {
+				t.Fatalf("restored claim sent %d cardless messages over both managers, want 1; ledger=%+v, pending=%+v", got, todoNow(again, todo.ID).Supervision, storedSupervisePending(t, again))
 			}
 			if _, ok := storedSupervisePending(t, again)[todo.ID+"|"+sigCardlessWait]; ok {
 				t.Fatal("delivered claim stayed in the durable outbox")
@@ -233,7 +269,8 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			}
 			again.superviseWatch(context.Background(), time.Now().Add(48*time.Hour))
 			flushCardlessClaim(again)
-			if got := cardlessNotices(nextHub); got != 1 {
+			drainMainRelays(t, again)
+			if got := cardlessNotices(f) + cardlessNotices(nextHub); got != 1 {
 				t.Fatalf("a delivered round was repeated beyond the dedup window: %d", got)
 			}
 			stopCardlessManager(again)
@@ -244,6 +281,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			third, thirdHub := restartCardlessClaim(t, store)
 			third.superviseWatch(context.Background(), time.Now().Add(48*time.Hour))
 			flushCardlessClaim(third)
+			drainMainRelays(t, third)
 			if got := cardlessNotices(thirdHub); got != 0 {
 				t.Fatalf("a delivered round was repeated after another restart: %d", got)
 			}
@@ -324,8 +362,8 @@ func TestCardlessClaimLegacyCompletedMarker(t *testing.T) {
 			stopCardlessManager(s)
 			stamp := time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
 			v := todoNow(s, todo.ID).Supervision.clone()
-			v.PendingSince, v.CardlessToldAt, v.UpdatedAt = nil, &stamp, stamp
-			if err := store.DB.PutTodoSupervision(context.Background(), v.row(todo.ID)); err != nil {
+			v.PendingSince, v.CardlessToldAt = nil, &stamp
+			if err := store.DB.PutTodoSupervision(context.Background(), legacyLedgerRow(v, todo.ID, stamp)); err != nil {
 				t.Fatal(err)
 			}
 			again, nextHub := restartCardlessClaimWithManualDigest(t, store)
@@ -364,8 +402,7 @@ func TestCardlessClaimLegacyRetryDuringRecovery(t *testing.T) {
 	s.todos.mu.Lock()
 	v := s.todos.todos[todo.ID].Supervision
 	v.PendingSince = nil
-	v.UpdatedAt = time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
-	row := v.row(todo.ID)
+	row := legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
 	s.todos.mu.Unlock()
 	if err := store.DB.PutTodoSupervision(context.Background(), row); err != nil {
 		t.Fatal(err)
@@ -626,7 +663,8 @@ func TestOwnerWaitCardlessClaimRecoversAfterMarkerFailure(t *testing.T) {
 	}
 	setSuperviseTimings(again, shortSuperviseTimings)
 	flushCardlessClaim(again)
-	if got := cardlessNotices(nextHub); got != 1 {
-		t.Fatalf("the recovered owner-wait claim delivered %d messages, want 1", got)
+	drainMainRelays(t, again)
+	if got := cardlessNotices(f) + cardlessNotices(nextHub); got != 1 { // once over both managers (#19331)
+		t.Fatalf("the recovered owner-wait claim delivered %d messages over both managers, want 1", got)
 	}
 }

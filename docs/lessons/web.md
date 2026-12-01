@@ -60,6 +60,12 @@ Use `board.counts.needs_you` for the Web attention total. The section's visible 
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
 
+## Keep to-do projections from one list response (#18344)
+
+Read the selected assistant's board from `boards_by_manager` in the same response as its rows. A legacy scoped read
+can only fill in the list response that asked for it. A Seen write overlays the latest list while pending so a refresh
+can deliver other edits and a failed mark can restore the current server state.
+
 ## Channel refreshes keep the routing draft (#17664)
 
 A channel read updates the current configuration document under one resource key. A refresh counter in that key or a
@@ -72,6 +78,12 @@ that follow-up starts.
 The sidebar needs slot metadata, and idle extension renderers need presentation helpers. Keep both independent of the
 declarative view decoder so opening the shell and preloading the renderer can skip parsing code. Check both the
 language-specific first-screen budgets and the idle budget in the same production build.
+
+## A later projection read needs a fresh request (#18332)
+
+A view can ignore earlier responses by sequence and still join a GET that sampled the assistant before a write or sign-in
+change. Use a fresh read on the bound client for confirmation. The pending readers take the new answer, and other
+assistants' reads keep their own request. Build links from that same assistant binding, including links to its Admin page.
 
 ## Configuration editors share the resource's write order (#17762)
 
@@ -1348,6 +1360,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 - `useScrollMemory(ref, key)` (`lib/scroll-memory.ts`) remembers `scrollTop` per key and restores it only when the router saw Back / Forward land on the current address (`takeReturn`); a link or a tap starts at the top. Decide the target once per key: React's StrictMode runs the layout effect twice in development, and the second run would find the return already taken.
 - Checking it in a browser: an edit made while Vite is running can keep serving the old module (the "negative control" passed with the hook disabled). Restart Vite with `--force` and fetch the module to confirm before trusting a before/after comparison.
 - The key names the page the scroller shows, not everything in the address. Settings keyed it `settings/<tab>/<sub>`, and on Models `sub` is the purpose whose dialog is open: opening and closing the dialog each read as a fresh visit and put the page at the top, away from the row just saved (#4282). Include an item in the key only where it replaces the page (`itemIsPage`). A row opened from the page in view also passes no section to `pick`: naming one scrolls that section to the top of the page the row is already on. A link from another page still names it.
+- A remembered Settings page can need an assistant's Labs mode before its URL is valid (#18426). Keep the bare entry pending until validation completes, and give any explicit navigation priority. An entry replaced with a remembered phone detail uses the existing shared-link Back path. Test that separately from browser Back to the category list while Settings stays mounted.
 
 ## Keep background task drawers open across turn status changes (2026-11-06)
 
@@ -1718,3 +1731,20 @@ and Retry sent the question a second time although the reply was in the transcri
 act on them only once the page holds the newest read, `firstRead` without an `error` (`chatLines` `stale`). A failed
 read keeps its "Refresh failed" pill, which reloads and sends nothing. Test with a cache that lacks the reply and a held
 read (`sync/fake-hub.ts` `hold`), not with a mocked transcript.
+
+## Anchor comments to the reply before looking for its words (#18902)
+
+A translated reply replaces the source DOM and can change all offsets. Give both renderings the same transcript item
+identity, keep the selection's displayed version and quote, and resolve deferred rows through transcript navigation
+before matching words. When the current rendering has no reliable match, highlight the reply itself.
+
+## A pending next prompt does not own the previous reply (#19309)
+
+Keep the busy segment aligned with the transcript's outgoing guard. A locally pending prompt belongs to the next
+exchange, not the completed answer still at the end of the transcript. Hiding that answer's reply bar also hides
+its translation and toggle, even though the translation hook retains its result. Regress the real ChatView from
+idle through a pending send and the next streamed answer, including a translation requested before sending.
+A stream and its end marker can both arrive before the new prompt's transcript echo. Render that preview after
+its pending bubble, never in the previous persisted answer's slot, and retain it until the echo takes ownership.
+Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
+misses this ordering and can pass while the deployed page still replaces the previous translation.

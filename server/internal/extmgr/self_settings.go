@@ -297,11 +297,11 @@ func (h *Manager) removeMailAccount(_ context.Context, id string) (*selfChange, 
 		return nil, err
 	}
 	for _, a := range as {
-		if a.ID == id || strings.EqualFold(a.Email, id) {
+		if a.ID.String() == id || strings.EqualFold(a.Email, id) {
 			acct := a
 			return &selfChange{summary: ss(h.userLang(), "remove_mail", i18n.Args{"email": acct.Email}),
 				apply: func(context.Context, map[string]string) (string, error) {
-					if err := h.mail.DeleteAccount(acct.ID); err != nil {
+					if err := h.mail.DeleteAccount(acct.ID.String()); err != nil {
 						return "", err
 					}
 					h.broadcast(map[string]any{"type": "mail_accounts"})
@@ -368,7 +368,8 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 	shown, _ := json.Marshal(map[string]string{"setting": s.title, "action": a.Action})
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machineID, SessionID: sessionID, Kind: proto.IxPermission,
 		ToolName: "persona_settings", Summary: change.summary, ToolInput: shown, Fields: change.fields, SessionTitle: "Persona",
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
+		DecisionClass: proto.SettingDecisionClass(s.key, a.Action, len(change.fields) > 0),
+		CreatedAt:     time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
 	proposal := change.summary
 	outcome, err := h.waitPrepared(ctx, ix, approval.Operation{
 		Replacement: machineID + "\x00" + sessionID + "\x00setting\x00" + s.key,

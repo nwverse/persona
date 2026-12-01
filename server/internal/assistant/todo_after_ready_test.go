@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -458,7 +460,7 @@ func TestTodoAfterReadyRestartAndResweepIdempotency(t *testing.T) {
 	}
 	waitFor(t, "first wake", func() bool { return len(sendsToConversation(f1, "conv1")) == 1 })
 
-	waitForTodoReadyReceipt(t, st, dep)
+	waitForTodoReadyReceipt(t, s1, dep)
 
 	// Repeated sweeps on the same Service must NOT re-emit.
 	s1.sweepTodoAfterReady(ctx)
@@ -754,6 +756,34 @@ func TestTodoAfterReadyRepoStoreUnavailableFailsClosedAndRetriesAfterRecovery(t 
 		}
 	})
 
+	t.Run("store_unavailable keeps stage PR write while deferring runtime delivery refresh", func(t *testing.T) {
+		repoStore := &todoReadyRepoStore{
+			memStore: &memStore{},
+			repos:    map[string]repository.TaskSet{},
+			err:      repository.Problem("store_unavailable"),
+		}
+		s, _ := newTodoReadyService(t, repoStore)
+		ctx := context.Background()
+
+		task, err := s.createPlainTodo(ctx, "Runtime task during repo outage", "", db.TodoEdit{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repoStore.PutSetting(ctx, reportStagesKey, map[string]todoStage{task.ID: {Phase: assistantwire.TaskPhaseWorking}}); err != nil {
+			t.Fatal(err)
+		}
+
+		pr := "https://github.com/example/app/pull/603"
+		s.setTaskStage(ctx, task.ID, "review", pr)
+		got := todoNow(s, task.ID)
+		if got.Stage != "review" || got.PRURL != pr {
+			t.Fatalf("stage/PR lost during store_unavailable: stage=%q pr=%q", got.Stage, got.PRURL)
+		}
+		if got.Delivery != nil {
+			t.Fatalf("runtime delivery refreshed while PR roles were unavailable: %+v", got.Delivery)
+		}
+	})
+
 	t.Run("transient readiness error during deliverDigest does not permanently suppress wake", func(t *testing.T) {
 		repoStore := &todoReadyRepoStore{
 			memStore: &memStore{},
@@ -887,17 +917,9 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 		}
 		waitFor(t, "initial todo_ready wake", func() bool { return len(sendsToConversation(f, "conv1")) == 1 })
 
-		waitForTodoReadyReceipt(t, st, dep)
-		// Confirm the initial wake's dedup fingerprint was persisted.
+		waitForTodoReadyReceipt(t, s, dep)
 		initialKey := todoReadyKey(dep)
-		dedupKey, _ := digestFingerprint(prompts.SuperviseEntry{}, superviseSignal{Todo: dep.ID, Kind: sigTodoReady})
-		dedup := map[string]superviseFingerprint{}
-		if found, err := st.Setting(ctx, superviseDedupKey, &dedup); err != nil || !found {
-			t.Fatalf("initial dedup = %+v (found=%v err=%v)", dedup, found, err)
-		}
-		if _, ok := dedup[dedupKey]; !ok {
-			t.Fatalf("expected initial todo_ready dedup entry %s in %+v", dedupKey, dedup)
-		}
+		initialDelivery := wakeDeliveryKey(superviseSignal{Todo: dep.ID, Kind: sigTodoReady, Key: initialKey})
 
 		// Close and reopen dep (and reopen pre) without running any prune sweep in between.
 		if _, err := s.editTodo(ctx, dep.ID, db.TodoEdit{Done: &done}); err != nil {
@@ -917,21 +939,8 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 			t.Fatalf("reopened todoReadyKey stayed %q, want new generation key", reopenedKey)
 		}
 
-		// Durable wake marker, todo_ready dedup fingerprint, and in-memory pending/sent must be cleared on reopen.
-		markersAfterReopen := map[string]todoReadyWakeMarker{}
-		if _, err := st.Setting(ctx, todoReadyWakesKey, &markersAfterReopen); err != nil {
-			t.Fatal(err)
-		}
-		if _, exists := markersAfterReopen[dep.ID]; exists {
-			t.Fatalf("reopen left stale wake marker for %s: %+v", dep.ID, markersAfterReopen)
-		}
-		dedupAfterReopen := map[string]superviseFingerprint{}
-		if _, err := st.Setting(ctx, superviseDedupKey, &dedupAfterReopen); err != nil {
-			t.Fatal(err)
-		}
-		if _, exists := dedupAfterReopen[dedupKey]; exists {
-			t.Fatalf("reopen left stale todo_ready dedup entry %s: %+v", dedupKey, dedupAfterReopen)
-		}
+		// Reopening starts a new round while preserving the old receipt.
+		requireTodoDeliveryState(t, s, initialDelivery, todoruntime.Acked())
 		sigID := dep.ID + "|" + sigTodoReady
 		s.supervise.mu.Lock()
 		_, stillPending := s.supervise.pending[sigID]
@@ -957,7 +966,7 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 			t.Fatalf("unexpected second wake:\n%s", msg)
 		}
 
-		waitForTodoReadyReceipt(t, st, reopenedDep)
+		waitForTodoReadyReceipt(t, s, reopenedDep)
 
 		// Repeated sweeps and a simulated restart (with Postgres microsecond ReopenedAt truncation) must not duplicate.
 		s.sweepTodoAfterReady(ctx)
@@ -1002,7 +1011,7 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 			t.Fatal(err)
 		}
 		waitFor(t, "initial wake", func() bool { return len(sendsToConversation(f, "conv1")) == 1 })
-		waitForTodoReadyReceipt(t, st, dep)
+		waitForTodoReadyReceipt(t, s, dep)
 
 		if _, err := s.editTodo(ctx, dep.ID, db.TodoEdit{Done: &done}); err != nil {
 			t.Fatal(err)
@@ -1034,7 +1043,7 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 			t.Fatal(err)
 		}
 		waitFor(t, "initial wake", func() bool { return len(sendsToConversation(f, "conv1")) == 1 })
-		waitForTodoReadyReceipt(t, st, dep)
+		waitForTodoReadyReceipt(t, s, dep)
 
 		if _, err := s.editTodo(ctx, dep.ID, db.TodoEdit{Done: &open}); err != nil {
 			t.Fatal(err)
@@ -1047,17 +1056,16 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 	})
 }
 
-// Delivery records the send before the digest persists its wake marker.
-func waitForTodoReadyReceipt(t *testing.T, st *memStore, dep Todo) {
+// The node records the transcript before the Outbox confirms receipt.
+func waitForTodoReadyReceipt(t *testing.T, s *Service, dep Todo) {
 	t.Helper()
-	key := todoReadyKey(dep)
-	waitFor(t, "persisted wake marker "+key, func() bool {
-		var markers map[string]todoReadyWakeMarker
-		found, err := st.Setting(t.Context(), todoReadyWakesKey, &markers)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return found && markers[dep.ID].Key == key
+	_, key, err := s.checkTodoAfterReadyRound(t.Context(), dep)
+	if err != nil || key == "" {
+		t.Fatalf("expected a readiness round for %s, err=%v", dep.ID, err)
+	}
+	delivery := wakeDeliveryKey(superviseSignal{Todo: dep.ID, Kind: sigTodoReady, Key: key})
+	waitFor(t, "acknowledged readiness wake "+key, func() bool {
+		return todoDeliveryState(t, s, delivery) == todoruntime.Acked()
 	})
 }
 

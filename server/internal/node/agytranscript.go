@@ -41,17 +41,27 @@ type agyToolCall struct {
 	Args json.RawMessage `json:"args"`
 }
 
+type agyStepTurnError struct {
+	TurnError          string `json:"turn_error"`
+	TurnErrorKind      string `json:"turn_error_kind"`
+	TurnErrorCode      string `json:"turn_error_code"`
+	TurnErrorResetsAt  string `json:"turn_error_resets_at"`
+	TurnErrorAfterWork bool   `json:"turn_error_after_work"`
+	TurnErrorResumes   bool   `json:"turn_error_resumes"`
+}
+
 type agyStep struct {
-	Index                    *int            `json:"step_index"`
-	Type                     string          `json:"type"`
-	Source                   string          `json:"source"`
-	Status                   string          `json:"status"`
-	CreatedAt                string          `json:"created_at"`
-	UpdatedAt                string          `json:"updated_at"`
-	Content                  string          `json:"content"`
-	ClientMsgID              string          `json:"client_msg_id"`
-	Thinking                 string          `json:"thinking"`
-	Error                    string          `json:"error"`
+	Index                    *int              `json:"step_index"`
+	Type                     string            `json:"type"`
+	Source                   string            `json:"source"`
+	Status                   string            `json:"status"`
+	CreatedAt                string            `json:"created_at"`
+	UpdatedAt                string            `json:"updated_at"`
+	Content                  string            `json:"content"`
+	ClientMsgID              string            `json:"client_msg_id"`
+	Thinking                 string            `json:"thinking"`
+	Error                    string            `json:"error"`
+	TurnError                *agyStepTurnError `json:"turn_error,omitempty"`
 	Model                    string          `json:"model"`
 	InputTokens              int64           `json:"input_tokens"`
 	OutputTokens             int64           `json:"output_tokens"`
@@ -87,6 +97,8 @@ type agyTranscriptUsage struct {
 	contextWindow int
 	outputTokens  int
 	compactions   int
+	checkpoints   []agyCheckpoint // folded transcript identities, populated by extractAgyUsage
+	lastInput     string          // last ordinary user input's step key, populated by extractAgyUsage
 	turns         int
 	compacted     bool
 	hasUsage      bool
@@ -104,9 +116,12 @@ type agyHistory struct {
 	items                []proto.Item
 	usage                agyTranscriptUsage
 	// A compact export can leave full tool output in its step directory.
-	outputs    map[string]int
-	media      map[string]agyMedia
-	stepHashes map[int][32]byte
+	outputs             map[string]int
+	media               map[string]agyMedia
+	stepHashes          map[int][32]byte
+	checkpointSummary   string
+	checkpointSeq       int
+	checkpointSeqLatest bool
 }
 
 type agyRevision struct {
@@ -350,21 +365,12 @@ const agySpace = `[` + agyJSWhitespace + `]`
 
 var agyUserRequest = lazyre.New(`(?s)<USER_REQUEST>` + agySpace + `*(.*?)` + agySpace + `*</USER_REQUEST>`)
 
-// Go regexp has no backreferences. Use one alternative per context tag (compat.ContextNames: the current and older
-// names, as the companion's SNAPSHOT_RE).
-var agySnapshot = lazyre.New(`(?s)(?:` + agyContextBlocks() + `|<persona-view-errors\b[^>]*>.*?</persona-view-errors>)` + agySpace + `*`)
+// agyViewErrors matches <persona-view-errors> blocks (bare context snapshots are stripped via compat.StripSnapshotBlocksUnicode
+// so bare literal tags inside attributed quote/forward blocks never steal the outer closing tag).
+var agyViewErrors = lazyre.New(`(?s)<persona-view-errors\b[^>]*>.*?</persona-view-errors>` + agySpace + `*`)
 
 // Keep s/S ASCII-only as in the companion's case-insensitive regexp (Go's (?i) would also match ſ).
 var agyContextEnd = lazyre.New(`^` + agySpace + `*(?i:</)(?:` + agyContextEndNames() + `)(?i:>)` + agySpace + `*`)
-
-func agyContextBlocks() string {
-	var alt []string
-	for _, n := range compat.ContextNames() {
-		q := regexp.QuoteMeta(n)
-		alt = append(alt, `<`+q+`>.*?</`+q+`>`)
-	}
-	return strings.Join(alt, "|")
-}
 
 func agyContextEndNames() string {
 	var alt []string
@@ -413,6 +419,18 @@ func isAgyInterruptedStep(step agyStep) bool {
 	return agyInterruptedError.MatchString(strings.TrimSpace(text))
 }
 
+func isAgyCancelledErrorStep(step agyStep) bool {
+	if step.Type != "ERROR_MESSAGE" {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(step.Status)) {
+	case "CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED":
+		return true
+	default:
+		return false
+	}
+}
+
 func isAgyCompactCommand(text string) bool {
 	fields := strings.Fields(strings.TrimSpace(text))
 	return len(fields) > 0 && strings.EqualFold(fields[0], "/compact")
@@ -425,7 +443,8 @@ func agyUserText(text string) string {
 	for {
 		clean := agyStripContextResources(text)
 		clean = agyViewErrorsTrailing.ReplaceAllString(clean, "")
-		clean = agySnapshot.ReplaceAllString(clean, "")
+		clean = compat.StripSnapshotBlocksUnicode(clean)
+		clean = agyViewErrors.ReplaceAllString(clean, "")
 		clean = agyContextEnd.ReplaceAllString(clean, "")
 		if clean == text {
 			return agyTrimSpace.ReplaceAllString(text, "")
@@ -862,6 +881,13 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 				pre = stepCtx
 			}
 			history.usage.observeCheckpoint()
+			if summary := strings.TrimSpace(step.Content); summary != "" {
+				history.checkpointSummary = summary
+				history.checkpointSeq = step.seq
+				history.checkpointSeqLatest = true
+			} else {
+				history.checkpointSeqLatest = false
+			}
 			it := add("0", "system", proto.KindNotice, transcript.CompactedNotice)
 			if pre > 0 {
 				it.Compact = &proto.Compact{PreTokens: pre}
