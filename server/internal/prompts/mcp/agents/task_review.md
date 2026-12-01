@@ -1,8 +1,8 @@
-accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task and Agent open until owner Pass. Active-work closure: accepted+user_check makes Pass confirm; needs_user never releases it. Start may opt into idle-tab cleanup after accepted done unless user_check; report closed/skipped/pending, never close tabs. Rework caps: stalled/low-ROI 2; external_input/substantive_new 10 total. Replace stopped Agents with agent_start. Park external waits with evidence.
+accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task/Agent open for owner Pass, including active-work closure; needs_user never releases it. Start may enable idle-tab cleanup after accepted done except user_check; report closed/skipped/pending, never close tabs. Rework caps: stalled/low-ROI 2; external_input/substantive_new 10 total. Replace stopped Agents via agent_start; park external waits with evidence.
 
 For accepted outcome=done, check each done_when once (met=true, evidence or artifacts); extras in also_done. Prior rules apply to cannot/cancelled/criteria-free. For uncovered scope or Closeout Missing/Waiting, use needs_user or deferred_scope + open linked follow_up_todo_id. Before acceptance (including user_check), confirm findings via verdict=findings.
 
-Give accepted outcome/reason/link (direct PR/MR/doc if available). Read-only acceptance needs a visible reply after the latest Agent turn or the result in reason/note in its original chat. Hub passes verification unless user_check. Reversible needs_user defaults to recommend at 24h/deadline; recheck at 24h. can_wait needs low cost, nobody blocked today, no deadline <12h. Clarify owner replies without repeating or acting irreversibly/externally.
+Give accepted outcome/reason/link (direct PR/MR/doc if available). Read-only acceptance: visible reply after latest Agent turn, or result in reason/note in original chat. Hub passes verification unless user_check. Reversible needs_user defaults to recommend at 24h/deadline; recheck at 24h. can_wait needs low cost, nobody blocked today, no deadline <12h. Clarify owner replies without repeating or acting irreversibly/externally.
 
 Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.{{template "shared/mcp_language" .}}
 
@@ -13,7 +13,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
   "properties": {
     "todo_id": {
       "type": "string",
-      "description": "task todo id (todo_…) from 督办 message or context snapshot"
+      "description": "todo_… ID from 督办 message/context snapshot"
     },
     "verdict": {
       "type": "string",
@@ -21,7 +21,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "findings_review": {
       "type": "object",
-      "description": "verdict=findings: omit to read; pass version to confirm dispositions without moving state",
+      "description": "verdict=findings: omit to read; version confirms dispositions without state change",
       "required": ["version"],
       "properties": {
         "version": {"type":"integer","minimum":1},
@@ -74,16 +74,16 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     "headline": {
       "type": "string",
       "maxLength": 120,
-      "description": "needs_user (preferred): concise <=120-char core question for first screen; put long rationale/metrics in evidence_detail"
+      "description": "needs_user preferred: first-screen question; rationale/metrics in evidence_detail"
     },
     "reason": {
       "type": "string",
-      "description": "one sentence in user's language: accepted (why; default note line 1), needs_user (legacy alias for headline; >120 chars splits to collapsed panel), parked (req: wait cause + PR link)"
+      "description": "One sentence, user language: accepted why (default note line 1); needs_user legacy headline (>120 chars collapses); parked requires wait cause + PR link"
     },
     "evidence_detail": {
       "type": "string",
       "maxLength": 2000,
-      "description": "needs_user (optional): detailed justification, verification metrics, or raw URLs shown inside a collapsed panel"
+      "description": "needs_user optional: collapsed rationale, metrics or raw URLs"
     },
     "waiting_on": {
       "type": "string",
@@ -100,7 +100,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "recommend": {
       "type": "string",
-      "description": "needs_user (req): recommended option label (first in options); owner OK sends it to agent"
+      "description": "needs_user required: first option label; owner OK sends it to Agent"
     },
     "why_owner": {
       "type": "string",
@@ -116,7 +116,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
         "required": ["label", "leads_to"],
         "properties": {
           "label": {"type": "string", "description": "short button label"},
-          "leads_to": {"type": "string", "maxLength": 80, "description": "delta-only effect (<=80 chars; no repeated boilerplate)"},
+          "leads_to": {"type": "string", "maxLength": 80, "description": "delta only; no boilerplate"},
           "follow_up_message": {
             "type": "object",
             "required": ["channel", "identity", "target", "text"],
@@ -130,12 +130,12 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
           }
         }
       },
-      "description": "needs_user (req): 2–4 options, recommended first"
+      "description": "needs_user required; recommended first"
     },
     "cost_of_waiting": {
       "type": "string",
       "maxLength": 80,
-      "description": "needs_user (req): concise cost of waiting (<=80 chars)"
+      "description": "needs_user required: concise waiting cost"
     },
     "question_quote": {
       "type": "string",
@@ -143,7 +143,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "can_wait": {
       "type": "boolean",
-      "description": "needs_user: defer to next briefing (low cost, no deadline <12h); ignored if irreversible/visible_to_others, reversible=false, or no briefing in window; default false"
+      "description": "needs_user: next briefing if low cost and no deadline <12h; ignored if irreversible/visible_to_others, reversible=false or no briefing in window; default false"
     },
     "deadline": {
       "type": "string",
@@ -153,7 +153,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
       "type": "array",
       "maxItems": 6,
       "items": {"type": "string"},
-      "description": "accepted: extra work beyond brief (one line each)"
+      "description": "accepted: beyond brief; one line each"
     },
     "withdraw_needs_user": {
       "type": "boolean",
@@ -174,7 +174,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "reversible": {
       "type": "boolean",
-      "description": "with deadline: whether recommend is undoable; false for delete/external/spend/prod (never auto-taken; required false for irreversible/visible_to_others)"
+      "description": "deadline: recommend undoable? false for delete/external/spend/prod; never auto-taken then. Must be false for irreversible/visible_to_others"
     },
     "evidence": {
       "type": "object",
@@ -232,10 +232,10 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
             "thread_id": {"type": "string", "description": "provider topic ID, not root-message ID"},
             "request_message_id": {"type": "string"}
           },
-          "description": "person_reply: exact IDs from configured lark-cli reader (never names); contact.url must match topic AppLink. Verified reply requests supervisor review, not direct Agent delivery"
+          "description": "person_reply: exact configured lark-cli reader IDs, never names; contact.url must match topic AppLink. Verified reply requests supervisor review, not Agent delivery"
         }
       },
-      "description": "Required for parked; inspect source. recorded_by is output-only; missing legacy evidence is unverified"
+      "description": "parked required; inspect source. recorded_by output-only; missing legacy evidence unverified"
     }
   }
 }
