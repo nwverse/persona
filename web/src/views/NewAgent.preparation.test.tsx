@@ -132,7 +132,8 @@ beforeEach(async () => {
       return json({ agent: launcher?.agent_type || launcher?.agent || "claude", ...catalog,
         supports_start_model: host === "herdr" || host === "orca" ? catalog.supports_start_model : undefined });
     }
-    if (url.endsWith("/launchers")) return json({ launchers: launcherRows, tiers: launcherTiers });
+    // any engine host's list (?host=, #19313) is the computer's own here
+    if (new URL(url, "http://localhost").pathname.endsWith("/launchers")) return json({ launchers: launcherRows, tiers: launcherTiers });
     if (url.includes("/dirs?")) return json({ path: "/projects", entries: [] });
     if (url.endsWith("/worktree/status")) return json({ path: call.body!.cwd, dirty: 0, unmerged: 0 });
     if (url.endsWith("/worktree/add")) return new Promise<Response>((resolve, reject) => {
