@@ -117,6 +117,8 @@ type sessionState struct {
 	CompactInstructions string `json:"compact_instructions,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock and unattended compaction latch.
 	IdleCompaction *idleCompactionState `json:"idle_compaction,omitempty"`
+	// AgyIdleRetry preserves automatic-compaction quota cooling, failure backoff and recovery pacing.
+	AgyIdleRetry *agyIdleRetryState `json:"agy_idle_retry,omitempty"`
 	// AgyIdleUncompactable marks an Antigravity session whose idle auto-compaction hit a permanent unreadable/missing
 	// session error, so node restarts do not re-trigger fruitless compactions until the session advances or drops below
 	// its token threshold.
@@ -630,6 +632,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		// idle clock, the latest compaction result, or the unreadable-session latch.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
+		v.AgyIdleRetry = old.AgyIdleRetry
 		if v.OrcaTerminal == nil && v.Pane == old.Pane {
 			v.OrcaTerminal = old.OrcaTerminal
 		}

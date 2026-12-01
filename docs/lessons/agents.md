@@ -2004,3 +2004,10 @@ passing once capacity is available.
 ## Keep unavailable launchers visible without making them startable
 
 Assistant model selection distinguishes an installed launcher that is temporarily unavailable from one that is missing. Reuse the unavailable catalog and carry the known subscription reset as data; do not restore it to the pickable list or clear health to make it visible. Before changing a browser setting whose old default used an absent key, store an explicit value for that mode so selecting it does not silently select the new default.
+
+## Idle compaction must respect subscription resets (#19409)
+
+- A quota error is not evidence that credentials changed. Keep authentication recovery for authentication errors and observed sign-in changes; recycling ACP cannot replenish a subscription.
+- Preserve consecutive automatic-compaction failures across session metadata updates and node restarts. A failed `/compact` itself advances the session timestamp, so that timestamp cannot prove new user activity.
+- Persist reset cooling through the node state transport and database projection. Treat all models on the same runtime launcher conservatively when the error does not identify its quota bucket.
+- After a quota reset, pace proactive work across sessions (ten minutes apart, at most two starts per rolling hour). Leave conversations idle for more than a day until their next real input. A concurrency bound alone cannot control an old-session backlog.

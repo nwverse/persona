@@ -87,6 +87,7 @@ type agyIdleState struct {
 	lastTokens         int
 	attempted          bool
 	lastAttempt        time.Time
+	retryUntil         time.Time
 	failures           int // failed attempts in a row, for agyIdleRetryDelay
 	uncompactable      bool
 	uncompactableRowAt time.Time
@@ -420,6 +421,11 @@ func (n *Node) observeAgySessions(h *runtimeConn, list []proto.Session) {
 			continue
 		}
 		seen[row.SessionID] = true
+		if row.TurnErrorResetsAt != nil && row.TurnErrorResetsAt.After(now) && n.agyIdleRetry(row.SessionID) == nil {
+			n.recordAgyIdleQuotaFailure(h, row, "usage_limit", now)
+		} else if agyQuotaText(row.TurnError) && !row.UpdatedAt.IsZero() && agyQuotaReset(row.TurnError, row.UpdatedAt).After(now) && n.agyIdleRetry(row.SessionID) == nil {
+			n.recordAgyIdleQuotaFailure(h, row, row.TurnError, row.UpdatedAt)
+		}
 		thresholds := n.agyIdleLimits(policy, row.SessionID, false)
 		safe := n.agySessionSafeIdle(h, row)
 		// Re-check ownership after agySessionSafeIdle (which performs agyOpenIn disk I/O) so an older
@@ -477,6 +483,9 @@ func (n *Node) updateAgyIdleState(h *runtimeConn, row proto.Session, safe bool, 
 		st := n.agyIdleSessions[row.SessionID]
 		if st == nil {
 			st = &agyIdleState{}
+			if retry := n.agyIdleRetry(row.SessionID); retry != nil {
+				st.lastAttempt, st.failures, st.retryUntil = retry.LastAttempt, retry.Failures, retry.Until
+			}
 			n.agyIdleSessions[row.SessionID] = st
 		}
 		if hasPersisted && !st.uncompactable {
@@ -514,10 +523,6 @@ func (n *Node) updateAgyIdleState(h *runtimeConn, row proto.Session, safe bool, 
 			st.failures = 0
 			st.warmAttempt = false
 			clearPersisted = true
-		} else if !st.attempted && st.failures > 0 && row.UpdatedAt.After(st.lastRowTime) && row.UpdatedAt.After(st.lastAttempt) {
-			st.lastAttempt = time.Time{}
-			st.failures = 0
-			st.warmAttempt = false
 		}
 		if !safe {
 			st.safeIdleSince = time.Time{}
@@ -602,9 +607,9 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 	st := n.agyIdleSessions[row.SessionID]
 	latched := st != nil && st.attempted
 	uncompactable := st != nil && st.uncompactable
-	cooling := st != nil && !st.lastAttempt.IsZero() && now.Sub(st.lastAttempt) < agyIdleRetryDelay(st.failures)
+	cooling := st != nil && ((!st.lastAttempt.IsZero() && now.Sub(st.lastAttempt) < agyIdleRetryDelay(st.failures)) || now.Before(st.retryUntil))
 	n.agyIdleMu.Unlock()
-	if latched || uncompactable || cooling {
+	if latched || uncompactable || cooling || n.agyIdleQuotaCooling(h, row, now) {
 		return agyIdleMatch{idleFor: match.idleFor}
 	}
 	return match
@@ -668,7 +673,11 @@ func (n *Node) recordAgyIdleFailureWithCause(h *runtimeConn, id string, now time
 		st.failures++
 	}
 	st.gen++
+	retry := agyIdleRetryState{LastAttempt: st.lastAttempt, Failures: st.failures, Until: st.retryUntil}
 	n.agyIdleMu.Unlock()
+	if !staleOwner {
+		n.saveAgyIdleRetry(id, retry)
+	}
 	if persist {
 		n.persistAgyIdleUncompactable(id, rowUpdatedAt)
 	}
@@ -763,6 +772,10 @@ func (n *Node) sweepAgyIdleCompactions(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, snap := range snaps {
+		// Dormant conversations wait for real input instead of spending recovered quota.
+		if snap.row.UpdatedAt.IsZero() || now.Sub(snap.row.UpdatedAt) > 24*time.Hour {
+			continue
+		}
 		limits := n.agyIdleLimits(policy, snap.row.SessionID, false)
 		if match := n.agyIdleReady(snap.host, snap.row, limits, now, true); match.threshold == 0 {
 			continue
@@ -805,10 +818,14 @@ func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id stri
 	if runtimeConnClosed(h) || (n.runtimes != nil && n.runtimes.ownerOf(id) != h) {
 		return
 	}
+	if !n.reserveAgyRecoveryCompact(h, row, now) {
+		return
+	}
 	attempt := n.markAgyIdleAttempt(h, id, now, match.warm)
 	rowUpdatedAt := row.UpdatedAt
 	compaction, err := n.startRuntimeCompactionLocked(ctx, h, id, limits.assistant, true, false)
 	if err != nil {
+		n.recordAgyIdleStartFailure(h, row, err, n.agyNow())
 		permanent := isAgyIdleUnreadableError(err)
 		n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, rowUpdatedAt)
 		if permanent {
@@ -824,6 +841,7 @@ func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id stri
 		defer n.releaseAgyIdleSlot()
 		<-compaction.done
 		if failure := compaction.failureMessage(); failure != "" {
+			n.recordAgyIdleQuotaFailure(h, row, failure, n.agyNow())
 			permanent := isAgyIdleUnreadableMessage(failure)
 			n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, rowUpdatedAt)
 			if permanent {
@@ -917,6 +935,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	rowUpdatedAt := row.UpdatedAt
 	compaction, err := n.startRuntimeCompactionLocked(ctx, h, id, limits.assistant, true, false)
 	if err != nil {
+		n.recordAgyIdleStartFailure(h, row, err, n.agyNow())
 		permanent := isAgyIdleUnreadableError(err)
 		n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, rowUpdatedAt)
 		if permanent {
@@ -929,6 +948,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	n.logger.Printf("agy %s: pre-input auto-compact after %s idle with %d tokens (>= %d)", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
 	recordFailure := func() {
 		if failure := compaction.failureMessage(); failure != "" {
+			n.recordAgyIdleQuotaFailure(h, row, failure, n.agyNow())
 			permanent := isAgyIdleUnreadableMessage(failure)
 			n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, rowUpdatedAt)
 			if permanent {

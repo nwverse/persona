@@ -86,6 +86,8 @@ type NodeSession struct {
 	ModelRecovery json.RawMessage `json:"model_recovery,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock, actual context and attempt latch, owned by the node.
 	IdleCompaction json.RawMessage `json:"idle_compaction,omitempty"`
+	// AgyIdleRetry preserves automatic-compaction quota cooling, failure backoff and recovery pacing.
+	AgyIdleRetry json.RawMessage `json:"agy_idle_retry,omitempty"`
 	// AgyIdleUncompactable marks an Antigravity session whose idle auto-compaction hit a permanent unreadable/missing
 	// session error, owned by the node so restarts do not re-trigger fruitless compactions until activity or reset.
 	AgyIdleUncompactable json.RawMessage `json:"agy_idle_uncompactable,omitempty"`
@@ -160,7 +162,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			'app_mode_explicit', $35::boolean, 'ran_at', $36::bigint, 'start_op_id', $37::text, 'remote_agent', $38::boolean,
 			'segment_inputs', $39::jsonb, 'orca_terminal', $40::jsonb, 'runtime_assistant', $41::boolean,
 			'agy_idle_uncompactable', $42::jsonb, 'external_resume', $43::boolean, 'launch_transcript', $44::text,
-			'app_mode_at', $45::bigint), now() FROM saved
+			'app_mode_at', $45::bigint, 'agy_idle_retry', $46::jsonb), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -209,7 +211,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
 		modelRecovery, s.FollowsSetting, string(s.StopCause), s.StopCauseAt, s.AwaitingFirstMessage, jsonOrNil(s.IdleCompaction), s.Origin, s.OriginKnown,
 		s.EngineRuntime, jsonOrNil(s.ModelSource), s.DesktopPendingModel, s.DesktopPendingEffort, s.AppModeExplicit, s.RanAt, s.StartOpID, s.RemoteAgent,
-		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt)
+		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt, jsonOrNil(s.AgyIdleRetry))
 	return err
 }
 
@@ -251,6 +253,7 @@ type nodeModel struct {
 	PendingHandoff       json.RawMessage `json:"pending_handoff"`
 	ModelRecovery        json.RawMessage `json:"model_recovery"`
 	IdleCompaction       json.RawMessage `json:"idle_compaction"`
+	AgyIdleRetry         json.RawMessage `json:"agy_idle_retry,omitempty"`
 	AgyIdleUncompactable json.RawMessage `json:"agy_idle_uncompactable"`
 	FollowsSetting       bool            `json:"follows_setting"`
 	StopCause            proto.StopCause `json:"stop_cause"`
@@ -308,6 +311,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.ModelRecovery = jsonOrNil(m.ModelRecovery)
 		s.IdleCompaction = jsonOrNil(m.IdleCompaction)
 		s.AgyIdleUncompactable = jsonOrNil(m.AgyIdleUncompactable)
+		s.AgyIdleRetry = jsonOrNil(m.AgyIdleRetry)
 		s.FollowsSetting = m.FollowsSetting
 		s.AwaitingFirstMessage = m.AwaitingFirstMessage
 		s.EngineRuntime = m.EngineRuntime

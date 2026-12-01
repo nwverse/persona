@@ -215,3 +215,66 @@ func TestAgyIdleUncompactableStateSurvivesManagerRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestAgyIdleRetryStateSurvivesManagerRestart(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip("test database is required")
+	}
+	ctx := t.Context()
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	cfg := MachineConfig{ID: "example-agy-idle-machine"}
+	rowUpdatedAt := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	for _, uncompactable := range []map[string]any{
+		{"last_attempt": rowUpdatedAt, "failures": float64(3), "until": rowUpdatedAt, "scope": "agy/agy", "starts": []any{rowUpdatedAt}},
+		nil,
+	} {
+		state := map[string]any{
+			"launcher": "agy", "cwd": "/example/proj",
+			"started_at": time.Now().UTC(),
+		}
+		if uncompactable != nil {
+			state["agy_idle_retry"] = uncompactable
+		}
+		wire, err := json.Marshal(map[string]any{
+			"session_id": "example-agy-session",
+			"state":      state,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Machine{d: New(Options{Store: store}), cfg: cfg}
+		m.onEvent("state.put", wire)
+
+		store.Close()
+		reopened, err := db.Open(ctx, dsn, db.AllSets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store = reopened
+		m = &Machine{d: New(Options{Store: store}), cfg: cfg}
+		out, err := m.onRequest(context.Background(), "state.load", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loaded struct {
+			Sessions map[string]struct {
+				AgyIdleRetry map[string]any `json:"agy_idle_retry"`
+			} `json:"sessions"`
+		}
+		if err := json.Unmarshal(raw, &loaded); err != nil {
+			t.Fatal(err)
+		}
+		if got := loaded.Sessions["example-agy-session"].AgyIdleRetry; !reflect.DeepEqual(got, uncompactable) {
+			t.Fatalf("state.load lost agy_idle_retry after restart: got %v, want %v", got, uncompactable)
+		}
+	}
+}

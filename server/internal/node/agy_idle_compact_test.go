@@ -1313,6 +1313,14 @@ func TestAgyWarmCompactionSharesBackoffWithIdleBackstop(t *testing.T) {
 	})
 	row := proto.Session{SessionID: id, Cwd: cwd, Status: proto.StatusDone, Rev: 2, ContextTokens: 400_000, UpdatedAt: base}
 	pushAgyRow(t, n, host, row)
+	// The registry row is visible before its asynchronous idle observation finishes.
+	// Do not advance the fake clock until that initial observation has completed.
+	waitFor(t, "warm idle observation", func() bool {
+		n.agyIdleMu.Lock()
+		defer n.agyIdleMu.Unlock()
+		st := n.agyIdleSessions[id]
+		return st != nil && st.lastTokens == int(row.ContextTokens) && st.lastRowTime.Equal(base)
+	})
 	owner := n.runtimes.ownerOf(id)
 	if _, ready := agyIdleReadyNow(n, owner, row, base); ready {
 		t.Fatal("compaction was eligible before the grace elapsed")
@@ -1341,7 +1349,8 @@ func TestAgyWarmCompactionSharesBackoffWithIdleBackstop(t *testing.T) {
 		}
 		n.runAgyIdleCompaction(t.Context(), owner, id)
 		if got := len(host.got("session.send")); got != check.want {
-			t.Fatalf("at %s got %d compaction attempts, want %d", check.at, got, check.want)
+			gotRow, _ := owner.row(id)
+			t.Fatalf("at %s got %d compaction attempts, want %d; tracking=%+v retry=%+v safe=%v row=%+v", check.at, got, check.want, n.agyIdleSessions[id], n.agyIdleRetry(id), n.agySessionSafeIdle(owner, gotRow), gotRow)
 		}
 	}
 }
@@ -1391,14 +1400,12 @@ func TestAgyIdleAutoCompactFailedStartsBackOff(t *testing.T) {
 		runAt(failedAt, i+2)
 	}
 
-	// New activity lets the session compact once idle again, even within its old cooldown.
+	// Metadata updates from failed /compact must not reset consecutive-failure backoff.
 	active := failedAt.Add(time.Minute)
 	row.Rev, row.UpdatedAt = 2, active
 	pushAgyRow(t, n, host, row)
-	failedAt = active.Add(time.Minute)
-	runAt(failedAt, 5)
-	runAt(failedAt.Add(4*time.Minute), 5)
-	runAt(failedAt.Add(5*time.Minute), 6)
+	runAt(active.Add(time.Minute), 4)
+	runAt(failedAt.Add(40*time.Minute), 5)
 
 	if got := agyIdleRetryDelay(100); got != agyIdleRetryCooldownMax {
 		t.Fatalf("back-off after 100 failures = %s, want the %s cap", got, agyIdleRetryCooldownMax)

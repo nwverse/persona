@@ -326,6 +326,7 @@ type Node struct {
 
 	// agyIdle*: Antigravity idle auto-compaction policy, per-session idle tracking, and hub-reported pending
 	// interaction session IDs (agy_idle_compact.go).
+	agyScheduleMu     sync.Mutex
 	agyIdleMu         sync.Mutex
 	agyIdleClock      func() time.Time // nil uses time.Now (tests override per-node)
 	agyIdlePolicy     *assistantwire.AgyIdleCompaction

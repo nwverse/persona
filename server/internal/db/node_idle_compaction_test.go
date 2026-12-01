@@ -242,3 +242,85 @@ func TestNodeAgyIdleUncompactableStateRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeAgyIdleRetryStateRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"older_node", ""},
+		{"latched", `{"last_attempt":"2026-12-01T01:00:00Z","failures":3,"until":"2026-12-03T01:00:00Z","scope":"agy/agy","starts":["2026-12-01T01:00:00Z"]}`},
+		{"zero_updated_at", `{}`},
+		{"cleared", ""},
+		{"null", "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := map[string]any{"launcher": "agy", "cwd": "/example/proj"}
+			if tc.raw != "" {
+				wire["agy_idle_retry"] = json.RawMessage(tc.raw)
+			}
+			raw, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state NodeSession
+			if err := json.Unmarshal(raw, &state); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.PutNodeSession(ctx, "example-machine", "example-agy", state); err != nil {
+				t.Fatal(err)
+			}
+			var model json.RawMessage
+			if err := d.pool.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'node_model.example-machine.example-agy'`).Scan(&model); err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(model, &fields); err != nil {
+				t.Fatal(err)
+			}
+			var want, stored any
+			if tc.raw != "" {
+				if err := json.Unmarshal([]byte(tc.raw), &want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(fields["agy_idle_retry"]) > 0 {
+				if err := json.Unmarshal(fields["agy_idle_retry"], &stored); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(stored, want) {
+				t.Fatalf("stored agy_idle_retry = %s, want %s", fields["agy_idle_retry"], tc.raw)
+			}
+			sessions, err := d.NodeSessions(ctx, "example-machine")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := sessions["example-agy"]
+			if !ok {
+				t.Fatal("missing node session after PutNodeSession")
+			}
+			out, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields = nil
+			if err := json.Unmarshal(out, &fields); err != nil {
+				t.Fatal(err)
+			}
+			var loaded any
+			if len(fields["agy_idle_retry"]) > 0 {
+				if err := json.Unmarshal(fields["agy_idle_retry"], &loaded); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(loaded, want) {
+				t.Fatalf("loaded agy_idle_retry = %s, want %s", fields["agy_idle_retry"], tc.raw)
+			}
+			if want == nil && len(fields["agy_idle_retry"]) > 0 {
+				t.Fatal("absent agy_idle_retry must remain omitted on state.load")
+			}
+		})
+	}
+}
