@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { ApiError, credentialOwner, errorText, invalidateInFlightGets, subscribeCredentialOwner } from "../../lib/api";
-import { onDefaultManager, onManagerChoice } from "../../lib/manager-choice";
+import { api, ApiError, credentialOwner, errorText, invalidateInFlightGets, subscribeCredentialOwner } from "../../lib/api";
+import { MANAGER_HEADER, onDefaultManager, onManagerChoice } from "../../lib/manager-choice";
 import { modelPurpose, providerAgent, type ModelConfigurationBody, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
 import { modelConfiguration, permissionModesForLauncher, permissionModesForProvider, saveModelPurpose, supportsField } from "../../lib/model-config-execution";
-import { BYPASS_MODE, BYPASS_WARNING, listedModeOption, modeTitle } from "../../lib/session-actions";
+import { BYPASS_MODE, BYPASS_WARNING, listedModeOption, modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
 import { Group, Row } from "./SettingsParts";
 
@@ -49,6 +49,7 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
   const [data, setData] = useState<ModelConfigurationBody | null>(null);
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
+  const [globalBusy, setGlobalBusy] = useState(false);
   const loads = useRef(0);
   const current = () => credentialOwner() === owner && profileContext() === context;
   const load = async (fresh = false) => {
@@ -67,6 +68,28 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
     }
   };
   useEffect(() => { void load(true); }, [manager]);
+  const saveGlobalDefault = async (mode: string) => {
+    if (globalBusy || !mode || !manager) return;
+    setGlobalBusy(true);
+    setError("");
+    try {
+      const r = await api<{ manager?: string; default_permission_mode?: string }>("/assistant", {
+        method: "PUT",
+        json: { default_permission_mode: mode },
+        headers: { [MANAGER_HEADER]: manager },
+      });
+      if (!current()) return;
+      if (r.manager !== manager || r.default_permission_mode !== mode) {
+        throw new Error(t("settings-assistantsettings.default_permissions_unconfirmed"));
+      }
+      toast(t("settings-modelconfiguration.global_default_saved"), "ok");
+      await load(true);
+    } catch (e) {
+      if (current()) setError(errorText(e));
+    } finally {
+      setGlobalBusy(false);
+    }
+  };
   const openPurpose = async (p: ModelPurpose) => {
     const at = ++loads.current;
     invalidateInFlightGets("/model-config/purposes");
@@ -83,15 +106,17 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
       setData((previous) => previous ? {
         purposes: previous.purposes.map((item) => replacements.get(item.id) ?? item),
         providers: latest.providers,
-      } : { purposes: [latest.purpose], providers: latest.providers });
+        default_permission_mode: latest.default_permission_mode ?? previous.default_permission_mode,
+      } : { purposes: [latest.purpose], providers: latest.providers, default_permission_mode: latest.default_permission_mode });
       setOpenId(p.id);
     } catch (e) {
       if (current() && at === loads.current) setError(errorText(e));
     }
   };
   const purposes = data?.purposes ?? [];
-  const editable = purposes.filter((p) => p.kind === "launcher" && supportsField(p, "permission_mode"));
+  const editable = purposes.filter((p) => p.kind === "launcher" && p.id !== "meeting.room" && supportsField(p, "permission_mode"));
   const selected = editable.find((p) => p.id === openId);
+  const globalMode = data?.default_permission_mode ?? "";
 
   return (
     <div data-testid="safety-approvals" className="mb-5">
@@ -103,15 +128,68 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
             <Button tone="secondary" size="sm" onClick={() => void load(true)}>{t("settings-modelconfiguration.retry")}</Button>
           </div>
         )}
+        {data && (
+          <div data-testid="safety-global-default">
+            <Row
+              label={t("settings-modelconfiguration.global_default_title")}
+              hint={
+                !globalMode ? (
+                  <span data-testid="safety-global-default-warning" className="text-red">
+                    {t("settings-modelconfiguration.global_default_unset_warning")}
+                  </span>
+                ) : (
+                  t("settings-modelconfiguration.global_default_hint")
+                )
+              }
+              wrapHint
+              stackOnNarrow
+            >
+              <select
+                data-testid="safety-global-default-select"
+                aria-label={t("settings-modelconfiguration.global_default_title")}
+                className="min-w-0 max-w-full rounded-control bg-field px-3 py-1.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
+                value={globalMode}
+                disabled={globalBusy || !manager}
+                onChange={(event) => void saveGlobalDefault(event.target.value)}
+              >
+                <option value="" disabled>{t("settings-modelconfiguration.global_default_unset")}</option>
+                {PERMISSION_MODES.map((mode) => (
+                  <option key={mode.id} value={mode.id}>{mode.title}</option>
+                ))}
+              </select>
+            </Row>
+          </div>
+        )}
         {data && editable.length === 0 && (
           <p className="px-4 py-3 text-label text-ink-3">{t("settings-modelconfiguration.safety_approvals_empty")}</p>
         )}
         {editable.map((p) => {
-          const current = permissionModeInEffect(p);
+          const ep = p.effective_permission;
+          const currentMode = ep ? ep.mode : permissionModeInEffect(p);
+          const displayText = currentMode ? modeTitle(currentMode) : (ep?.source_label || t("settings-modelconfiguration.follow_default"));
+          const label = p.id === "agent.new"
+            ? t("settings-modelconfiguration.overview_coding")
+            : p.id === "assistant"
+              ? t("settings-modelconfiguration.overview_assistant_default")
+              : p.name;
+          const showSource = ep && (Boolean(currentMode) || ep.implicit_bypass || displayText !== ep.source_label);
+          const showParentBroken = ep && ep.source_kind !== "explicit" && ep.parent_broken && ep.broken_parent_name;
+          const hint = (showSource || showParentBroken) ? (
+            <>
+              {showSource && <span data-safety-source className={ep.implicit_bypass ? "text-red" : undefined}>{ep.source_label}</span>}
+              {showParentBroken && (
+                <span data-safety-parent-broken className="mt-0.5 block text-orange">
+                  {t("settings-modelconfiguration.safety_parent_broken", { parent: ep.broken_parent_name! })}
+                </span>
+              )}
+            </>
+          ) : undefined;
           return (
             <div key={p.id} data-safety-purpose={p.id}>
-              <Row label={p.id === "agent.new" ? t("newagent.title") : p.name} onClick={() => void openPurpose(p)} wrapValue>
-                <span data-safety-current-mode>{current ? modeTitle(current) : t("settings-modelconfiguration.follow_default")}</span>
+              <Row label={label} hint={hint} wrapHint onClick={() => void openPurpose(p)} wrapValue>
+                <span data-safety-current-mode className={currentMode === BYPASS_MODE ? "font-medium text-red" : undefined}>
+                  {displayText}
+                </span>
               </Row>
             </div>
           );
@@ -124,6 +202,7 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
           purpose={selected}
           purposes={purposes}
           providers={data.providers}
+          defaultPermissionMode={globalMode}
           onChanged={() => { if (current()) void load(true); }}
           isCurrent={current}
           onClose={() => setOpenId(null)}
@@ -133,11 +212,12 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
   );
 }
 
-function SafetyPurposeEditor({ manager, purpose: p, purposes, providers, onChanged, isCurrent, onClose }: {
+function SafetyPurposeEditor({ manager, purpose: p, purposes, providers, defaultPermissionMode, onChanged, isCurrent, onClose }: {
   manager?: string;
   purpose: ModelPurpose;
   purposes: ModelPurpose[];
   providers: ModelProvider[];
+  defaultPermissionMode?: string;
   onChanged: () => void;
   isCurrent: () => boolean;
   onClose: () => void;
@@ -154,11 +234,32 @@ function SafetyPurposeEditor({ manager, purpose: p, purposes, providers, onChang
   const chosenAgent = providerAgent(chosen, p.effective?.provider);
   const modes = permissionModesForSafety(p, chosen, chosenAgent).filter((mode) => p.id !== "inbox.agent" || mode.id !== "plan");
   const parent = purposes.find((candidate) => candidate.id === p.parent);
+  const ep = p.effective_permission;
   const inherited = p.id === "inbox.agent"
     ? "default"
     : !p.override?.provider || p.override.provider === parent?.effective?.provider
       ? parent?.effective?.permission_mode
       : undefined;
+  const hasFallback = Boolean(ep?.fallback_source_kind);
+  const unpinnedResolvedMode = p.id === "inbox.agent"
+    ? "default"
+    : ep
+      ? (hasFallback ? ep.fallback_mode : ep.mode)
+      : (inherited || defaultPermissionMode || undefined);
+  const unpinnedSourceLabel = ep
+    ? (hasFallback ? ep.fallback_source_label : ep.source_label)
+    : (defaultPermissionMode && !inherited ? t("settings-modelconfiguration.global_default_title") : undefined);
+  const unpinnedImplicitBypass = ep
+    ? (hasFallback ? Boolean(ep.fallback_implicit_bypass) : Boolean(ep.implicit_bypass))
+    : false;
+  const defaultOptionLabel = unpinnedResolvedMode && unpinnedSourceLabel && p.id !== "inbox.agent"
+    ? t("settings-modelconfiguration.safety_follow_resolved", { mode: modeTitle(unpinnedResolvedMode), source: unpinnedSourceLabel })
+    : unpinnedResolvedMode
+      ? t("settings-modelconfiguration.permission_mode_inherit", { mode: modeTitle(unpinnedResolvedMode) })
+      : unpinnedSourceLabel && p.id !== "inbox.agent"
+        ? t("settings-modelconfiguration.permission_mode_inherit", { mode: unpinnedSourceLabel })
+        : t("settings-modelconfiguration.follow_default");
+  const effectiveIsBypass = draft === BYPASS_MODE || (draft === "" && (unpinnedResolvedMode === BYPASS_MODE || unpinnedImplicitBypass));
   const canSave = modes.length > 0 || Boolean(p.override?.permission_mode);
 
   const save = async () => {
@@ -196,16 +297,21 @@ function SafetyPurposeEditor({ manager, purpose: p, purposes, providers, onChang
           disabled={busy}
           onChange={(event) => { setDraft(event.target.value); setConflict(false); }}
         >
-          <option value="">{inherited ? t("settings-modelconfiguration.permission_mode_inherit", { mode: modeTitle(inherited) }) : t("settings-modelconfiguration.follow_default")}</option>
+          <option value="">{defaultOptionLabel}</option>
           {draft && !modes.some((mode) => mode.id === draft) && <option value={draft}>{modeTitle(draft)}</option>}
           {modes.map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
         </select>
-        <span className={`mt-1 block text-submeta ${draft === BYPASS_MODE ? "text-red" : "text-ink-3"}`}>
-          {draft === BYPASS_MODE
+        <span className={`mt-1 block text-submeta ${effectiveIsBypass ? "text-red" : "text-ink-3"}`}>
+          {effectiveIsBypass
             ? BYPASS_WARNING
             : modes.find((mode) => mode.id === draft)?.detail ?? t(p.id === "inbox.agent" ? "settings-modelconfiguration.permission_mode_hint_inbox" : "settings-modelconfiguration.permission_mode_hint")}
         </span>
       </label>
+      {draft === "" && ep?.parent_broken && ep.broken_parent_name && (
+        <p data-safety-editor-parent-broken className="mt-2 text-submeta text-orange">
+          {t("settings-modelconfiguration.safety_parent_broken", { parent: ep.broken_parent_name })}
+        </p>
+      )}
       {error && <p role="alert" className="mt-3 text-label text-red">{error}</p>}
       {conflict && <p className="mt-2 text-submeta text-ink-3">{t("settings-modelconfiguration.safety_approvals_conflict")}</p>}
     </Dialog>

@@ -687,6 +687,9 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 		if p.Kind != "launcher" {
 			return i18n.Err("assistant-models.err_permission_mode_launcher_only")
 		}
+		if p.ID == purposeMeetingRoom {
+			return i18n.Err("assistant-models.err_permission_mode_meeting_room")
+		}
 		if !slices.Contains(proto.PermissionModes, b.PermissionMode) {
 			return i18n.Err("assistant-models.err_permission_mode_unsupported")
 		}
