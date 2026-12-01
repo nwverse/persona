@@ -804,6 +804,48 @@ func (c *Client) RepoAdd(ctx context.Context, path, kind string) error {
 	return c.Call(ctx, CallTimeout, "repo.add", map[string]any{"path": path, "kind": kind}, nil)
 }
 
+// Repo is one of Orca's projects as repo.show tells it: its folder and its kind, "git" or "folder" (Orca reads a
+// missing kind as git). A folder project holds a Git repository's checkout as plain folders: its worktree.create makes
+// a directory-level workspace in that checkout, never a Git worktree (Orca 1.4.277 and 1.4.284, #13363).
+type Repo struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+}
+
+// Folder: Orca holds the project as a folder project.
+func (r Repo) Folder() bool { return r.Kind == "folder" }
+
+// RepoShow is repo.show of the project whose id is id.
+func (c *Client) RepoShow(ctx context.Context, id string) (*Repo, error) {
+	var res struct {
+		Repo Repo `json:"repo"`
+	}
+	if err := c.Call(ctx, CallTimeout, "repo.show", map[string]any{"repo": "id:" + id}, &res); err != nil {
+		return nil, err
+	}
+	return &res.Repo, nil
+}
+
+// RepoRemove is repo.rm: Orca forgets the project (its sidebar drops it and its workspaces). Its folder and files stay
+// (Orca 1.4.277 and 1.4.284).
+func (c *Client) RepoRemove(ctx context.Context, id string) error {
+	return c.Call(ctx, CallTimeout, "repo.rm", map[string]any{"repo": "id:" + id}, nil)
+}
+
+// NestWorktree is worktree.set of worktree id's sidebar parent (parentWorktree, another project's worktree allowed)
+// and its comment, the note Orca shows with it; "" leaves either as it is.
+func (c *Client) NestWorktree(ctx context.Context, id, parent, comment string) error {
+	p := map[string]any{"worktree": "id:" + id}
+	if parent != "" {
+		p["parentWorktree"] = "id:" + parent
+	}
+	if comment != "" {
+		p["comment"] = comment
+	}
+	return c.Call(ctx, CallTimeout, "worktree.set", p, nil)
+}
+
 // WorktreeCreate asks worktree.create for a worktree of Repo (a repo selector, "id:<repo id>") named Name (its folder
 // under Orca's workspace directory) on Branch: an existing local branch is checked out, else Branch is made from Base
 // (Orca's base ref when empty). Parent (a worktree selector) is the worktree it is listed under in Orca's sidebar.

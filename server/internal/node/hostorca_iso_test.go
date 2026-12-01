@@ -464,6 +464,87 @@ func TestOrcaIsolatedWorktreeCreateRemove(t *testing.T) {
 	}
 }
 
+// A Git repository Orca holds as a folder project (#13363): Orca's worktree.create would only make a directory-level
+// workspace in the checkout, so the task's worktree is made with Git on its own branch and Orca takes it in under the
+// folder project's workspace; removing it as an Agent's worktree leaves the checkout to git and Orca forgets the
+// project it was, the branch and the source folder kept.
+func TestOrcaIsolatedFolderProjectWorktree(t *testing.T) {
+	o := startOrcaIso(t)
+	ctx := isoCtx(t)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull) // the node's own git calls read no configuration of the user's
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	fold := filepath.Join(o.root, "fold")
+	o.git(t, o.root, "init", "-q", "-b", "main", fold)
+	if err := os.WriteFile(filepath.Join(fold, "README.md"), []byte("folder\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.git(t, fold, "add", "README.md")
+	o.git(t, fold, "commit", "-q", "-m", "first")
+	if err := o.c.RepoAdd(ctx, fold, "folder"); err != nil {
+		t.Fatalf("repo.add: %v", err)
+	}
+	space := ""
+	trees, err := o.c.AllWorktrees(ctx)
+	for _, w := range trees {
+		if realPath(filepath.Clean(w.Path)) == fold {
+			space = w.WorktreeID
+		}
+	}
+	if err != nil || space == "" {
+		t.Fatalf("the folder project's workspace: %v (%d worktrees)", err, len(trees))
+	}
+	path := filepath.Join(o.h.WorktreesDir(o.home), "fold", "task-todo_iso")
+	created, err := o.h.CreateWorktree(ctx, space, "task/todo_iso", path)
+	if err != nil {
+		t.Fatalf("create the worktree: %v", err)
+	}
+	if created.Branch != "task/todo_iso" || created.Path != path || !strings.HasSuffix(created.SpaceID, "::"+path) {
+		t.Fatalf("created %+v", created)
+	}
+	if got := strings.TrimSpace(o.git(t, path, "branch", "--show-current")); got != "task/todo_iso" {
+		t.Fatalf("the checkout is on %q", got)
+	}
+	if got := strings.TrimSpace(o.git(t, fold, "branch", "--show-current")); got != "main" {
+		t.Fatalf("the source checkout is on %q", got)
+	}
+	trees, _ = o.c.AllWorktrees(ctx)
+	listed := false
+	for _, w := range trees {
+		if strings.Contains(w.WorktreeID, "::workspace:") {
+			t.Errorf("a directory-level workspace was made: %s", w.WorktreeID)
+		}
+		if w.WorktreeID == created.SpaceID {
+			listed = w.ParentWorktreeID == space && strings.TrimPrefix(w.Branch, "refs/heads/") == "task/todo_iso"
+		}
+	}
+	if !listed {
+		t.Fatalf("Orca does not list %s under the folder project's workspace", created.SpaceID)
+	}
+
+	n := &Node{home: o.home, paths: map[string]string{}, agents: map[string]host.Agent{}, panes: map[string]string{},
+		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
+	n.hosts = host.NewRegistry(o.h)
+	res, err := n.worktreeRemove(ctx, "orca", created.Path, false, false)
+	if err != nil || !res.Removed || res.BranchDeleted {
+		t.Fatalf("remove = %+v, err %v", res, err)
+	}
+	if _, err := os.Stat(created.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the worktree's folder is still there: %v", err)
+	}
+	if out := o.git(t, fold, "branch", "--list", "task/todo_iso"); !strings.Contains(out, "task/todo_iso") {
+		t.Fatalf("the branch was not kept: %q", out)
+	}
+	if _, err := os.Stat(filepath.Join(fold, "README.md")); err != nil {
+		t.Fatalf("the source folder: %v", err)
+	}
+	trees, _ = o.c.AllWorktrees(ctx)
+	for _, w := range trees {
+		if w.WorktreeID == created.SpaceID || realPath(filepath.Clean(w.Path)) == realPath(path) {
+			t.Fatalf("Orca still lists the removed worktree: %+v", w)
+		}
+	}
+}
+
 // The tests refuse to write to any Orca but the temporary one: metadata outside the temporary root (a user's profile),
 // a socket outside it, none at all, or a process that is not of the temporary HOME. No server is needed for this one.
 func TestOrcaIsolatedRefusesAnotherProfile(t *testing.T) {
