@@ -702,7 +702,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	} else {
 		s.BypassAvailable = n.hooks.canBypass(s.SessionID)
 	}
-	n.modeRestartRow(s)                                       // mode_restart.go
+	n.modeRestartRow(s) // mode_restart.go
 	n.ultracodeRow(s, pass)
 	n.wakeEffortChange(s)
 	n.assistantRewindCaps(s, st, pass)
