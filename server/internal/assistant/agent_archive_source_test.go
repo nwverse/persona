@@ -314,7 +314,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		want := &proto.ArchiveSource{
 			Kind:   proto.ArchiveSourceTaskRetired,
 			Action: proto.ArchiveActionTaskRetired,
-			TodoID: todo.ID,
+			TodoID: proto.ArchiveTodoID(todo.ID),
 		}
 		if !rec.Archived || !rec.Source.Equal(want) {
 			t.Fatalf("task_retired source = %+v, want %+v", rec.Source, want)

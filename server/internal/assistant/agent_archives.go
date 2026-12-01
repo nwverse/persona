@@ -51,7 +51,7 @@ func clientPlatformFromRequest(r *http.Request) string {
 	return clip(raw, 64)
 }
 
-func requestArchiveSource(r *http.Request, kind, action string) *proto.ArchiveSource {
+func requestArchiveSource(r *http.Request, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) *proto.ArchiveSource {
 	var device string
 	if r != nil {
 		device = clip(strings.TrimSpace(r.Header.Get(assistantwire.DeviceNameHeader)), 128)

@@ -52,7 +52,7 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 			Kind:      proto.ArchiveSourceAssistant,
 			Action:    proto.ArchiveActionUnarchive,
 			Tool:      "agent_unarchive",
-			SessionID: self,
+			SessionID: proto.ArchiveSessionID(self),
 		})
 		if _, err := s.setAgentArchive(uctx, am.ID, c.SessionID, false); err != nil {
 			return "", archiveToolError(who, err)
@@ -65,7 +65,7 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 			Kind:      proto.ArchiveSourceAssistant,
 			Action:    proto.ArchiveActionForceArchive,
 			Tool:      "agent_archive",
-			SessionID: self,
+			SessionID: proto.ArchiveSessionID(self),
 		})
 		if err := s.forceArchiveConfirmation(fctx, am.ID, c.SessionID); err != nil {
 			return "", err
@@ -80,7 +80,7 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 		Kind:      proto.ArchiveSourceAssistant,
 		Action:    proto.ArchiveActionArchive,
 		Tool:      "agent_archive",
-		SessionID: self,
+		SessionID: proto.ArchiveSessionID(self),
 	})
 	if _, err := s.setAgentArchive(actx, am.ID, c.SessionID, true); err != nil {
 		return "", archiveToolError(who, err)
@@ -123,7 +123,7 @@ func (s *Service) archiveAndCloseTool(ctx context.Context, machine, self string,
 		Kind:      proto.ArchiveSourceAssistant,
 		Action:    proto.ArchiveActionArchiveClose,
 		Tool:      "agent_archive",
-		SessionID: self,
+		SessionID: proto.ArchiveSessionID(self),
 	})
 	res, err := s.archiveAndCloseAgentSession(cctx, am.ID, c.SessionID)
 	if err != nil {

@@ -2325,10 +2325,10 @@ func formatArchiveSourceText(src *proto.ArchiveSource) string {
 	}
 	var parts []string
 	if src.Kind != "" {
-		parts = append(parts, "by="+src.Kind)
+		parts = append(parts, "by="+string(src.Kind))
 	}
-	if src.Action != "" && src.Action != src.Kind {
-		parts = append(parts, "action="+src.Action)
+	if src.Action != "" && string(src.Action) != string(src.Kind) {
+		parts = append(parts, "action="+string(src.Action))
 	}
 	if src.Client != "" {
 		parts = append(parts, "client="+src.Client)
@@ -2343,10 +2343,10 @@ func formatArchiveSourceText(src *proto.ArchiveSource) string {
 		parts = append(parts, "extension="+src.Extension)
 	}
 	if src.SessionID != "" {
-		parts = append(parts, "from="+src.SessionID)
+		parts = append(parts, "from="+string(src.SessionID))
 	}
 	if src.TodoID != "" {
-		parts = append(parts, "todo="+src.TodoID)
+		parts = append(parts, "todo="+string(src.TodoID))
 	}
 	if src.Reason != "" {
 		parts = append(parts, "reason="+clip(oneLine(src.Reason), 120))

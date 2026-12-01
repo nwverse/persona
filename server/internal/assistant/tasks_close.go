@@ -478,7 +478,7 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	rctx := withArchiveSource(ctx, &proto.ArchiveSource{
 		Kind:   proto.ArchiveSourceTaskRetired,
 		Action: proto.ArchiveActionTaskRetired,
-		TodoID: a.todo,
+		TodoID: proto.ArchiveTodoID(a.todo),
 	})
 	changedAt, err := s.noteAgentArchiveAt(rctx, c, true)
 	if err != nil {
