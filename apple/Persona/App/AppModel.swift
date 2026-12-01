@@ -3712,8 +3712,8 @@ final class AppModel {
                     socket(group)?.send(subscribeMessage(key))
                 }
             }
-        case .sessionsList(let revision, let changes):
-            sessionLists.invalidate(group, revision: revision)
+        case .sessionsList(let revision, let changes, let spaceOrder):
+            sessionLists.invalidate(group, revision: revision, spaceOrder: spaceOrder)
             cardSessionsListChanged(group, changes)
             if isHub {
                 followNeedsYou()
