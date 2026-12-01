@@ -131,7 +131,11 @@ closed, which types nothing. The effort and speed changes read the box themselve
 their own (`sendOpts.boxByCaller`), so it is probed once.
 
 The probe costs only execution time, and only while the box shows text: the hub shows Processing when it receives
-the message, before the node checks anything (#19340, measured on the isolated runtime below: LATENCY_PLACEHOLDER).
+the message, before the node checks anything (#19340). Measured on isolated Orca 1.4.284 and 1.4.277 with Claude Code
+2.1.331 (`TestOrcaIsolatedClaudeSend`, median of five): the send check takes about 1 ms over an empty box and about
+355 ms over Claude's suggestion, so a whole send (check, paste, Enter) goes from about 185 ms to about 530 ms; a draft
+is refused in about 355 ms the first time and in about 1 ms when remembered; Clear and Send's check (probe, clear,
+probe again) takes about 0.95 s.
 
 ### Clearing a draft (#19340)
 
