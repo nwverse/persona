@@ -156,25 +156,25 @@
       },
       "extractionState": "manual"
     },
-    "A source that is off is left out, and the review says so on its last page.": {
-      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+    "A source that is off is left out, and the review says so on its last page. What Persona reads is condensed each day into a few points by your model, and the review keeps only those points. Health data is never read.": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "A source that is off is left out, and the review says so on its last page."
+            "value": "A source that is off is left out, and the review says so on its last page. What Persona reads is condensed each day into a few points by your model, and the review keeps only those points. Health data is never read."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "オフにしたソースは読まれず、レビューの最後のページにそう書かれます。"
+            "value": "オフにしたソースは読まれず、レビューの最後のページにそう書かれます。読んだ内容は毎日あなたのモデルが要点にまとめ、レビューにはその要点だけが残ります。健康データは読みません。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "关掉的来源不会被读，回顾最后一页会写明。"
+            "value": "关掉的来源不会被读，回顾最后一页会写明。读到的内容每天由你的模型整理成几条要点，回顾只保留这些要点。健康数据从不读。"
           }
         }
       },
@@ -410,6 +410,30 @@
           }
         }
       }
+    },
+    "Chats and Mail": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chats and Mail"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットとメール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聊天和邮件"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Close “%@”?": {
       "extractionState": "manual",
@@ -1389,6 +1413,54 @@
       },
       "extractionState": "manual"
     },
+    "Project timelines and meeting minutes in your knowledge base": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Project timelines and meeting minutes in your knowledge base"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナレッジベースのプロジェクトの動きと議事録"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "知识库里的项目动态和会议纪要"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Projects and Meetings": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Projects and Meetings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトと会議"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目和会议"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Quoted message [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -1782,6 +1854,30 @@
           }
         }
       }
+    },
+    "The one line each Agent turn ends with": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The one line each Agent turn ends with"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent の各ターンの最後の一行"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每个 Agent 每轮结束时的那一句总结"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "The voice connection dropped. Your message wasn't sent.": {
       "extractionState": "manual",
@@ -230148,6 +230244,30 @@
         }
       }
     },
+    "What the Agents Concluded": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What the Agents Concluded"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent の結論"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 的结论"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "What the Review Reads": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {
@@ -231062,6 +231182,54 @@
           }
         }
       }
+    },
+    "What You Wrote to Persona": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What You Wrote to Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona に書いたこと"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你对 Persona 说的话"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "What your knowledge base keeps of them": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What your knowledge base keeps of them"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナレッジベースに保存されたもの"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "知识库里存下的聊天和邮件"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "What's noted in health chats is read only by health chats; Persona's other chats can't see it. Fix anything wrong right here, or tell it in a health chat.": {
       "localizations": {
@@ -236688,6 +236856,30 @@
           }
         }
       }
+    },
+    "Your messages in Persona's conversations, except health ones": {
+      "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your messages in Persona's conversations, except health ones"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona の会話で送ったメッセージ（健康に関するものを除く）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在 Persona 对话里发的消息，健康相关的除外"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Your Picture": {
       "extractionState": "manual",
