@@ -122,6 +122,10 @@ func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 	if got.WaitState == nil || got.WaitState.Target.Ref != url {
 		t.Fatalf("missing event wait: %+v", got.WaitState)
 	}
+	if err := s.applyPRStatus(t.Context(), got, TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	got = todoNow(s, task.ID)
 	c.UpdatedAt = now.Add(time.Minute)
 	f.setSessions(c.MachineID, c)
 	if !s.parkCloseout(t.Context(), got, c, c.UpdatedAt) {
