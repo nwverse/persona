@@ -530,3 +530,62 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     await flush();
   });
 });
+
+
+describe("previous reply translation while another turn starts (#19309)", () => {
+  it.each([true, false])("keeps translation through pending send and streaming (assistant=%s)", async (assistant) => {
+    const { setOutbox } = await import("../../lib/store");
+    const { outboxKey } = await import("../../lib/outbox");
+    const { setToken } = await import("../../lib/api");
+    setToken(`translation-19309-${assistant}`);
+    const translated = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => {
+      const isTranslation = String(url).endsWith("/translate/message");
+      if (isTranslation) translated();
+      return new Response(JSON.stringify(isTranslation ? { text: "Translated previous reply" } : {}),
+        { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "First question" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Completed previous reply" },
+    ];
+    const draw = async () => {
+      await act(async () => {
+        root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />);
+        await vi.dynamicImportSettled();
+      });
+      await flush();
+      await act(async () => { await vi.dynamicImportSettled(); });
+    };
+    const previous = () => host.querySelector('[data-items="a1#0"]')?.closest("[data-segment]");
+    const toggle = () => previous()?.querySelector<HTMLButtonElement>('[data-reply-bar] button[aria-pressed]');
+    await draw();
+    expect(toggle()).toBeTruthy();
+    await act(async () => { toggle()!.click(); await vi.dynamicImportSettled(); });
+    await flush();
+    expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
+    // A new prompt is still local; the transcript ends at the completed answer.
+    setOutbox(outboxKey("hub", "c1"), [{ id: "next-prompt", text: "Next question", images: [], at: Date.now(), state: "sending" }]);
+    await draw();
+    expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
+    expect(toggle()?.disabled).toBe(false);
+    await act(async () => toggle()!.click());
+    expect(previous()?.textContent).toContain("Completed previous reply");
+    await act(async () => toggle()!.click());
+    expect(translated).toHaveBeenCalledTimes(1);
+    // The next turn is echoed and streaming; the previous translation stays mounted.
+    setOutbox(outboxKey("hub", "c1"), []);
+    transcript.items = [...transcript.items, { id: "u2#0", seq: 3, role: "user", kind: "text", text: "Next question" }];
+    captured.session = { ...captured.session, status: "working", state: "working" } as Session;
+    transcript.streaming = "The next answer is growing";
+    await draw();
+    expect(host.querySelector('[data-answer="streaming"]')?.textContent).toContain("The next answer is growing");
+    expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
+    await act(async () => toggle()!.click());
+    expect(previous()?.textContent).toContain("Completed previous reply");
+    await act(async () => toggle()!.click());
+    expect(previous()?.querySelector("[data-reply-translation]")?.textContent).toBe("Translated previous reply");
+    expect(translated).toHaveBeenCalledTimes(1);
+  });
+});
