@@ -18,12 +18,7 @@ struct WeeklyReviewPresenter: View {
                     WeeklyReviewWaiting(review: viewer.review, error: viewer.error)
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Close"), systemImage: Theme.Icon.close, action: close)
-                        .accessibilityIdentifier("weekly-review-close")
-                }
-            }
+            .toolbar { SheetClose(id: "weekly-review-close", action: close) }
         }
         .task(id: id) { await viewer.follow(id) }
     }
@@ -63,14 +58,10 @@ private struct WeeklyReviewPager: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
                     Text(review.title).font(Theme.Font.bodyStrong).lineLimit(1)
-                    Text(WeeklyReviewText.window(from: review.from, to: review.to))
-                        .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            if !pages.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    Text(String(localized: "\(index + 1) / \(pages.count)", comment: "Weekly review: the page shown of all pages"))
-                        .font(Theme.Font.secondary).monospacedDigit().foregroundStyle(.secondary)
+                    Text(pages.isEmpty ? WeeklyReviewText.window(from: review.from, to: review.to)
+                         : String(localized: "\(WeeklyReviewText.window(from: review.from, to: review.to)) · \(index + 1) / \(pages.count)",
+                                  comment: "Weekly review: the window's dates, then the page shown of all pages"))
+                        .font(Theme.Font.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                         .accessibilityIdentifier("weekly-review-page-of")
                 }
             }

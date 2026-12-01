@@ -36,9 +36,16 @@ struct WeeklyReviewSlide: View {
 /// The summary's numbers, in cards.
 private struct WeeklyReviewNumbers: View {
     let measures: [WeeklyReviewMeasure]
+    @Environment(\.horizontalSizeClass) private var width
+
+    /// Two cards a row on a phone, three on a wider screen, never more than there are numbers.
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: Theme.Space.m),
+              count: max(1, min(measures.count, width == .regular ? 3 : 2)))
+    }
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: Theme.Size.tileNarrow), spacing: Theme.Space.m)], spacing: Theme.Space.m) {
+        LazyVGrid(columns: columns, spacing: Theme.Space.m) {
             ForEach(Array(measures.enumerated()), id: \.offset) { _, m in
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text(m.value, format: .number).font(Theme.Font.presentation).monospacedDigit()
@@ -148,7 +155,7 @@ private struct WeeklyReviewRhythm: View {
             }
             HStack(spacing: Theme.Space.xs) {
                 Color.clear.frame(width: Theme.Size.wellXL, height: Theme.Size.line)
-                HStack(spacing: 0) {
+                HStack(spacing: Theme.Space.flush) {
                     ForEach([0, 6, 12, 18], id: \.self) { h in
                         Text(WeeklyReviewText.hour(h)).font(Theme.Font.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)

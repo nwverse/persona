@@ -1,5 +1,6 @@
 import Foundation
 import PersonaWire
+import SwiftUI
 
 /// Screenshots and UI checks without a hub (DEBUG): `-showWeeklyReviewSample YES` gives Settings › Weekly Review a
 /// sample review whose presenter opens on page `-weeklyReviewPage <n>` (0 first). Its words stand for the hub's, which
@@ -20,8 +21,28 @@ nonisolated enum WeeklyReviewSample {
         #endif
     }
 
+    /// DEBUG `-openWeeklyReviewSample YES`: Settings › Weekly Review opens at launch and presents the sample review.
+    @MainActor static func launch() {
+        #if DEBUG
+        guard UserDefaults.standard.bool(forKey: "openWeeklyReviewSample") else { return }
+        // `-weeklyReviewPresent NO`: the settings page alone.
+        presentsOnOpen = UserDefaults.standard.string(forKey: "weeklyReviewPresent") == nil || UserDefaults.standard.bool(forKey: "weeklyReviewPresent")
+        Task { @MainActor in
+            // The shell opens Settings only once it is up (`showSettings`): wait for it, at most ten seconds.
+            for _ in 0..<40 where AppModel.shared.tabRouter == nil { try? await Task.sleep(for: .milliseconds(250)) }
+            try? await Task.sleep(for: .milliseconds(300))
+            AppModel.shared.settingsPath = NavigationPath([SettingsPage.module(WeeklyReviewModule.page)])
+            AppModel.shared.showSettings()
+        }
+        #endif
+    }
+
     #if DEBUG
-    @MainActor static let current: Sample? = UserDefaults.standard.bool(forKey: "showWeeklyReviewSample") ? make() : nil
+    /// The settings page presents the sample review once when it first opens (`-openWeeklyReviewSample`).
+    @MainActor static var presentsOnOpen = false
+
+    @MainActor static let current: Sample? = UserDefaults.standard.bool(forKey: "showWeeklyReviewSample")
+        || UserDefaults.standard.bool(forKey: "openWeeklyReviewSample") ? make() : nil
 
     private static func make() -> Sample {
         let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true

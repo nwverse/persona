@@ -1,6 +1,30 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@ · %lld / %lld": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%@ – %@": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {

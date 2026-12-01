@@ -47,7 +47,17 @@ struct WeeklyReviewSettingsView: View {
             }
         }
         .navigationTitle(String(localized: "Weekly Review"))
-        .task { await model.load() }
+        .task {
+            await model.load()
+            #if DEBUG
+            if WeeklyReviewSample.presentsOnOpen, let sample = WeeklyReviewSample.current {
+                WeeklyReviewSample.presentsOnOpen = false
+                // Settings may still be sliding in as a sheet (iPad): a cover asked for then is dropped.
+                try? await Task.sleep(for: .milliseconds(900))
+                opened = sample.review.id
+            }
+            #endif
+        }
         .fullScreenCover(item: $opened) { id in
             WeeklyReviewPresenter(id: id) { opened = nil }
         }
