@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -348,10 +349,9 @@ type Service struct {
 	conversationsOut     conversationInflight // conversation_inflight.go
 
 	modelPicks modelPickBook // model_pick.go
-	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches saved
-	// execution pools (execution_pools.go); lastGood is the conversations' last known good execution (execution_lastgood.go).
+	// execChannels caches the managed channels for reads (execution_channels.go); lastGood is the conversations'
+	// last known good execution (execution_lastgood.go).
 	execChannels execChannelBook
-	execPools    execPoolBook
 	// lastGood: see execChannels.
 	lastGood lastGoodBook
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
@@ -505,6 +505,7 @@ type Service struct {
 	rec          recordingLayer
 	ui           knowledgeuihost.Layer // the knowledge pages' module (knowledge_ui.go); nil without it
 	healthMod    healthhost.Layer      // the Health module, nil without it (health_layer.go)
+	execPools    execpoolhost.Layer    // the execution pools module, nil without it (execpool_layer.go)
 	recOpts      recordingOptions      // Options' recording knobs, for the module's Host
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
@@ -559,7 +560,8 @@ func New(o Options) *Service {
 	s.modelPickRoutes()
 	s.lastGoodRoutes()      // execution_lastgood.go
 	s.executionRoutes()     // execution_routes.go
-	s.executionPoolRoutes() // execution_pools_routes.go
+	s.executionPoolRoutes() // execpool_layer.go
+	s.entityLinksRoutes()   // entity_links.go
 	s.agentArchiveRoutes()
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()

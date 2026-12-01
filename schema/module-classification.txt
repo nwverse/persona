@@ -167,6 +167,7 @@ go server/internal/domainkit/outcome core
 go server/internal/domainkit/slot core
 go server/internal/errreport core
 go server/internal/exportfile core
+go server/internal/execpoolhost core
 go server/internal/extension core
 go server/internal/extension/conformance core
 go server/internal/extension/denohost core

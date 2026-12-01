@@ -1054,7 +1054,7 @@ export class AgentWorkspace {
     return merged;
   }
 
-  private rebuild(): void {
+  rebuild(): void {
     let groups: CoreAgentListGroup[];
     let unpinned: string[];
     let unreadIds: string[];
