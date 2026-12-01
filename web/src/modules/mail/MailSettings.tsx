@@ -282,7 +282,7 @@ function AddMail({ open, onClose, onAdded, client }: { client: ScopedAssistantCl
               disabled={busy}
               onClick={() => (setF((x) => ({ ...x, kind: k.k })), setTried(false), setError(""))}
               className={cx(
-                "flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded-[7px] px-2.5 text-[12.5px] transition-[background-color,color] duration-150",
+                "flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded-[6px] px-2.5 text-[12.5px] transition-[background-color,color] duration-150",
                 f.kind === k.k ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink-2",
               )}
             >

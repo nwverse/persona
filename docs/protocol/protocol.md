@@ -3736,7 +3736,7 @@ A browser that turned on **Settings › Notifications › When Persona is closed
 {"v":1,"kind":"interaction","title":"Needs your permission","subtitle":"Fix the login · Laptop","body":"Bash: npm test","machine_id":"laptop","session_id":"<id>","interaction_id":"<id>","quiet":true}
 ```
 
-with `id` (an alert's), `todo_id` (a decision's) and `recording_id` when the event has them, written in the language it subscribed in, the texts shortened until it fits 3,993 bytes (one 4,096-byte record). `TTL: 1800` (what the notify ring keeps); `Urgency: high` for `interaction`, `reply` and `assistant`, else `normal`; `Topic` a hash of the notification's tag (`<machine>/<session>#needs` or `#finished`, `card:<id>#needs`, `todo:<id>`, `alert:<id>`), so pushes waiting at the push service replace each other as the notifications do; a notification with no tag (`notify_user`, a to-do reminder) has no `Topic`, so none replaces another. The VAPID `sub` claim names the project, never the user. A 429, 5xx or network error is tried again after 1 s and 4 s; 404 or 410 drops the subscription, and so does revoking the credential that made it. The push service sees ciphertext, its size and timing only.
+with `id` (an alert's), `todo_id` (a decision's), `recording_id` and `link` (the app page it opens, #19126) when the event has them, written in the language it subscribed in, the texts shortened until it fits 3,993 bytes (one 4,096-byte record). `TTL: 1800` (what the notify ring keeps); `Urgency: high` for `interaction`, `reply` and `assistant`, else `normal`; `Topic` a hash of the notification's tag (`<machine>/<session>#needs` or `#finished`, `card:<id>#needs`, `todo:<id>`, `alert:<id>`), so pushes waiting at the push service replace each other as the notifications do; a notification with no tag (`notify_user`, a to-do reminder) has no `Topic`, so none replaces another. The VAPID `sub` claim names the project, never the user. A 429, 5xx or network error is tried again after 1 s and 4 s; 404 or 410 drops the subscription, and so does revoking the credential that made it. The push service sees ciphertext, its size and timing only.
 
 ### Client capabilities and heartbeat
 
@@ -5323,6 +5323,8 @@ trade-offs in `docs/integrations/herdr-core.md` ("herdr-core host")).
     show. When no single engine stands for the stored set (`{herdr, orca, paseo}`, say) and the set already holds X's hosts, X only becomes the default and
     the other hosts stay: `{"engine": "herdr"}` on that set leaves `{herdr, orca, paseo}` with herdr the default. An engine outside the set, and any set a
     single engine does stand for (`{orca}`, `{herdr, herdr-core}` with herdr the default), are replaced by X's set as before (`proto.LegacyEngineOnto`).
+    Android and iOS (#17056) send a pick inside such a set as the set itself with the new default (`{"hosts", "default"}`), and send nothing for
+    a choice that did not change (outside pairing).
   - **Storage**: the key `machine_engine_hosts` (machine id → `{hosts, default}`) is the choice. `machine_engines` (machine id → single engine) is written beside it
     with the single engine closest to the set (the host itself when there is one, `herdr-both` for herdr + herdr-core, else the default host, herdr for the empty set),
     so an older hub still works after a rollback. A machine with only `machine_engines` (chosen before sets) reads as the set its engine stands for and is not

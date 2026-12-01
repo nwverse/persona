@@ -61,6 +61,9 @@ type WeeklyReviewPort interface {
 	BookMeeting(ctx context.Context, id wireids.TodoID, title, notes string, at time.Time) (wireids.TodoID, error)
 	// CancelMeeting deletes the meeting's to-do; one already gone is no error.
 	CancelMeeting(ctx context.Context, id wireids.TodoID) error
+	// Push tells the owner's devices, as the assistant's own push: title and body in the owner's language, link the
+	// app page a tap opens (assistantwire.Notification.Link). The owner's push settings and quiet hours apply.
+	Push(ctx context.Context, title, body, link string) error
 }
 
 // WeeklyReviewWords is one message the owner wrote to Persona.
