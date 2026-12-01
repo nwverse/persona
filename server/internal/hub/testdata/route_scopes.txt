@@ -233,6 +233,7 @@ assistant.ask        GET /api/v1/assistant/reporters
 -                    GET /api/v1/assistant/saved-prompts
 -                    GET /api/v1/assistant/search
 -                    GET /api/v1/assistant/segments
+-                    GET /api/v1/assistant/self-check
 -                    GET /api/v1/assistant/skills
 -                    GET /api/v1/assistant/standing-authorizations
 -                    GET /api/v1/assistant/starred
@@ -428,6 +429,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/messaging/{source}/conversations/{id}/senders
 -                    GET /api/v1/metrics
 -                    GET /api/v1/model-config
+-                    GET /api/v1/model-config/health
 -                    GET /api/v1/model-config/providers/{id}/models
 -                    GET /api/v1/model-config/purposes/{id}
 -                    GET /api/v1/model-profiles
@@ -1020,6 +1022,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/machines/{mid}/iphone
 -                    PUT /api/v1/machines/{mid}/omp-settings
 -                    PUT /api/v1/machines/{mid}/orca-chat-starts
+-                    PUT /api/v1/model-config/purpose-fallbacks
 -                    PUT /api/v1/model-config/purposes/{id}
 -                    PUT /api/v1/model-profiles/{id}
 -                    PUT /api/v1/mutes
