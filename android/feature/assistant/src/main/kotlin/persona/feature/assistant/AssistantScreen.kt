@@ -1721,13 +1721,11 @@ internal fun AssistantDrawer(
         val sidebarPageEntries = buildSidebarPageEntries(
             onInbox = onInbox, inboxCount = inboxCount, showTodos = showTodos, onTodos = onTodos, todoCount = todoCount,
             showSchedule = showSchedule, showKnowledge = merged?.showKnowledge != false, onHealth = onHealth,
-            onInfo = onInfo, pages = pages, onPage = onPage, shadedPlace = shadedPlace,
+            onInfo = onInfo, pages = pages, onPage = onPage, shadedPlace = shadedPlace, onSettings = onSettings,
         )
-        val extraSidebarEntries = buildExtraSidebarPageEntries(extraPages = !drawer && merged == null, onInfo = onInfo)
         val pageRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             sidebarPageSections(
                 entries = sidebarPageEntries,
-                extraEntries = extraSidebarEntries,
                 prefs = sidebarPrefs,
                 drawer = drawer,
                 merged = merged != null,
