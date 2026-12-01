@@ -28538,51 +28538,6 @@
       },
       "extractionState": "manual"
     },
-    "Already connected to %@. To switch hubs, disconnect in Settings › Hub › Devices & Pairing first.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Already connected to %1$@. To switch hubs, disconnect in Settings › Hub › Devices & Pairing first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すでに%1$@に接続しています。ハブを切り替えるには、先に「設定 › Hub › デバイスとペアリング」で接続を解除してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已经连着 %1$@：要换 hub，先在 设置 › Hub › 设备与配对 里断开"
-          }
-        }
-      }
-    },
-    "Already connected to %@. To switch hubs, disconnect in Settings › Server first.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Already connected to %1$@. To switch hubs, disconnect in Settings › Server first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すでに%1$@に接続しています。ハブを切り替えるには、先に「設定 › サーバー」で接続を解除してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已经连着 %1$@：要换 hub，先在 设置 › 服务器 里断开"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Already dealt with, so this reply wasn't sent.": {
       "localizations": {
         "en": {
@@ -57637,29 +57592,6 @@
       },
       "extractionState": "manual"
     },
-    "Copy the pairing link (given when the hub was set up, or from Settings › Devices › Connect a new device on a connected device), then click Paste pairing link.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy the pairing link (given when the hub was set up, or from Settings › Devices › Connect a new device on a connected device), then click Paste pairing link."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ペアリングリンク（hub のセットアップ時、または接続済みのデバイスの「設定 › デバイス › 新しいデバイスを接続」で表示）をコピーして、「ペアリングリンクを貼り付け」をクリックしてください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "拷贝配对链接（hub 装好时给出，或者已经连上的设备里 设置 › 设备 › 连接新设备），再点「粘贴配对链接」。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Copy the pairing link printed by `personad hub pair` (persona://pair?…), then click “Paste Pairing Link”.": {
       "localizations": {
         "en": {
@@ -63548,28 +63480,28 @@
       },
       "extractionState": "manual"
     },
-    "Couldn't sign out of %@. Revoke this device in Settings › Devices on another device.": {
+    "Couldn't sign out of %@. Revoke this device in Devices settings on another device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't sign out of %1$@. Revoke this device in Settings › Devices on another device."
+            "value": "Couldn't sign out of %1$@. Revoke this device in Devices settings on another device (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$@ のサインアウトに失敗しました。別のデバイスの「設定 › デバイス」で取り消してください。"
+            "value": "%1$@ のサインアウトに失敗しました。別のデバイスのデバイス設定で本機を取り消してください（Apple デバイスでは「設定 › 詳細設定 › デバイスとペアリング › デバイス」、Web では「設定 › 詳細 › デバイス」、Android では「設定 › デバイス」）。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没能退出 %1$@。请在另一台设备的「设置 › 设备」里撤销本机。"
+            "value": "没能退出 %1$@。请在另一台设备的设备设置里撤销本机（Apple 设备在「设置 › 高级 › 设备与配对 › 设备」，网页端在「设置 › 高级 › 设备」，Android 在「设置 › 设备」）。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Couldn't start %@: %@": {
       "localizations": {
@@ -86456,28 +86388,28 @@
       },
       "extractionState": "manual"
     },
-    "Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.": {
+    "Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device."
+            "value": "Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub のセットアップ画面、または接続済みのデバイスの「設定 › デバイス › 新しいデバイスを接続」で、新しいコードを出してください。"
+            "value": "hub のセットアップ画面、または接続済みデバイスの設定で「デバイス › 新しいデバイスを接続」（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）から新しいコードを出してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 hub 装好时的屏幕上，或者已经连上的设备里打开 设置 › 设备 › 连接新设备，再出一个码。"
+            "value": "在 hub 装好时的屏幕上，或在已连接设备的设置里打开「设备 › 连接新设备」（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」）再生成一个码。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Get started": {
       "localizations": {
@@ -167256,28 +167188,28 @@
       },
       "extractionState": "manual"
     },
-    "Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.": {
+    "Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device."
+            "value": "Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub のセットアップ時に表示された QR コード、または接続済みのデバイスの「設定 › デバイス › 新しいデバイスを接続」のコードを読み取ってください。"
+            "value": "hub のセットアップ時に表示された QR コード、または接続済みデバイスの設定の「デバイス › 新しいデバイスを接続」（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）のコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "扫 hub 装好时屏幕上的二维码，或者已经连上的设备里 设置 › 设备 › 连接新设备 出的码。"
+            "value": "扫 hub 装好时屏幕上的二维码，或已连接设备设置里「设备 › 连接新设备」出的码（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」）。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Scan the code on the browser's sign-in page.": {
       "localizations": {
@@ -173746,51 +173678,28 @@
       },
       "extractionState": "manual"
     },
-    "Setting up the hub gives you a pairing link; or, on a device that's already connected, open Settings › Devices › Connect a new device and copy the link there": {
+    "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setting up the hub gives you a pairing link; or, on a device that's already connected, open Settings › Devices › Connect a new device and copy the link there"
+            "value": "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub をセットアップするとペアリングリンクが表示されます。接続済みのデバイスで「設定 › デバイス › 新しいデバイスを接続」を開いて、そのリンクをコピーすることもできます"
+            "value": "hub をセットアップすると画面に QR コードが出ます。接続済みのデバイスで設定からデバイスを開き（Apple デバイスでは「詳細設定 › デバイスとペアリング › デバイス」、Web では「詳細 › デバイス」、Android では「デバイス」）、「新しいデバイスを接続」を選ぶこともできます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "装好 hub 时会给出配对链接；也可以在已经连上的设备里打开 设置 › 设备 › 连接新设备，拷贝那里的链接"
+            "value": "装好 hub 时屏幕上会出二维码；也可以在已连接的设备上打开设置中的设备页（Apple 设备在「高级 › 设备与配对 › 设备」，网页端在「高级 › 设备」，Android 在「设备」），选择「连接新设备」。"
           }
         }
-      },
-      "extractionState": "manual"
-    },
-    "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "hub をセットアップすると画面に QR コードが出ます。接続済みのデバイスで「設定 › デバイス › 新しいデバイスを接続」を開くこともできます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "装好 hub 时屏幕上会出二维码；也可以在已经连上的设备里打开 设置 › 设备 › 连接新设备"
-          }
-        }
-      },
-      "extractionState": "manual"
+      }
     },
     "Setting up the phone screen on %@…": {
       "extractionState": "manual",
@@ -196979,51 +196888,28 @@
         }
       }
     },
-    "The hub no longer accepts this Mac's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Paste the pairing link again to fix it.": {
+    "The hub no longer accepts this device's credentials. They may have been revoked in Devices settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web), or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The hub no longer accepts this Mac's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Paste the pairing link again to fix it."
+            "value": "The hub no longer accepts this device's credentials. They may have been revoked in Devices settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web), or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ハブはこのMacの認証情報を受け付けなくなりました。「設定 › デバイス」で取り消されたか、前回のペアリングが完了していない可能性があります。ペアリングリンクをもう一度貼り付けると復旧します。"
+            "value": "ハブはこのデバイスの認証情報を受け付けなくなりました。デバイス設定（Apple デバイスでは「設定 › 詳細設定 › デバイスとペアリング › デバイス」、Web では「設定 › 詳細 › デバイス」、Android では「設定 › デバイス」）で取り消されたか、前回のペアリングが完了していない可能性があります。ハブのマシンで新しいペアリングコードを生成し、もう一度スキャンすると復旧します。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "hub 不再认这台 Mac 的凭据：它可能在「设置 › 设备」里被撤销了，或者上次配对没有完成。重新粘贴配对链接就能恢复。"
+            "value": "hub 不再认这台设备的凭据：它可能在设备设置里被撤销了（Apple 设备在「设置 › 高级 › 设备与配对 › 设备」，网页端在「设置 › 高级 › 设备」，Android 在「设置 › 设备」），或者上次配对没有完成。在 hub 所在的机器上生成新的配对码，重新扫码就能恢复。"
           }
         }
-      },
-      "extractionState": "manual"
-    },
-    "The hub no longer accepts this device's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The hub no longer accepts this device's credentials. They may have been revoked in Settings › Devices, or the last pairing didn't finish. Generate a new pairing code on the hub machine and scan it again to fix it."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ハブはこのデバイスの認証情報を受け付けなくなりました。「設定 › デバイス」で取り消されたか、前回のペアリングが完了していない可能性があります。ハブのマシンで新しいペアリングコードを生成し、もう一度スキャンすると復旧します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "hub 不再认这台设备的凭据：它可能在「设置 › 设备」里被撤销了，或者上次配对没有完成。在 hub 所在的机器上生成新的配对码，重新扫码就能恢复。"
-          }
-        }
-      },
-      "extractionState": "manual"
+      }
     },
     "The hub no longer accepts this device; pair again and retry": {
       "localizations": {
@@ -213045,28 +212931,28 @@
       },
       "extractionState": "manual"
     },
-    "To sign in a browser, scan its code in Settings › Devices › Scan Browser Sign-in Code.": {
+    "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "To sign in a browser, scan its code in Settings › Devices › Scan Browser Sign-in Code."
+            "value": "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ブラウザでログインするには、設定 › デバイス › ブラウザのログインコードを読み取る でコードを読み取ってください。"
+            "value": "ブラウザでログインするには、「設定 › 詳細設定 › デバイスとペアリング › デバイス › ブラウザのログインコードを読み取る」でコードを読み取ってください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "要让浏览器登录，请在 设置 › 设备 › 扫描网页登录码 里扫它的码。"
+            "value": "要让浏览器登录，请在「设置 › 高级 › 设备与配对 › 设备 › 扫描网页登录码」里扫它的码。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "To talk to Persona in this meeting, tap Talk on the meeting’s page while it records.": {
       "extractionState": "manual",
@@ -235161,28 +235047,28 @@
         }
       }
     },
-    "You can revoke it any time in Settings › Devices": {
+    "You can revoke it any time in Settings › Advanced › Devices & Pairing › Devices": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You can revoke it any time in Settings › Devices"
+            "value": "You can revoke it any time in Settings › Advanced › Devices & Pairing › Devices"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "設定 › デバイス でいつでも取り消せます"
+            "value": "「設定 › 詳細設定 › デバイスとペアリング › デバイス」でいつでも取り消せます"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可随时在「设置 › 设备」撤销"
+            "value": "可随时在「设置 › 高级 › 设备与配对 › 设备」撤销"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "You can say: %@.": {
       "localizations": {
@@ -245308,28 +245194,28 @@
       },
       "extractionState": "manual"
     },
-    "“%@” is now in Settings › Devices.": {
+    "“%@” is now in Settings › Advanced › Devices & Pairing › Devices.": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "“%@” is now in Settings › Devices."
+            "value": "“%@” is now in Settings › Advanced › Devices & Pairing › Devices."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「%@」が 設定 › デバイス に追加されました。"
+            "value": "「%@」が「設定 › 詳細設定 › デバイスとペアリング › デバイス」に追加されました。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "「%@」已加入「设置 › 设备」。"
+            "value": "「%@」已加入「设置 › 高级 › 设备与配对 › 设备」。"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "“%@” is over %lld MB and wasn't uploaded": {
       "localizations": {
