@@ -6,7 +6,8 @@ of the work. It lives in Assistant and speaks plainly; directories and tokens ne
 
 It is the `weekly-review` feature module (`server/internal/modules/weekly-review`, flag `module.weekly-review`), built in
 three steps: the review and its presenter (#19125), booking the review meeting as a timed to-do on Persona's own
-calendar (#19126), and Persona calling at that time to walk through it (#19127). This page describes what is built.
+calendar (#19126), and Persona calling at that time to walk through it (#19127). This page describes what is built;
+the clients' slot choice and the push that opens the review follow #19126's server part.
 
 ## What a review is
 
@@ -99,6 +100,23 @@ script of two or three sentences per page. The pages' numbers and items stay as 
 page goes after the summary and the next page before the sources. When no model is set up, the call fails or the answer
 is not that JSON, the review is the numbers alone.
 
+## Meeting
+
+The newest review, once ready, offers a meeting with the owner (#19126; `modules/weekly-review/meeting.go`): two or
+three free times of 30 minutes, worked out each time the review is read so they never go stale, plus "Just the
+document" and "Skip this week". A free time starts on the hour, from an hour from now over today and the next three
+days, in the hours the owner usually writes to Persona (the last four weeks of message times when the `assistant`
+source is on and gives at least ten, else working hours), the likeliest hour of each day first; it overlaps no open
+timed to-do (one due within 30 minutes of it) and no part of the quiet hours of Settings › To-dos.
+
+- **The meeting is a to-do.** Picking a time creates one of the owner's personal to-dos due then, with no second
+  confirmation: it writes only Persona's own data and can be moved or deleted. The review keeps the to-do's id and
+  reads the time from it, so dragging the to-do on the to-do calendar moves the meeting; deleting or cancelling it
+  cancels the meeting, and the review offers times again. Picking again moves the same to-do: one meeting per review.
+  Preparing a review again keeps its meeting. Phone and Lark calendars are never written.
+- **Document or skip** cancel a booked meeting's to-do and are kept as the owner's answer.
+- A time not offered now (taken meanwhile) is refused with 409; the client reads the review again.
+
 ## Settings
 
 `assistant.weekly_review` (persona_settings, through the owner's approval card), or `GET` / `PUT
@@ -116,6 +134,7 @@ read counts as the defaults.
 | `GET /api/v1/weekly-reviews` | `WeeklyReviewList`: the kept reviews, newest first, without their pages |
 | `GET /api/v1/weekly-reviews/{id}` | `WeeklyReview`; 404 for an id that is none |
 | `POST /api/v1/weekly-reviews` | 202 with the `WeeklyReview` being prepared; 403 for a read-only device |
+| `POST /api/v1/weekly-reviews/{id}/meeting` | `WeeklyReviewMeetingPick`; the `WeeklyReview` with its meeting; 404 for no such review, 409 for one not ready or a time no longer free, 400 for anything else, 403 for a read-only device |
 | `GET /api/v1/weekly-review/settings` | `WeeklyReviewSettings` in force |
 | `PUT /api/v1/weekly-review/settings` | the whole `WeeklyReviewSettings`; 400 for anything else, 403 for a read-only device |
 
