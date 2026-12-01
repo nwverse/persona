@@ -655,6 +655,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #if os(iOS)
         let pushedRecording = MeetingTalk.recordingID(info) // a meeting's minutes (#3862 phase 6)
         #endif
+        let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
         let event = ExtensionNotificationEvent(id: response.notification.request.identifier, info: info,
                                               category: response.notification.request.content.categoryIdentifier,
@@ -724,6 +725,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     return
                 }
                 #endif
+                // A push that names its page (#19126): the module that claims it opens it; else, and from a hub that
+                // doesn't name one, the session the push names, as before.
+                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier, Modules.registry.handle(pushedLink) {
+                    done()
+                    return
+                }
                 // No interaction: a turn finished ("Done"), opened at its answer like from the list.
                 if action != UNNotificationDismissActionIdentifier, let ref {
                     let model = AppModel.shared
