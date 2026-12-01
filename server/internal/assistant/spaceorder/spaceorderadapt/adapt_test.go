@@ -27,6 +27,9 @@ func session(machine, id, space string, phase agentviewwire.AgentPhase, kind age
 
 func with(s proto.Session, f func(*proto.Session)) proto.Session { f(&s); return s }
 
+// noPins are the hub's pins when the owner pinned nothing.
+var noPins = assistantwire.Pins{Spaces: []string{}, Sessions: []string{}}
+
 func groups(spaces []assistantwire.FleetSpace) string {
 	var out []string
 	for _, s := range spaces {
@@ -67,7 +70,7 @@ func TestFleetSpacesReadTheViews(t *testing.T) {
 		}),
 		session("mac", "s9", "", idle, agentviewwire.AgentReasonHostUnknown, 99),
 	}
-	got := spaceorderadapt.FleetSpaces("mac", list)
+	got := spaceorderadapt.FleetSpaces("mac", list, noPins)
 	if want := "needs unread asked work err seen asks wait -"; groups(got) != want {
 		t.Fatalf("order %q, want %q", groups(got), want)
 	}
@@ -125,42 +128,74 @@ func TestFleetSpacesWhichRowsCount(t *testing.T) {
 		{MachineID: "mac", SessionID: "noview", SpaceID: "noview", State: proto.StateWorking, UpdatedAt: at(70)},
 		with(session("mac", "", "noid", agentviewwire.AgentPhaseNeedsYou, agentviewwire.AgentReasonCards, 70), func(*proto.Session) {}),
 	}
-	if got, want := groups(spaceorderadapt.FleetSpaces("mac", list)), "orphaned muted tab plain"; got != want {
+	if got, want := groups(spaceorderadapt.FleetSpaces("mac", list, noPins)), "orphaned muted tab plain"; got != want {
 		t.Fatalf("order %q, want %q", got, want)
 	}
 	// A workspace stands in for a missing space id, as the list's group filter has it.
 	ws := with(session("mac", "w", "", agentviewwire.AgentPhaseIdle, agentviewwire.AgentReasonSeen, 1), func(s *proto.Session) {
 		s.WorkspaceID = "ws-1"
 	})
-	if got := spaceorderadapt.FleetSpaces("mac", []proto.Session{ws}); len(got) != 1 || got[0].Group != "ws-1" {
+	if got := spaceorderadapt.FleetSpaces("mac", []proto.Session{ws}, noPins); len(got) != 1 || got[0].Group != "ws-1" {
 		t.Errorf("workspace group: %+v", got)
 	}
-	if got := spaceorderadapt.FleetSpaces("", list); got != nil {
+	if got := spaceorderadapt.FleetSpaces("", list, noPins); got != nil {
 		t.Errorf("no machine: %+v", got)
 	}
-	if got := spaceorderadapt.FleetSpaces("mac", nil); got != nil {
+	if got := spaceorderadapt.FleetSpaces("mac", nil, noPins); got != nil {
 		t.Errorf("no rows: %+v", got)
 	}
 	// A time the kit cannot hold is unknown, not a crash (the wire's decoding lets it through).
 	odd := with(session("mac", "x", "odd", agentviewwire.AgentPhaseIdle, agentviewwire.AgentReasonSeen, 0), func(s *proto.Session) {
 		s.UpdatedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	})
-	if got := spaceorderadapt.FleetSpaces("mac", []proto.Session{odd, list[1]}); groups(got) != "plain odd" {
+	if got := spaceorderadapt.FleetSpaces("mac", []proto.Session{odd, list[1]}, noPins); groups(got) != "plain odd" {
 		t.Errorf("an odd time: %q", groups(got))
 	}
 	// One Orders for list after list orders each as new arrays would: nothing of a list, its folds included, is left
 	// for the next.
 	var o spaceorderadapt.Orders
-	for _, l := range [][]proto.Session{list, {odd, list[1]}, list[2:5], nil, list, {list[4]}} {
-		if got, want := o.FleetSpaces("mac", l), spaceorderadapt.FleetSpaces("mac", l); !slices.Equal(got, want) {
-			t.Errorf("reused arrays: %+v, want %+v", got, want)
+	somePins := assistantwire.Pins{Sessions: []string{"mac/m", "pc/p"}}
+	for i, l := range [][]proto.Session{list, {odd, list[1]}, list[2:5], nil, list, {list[4]}, list} {
+		pins := noPins
+		if i%2 == 0 {
+			pins = somePins
+		}
+		if got, want := o.FleetSpaces("mac", l, pins), spaceorderadapt.FleetSpaces("mac", l, pins); !slices.Equal(got, want) {
+			t.Errorf("reused arrays, list %d: %+v, want %+v", i, got, want)
+		}
+	}
+}
+
+// A session the hub's pins name ("<machine>/<session id>") counts for no space, as the iPhone builds its spaces from
+// the unpinned rows (AgentListProjection's result.unpinned): pinned, the session that needs you does not lift its
+// space; unpinned, it does. A pinned space keeps its place (the client draws it first), and another computer's pin
+// changes nothing here.
+func TestFleetSpacesLeavePinnedSessionsOut(t *testing.T) {
+	list := []proto.Session{
+		session("mac", "urgent", "w", agentviewwire.AgentPhaseNeedsYou, agentviewwire.AgentReasonCards, 1),
+		session("mac", "quiet", "w", agentviewwire.AgentPhaseIdle, agentviewwire.AgentReasonSeen, 2),
+		session("mac", "other", "v", agentviewwire.AgentPhaseIdle, agentviewwire.AgentReasonSeen, 5),
+		session("mac", "solo", "solo", agentviewwire.AgentPhaseNeedsYou, agentviewwire.AgentReasonCards, 9),
+	}
+	for _, tc := range []struct {
+		name string
+		pins assistantwire.Pins
+		want string
+	}{
+		{"none pinned", noPins, "solo w v"},
+		{"the urgent one pinned", assistantwire.Pins{Sessions: []string{"mac/urgent", "mac/solo"}}, "v w"},
+		{"a space pinned", assistantwire.Pins{Spaces: []string{"mac/v"}, Sessions: []string{}}, "solo w v"},
+		{"another computer's", assistantwire.Pins{Sessions: []string{"pc/urgent", "mac/", "mac"}}, "solo w v"},
+	} {
+		if got := groups(spaceorderadapt.FleetSpaces("mac", list, tc.pins)); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }
 
 // The hub's merge of every computer's spaces by key is the iPhone's SpaceGroup.build over every computer's rows at
 // once, written out here as the Swift has it (AgentView.legacyState, Session.countedState and sortDate,
-// AgentState.priority): random fleets, ties in time included.
+// AgentState.priority, the unpinned rows): random fleets and pins, ties in time included.
 func TestKeysMergeAsTheIPhoneOrders(t *testing.T) {
 	r := rand.New(rand.NewPCG(7, 15))
 	machines := []string{"a", "a-b", "mac", "pc"}
@@ -189,6 +224,7 @@ func TestKeysMergeAsTheIPhoneOrders(t *testing.T) {
 	for round := range 300 {
 		byMachine := map[string][]proto.Session{}
 		var all []proto.Session
+		pins := assistantwire.Pins{Spaces: []string{}, Sessions: []string{}}
 		for n := range 1 + r.IntN(14) {
 			m := machines[r.IntN(len(machines))]
 			v := views[r.IntN(len(views))]
@@ -209,11 +245,17 @@ func TestKeysMergeAsTheIPhoneOrders(t *testing.T) {
 			s.SetView(&agentviewwire.AgentView{Phase: v.phase, Reason: &agentviewwire.AgentReason{Kind: v.kind, Waiting: v.waiting, Unseen: v.unseen}})
 			byMachine[m] = append(byMachine[m], s)
 			all = append(all, s)
+			if r.IntN(5) == 0 {
+				pins.Sessions = append(pins.Sessions, m+"/"+s.SessionID)
+			}
+			if r.IntN(5) == 0 {
+				pins.Spaces = append(pins.Spaces, m+"/"+s.SpaceID)
+			}
 		}
 		var merged []assistantwire.FleetSpace
 		var owner []string
 		for _, m := range machines {
-			for _, sp := range spaceorderadapt.FleetSpaces(m, byMachine[m]) {
+			for _, sp := range spaceorderadapt.FleetSpaces(m, byMachine[m], pins) {
 				merged = append(merged, sp)
 				owner = append(owner, m+"/"+cmpOr(sp.Group, "-"))
 			}
@@ -227,15 +269,15 @@ func TestKeysMergeAsTheIPhoneOrders(t *testing.T) {
 		for _, i := range idx {
 			got = append(got, owner[i])
 		}
-		if want := iphoneOrder(all); !slices.Equal(got, want) {
+		if want := iphoneOrder(all, pins); !slices.Equal(got, want) {
 			t.Fatalf("round %d:\n got %v\nwant %v", round, got, want)
 		}
 	}
 }
 
-// iphoneOrder is SpaceGroup.build(sessions, byProject: true) (apple/Persona/Views/Chats/ChatsView.swift) over rows of
-// their own: the ids of the spaces in order.
-func iphoneOrder(rows []proto.Session) []string {
+// iphoneOrder is SpaceGroup.build(result.unpinned, byProject: true) (apple/Persona/Views/Chats/ChatsView.swift,
+// AgentListProjection.swift) over rows of their own: the ids of the spaces in order. Pinned spaces change nothing.
+func iphoneOrder(rows []proto.Session, pins assistantwire.Pins) []string {
 	type group struct {
 		id       string
 		priority int
@@ -246,6 +288,9 @@ func iphoneOrder(rows []proto.Session) []string {
 	for i := range rows {
 		s := &rows[i]
 		if s.State == proto.StateOffline { // s.state.isLive
+			continue
+		}
+		if slices.Contains(pins.Sessions, s.MachineID+"/"+s.SessionID) { // result.unpinned
 			continue
 		}
 		id := s.MachineID + "/" + cmpOr(s.SpaceID, "-")

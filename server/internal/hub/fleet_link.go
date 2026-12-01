@@ -295,15 +295,16 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 		f.muted = map[string][]string{}
 	}
 	f.muted[m.cfg.ID] = p.Muted
-	if f.spaces == nil {
-		f.spaces = map[string][]assistantwire.FleetSpace{}
-	}
-	f.spaces[m.cfg.ID] = p.Spaces // none from an older manager, or when nothing there runs
 	f.mu.Unlock()
+	reordered := h.keepSpaces(m.cfg.ID, p.Spaces) // sessions_space_order.go
 	for _, id := range newlyDeleted {
 		h.conversationDeletedPush(m, id)
 	}
+	before := h.listRevision()
 	h.broadcastSessions(m, m.keptSessions())
+	if reordered && h.listRevision() == before {
+		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
+	}
 }
 
 // takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.

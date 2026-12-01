@@ -23,6 +23,7 @@ type in struct {
 	machine, group string
 	listing        spaceorder.Listing
 	presence       spaceorder.Presence
+	pinning        spaceorder.Pinning
 	turn           spaceorder.Turn
 	children       spaceorder.Children
 	since, updated instant.Instant
@@ -30,7 +31,7 @@ type in struct {
 
 func row(machine, group string, turn spaceorder.Turn, updated instant.Instant) in {
 	return in{machine: machine, group: group, listing: spaceorder.ListingRow(), presence: spaceorder.PresenceRunning(),
-		turn: turn, children: spaceorder.ChildrenQuiet(), updated: updated}
+		pinning: spaceorder.PinningUnpinned(), turn: turn, children: spaceorder.ChildrenQuiet(), updated: updated}
 }
 
 func (i in) with(f func(*in)) in { f(&i); return i }
@@ -44,7 +45,7 @@ func (i in) member(t *testing.T) spaceorder.Member {
 	t.Helper()
 	return domaintest.Ok(t, spaceorder.NewMemberBuilder().
 		In(space(t, i.machine, i.group)).
-		Listed(i.listing, i.presence).
+		Listed(i.listing, i.presence, i.pinning).
 		Turn(i.turn, i.children).
 		Times(i.since, i.updated).
 		Build())
@@ -239,6 +240,24 @@ func TestOnlyRunningRows(t *testing.T) {
 	}
 }
 
+// A pinned Agent counts for no space, as the iPhone builds its spaces from the unpinned rows and draws the pinned
+// Agents apart: a pinned session that needs you does not lift its space, its space goes by the others (and is not
+// listed when it has no other), and unpinned it lifts the space again.
+func TestPinnedAgentsCountForNoSpace(t *testing.T) {
+	needsYou, other := spaceorder.UrgencyNeedsYou(), spaceorder.UrgencyOther()
+	pinned := func(i *in) { i.pinning = spaceorder.PinningPinned() }
+	urgent := row("mac", "w", spaceorder.TurnNeedsYou(), minute(9))
+	rest := []in{
+		row("mac", "w", spaceorder.TurnSeen(), minute(1)),
+		row("mac", "v", spaceorder.TurnSeen(), minute(5)),
+		row("mac", "alone", spaceorder.TurnNeedsYou(), minute(9)).with(pinned),
+	}
+	got := order(t, append([]in{urgent.with(pinned)}, rest...)...)
+	check(t, "pinned", got, want{"mac", "v", other}, want{"mac", "w", other})
+	got = order(t, append([]in{urgent}, rest...)...)
+	check(t, "unpinned", got, want{"mac", "w", needsYou}, want{"mac", "v", other})
+}
+
 // The same members in any order give one order (every render the same).
 func TestOneOrderWhateverTheInput(t *testing.T) {
 	ins := []in{
@@ -279,7 +298,7 @@ func TestZeroValues(t *testing.T) {
 		member  spaceorder.Member
 	)
 	got := domaintest.Fails(t, b.Build())
-	for _, part := range []string{"space", "listing", "presence", "turn", "children"} {
+	for _, part := range []string{"space", "listing", "presence", "pinning", "turn", "children"} {
 		if !strings.Contains(got, part) {
 			t.Errorf("Build of the zero builder: %q names no %s", got, part)
 		}

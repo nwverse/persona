@@ -7,12 +7,13 @@ import (
 )
 
 // Member is one session of a computer's list as the order reads it: its space, how the Agents list shows it, whether
-// it runs, where its turn stands, whether a session folded under it is busy, and its times. The zero Member is no
-// session; only Build makes one, and NewMembers raises a defect on it.
+// it runs, whether the owner pinned it, where its turn stands, whether a session folded under it is busy, and its
+// times. The zero Member is no session; only Build makes one, and NewMembers raises a defect on it.
 type Member struct {
 	space    Space
 	listing  Listing
 	presence Presence
+	pinning  Pinning
 	turn     Turn
 	children Children
 	since    instant.Instant // when it entered its state (state_since); unknown when the hub did not say
@@ -23,7 +24,7 @@ type Member struct {
 // as NewMemberBuilder gives it.
 type MemberSpaceStep struct{ memberSpaceStep Member }
 
-// MemberListingStep is the builder's second stage: how the list shows it and whether it runs.
+// MemberListingStep is the builder's second stage: how the list shows it, whether it runs and whether it is pinned.
 // The zero MemberListingStep is a skipped stage, and Build refuses what it leaves out.
 type MemberListingStep struct{ memberListingStep Member }
 
@@ -49,10 +50,10 @@ func (s MemberSpaceStep) In(space Space) MemberListingStep {
 	return MemberListingStep{memberListingStep: v}
 }
 
-// Listed is how the Agents list shows the session, and whether it runs.
-func (s MemberListingStep) Listed(listing Listing, presence Presence) MemberTurnStep {
+// Listed is how the Agents list shows the session, whether it runs, and whether the owner pinned it.
+func (s MemberListingStep) Listed(listing Listing, presence Presence, pinning Pinning) MemberTurnStep {
 	v := s.memberListingStep
-	v.listing, v.presence = listing, presence
+	v.listing, v.presence, v.pinning = listing, presence, pinning
 	return MemberTurnStep{memberTurnStep: v}
 }
 
@@ -77,6 +78,7 @@ func (b MemberBuilder) Build() (out outcome.Of[Member, Fail]) {
 	parts = wrong(parts, v.space != (Space{}), "spaceorder.member.no_space", "space")
 	parts = wrong(parts, v.listing != (Listing{}), "spaceorder.member.no_listing", "listing")
 	parts = wrong(parts, v.presence != (Presence{}), "spaceorder.member.no_presence", "presence")
+	parts = wrong(parts, v.pinning != (Pinning{}), "spaceorder.member.no_pinning", "pinning")
 	parts = wrong(parts, v.turn != (Turn{}), "spaceorder.member.no_turn", "turn")
 	parts = wrong(parts, v.children != (Children{}), "spaceorder.member.no_children", "children")
 	if len(parts) > 0 {
@@ -85,10 +87,11 @@ func (b MemberBuilder) Build() (out outcome.Of[Member, Fail]) {
 	return out.Ok(v)
 }
 
-// counts says whether the member speaks for its space: a row of the Agents list of its own that runs (the iPhone's
-// SpaceGroup.build takes the list's rows whose state is not offline).
+// counts says whether the member speaks for its space: a row of the Agents list of its own that runs and that the
+// owner did not pin (the iPhone builds its spaces from the list's unpinned rows whose state is not offline, and draws
+// the pinned Agents apart).
 func (m Member) counts() bool {
-	return m.listing == ListingRow() && m.presence == PresenceRunning()
+	return m.listing == ListingRow() && m.presence == PresenceRunning() && m.pinning == PinningUnpinned()
 }
 
 // urgency is how soon the member needs the owner: its view's legacy state's priority on the iPhone

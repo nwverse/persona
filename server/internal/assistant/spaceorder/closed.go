@@ -64,6 +64,16 @@ func PresenceRunning() Presence { return Presence{presence: 1} }
 // PresenceStopped is a session whose state is offline.
 func PresenceStopped() Presence { return Presence{presence: 2} }
 
+// Pinning is whether the owner pinned a session. The zero Pinning is none; Build refuses it.
+type Pinning struct{ pinning uint8 }
+
+// PinningUnpinned is a session the owner did not pin.
+func PinningUnpinned() Pinning { return Pinning{pinning: 1} }
+
+// PinningPinned is a session the owner pinned ("<machine>/<session id>" among the hub's pins): the Agents list draws it
+// among the pinned Agents, apart from its space.
+func PinningPinned() Pinning { return Pinning{pinning: 2} }
+
 // Listing is how the Agents list shows a session. The zero Listing is none; Build refuses it.
 type Listing struct{ listing uint8 }
 

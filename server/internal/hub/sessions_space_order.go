@@ -51,6 +51,42 @@ func spaceOrderAsked(q url.Values) (bool, error) {
 	return false, errors.New("with_space_order must be true, false, 1, or 0")
 }
 
+// keepSpaces keeps machine's spaces as its manager told them with its list, and says whether they changed.
+func (h *Hub) keepSpaces(machine string, spaces []assistantwire.FleetSpace) bool {
+	f := &h.reported
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	changed := !slices.Equal(f.spaces[machine], spaces)
+	if f.spaces == nil {
+		f.spaces = map[string][]assistantwire.FleetSpace{}
+	}
+	f.spaces[machine] = spaces // none from an older manager, or when nothing there runs
+	return changed
+}
+
+// listRevision is the paged list's revision now.
+func (h *Hub) listRevision() string {
+	h.sessionsMu.Lock()
+	defer h.sessionsMu.Unlock()
+	return h.listCache.index.Revision()
+}
+
+// spaceOrderHint tells the list-mode apps that the space order changed while no row did: a sessions_list hint with
+// "space_order": true, which an app that reads the order reads again on even at a revision it holds (a pin moves
+// spaces without changing a row). An app that does not read the order holds the revision and reads nothing. A change
+// that also changes rows needs none: its own hint, of a new revision, has the order read again.
+func (h *Hub) spaceOrderHint() {
+	hint := appendJSONID(append(make([]byte, 0, 96), `{"revision":`...), h.listRevision())
+	hint = append(hint, `,"space_order":true,"type":"sessions_list"}`...)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.clients {
+		if c.listMode {
+			c.queue(hint)
+		}
+	}
+}
+
 // spaceOrder is the Agents list's spaces on the computers a page covers (its machine_id, its manager, an extension
 // token's own computers when they are not all of them: limited), in the order of the keys their managers told; a
 // computer the hub no longer has is none of them. Never nil.

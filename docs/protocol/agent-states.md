@@ -421,9 +421,21 @@ view (`server/internal/assistant/spaceorder`, its adapter `spaceorderadapt`):
   the less urgent rows' included, a `working` row's `state_since` (so a space does not move with every step), else
   its `updated_at`; a space with no time goes last.
 - **Then its id.** `"<machine_id>/<group>"` as text, `-` standing for no group: one order on every render.
+- **A pinned Agent counts for no space.** The iPhone builds its spaces from the unpinned rows
+  (`AgentListProjection.swift`: `result.unpinned`, `:458`, which `SpaceGroup.build` takes at `:482`) and draws the
+  pinned Agents apart, so a session the hub's pins name (`"<machine_id>/<session_id>"`, `GET /api/v1/pins`, which the
+  manager gets with `fleet.pins`) neither lifts nor dates its space, and a space whose every running row is pinned is
+  in no order. The manager tells every list again when the pinned sessions change, and the hub hints the apps
+  (`sessions_list` with `space_order`, as no row changed), so a pin or an unpin moves spaces at once. A pinned space
+  is not left out: it keeps its place in the order, and the client draws the pinned spaces that are not muted first,
+  in that order (`:490`, `:495`).
 - **Muting changes nothing**: a muted row's view keeps its phase and reason, and `countedState` and `priority` do not
-  read mutes. Pins and mutes stay each client's layer on top, as the iPhone draws pinned spaces first and muted busy
-  ones after the others.
+  read mutes. The client draws muted busy spaces after the others (`:495`).
+- **The computer scope only.** The order covers the computers a read covers (`machine_id`, `manager`, an extension
+  token's own computers), whatever its other filters. Quick filters do not reorder it: the iPhone orders a filtered list
+  latest first on its own (`:493`).
+- **A manager that is away** leaves its computers the order of its last list, as their rows keep their `view`, until it
+  tells their lists again.
 
 Why it is not `rank`: `rank` orders rows, and puts Working ahead of Unread because a finished turn asks nothing of the
 owner that Needs you does not already show ("Rank" above). The space order is which space to open next: a space with

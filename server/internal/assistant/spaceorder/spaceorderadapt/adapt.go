@@ -3,6 +3,7 @@ package spaceorderadapt
 import (
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentviewwire"
@@ -14,9 +15,9 @@ import (
 )
 
 // FleetSpaces is Orders.FleetSpaces with arrays of its own.
-func FleetSpaces(machine string, list []proto.Session) []assistantwire.FleetSpace {
+func FleetSpaces(machine string, list []proto.Session, pins assistantwire.Pins) []assistantwire.FleetSpace {
 	var o Orders
-	return o.FleetSpaces(machine, list)
+	return o.FleetSpaces(machine, list, pins)
 }
 
 // Orders orders the spaces of one list after another, keeping its arrays from one list to the next: the manager orders
@@ -25,17 +26,19 @@ func FleetSpaces(machine string, list []proto.Session) []assistantwire.FleetSpac
 type Orders struct {
 	members []spaceorder.Member
 	running map[string]bool // the sessions that run, of a list with a folded row only
+	pinned  map[string]bool // the sessions the owner pinned, of a machine with a pinned one only
 }
 
 // FleetSpaces is the order of the Agents list's spaces on machine (spaceorder.Order over its list), as fleet.sessions
 // tells it the hub: each space's group and the key it goes by among every computer's spaces. Each row is read off its
 // five-phase view (Session.view, attached before): a row without a session id or a view is left out, and so is every
-// row when machine is empty. Nil when no Agent there runs. Nothing of list is kept.
-func (o *Orders) FleetSpaces(machine string, list []proto.Session) []assistantwire.FleetSpace {
+// row when machine is empty. pins are the hub's (fleet.pins): a session pinned there ("<machine>/<session id>") counts
+// for no space; a pinned space changes nothing here. Nil when no Agent there runs. Nothing of list or pins is kept.
+func (o *Orders) FleetSpaces(machine string, list []proto.Session, pins assistantwire.Pins) []assistantwire.FleetSpace {
 	if machine == "" {
 		return nil
 	}
-	running := o.runningOf(list)
+	running, pinned := o.runningOf(list), o.pinnedOf(machine, pins)
 	members := o.members[:0]
 	for i := range list {
 		s := &list[i]
@@ -49,7 +52,7 @@ func (o *Orders) FleetSpaces(machine string, list []proto.Session) []assistantwi
 		}
 		m, failed := outcome.Unpack(spaceorder.NewMemberBuilder().
 			In(space).
-			Listed(listing(machine, s, running), presence(s)).
+			Listed(listing(machine, s, running), presence(s), pinning(s, pinned)).
 			Turn(turn(view), children(s)).
 			Times(wireTime(s.StateSince), wireTime(s.UpdatedAt)).
 			Build())
@@ -61,8 +64,35 @@ func (o *Orders) FleetSpaces(machine string, list []proto.Session) []assistantwi
 	spaceorder.Order(spaceorder.NewMembers(members)).Accept(&w)
 	clear(members) // no row's text is kept to the next list
 	clear(o.running)
+	clear(o.pinned)
 	o.members = members[:0]
 	return w.out
+}
+
+// pinnedOf is the session ids on machine that pins name ("<machine>/<session id>"); nil (and nothing made) when they
+// name none there.
+func (o *Orders) pinnedOf(machine string, pins assistantwire.Pins) map[string]bool {
+	prefix := machine + "/"
+	for _, key := range pins.Sessions {
+		if id, ok := strings.CutPrefix(key, prefix); ok && id != "" {
+			if o.pinned == nil {
+				o.pinned = map[string]bool{}
+			}
+			o.pinned[id] = true
+		}
+	}
+	if len(o.pinned) == 0 {
+		return nil
+	}
+	return o.pinned
+}
+
+// pinning is whether the owner pinned the row (the iPhone's settings.pinned(session key)).
+func pinning(s *proto.Session, pinned map[string]bool) spaceorder.Pinning {
+	if pinned[s.SessionID] {
+		return spaceorder.PinningPinned()
+	}
+	return spaceorder.PinningUnpinned()
 }
 
 // runningOf is the sessions of list that run, the ones a folded row may be folded under; nil (and nothing made) for a

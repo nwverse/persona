@@ -148,6 +148,54 @@ func TestRuntimePageWithSpaceOrder(t *testing.T) {
 	}
 }
 
+// A pin moves spaces with no row changing: the list's revision stays, so a list-mode app gets a sessions_list hint
+// with space_order, once, which it reads the order again on. Spaces that change with their rows need none (the rows'
+// own hint, of a new revision, has the order read again), and a list told again unchanged sends nothing.
+func TestSpaceOrderHintWhenNoRowChanged(t *testing.T) {
+	h := newTestHub(t)
+	m := newMachine(h, MachineConfig{ID: "ma"})
+	h.machines, h.byID["ma"] = []*Machine{m}, m
+	rows := []proto.Session{{MachineID: "ma", SessionID: "s1", SpaceID: "w1", State: proto.StateNeedsYou},
+		{MachineID: "ma", SessionID: "s2", SpaceID: "w2", State: proto.StateIdle}}
+	tell := func(rows []proto.Session, spaces ...assistantwire.FleetSpace) {
+		h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: rows, Spaces: spaces})
+	}
+	tell(rows, assistantwire.FleetSpace{Group: "w1", Key: "1"}, assistantwire.FleetSpace{Group: "w2", Key: "2"})
+	h.sessionListIndex()
+	c := &client{hub: h, listMode: true, delta: true, out: make(chan []byte, 8), role: roleFull}
+	addTestClient(h, c)
+	hints := func() []map[string]any {
+		var out []map[string]any
+		for len(c.out) > 0 {
+			var v map[string]any
+			if err := json.Unmarshal(<-c.out, &v); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, v)
+		}
+		return out
+	}
+	revision := h.listRevision()
+	// s1 pinned: the manager tells the same rows with w2 first.
+	tell(slices.Clone(rows), assistantwire.FleetSpace{Group: "w2", Key: "2"})
+	got := hints()
+	if len(got) != 1 || got[0]["type"] != "sessions_list" || got[0]["space_order"] != true || got[0]["revision"] != revision {
+		t.Fatalf("pin hints: %v", got)
+	}
+	tell(slices.Clone(rows), assistantwire.FleetSpace{Group: "w2", Key: "2"})
+	if got := hints(); len(got) != 0 {
+		t.Fatalf("an unchanged list: %v", got)
+	}
+	// A row changes and the order with it: the rows' hint alone, of a new revision.
+	changed := slices.Clone(rows)
+	changed[1].State = proto.StateUnread
+	tell(changed, assistantwire.FleetSpace{Group: "w2", Key: "1"})
+	got = hints()
+	if len(got) != 1 || got[0]["space_order"] != nil || got[0]["revision"] == revision {
+		t.Fatalf("row change hints: %v", got)
+	}
+}
+
 // firstCursor is the cursor of a one-row first page of h's list.
 func firstCursor(t *testing.T, h *Hub) string {
 	t.Helper()

@@ -51,8 +51,9 @@ func (s Spaces) Accept(v SpacesVisitor) {
 // iPhone's SpaceGroup.build): by urgency, the most urgent of each space's members, needs you first, then an unseen
 // result, then work, then the others; among spaces as urgent the most recent first, by the latest time its members
 // sort by (a working one's start of work, any other's last update); then by "<machine>/<group>" as text, "-" for no
-// group. Muting changes nothing: a muted Agent's turn counts as any other's, as on the iPhone. A space whose members
-// are all folded, apart or stopped is not one of them.
+// group. A pinned Agent counts for no space, as the iPhone draws it among the pinned Agents; a pinned space keeps its
+// place, the client drawing it first. Muting changes nothing: a muted Agent's turn counts as any other's, as on the
+// iPhone. A space whose members are all folded, apart, stopped or pinned is not one of them.
 func Order(members Members) Spaces {
 	var out []standing
 	at := map[Space]int{}

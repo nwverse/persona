@@ -70,4 +70,30 @@ func TestFleetSessionsTellTheSpaceOrder(t *testing.T) {
 	if got := groups(last()); len(got) != 2 || got[0] != "quiet" || got[1] != "work" {
 		t.Fatalf("after the move: %v", got)
 	}
+
+	// A pinned session counts for no space, as the iPhone builds its spaces from the unpinned rows: the pins push alone
+	// tells the list again, the unseen result pinned no longer lifts its space, and unpinned it does again. Pinning a
+	// space orders nothing, so nothing is told for it.
+	pins := func(spaces, sessions []string) {
+		t.Helper()
+		raw, err := json.Marshal(assistantwire.FleetPins{Pins: &assistantwire.Pins{Spaces: spaces, Sessions: sessions}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.FleetEvent(t.Context(), assistantwire.EventPins, raw)
+	}
+	before := h.toldOf(assistantwire.EventFleetSessions)
+	pins([]string{}, []string{"mac/s2"})
+	if got := groups(last()); h.toldOf(assistantwire.EventFleetSessions) != before+1 || len(got) != 2 || got[0] != "work" || got[1] != "quiet" {
+		t.Fatalf("pinned: told %d more, spaces %v", h.toldOf(assistantwire.EventFleetSessions)-before, got)
+	}
+	before = h.toldOf(assistantwire.EventFleetSessions)
+	pins([]string{"mac/quiet"}, []string{"mac/s2"})
+	if n := h.toldOf(assistantwire.EventFleetSessions); n != before {
+		t.Fatalf("a pinned space told the list again (%d more)", n-before)
+	}
+	pins([]string{"mac/quiet"}, []string{})
+	if got := groups(last()); h.toldOf(assistantwire.EventFleetSessions) != before+1 || len(got) != 2 || got[0] != "quiet" || got[1] != "work" {
+		t.Fatalf("unpinned: told %d more, spaces %v", h.toldOf(assistantwire.EventFleetSessions)-before, got)
+	}
 }

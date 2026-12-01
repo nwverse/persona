@@ -426,12 +426,12 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 }
 
 // toldList is machine's list as fleet.sessions tells it the hub: its rows, those whose pushes are off, and the order of
-// the Agents list's spaces there, read off the rows' views (spaceorder, docs/protocol/agent-states.md "Space order"),
-// which the hub merges with every other computer's by their keys. The rows' views are attached; orders are the arrays
-// the order is worked out in (the fleet's, under sentMu, or new ones).
+// the Agents list's spaces there, read off the rows' views with the hub's pins left out (spaceorder,
+// docs/protocol/agent-states.md "Space order"), which the hub merges with every other computer's by their keys. The
+// rows' views are attached; orders are the arrays the order is worked out in (the fleet's, under sentMu, or new ones).
 func (s *Service) toldList(machine string, list []proto.Session, orders *spaceorderadapt.Orders) assistantwire.FleetSessions {
 	return assistantwire.FleetSessions{MachineID: machine, Sessions: list, Muted: s.mutedSessions(machine, list),
-		Spaces: orders.FleetSpaces(machine, list)}
+		Spaces: orders.FleetSpaces(machine, list, s.pinsNow())}
 }
 
 // decoratedApart is decorated told apart at mark (archiveApplied.apart): the rows the apps see, folded as the whole

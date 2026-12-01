@@ -332,7 +332,7 @@ type Mutes struct {
 }
 
 // FleetPins is fleet.pins' params. The hub keeps the pins (its settings; GET / PUT /api/v1/pins); the manager reads
-// them for Agents Highlights ranking (#18806).
+// them for Agents Highlights ranking (#18806) and leaves pinned sessions out of the space order (FleetSpace, #19150).
 type FleetPins struct {
 	// Pins are the pins now; nil from a hub before they came with the event (the manager keeps the ones it had).
 	Pins *Pins `json:"pins,omitempty"`
