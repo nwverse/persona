@@ -114,3 +114,5 @@ A missed-start repair is a retrospective observation, not new work. If the curre
 repair its work receipt without clearing that declaration or its park. Test report → stopped transcript → settlement
 with a missing start → watch/due delivery, including both parking/recovery orders; calling only the backfill helper
 misses this race. Keep an older turn's wait distinguishable so actual new work still invalidates it.
+Retire an older round's review or park during that repair, while retaining the current declaration and any park
+already created from it; preserving every old supervision state would strand the newer wait.

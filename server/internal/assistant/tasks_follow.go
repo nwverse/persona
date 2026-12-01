@@ -276,7 +276,18 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	// A native loop can wake itself. Keep the park until its completed
 	// transcript establishes that its turn advanced the work. Recovering a missed start
 	// is retrospective: it must not erase a wait already reported by this very turn.
-	if keepReportedWait || nativeLoop && t.Supervision.state(t) == reviewParked {
+	if nativeLoop && t.Supervision.state(t) == reviewParked {
+		return
+	}
+	if keepReportedWait {
+		// A park created after this declaration belongs to the recovered turn.
+		// Older parking/review state still ends, while the new declaration survives.
+		if park := t.Supervision.parking(); park == nil || park.At.Before(t.runtimeAt) {
+			s.clearTaskCheck(ctx, t.ID)
+			if t.Supervision != nil {
+				s.supervisedWorking(ctx, t)
+			}
+		}
 		return
 	}
 	s.interruptsSoon()          // an interrupted receipt of it reads resumed now (interruptions.go)
