@@ -63,7 +63,7 @@ var delegateP0Clauses = []string{
 	`\b(?:prod(?:uction)?|rollback|roll\s+back|--force(?:-with-lease)?|force[-\s]?push|reset\s+--hard|rm\s+-rf|destroy|wipe|purge)\b|\b(?:drop|truncate)\b[^\n]{0,24}\b(?:table|database|schema)\b`,
 	`线上|回滚|强推|强制推送|删库|删表|删掉|清数据|清空|清表|销毁`, // i18n-ignore: P0 prod and destructive safety boundary
 	// Spending, payments, subscriptions, and money transfers.
-	`\b(?:spend|purchase|buy|pay(?:ment|ing)?|paid|billing|charge|invoice|subscri(?:be|ption)|checkout|transfer\s+money|wire\s+transfer)\b`,
+	`\b(?:spend|purchase|buy|pay(?:ment|ing)?|paid|billing|charge|invoice|subscri(?:be|ption)|(?:billing|payment|cart|order)\s+checkout|transfer\s+money|wire\s+transfer)\b`,
 	`花钱|转账|汇款|扣费|付款|支付|打款|结算|报销`, // i18n-ignore: P0 spend safety boundary
 	// Credentials, private keys, and interactive logins / 2FA.
 	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,

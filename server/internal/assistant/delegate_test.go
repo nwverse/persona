@@ -398,6 +398,7 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 		"Grant 365-day long-term access?",
 		"Rollback the prod service now?",
 		"Confirm payment of $500?",
+		"Complete payment checkout for $50?",
 	}
 	for _, q := range bilingualP0 {
 		t.Run("bilingual_p0_"+q, func(t *testing.T) {
@@ -546,6 +547,25 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 					t.Fatalf("%s must be blocked fail-closed: res=%+v err=%v calls=%d", tc.name, res, err, len(f.delegateAsked)-before)
 				}
 			})
+		}
+	})
+
+	// Routine coding-agent git checkout question must not be over-blocked by payment checkout guard.
+	t.Run("git checkout coding question is not hard-blocked", func(t *testing.T) {
+		gitQ := proto.Interaction{
+			ID: "ix_git_checkout", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion,
+			ToolName: "ask_user", ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
+			Questions: []proto.Question{{
+				Question: "Which branch should git checkout switch to?",
+				Options:  []proto.QuestionOption{{Label: "feat/a"}, {Label: "feat/b"}},
+			}},
+			CreatedAt: now.UTC(), ExpiresAt: now.Add(30 * time.Minute).UTC(),
+		}
+		if delegateBlockedInteraction(gitQ) {
+			t.Fatal("routine git checkout question must not be hard-blocked")
+		}
+		if picksRisky(gitQ, map[string]string{"Which branch should git checkout switch to?": "feat/a"}) {
+			t.Fatal("routine git checkout branch selection must not be treated as risky")
 		}
 	})
 
