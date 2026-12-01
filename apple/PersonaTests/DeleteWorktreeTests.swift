@@ -16,7 +16,8 @@ import PersonaWire
     }
 
     private static func body(_ req: LocalRequest) throws -> [String: Any] {
-        try #require(try JSONSerialization.jsonObject(with: #require(req.body)) as? [String: Any])
+        let data = try #require(req.body) // a #require inside another one does not expand
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
     private final class Seen {
