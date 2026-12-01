@@ -146,7 +146,7 @@ function Headline({ greeting, date, done, meetings, follow, failed, needs }: { g
   const parts = [
     done > 0 && tRich("overview-morning.head_done", { count: done, n: n(done, "text-green") }),
     meetings > 0 && tRich("overview-morning.head_meetings", { count: meetings, n: n(meetings, "text-accent") }),
-    follow > 0 && tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-status-needs-ink") }),
+    follow > 0 && tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-attention") }),
   ].filter((x) => x !== false);
   const mainChat = { name: "persona" as const };
   return (
