@@ -228,6 +228,20 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		s.canReviewLedger(ctx, self, t, t.Supervision) {
 		fmt.Fprintf(&b, "unconfirmed_owner_instructions: %d\n", n)
 	}
+	if received := s.investigationReceivedFindings(t.ID); len(received) > 0 {
+		slices.SortFunc(received, func(a, b receivedFinding) int {
+			if order := strings.Compare(a.ParentID, b.ParentID); order != 0 {
+				return order
+			}
+			return strings.Compare(a.Finding.ID, b.Finding.ID)
+		})
+		body, err := json.Marshal(received)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "received_investigation_findings: %s\n", body)
+		b.WriteString("The parent to-do's supervisor must dispose of each received finding with task_review verdict=findings and findings_review on the parent to-do (for example, owner_drop_decision_id for a verified owner decision). Cancelling this follow-up does not dispose of received findings.\n")
+	}
 	if t.Supervision != nil {
 		if report := t.Supervision.Investigation; report != nil {
 			body, err := json.Marshal(report)

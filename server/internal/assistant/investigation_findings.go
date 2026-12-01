@@ -762,8 +762,8 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 }
 
 type receivedFinding struct {
-	ParentID string
-	Finding  recordedFinding
+	ParentID string          `json:"parent_todo_id"`
+	Finding  recordedFinding `json:"finding"`
 }
 
 // A handoff remains actionable after the parent is closed. Refuse to close its
@@ -798,7 +798,7 @@ func (s *Service) receivedFindingsCloseError(t Todo, checks []ReviewCheck) error
 			(len(t.Supervision.DoneWhen) == 0 || completeReviewCriteriaError(t.Supervision.DoneWhen, checks) == nil) {
 			continue
 		}
-		return i18n.ErrEnglish("assistant-tasks.investigation_handoff_open", i18n.Args{"finding": f.Summary})
+		return i18n.ErrEnglish("assistant-tasks.investigation_handoff_open", i18n.Args{"finding": f.Summary, "parent_todo_id": received.ParentID, "finding_id": f.ID})
 	}
 	return nil
 }
