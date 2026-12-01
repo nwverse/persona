@@ -3,7 +3,8 @@
 // An Orca terminal the hub cannot stream. On a phone (390 wide, touch) the panel asks for the fit, shows Control (type)
 // with the phone's grid, reads the screen at that size and types through POST …/keys; Watch and leaving the panel give
 // the size back; taken back at the computer it says so and Take control fits it again. On a desktop (1440 wide) it never
-// asks for the fit and types at the computer's size. Light and dark. A 180-second watchdog bounds the run.
+// asks for the fit and types at the computer's size. Light and dark, and the phone at the largest text size. A
+// 180-second watchdog bounds the run.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -48,17 +49,19 @@ function screen(cols, rows, typed, said) {
 }
 
 try {
-  for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
-    const tag = `${width}-${theme}`;
+  const runs = [[390, "light", false], [390, "dark", false], [1440, "light", false], [1440, "dark", false], [390, "light", true]];
+  for (const [width, theme, large] of runs) {
+    const tag = `${width}-${theme}${large ? "-large" : ""}`;
     const phone = width === 390;
     const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, isMobile: phone, hasTouch: phone,
       colorScheme: theme, reducedMotion: "reduce", serviceWorkers: "block" });
-    await context.addInitScript(({ theme }) => {
+    await context.addInitScript(({ theme, large }) => {
       localStorage.setItem("persona.token", "synthetic-orca-terminal-token");
       localStorage.setItem("persona.language", "en");
       localStorage.setItem("persona.theme", theme);
       localStorage.setItem("persona.terminal.defaultMode", "pane");
-    }, { theme });
+      if (large) localStorage.setItem("persona.text-size", "large");
+    }, { theme, large });
     const machine = { id: "example-computer", name: "Example computer", online: true, engine: "orca" };
     const session = { machine_id: machine.id, session_id: "orca-agent", title: "Plan the weekend trip", cwd: "/projects/trip",
       pane_id: "orca:tab-1:leaf-1", host: "orca", space_kind: "orca", state: "idle", status: "idle", agent: "claude" };
@@ -74,6 +77,9 @@ try {
         const cols = state.fit?.cols ?? 120; // fitted: the phone's width; else the computer's
         state.screens.push({ cols, rows });
         return route.fulfill({ json: { text: screen(cols, state.fit?.rows ?? rows, state.typed, state.said), status: "idle", refresh_ms: 250 } });
+      }
+      if (path === `/sessions/${machine.id}/${session.session_id}/screen/before`) {
+        return route.fulfill({ json: { text: "", has_more: false } }); // nothing above the made-up screen
       }
       if (path === `/sessions/${machine.id}/${session.session_id}/keys` && request.method() === "POST") {
         const body = request.postDataJSON();
@@ -134,6 +140,8 @@ try {
       assert.equal(grid, `${state.fit.cols}x${state.fit.rows}`, "Control (type) carries the phone's grid");
       assert.match(await control.getAttribute("title"), new RegExp(`${state.fit.cols} columns × ${state.fit.rows} rows`));
       await until(() => state.screens.some((s) => s.cols === state.fit.cols), "the screen read at the phone's size");
+      // driving it so, no history above the screen (as driving a stream): the panel is the size the terminal was fitted to
+      assert.equal(await page.getByText("Scroll up to load earlier output").count(), 0, "No history bar while fitted");
     } else {
       assert(subscribes().every((m) => !m.fit), "A desktop browser never asks for the fit");
       assert.equal(await group.getAttribute("data-grid"), null);

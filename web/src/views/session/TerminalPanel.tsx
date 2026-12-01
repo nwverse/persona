@@ -147,7 +147,8 @@ function PaneTerminal({
   const switching = Boolean(v && ((streaming && canDrive) || v.screenKeys));
   // Taken from this page: Take control again (a screen read only where it is fitted to the panel again: a touch device).
   const takeBack = Boolean(v && (streaming || v.phoneFit) && v.wants && v.control === "declined" && v.why !== "unsupported");
-  const driving = v?.control === "active" || v?.control === "starting";
+  // driving (or about to): no history above the screen; a terminal fitted to the panel too, which keeps the panel's size
+  const driving = v?.control === "active" || v?.control === "starting" || v?.control === "fitted";
   const typing = Boolean(v?.typing);
   const drawn = Boolean(v?.screen);
   const older = v?.older ?? [];

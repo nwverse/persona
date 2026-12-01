@@ -914,7 +914,7 @@ export class TerminalFeed {
     if (this.subscribed && this.view.mode === "stream" && (c === "active" || c === "starting")) send({ type: "terminal_input", ...this.ids(), control: g });
     // A fitted terminal keeps the size it was fitted to (one fit per drive: the keyboard coming up does not fit it again),
     // and the panel scrolls over it.
-    if ((this.view.mode === "poll" && c !== "fitted") || !this.view.loaded) {
+    if (c !== "fitted" && (this.view.mode === "poll" || !this.view.loaded)) {
       this.resize(g.cols, g.rows);
       this.lastPoll = null; // read again at the new size
       if (this.view.mode === "poll") this.nextTry = 0;
@@ -1710,7 +1710,7 @@ export class TerminalFeed {
    */
   async loadOlder() {
     const v = this.view;
-    if (v.loadingOlder || !v.hasOlder || !v.loaded || !this.term || v.control === "active" || v.control === "starting") return;
+    if (v.loadingOlder || !v.hasOlder || !v.loaded || !this.term || v.control === "active" || v.control === "starting" || v.control === "fitted") return;
     const wasPaused = v.paused;
     this.patch({ loadingOlder: true, paused: true });
     const { anchor, loaded } = historyAnchor([...this.olderPlain, ...this.screenPlain()]);

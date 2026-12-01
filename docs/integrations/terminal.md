@@ -1280,7 +1280,8 @@ and is never fitted.
 The panel's **Control (type)** / **Watch** switch decides whether keys go in, as for a stream. On a touch device, a hub
 with `terminal_fit` and `terminal_control`, every control subscription says `fit: true` (a node that streams the
 terminal pays no attention); `fitted` gives the switch the phone's grid in its hint (`data-grid`), the screen is read
-at that size, and xterm keeps it while the panel changes size (the panel scrolls over it: one fit per drive). `taken`
+at that size, and xterm keeps it while the panel changes size (the panel scrolls over it: one fit per drive). Like
+driving a stream, a fitted terminal reads no history above its screen. `taken`
 (someone at the computer took it back, Orca's phone app, another device) shows the hub's words with **Take control**,
 which asks for the fit again (with `takeover`); nothing fits it again on its own. `busy` (Orca's phone app has it)
 asks first, as for a herdr terminal, in words about Orca's phone app once the terminal is read by screen. A fit nobody
