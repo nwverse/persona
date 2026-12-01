@@ -341,26 +341,23 @@ async function scrollHorizontalForId(
   timeoutMs: number = 8000,
   step: string = 'scrollHorizontalForId'
 ): Promise<Component> {
-  await waitForId(driver, targetId, timeoutMs, step);
+  const scroller = await waitForId(driver, scrollerId, timeoutMs, step + ':scroller');
   try {
     const displaySize = await driver.getDisplaySize();
-    const scroller = await driver.findComponent(ON.id(scrollerId));
-    if (scroller) {
-      const sBounds = await scroller.getBounds();
-      const y = Math.floor((sBounds.top + sBounds.bottom) / 2);
-      const startX = Math.max(40, Math.min(displaySize.x - 40, sBounds.right - 24));
-      const endX = Math.max(20, sBounds.left + 24);
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const current = await driver.findComponent(ON.id(targetId));
-        if (current) {
-          const b = await current.getBounds();
-          if (b.left >= 0 && b.right <= displaySize.x - 16) return current;
-        }
-        if (startX > endX + 40) {
-          await driver.swipe(startX, y, endX, y, 1200);
-          await driver.delayMs(250);
-        } else break;
+    const sBounds = await scroller.getBounds();
+    const y = Math.floor((sBounds.top + sBounds.bottom) / 2);
+    const startX = Math.max(40, Math.min(displaySize.x - 40, sBounds.right - 24));
+    const endX = Math.max(20, sBounds.left + 24);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = await driver.findComponent(ON.id(targetId));
+      if (current) {
+        const b = await current.getBounds();
+        if (b.left >= 0 && b.right <= displaySize.x - 16) return current;
       }
+      if (startX > endX + 40) {
+        await driver.swipe(startX, y, endX, y, 1200);
+        await driver.delayMs(250);
+      } else break;
     }
   } catch (err) {
     logSmoke(step + ' horizontal swipe err=' + String(err));
@@ -477,6 +474,9 @@ export default function nativeUiSmokeTests(): void {
       await waitForGone(driver, 'quick.palette.sheet', 4000, 'plan_card:palette_gone');
       await waitForId(driver, 'interaction.task.approve', 8000, 'plan_card:approve');
       await waitForId(driver, 'interaction.task.edits', 4000, 'plan_card:edits');
+      const backFromSession = await waitForId(driver, 'shell.back', 4000, 'plan_card:back');
+      await backFromSession.click();
+      await waitForId(driver, 'shell.quick.palette', 6000, 'plan_card:back_to_main');
 
       // 7. Todos -> demo-todo-docs detail -> Stage bar & Decisions section
       await openQuickPaletteWithQuery(driver, 'Todos', 'todos');
@@ -487,6 +487,9 @@ export default function nativeUiSmokeTests(): void {
       await waitLine.click();
       await waitForId(driver, 'todo.stage', 8000, 'todos:stage');
       await waitOrScrollForId(driver, 'todo.decisions.section', 8000, 'todos:decisions');
+      const backFromTodoDetail = await waitForId(driver, 'shell.back', 4000, 'todos:back');
+      await backFromTodoDetail.click();
+      await waitForId(driver, 'shell.quick.palette', 6000, 'todos:back_to_list');
 
       // 8. Knowledge Recordings -> demo-recording-notes -> Minutes
       await openQuickPaletteWithQuery(driver, 'Knowledge', 'knowledge');
