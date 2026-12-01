@@ -94,7 +94,7 @@ export function TodoListSections({
             <span className="min-w-0 flex-1 truncate text-submeta font-semibold text-attention">
               {stateName("needs_you")}
             </span>
-            <span className="shrink-0 text-[11px] text-ink-3 tabular-nums">{globalNeedsYouTodos.length}</span>
+            <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{globalNeedsYouTodos.length}</span>
             <button
               type="button"
               data-testid="todos-global-needs-you-all"
@@ -129,7 +129,7 @@ export function TodoListSections({
                         <span
                           data-needs-you-direction
                           title={dir}
-                          className="max-w-[10rem] shrink-0 truncate rounded-full border border-line px-1.5 text-[11px] font-medium text-ink-2"
+                          className="max-w-[10rem] shrink-0 truncate rounded-full border border-line px-1.5 text-submeta font-medium text-ink-2"
                         >
                           {dir}
                         </span>

@@ -232,6 +232,24 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         purposes.filter(Self.hasChildOverride)
     }
 
+    func followTargetLabel(for purpose: ModelPurpose, activeProfileName: String?) -> String {
+        guard let parentID = Self.trim(purpose.parent) else {
+            return String(localized: "Follow scheme [Model Configuration]")
+        }
+        let parentName: String = switch parentID {
+        case "assistant":
+            String(localized: "New Persona chats [Model Configuration]")
+        case "agent.new":
+            EffectiveOverviewEntry.Slot.newAgent.title
+        default:
+            purposes.first { $0.id == parentID }?.name ?? parentID
+        }
+        if let scheme = Self.trim(activeProfileName) {
+            return String(localized: "Follow \(parentName) (\(scheme)) [Model Configuration]")
+        }
+        return String(localized: "Follow \(parentName) [Model Configuration]")
+    }
+
     struct EffectiveOverviewEntry: Identifiable, Equatable, Sendable {
         enum Slot: String, Sendable {
             case mainChat = "main_chat"

@@ -79,24 +79,24 @@ function OverviewDecisionRow({ todo }: { todo: Todo }) {
         </span>
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 truncate text-[13.5px] font-medium text-ink">{todo.title}</span>
+            <span className="min-w-0 truncate text-meta font-medium text-ink">{todo.title}</span>
             {direction && (
-              <span data-overview-decision-direction className="shrink-0 truncate rounded-full border border-line px-1.5 text-[11px] font-medium text-ink-2" title={direction}>
+              <span data-overview-decision-direction className="shrink-0 truncate rounded-full border border-line px-1.5 text-submeta font-medium text-ink-2" title={direction}>
                 {direction}
               </span>
             )}
           </span>
-          {detail && <span className="mt-0.5 block truncate text-[12.5px] text-ink-2">{detail}</span>}
+          {detail && <span className="mt-0.5 block truncate text-label text-ink-2">{detail}</span>}
         </span>
         {!answered && (
-          <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-field px-1.5 text-[11px] font-medium whitespace-nowrap text-attention">
+          <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-field px-1.5 text-submeta font-medium whitespace-nowrap text-attention">
             {t("assistant-tasks.review_needs_user")}
           </span>
         )}
       </a>
       <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pl-10.5">
         {answered ? (
-          <span className="inline-flex items-center gap-1 text-[12px] text-green">
+          <span className="inline-flex items-center gap-1 text-label text-green">
             {answered}
           </span>
         ) : canQuickPick ? (
