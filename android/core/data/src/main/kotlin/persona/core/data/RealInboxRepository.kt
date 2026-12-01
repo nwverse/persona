@@ -100,6 +100,8 @@ class RealInboxRepository(
     private val groupNames = InboxGroupNames()
     // The items last written to the list snapshot, so an unchanged list is not written again.
     private var savedItems: Pair<String, JsonArray>? = null
+    /** The hub's list as it last answered it, before local marks, and the cursor naming it; under [refreshLock]. */
+    private var heldList: HeldInboxList? = null
     private var savedStoredSources: Pair<String, InboxStoredSources?>? = null
     private val sendLock = Mutex()
     private val personaLock = Mutex()
@@ -307,8 +309,12 @@ class RealInboxRepository(
         current.update { if (it.records.isEmpty()) it.copy(loading = true, error = null) else it }
         try {
             val started = completions.epoch()
-            val body = transport.inbox()
-            val data = body.array("items").map { it.jsonObject }
+            // Only what changed since the list held (docs/protocol/protocol.md "Inbox delta"): the whole list was megabytes
+            // on a busy hub, read and decoded again on every inbox event.
+            val held = heldList?.takeIf { it.scope == transport.scope }
+            val body = transport.inbox(held?.cursor ?: "0")
+            val data = inboxList(body, held?.items)
+            heldList = body.optional("cursor")?.let { HeldInboxList(transport.scope, it, data) }
             // New items waiting for triage (#1773); an older hub sends no `triage`.
             val triage = InboxTriage.decode(body["triage"])
             val storedSources = storedSourcesOf(body)
@@ -1674,3 +1680,29 @@ class RealInboxRepository(
 }
 
 private fun JsonObject.strings(key: String): List<String> = array(key).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+
+private class HeldInboxList(val scope: String, val cursor: String, val items: List<JsonObject>)
+
+/**
+ * The hub's whole list from an answer asked with `since` (docs/protocol/protocol.md "Inbox delta"): a delta applied by
+ * (manager, id) to [held], the list its cursor named; otherwise the answer's own items. Each manager's items stay
+ * together in the managers' order, newest first and by id among items of the same moment.
+ */
+internal fun inboxList(body: JsonObject, held: List<JsonObject>?): List<JsonObject> {
+    val items = body.array("items").map { it.jsonObject }
+    if (held == null || (body["delta"] as? JsonPrimitive)?.booleanOrNull != true) return items
+    fun key(item: JsonObject) = item.string("manager") to item.string("id")
+    val gone = body.array("removed").mapNotNullTo(mutableSetOf()) { (it as? JsonObject)?.let(::key) }
+    val fresh = items.associateByTo(LinkedHashMap()) { key(it) }
+    val merged = held.filterNot { key(it) in gone }.map { fresh.remove(key(it)) ?: it } + fresh.values
+    val managers = mutableMapOf<String, Int>()
+    for (item in merged) item.string("manager").let { if (it !in managers) managers[it] = managers.size }
+    return merged.map { it to inboxItemTime(it) }
+        .sortedWith(compareBy<Pair<JsonObject, Instant?>> { managers.getValue(it.first.string("manager")) }
+            .thenByDescending(nullsFirst()) { it.second }
+            .thenBy { it.first.string("id") })
+        .map { it.first }
+}
+
+private fun inboxItemTime(item: JsonObject): Instant? =
+    item.optional("updated_at")?.let { runCatching { java.time.OffsetDateTime.parse(it).toInstant() }.getOrNull() }
