@@ -156,24 +156,29 @@ import PersonaWire
         #expect(AgentFilter.all.state == nil)
     }
 
-    /// Lark Group is a botmux session, Terminal a herdr or Tern pane (#2526, #2154); other hosts and paneless sessions are
-    /// neither.
+    /// Lark Group is a botmux session, In a Tab a terminal engine's pane (herdr, Orca, Tern: #2526, #2154, #17056); an
+    /// Orca chat is a desktop app's (its own mark, in neither filter), paneless sessions are neither.
     @Test func sourceFiltersSplitBotmuxFromHerdr() {
         var botmux = session("b", state: "idle"), herdr = session("h", state: "working"), orca = session("o", state: "idle")
-        var tern = session("t", state: "idle")
+        var tern = session("t", state: "idle"), orcaChat = session("c", state: "idle")
         let bare = session("n", state: "idle")
         botmux.paneID = "botmux:abc"
         herdr.paneID = "w1:p1"
         orca.paneID = "orca:1"
         tern.paneID = "tern:201863462919" // a Tern block's number behind its kind
+        orcaChat.sourceKind = "runtime"
+        orcaChat.sourceInstanceID = "orca"
         #expect(botmux.source == .feishu)
         #expect(herdr.source == .terminal)
         #expect(tern.hostKind == "tern" && tern.source == .terminal)
-        #expect(orca.source == nil && bare.source == nil)
-        let all = [botmux, herdr, orca, tern, bare]
+        #expect(orca.source == .terminal)
+        #expect(orcaChat.isOrcaChat && orcaChat.source == .desktop)
+        #expect(bare.source == nil)
+        let all = [botmux, herdr, orca, tern, bare, orcaChat]
         #expect(all.filter { AgentFilter.feishu.matches($0) }.map(\.sessionID) == ["b"])
-        #expect(all.filter { AgentFilter.terminal.matches($0) }.map(\.sessionID) == ["h", "t"])
+        #expect(all.filter { AgentFilter.terminal.matches($0) }.map(\.sessionID) == ["h", "o", "t"])
         #expect(AgentFilter.feishu.state == nil && AgentFilter.feishu.title == "飞书群")
+        #expect(SessionSource.desktop.label == "桌面端")
     }
 
     /// Muted agents sit under Muted: Unread and Working neither count nor list them; Needs You still does.
