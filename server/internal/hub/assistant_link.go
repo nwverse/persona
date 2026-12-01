@@ -99,7 +99,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			by = h.byRequest
 		case strings.Contains(pattern, "/machines/{mid}/"):
 			by = h.byMachine
-		case strings.Contains(pattern, "/sessions/{mid}/{sid}/"):
+		case strings.Contains(pattern, "/sessions/{mid}/{sid}/") || strings.Contains(pattern, "/assistant/conversations/{mid}/{sid}/"):
 			by = h.bySession
 		case strings.Contains(pattern, "/assistant/conversations/{id}"):
 			by = h.byConversation
@@ -141,6 +141,7 @@ var storedTerminalTexts = []string{
 	"PATCH /api/v1/todos/{id}",
 	"POST /api/v1/todos/{id}/decisions",
 	"PUT /api/v1/kb/{kind}/{id}",
+	"PUT /api/v1/kb/docs/{id}/content",
 }
 
 // startConversationOnce relays a new conversation's start (its first message) with an operation receipt (#1349): an app

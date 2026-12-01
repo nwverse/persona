@@ -7,7 +7,7 @@
         "value": {
           "id": "2026-W49",
           "state": "preparing",
-          "from": "2026-11-27T17:00:00+08:00",
+          "from": "2026-11-28T00:00:00+08:00",
           "to": "2026-12-04T17:00:00+08:00",
           "version": 1,
           "title": "Week 49 review",
@@ -22,7 +22,7 @@
         "value": {
           "id": "2026-W49",
           "state": "ready",
-          "from": "2026-11-27T17:00:00+08:00",
+          "from": "2026-11-28T00:00:00+08:00",
           "to": "2026-12-04T17:00:00+08:00",
           "version": 2,
           "title": "Week 49 review",
@@ -76,7 +76,7 @@
             {
               "kind": "sources",
               "title": "What this review read",
-              "lead": "Nov 27, 17:00 to Dec 4, 17:00.",
+              "lead": "Nov 28, 00:00 to Dec 4, 17:00.",
               "items": [
                 {"text": "To-dos", "detail": "20 to-dos"},
                 {"text": "When you wrote to Persona", "detail": "Times only, no text"}
@@ -97,7 +97,7 @@
         "value": {
           "id": "2026-W48",
           "state": "failed",
-          "from": "2026-11-20T17:00:00+08:00",
+          "from": "2026-11-21T00:00:00+08:00",
           "to": "2026-11-27T17:00:00+08:00",
           "version": 1,
           "title": "Week 48 review",
@@ -112,8 +112,8 @@
         "definition": "WeeklyReviewList",
         "value": {
           "reviews": [
-            {"id": "2026-W49", "state": "ready", "from": "2026-11-27T17:00:00+08:00", "to": "2026-12-04T17:00:00+08:00", "version": 2, "title": "Week 49 review", "updated_at": "2026-12-04T17:00:02+08:00"},
-            {"id": "2026-W48", "state": "failed", "from": "2026-11-20T17:00:00+08:00", "to": "2026-11-27T17:00:00+08:00", "version": 1, "title": "Week 48 review", "updated_at": "2026-11-27T17:00:01+08:00"}
+            {"id": "2026-W49", "state": "ready", "from": "2026-11-28T00:00:00+08:00", "to": "2026-12-04T17:00:00+08:00", "version": 2, "title": "Week 49 review", "updated_at": "2026-12-04T17:00:02+08:00"},
+            {"id": "2026-W48", "state": "failed", "from": "2026-11-21T00:00:00+08:00", "to": "2026-11-27T17:00:00+08:00", "version": 1, "title": "Week 48 review", "updated_at": "2026-11-27T17:00:01+08:00"}
           ]
         }
       }

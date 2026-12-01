@@ -1952,7 +1952,7 @@ machine path.
 
 **Web complete Agents list loading** (#12231): while the first complete baseline is still being read, an unfiltered grouped sidebar may show the first authoritative summary page as neutral rows under the existing **Loading…** line, once the default grouping's to-dos are available. These rows have no provisional group headings, group counts, Pinned or Recent sections, or empty-filter result; they do not seed filter membership or saved workspace placement. The complete snapshot replaces the preview atomically with the ordinary groups and counts. Filtered and chat-list views, failures, and older hubs' pushed rows keep their existing loading behavior.
 
-Toasts: error, success or info; one slot, so a new toast replaces the old. Duration 2.5 s, 4 s for errors, 5 s with an action (`apple/Persona/DesignSystem/Toasts.swift:57`). Drawn in a pass-through window and announced to VoiceOver. About 255 call sites. Loading and error shapes are inconsistent across screens (DS-15, DS-16). Web toasts are dark capsules at the bottom (2.8 / 5.2 / at least 8 s with an action, #18014). On a narrow web screen (#11442) they sit in the part the soft keyboard leaves visible and rise clear of the chat's dock or the open sheet's footer (`--toast-lift`, `web/src/ui/toast-lift.tsx`), so a toast never covers a control; only a mouse pointer holds one, so a tapped toast still runs out, and an action's touch target meets the close button's instead of being covered by it. Android draws the same toast (`JToastHost`, one per window: the root's, and the image viewer's) and keeps system toasts for places where no Persona screen shows (DS-25).
+Toasts: error, success or info; one slot, so a new toast replaces the old. Duration 2.5 s, 4 s for errors, 5 s with an action (`apple/Persona/DesignSystem/Toasts.swift:57`). Drawn in a pass-through window and announced to VoiceOver, under the top bar; on the Inbox list at the bottom of its column, above its search field (#19082: at the top it covered the section bar and the source chips; docs/apple/shell.md "Connection status and toasts"). About 255 call sites. Loading and error shapes are inconsistent across screens (DS-15, DS-16). Web toasts are dark capsules at the bottom (2.8 / 5.2 / at least 8 s with an action, #18014). On a narrow web screen (#11442) they sit in the part the soft keyboard leaves visible and rise clear of the chat's dock or the open sheet's footer (`--toast-lift`, `web/src/ui/toast-lift.tsx`), so a toast never covers a control; only a mouse pointer holds one, so a tapped toast still runs out, and an action's touch target meets the close button's instead of being covered by it. Android draws the same toast (`JToastHost`, one per window: the root's, and the image viewer's) and keeps system toasts for places where no Persona screen shows (DS-25).
 
 **Error notices** (web, #5157, #5313; cindy's `ErrorNotice`, `ErrorBanner` and `ErrorMessageCard`, which the owner asked this part of the chat to follow, 2026-11-12): a model error in the chat, and the subscription usage limit that stands in for one (with the same red mark: cindy shows a usage limit as an error banner), is `ErrorNotice`: a `rounded-xl` card, 1 px `--line` border, `bg-surface`, 12 px padding; a 16 px `alertCircle` mark in `--red`, 2 px down; what happened in 13 / 20 `--ink` (it wraps); what helps in 12 / 20 `--ink-2`; then a wrapping row (8 px above and between) of the caller's buttons, 28 px tall (`Button size="sm"`: a height in `className` does not win over the button's own 32 px) with a 44 px touch target (`touch-hit`), followed by **Error details** / **Hide details** (a quiet button with a 12 px chevron, `aria-expanded`) when there is something to unfold; the details 8 px under it, the raw text in a `bg-inset` well with `rounded-control`, 8 px padding, 12 / 20 mono `--ink-2`, every character kept (`pre-wrap`, `break-all`) and scrolling past 160 px. No red fill and no red ring: red is only the state's mark, per 5.3 and "Color hierarchy and quiet surfaces" in `docs/web/web.md`. The status code and how many times in a row moved from the head into the details, so the head says only what happened and what helps. The card is drawn with 12 px padding, cindy's live banner's, also for an older error: cindy's in-stream record uses 8 px, but here one card shape serves both.
 
@@ -3252,7 +3252,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Inline selection comment images | Tracked in #5785 | Paste or pick, preview, remove | Outside #14518 scope | Web first |
 | Motion | token set | 150/220/300 ms | Glass: the iOS state and layout springs, the composer's send swap and press | web differs |
 | Reduce Motion | environment value | CSS strip, busy exempt | animator scale only | different policy |
-| Toast | capsule, top | dark capsule, bottom | capsule, top (`JToastHost`) | web differs |
+| Toast | capsule, top (the Inbox list: bottom, #19082) | dark capsule, bottom | capsule, top (`JToastHost`; the Inbox: #19088) | web differs |
 | Haptics | 4 kinds, 443 sites | none | 4 kinds, every copy plus some actions | thin on Android beyond copy |
 | Icons | SF Symbols | custom strokes | Phosphor, by meaning (`spec/icons/meanings.json`) | web has no map |
 | Text size setting | Small/Standard/Large | same ratios | none | missing on Android |
@@ -3621,6 +3621,26 @@ a page's title is "Ownership line (#15017)" below. What the iPhone and iPad do o
 - **No watch cards in Settings.** Settings home and Settings › Extensions draw extensions' `overview_card` places; one
   whose extension id starts with "-" (Dashboards' watch cards, `g_…`, which the hub lists only to the web's Overview) is
   never asked for or drawn there.
+
+## Presenting a weekly review (#19125)
+
+The weekly review (`docs/assistant/weekly-review.md`) is the first content Persona presents a page at a time. Its
+presenter is a pattern of its own because none of the existing ones fits: a dashboard scrolls and is edited, a chat
+card sits in a conversation, and a document preview shows every page at once.
+
+- **One page per screen**, its title and lead on top in the page's own words (the hub's), then what the page's kind
+  shows: big numbers in cards, a list of rows (title, then a quiet line of detail, project and time), bars against the
+  largest value, or a day-by-hour grid whose cells are as strong as their count against the busiest. A kind the client
+  does not know shows its rows and bars, never nothing.
+- **Turning pages**: the arrow keys, Page Up / Page Down, the space bar, Home / End, a horizontal swipe, the previous /
+  next buttons and the dots at the bottom (each dot is a button named for its page). Keys are left alone while a field
+  has focus. The header says where the review is (`2 / 6`).
+- **Full screen** on request (the header's expand button) where the browser allows it; it hides the way back until it
+  is left. System screen mirroring shows it as it is.
+- **States**: Preparing (a spinner and one line; the page reads the review again by itself), failed (the hub's reason
+  and Try again), not found or not loaded (the error and Retry).
+- **Where it lives**: no sidebar entry. The review comes to the owner (push, chat card) or is opened from its Settings
+  category, so the primary screens are unchanged while it is off (principle 2).
 
 ## Sidebar icon colors (#10822)
 
@@ -5288,11 +5308,8 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
     **Send**, with Send disabled when the text is unchanged):
     - Agent session: sending replaces this message and folds N later turns into a historical branch without restoring
       code files on the computer.
-    - Assistant conversation (Track A baseline, when `capabilities.rewind_impact` is absent/`false`): sending replaces
-      this message and folds N later turns into a historical branch, and explicitly states that tasks, messages, or
-      settings already issued will not be automatically undone.
-    - Track B reservation: when `capabilities.rewind_impact == true`, sending opens the lazy-loaded side-effect
-      confirmation sheet before mutating.
+    - Assistant conversation: sending replaces this message and folds N later turns into a historical branch, and
+      explicitly states that tasks, messages, or settings already issued will not be automatically undone.
   - Pressing **Cancel** or `Esc` restores the original bubble immediately with **zero network requests**.
 - **Optimistic feedback and two-phase failure recovery (Super Rule 5 / Principle 7)**:
   - Submitting immediately updates the bubble locally with a clear updating state and collapses superseded turns.
@@ -5312,7 +5329,7 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
   - While viewing history, show a calm read-only bar above the branch ("Viewing version 1/2 · Read-only" + "Return to
     current (2/2)") and replace the bottom composer with a read-only prompt bar ("Return to the current version to keep
     chatting"). Copying and quoting historical messages remain available; continuing a chat from an old branch is not
-    offered in Track A.
+    offered.
   - After a pure **Rewind to here** with no replacement message yet, show a single quiet disclosure row at the bottom
     ("1 rewound history · View") that opens the detached tail branch read-only on tap.
 - **Cross-platform parity and Web budget**:

@@ -60,6 +60,10 @@ export interface UserMessage {
   botmux?: Botmux;
   /** An explicitly promoted main-chat round keeps this conversation input behind its source disclosure by default. */
   promotedRelay?: boolean;
+  /** Earlier than the latest compaction boundary (Item.before_compact, #18238). */
+  beforeCompact?: boolean;
+  /** Belongs to a retired segment before an engine or machine switch (Item.retired_segment, #18238). */
+  retiredSegment?: boolean;
 }
 
 /** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
@@ -138,6 +142,7 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
   for (const it of batch) {
     const old = byId.get(it.id);
     let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;
+    if (old?.branch_group && !next.branch_group) next = { ...next, branch_group: old.branch_group };
     if (old?.fold?.supervision_user && next.fold && old.fold.through_seq === next.fold.through_seq) next = { ...next, fold: { ...next.fold, supervision_user: true } };
     byId.set(it.id, next);
   }
@@ -323,6 +328,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       }
       lastUserEntry = entry;
       cur.user!.client_msg_id ??= it.client_msg_id || undefined;
+      if (it.before_compact) cur.user!.beforeCompact = true;
+      if (it.retired_segment) cur.user!.retiredSegment = true;
       if (it.kind === "image") cur.user!.images.push(it);
       else {
         if (it.botmux) cur.user!.botmux ??= it.botmux;

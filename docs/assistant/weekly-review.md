@@ -10,9 +10,12 @@ calendar (#19126), and Persona calling at that time to walk through it (#19127).
 
 ## What a review is
 
-A review covers a window of seven calendar days in the owner's time zone, ending at the moment it is prepared (to the
-minute). Its id is the ISO week that moment falls in (`2026-W49`): one review per week, and preparing it again makes a
-new version of the same review rather than a second one. The index keeps the newest 26.
+A review covers seven whole calendar days in the owner's time zone: from midnight six days before its last day to the
+moment it is prepared (to the minute), so one prepared on Friday afternoon covers Saturday to Friday, that day's work
+included. Its last day is the day of its last instant (prepared exactly at midnight, the day before). Clients show the
+window as those seven dates, the last one inclusive. Its id is the ISO week of the last day (`2026-W49`): one review per
+week, and preparing it again makes a new version of the same review rather than a second one. The index keeps the newest
+26.
 
 Its pages, in order (`WeeklyReviewPageKind`):
 
@@ -75,6 +78,15 @@ off; a stored value this module cannot read counts as the defaults.
 The types come from `schema/wire/weekly-review.schema.json` (Go, TypeScript and Swift; samples in
 `spec/fixtures/weekly-review`). The routes are relayed for full credentials only; extension tokens never reach them.
 Without the module the manager answers 404 and the hello has no `module.weekly-review`.
+
+## Clients
+
+- **Web** (`web/src/modules/weekly-review`, gated on `module.weekly-review`): Settings › Weekly review holds the switch,
+  the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
+  at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
+  It has no sidebar entry.
+- **iPhone and iPad**: the presenter and the same Settings page follow (#19125).
+- **Android**: #19128.
 
 ## Storage
 
