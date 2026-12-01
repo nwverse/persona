@@ -33,9 +33,6 @@ func (c *codexConn) read(r io.Reader) {
 }
 
 func (c *codexConn) receive(m codexMessage) {
-	if c.p != nil {
-		c.p.printed()
-	}
 	if m.Method == "" && len(m.ID) > 0 {
 		var id int64
 		if json.Unmarshal(m.ID, &id) != nil {
@@ -51,6 +48,11 @@ func (c *codexConn) receive(m codexMessage) {
 			}
 		}
 		return
+	}
+	// Only server-initiated frames (notifications and approval/tool requests) count as turn activity;
+	// pure JSON-RPC replies (including watchdog thread/read and turn/interrupt responses) must not reset quiet().
+	if m.Method != "" && c.p != nil {
+		c.p.printed()
 	}
 	if c.onMessage != nil {
 		c.onMessage(m)

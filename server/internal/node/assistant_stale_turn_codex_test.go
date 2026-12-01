@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -137,13 +138,187 @@ func TestCodexStaleTurnTimesOutAndRecyclesWedgedProcess(t *testing.T) {
 	}
 }
 
-func TestCodexReceiveUpdatesLastOut(t *testing.T) {
-	_, p, c := staleCodexNode(t, 20*time.Minute)
-	if p.quiet() < 10*time.Minute {
-		t.Fatalf("precondition: expected quiet >= 10m, got %s", p.quiet())
+// End-to-end pipe test (without stubbing codexRuntimeTurn): verifies that the watchdog's own
+// thread/read RPC reply traversing codexConn.receive() does NOT advance p.lastOut, so a missed
+// turn/completed is reconciled cleanly in production.
+func TestCodexStaleTurnPipeReconcilesMissedCompletion(t *testing.T) {
+	prevTurn, prevRecheck, prevProbe := assistantStaleTurn, assistantStaleRecheck, codexStaleProbeTimeout
+	assistantStaleTurn = time.Minute
+	assistantStaleRecheck = 10 * time.Millisecond
+	codexStaleProbeTimeout = time.Second
+	t.Cleanup(func() {
+		assistantStaleTurn, assistantStaleRecheck, codexStaleProbeTimeout = prevTurn, prevRecheck, prevProbe
+	})
+
+	n := assistantNode(t)
+	p, c, server := newFakeCodex(t, n, t.TempDir())
+	p.id = "codex-pipe-idle"
+	p.mu.Lock()
+	p.busy = true
+	p.born = time.Now().Add(-6 * time.Minute)
+	p.lastOut.Store(int64(time.Minute)) // 5m quiet
+	p.mu.Unlock()
+	c.mu.Lock()
+	c.threadID = p.id
+	c.turnID = "turn-1"
+	c.mu.Unlock()
+	n.mu.Lock()
+	n.procs[p.id] = p
+	n.mu.Unlock()
+
+	server.mu.Lock()
+	server.results["thread/read"] = map[string]any{
+		"thread": map[string]any{
+			"turns": []map[string]any{{"id": "turn-1", "status": "completed"}},
+		},
 	}
+	server.mu.Unlock()
+
+	beforeOut := p.lastOut.Load()
+	n.reconcileStaleTurn(p)
+
+	waitFor(t, "pipe codex stale turn cleared after thread/read reply", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.busy
+	})
+	if got := len(server.sent("thread/read")); got != 1 {
+		t.Fatalf("expected 1 thread/read RPC over pipe, got %d", got)
+	}
+	if got := p.lastOut.Load(); got != beforeOut {
+		t.Fatalf("thread/read RPC reply must not advance p.lastOut: before=%d after=%d", beforeOut, got)
+	}
+	if got := c.turn(); got != "" {
+		t.Fatalf("expected c.turnID cleared, got %q", got)
+	}
+}
+
+// End-to-end pipe test (without stubbing codexRuntimeTurn): verifies that recurring thread/read
+// replies reporting inProgress do NOT reset p.lastOut, and once quiet() crosses codexStaleTurnTimeout
+// the watchdog sends turn/interrupt over the pipe, tolerates the turn/interrupt RPC reply without
+// resetting lastOut, clears p.busy, and recycles the stuck process.
+func TestCodexStaleTurnPipeInProgressProbesDoNotResetQuietAndReachTimeout(t *testing.T) {
+	prevTurn, prevRecheck, prevTimeout, prevProbe := assistantStaleTurn, assistantStaleRecheck, codexStaleTurnTimeout, codexStaleProbeTimeout
+	assistantStaleTurn = time.Minute
+	assistantStaleRecheck = 10 * time.Millisecond
+	codexStaleTurnTimeout = 10 * time.Minute
+	codexStaleProbeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() {
+		assistantStaleTurn, assistantStaleRecheck, codexStaleTurnTimeout, codexStaleProbeTimeout = prevTurn, prevRecheck, prevTimeout, prevProbe
+	})
+
+	n := assistantNode(t)
+	p, c, server := newFakeCodex(t, n, t.TempDir())
+	p.id = "codex-pipe-wedged"
+	p.mu.Lock()
+	p.busy = true
+	p.born = time.Now().Add(-4 * time.Minute)
+	p.lastOut.Store(int64(time.Minute)) // 3m quiet (> 1m stale probe, < 10m timeout)
+	p.mu.Unlock()
+	c.mu.Lock()
+	c.threadID = p.id
+	c.turnID = "turn-wedged"
+	c.mu.Unlock()
+	n.mu.Lock()
+	n.procs[p.id] = p
+	n.mu.Unlock()
+
+	server.mu.Lock()
+	server.results["thread/read"] = map[string]any{
+		"thread": map[string]any{
+			"turns": []map[string]any{{"id": "turn-wedged", "status": "inProgress"}},
+		},
+	}
+	// turn/interrupt succeeds with an RPC reply but the wedged app-server never emits turn/completed.
+	server.results["turn/interrupt"] = map[string]any{}
+	server.mu.Unlock()
+
+	beforeOut := p.lastOut.Load()
+	n.reconcileStaleTurn(p)
+
+	waitFor(t, "first inProgress thread/read probe finishes", func() bool {
+		if len(server.sent("thread/read")) < 1 {
+			return false
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.staleProbing
+	})
+	if got := p.lastOut.Load(); got != beforeOut {
+		t.Fatalf("inProgress thread/read RPC reply reset p.lastOut: before=%d after=%d", beforeOut, got)
+	}
+	p.mu.Lock()
+	stillBusy := p.busy
+	p.mu.Unlock()
+	if !stillBusy {
+		t.Fatal("inProgress turn below codexStaleTurnTimeout must remain busy")
+	}
+
+	// Now cross the hard inactivity ceiling and run the next watchdog cycle.
+	codexStaleTurnTimeout = 2 * time.Minute
+	p.mu.Lock()
+	p.staleLooked = time.Time{}
+	p.mu.Unlock()
+	n.reconcileStaleTurn(p)
+
+	waitFor(t, "wedged pipe turn interrupted, cleared, and recycled", func() bool {
+		p.mu.Lock()
+		busy := p.busy
+		p.mu.Unlock()
+		n.mu.Lock()
+		_, registered := n.procs[p.id]
+		n.mu.Unlock()
+		return !busy && !registered
+	})
+	if got := len(server.sent("turn/interrupt")); got != 1 {
+		t.Fatalf("expected 1 turn/interrupt RPC over pipe, got %d", got)
+	}
+	if got := p.lastOut.Load(); got != beforeOut {
+		t.Fatalf("thread/read and turn/interrupt RPC replies must not advance p.lastOut: before=%d after=%d", beforeOut, got)
+	}
+	p.mu.Lock()
+	turnErr, kind := p.turnError, p.turnErrorKind
+	p.mu.Unlock()
+	if turnErr == "" || kind != proto.TurnErrorTransient {
+		t.Fatalf("expected transient timeout turnError, got err=%q kind=%q", turnErr, kind)
+	}
+}
+
+func TestCodexReceiveUpdatesLastOutOnlyForServerFrames(t *testing.T) {
+	_, p, c := staleCodexNode(t, 20*time.Minute)
+	beforeOut := p.lastOut.Load()
+
+	// Pure JSON-RPC reply frame (Method == "") must NOT advance p.lastOut.
+	ch := make(chan codexReply, 1)
+	c.mu.Lock()
+	c.pending[42] = ch
+	c.mu.Unlock()
+	c.receive(codexMessage{ID: json.RawMessage(`42`), Result: json.RawMessage(`{}`)})
+	select {
+	case <-ch:
+	default:
+		t.Fatal("expected pending reply channel to receive RPC response")
+	}
+	if got := p.lastOut.Load(); got != beforeOut {
+		t.Fatalf("JSON-RPC reply frame must not advance p.lastOut: before=%d after=%d", beforeOut, got)
+	}
+	if p.quiet() < 10*time.Minute {
+		t.Fatalf("expected quiet >= 10m after reply frame, got %s", p.quiet())
+	}
+
+	// Server-initiated notification frame (Method != "") MUST advance p.lastOut.
 	c.receive(codexMessage{Method: "item/reasoning/textDelta", Params: []byte(`{"delta":"thinking"}`)})
 	if p.quiet() > time.Second {
-		t.Fatalf("expected c.receive to refresh p.lastOut, quiet=%s", p.quiet())
+		t.Fatalf("expected notification frame to refresh p.lastOut, quiet=%s", p.quiet())
+	}
+
+	// Reset to stale and verify server-initiated request frame (Method != "" && ID != nil) also refreshes p.lastOut.
+	p.lastOut.Store(beforeOut)
+	handled := make(chan struct{}, 1)
+	c.onMessage = func(codexMessage) { handled <- struct{}{} }
+	c.receive(codexMessage{ID: json.RawMessage(`7`), Method: "item/commandExecution/requestApproval", Params: []byte(`{}`)})
+	<-handled
+	if p.quiet() > time.Second {
+		t.Fatalf("expected server request frame to refresh p.lastOut, quiet=%s", p.quiet())
 	}
 }
