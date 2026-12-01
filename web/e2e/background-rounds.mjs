@@ -1,5 +1,5 @@
 // Real app browser check of background rounds in the main conversation (#4314), with synthetic HTTP/WS only.
-// node web/e2e/background-rounds.mjs <web URL> --shots <directory> [--folded on|off] [--relay unset|on|off] [--runtime claude|codex|dsh] [--expect before|after] [--chromium <executable>]
+// node web/e2e/background-rounds.mjs <web URL> --shots <directory> [--folded on|off] [--relay unset|on|off] [--runtime claude|codex|dsh] [--expect before|after] [--chromium <executable>] [--text-size standard|large]
 // --folded: the hub's main_background_folded (on by default). --expect before: only take screenshots (a build without
 // the feature); after: also assert the folded and opened states.
 import assert from "node:assert/strict";
@@ -14,6 +14,7 @@ const shots = flag("--shots");
 const folded = (flag("--folded") ?? "on") === "on";
 const relaySetting = flag("--relay") ?? "unset";
 const runtime = flag("--runtime") ?? "claude";
+const textSize = flag("--text-size") ?? "standard";
 const expect = flag("--expect") ?? "after";
 if (!base || !shots) {
   console.error("usage: node web/e2e/background-rounds.mjs <web URL> --shots <directory> [--folded on|off] [--relay unset|on|off] [--runtime claude|codex|dsh] [--expect before|after] [--chromium <executable>]");
@@ -49,7 +50,7 @@ async function run(browser, size, theme) {
   const session = { machine_id: "demo", session_id: sid, agent: runtime, title: "Persona", cwd: "/tmp/fictional-project", assistant: true, started_by_persona: true, state: "idle", status: "idle", updated_at: AT, state_since: AT, capabilities: { send: true, read: true } };
   const side = { ...session, session_id: "demo-side", title: "Release desk" };
   const context = await browser.newContext({ viewport: size === "wide" ? { width: 1280, height: 1100 } : { width: 390, height: 1100 }, colorScheme: theme, reducedMotion: "reduce" });
-  await context.addInitScript(({ theme, now }) => {
+  await context.addInitScript(({ theme, now, textSize }) => {
     const NativeDate = Date;
     globalThis.Date = class extends NativeDate {
       constructor(...args) { super(...(args.length ? args : [now])); }
@@ -58,7 +59,8 @@ async function run(browser, size, theme) {
     localStorage.setItem("persona.token", "synthetic-demo-token");
     localStorage.setItem("persona.language", "zh-Hans");
     localStorage.setItem("persona.theme", theme);
-  }, { theme, now: Date.parse(AT) + 1000 });
+    if (textSize !== "standard") localStorage.setItem("persona.text-size", textSize);
+  }, { theme, now: Date.parse(AT) + 1000, textSize });
   await context.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace(/^\/api\/v1/, "");
@@ -98,7 +100,7 @@ async function run(browser, size, theme) {
   const chat = page.locator("[data-chat-scroll]");
   await chat.waitFor();
   await page.getByText("Only the example screenshots are left.", { exact: false }).waitFor();
-  const tag = `${size}-${theme}`;
+  const tag = `${size}-${theme}${textSize === "standard" ? "" : `-${textSize}-text`}`;
   const shot = async (name) => {
     assert.equal(await page.locator("vite-error-overlay").count(), 0, "no Vite overlay");
     assert.deepEqual(errors, [], "no page errors");
