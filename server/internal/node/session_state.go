@@ -133,8 +133,11 @@ type sessionState struct {
 	// only these of Persona's. Nil is an ordinary conversation.
 	Guest []string `json:"guest,omitempty"`
 	// GuestKind is a guest conversation's kind: "" for an extension's, guestMeeting for a meeting's room
-	// (assistant_guest.go), whose every process loads none of the owner's Claude Code setup either.
+	// (assistant_guest.go), whose every process loads none of the owner's setup either.
 	GuestKind string `json:"guest_kind,omitempty"`
+	// GuestRoomID records the deterministic new_session_id pre-registered by the manager for a meeting room running
+	// on a guest-isolated runtime under a runtime-owned session ID, so MCP calls resolve the room from turn 1.
+	GuestRoomID string `json:"guest_room_id,omitempty"`
 	// Ultracode: what was last seen of ultracode in the process Persona runs this session in (ultracode.go). Written
 	// by setUltracode only, which never makes a record for a session that has none.
 	Ultracode *ultracodeRecord `json:"ultracode_process,omitempty"`
@@ -565,6 +568,26 @@ func (s *stateFile) byStartOp(opID string) (string, sessionState, bool) {
 	return foundID, found, foundID != ""
 }
 
+// byGuestRoom finds a runtime guest room session previously created for the deterministic manager roomID (#20011).
+func (s *stateFile) byGuestRoom(roomID string) (string, sessionState, bool) {
+	if s == nil || roomID == "" {
+		return "", sessionState{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var foundID string
+	var found sessionState
+	for id, v := range s.Sessions {
+		if v.GuestRoomID != roomID || len(v.Guest) == 0 {
+			continue
+		}
+		if foundID == "" || id < foundID {
+			foundID, found = id, v
+		}
+	}
+	return foundID, found, foundID != ""
+}
+
 // panes returns the remembered pane of every session (herdr pane ids are not reused while the server lives).
 func (s *stateFile) panes() map[string]string {
 	s.mu.Lock()
@@ -664,6 +687,11 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		if old.RemoteAgent {
 			v.RemoteAgent = true // latch-only security posture: never cleared by later writes
 		}
+		if len(old.Guest) > 0 {
+			v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared by later writes
+			v.GuestKind = cmp.Or(v.GuestKind, old.GuestKind)
+			v.GuestRoomID = cmp.Or(v.GuestRoomID, old.GuestRoomID)
+		}
 	} else if len(v.SegmentInputs) > 0 {
 		v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 	}
@@ -676,4 +704,16 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		return true
 	}
 	return false
+}
+
+// delete removes session id from in-memory state (used when permanently deleting a meeting room).
+func (s *stateFile) delete(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	delete(s.Sessions, id)
+	s.mu.Unlock()
 }

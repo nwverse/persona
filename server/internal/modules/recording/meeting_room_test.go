@@ -554,3 +554,42 @@ func TestMeetingPrivateRoute(t *testing.T) {
 	r.do("DELETE", "/api/v1/recordings/"+meetingRec, "", nil, http.StatusOK)
 	wantCode(t, r.do("PUT", p, "", map[string]any{"private": false}, http.StatusGone), codeRecordingDeleted)
 }
+
+// GuestIsolation runtime (#20011): when DeviceAssistantSend returns a runtime-prefixed session_id with
+// guest_runtime=true, roomCreate adopts that session_id and mirrors room ownership onto it; a mismatched session_id
+// without guest_runtime=true still fails with node_too_old.
+func TestMeetingRoomAdoptsGuestRuntimeSessionID(t *testing.T) {
+	t.Run("guest_runtime=true adopts runtime session_id", func(t *testing.T) {
+		r := newRoomFixture(t)
+		const runtimeSID = "agy-room-99"
+		r.f.mu.Lock()
+		r.f.nodes[DeviceAssistantSend] = func(string, json.RawMessage) (any, error) {
+			return map[string]any{"session_id": runtimeSID, "guest_runtime": true}, nil
+		}
+		r.f.mu.Unlock()
+		got := r.roomUp(meetingRec, "listener")
+		if got != runtimeSID {
+			t.Fatalf("room session_id = %q, want %q", got, runtimeSID)
+		}
+		if rec, ok, err := r.s.roomOf(context.Background(), "server", runtimeSID); err != nil || !ok || rec != meetingRec {
+			t.Fatalf("roomOf(%s) = (%s, %v, %v), want %s", runtimeSID, rec, ok, err, meetingRec)
+		}
+		if !r.s.isRoom(runtimeSID) {
+			t.Fatalf("isRoom(%s) = false, want true", runtimeSID)
+		}
+	})
+
+	t.Run("mismatched session_id without guest_runtime stays node_too_old", func(t *testing.T) {
+		r := newRoomFixture(t)
+		r.f.mu.Lock()
+		r.f.nodes[DeviceAssistantSend] = func(string, json.RawMessage) (any, error) {
+			return map[string]any{"session_id": "other-session-id"}, nil
+		}
+		r.f.mu.Unlock()
+		r.upload(meetingRec, 1, map[string]any{"room": map[string]any{"attendance": "listener"}, "title": "Old node test"})
+		r.look(meetingRec)
+		if m := r.meeting(meetingRec); m.Room == nil || m.Room.State != recordingwire.RoomUnavailable || m.Room.Problem != recordingwire.RoomNodeTooOld {
+			t.Fatalf("room = %+v, want unavailable/node_too_old", m.Room)
+		}
+	})
+}
