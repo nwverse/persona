@@ -171,6 +171,9 @@ func (h *Hub) terminalSubscribeFit(ctx context.Context, c *client, machineID, se
 	r.subs[c][asked] = true
 	sync := first
 	switch {
+	case ctl != nil && !fit && r.fitted && (r.controller != c || r.controllerID != asked):
+		// An app that can only drive a stream asks to drive a terminal fitted to another device: it could not drive it
+		// (nothing streams), so it reads the screen at the fitted size and the device that has it keeps it.
 	case ctl != nil && (r.controller != c || r.controllerID != asked):
 		// The newest device drives; the one before watches. So does a page of the same app that drove it by the
 		// computer's other id: each page knows only the id it asked by.

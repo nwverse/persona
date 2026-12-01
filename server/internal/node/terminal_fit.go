@@ -376,26 +376,27 @@ func (n *Node) letGoFit(s *termStream) {
 // fitSweepEvery: how often a connection looks again for fits it could not give back yet.
 var fitSweepEvery = time.Minute
 
-// sweepFits gives back the fits no drive holds (a node run before this one left them, or giving one back failed), as
-// long as the connection lasts and any is left. A host the machine's engine set no longer holds is reached anyway:
-// the size goes back wherever the fit was made.
+// sweepFits gives back the fits no drive holds (a node run before this one left them, or giving one back failed) at
+// once and then every fitSweepEvery, as long as the connection lasts. A host the machine's engine set no longer holds
+// is reached anyway: the size goes back wherever the fit was made.
 func (n *Node) sweepFits(ctx context.Context) {
 	for {
-		left := n.fitBook().left()
-		if len(left) == 0 {
-			return
-		}
-		for _, r := range left {
-			if ctx.Err() != nil {
-				return
-			}
-			n.sweepFit(r)
-		}
+		n.sweepFitsOnce(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(fitSweepEvery):
 		}
+	}
+}
+
+// sweepFitsOnce gives back what no drive holds now (one look at the book; nothing to do is a map read).
+func (n *Node) sweepFitsOnce(ctx context.Context) {
+	for _, r := range n.fitBook().left() {
+		if ctx.Err() != nil {
+			return
+		}
+		n.sweepFit(r)
 	}
 }
 

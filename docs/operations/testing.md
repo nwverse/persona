@@ -2060,6 +2060,9 @@ profile and loopback port, and drives Persona's own Orca host and client against
   open a second tab and close it whole, and rename the worktree.
 - **Worktree**: make a worktree through Orca (New worktree…), then remove it as an Agent's worktree is removed
   (`worktree.rm`, the branch kept).
+- **Phone's size** (#19324): fit a shell's terminal to 60 × 20 through the node (the window size of its tty follows,
+  the fit is on disk), let go (the computer's size and no record back), fit again and take it back with Orca's own
+  restore (`terminal.restoreFit`): noticed as taken back, with nothing of Persona's left to give back.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 

@@ -155,6 +155,27 @@ func TestTerminalFitNewestDeviceDrives(t *testing.T) {
 	}
 }
 
+// An app that can only drive a stream (the web's panel) asks to drive a terminal fitted to a phone: it reads the screen,
+// and the phone keeps the terminal at its size.
+func TestTerminalFitKeptFromAnAppThatCannotDriveIt(t *testing.T) {
+	tn := newTermNode(t)
+	tn.fits = true
+	h, ctx := tn.hub, context.Background()
+	phone, web := enClient(), enClient()
+	h.terminalSubscribeFit(ctx, phone, "m1", "s1", "", 0, &termCtl{44, 30}, false, true)
+	awaitMessages(t, phone, "fitted 44x30")
+	h.terminalSubscribe(ctx, web, "m1", "s1", "", 0, &termCtl{120, 40}, false)
+	awaitMessages(t, web, "plain")
+	awaitMessages(t, phone)
+	if got := tn.await(t, 1); len(got) != 1 {
+		t.Fatalf("node got %q, want the one fit", got)
+	}
+	h.terminalInput(web, "m1", "s1", "x", nil, 0, nil) // it does not drive it
+	if got := tn.await(t, 1); len(got) != 1 {
+		t.Fatalf("node got %q", got)
+	}
+}
+
 // Orca's own phone app has the terminal: busy, and the app's takeover fits it.
 func TestTerminalFitAsksBeforeTakingOver(t *testing.T) {
 	tn := newTermNode(t)

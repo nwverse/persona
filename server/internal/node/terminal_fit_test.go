@@ -384,7 +384,7 @@ func TestFitLeftByAnEarlierRunIsGivenBack(t *testing.T) {
 	fitBooks.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	n.sweepFits(ctx)
+	n.sweepFitsOnce(ctx)
 	if c, r := o.Size(fitHandle); c != 120 || r != 40 {
 		t.Fatalf("Orca has %dx%d", c, r)
 	}
@@ -410,7 +410,7 @@ func TestFitLeftBehindIsGivenBackWithoutOrcaInTheEngineSet(t *testing.T) {
 	fitBooks.Lock()
 	delete(fitBooks.by, n.dir)
 	fitBooks.Unlock()
-	n.sweepFits(context.Background())
+	n.sweepFitsOnce(context.Background())
 	if c, r := o.Size(fitHandle); c != 120 || r != 40 || fitFileThere(n) {
 		t.Fatalf("Orca has %dx%d, record %v", c, r, fitFileThere(n))
 	}
@@ -437,7 +437,7 @@ func TestFitRecordKeptWhileOrcaIsDown(t *testing.T) {
 	if err := o.Start(); err != nil {
 		t.Fatal(err)
 	}
-	n.sweepFits(ctx)
+	n.sweepFitsOnce(ctx)
 	if fitFileThere(n) {
 		t.Fatal("the record stayed once Orca answered")
 	}
