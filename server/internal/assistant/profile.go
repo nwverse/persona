@@ -1022,25 +1022,25 @@ type assistantView struct {
 	EffectiveWorkspaceRules workspacenaming.Rules  `json:"effective_workspace_rules"`
 	SystemDefaults          *workspacenaming.Rules `json:"system_defaults,omitempty"`
 	Settings
-	Manager                   string             `json:"manager"`
-	PermissionDefaults        permissionDefaults `json:"permission_defaults"`
-	Cwd                       string             `json:"cwd"`
-	Conversations             []proto.Session    `json:"conversations"`
-	NotesEffective            string             `json:"notes_effective"`  // what the assistant is told about the user
+	Manager                    string             `json:"manager"`
+	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
+	Cwd                        string             `json:"cwd"`
+	Conversations              []proto.Session    `json:"conversations"`
+	NotesEffective             string             `json:"notes_effective"`  // what the assistant is told about the user
 	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
-	ApprovalMirrorMain        bool               `json:"approval_mirror_main"`
-	ApprovalMirrorTools       []string           `json:"approval_mirror_tools"`
-	IdleAutoCompact           bool               `json:"idle_auto_compact"`
-	IdleAutoCompactMinutes    int                `json:"idle_auto_compact_minutes"`
-	IdleAutoCompactTokens     int                `json:"idle_auto_compact_tokens"`
-	AgyIdleAutoCompact        bool               `json:"agy_idle_auto_compact"`
-	AgyIdleAutoCompactMinutes int                `json:"agy_idle_auto_compact_minutes"`
-	AgyIdleAutoCompactTokens  int                `json:"agy_idle_auto_compact_tokens"`
-	CacheKeepalive            bool               `json:"cache_keepalive"`
-	CacheKeepaliveMinutes     int                `json:"cache_keepalive_minutes"`
-	CacheKeepaliveMax         int                `json:"cache_keepalive_max"`
-	IdleReleaseMinutes        int                `json:"idle_release_minutes"`
+	ApprovalMirrorMain         bool               `json:"approval_mirror_main"`
+	ApprovalMirrorTools        []string           `json:"approval_mirror_tools"`
+	IdleAutoCompact            bool               `json:"idle_auto_compact"`
+	IdleAutoCompactMinutes     int                `json:"idle_auto_compact_minutes"`
+	IdleAutoCompactTokens      int                `json:"idle_auto_compact_tokens"`
+	AgyIdleAutoCompact         bool               `json:"agy_idle_auto_compact"`
+	AgyIdleAutoCompactMinutes  int                `json:"agy_idle_auto_compact_minutes"`
+	AgyIdleAutoCompactTokens   int                `json:"agy_idle_auto_compact_tokens"`
+	CacheKeepalive             bool               `json:"cache_keepalive"`
+	CacheKeepaliveMinutes      int                `json:"cache_keepalive_minutes"`
+	CacheKeepaliveMax          int                `json:"cache_keepalive_max"`
+	IdleReleaseMinutes         int                `json:"idle_release_minutes"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
 	StartRequestedTasks     bool   `json:"start_requested_tasks"`
 	TaskWorkspacePreference string `json:"task_workspace_preference"`
