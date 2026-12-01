@@ -135,3 +135,15 @@ func TestZeroCriteriaGoalKeepsObservedReferenceProducts(t *testing.T) {
 		t.Fatal("projected observation rewrote stored check")
 	}
 }
+
+func TestZeroCriteriaGoalDoesNotPromoteOlderReviewProducts(t *testing.T) {
+	goal := "Review the report"
+	task := Todo{Supervision: &Supervision{Reviews: []TaskReview{{Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/old-report.html"}}}}}, {Checks: []ReviewCheck{}}}}}
+	got := withoutRequestEcho(task, TaskBrief{briefRecord: briefRecord{Goal: goal}, Criteria: []string{}})
+	if got.GoalReview == nil || got.GoalReview.Checked || len(got.GoalReview.Artifacts) != 0 {
+		t.Fatal("historical goal products displaced current-report fallback")
+	}
+	if len(task.Supervision.Reviews[0].Checks) != 1 {
+		t.Fatal("historical goal check was changed in storage")
+	}
+}

@@ -81,7 +81,7 @@ func withGoalReview(t Todo, brief TaskBrief) Todo {
 	for i := range copy.Reviews {
 		checks := slices.Clone(copy.Reviews[i].Checks)
 		for _, check := range checks {
-			if same(check.Criterion) {
+			if i == len(copy.Reviews)-1 && same(check.Criterion) {
 				projection.Checked = true
 				projection.Met = check.Met
 				projection.Evidence = check.Evidence
