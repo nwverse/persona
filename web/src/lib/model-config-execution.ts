@@ -278,9 +278,7 @@ export function draftFor(p: ModelPurpose): ModelDraft {
     orchestrator: normalizeOrchestratorConfig(p.override?.orchestrator),
     runtime,
   };
-  if (p.kind === "launcher" && (supportsField(p, "permission_mode") || p.override?.permission_mode)) {
-    draft.permission_mode = p.override?.permission_mode ?? "";
-  }
+  // Permission choices live in Safety & approvals. A model draft never carries them into a model save.
   // Asked without the agent on purpose: seeded whatever the purpose runs on, so an editor opened on one without profiles
   // (Codex), which hides the choice, keeps the saved one for Claude Code and for its save (#4633).
   if (configDirChoices(p).length) draft.config_dir = p.override?.config_dir || p.effective?.config_dir || "private";
@@ -289,9 +287,7 @@ export function draftFor(p: ModelPurpose): ModelDraft {
 
 export function chooseProvider(draft: ModelDraft, provider: string): ModelDraft {
   if (draft.provider === provider) return draft;
-  const next: ModelDraft = { ...draft, provider, model: "", effort: "", orchestrator: undefined };
-  if ("permission_mode" in draft) next.permission_mode = "";
-  return next;
+  return { ...draft, provider, model: "", effort: "", orchestrator: undefined };
 }
 
 export function supportsField(p: ModelPurpose, field: Exclude<keyof ModelDraft, "runtime" | "config_dir" | "orchestrator">): boolean {
@@ -305,8 +301,9 @@ export function agentsOverride(p: ModelPurpose): boolean {
 }
 
 /** The binding says something of its own: the row says **Separately configured**. */
+/** A model override, independent of the permission choice managed under Safety & approvals. */
 export function overridden(b: ModelBinding): boolean {
-  return !!(b.provider || b.model || b.effort || b.permission_mode || normalizeOrchestratorConfig(b.orchestrator));
+  return !!(b.provider || b.model || b.effort || normalizeOrchestratorConfig(b.orchestrator));
 }
 
 /** A use with a record of its own under a category, told by its own data, whatever group this page lists it in and
@@ -345,9 +342,10 @@ export function effortOffered(p: ModelPurpose, chosen: ModelProvider | undefined
   return field && (followsAgents || chat || takesEffortProvider(chosen));
 }
 
-/** What Save sends: the revision and each field the purpose takes, explicit `null` for an empty one. `effort` says
- *  whether effort is among them, by default when the hub lists it; the editor passes `effortOffered` too. */
-export function modelPatch(p: ModelPurpose, draft: ModelDraft, effort = supportsField(p, "effort"), permissionMode = supportsField(p, "permission_mode")): Record<string, string | number | null | OrchestratorConfig> {
+/** What Save sends: the revision and each model field the purpose takes, explicit `null` for an empty one. Permission
+ *  choices are never edited here. The hub clears them on a provider change, so that one case repeats the existing
+ *  explicit value in the same patch to keep it unchanged. */
+export function modelPatch(p: ModelPurpose, draft: ModelDraft, effort = supportsField(p, "effort")): Record<string, string | number | null | OrchestratorConfig> {
   const patch: Record<string, string | number | null | OrchestratorConfig> = { revision: p.revision };
   for (const field of ["provider", "model", "effort"] as const) {
     if (field === "effort" ? effort : supportsField(p, field)) patch[field] = draft[field].trim() || null;
@@ -363,24 +361,30 @@ export function modelPatch(p: ModelPurpose, draft: ModelDraft, effort = supports
   } else if (normalizeOrchestratorConfig(p.override?.orchestrator)) {
     patch.orchestrator = null;
   }
-  if (p.kind === "launcher" && (permissionMode || (supportsField(p, "permission_mode") && p.override?.permission_mode))) {
-    patch.permission_mode = (draft.permission_mode ?? "").trim() || null;
+  if (p.kind === "launcher" && p.id === "inbox.agent" && p.override?.permission_mode === "plan") {
+    // Legacy Inbox Plan predates the current safe-default rule. Keep origin's normalization on every model write.
+    patch.permission_mode = null;
+  } else if (p.kind === "launcher" && "provider" in patch && p.override?.permission_mode) {
+    const nextProvider = patch.provider ?? "";
+    if (typeof nextProvider === "string" && nextProvider !== (p.override.provider ?? "")) {
+      // patchModel on the hub clears permission_mode as soon as provider changes; this field in the same write wins
+      // over that legacy cleanup and leaves the user's existing explicit choice untouched.
+      patch.permission_mode = p.override.permission_mode;
+    }
   }
   if (runtimeChoices(p).length && draft.runtime) patch.runtime = draft.runtime;
   if (configDirChoices(p).length && draft.config_dir) patch.config_dir = draft.config_dir;
   return patch;
 }
 
-/** What the editor's reset sends (Inherit, Follow Agents, Follow <the category>): the revision, `null` for each field
- *  the purpose takes, and the runtime and the main chat's profile it keeps (#4633). A use with a record of its own
- *  (`ownRecord`) goes back to following its category with explicit nulls for all fields, whatever fields the provider
- *  in effect takes now (#7980), so an effort or permission mode saved on an earlier provider goes too. */
+/** What the model editor's reset sends (Inherit, Follow Agents, Follow <the category>): the revision, `null` for each
+ *  model field the purpose takes, and the runtime and main chat profile it keeps. Permission mode is never reset here.
+ *  A use with a record of its own goes back to following its category's model with explicit nulls for every model field. */
 export function resetPatch(p: ModelPurpose, runtime = "", configDir?: string): Record<string, string | number | null | OrchestratorConfig> {
-  const patch = modelPatch(p, { provider: "", model: "", effort: "", orchestrator: undefined, permission_mode: "", runtime, config_dir: configDir });
+  const patch = modelPatch(p, { provider: "", model: "", effort: "", orchestrator: undefined, runtime, config_dir: configDir });
   if (!ownRecord(p)) return patch;
   const cleared: Record<string, string | number | null | OrchestratorConfig> = { ...patch, provider: null, model: null, effort: null };
   if (normalizeOrchestratorConfig(p.override?.orchestrator)) cleared.orchestrator = null;
-  if (p.kind === "launcher" && supportsField(p, "permission_mode")) cleared.permission_mode = null;
   return cleared;
 }
 
@@ -404,7 +408,7 @@ export function pinnedChildOverrides(purposes: ModelPurpose[]): ModelPurpose[] {
 }
 
 export interface EffectiveOverviewEntry {
-  slot: "main_chat" | "scheduled" | "new_agent" | "background";
+  slot: "main_chat" | "coding" | "background";
   purpose?: ModelPurpose;
   resolvedText: string;
   originLabel?: string;
@@ -419,8 +423,7 @@ export function effectiveOverviewItems(
   const byId = new Map(purposes.map((p) => [p.id, p]));
   const assistant = byId.get("assistant");
   const mainChat = byId.get("assistant.main") ?? assistant;
-  const scheduled = byId.get("schedule") ?? assistant;
-  const newAgent = byId.get("agent.new");
+  const coding = byId.get("agent.new");
   const background = byId.get("kb") ?? byId.get("inbox.triage");
 
   const makeEntry = (
@@ -436,8 +439,7 @@ export function effectiveOverviewItems(
 
   return [
     makeEntry("main_chat", mainChat),
-    makeEntry("scheduled", scheduled),
-    makeEntry("new_agent", newAgent),
+    makeEntry("coding", coding),
     makeEntry("background", background),
   ];
 }
