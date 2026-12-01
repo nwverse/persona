@@ -33,7 +33,7 @@ type fakePort struct {
 	agents     []modapi.WeeklyReviewAgentLine
 	chats      []modapi.WeeklyReviewChatDay
 	lines      []modapi.WeeklyReviewLogLine
-	meetings   []modapi.WeeklyReviewMeeting
+	meetings   []modapi.WeeklyReviewMeetingDigest
 	readErr    error
 	reads      int
 	answers    map[string]string
@@ -215,8 +215,8 @@ func (p *fakePort) ProjectLines(_ context.Context, from, _ time.Time, _ int) ([]
 	}), p.read()
 }
 
-func (p *fakePort) Meetings(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewMeeting, error) {
-	return within(p.meetings, func(m modapi.WeeklyReviewMeeting) time.Time { return m.At }, from, to), p.read()
+func (p *fakePort) Meetings(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewMeetingDigest, error) {
+	return within(p.meetings, func(m modapi.WeeklyReviewMeetingDigest) time.Time { return m.At }, from, to), p.read()
 }
 
 // asked are the model's calls of one kind.

@@ -46,7 +46,7 @@ type WeeklyReviewPort interface {
 	// ProjectLines are the knowledge base's project timeline lines dated in [from, to), as written.
 	ProjectLines(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewLogLine, error)
 	// Meetings are the recorded meetings that started in [from, to) and have minutes.
-	Meetings(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewMeeting, error)
+	Meetings(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewMeetingDigest, error)
 	// Summarize asks the owner's information-processing model once (Settings › Models); its error says when no model
 	// is set up or the call failed.
 	Summarize(ctx context.Context, system, user string, maxTokens int) (string, error)
@@ -100,8 +100,10 @@ type WeeklyReviewLogLine struct {
 	Line    string
 }
 
-// WeeklyReviewMeeting is one recorded meeting's minutes, in short.
-type WeeklyReviewMeeting struct {
+// WeeklyReviewMeetingDigest is one recorded meeting's minutes, in short: the domain port DTO the digest
+// module reads through WeeklyReviewPort.Meetings. It is not the generated wire contract
+// assistantwire.WeeklyReviewMeeting (the offered review meeting with state/slots).
+type WeeklyReviewMeetingDigest struct {
 	Title     string
 	At        time.Time
 	Points    []string
