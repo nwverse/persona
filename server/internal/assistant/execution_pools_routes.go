@@ -21,7 +21,8 @@ import (
 //	GET    /api/v1/execution/topology           network device topology zones and project placement rules
 //	PUT    /api/v1/execution/topology           update network device topology zones and project placement rules (full role)
 //
-// Reads and resolve take any role; mutations require a full role. No pool change stops a running session.
+// Reads and resolve take any role; mutations require a full role. No pool change stops a running session. All of
+// them answer 404 while the execution-pools module is off (poolRoute); the entity link routes are the core's.
 func (s *Service) executionPoolRoutes() {
 	full := func(fn http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +52,7 @@ func (s *Service) executionPoolRoutes() {
 		}
 	}
 
-	s.handle("GET /api/v1/execution/pools", func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("GET /api/v1/execution/pools", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.executionPoolCatalogView(r.Context())
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
@@ -60,7 +61,7 @@ func (s *Service) executionPoolRoutes() {
 		apierr.WriteJSON(w, v)
 	})
 
-	s.handle("GET /api/v1/execution/pools/{id}", func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("GET /api/v1/execution/pools/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.PathValue("id"))
 		ep, ok := s.lookupEffectivePool(r.Context(), id)
 		if !ok {
@@ -71,7 +72,7 @@ func (s *Service) executionPoolRoutes() {
 		apierr.WriteJSON(w, view)
 	})
 
-	s.handle("PUT /api/v1/execution/pools/{id}", full(func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("PUT /api/v1/execution/pools/{id}", full(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			proto.ExecutionPoolConfig
 			Revision *int64 `json:"revision,omitempty"`
@@ -89,7 +90,7 @@ func (s *Service) executionPoolRoutes() {
 		changed(w, r, err, out)
 	}))
 
-	s.handle("DELETE /api/v1/execution/pools/{id}", full(func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("DELETE /api/v1/execution/pools/{id}", full(func(w http.ResponseWriter, r *http.Request) {
 		revision, ok := queryRevision(r)
 		if !ok {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-execution.err_pool_revision"))
@@ -98,7 +99,7 @@ func (s *Service) executionPoolRoutes() {
 		changed(w, r, s.deleteExecutionPool(r.Context(), r.PathValue("id"), revision), map[string]any{})
 	}))
 
-	s.handle("POST /api/v1/execution/pools/rollback", full(func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("POST /api/v1/execution/pools/rollback", full(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Revision *int64 `json:"revision,omitempty"`
 		}
@@ -111,7 +112,7 @@ func (s *Service) executionPoolRoutes() {
 		changed(w, r, s.rollbackExecutionPools(r.Context(), in.Revision), map[string]any{})
 	}))
 
-	s.handle("POST /api/v1/execution/pools/resolve", func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("POST /api/v1/execution/pools/resolve", func(w http.ResponseWriter, r *http.Request) {
 		var in proto.ExecutionPoolResolveRequest
 		if err := decodeBody(w, r, &in, 1<<14); err != nil {
 			writeBodyErr(w, err, err)
@@ -129,7 +130,7 @@ func (s *Service) executionPoolRoutes() {
 		apierr.WriteJSON(w, res)
 	})
 
-	s.handle("GET /api/v1/execution/topology", func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("GET /api/v1/execution/topology", func(w http.ResponseWriter, r *http.Request) {
 		// The document and its revision are two settings: read between a save's, never one from before it with the
 		// other from after, or the next save would pass its revision check over a change this reader never saw.
 		s.models.mu.Lock()
@@ -142,7 +143,7 @@ func (s *Service) executionPoolRoutes() {
 		apierr.WriteJSON(w, v)
 	})
 
-	s.handle("PUT /api/v1/execution/topology", full(func(w http.ResponseWriter, r *http.Request) {
+	s.poolRoute("PUT /api/v1/execution/topology", full(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			proto.ExecutionTopologyConfig
 			Revision *int64 `json:"revision,omitempty"`
