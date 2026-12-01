@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
-// Settings › General › Basics & navigation › Subscription limits opens the usage popover; it closes as the sidebar's does (Escape, a press
-// outside), which only the sidebar's strip did before: opened from Settings it could not be closed.
+// Settings › General › Basics & navigation › Subscription limits opens the usage side panel (#19348); it shares
+// the same right-hand SidePanel as the sidebar's usage strip, so Escape, close, and overlay stacking behave identically.
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { closePanel } from "../../lib/panel";
 import type { UsageAccount } from "../../lib/usage-windows";
 import { useEscapeClose } from "../../ui/overlay";
+import { SidePanel } from "../SidePanel";
 import { UsageSettingsRow } from "./UsageSettingsRow";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,34 +30,39 @@ beforeEach(async () => {
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
-  await act(async () => root.render(<UsageSettingsRow />));
+  await act(async () => root.render(<><UsageSettingsRow /><SidePanel /></>));
 });
 
 afterEach(async () => {
+  await act(async () => closePanel());
   await act(async () => root.unmount());
   host.remove();
   vi.restoreAllMocks();
 });
 
-const state = () => document.querySelector("[data-usage-popover]")?.getAttribute("data-state") ?? "closed";
+const panel = () => document.querySelector<HTMLElement>("[data-usage-panel]");
 const button = () => host.querySelector<HTMLButtonElement>("button")!;
-const press = (target: EventTarget) => act(async () => {
-  target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+const pressEscape = (target: EventTarget) => act(async () => {
+  target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
 });
 async function openIt() {
+  button().focus();
   await act(async () => button().click());
-  // The first open loads the popover's chunk, which under a busy parallel run can take more than waitFor's 1 s.
-  await vi.waitFor(() => expect(state()).toBe("open"), { timeout: 5000 });
-  await act(async () => {}); // the lazily loaded popover's effects (its listeners) have run
+  // The first open loads the usage panel's lazy chunk, which under a busy parallel run can take more than waitFor's 1 s.
+  await vi.waitFor(() => expect(panel()).not.toBeNull(), { timeout: 5000 });
+  await act(async () => {});
 }
 
-describe("the usage popover opened from Settings", () => {
-  it("closes on Escape", async () => {
+describe("the usage side panel opened from Settings", () => {
+  it("opens on click and closes on Escape from inside the panel, restoring focus", async () => {
     await openIt();
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    });
-    expect(state()).toBe("closing");
+    expect(button().getAttribute("aria-expanded")).toBe("true");
+    const closeBtn = panel()!.querySelector<HTMLButtonElement>("header > button")!;
+    closeBtn.focus();
+    await pressEscape(closeBtn);
+    expect(panel()).toBeNull();
+    expect(button().getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(button());
   });
 
   it("leaves Escape to an overlay opened above it, then closes on the next one", async () => {
@@ -63,37 +70,38 @@ describe("the usage popover opened from Settings", () => {
     function Above() {
       const [open, setOpen] = useState(true);
       useEscapeClose(open, () => setOpen(false));
-      return open ? <p data-above /> : null;
+      return open ? <div role="dialog" data-above /> : null;
     }
     const other = document.createElement("div");
     document.body.appendChild(other);
     const otherRoot = createRoot(other);
     try {
       await act(async () => otherRoot.render(<Above />));
-      const escape = () => act(async () => {
-        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-      });
-      await escape();
+      const target = panel()!.querySelector<HTMLButtonElement>("button")!;
+      target.focus();
+      await pressEscape(target);
       expect(other.querySelector("[data-above]")).toBeNull();
-      expect(state()).toBe("open");
-      await escape();
-      expect(state()).toBe("closing");
+      expect(panel()).not.toBeNull();
+      await pressEscape(target);
+      expect(panel()).toBeNull();
     } finally {
       await act(async () => otherRoot.unmount());
       other.remove();
     }
   });
 
-  it("closes on a press outside, not on one inside it or on its button", async () => {
+  it("stays open on clicks inside it or on the button, closes via its close button, and reopens cleanly", async () => {
     await openIt();
-    await press(document.querySelector("[role=dialog]")!);
-    expect(state()).toBe("open");
-    await press(button());
+    await act(async () => {
+      panel()!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    expect(panel()).not.toBeNull();
     await act(async () => button().click());
-    expect(state()).toBe("open");
-    await press(document.body);
-    expect(state()).toBe("closing");
-    await vi.waitFor(() => expect(state()).toBe("closed"), { timeout: 1000 });
-    await openIt(); // and opens again
+    expect(panel()).not.toBeNull();
+    const closeBtn = panel()!.querySelector<HTMLButtonElement>("header > button")!;
+    await act(async () => closeBtn.click());
+    expect(panel()).toBeNull();
+    await openIt();
+    expect(panel()).not.toBeNull();
   });
 });

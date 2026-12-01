@@ -214,6 +214,20 @@ Readability floors (`apple/Shared/Design/PersonaPalette.swift:27`): white on acc
 
 Every role color is a light/dark pair (`Color(light:dark:)`, `apple/Shared/StatusPalette.swift:40-46`). The watch takes the dark value only. The user choice (System, Light, Dark) is applied to windows, not with `preferredColorScheme` (`apple/Persona/DesignSystem/ColorSchemeChoice.swift`). Web uses a class on the root element set before first paint (`web/index.html:31`). See section 6.1.
 
+Web Settings › Appearance orders its look controls as appearance (System, Light, Dark), Tone, Theme color, Extension
+theme and Window style. Tone holds two pickers, Light and Dark, always shown in the same place in every appearance so the
+panel never shifts; the one the page uses now is marked In use (under System, the system decides). Each scheme offers
+Default, Graphite, Slate, Warm and Midnight (`web/src/ui/tone.ts`), saved apart in this browser (`persona.lightTheme`,
+`persona.darkTheme`; Slate and Warm keep the earlier dark ids `dimmed` and `warm`) and applied before first paint by
+`web/index.html`. A tone replaces only the neutral palette (canvas, page, surface, fills, lines and ink), keeps every text
+role at 4.5:1 on each of its fills and keeps the canvas below the page below the surface. Theme colors and extension
+themes are adjusted to each tone's backgrounds. Terminals with their own appearance keep the default palettes.
+
+The web adds Indigo, Rose and Green to the app's five theme colors; Lark blue stays a choice of its own. Frosted Glass is
+the active tone made translucent with `color-mix`, never a fixed tint: a tinted tone sets `--glass-floor`, the least
+opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
+bubbles stay on opaque surfaces.
+
 ### 2.2 Typography
 
 Apple levels (`apple/Shared/Design/Theme.swift:286-376`). On iOS each is a Dynamic Type text style.
@@ -221,6 +235,7 @@ Apple levels (`apple/Shared/Design/Theme.swift:286-376`). On iOS each is a Dynam
 | Level | iOS definition | iOS pt | Mac pt | Line height (x size) | Web equivalent |
 | --- | --- | --- | --- | --- | --- |
 | `display` | title, bold (`:334`) | 28 | 24 | 1.2 | none; 20-28 px literals |
+| `presentation` | largeTitle, bold | 34 | n/a | n/a | `text-3xl` / `text-4xl` titles and `text-4xl` / `text-5xl` numbers in the weekly review's presenter |
 | `title` | title2, semibold (`:336`) | 22 | 18 | 1.25 | none |
 | `heading` | headline (`:338`) | 17 | 13 | 1.3 | 13-14 px semibold literals |
 | `body` | body (`:340`) | 17 | 13 | 1.45 | `--chat-body` 15 px (16 on phones) |
@@ -234,7 +249,7 @@ Notes:
 
 - The names do not match Apple's text-style names (`caption` is footnote, `label` is Apple's caption). Keep the Persona names in code and use the table above in docs.
 - Emphasis tokens (`bodyStrong`, `secondaryStrong`, `captionStrong`, `labelStrong` and so on, `:356-365`) are the only way to change weight. `TypeScaleTests` forbids `.weight(` on a level.
-- All non-overridden Glass roles retain their existing `Tokens.Type` mappings from `spec/tokens/type.json`, including shared weights. Long-form reading uses the documented Android-specific values in `spec/tokens/type-glass.json` (`Tokens.TypeGlass`, #5780): body / bodyStrong / voice 16sp and callout / labelSmall 14sp, one point below the corresponding iOS levels. Emphasis is semibold, line height is left to the platform, and Brief / Board are unchanged. `scripts/assets/test_gen_tokens.py` checks the shared levels against `Theme.Font` and `Theme.Level` (DS-12, resolved 11-11).
+- All non-overridden Glass roles retain their existing `Tokens.Type` mappings from `spec/tokens/type.json`, including shared weights. Long-form reading uses the documented Android-specific values in `spec/tokens/type-glass.json` (`Tokens.TypeGlass`, #5780): body / bodyStrong / voice 16sp and callout / labelSmall 14sp, one point below the corresponding iOS levels. Emphasis is semibold, line height is left to the platform, and Brief / Board are unchanged. `scripts/assets/test_gen_tokens.py` checks the shared levels against `Theme.Font` and `Theme.Level` (DS-12, resolved 11-11). `presentation` is not a shared level: an iOS-only display style for the weekly review's presenter, its only user, with no `Theme.Level` case and no `type.*` token; the test leaves it out by name (#19349).
 - Web's shared task-card type tokens in `web/src/styles.css` are `text-card-title` (14.5 px), `text-meta` (13 px), `text-label` (12 px) and `text-submeta` (11.5 px) for secondary meta. They set font size only and leave line height to the context. Elsewhere, about 3,000 `text-[Npx]` uses remain across 20 sizes, some below 11 px.
 - Mac uses fixed sizes times `Font.scale`, floor 11 pt.
 
@@ -1951,7 +1966,7 @@ machine path.
 
 **Web complete Agents list loading** (#12231): while the first complete baseline is still being read, an unfiltered grouped sidebar may show the first authoritative summary page as neutral rows under the existing **Loading…** line, once the default grouping's to-dos are available. These rows have no provisional group headings, group counts, Pinned or Recent sections, or empty-filter result; they do not seed filter membership or saved workspace placement. The complete snapshot replaces the preview atomically with the ordinary groups and counts. Filtered and chat-list views, failures, and older hubs' pushed rows keep their existing loading behavior.
 
-Toasts: error, success or info; one slot, so a new toast replaces the old. Duration 2.5 s, 4 s for errors, 5 s with an action (`apple/Persona/DesignSystem/Toasts.swift:57`). Drawn in a pass-through window and announced to VoiceOver, under the top bar; on the Inbox list at the bottom of its column, above its search field (#19082: at the top it covered the section bar and the source chips; docs/apple/shell.md "Connection status and toasts"). About 255 call sites. Loading and error shapes are inconsistent across screens (DS-15, DS-16). Web toasts are dark capsules at the bottom (2.8 / 5.2 / at least 8 s with an action, #18014). On a narrow web screen (#11442) they sit in the part the soft keyboard leaves visible and rise clear of the chat's dock or the open sheet's footer (`--toast-lift`, `web/src/ui/toast-lift.tsx`), so a toast never covers a control; only a mouse pointer holds one, so a tapped toast still runs out, and an action's touch target meets the close button's instead of being covered by it. Android draws the same toast (`JToastHost`, one per window: the root's, and the image viewer's) and keeps system toasts for places where no Persona screen shows (DS-25).
+Toasts: error, success or info; one slot, so a new toast replaces the old. Duration 2.5 s, 4 s for errors, 5 s with an action (`apple/Persona/DesignSystem/Toasts.swift:57`). Drawn in a pass-through window and announced to VoiceOver, under the top bar; on the Inbox list at the bottom of its column, above its search field (#19082: at the top it covered the section bar and the source chips; docs/apple/shell.md "Connection status and toasts"). About 255 call sites. Loading and error shapes are inconsistent across screens (DS-15, DS-16). Web toasts are dark capsules at the bottom (2.8 / 5.2 / at least 8 s with an action, #18014). On a narrow web screen (#11442) they sit in the part the soft keyboard leaves visible and rise clear of the chat's dock or the open sheet's footer (`--toast-lift`, `web/src/ui/toast-lift.tsx`), so a toast never covers a control; only a mouse pointer holds one, so a tapped toast still runs out, and an action's touch target meets the close button's instead of being covered by it. Android draws the same toast (`JToastHost`, one per window: the root's, and the image viewer's) and keeps system toasts for places where no Persona screen shows (DS-25). On Android's Inbox (#19088), the visible list registers its column with the root host: toasts sit at that column's bottom, clear of the section bar, source chips, bottom controls, navigation bar and keyboard, including when the list returns or sits beside an item. A toast already at the bottom stays there until it goes; a new toast on another screen keeps the top position.
 
 **Error notices** (web, #5157, #5313; cindy's `ErrorNotice`, `ErrorBanner` and `ErrorMessageCard`, which the owner asked this part of the chat to follow, 2026-11-12): a model error in the chat, and the subscription usage limit that stands in for one (with the same red mark: cindy shows a usage limit as an error banner), is `ErrorNotice`: a `rounded-xl` card, 1 px `--line` border, `bg-surface`, 12 px padding; a 16 px `alertCircle` mark in `--red`, 2 px down; what happened in 13 / 20 `--ink` (it wraps); what helps in 12 / 20 `--ink-2`; then a wrapping row (8 px above and between) of the caller's buttons, 28 px tall (`Button size="sm"`: a height in `className` does not win over the button's own 32 px) with a 44 px touch target (`touch-hit`), followed by **Error details** / **Hide details** (a quiet button with a 12 px chevron, `aria-expanded`) when there is something to unfold; the details 8 px under it, the raw text in a `bg-inset` well with `rounded-control`, 8 px padding, 12 / 20 mono `--ink-2`, every character kept (`pre-wrap`, `break-all`) and scrolling past 160 px. No red fill and no red ring: red is only the state's mark, per 5.3 and "Color hierarchy and quiet surfaces" in `docs/web/web.md`. The status code and how many times in a row moved from the head into the details, so the head says only what happened and what helps. The card is drawn with 12 px padding, cindy's live banner's, also for an older error: cindy's in-stream record uses 8 px, but here one card shape serves both.
 
@@ -3188,6 +3203,36 @@ your permission" (section 5, "Notifications"); moving them to the card's words i
   Its chat says once, while it has no messages, that Codex is open on the computer and takes its first message below or in its terminal (Apple: the chat's empty state, in place of its generic line; the web: the chat's `codex-waiting` note).
   Once the message goes in, the page moves to the thread's session in the same pane (`docs/integrations/codex.md` "Starting without a first message").
 
+### 5.7 Token counts
+
+A count of model tokens reads the same on every client and in every language (#19299; the user's call of 2026-12-01:
+K, M and B, never 万 / 亿):
+
+- Under 1,000: the number itself (`950`).
+- From 1,000: K, M, B, and T past 1,000B, with three significant digits and no trailing zeros: `950K`, `1.29M`, `91.7M`,
+  `3.21B`, `28.4B`, `176B`, `1.25T`. A rounding that reaches 1,000 of a unit moves up a unit (`999,500` → `1M`, not `1000K`).
+- Never the language's own units (zh-Hans 万 / 亿, ja 万 / 億) and never the system's locale-dependent compact notation
+  (`.compactName`, `Intl.NumberFormat` with `notation: "compact"`). Prices per token say `1M` too ("Per 1M tokens", 每 1M token).
+- Only token counts take it; money, durations, days, steps and other counts keep their own formats. The one exception
+  is a launcher's quota row, whose request and credit counts sit beside its tokens and use the same format, so a line
+  never mixes 万 with K.
+- Text written only for a model keeps the plain number, and so does a field the user types a number into (its bounds
+  say `10000`, the value to type).
+
+Every token count goes through its platform's one formatter, a new display included; none writes its own:
+
+| Platform | Formatter |
+| --- | --- |
+| Apple (iPhone, iPad, Watch, widgets, Live Activity) | `TokenFormat.count` (`apple/Packages/PersonaWire/Sources/PersonaWire/TokenUsage.swift`) |
+| Web and desktop | `formatTokens` (`web/src/lib/tokens.ts`) |
+| Hub text for people | `i18n.TokenCount` as a placeholder value (`server/internal/i18n/tokens.go`) |
+| Android | one shared formatter in the Android core (#19302) |
+
+`spec/fixtures/token-count/cases.json` pins the rule and every platform's tests replay it. The hub's
+`TestTokenTextsUseNoLocalUnits` (`server/internal/i18n`) fails on a zh-Hans or ja hub text about tokens that says
+万 / 亿 / 億; `web/src/i18n/token-units.test.ts` and `TokenUsageTests.tokenStringsUseNoLocalUnits` do the same for the web's
+catalogs and `Localizable.xcstrings`.
+
 ## 6. Dark mode, Dynamic Type, accessibility baseline
 
 ### 6.1 Dark mode
@@ -3263,6 +3308,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Extension page setup | Outside scope of #16553 | Missing settings and a link to that installation's settings on a direct page visit | Outside scope of #16553 | Web deep-link recovery |
 | Outward-message privacy | Existing approval cards | Owner-confirmed mode in outward-message settings | Existing approval cards | Hub applies the same send policy to every client |
 | Assistant update status | Outside scope of #15687 | Live update and idle-restart notice in Assistant | Outside scope of #15687 | web change |
+| Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
 
 ## HarmonyOS native structure
@@ -3642,6 +3688,13 @@ card sits in a conversation, and a document preview shows every page at once.
   and Try again), not found or not loaded (the error and Retry).
 - **Where it lives**: no sidebar entry. The review comes to the owner (push, chat card) or is opened from its Settings
   category, so the primary screens are unchanged while it is off (principle 2).
+- **iPhone and iPad**: a full-screen cover with Close, the pages swiped (a page taller than the screen scrolls), the
+  title in the navigation bar and the week and `2 / 6` under it, previous / next and the dots under the page. Titles and
+  key numbers use `Theme.Font.presentation` (section 2.2), cards `Theme.Fill.well`, bars the accent on the well. The
+  numbers sit in rows of two (three on a regular width), and a last row with fewer cards stretches them across it. On a
+  wide screen the page scales like a slide: from `Theme.Size.presentationRoomy` it is drawn at accessibility size 1, from
+  `presentationWide` at 2 (never below the owner's own size), over `presentationShare` of the width, its bars, grid
+  cells and card padding scaling with it (`@ScaledMetric`).
 
 ## Sidebar icon colors (#10822)
 
@@ -4723,6 +4776,7 @@ Who it serves: people working with their computers' files from the phone or the 
 
 - **Path bar**: Back, Forward and Up as the page's circle buttons (`.themedButton()` clipped to a circle on iOS, `IconButton` on the web), then the path from the home (`Theme.Icon.home`) or `/`, every folder a button, the current one on `Theme.Fill.chip` (web `bg-field`), separated by `Theme.Icon.pathSeparator`. The session's folder carries a compact accent `Chip` "Session"; a folder outside the home ends with a compact `Chip` "Read Only" (`Theme.Icon.locked`). Why not the breadcrumb alone: the page now leaves the session's folder, so the path is the whole one and the history is a browser's.
 - **Find field** under the path bar, beside the page's tool buttons: a capsule of `Theme.Fill.chip` at `Theme.Size.wellS` (the buttons' height) with the search mark and a clear button; the web's `SearchField` `sm`. Results replace the list while there are words in it.
+- **Web file tree beside a preview**: the tree header shows Files, Git, and More. In a narrow tree the Git summary is in the button's tooltip and accessible label. More holds New Folder, New Text File, and Upload when available. The preview owns Close, and the overlay tree has its own Hide tree button. The breadcrumb sits below Back, Forward, and Up and scrolls to keep the current folder in view when the tree is resized. A long current folder name truncates inside its chip, with the full path on hover.
 - **Info**: a sheet with medium and large detents on iOS (a grouped list of `LabeledContent` rows, `.themedRow()`), a `Dialog` on the web, both with Copy Path; permissions in plain words before the code (`rw-r--r-- · 644`), the code in `Theme.Font.code`.
 - **＋ menu** (#5828): the page's add button (`Theme.Icon.add`; web `plus`) opens New Folder (`Theme.Icon.newFolder`) and New Text File (`Theme.Icon.newFile`), then the uploads, each section apart; a name is asked in an alert on iOS (as Rename) and a `Dialog` on the web, the name before the extension selected.
 - **Permissions** (#5831): a grid of system switches (iOS) or checkboxes (web), a row per owner / group / everyone else and a column per read / write / run, each switch labeled "who: what" for VoiceOver; Save is the confirmation action and asks in an alert or `Dialog` that names the change in words and codes (section 4.4, rung 2: not undoable from here).

@@ -16,9 +16,10 @@ import { usageLimitLabel } from "../../lib/usage-limit";
 import { openAgent, openTask } from "../../lib/handoff";
 import { navigate } from "../../lib/router";
 import { conversationPage } from "../../lib/conversation-page";
+import { backgroundSupervisorTitle } from "../../lib/background-supervisor";
 import { plainMarkdown } from "../../lib/plain-markdown";
-import { putTodo, refreshTodos, taskSessionLookup, useStore, type State } from "../../lib/store";
-import type { Interaction } from "../../lib/types";
+import { getState, putTodo, refreshTodos, taskSessionLookup, useStore, type State } from "../../lib/store";
+import type { Interaction, Session } from "../../lib/types";
 import { Button, cx, Menu, toast, useNow } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { Icon } from "../../ui/icons";
@@ -259,14 +260,27 @@ function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: 
 /** The whole card of a Needs you row, or the one line it is. `nested`: inside its opened row, which carries the row's key.
  *  `calmVerify`: rendered from the calm To verify tray (#15680), so a verification with no Pass round yet offers the
  *  one-click Pass fallback instead of the urgent Needs-you tray's open-task line (#16002). */
+/** A waiting session's title: the background supervisor's own name for the assistant's session (#17066), else its title. */
+export function waitingSessionTitle(session: Session): string {
+  return session.assistant ? backgroundSupervisorTitle(session) : sessionTitle(session);
+}
+
+/** Opens a waiting session: the assistant's (the background supervisor) as its conversation page, an Agent's chat. */
+export function openWaitingSession(session: Session): void {
+  if (session.assistant) {
+    const nameMachine = session.machine_id !== getState().assistant?.machine_id;
+    navigate(conversationPage(session.session_id, session.machine_id, session.manager, undefined, nameMachine));
+  } else openAgent(session.machine_id, session.session_id);
+}
+
 export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenChat }: { item: NeedsYouItem; nested?: boolean; calmVerify?: boolean; onOpenChat?: () => void }) {
   const rowKey = nested ? undefined : item.key;
   if (item.kind === "plan") return <div><PlanCard plan={item.plan} /><OpenEntry title={t("assistant-tasks.needs_group_another")} onOpen={() => navigate(conversationPage(item.plan.conversation, undefined, item.plan.manager))} /></div>;
   if (item.kind === "message") return <MessageCard item={item.item} />;
   const taskOpenAttr = item.kind === "task" && !nested ? { "data-counts-open": item.countsOpen ? "true" : "false" } : {};
   if (item.asks.length) {
-    const title = item.kind === "agent" ? sessionTitle(item.session) : item.todo.title;
-    const open = () => item.kind === "agent" ? openAgent(item.session.machine_id, item.session.session_id) : openTask(item.todo.id);
+    const title = item.kind === "agent" ? waitingSessionTitle(item.session) : item.todo.title;
+    const open = () => item.kind === "agent" ? openWaitingSession(item.session) : openTask(item.todo.id);
     return <div data-needs-row={rowKey} {...taskOpenAttr}>
       {!nested && <button type="button" onClick={open} className="block max-w-full truncate px-1 text-left text-sm font-semibold hover:underline">{title}</button>}
       {item.asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}
@@ -275,8 +289,8 @@ export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenC
   }
   if (item.kind === "agent") {
     const { session } = item;
-    return <button type="button" data-needs-row={rowKey} onClick={() => openAgent(session.machine_id, session.session_id)} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm">
-      <StatusMark state="needs_you" /><span className="min-w-0 flex-1 truncate">{sessionTitle(session)}</span><span className="shrink-0 text-xs text-ink-2">{stateName("needs_you")}</span>
+    return <button type="button" data-needs-row={rowKey} onClick={() => openWaitingSession(session)} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm">
+      <StatusMark state="needs_you" /><span className="min-w-0 flex-1 truncate">{waitingSessionTitle(session)}</span><span className="shrink-0 text-xs text-ink-2">{stateName("needs_you")}</span>
     </button>;
   }
   const { todo, status } = item;

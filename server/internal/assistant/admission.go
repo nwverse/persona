@@ -157,7 +157,7 @@ func (lim admissionLimits) withLauncher(cfg AdmissionSettings, launcher string) 
 // withPoolLimit applies an execution pool's max_concurrent_tasks cap as a synthetic launcher group when no explicit
 // admission launcher_group already governs this start, letting pool saturation reuse claimIfAllowed and TaskQueue.
 func (s *Service) withPoolLimit(ctx context.Context, lim admissionLimits, poolID, launcher string) admissionLimits {
-	if lim.grouped || strings.TrimSpace(poolID) == "" {
+	if lim.grouped || strings.TrimSpace(poolID) == "" || !s.poolsOn() {
 		return lim
 	}
 	ep, ok := s.lookupEffectivePool(ctx, poolID)

@@ -132,8 +132,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
 		{Setting: Setting{Key: modulesKey, Title: "Built-in modules", Actions: getSet,
-			About: "built-in feature modules switched off; a change applies when the manager next starts, not to the running process",
-			Value: `{"disabled": ["<module id>", …]}; null or an empty list restores every compiled-in module`},
+			About: "built-in feature modules switched off, and the opt-in ones switched on; a change applies when the manager next starts, not to the running process",
+			Value: `{"disabled": ["<module id>", …], "enabled": ["<opt-in module id>", …]}; null or empty lists restore the default: every compiled-in module but the opt-in ones (execution-pools)`},
 			get: s.getModuleSwitch, set: s.setModuleSwitch},
 		{Setting: Setting{Key: standingAuthorizationsKey, Title: "Standing authorizations", Actions: getSet,
 			About: "user-confirmed computer/directory actions or exact outward-message scopes; only the main conversation may set them, and every change requires the user’s own permission approval",
@@ -223,6 +223,13 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "guided or model_led"},
 			get: func(ctx context.Context) (string, error) { return orchestrationPolicyOf(s.settings(ctx)), nil },
 			set: s.setOrchestrationPolicy},
+		{Setting: Setting{Key: maxReworkRoundsKey, Title: "Maximum rework rounds", Actions: getSet,
+			About: "how many consecutive stalled or low-ROI rework rounds a task may take before escalating to needs_user, " +
+				"and the round at which model_led begins adding rework ROI reminders. 2 by default; always capped at 10 (the " +
+				"hard overall rework safety valve). Applies to subsequent task reviews",
+			Value: "a whole number from 1 to 10"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
+			set: s.setMaxReworkRounds},
 		{Setting: Setting{Key: "assistant.task_workspace_preference", Title: "Task workspace preference", Actions: getSet,
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new"},
@@ -952,6 +959,7 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	"assistant.idle_release_minutes":      "title_idle_release_minutes",
 	readonlyModeKey:                       "title_readonly_mode",
 	orchestrationPolicyKey:                "title_orchestration_policy",
+	maxReworkRoundsKey:                    "title_max_rework_rounds",
 	"assistant.task_workspace_preference": "title_task_workspace_preference",
 	"assistant.start_requested_tasks":     "title_start_requested_tasks", "assistant.launcher": "title_launcher", "assistant.limit_fallbacks": "title_limit_fallbacks",
 	"assistant.machine_fallbacks": "title_machine_fallbacks", "assistant.machine_fallback_minutes": "title_machine_fallback_minutes",
@@ -1043,7 +1051,7 @@ func (s *Service) setIdleAutoCompactTokens(ctx context.Context, raw json.RawMess
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_tokens", i18n.Args{"before": before, "after": value})
+		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_tokens", i18n.Args{"before": i18n.TokenCount(int64(before)), "after": i18n.TokenCount(int64(value))})
 	}, apply: func(ctx context.Context) (string, error) {
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.IdleAutoCompactTokens = &value; return nil }); err != nil {
 			return "", err
@@ -1100,7 +1108,7 @@ func (s *Service) setAgyIdleAutoCompactTokens(ctx context.Context, raw json.RawM
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact_tokens", i18n.Args{"before": before, "after": value})
+		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact_tokens", i18n.Args{"before": i18n.TokenCount(int64(before)), "after": i18n.TokenCount(int64(value))})
 	}, apply: func(ctx context.Context) (string, error) {
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.AgyIdleAutoCompactTokens = &value; return nil }); err != nil {
 			return "", err

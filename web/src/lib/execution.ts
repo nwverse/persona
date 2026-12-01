@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, enc } from "./api";
 import { modelName } from "./launcher-models";
+import type { LauncherHealthRecord } from "./machine-alerts";
 import type { PanelProvider } from "./model-panel";
 import type { ModelPick, Session } from "./types";
 
@@ -73,6 +74,23 @@ export interface ChannelQuota {
   provider: string;
 }
 
+export type ChannelExtensionMode = "live" | "detached";
+export type ChannelExtensionHealthState = "live" | "cached_degraded";
+
+export interface ChannelExtensionSource {
+  extension_id: string;
+  contribution_id: string;
+  mode: ChannelExtensionMode;
+  snapshot_version?: string;
+  snapshot_hash?: string;
+  snapshot_etag?: string;
+  last_synced_at?: string;
+  health_state?: ChannelExtensionHealthState;
+  degraded_reason?: string;
+  degraded_since?: string;
+  last_error?: string;
+}
+
 export interface ChannelSupply {
   name: string;
   display_name?: string;
@@ -85,6 +103,7 @@ export interface ChannelSupply {
   models?: ChannelModel[];
   model_policy?: ModelPolicy;
   quota?: ChannelQuota;
+  extension_source?: ChannelExtensionSource;
   rev?: string;
 }
 
@@ -142,6 +161,7 @@ export interface ChannelConfig {
   models?: ChannelModel[];
   model_policy?: ModelPolicy;
   quota?: ChannelQuota;
+  extension_source?: ChannelExtensionSource;
   replace_launchers?: string[];
   rev?: string;
   updated?: string;
@@ -247,6 +267,43 @@ export function clearExecutionCatalogCache(): void {
 
 export const refreshExecutionChannelModels = (name: string, revision?: number) =>
   api<unknown>(`/execution/channels/${enc(name)}/refresh-models`, { method: "POST", json: revision !== undefined ? { revision } : {} });
+
+export const syncExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; changed?: boolean; health_state?: ChannelExtensionHealthState; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/sync-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+export const detachExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/detach-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+/** GET /execution/health (?machine=&channel=&state=): channel × computer health records. */
+export const executionHealth = (params?: { machine?: string; channel?: string; state?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  if (params?.state) query.state = params.state;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health", Object.keys(query).length ? { query } : {});
+};
+
+/** POST /execution/health/check (?machine=&channel=): trigger an immediate channel × computer health probe. */
+export const checkExecutionHealth = (params?: { machine?: string; channel?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health/check", {
+    method: "POST",
+    timeout: 180_000,
+    ...(Object.keys(query).length ? { query } : {}),
+  });
+};
 
 export const executionChannels = () => api<ChannelCatalogView>("/execution/channels");
 

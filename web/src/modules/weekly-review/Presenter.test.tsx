@@ -37,7 +37,12 @@ describe("the presenter", () => {
     // the summary's numbers, as sent
     expect(host.textContent).toContain("12");
     expect(host.textContent).toContain(ready.pages![0]!.lead!);
-    expect(host.textContent).toContain(t("weekly-review.page_of", { n: 1, total: 6 }));
+    expect(host.textContent).toContain(t("weekly-review.page_of", { n: 1, total: 8 }));
+
+    press("ArrowRight");
+    // what Persona read of the week: rows as the hub wrote them
+    expect(kind()).toBe("highlights");
+    expect(host.textContent).toContain("The sign-in redesign shipped");
 
     press("ArrowRight");
     expect(kind()).toBe("done");
@@ -88,10 +93,10 @@ describe("the presenter", () => {
   it("turns with the dots and the buttons", () => {
     act(() => root.render(<Presenter review={ready} />));
     const dots = host.querySelectorAll<HTMLButtonElement>("[role=tab]");
-    expect(dots.length).toBe(6);
-    act(() => dots[2]!.click());
+    expect(dots.length).toBe(8);
+    act(() => dots[3]!.click());
     expect(kind()).toBe("stuck");
-    expect(dots[2]!.getAttribute("aria-selected")).toBe("true");
+    expect(dots[3]!.getAttribute("aria-selected")).toBe("true");
     act(() => host.querySelector<HTMLButtonElement>(`[aria-label="${t("weekly-review.previous")}"]`)!.click());
     expect(kind()).toBe("done");
   });

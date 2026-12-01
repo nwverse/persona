@@ -79,6 +79,9 @@ type fleetBook struct {
 	// handoffBy: hand-off card id -> the approval that claimed it, with the device the hub vouched for (secret_handoff.go:
 	// only such an approval counts).
 	handoffBy map[string]handoffClaim
+	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
+	// can say whether the user's devices could have been alerted.
+	handoffPush map[string]handoffPushOutcome
 	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
 	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
 	// never reads what this one writes (#4554).
@@ -491,13 +494,18 @@ func turnError(sess proto.Session) (text, kind string) {
 	return latestTurnError(sess)
 }
 
-// latestTurnError is turnError whatever sess's state now: the node's word, else its last words when they are the error.
+// latestTurnError is turnError whatever sess's state now: the node's word (including a structured kind even without
+// error prose), else its last words when they are the error.
 func latestTurnError(sess proto.Session) (text, kind string) {
+	kind = strings.TrimSpace(sess.TurnErrorKind)
 	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, sess.TurnErrorKind
+		return text, kind
 	}
 	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, ""
+		return text, kind
+	}
+	if kind != "" {
+		return "", kind
 	}
 	return "", ""
 }

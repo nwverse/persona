@@ -245,6 +245,9 @@ type Service struct {
 	failureNoticeNow func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
 	machineNow func() time.Time
+	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
+	backlogHintNow func() time.Time
+	backlogHints   backlogHintBook
 
 	mux            *http.ServeMux
 	routes         []string
@@ -255,8 +258,9 @@ type Service struct {
 	kernel  *seam.Registry
 	routing *seam.Kernel
 
-	standingJudgeModel jsonModel  // nil: the configured agent.delegate model; tests can supply a deterministic model.
-	standingMu         sync.Mutex // standing_authorizations.go: revocation and automatic answers serialize
+	standingJudgeModel jsonModel            // nil: the configured agent.delegate model; tests can supply a deterministic model.
+	standingMu         sync.Mutex           // standing_authorizations.go: revocation and automatic answers serialize
+	oneShot            compositeOneShotBook // approval_one_shot.go: composite one-shot bot group send approvals
 
 	// rules: the answers to suggested rules, and the last count of what earns one (rule_suggest.go).
 	rules ruleSuggestState
@@ -299,6 +303,7 @@ type Service struct {
 	prefs            settingsBook           // profile.go
 	guard            dispatchGuardBook      // dispatch_guard.go
 	main             mainBook               // start.go
+	mainAutoCompact  mainAutoCompactBook    // main_auto_compact.go
 	archived         archiveBook            // conversations.go
 	tags             conversationTagsBook   // conversation_tags.go
 	directionFilings directionSessionsBook  // direction_sessions.go
@@ -413,20 +418,23 @@ type Service struct {
 	tpush            todosPush         // todos.go: the {"type":"todos"} waiting for the rest of its write
 	directions       directionBook     // directions.go: the leaders' records and what the extensions were told of them
 
-	lreports   leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
-	outbound   outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
-	dtree      directionTreeBook // direction_tree.go: the direction tree the apps were last told of
-	tview      todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
-	trevision  todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
-	offers     routeBook         // route.go: the directions offered for New chats
-	fleetUp    atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
-	kb         kbState           // kb.go
-	inbox      inboxBook         // inbox_book.go
-	board      boardBook         // workspace_board.go: the workspace board
-	viewEvents viewNotifications // views.go: only coalesced notifications; contents are stored first
-	pages      pagesRuntime      // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
-	viewMemo   viewMemo          // views.go: encoded cards for the feed snapshot, checked against the database
-	inlineFull inlineFullBook    // views_inline.go: truncated replies whose full text was already scanned
+	lreports                 leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
+	outbound                 outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
+	dtree                    directionTreeBook // direction_tree.go: the direction tree the apps were last told of
+	tview                    todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
+	trevision                todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	offers                   routeBook         // route.go: the directions offered for New chats
+	fleetUp                  atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
+	kb                       kbState           // kb.go
+	inbox                    inboxBook         // inbox_book.go
+	board                    boardBook         // workspace_board.go: the workspace board
+	viewEvents               viewNotifications // views.go: only coalesced notifications; contents are stored first
+	conversationTopicEvents  conversationTopicNotifications
+	conversationTopicWorkers conversationTopicWorkerBook
+	conversationTopicJSON    conversationTopicJSONModel // nil: the configured knowledge model; tests may supply one
+	pages                    pagesRuntime               // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
+	viewMemo                 viewMemo                   // views.go: encoded cards for the feed snapshot, checked against the database
+	inlineFull               inlineFullBook             // views_inline.go: truncated replies whose full text was already scanned
 
 	devs                 Devices // the computers (devices.go); nil: no fleet
 	mcpWaitMu            sync.Mutex
@@ -449,11 +457,12 @@ type Service struct {
 	ixResolved func(InteractionResolved)
 	// postCardHook runs after a Feishu post's first terminal/occurrence check and
 	// before it claims the ledger (tests: an older in-flight post racing a replacement).
-	postCardHook func(proto.Interaction)
-	models       modelsState   // models.go: the model configuration
-	health       healthBook    // launcher_health.go: each machine's launchers
-	trust        trustBook     // machine_trust.go: the computers waiting to be confirmed
-	ready        readinessBook // readiness.go: the main conversation's readiness
+	postCardHook  func(proto.Interaction)
+	models        modelsState       // models.go: the model configuration
+	purposeHealth purposeHealthBook // purpose_circuit.go: sliding-window error-rate circuit breaker for API purposes
+	health        healthBook        // launcher_health.go: each machine's launchers
+	trust         trustBook         // machine_trust.go: the computers waiting to be confirmed
+	ready         readinessBook     // readiness.go: the main conversation's readiness
 
 	// pieceWriteHook, when set, runs as a write of part_of/after (editTodo, insertTodo) has passed its caller's check
 	// and is about to take todoBook.writing (tests: two writes held there both passed against the same graph).
@@ -534,6 +543,7 @@ func New(o Options) *Service {
 	s.models.secret = secretkey.NewWithFallback(o.SecretKey)
 	s.archiveRoutes()
 	s.conversationTagRoutes()
+	s.conversationTopicRoutes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
 	s.conversationBranchRoutes()
@@ -558,6 +568,7 @@ func New(o Options) *Service {
 	s.outboundMessageRoutes()
 	s.ruleSuggestionRoutes()
 	s.northStarRoutes()
+	s.selfCheckRoutes()
 	s.urgentCallRoutes() // urgent_call.go
 	s.attentionRoutes()  // attention.go
 	s.reporterRoutes()
@@ -622,6 +633,7 @@ func New(o Options) *Service {
 	s.historyRoutes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
 	s.modelConfigRoutes()
+	s.purposeHealthRoutes()
 	s.modelProfileRoutes()
 	s.launcherRoutes()
 	s.machineLauncherRoutes()
@@ -886,6 +898,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	}
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) && p["is_main"] == true {
 		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
+		if id, _ := p["session_id"].(string); id != "" {
+			s.noteMainAutoCompactInput(device, id)
+		}
 	}
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
 		// Every manager-owned send into an existing conversation attests the cache refresh role here, not only those
@@ -1327,6 +1342,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.recordSessionUserMessage(ctx, r.MachineID, r.SessionID)
 	s.clearSpawnedDone(r.MachineID, r.SessionID)
 	s.availOwnerSpoke(r, time.Now()) // before anything else: what the conversation is doing as the message comes (availability.go)
+	s.noteMainAutoCompactInput(r.MachineID, r.SessionID)
 	if exitText(text) {
 		s.retireTodoWork([2]string{r.MachineID, r.SessionID}) // /exit or /quit starts no turn that could cancel the wake
 	}
@@ -1415,11 +1431,15 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
+		s.afterSettle(context.WithoutCancel(ctx), s.conversationTopicsTurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.infoTagTurnSettled, r.MachineID, r.SessionID)
 		// A usage limit moves a conversation the owner relies on to a backup launcher (limit_fallback.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.limitFallbackTurnSettled, r.MachineID, r.SessionID)
+		// Main conversation idle automatic compaction (main_auto_compact.go).
+		s.noteMainAutoCompactTurnEnded(ctx, r.MachineID, r.SessionID)
+		s.afterSettle(context.WithoutCancel(ctx), s.mainAutoCompactTurnSettled, r.MachineID, r.SessionID)
 	}
 	if !meeting {
 		s.spawnPinAfterTurn(ctx, r.MachineID, r.SessionID)
@@ -1489,6 +1509,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.followStarts(ctx, d)              // the app's starts, for launcher health (launcher_health_starts.go)
 	s.directionTreeSessions(d)          // an Agent of the direction tree may have moved (direction_tree.go)
 	s.agentNamesChanged(d)
+	s.mainAutoCompactSessions(ctx, d.MachineID, d.Sessions)
 }
 
 func randomHex(n int) string {

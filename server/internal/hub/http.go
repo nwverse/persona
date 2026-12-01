@@ -147,7 +147,7 @@ func (h *Hub) routes() http.Handler {
 	h.managerJoinRoutes(mux)
 	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
 	mux.Handle("/api/", appAPI)
-	mux.Handle("/", h.adminRoutes(mux, appAPI, webApp(filepath.Join(h.cfg.dir, "web"))))
+	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
 	return h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(jsonRouteErrors(mux))))))
 }
 
@@ -612,6 +612,21 @@ func callErr(w http.ResponseWriter, err error) {
 	apierr.Call(w, err)
 }
 
+// statusClientClosedRequest is the de facto status (nginx's 499) for a request its client gave up on before the answer.
+const statusClientClosedRequest = 499
+
+// readCallErr is callErr for a read whose client may have gone: a page the app stopped waiting for (it scrolled
+// away, refreshed or was closed) was answered and logged as the hub's own 502 "context canceled", which counted as a
+// server failure in the request log and traffic minutes. Nobody reads the answer; the log says 499. The hub's own
+// deadline (the request context is still live) stays a 502.
+func readCallErr(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(r.Context().Err(), context.Canceled) {
+		w.WriteHeader(statusClientClosedRequest)
+		return
+	}
+	callErr(w, err)
+}
+
 // callNode relays a raw JSON result and keeps each caller's timeout and error mapping.
 func (h *Hub) callNode(w http.ResponseWriter, r *http.Request, m *Machine, method string, params any, timeout time.Duration, outdated string, args i18n.Args, handle ...func(error) bool) (json.RawMessage, bool) {
 	w = apierr.WithMachine(w, m.name())
@@ -712,7 +727,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if userInputs {
 		var index proto.UserInputIndex
 		if err := m.call(ctx, "session.items", params, &index); err != nil {
-			callErr(w, err)
+			readCallErr(w, r, err)
 			return
 		}
 		if index.Inputs == nil || index.Total != len(index.Inputs) {
@@ -737,11 +752,12 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		More           bool                  `json:"more,omitempty"` // a fold's lines go on after these
 		StrictRead     bool                  `json:"strict_read,omitempty"`
 		Partial        bool                  `json:"partial,omitempty"`
+		Fallback       bool                  `json:"fallback,omitempty"`
 		CommittedToSeq *int                  `json:"committed_to_seq,omitempty"`
 		itemSpan
 	}
 	if err := m.call(ctx, "session.items", params, &res); err != nil {
-		callErr(w, err)
+		readCallErr(w, r, err)
 		return
 	}
 	if strict && !res.StrictRead {
@@ -797,7 +813,7 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 		SourceTextBytes *int `json:"source_text_bytes,omitempty"`
 	}
 	if err := m.call(ctx, "session.item", params, &full); err != nil {
-		callErr(w, err)
+		readCallErr(w, r, err)
 		return
 	}
 	if strict && !full.StrictRead {
@@ -2095,7 +2111,10 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		// terminal_subscribe, terminal_input: the grid the app drives the terminal at (docs/integrations/terminal.md)
 		Control  *termCtl `json:"control"`
 		Takeover bool     `json:"takeover"`
-		Text     string   `json:"text"`
+		// terminal_subscribe: the app can drive a terminal no host streams by reading its screen at its grid (feature
+		// terminal_fit): the node fits the terminal to it (docs/integrations/terminal.md "32. Orca terminals at the phone's size")
+		Fit  bool   `json:"fit"`
+		Text string `json:"text"`
 		// terminal_input: the wheel over a terminal the app drives, in lines (> 0 back in history, < 0 forward), over
 		// the cell of its screen where the finger went down ([column, row], 0-based)
 		Scroll int   `json:"scroll"`
@@ -2156,7 +2175,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			msg.Control, msg.Takeover = nil, false
 			c.sendTerm(termControlMessage(msg.MachineID, msg.SessionID, "unsupported", nil, i18n.T(c.lang(), "hub-http.watch_only")))
 		}
-		h.terminalSubscribe(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover)
+		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil)
 	case "terminal_input":
 		h.terminalInput(c, msg.MachineID, msg.SessionID, msg.Text, msg.Control, msg.Scroll, msg.At)
 		if len(msg.Click) == 2 {
@@ -2322,6 +2341,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			HasMore   bool         `json:"has_more"`
 			MoreAfter bool         `json:"more_after"`
 			Partial   bool         `json:"partial,omitempty"`
+			Fallback  bool         `json:"fallback,omitempty"`
 			itemSpan
 		}
 		if err := m.call(ctx, "session.items", params, &res); err != nil {
@@ -2343,6 +2363,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			span:      res.itemSpan,
 			backlog:   true,
 			partial:   res.Partial,
+			fallback:  res.Fallback,
 		}
 		if since == 0 {
 			// Only a page counted back from the end knows whether older items exist. A catch-up after since_seq does

@@ -9,6 +9,9 @@
 // The databases it makes commit asynchronously (synchronous_commit off): a commit is visible to other sessions at once,
 // only a crash of the server can lose the last ones, which a throwaway database does not mind. A test migrates its
 // database through a few hundred transactions, each of which would otherwise wait for a WAL flush.
+//
+// A test's own copy of a migrated template comes from Copy and goes back with Return, which empties it for the binary's
+// next test instead of dropping it (recycle.go).
 package dbtest
 
 import (
@@ -73,7 +76,11 @@ func Main(m *testing.M) int {
 	}
 	defer done()
 	_ = identity.Setenv(Env, own)
-	return m.Run()
+	code := m.Run()
+	if recycled, refused := bin.counts(); testing.Verbose() && recycled+refused > 0 {
+		fmt.Printf("dbtest: %d test databases recycled, %d refused\n", recycled, refused)
+	}
+	return code
 }
 
 // Own makes a database for one run from base (a URL of a database the role can connect to) and returns its URL and
@@ -115,12 +122,10 @@ func Own(ctx context.Context, base string) (string, func(), error) {
 		if err != nil {
 			return // the run's databases stay until a later run's sweep
 		}
-		drop(ctx, admin, name+"_manager")
-		for _, next := range madeNextTo(ctx, admin, name) {
-			drop(ctx, admin, next)
-		}
-		drop(ctx, admin, name)
-		_ = admin.Close(ctx)
+		// The tests' own and the templates first, the assistant's second database last: in parallel when slots are free
+		// (drops.go), and in this order as far as one connection goes.
+		dropAll(ctx, base, admin, runDatabases(ctx, admin, name))
+		_ = admin.Close(context.WithoutCancel(ctx))
 	}, nil
 }
 
@@ -188,15 +193,20 @@ func databaseOf(u string) string {
 	return strings.TrimPrefix(pu.Path, "/")
 }
 
-// madeNextTo are the databases made next to a run's database and still there: its templates (Template) and its tests'
-// own (Scratch).
-func madeNextTo(ctx context.Context, admin *pgx.Conn, name string) []string {
-	rows, err := admin.Query(ctx, `SELECT datname FROM pg_database WHERE starts_with(datname, $1) OR starts_with(datname, $2)`,
-		name+"_tpl_", name+"_t_")
+// runDatabases are a run's databases still there, in the order its cleanup drops them: the ones made next to it (its
+// templates, Template, and its tests' own, Scratch), then the run's own, then the assistant's second ("_manager"). When
+// the server cannot say, the run's own and its second.
+func runDatabases(ctx context.Context, admin *pgx.Conn, name string) []string {
+	rows, err := admin.Query(ctx, `SELECT datname FROM pg_database
+		WHERE starts_with(datname, $1) OR starts_with(datname, $2) OR datname = $3 OR datname = $4
+		ORDER BY datname = $4, datname = $3, datname`, name+"_tpl_", name+"_t_", name, name+"_manager")
 	if err != nil {
-		return nil
+		return []string{name, name + "_manager"}
 	}
-	out, _ := pgx.CollectRows(rows, pgx.RowTo[string])
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return []string{name, name + "_manager"}
+	}
 	return out
 }
 

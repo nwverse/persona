@@ -871,7 +871,7 @@ private fun ChatPage(
                                         overviewConnection = chrome.connection,
                                         openSubagentsRequested = openSubagentsPending,
                                         onOpenSubagentsHandled = { openSubagentsPending = false },
-                                        onOverviewVisible = { overviewOpen = it })
+                                        onOverviewVisible = { overviewOpen = it }, assistantManagement = chrome.assistantManagement)
                                     // The space's other tabs under the title (iOS SiblingTabs); not for the assistant's conversation.
                                     if (tabs && session != null && onOpenSibling != null) {
                                         ChatSiblingTabs(session, siblingSessions, onOpenSibling, trailing = activityPill)

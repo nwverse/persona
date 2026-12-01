@@ -423,6 +423,9 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - Watch Release binaries can be arm64 + arm64_32 universal Mach-O. Certificate email/personal names in signatures are not business data; privacy scans exclude only embedded signature blobs verified structurally and by bounds in every slice.
   `LC_CODE_SIGNATURE` offsets are slice-relative; never truncate the entire file at the first slice's signature, or remove private terms because certificate false positives occurred in a universal file.
   Scan both architectures before/after signatures, unused signature-placeholder bytes, and file tails normally; malformed signatures and out-of-bounds/overlapping slices are not excluded. Regress thin/universal 32-/64-bit and both endiannesses, plus a real Watch archive.
+- 2026-12-01, #19350: once #17566 also read an LZFSE file's raw compressed bytes, every beta failed on the App Intents NLU data. A small file is LZVN, which stores literal runs as plain bytes: the bundle id's prefix became a match and its tail a literal equal to a private word, so the whole id, removed before matching, was no longer there to remove.
+  Inside a stream that decodes, a value its decoded text contains is judged on that text; values it lacks, IP addresses and emails are still looked for in the compressed bytes (`compression_tool` silently skips extra bytes at the start of a bvx2 payload), bytes outside the streams are scanned raw, and a stream that doesn't decode fails the file.
+  Reproduce with a made-up id whose prefix appears earlier in the text; never log the piece. Rerun an archive that shipped before the scanner change to tell a new false positive from a new leak.
 - `privacy_check: clean` does not prove a complete private-value dictionary. Without local config/private terms, registered matches may include only local paths. npm lockfile download hosts need independent public-source rules, not only private terms; public package names do not prove public `resolved` URLs.
 - Staged-content checks must read the Git index, not only the worktree. If fixed in the worktree but still old in the index, commit hooks must reject; conversely, a safe index must not be rejected because subsequent worktree edits are unsafe.
 - Check lockfiles as complete JSON before ordinary text scans. NUL/binary detection must not skip them, and duplicate keys/JSON escapes must not bypass checks. Errors report only location/type, never blocked addresses.
@@ -633,6 +636,22 @@ the call weighs before it sends it on), then trigger what it races with. A longe
 seeded their agent (which lists the sessions, and listing scans for the pane's data directory) and only then stubbed
 the clock and the scan, so the real scan recorded the real time and the earlier stubbed time never passed the rescan
 limit; both failed on every run (#17724, fixed by #17739).
+
+## Take a baseline after the background work already scheduled (2026-12-01, #19497, #19483, #19484)
+
+- `TestTerminalResumeTextAnswerKeepsDecisionOpen` counts every device call after raising a decision, to prove a refused
+text answer reaches no device. Raising the decision also schedules a direction tree rebuild a second later (`askChanged`
+→ `directionTreeSoon`), and the rebuild lists the task machine's sessions. Alone the test ends within that second; on
+the loaded deploy gate its loop took longer, the rebuild's `sessions.list` was counted, and the deploy stopped. Wait for
+the work already scheduled before taking the baseline (`s.dtree.runs.Wait()`) and keep counting every call: leaving
+`sessions.list` out of the count would let a real stray call through too. To name such a call, run the one test binary
+pinned to a CPU shared with a few busy loops (`taskset -c 0`, `-test.cpu 1`: 11 failures in 30 runs, none in 10 alone)
+with a fake that records `debug.Stack()` for each call it gets.
+- A wait's condition is the same kind of baseline. A Codex join marks the thread joined before its `thread/resume` goes
+out, on purpose, so a test that waited for the joined route and then read the app-server's calls sometimes found none
+(#19483): wait for the effect the test reads. A deadline that holds a wall-clock delay leaves only the rest for the
+work: the Lark CLI recovery's 5 s cooldown ran on the real clock inside an 8 s wait (#19484), and now reads the clock
+the test world already advances.
 
 ## A moved file or block needs a test that fails when the old copy comes back (2026-11-20, #11476, #11543)
 
@@ -1252,6 +1271,13 @@ Walking files has pitfalls of its own. Reviews of `server/plugins/guard_test.go`
 - A package the guard lets through by its path (the SDK) must be read the same way: a link or a tagged file in it reaches past the guard. Likewise a local `replace` or a `go.work` module is this repository's code under another path: judge `go list` results by `.Dir` as well as by import path, for local code only (the main module and directory replacements: a module cache may sit inside a checkout). A `replace` by a published version of this repository's own module has no local directory to judge: refuse it in go.mod and go.work. And since a published module could import a plugin by its path, the programs that run no plugin are held to `go list -deps` too.
 - Decide what a directory is (a plugin's program or not) from its non-test files: a test importing a plugin is not linked into a program.
 - Skip files whose names start with `.` or `_` (the go tool never builds them; editors leave lock files so named), but not directories so named.
+
+## The i18n key scanner reads a function's constant in every function of its package (2026-12-01, #19368)
+
+`TestEveryKeyIsUsed` (`server/internal/i18n`) collects the string constants of each package by name, function-local ones included, and does not see scope. #18804 added `const id = "execution-pools"` inside one function of `server/internal/assistant`; in another function, `i18n.T(l, "assistant-setup_suggest."+id, args)` builds its key from a parameter named `id`. The scanner resolved the parameter to the constant, read the call as the single key `assistant-setup_suggest.execution-pools` instead of the prefix `assistant-setup_suggest.`, and reported every key the prefix covered as unused: main went red, and the message said to delete keys the briefing still shows.
+
+- When the test names keys whose caller is plainly still there, look for a new string constant in the caller's package whose name matches the variable the key is built from (`git log -S'const <name>' -- <package>`), before deleting a key or restoring code.
+- Don't give a local string constant the name of a common parameter or variable (`id`, `key`, `name`, `kind`) in a package that builds catalog keys with `"prefix."+variable`; use the package's own named constant when one already exists, as the fix did (`executionPoolsModule`).
 
 ## Apple 改名验收要区分测试语义、注册身份与升级版本（2026-11-07，#6152）
 

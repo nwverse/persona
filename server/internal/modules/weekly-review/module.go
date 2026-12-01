@@ -43,6 +43,7 @@ func (Module) Register(h modapi.Host) error {
 		{assistantwire.WeeklyReviewsRoute, svc.listRoute},
 		{assistantwire.WeeklyReviewRoute, svc.getRoute},
 		{assistantwire.WeeklyReviewStartRoute, svc.startRoute},
+		{assistantwire.WeeklyReviewMeetingRoute, svc.meetingRoute},
 		{assistantwire.WeeklyReviewSettingsRoute, svc.settingsRoute},
 		{assistantwire.WeeklyReviewSettingsPutRoute, svc.putSettingsRoute},
 	}
