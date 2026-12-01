@@ -281,13 +281,16 @@ input.on('line', (line) => {
         append('PLANNER_RESPONSE', { content: plan.flushReply.reply })
       }
       if (plan.export) {
-        if (!plan.skipInput) append('USER_INPUT', { content: (plan.planMode ? '/plan ' : '') + req.params.prompt[0].text })
+        // agy records a resource block as "Content of <uri>:" and its text, the way Persona's context arrives.
+        const first = req.params.prompt[0]
+        const said = first.text ?? `Content of ${first.resource?.uri}:\n${first.resource?.text}`
+        if (!plan.skipInput) append('USER_INPUT', { content: (plan.planMode ? '/plan ' : '') + said })
         if (plan.undatedStep) appendFileSync(transcript,
           JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'System notice.', step_index: index++, status: 'DONE' }) + '\n')
         if (plan.checkpoint) append('CHECKPOINT', { source: 'SYSTEM' })
         if (plan.error) append('ERROR_MESSAGE', { content: plan.error })
         if ((plan.reply !== undefined && !plan.streamOnly) || plan.thinking || plan.calls) {
-          let content = plan.reply
+          let content = plan.streamOnly ? undefined : plan.reply
           const extra = {}
           if (plan.reply && plan.truncateReply) {
             const { head, tail } = plan.truncateReply

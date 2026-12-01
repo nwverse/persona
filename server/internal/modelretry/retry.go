@@ -3,6 +3,7 @@ package modelretry
 
 import (
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 )
 
 var permanentStatusCodes = []string{"400", "401", "402", "403", "404", "405", "409", "410", "413", "422", "501", "505"}
+var permanentStatusCodesBut404 = slices.DeleteFunc(slices.Clone(permanentStatusCodes), func(c string) bool { return c == "404" })
 var upstream5xxStatusCodes = []string{"500", "502", "503", "504", "520", "521", "522", "523", "524", "529"}
 var timeoutStatusCodes = []string{"408"}
 var rateLimitStatusCodes = []string{"429"}
@@ -62,7 +64,18 @@ func containsMarker(text string, markers []string) bool {
 // evidence wins even when an error also quotes an upstream temporary failure.
 func Temporary(text string) bool {
 	return !Permanent(text) && (AccountExhausted(text) || RateLimited(text) || upstreamFailure(text) ||
-		gatewayFailure(text) || containsMarker(text, transientNetworkWords))
+		gatewayFailure(text) || containsMarker(text, transientNetworkWords) || TransientNotFound(text))
+}
+
+// transientNotFound is the bare 404 the Antigravity model service answers for a moment while its routing to a model
+// flaps (#19451): no reason, no model named, and the same request succeeds when sent again.
+const transientNotFound = "not_found (code 404): requested entity was not found"
+
+var modelMissingWords = []string{"model_not_found", "model not found", "unknown model", "model does not exist"}
+
+// TransientNotFound recognizes that bare 404. A 404 that names a missing model stays permanent.
+func TransientNotFound(text string) bool {
+	return containsFoldASCII(text, transientNotFound) && !containsMarker(text, modelMissingWords)
 }
 
 var accountExhaustedWords = []string{
@@ -145,7 +158,11 @@ func GatewayOrUpstreamFailure(text string) bool {
 
 // Permanent recognizes explicit evidence that continuation cannot fix.
 func Permanent(text string) bool {
-	return hasStatusCode(text, permanentStatusCodes) || containsMarker(text, assistantwire.AuthErrorWords) || containsMarker(text, permanentWords)
+	codes := permanentStatusCodes
+	if TransientNotFound(text) {
+		codes = permanentStatusCodesBut404
+	}
+	return hasStatusCode(text, codes) || containsMarker(text, assistantwire.AuthErrorWords) || containsMarker(text, permanentWords)
 }
 
 const MaxDelay = 30 * time.Minute

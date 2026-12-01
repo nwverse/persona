@@ -139,3 +139,33 @@ func TestGatewayOrUpstreamFailure(t *testing.T) {
 		}
 	}
 }
+
+// The bare 404 the Antigravity model service answers while its routing flaps (#19451) is worth another try; a 404
+// that names a missing model is not.
+func TestTransientNotFound(t *testing.T) {
+	for _, text := range []string{
+		"NOT_FOUND (code 404): Requested entity was not found.",
+		"⚠ NOT_FOUND (code 404): Requested entity was not found.",
+		"API Error: NOT_FOUND (code 404): Requested entity was not found.",
+	} {
+		if !TransientNotFound(text) || !Temporary(text) || Permanent(text) {
+			t.Errorf("bare transient 404 not retried: %s", text)
+		}
+	}
+	for _, text := range []string{
+		"NOT_FOUND (code 404): Requested entity was not found. (model_not_found)",
+		"NOT_FOUND (code 404): Requested entity was not found: unknown model gemini-x",
+		"404 model not found",
+		"NOT_FOUND (code 404): Publisher model was not found.",
+		"404 page not found",
+		"UNAUTHENTICATED (code 401): Requested entity was not found.",
+	} {
+		if TransientNotFound(text) || Temporary(text) || !Permanent(text) {
+			t.Errorf("permanent 404 retried: %s", text)
+		}
+	}
+	// Other permanent evidence still wins over the bare 404.
+	if Temporary("NOT_FOUND (code 404): Requested entity was not found. 401 unauthorized") {
+		t.Error("a 401 alongside the bare 404 was retried")
+	}
+}

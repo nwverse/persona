@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { nativeErrorStep, streamedErrorInfo } from '../lib/errors.js'
+import { isTransientNotFound, nativeErrorStep, streamedErrorInfo, transientNotFoundTail } from '../lib/errors.js'
 import { stepsToItems, transcriptState } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
@@ -216,7 +216,7 @@ async function fixture(t, options = {}) {
   chmodSync(binary, 0o700)
   const node = await startFakeNode(t)
   const runtimeOptions = { home, agyDir: config, agyBin: binary, personadBin: binary, socketPath: node.path, log: () => {},
-    transient401RetryDelayMs: options.retryDelay ?? 10, exportPollMs: 20, nativeErrorRetryMs: options.nativeErrorRetryMs }
+    transient401RetryDelayMs: options.retryDelay ?? 10, notFoundRetryDelaysMs: options.notFoundDelays ?? [10, 10], exportPollMs: 20, nativeErrorRetryMs: options.nativeErrorRetryMs }
   let runtime = createAgyRuntime(runtimeOptions)
   t.after(async () => { await runtime.stop(); db.close(); rmSync(home, { recursive: true, force: true }) })
   runtime.start()
@@ -727,4 +727,124 @@ test('session.send succeeds when the first resume fails to read the session and 
   await until('recovered reply published', () => row()?.last_text === 'Recovered.' && idle())
   assert.equal(calls().filter((call) => call.method === 'session/resume').length, 2)
   assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 1)
+})
+
+// The bare 404 the model service answers for a moment while its routing flaps (#19451): agy does not retry it and
+// streams it as the turn's last line, after any tool work.
+const NOT_FOUND = 'NOT_FOUND (code 404): Requested entity was not found.'
+const NOT_FOUND_LINE = `\n⚠ ${NOT_FOUND}\n`
+const MODEL_NOT_FOUND = 'NOT_FOUND (code 404): Requested entity was not found. (model_not_found)'
+
+test('a bare 404 is transient; a 404 that names a missing model stays the user\'s to fix', () => {
+  assert.deepEqual(streamedErrorInfo(NOT_FOUND_LINE), { turn_error: NOT_FOUND, turn_error_kind: 'transient' })
+  assert.deepEqual(streamedErrorInfo(`⚠ ${MODEL_NOT_FOUND}`), { turn_error: MODEL_NOT_FOUND, turn_error_kind: 'user' })
+  assert.equal(isTransientNotFound(NOT_FOUND), true)
+  for (const text of [MODEL_NOT_FOUND, 'NOT_FOUND (code 404): unknown model gemini-x', 'Model not available', undefined])
+    assert.equal(isTransientNotFound(text), false, text)
+  const native = (body) => nativeErrorStep({ ...invalidMedia, errorMessage: { error: body } }, 0).turn_error
+  assert.deepEqual(native({ userErrorMessage: 'Agent execution terminated due to error.', shortError: NOT_FOUND, errorCode: 404 }),
+    { turn_error: NOT_FOUND, turn_error_kind: 'transient' })
+  assert.deepEqual(native({ shortError: NOT_FOUND, errorCode: 404,
+    details: JSON.stringify({ error: { details: [{ reason: 'MODEL_NOT_FOUND' }] } }) }),
+  { turn_error: `${NOT_FOUND} (MODEL_NOT_FOUND)`, turn_error_kind: 'user' })
+  // Only the line itself, at the end, is the error; the words before it stay.
+  assert.deepEqual(transientNotFoundTail(`Checked the logs.${NOT_FOUND_LINE}`),
+    { text: 'Checked the logs.', info: { turn_error: NOT_FOUND, turn_error_kind: 'transient' } })
+  for (const text of [`The last run said ⚠ ${NOT_FOUND}`, `⚠ ${NOT_FOUND}\nMore text.`, `⚠ ${MODEL_NOT_FOUND}`, NOT_FOUND, ''])
+    assert.equal(transientNotFoundTail(text), null, text)
+})
+
+test('a bare 404 before any work sends the same prompt again and shows one user message', async (t) => {
+  const { node, row, calls, items, idle } = await fixture(t, { initialCount: 1, promptPlan: [
+    { export: true, streamOnly: true, reply: NOT_FOUND_LINE },
+    { export: true, reply: 'Here is the answer.' },
+  ] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Please answer.', client_msg_id: 'nf-retry' })
+  await until('retried answer published', () => idle() && row()?.last_text === 'Here is the answer.')
+  const prompts = calls().filter((call) => call.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
+  assert.deepEqual(prompts[1].params, prompts[0].params)
+  assert.equal(row().turn_error, undefined)
+  const texts = (await items()).items.filter((item) => item.kind === 'text')
+  assert.deepEqual(texts.map((item) => item.text), [input.content, 'Please answer.', 'Here is the answer.'])
+  assert.equal(texts[1].client_msg_id, 'nf-retry')
+})
+
+const toolThen404 = { export: true, streamOnly: true, toolStart: true, calls: [{ name: 'run_command', args: {} }],
+  toolOutput: 'command output', reply: NOT_FOUND_LINE }
+
+test('a bare 404 after tool work continues in the same conversation without running the tools again', async (t) => {
+  const { node, row, calls, items, idle } = await fixture(t, { initialCount: 1, promptPlan: [
+    toolThen404,
+    { export: true, reply: 'Done after the tool.' },
+    { export: true, reply: 'Next answer.' },
+  ] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run it.', client_msg_id: 'nf-tool' })
+  await until('continued answer published', () => idle() && row()?.last_text === 'Done after the tool.')
+  const prompts = calls().filter((call) => call.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
+  assert.equal(prompts[1].params.sessionId, prompts[0].params.sessionId)
+  const [block] = prompts[1].params.prompt
+  assert.equal(prompts[1].params.prompt.length, 1)
+  assert.equal(block.type, 'resource')
+  assert.match(block.resource.text, /^<persona-context>[\s\S]*do not repeat a tool call[\s\S]*<\/persona-context>$/)
+  assert.equal(calls().filter((call) => call.method === 'session/resume' || call.method === 'session/new').length <= 1, true)
+  assert.equal(row().turn_error, undefined)
+  const page = (await items()).items
+  assert.equal(page.some((item) => item.text?.includes('NOT_FOUND') || item.text?.includes('persona-context')), false)
+  const users = page.filter((item) => item.role === 'user' && item.kind === 'text')
+  assert.deepEqual(users.map((item) => item.text), [input.content, 'Run it.'])
+  assert.equal(users.at(-1).client_msg_id, 'nf-tool')
+  assert.equal(page.filter((item) => item.role === 'assistant' && item.kind === 'text').at(-1).text, 'Done after the tool.')
+
+  // The hidden continuation does not shift the next message's identity.
+  await node.peer.call('session.send', { session_id: SESSION, text: 'And then?', client_msg_id: 'nf-next' })
+  await until('next answer published', () => idle() && row()?.last_text === 'Next answer.')
+  const next = (await items()).items.filter((item) => item.role === 'user' && item.kind === 'text')
+  assert.deepEqual(next.map((item) => [item.text, item.client_msg_id]).slice(1),
+    [['Run it.', 'nf-tool'], ['And then?', 'nf-next']])
+})
+
+test('a bare 404 that outlasts the retries is a transient turn error, never a reply', async (t) => {
+  const { node, row, calls, items, idle } = await fixture(t, { initialCount: 1, promptPlan: [
+    toolThen404,
+    { export: true, streamOnly: true, reply: NOT_FOUND_LINE },
+    { export: true, streamOnly: true, reply: `Almost.${NOT_FOUND_LINE}` },
+  ] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run it.' })
+  await until('transient failure published', () => idle() && row()?.turn_error)
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 3)
+  assert.equal(row().turn_error, NOT_FOUND)
+  assert.equal(row().turn_error_kind, 'transient')
+  assert.equal(row().turn_error_after_work, true)
+  const page = (await items()).items
+  assert.equal(page.some((item) => item.role === 'assistant' && item.text?.includes('⚠')), false)
+  // The notice closes the turn, after the work it did.
+  assert.deepEqual(page.slice(-3).map((item) => [item.kind, item.text]),
+    [['tool_use', undefined], ['tool_result', 'command output'], ['notice', `API Error: ${NOT_FOUND}`]])
+})
+
+test('a 404 that names a missing model is not retried', async (t) => {
+  const { node, row, calls, idle } = await fixture(t, { initialCount: 1, promptPlan: [
+    { export: true, streamOnly: true, reply: `\n⚠ ${MODEL_NOT_FOUND}\n` },
+    { export: true, reply: 'Never sent.' },
+  ] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Please answer.' })
+  await until('model failure published', () => idle() && row()?.turn_error)
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 1)
+  assert.equal(row().turn_error, MODEL_NOT_FOUND)
+  assert.equal(row().turn_error_kind, 'user')
+})
+
+test('interrupt aborts the transient 404 delay and settles the turn', async (t) => {
+  const { node, row, calls, idle } = await fixture(t, { initialCount: 1, notFoundDelays: [60_000, 60_000],
+    promptPlan: [toolThen404, { export: true, reply: 'Next.' }] })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run it.' })
+  await until('first prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
+  assert.equal((await node.peer.call('session.interrupt', { session_id: SESSION })).settled, true)
+  assert.equal(idle(), true)
+  assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 1)
+  assert.equal(row()?.last_text?.includes('NOT_FOUND') ?? false, false)
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Try again.' })
+  await until('next send completes', () => row()?.last_text === 'Next.')
 })

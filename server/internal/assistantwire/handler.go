@@ -265,7 +265,31 @@ func CutOff(answer string) bool {
 		proto.UnrecoverableTurnErrorCode(answer) != "" {
 		return true
 	}
-	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) || UsageLimitText(answer)
+	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) || UsageLimitText(answer) ||
+		streamedAPIError(answer)
+}
+
+// streamedAPIError: the one line the Antigravity CLI streams as its whole answer when the model call failed,
+// "⚠ NOT_FOUND (code 404): Requested entity was not found." (#19451): "⚠ ", an upper-case status, " (code NNN): ".
+func streamedAPIError(answer string) bool {
+	rest, ok := strings.CutPrefix(answer, "⚠ ")
+	if !ok {
+		return false
+	}
+	i := 0
+	for i < len(rest) && (rest[i] >= 'A' && rest[i] <= 'Z' || i > 0 && rest[i] == '_') {
+		i++
+	}
+	rest, ok = strings.CutPrefix(rest[i:], " (code ")
+	if i == 0 || !ok || len(rest) < 6 || rest[3:6] != "): " {
+		return false
+	}
+	for _, c := range rest[:3] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func startsWithAny(s string, prefixes []string) bool {

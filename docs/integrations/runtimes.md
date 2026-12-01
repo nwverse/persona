@@ -754,6 +754,17 @@ or tool activity streams exactly that one-line shape (`streamedErrorInfo` in `in
 is the turn's error, classified by its code like a native error, not a reply. It is kept as an `API Error:` notice on the
 turn's input, so it stays in history after later steps export, and that input settles the session `idle`.
 The history token includes the error format so connected clients refresh items cached before this representation.
+The model service also answers a bare `NOT_FOUND (code 404): Requested entity was not found.` (no `ErrorInfo` reason, no
+model named) for a moment while its routing to a model flaps; agy does not retry it and streams it as the last line of the
+turn, often after tool work (#19451). That line is never a reply, wherever it ends the turn (`transientNotFoundTail`). The
+runtime waits 1.5 s, then 3 s, and tries again, at most twice, and an interrupt ends the wait: before any work it sends
+the same prompt again (the repeated input is hidden as for the transient 401); after work it never replays the prompt,
+whose tools already ran, but sends a `<persona-context>` continuation in the same conversation (prefix cache intact,
+hidden from history) asking the model to finish from the tool results. Only when that runs out is it the turn's error,
+`turn_error_kind: "transient"` (after work when a continuation ran), with its notice closing the turn. A 404 that names
+a missing model (`model_not_found`, `unknown model`) stays the user's to fix. On the hub, `modelretry.TransientNotFound`
+keeps that bare 404 out of `Permanent` and in `Temporary`, and `assistantwire.CutOff` reads a whole answer of
+`⚠ STATUS (code NNN): …` as a cut-off turn.
 
 **Gemini API key provider** (#13762). agy can run on a Gemini API key (`"modelProvider": "gemini"` in agy's `settings.json`, with
 `GEMINI_API_KEY` and, for a self-hosted gateway, `GOOGLE_GEMINI_BASE_URL`) instead of a Google sign-in. The companion is in this mode when

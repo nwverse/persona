@@ -145,9 +145,12 @@ import (
 // Antigravity Inbox origin attestation (`session.attest_origin`, `caps.inbox_policy`), isolated `--settings`/`--gemini-dir` policy generation (`antigravity/lib/inbox-policy.js`, concrete CoversPath deny rules), step-by-step symlink & hostile-glob secret-path deny, pre-MCP attestation guards, mandatory command gating, and elicitation cancellation add 8,244 B (338,460 B -> 346,704 B).
 // Returning acceptance from runtime-sdk append() without postponing earlier session pushes and advancing Antigravity companion lastPushedSeq/lastPushedHistory/dirtyLiveSeqs only after append acceptance (#19272) add 104 B (346,704 B -> 346,808 B).
 // Dropping the phantom /compact line agy appends to a request that already quotes /compact or was truncated (#14686) adds 163 B (346,808 B -> 346,971 B).
+// The prompt watchdog sparing background work (#19396) brought main to 347,751 B without raising the budget; recovering
+// agy's transient bare 404 in the Antigravity runtime (silent resend before any work, an in-conversation continuation
+// after tool work, #19451) adds 830 B (347,751 B -> 348,581 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 346_971
+	const budget = 348_581
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

@@ -38,3 +38,28 @@ func TestToolSearchRefusedText(t *testing.T) {
 		}
 	}
 }
+
+// The Antigravity CLI streams a failed model call as one "⚠ STATUS (code NNN): …" line (#19451): as a whole answer it
+// is a cut-off turn; quoted inside a reply, or in any other shape, it is a reply.
+func TestCutOffStreamedAPIError(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"⚠ NOT_FOUND (code 404): Requested entity was not found.", true},
+		{"\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n", true},
+		{"⚠ RESOURCE_EXHAUSTED (code 429): Slow down.", true},
+		{"⚠ UNAVAILABLE (code 503): overloaded", true},
+		{"The last run said: ⚠ NOT_FOUND (code 404): Requested entity was not found.", false},
+		{"⚠ Careful: this deletes files.", false},
+		{"⚠ failed (code 400): x", false},
+		{"⚠ _BAD (code 400): x", false},
+		{"⚠ NOT_FOUND (code 4044): x", false},
+		{"⚠ NOT_FOUND (code 40): x", false},
+		{"NOT_FOUND (code 404): Requested entity was not found.", false},
+	} {
+		if got := CutOff(tc.text); got != tc.want {
+			t.Errorf("CutOff(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
