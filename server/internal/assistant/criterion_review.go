@@ -42,6 +42,8 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 	}
 	for i := range artifacts {
 		a := &artifacts[i]
+		// Expiry requires a pinned revision and provider evidence, never an old claim flag.
+		a.Stale = false
 
 		for _, observation := range t.criterionObservations {
 			if observation.Kind != a.Kind || triageNormalizePRURL(observation.URL) != triageNormalizePRURL(a.URL) || a.Kind == assistantwire.CriterionArtifactKindDeploy && observation.HeadOid != a.HeadOid {
@@ -54,11 +56,11 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			}
 			a.CurrentHeadOid, a.CurrentBuild, a.ObservedAt, a.ObservedState, a.VersionChangedAt = observation.CurrentHeadOid, observation.CurrentBuild, observation.ObservedAt, observation.ObservedState, observation.VersionChangedAt
 			changedAt, _ := time.Parse(time.RFC3339Nano, observation.VersionChangedAt)
-			a.Stale = (a.HeadOid != "" && a.CurrentHeadOid != "" && a.HeadOid != a.CurrentHeadOid || a.Build != "" && a.CurrentBuild != "" && a.Build != a.CurrentBuild) || proofAt != nil && changedAt.After(*proofAt)
+			a.Stale = a.Kind == assistantwire.CriterionArtifactKindPr && a.HeadOid != "" && (a.CurrentHeadOid != "" && a.HeadOid != a.CurrentHeadOid || proofAt != nil && changedAt.After(*proofAt))
 		}
 		if a.Kind == assistantwire.CriterionArtifactKindDeploy {
 			// A build identity is not proof that a checked change was removed.
-			a.Stale = a.ObservedState == "not_in"
+			a.Stale = a.HeadOid != "" && a.ObservedState == "not_in"
 		}
 		if a.Kind != assistantwire.CriterionArtifactKindPr {
 			continue
