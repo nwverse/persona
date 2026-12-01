@@ -41,15 +41,22 @@ func TestZeroCriteriaGoalProductObservationsSurviveRestart(t *testing.T) {
 				s.observeCriterionBuild(t.Context(), "build-2", time.Now().UTC())
 			}
 			before := s.withBrief(todoNow(s, task.ID))
-			if before.GoalReview == nil || len(before.GoalReview.Artifacts) != 1 || !before.GoalReview.Artifacts[0].Stale {
+			if before.GoalReview == nil || len(before.GoalReview.Artifacts) != 1 || before.GoalReview.Artifacts[0].Stale {
 				t.Fatalf("goal-only %s observation missing before restart: %+v", kind, before.GoalReview)
+			}
+			wantState := "unknown"
+			if kind == "pr" {
+				wantState = "merged"
+			}
+			if before.GoalReview.Artifacts[0].ObservedState != wantState {
+				t.Fatalf("unexpected proof state: %+v", before.GoalReview)
 			}
 			restarted := newServiceOn(t, f, database)
 			if err := restarted.ensureTodosLoaded(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			after := restarted.withBrief(todoNow(restarted, task.ID))
-			if after.GoalReview == nil || len(after.GoalReview.Artifacts) != 1 || !after.GoalReview.Artifacts[0].Stale || after.GoalReview.Artifacts[0].CurrentBuild != before.GoalReview.Artifacts[0].CurrentBuild || after.GoalReview.Artifacts[0].CurrentHeadOid != before.GoalReview.Artifacts[0].CurrentHeadOid {
+			if after.GoalReview == nil || len(after.GoalReview.Artifacts) != 1 || after.GoalReview.Artifacts[0].Stale || after.GoalReview.Artifacts[0].ObservedState != wantState || after.GoalReview.Artifacts[0].CurrentBuild != before.GoalReview.Artifacts[0].CurrentBuild || after.GoalReview.Artifacts[0].CurrentHeadOid != before.GoalReview.Artifacts[0].CurrentHeadOid {
 				t.Fatalf("goal-only %s facts lost after restart: %+v", kind, after.GoalReview)
 			}
 			if len(after.Supervision.DoneWhen) != 0 || len(after.Brief.Criteria) != 0 {
