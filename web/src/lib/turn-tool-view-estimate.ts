@@ -1,3 +1,4 @@
+import { notifyUserCard } from "./notify-user";
 import type { Step } from "./turns";
 
 export const MAX_TURN_TOOL_VIEWS = 8;
@@ -7,7 +8,10 @@ export function estimateTurnToolViews(steps: readonly Step[]): number {
   let count = 0;
   for (const step of steps) {
     if (step.kind === "fold") count += step.item.fold?.tool_views?.length ?? 0;
-    if (step.kind === "tool") count += step.result?.tool_views?.length ?? 0;
+    if (step.kind === "tool") {
+      if (notifyUserCard(step)) count++;
+      count += step.result?.tool_views?.length ?? 0;
+    }
     if (count >= MAX_TURN_TOOL_VIEWS) return MAX_TURN_TOOL_VIEWS;
   }
   return count;

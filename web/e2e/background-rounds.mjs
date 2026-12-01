@@ -36,7 +36,7 @@ const items = [
   item(7, "user", "text", { text: prompt, injected: { kind: "followup", state: "daily", title: "Morning brief", line: "Scheduled task “Morning brief” started", detail: prompt }, source: { kind: "patrol", title: "Morning brief" } }),
   item(8, "assistant", "text", { text: "Checking the example inboxes.", narration: true }),
   item(9, "user", "text", { text: prompt, injected: { kind: "followup", state: "daily", title: "Evening brief", line: "Scheduled task “Evening brief” started", detail: prompt }, source: { kind: "patrol", title: "Evening brief" } }),
-  item(10, "assistant", "tool_use", { tool_name: "mcp__persona__notify_user", tool_use_id: "demo-notify", tool_input: { text: "Two example invoices are due tomorrow." } }),
+  item(10, "assistant", "tool_use", { tool_name: "mcp__persona__notify_user", tool_use_id: "demo-notify", tool_input: { title: "Example billing reminder", text: "Two example invoices are due tomorrow.\n**No action is needed today.**" } }),
   item(11, "user", "tool_result", { tool_use_id: "demo-notify", text: "sent" }),
   item(12, "assistant", "text", { text: "I told you about the two example invoices due tomorrow." }),
   item(13, "user", "text", { text: "Thanks, what is left for the launch?", client_msg_id: "demo-13" }),
@@ -105,6 +105,15 @@ async function run(browser, size, theme) {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false, "no sideways page overflow");
     await page.screenshot({ path: join(shots, `${tag}-${name}.png`) });
   };
+  if (expect === "after") {
+    const cards = chat.locator("[data-notify-user]");
+    await cards.waitFor();
+    assert.equal(await cards.count(), 1, "only the successful notification becomes a visible card");
+    const card = cards.first();
+    assert((await card.textContent()).includes("Example billing reminder"), "the notification title is visible");
+    assert.equal(await card.locator("strong").textContent(), "No action is needed today.", "notification Markdown is rendered");
+    assert(!(await card.textContent()).includes("The export button is listed."), "a failed notification is not promoted");
+  }
   await shot("chat");
   if (expect === "after") {
     const rounds = chat.locator("[data-background-round]");
