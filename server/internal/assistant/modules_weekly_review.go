@@ -103,6 +103,9 @@ func (p weeklyReviewPort) Todos(ctx context.Context) ([]modapi.WeeklyReviewTodo,
 			ID: wireids.TodoID(t.ID), Title: t.Title, Project: t.Project, State: modapi.WeeklyReviewTodoOpen,
 			Created: t.CreatedAt, Updated: t.UpdatedAt,
 		}
+		if t.DueAt != nil {
+			row.Due = *t.DueAt
+		}
 		if t.DoneAt != nil {
 			row.Closed = *t.DoneAt
 			row.State = modapi.WeeklyReviewTodoDone
