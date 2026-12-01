@@ -25,6 +25,7 @@ import { LanguageRow } from "./settings/LanguageRow";
 import { AccountLanguageRow } from "./settings/AccountLanguageRow";
 import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
+import { showTurnedOnPage } from "../lib/sidebar-pages";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motion";
@@ -1037,7 +1038,7 @@ function General({ onModel }: { onModel: () => void }) {
           </Row>
           <RecentChatsRow />
           <Row label={t("settings.starred_messages")} hint={t("settings.starred_messages_hint")} wrapHint anchor="starred-messages">
-            <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
+            <Switch on={starred} onChange={(on) => { setStarredEnabled(on); if (on) showTurnedOnPage("starred"); }} label={t("settings.starred_messages")} />
           </Row>
           <SidebarUsageRow />
           <UsageSettingsRow />
