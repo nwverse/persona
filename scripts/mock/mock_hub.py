@@ -3322,6 +3322,27 @@ if os.environ.get("MOCK_TODO_BADGE") == "1":
         _badge_todo("tb_errand", "给家里的 NAS 换硬盘", 90),
     ]
 
+# MOCK_TODO_FOLLOW=1 (Overview's To follow up, 2026-12-01 feedback): the default to-dos plus open ones overdue for weeks
+# (counted apart, not listed), this week's overdue ones (at most three listed, the latest first), two of one title in
+# different projects (the owner's own data: both listed, told apart by their project) and one due in two days.
+if os.environ.get("MOCK_TODO_FOLLOW") == "1":
+    def _follow_todo(tid, title, due_in, made_days, **kw):
+        t = {"id": tid, "title": title, "notes": "", "done_at": None, "created_at": ago(days=made_days), "updated_at": ago(days=made_days),
+             "origin": "", "spaces": [], "agents": [], "priority": "", "due_date": (NOW + timedelta(days=due_in)).date().isoformat()}
+        t.update(kw)
+        return t
+
+    TODOS_INIT.extend([  # i18n-ignore: mock data
+        _follow_todo("tf_old1", "交上个月的报销单", -16, 30),
+        _follow_todo("tf_old2", "回复审稿意见", -14, 25),
+        _follow_todo("tf_old3", "续费域名", -10, 20),
+        _follow_todo("tf_mail1", "Outlook 邮件", -1, 3, project="thesis"),
+        _follow_todo("tf_mail2", "Outlook 邮件", -2, 4, project="lab-admin"),
+        _follow_todo("tf_week", "整理组会纪要", -5, 8),
+        _follow_todo("tf_week2", "交实验记录", -6, 9),
+        _follow_todo("tf_soon", "准备周四的分享", 2, 2),
+    ])
+
 # MOCK_TODO_STEPS=1 (#11858, docs/web/web.md "A to-do's steps"): only these to-dos, each with the `view` a hub with the
 # To-dos view sends, as far as the row's steps go (`view.steps`). A goal whose three steps are all closed with nothing
 # arranged next, a goal with one of its three steps closed, one being done and one not started, and an errand with

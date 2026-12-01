@@ -51,8 +51,10 @@ function DueWord({ row }: { row: FollowRow }) {
   return <span className={cx("shrink-0 text-label font-semibold whitespace-nowrap", row.due === "overdue" ? "text-red" : row.due === "today" ? "text-attention" : "text-ink-2")}>{word}</span>;
 }
 
-/** What to follow up: the to-do, where it stands (the To-dos page's words), and when it is due. */
-export function FollowUps({ rows }: { rows: FollowRow[] }) {
+/** What to follow up: the to-do, where it stands (the To-dos page's words; with what tells it from another of the same
+ *  title), and when it is due. To-dos overdue for more than a week take no place: one line says how many and opens them
+ *  on the To-dos page, to be done, moved or deleted together. */
+export function FollowUps({ rows, stale = 0 }: { rows: FollowRow[]; stale?: number }) {
   return (
     <section>
       <Rule title={t("overview-morning.follow")} count={rows.length || undefined} tone="text-attention" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
@@ -63,12 +65,21 @@ export function FollowUps({ rows }: { rows: FollowRow[] }) {
             <span aria-hidden className={cx("w-0.5 self-stretch rounded-full", pressing ? "bg-attention" : "bg-transparent")} />
             <div className="min-w-0 flex-1">
               <Line to={{ name: "todos", id: r.todo.id }} className="block truncate text-card-title font-medium text-ink">{r.todo.title}</Line>
-              <p className="truncate text-tree-row text-ink-3">{todoLook(r.todo, r.status, r.wait, r.status).label}</p>
+              <p className="truncate text-tree-row text-ink-3">
+                {todoLook(r.todo, r.status, r.wait, r.status).label}
+                {(r.hint || r.madeOn) && ` · ${r.hint ?? t("overview-morning.made_on", { date: formatDate(r.madeOn!, { month: "short", day: "numeric" }) })}`}
+              </p>
             </div>
             <DueWord row={r} />
           </div>
         );
       })}
+      {stale > 0 && (
+        <Line to={{ name: "todos" }} className="flex items-center gap-1 border-t border-line py-2.5 text-tree-row text-ink-2 hover:text-ink">
+          {t("overview-morning.stale_overdue", { count: stale })}
+          <Icon name="chevronRight" size={11} className="text-ink-3" />
+        </Line>
+      )}
     </section>
   );
 }

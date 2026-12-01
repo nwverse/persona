@@ -86,7 +86,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const done = recap.filter((r) => r.ok).length;
   const failed = recap.length - done;
   const meetings = agenda.filter((r) => r.kind === "meeting").length;
-  const pressing = failed > 0 || follow.some((r) => r.due === "today" || r.due === "overdue");
+  const pressing = failed > 0 || follow.rows.some((r) => r.due === "today" || r.due === "overdue");
   // the page's light takes the colour of what matters most this morning: something to see to, else all calm
   const glow = pressing ? "var(--attention)" : "var(--green)";
 
@@ -106,11 +106,11 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       </header>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-6xl flex-col px-5 pt-2 pb-16 sm:px-10">
-          <Headline greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.length} failed={failed} needs={needs} />
+          <Headline greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} needs={needs} />
           <div className="grid gap-x-10 gap-y-10 lg:grid-cols-5">
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               <Yesterday rows={recap} fromBrief={Boolean(brief)} />
-              <FollowUps rows={follow} />
+              <FollowUps rows={follow.rows} stale={follow.stale.length} />
               <Today rows={agenda} now={now} />
             </div>
             <div className="@container flex min-w-0 flex-col gap-10 lg:col-span-2 lg:border-l lg:border-line lg:pl-10">

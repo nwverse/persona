@@ -54,26 +54,59 @@ export function dueOf(todo: Pick<Todo, "due_at" | "due_date">, now: Date): { day
   return { day: at, due: days < 0 ? "overdue" : days === 0 ? "today" : days <= 3 ? "soon" : "later" };
 }
 
-export type FollowRow = { todo: Todo; status: TodoStatus; wait?: WaitReason; due?: Due; dueDay?: Date };
+/** `hint` / `madeOn`: what tells it from another row of the same title (its direction or project, else the day it was
+ *  made); the rows are the owner's own to-dos, so two of one name are both shown, never merged. */
+export type FollowRow = { todo: Todo; status: TodoStatus; wait?: WaitReason; due?: Due; dueDay?: Date; hint?: string; madeOn?: Date };
+/** `stale`: open to-dos overdue for more than a week, which take no place in the list (one line says how many). */
+export type FollowList = { rows: FollowRow[]; stale: Todo[] };
 
-const DUE_ORDER: Record<Due, number> = { overdue: 0, today: 1, soon: 2, later: 3 };
-/** Statuses that are the owner's to follow up: the hub or an agent handed it back, it waits on someone, or it has not started. */
-const FOLLOW: readonly TodoStatus[] = ["follow_up", "waiting", "not_started"];
+/** Overdue longer than this is not something to follow up this morning but a backlog to clear (2026-12-01 feedback). */
+export const STALE_AFTER_DAYS = 7;
+/** Of the list's places, at most this many go to overdue to-dos; the rest to what is due today or soon and what waits. */
+export const MAX_OVERDUE = 3;
+/** Without a due day only these are the owner's to follow up: handed back to them, or waiting on someone. */
+const FOLLOW: readonly TodoStatus[] = ["follow_up", "waiting"];
 
-/** What to follow up, the most pressing first: open to-dos the owner follows up (or not started) with a due day in the next
- *  three days or past, then those without one. Needs you is the main chat's, and To-dos lists the rest. */
-export function followRows(tasks: readonly { todo: Todo; status: TodoStatus; wait?: WaitReason }[], now: Date, max = 6): FollowRow[] {
-  const rows: FollowRow[] = [];
+const daysLate = (day: Date, now: Date) => Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime()) / DAY_MS);
+
+/** What to follow up this morning, the most pressing first: overdue to-dos of the last week (the latest first, at most
+ *  MAX_OVERDUE), then those due today and in the next three days, then those handed back or waiting on someone. A to-do
+ *  overdue for longer is counted in `stale` instead; one not started without a due day is not a follow-up at all. Needs
+ *  you is the main chat's, and To-dos lists the rest. */
+export function followRows(tasks: readonly { todo: Todo; status: TodoStatus; wait?: WaitReason }[], now: Date, max = 6): FollowList {
+  const overdue: FollowRow[] = [];
+  const rest: FollowRow[] = [];
+  const stale: Todo[] = [];
   for (const { todo, status, wait } of tasks) {
     if (todo.done_at) continue;
     const due = dueOf(todo, now);
-    const soon = due && due.due !== "later";
-    if (!FOLLOW.includes(status) && !soon) continue;
-    if (status === "not_started" && !soon) continue;
-    rows.push({ todo, status, wait, due: due?.due, dueDay: due?.day });
+    const row: FollowRow = { todo, status, wait, due: due?.due, dueDay: due?.day };
+    if (due?.due === "overdue") {
+      if (daysLate(due.day, now) > STALE_AFTER_DAYS) stale.push(todo);
+      else overdue.push(row);
+    } else if (due && due.due !== "later") rest.push(row);
+    else if (FOLLOW.includes(status)) rest.push(row);
   }
-  const rank = (r: FollowRow) => (r.due ? DUE_ORDER[r.due] : 4);
-  return rows.sort((a, b) => rank(a) - rank(b) || (a.dueDay?.getTime() ?? 0) - (b.dueDay?.getTime() ?? 0)).slice(0, max);
+  // overdue: the one due last first (yesterday's before last week's); the rest by how soon, then by due day
+  overdue.sort((a, b) => (b.dueDay?.getTime() ?? 0) - (a.dueDay?.getTime() ?? 0));
+  const rank = (r: FollowRow) => (r.due === "today" ? 0 : r.due === "soon" ? 1 : r.due === "later" ? 2 : 3);
+  rest.sort((a, b) => rank(a) - rank(b) || (a.dueDay?.getTime() ?? 0) - (b.dueDay?.getTime() ?? 0));
+  const rows = [...overdue.slice(0, MAX_OVERDUE), ...rest].slice(0, max);
+  return { rows: withHints(rows), stale };
+}
+
+/** Rows whose title another shown row shares get what tells them apart: the direction's name, else the project, else the
+ *  day it was made. */
+function withHints(rows: FollowRow[]): FollowRow[] {
+  const titles = new Map<string, number>();
+  for (const r of rows) titles.set(r.todo.title, (titles.get(r.todo.title) ?? 0) + 1);
+  return rows.map((r) => {
+    if ((titles.get(r.todo.title) ?? 0) < 2) return r;
+    const hint = r.todo.effective_direction_name?.trim() || r.todo.project?.trim();
+    if (hint) return { ...r, hint };
+    const made = new Date(r.todo.created_at);
+    return Number.isNaN(made.getTime()) ? r : { ...r, madeOn: made };
+  });
 }
 
 export type AgendaRow = {

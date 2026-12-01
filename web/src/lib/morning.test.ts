@@ -61,10 +61,12 @@ describe("dueOf", () => {
   });
 });
 
-describe("followRows", () => {
+describe("followRows (2026-12-01 feedback: what to follow up this morning, not a backlog)", () => {
   const row = (id: string, status: TodoStatus, over: Partial<Todo> = {}) => ({ todo: todo({ id, title: id, ...over }), status });
+  const ids = (r: { rows: { todo: Todo }[] }) => r.rows.map((x) => x.todo.id);
+
   it("keeps what the owner follows up and what is due soon, the most pressing first", () => {
-    const rows = followRows([
+    const got = followRows([
       row("follow-no-due", "follow_up"),
       row("working-due-today", "working", { due_date: "2026-12-01" }),
       row("waiting-overdue", "waiting", { due_date: "2026-11-28" }),
@@ -72,7 +74,54 @@ describe("followRows", () => {
       row("not-started-later", "not_started", { due_date: "2026-12-20" }),
       row("done", "follow_up", { done_at: iso(30, 10), due_date: "2026-12-01" }),
     ], now);
-    expect(rows.map((r) => r.todo.id)).toEqual(["waiting-overdue", "working-due-today", "follow-no-due"]);
+    expect(ids(got)).toEqual(["waiting-overdue", "working-due-today", "follow-no-due"]);
+  });
+
+  it("counts a to-do overdue for more than a week apart, taking no place, and puts the latest overdue first", () => {
+    const got = followRows([
+      row("nov-15", "not_started", { due_date: "2026-11-15" }), // 16 days late
+      row("nov-17", "not_started", { due_at: new Date(2026, 10, 17, 12).toISOString() }), // 14 days late
+      row("nov-24", "not_started", { due_date: "2026-11-24" }), // 7 days late: still this week's
+      row("nov-29", "not_started", { due_date: "2026-11-29" }),
+      row("nov-30", "not_started", { due_at: iso(30, 18) }),
+    ], now);
+    expect(ids(got)).toEqual(["nov-30", "nov-29", "nov-24"]);
+    expect(got.stale.map((x) => x.id)).toEqual(["nov-15", "nov-17"]);
+  });
+
+  it("gives overdue to-dos at most three of the six places, the rest to today, the next days and what waits", () => {
+    const got = followRows([
+      ...["11-26", "11-27", "11-28", "11-29", "11-30"].map((d) => row(`late-${d}`, "not_started", { due_date: `2026-${d}` })),
+      row("today", "not_started", { due_date: "2026-12-01" }),
+      row("in-two-days", "working", { due_date: "2026-12-03" }),
+      row("waiting", "waiting"),
+      row("handed-back", "follow_up"),
+    ], now);
+    expect(ids(got)).toEqual(["late-11-30", "late-11-29", "late-11-28", "today", "in-two-days", "waiting"]);
+    expect(got.rows.filter((r) => r.due === "overdue")).toHaveLength(3);
+  });
+
+  it("leaves out a to-do not started without a due day: only one handed back or waiting is followed up without one", () => {
+    const got = followRows([row("idea", "not_started"), row("working", "working"), row("waiting", "waiting"), row("handed-back", "follow_up")], now);
+    expect(ids(got)).toEqual(["waiting", "handed-back"]);
+  });
+
+  it("shows two to-dos of one title both, told apart by their direction or project, else the day they were made", () => {
+    const got = followRows([
+      row("mail-a", "not_started", { title: "Outlook mail", due_date: "2026-11-30", created_at: iso(28, 9) }),
+      row("mail-b", "not_started", { title: "Outlook mail", due_date: "2026-11-29", created_at: iso(27, 9) }),
+      row("report-a", "waiting", { title: "Report", effective_direction_name: "Thesis" }),
+      row("report-b", "waiting", { title: "Report", project: "lab-notes" }),
+      row("alone", "waiting", { title: "Alone", project: "lab-notes" }),
+    ], now);
+    const by = Object.fromEntries(got.rows.map((r) => [r.todo.id, r]));
+    expect(got.rows).toHaveLength(5);
+    expect(by["mail-a"].madeOn?.getDate()).toBe(28);
+    expect(by["mail-b"].madeOn?.getDate()).toBe(27);
+    expect(by["report-a"].hint).toBe("Thesis");
+    expect(by["report-b"].hint).toBe("lab-notes");
+    expect(by.alone.hint).toBeUndefined();
+    expect(by.alone.madeOn).toBeUndefined();
   });
 });
 
