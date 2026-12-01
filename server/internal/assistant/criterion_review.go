@@ -56,7 +56,7 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			}
 			a.CurrentHeadOid, a.CurrentBuild, a.ObservedAt, a.ObservedState, a.VersionChangedAt = observation.CurrentHeadOid, observation.CurrentBuild, observation.ObservedAt, observation.ObservedState, observation.VersionChangedAt
 			changedAt, _ := time.Parse(time.RFC3339Nano, observation.VersionChangedAt)
-			a.Stale = a.Kind == assistantwire.CriterionArtifactKindPr && a.HeadOid != "" && (a.CurrentHeadOid != "" && a.HeadOid != a.CurrentHeadOid || proofAt != nil && changedAt.After(*proofAt))
+			a.Stale = a.Kind == assistantwire.CriterionArtifactKindPr && a.ObservedState != "merged" && a.HeadOid != "" && (a.CurrentHeadOid != "" && a.HeadOid != a.CurrentHeadOid || proofAt != nil && changedAt.After(*proofAt))
 		}
 		if a.Kind == assistantwire.CriterionArtifactKindDeploy {
 			// A build identity is not proof that a checked change was removed.
@@ -83,7 +83,7 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			} else if f.Conflicts {
 				a.ObservedState = "conflicts"
 			}
-			if a.HeadOid != "" && f.HeadOID != "" && a.HeadOid != f.HeadOID {
+			if f.State != "merged" && a.HeadOid != "" && f.HeadOID != "" && a.HeadOid != f.HeadOID {
 				a.Stale = true
 			}
 		}

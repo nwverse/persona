@@ -80,7 +80,7 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 			return nil
 		}
 		observation.VersionChangedAt = old.VersionChangedAt
-		if old.Kind == assistantwire.CriterionArtifactKindPr && old.CurrentHeadOid != "" && observation.CurrentHeadOid != "" && old.CurrentHeadOid != observation.CurrentHeadOid {
+		if old.Kind == assistantwire.CriterionArtifactKindPr && old.ObservedState != "merged" && observation.ObservedState != "merged" && old.CurrentHeadOid != "" && observation.CurrentHeadOid != "" && old.CurrentHeadOid != observation.CurrentHeadOid {
 			observation.VersionChangedAt = observation.ObservedAt
 		}
 		if old == observation {
