@@ -91,6 +91,9 @@ var (
 
 const defaultHealthInterval = 30 * time.Minute
 
+// Known subscription failures must recover even while general scans and repair are off.
+const healthQuotaRecheck = 5 * time.Minute
+
 // defaultRepairPermission: the repair agent runs ssh and edits CLI settings; under the default mode it would stop on
 // an approval card for each step (2026-11-05 user decision).
 const defaultRepairPermission = "bypassPermissions"

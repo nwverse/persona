@@ -84,6 +84,19 @@ func (s *Service) healthLaunchersOf(ctx context.Context, machine string, list []
 			whileFailing[name] = true
 		}
 	}
+	// A quota failure must recover even when this runtime is not the current default.
+	for _, name := range runtimes {
+		if slices.Contains(names, name) {
+			continue
+		}
+		if r, ok := s.launcherHealth(ctx, machine, name); ok && r.Kind == errKindUsageLimit && r.State != healthOK {
+			names = append(names, name)
+			if whileFailing == nil {
+				whileFailing = map[string]bool{}
+			}
+			whileFailing[name] = true
+		}
+	}
 	return names, whileFailing, runtimes
 }
 
@@ -127,11 +140,18 @@ func (s *Service) healthRound(ctx context.Context, wait bool) {
 		cameOnline := d.Reachable && !b.online[d.ID]
 		b.online[d.ID] = d.Reachable
 		busy := b.checking[d.ID]
-		if d.Reachable && cfg.on && !busy {
+		recoverQuota := false
+		for _, r := range b.recs {
+			if r.Machine == d.ID && r.Kind == errKindUsageLimit && r.State != healthOK {
+				recoverQuota = true
+				break
+			}
+		}
+		if d.Reachable && (cfg.on || recoverQuota) && !busy {
 			b.checking[d.ID] = true
 		}
 		b.mu.Unlock()
-		if !d.Reachable || !cfg.on || busy {
+		if !d.Reachable || (!cfg.on && !recoverQuota) || busy {
 			continue
 		}
 		wg.Add(1)
@@ -152,7 +172,9 @@ func (s *Service) healthRound(ctx context.Context, wait bool) {
 				}
 			}
 			_, eligible := s.checkMachine(ctx, d, cfg, cameOnline, "")
-			s.repairMachine(ctx, d, cfg, eligible)
+			if cfg.on {
+				s.repairMachine(ctx, d, cfg, eligible)
+			}
 		}()
 	}
 	if wait {
@@ -206,19 +228,27 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 			continue
 		}
 		r, ok := s.launcherHealth(ctx, d.ID, name)
-		if whileFailing[name] && !(ok && r.unusable()) && !(asked && name == only) {
+		recoverQuota := ok && r.Kind == errKindUsageLimit && r.State != healthOK
+		if !cfg.on && cfg.interval > 0 && !recoverQuota {
+			continue // Off still means no general scans; only existing subscription failures are recovered.
+		}
+		if whileFailing[name] && !(ok && r.unusable()) && !recoverQuota && !(asked && name == only) {
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
 		if only == "" {
 			since := time.Since(r.CheckedAt)
+			interval := cfg.interval
+			if recoverQuota && interval > healthQuotaRecheck {
+				interval = healthQuotaRecheck
+			}
+			resetDue := false
 			if reset, limited := r.limitReset(); limited {
-				// A check before the reset is refused too, and spends a request for it; the first round after it
-				// checks, whatever the interval. From a minute after, as the manager continues a turn its limit
-				// stopped (limitContinueAfter): one right at the reset may still be refused.
-				if time.Now().Before(reset.Add(limitContinueAfter)) {
-					continue
-				}
-			} else if ok && since < cfg.interval && !(cameOnline && since >= healthOnlineRecheck) {
+				due := reset.Add(limitContinueAfter)
+				resetDue = !time.Now().Before(due) && r.CheckedAt.Before(due)
+			}
+			// A reset is an estimate, not proof that the account is still exhausted. Recheck known
+			// failures periodically before it; the first round after it is due regardless of interval.
+			if ok && since < interval && !resetDue && !(cameOnline && since >= healthOnlineRecheck) {
 				continue
 			}
 			if ok && r.Kind == errKindNotInTerminal && r.unusable() {
