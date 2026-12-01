@@ -475,11 +475,14 @@
     <string name="settings_src_model_follow_default_value">デフォルトに従う（%1$s）</string>
     <string name="settings_src_model_overview_title">現在の適用状況</string>
     <string name="settings_src_model_overview_main_chat">メインチャット</string>
-    <string name="settings_src_model_overview_scheduled">定期タスク</string>
-    <string name="settings_src_model_overview_new_agent">新規 Agent</string>
+    <string name="settings_src_model_overview_scheduled">新規 Persona チャット・定期タスク</string>
+    <string name="settings_src_model_overview_assistant_default">新規 Persona チャット</string>
+    <string name="settings_src_model_overview_new_agent">コーディング・依頼先 Agent</string>
     <string name="settings_src_model_overview_background">バックグラウンド</string>
     <string name="settings_src_model_overview_presets">Agent プリセット</string>
     <string name="settings_src_model_follow_scheme">スキームに従う</string>
+    <string name="settings_src_model_follow_target">「%1$s」に従う</string>
+    <string name="settings_src_model_follow_target_scheme">「%1$s」に従う（%2$s）</string>
     <string name="settings_src_model_pinned_badge">個別固定</string>
     <string name="settings_src_model_pinned_reset_done">「%1$s」を既定追従に戻しました</string>
     <string name="settings_src_orch_planner">プランナーモデル</string>
