@@ -71,6 +71,21 @@ describe("comment jumps through transcript history", () => {
     expect(mocks.toast).not.toHaveBeenCalled();
   });
 
+  it("waits for the first transcript page when a restored draft is clicked immediately", async () => {
+    const h = harness([]);
+    h.transcript.loading = true;
+    const jump = landComment(h.options, undefined, anchor.exact, h.land, h.light, h.flash);
+    await Promise.resolve();
+    expect(mocks.toast).not.toHaveBeenCalled();
+    h.transcript.items = [old];
+    h.transcript.loading = false;
+    h.row.textContent = "旧回复里另有一些文字。";
+    h.scroller.append(h.row);
+    await jump;
+    await vi.waitFor(() => expect(h.light).toHaveBeenCalledWith(h.row));
+    expect(mocks.toast).not.toHaveBeenCalled();
+  });
+
   it("does not jump to the wrong reply when the old quote matches multiple messages", async () => {
     const h = harness([old, reply("different#0", 50, old.text!)]);
     await landComment(h.options, undefined, anchor.exact, h.land, h.light, h.flash);

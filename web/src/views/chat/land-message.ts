@@ -158,6 +158,11 @@ async function findCommentReply(options: Landing, quote: string) {
 
 export async function landComment(options: Landing, anchor: TextAnchor | undefined, quote: string,
   land: (row: HTMLElement | Range, offset: number) => void, light: (message: HTMLElement) => void, flash: (range?: Range) => void) {
+  // The composer restores drafts before the transcript has read its first page. A click during that interval must
+  // wait for the real history rather than treating the empty initial state as the start of the conversation.
+  const until = performance.now() + LANDING_WAIT_MS;
+  while (options.current() && options.view.transcript().loading && performance.now() < until) await nextFrame();
+  if (!options.current()) return;
   const resolved = anchor ? undefined : await findCommentReply(options, quote).catch(() => undefined);
   if (!options.current()) return;
   const target = anchor ?? (resolved ? { item: resolved.id, start: 0, end: 0, exact: quote } : undefined);
