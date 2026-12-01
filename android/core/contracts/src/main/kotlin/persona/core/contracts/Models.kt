@@ -487,6 +487,8 @@ data class WorkState(
     val artifacts: List<WorkArtifact>? = null,
     /** What the agent said of its own work as the turn ended (#3612); null without one and from an older hub. */
     val closeout: Closeout? = null,
+    /** The owner put off the work-card decision. */
+    val deferred: Boolean = false,
 )
 
 /** One thing a turn produced: [kind] pr, commit, branch, doc, build or url (kept as sent), [ref] its link or name. */
@@ -937,7 +939,8 @@ data class Session(
         else -> agentState
     }
     /** Stopped on a model API error ([turnError]): cut off, not finished (#1516). */
-    val interrupted: Boolean get() = !turnError.isNullOrBlank() && (agentState == AgentState.Unread || agentState == AgentState.Idle)
+    val interrupted: Boolean get() = work?.deferred != true && !turnError.isNullOrBlank() &&
+        (agentState == AgentState.Unread || agentState == AgentState.Idle)
 
     /**
      * Stopped on a subscription usage limit whose reset is still ahead, or not known (#8237). A known reset more than

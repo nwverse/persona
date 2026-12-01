@@ -229,6 +229,8 @@ export interface WorkState {
    *  (the closeout says merged and it is not) carries it with an empty `phase`. */
   closeout?: Closeout;
   interaction_id?: string;
+  /** The owner deferred the work-card decision (wire state in server/internal/hub/sessions_list.go). */
+  deferred?: boolean;
   /** The hub's triage found the turn done before anybody looked at it, less than three hours ago: listed as Just
    *  finished (lib/agent-groups.ts justFinished, docs/protocol/agent-states.md "Just finished", #9751). Older hubs
    *  never send it. */
@@ -987,8 +989,10 @@ export interface ItemsPage {
   history?: string;
   to_seq?: number;
   from_seq?: number;
-  /** Degraded durable-history fallback when the live source read failed or the machine is offline. */
+  /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh pages can be partial. */
   partial?: boolean;
+  /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
+  fallback?: boolean;
   /** Detached rewound branches at the tail when no replacement message has been sent yet (#18238). */
   tail_branches?: BranchSummary[];
 }

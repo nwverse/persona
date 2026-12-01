@@ -492,6 +492,7 @@ fun InboxScreen(repository: InboxRepository, navigator: Navigator, onOpenCard: (
         }
         BindListTapMotion(listTapMotion)
         JListPage(
+            modifier = Modifier.inboxToastDock(LocalToastDock.current, LocalInboxListVisible.current),
             title = if (selecting) androidx.compose.ui.res.pluralStringResource(R.plurals.inbox_selected_count, picked.size, picked.size)
                 else stringResource(R.string.inbox_title),
             // An offline assistant's nothing is not "all caught up": the empty state says it is offline instead.

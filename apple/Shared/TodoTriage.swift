@@ -140,10 +140,10 @@ nonisolated enum TodoTriageLogic {
             let s = lookup?(a.machineID, a.sessionID)
             let st = s?.state ?? .offline
             if st == .needsYou || s?.status == .blocked || (s?.pendingInteractions ?? 0) > 0 { return .needsYou }
-            let stopped = st == .unread || st == .idle
-            let error = !(s?.turnError ?? "").isEmpty
-            if error, s?.turnErrorKind == "usage_limit", stopped { limit = true }
-            else if error, stopped, (s?.turnErrorKind == "unrecoverable" || s?.turnErrorCode == "compaction_sealed" ||
+            let stoppedWithError = (st == .unread || st == .idle) && !(s?.turnError ?? "").isEmpty
+            let interruptingError = stoppedWithError && s?.work?.deferred != true
+            if stoppedWithError, s?.turnErrorKind == "usage_limit" { limit = true }
+            else if interruptingError, (s?.turnErrorKind == "unrecoverable" || s?.turnErrorCode == "compaction_sealed" ||
                 unrecoverableLegacy(s?.turnError)) {
                 interrupted = true
             }
@@ -152,7 +152,7 @@ nonisolated enum TodoTriageLogic {
             else if st != .needsYou, st != .unread, s?.work?.phase == "blocked", ["agent", "external", "transient"].contains(s?.work?.on ?? "") {
                 waiting = true
             }
-            else if error, stopped { interrupted = true }
+            else if interruptingError { interrupted = true }
             else if st == .unread { unread = true }
         }
         if interrupted, !working, !waiting, todo.supervision?.state != "parked" { return .interrupted }

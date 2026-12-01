@@ -752,6 +752,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		More           bool                  `json:"more,omitempty"` // a fold's lines go on after these
 		StrictRead     bool                  `json:"strict_read,omitempty"`
 		Partial        bool                  `json:"partial,omitempty"`
+		Fallback       bool                  `json:"fallback,omitempty"`
 		CommittedToSeq *int                  `json:"committed_to_seq,omitempty"`
 		itemSpan
 	}
@@ -2110,7 +2111,10 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		// terminal_subscribe, terminal_input: the grid the app drives the terminal at (docs/integrations/terminal.md)
 		Control  *termCtl `json:"control"`
 		Takeover bool     `json:"takeover"`
-		Text     string   `json:"text"`
+		// terminal_subscribe: the app can drive a terminal no host streams by reading its screen at its grid (feature
+		// terminal_fit): the node fits the terminal to it (docs/integrations/terminal.md "32. Orca terminals at the phone's size")
+		Fit  bool   `json:"fit"`
+		Text string `json:"text"`
 		// terminal_input: the wheel over a terminal the app drives, in lines (> 0 back in history, < 0 forward), over
 		// the cell of its screen where the finger went down ([column, row], 0-based)
 		Scroll int   `json:"scroll"`
@@ -2171,7 +2175,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			msg.Control, msg.Takeover = nil, false
 			c.sendTerm(termControlMessage(msg.MachineID, msg.SessionID, "unsupported", nil, i18n.T(c.lang(), "hub-http.watch_only")))
 		}
-		h.terminalSubscribe(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover)
+		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil)
 	case "terminal_input":
 		h.terminalInput(c, msg.MachineID, msg.SessionID, msg.Text, msg.Control, msg.Scroll, msg.At)
 		if len(msg.Click) == 2 {
@@ -2337,6 +2341,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			HasMore   bool         `json:"has_more"`
 			MoreAfter bool         `json:"more_after"`
 			Partial   bool         `json:"partial,omitempty"`
+			Fallback  bool         `json:"fallback,omitempty"`
 			itemSpan
 		}
 		if err := m.call(ctx, "session.items", params, &res); err != nil {
@@ -2358,6 +2363,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			span:      res.itemSpan,
 			backlog:   true,
 			partial:   res.Partial,
+			fallback:  res.Fallback,
 		}
 		if since == 0 {
 			// Only a page counted back from the end knows whether older items exist. A catch-up after since_seq does
