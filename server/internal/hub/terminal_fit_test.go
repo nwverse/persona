@@ -12,8 +12,8 @@ import (
 // A terminal no host streams (Orca's), fitted to the phone that drives it (#19324): the driver hears fitted, every other
 // app reads the screen, and the relay's release paths give the node's fit back as they give herdr's control back.
 
-// termMessage reads a message as "state WxH", "state: error", "plain" or "terminal: error"; "" for any other.
-func termMessage(b []byte) string {
+// fitWord reads a message as "state WxH", "state: error", "plain" or "terminal: error"; "" for any other.
+func fitWord(b []byte) string {
 	var m struct {
 		Type        string `json:"type"`
 		State       string `json:"state"`
@@ -52,7 +52,7 @@ func awaitMessages(t *testing.T, c *client, want ...string) {
 		}
 		select {
 		case b := <-c.out:
-			if m := termMessage(b); m != "" {
+			if m := fitWord(b); m != "" {
 				got = append(got, m)
 			}
 		case <-wait:
