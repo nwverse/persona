@@ -45,6 +45,12 @@ nonisolated enum WeeklyReviewText {
 
     static func hour(_ h: Int) -> String { String(format: "%02d:00", h) }
 
+    /// A meeting time (RFC 3339) as the owner reads it: weekday, date and time on the phone's clock.
+    static func meetingTime(_ at: String) -> String {
+        guard let d = parse(at) else { return at }
+        return d.formatted(Date.FormatStyle().weekday(.abbreviated).month(.abbreviated).day().hour().minute())
+    }
+
     /// A rhythm row for VoiceOver: the day and its busiest hour.
     static func rhythmLine(_ day: WeeklyReviewDay) -> String {
         let total = day.hours.reduce(0, +)

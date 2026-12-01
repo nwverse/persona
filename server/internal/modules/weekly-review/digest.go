@@ -126,7 +126,7 @@ func (s *service) digestFor(ctx context.Context, on contentOn, l i18n.Lang, loc 
 	if ev.any() {
 		user, _ := json.Marshal(ev) // strings and numbers only: never fails
 		cctx, cancel := context.WithTimeout(ctx, digestTimeout)
-		text, err := s.port.Summarize(cctx, prompts.RenderWeeklyReviewDigest(prompts.WeeklyReview{Language: languageName(l)}), string(user), digestTokens)
+		text, err := s.port.Summarize(cctx, prompts.RenderWeeklyReviewDigest(prompts.WeeklyReviewPrompt{Language: languageName(l)}), string(user), digestTokens)
 		cancel()
 		if err != nil {
 			return d, fmt.Errorf("%w: %v", errSummarize, err)

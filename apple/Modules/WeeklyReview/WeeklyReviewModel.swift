@@ -84,6 +84,9 @@ final class WeeklyReviewModel {
 final class WeeklyReviewViewer {
     private(set) var review: WeeklyReview?
     private(set) var error: String?
+    /// The meeting pick being sent (a time, "document" or "skip"), and why the last one failed.
+    private(set) var picking: String?
+    private(set) var pickError: String?
 
     static let pollEvery: Duration = .seconds(2)
 
@@ -112,6 +115,30 @@ final class WeeklyReviewViewer {
                 return
             }
             try? await Task.sleep(for: Self.pollEvery)
+        }
+    }
+
+    /// Sends the owner's meeting pick; the hub's answer replaces the review. A refused pick (a time taken meanwhile)
+    /// says why and reads the review again for the times free now.
+    func pick(_ pick: WeeklyReviewMeetingPick, key: String) async {
+        guard let id = review?.id, picking == nil else { return }
+        picking = key
+        pickError = nil
+        defer { picking = nil }
+        #if DEBUG
+        if WeeklyReviewSample.current != nil {
+            review = WeeklyReviewSample.picked(review, pick)
+            return
+        }
+        #endif
+        guard let api = api() else { return }
+        do {
+            review = try await api.pickWeeklyReviewMeeting(id, pick)
+        } catch is CancellationError {
+            return
+        } catch {
+            pickError = error.localizedDescription
+            if let r = try? await api.weeklyReview(id) { review = r }
         }
     }
 }

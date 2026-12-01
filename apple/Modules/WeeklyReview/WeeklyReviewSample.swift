@@ -90,10 +90,32 @@ nonisolated enum WeeklyReviewSample {
                           .init(text: w("Chats and mail", "聊天和邮件"), detail: w("12 chats, counted per day", "12 个聊天（按天计）")), // i18n-ignore: sample hub data
                           .init(text: w("Projects and meetings", "项目和会议"), detail: w("Project updates: 9 · Meetings: 2", "项目动态 9 条 · 会议 2 场"))]), // i18n-ignore: sample hub data
         ]
-        let review = WeeklyReview(id: id, state: .ready, from: from, to: to, version: 1, title: title, updatedAt: to, pages: pages)
+        // `-weeklyReviewMeeting booked`: the meeting as booked; offered otherwise.
+        let slots = ["2026-12-05T10:00:00+08:00", "2026-12-06T10:00:00+08:00", "2026-12-07T14:00:00+08:00"]
+        let meeting = UserDefaults.standard.string(forKey: "weeklyReviewMeeting") == "booked"
+            ? WeeklyReviewMeeting(state: .booked, slots: [slots[0], slots[2]], at: slots[1], todoId: TodoID("todo_sample"), minutes: 30)
+            : WeeklyReviewMeeting(state: .offered, slots: slots, minutes: 30)
+        var review = WeeklyReview(id: id, state: .ready, from: from, to: to, version: 1, title: title, updatedAt: to, pages: pages)
+        review.meeting = meeting
         let summary = WeeklyReviewSummary(id: id, state: .ready, from: from, to: to, version: 1, title: title, updatedAt: to)
         return Sample(settings: .init(enabled: true, weekday: 5, time: "17:00", sources: .init(todos: true, assistant: true, conversations: true, agents: true, chats: true, knowledge: true)),
                       list: [summary], review: review)
+    }
+
+    /// The sample's answer to a meeting pick, as the hub would give it.
+    static func picked(_ review: WeeklyReview?, _ pick: WeeklyReviewMeetingPick) -> WeeklyReview? {
+        guard var review, var m = review.meeting else { return review }
+        let all = (m.slots ?? []) + [m.at].compactMap { $0 }
+        switch pick.choice {
+        case .slot:
+            (m.state, m.at, m.todoId) = (.booked, pick.at, TodoID("todo_sample"))
+            m.slots = all.filter { $0 != pick.at }.sorted()
+        case .document: (m.state, m.at, m.todoId, m.slots) = (.document, nil, nil, all.sorted())
+        case .skip: (m.state, m.at, m.todoId, m.slots) = (.skipped, nil, nil, all.sorted())
+        case .unknown: return review
+        }
+        review.meeting = m
+        return review
     }
     #endif
 }

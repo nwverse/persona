@@ -46,10 +46,21 @@ type WeeklyReviewPort interface {
 	// ProjectLines are the knowledge base's project timeline lines dated in [from, to), as written.
 	ProjectLines(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewLogLine, error)
 	// Meetings are the recorded meetings that started in [from, to) and have minutes.
-	Meetings(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewMeeting, error)
+	Meetings(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewMeetingDigest, error)
 	// Summarize asks the owner's information-processing model once (Settings › Models); its error says when no model
 	// is set up or the call failed.
 	Summarize(ctx context.Context, system, user string, maxTokens int) (string, error)
+
+	// The review meeting (#19126):
+	//
+	// QuietHours are the owner's quiet hours for to-dos, as minutes after local midnight (start may be after end: the
+	// hours span midnight); ok is false when none are set.
+	QuietHours(ctx context.Context) (start, end int, ok bool)
+	// BookMeeting puts the meeting on the owner's to-dos: the to-do id moved to at when it is still open, else a new
+	// to-do due at with title and notes; it answers the to-do's id. The apps hear of the change at once.
+	BookMeeting(ctx context.Context, id wireids.TodoID, title, notes string, at time.Time) (wireids.TodoID, error)
+	// CancelMeeting deletes the meeting's to-do; one already gone is no error.
+	CancelMeeting(ctx context.Context, id wireids.TodoID) error
 }
 
 // WeeklyReviewWords is one message the owner wrote to Persona.
@@ -89,8 +100,10 @@ type WeeklyReviewLogLine struct {
 	Line    string
 }
 
-// WeeklyReviewMeeting is one recorded meeting's minutes, in short.
-type WeeklyReviewMeeting struct {
+// WeeklyReviewMeetingDigest is one recorded meeting's minutes, in short: the domain port DTO the digest
+// module reads through WeeklyReviewPort.Meetings. It is not the generated wire contract
+// assistantwire.WeeklyReviewMeeting (the offered review meeting with state/slots).
+type WeeklyReviewMeetingDigest struct {
 	Title     string
 	At        time.Time
 	Points    []string
@@ -109,7 +122,8 @@ const (
 
 // WeeklyReviewTodo is one to-do as a review reads it: Title is the owner's words as written, Project the
 // knowledge-base project's slug ("" for none), Updated the last time anything about it changed, Closed when it was
-// done or cancelled (zero while open). A to-do whose Agent never started counts as open until the owner closes it.
+// done or cancelled (zero while open), Due the moment it is due (zero when it has none, or only a day). A to-do whose
+// Agent never started counts as open until the owner closes it.
 type WeeklyReviewTodo struct {
 	ID      wireids.TodoID
 	Title   string
@@ -118,4 +132,5 @@ type WeeklyReviewTodo struct {
 	Created time.Time
 	Updated time.Time
 	Closed  time.Time
+	Due     time.Time
 }
