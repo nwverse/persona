@@ -187,3 +187,36 @@ func TestDoneReportWithHistoricalDateDoesNotSchedule(t *testing.T) {
 		t.Fatalf("ordinary completion became a schedule: %+v", got.WaitState)
 	}
 }
+
+// Recovery honors an accepted deadline even if the worker settles late or the manager restarts.
+func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
+	for _, delay := range []time.Duration{30 * time.Second, 2 * time.Minute} {
+		t.Run(delay.String(), func(t *testing.T) {
+			s, f, task, c, now := runtimeWaitFixture(t)
+			deadline := now.Add(time.Minute)
+			raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "The observation window is pending.",
+				"wait_state": assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
+					Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: deadline.Format(time.RFC3339)},
+					Reason: "Recheck the observation window", Until: deadline}})
+			c.Status, c.State = proto.StatusWorking, proto.StateWorking
+			f.setSessions(c.MachineID, c)
+			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, now); err != nil {
+				t.Fatal(err)
+			}
+			c.Status, c.State, c.UpdatedAt = proto.StatusDone, proto.StateIdle, now.Add(time.Second)
+			f.setSessions(c.MachineID, c)
+			recovered, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now.Add(delay))
+			p := recovered.Supervision.parking()
+			if p == nil || !p.Until.Equal(deadline) {
+				t.Fatalf("accepted deadline lost on late recovery: %+v", p)
+			}
+			dueAt := now.Add(delay)
+			if dueAt.Before(deadline) {
+				dueAt = deadline
+			}
+			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != sigParkedDue {
+				t.Fatalf("overdue wait not handed back: %+v %v", g, ok)
+			}
+		})
+	}
+}

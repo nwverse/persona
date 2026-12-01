@@ -116,3 +116,8 @@ with a missing start → watch/due delivery, including both parking/recovery ord
 misses this race. Keep an older turn's wait distinguishable so actual new work still invalidates it.
 Retire an older round's review or park during that repair, while retaining the current declaration and any park
 already created from it; preserving every old supervision state would strand the newer wait.
+
+Do not apply new-park lead-time validation again to an accepted runtime deadline during delayed settlement or
+restart recovery. Preserve its instant and test both the last minute and an already expired deadline.
+A runtime owner wait must also reach the existing cardless supervisor handoff when its stopped-turn judgment
+never arrives; an external approval not observed by the system is not proof that the owner has not approved it.

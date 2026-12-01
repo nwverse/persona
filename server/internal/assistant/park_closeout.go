@@ -350,6 +350,12 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 	switch w.WaitingOn {
 	case assistantwire.WaitDate:
 		e.Kind = parkDate
+		// This deadline was already accepted with the runtime report. Settlement or restart recovery may
+		// arrive late; new-park minimum lead time must not discard the saved wake or move its deadline.
+		if !w.Until.IsZero() && w.Until.Sub(now) < parkMin {
+			return Parked{Reason: clip(oneLine(w.Reason), 200), Until: w.Until,
+				WaitingOn: parkDate, Evidence: e}, true
+		}
 	case assistantwire.WaitExternal:
 		if waitsForSupervisor(t, w) {
 			return Parked{}, false

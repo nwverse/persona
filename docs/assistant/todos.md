@@ -1317,6 +1317,13 @@ independent reviews, multi-Agent ambiguity and existing scheduled wakes retain o
   recovery as a real new Agent turn. Older transcripts without timestamps must reaffirm the same wait in the
   current closeout. A real new turn still ends the previous parking. `todo_get` exposes `phase`, `wait_state`,
   `supervision.state` and the current `supervision.parked` receipt for direct supervisor readback.
+- Recovering an already accepted runtime date wait preserves its deadline even when settlement arrives less than
+  a minute before it or after it. The minimum lead time for a new manual park does not discard overdue recovery;
+  the saved deadline can immediately produce `parked_due`.
+- A stopped runtime `waiting_on=user` without a recorded owner handoff or an answerable card is handed to the
+  supervisor after the cardless settle interval, even when no stopped-turn judgment arrives. It reuses the
+  existing durable owner handoff and subsequent `cardless_wait` backstop; it never creates consent or an approval
+  question from free text. Existing external-event parks retain their own deadline and do not become owner asks.
 - Terminal Agent reports (`blocked` or `done`) can declare a deadline in their wait text without a
   separate `wait_state`. Structured waits remain preferred. A supervisor handoff with an explicit `until`
   becomes a date wait: the supervisor's required action is retained as the reason, and the stopped current
