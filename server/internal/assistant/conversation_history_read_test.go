@@ -3,6 +3,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,7 +118,7 @@ func TestHistorySharedReadReadsOnce(t *testing.T) {
 		}()
 	}
 	waitFor(t, "the first read", func() bool { return reads.Load() == 1 })
-	time.Sleep(50 * time.Millisecond) // the others join it
+	waitFor(t, "every reader waiting for it", func() bool { return sharedReadersWaiting() == len(pages) })
 	close(gate)
 	wg.Wait()
 	if n := reads.Load(); n != 1 {
@@ -131,4 +133,26 @@ func TestHistorySharedReadReadsOnce(t *testing.T) {
 	if pages[1].Items[0].Text == "changed by one reader" {
 		t.Fatal("readers share one page's items")
 	}
+}
+
+// sharedReadersWaiting counts the goroutines parked in historySharedRead's select, each waiting for the read in
+// flight: once all of them are, none can start a read of its own. It reads the goroutine list, as pushesUnderWay does
+// (docs/lessons/testing.md), instead of guessing with a fixed sleep how long the others take to join.
+func sharedReadersWaiting() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, ").historySharedRead(") {
+			waiting++
+		}
+	}
+	return waiting
 }
