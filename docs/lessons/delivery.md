@@ -105,3 +105,7 @@ whether the supervisor must act immediately. Keep the next action as the parking
 observation readback into an immediate owner decision. Use the existing parking ledger and provider observers,
 including their restart guards and bounded reminders. An ambiguous clock or unbound event needs the supervisor to
 record evidence and a deadline rather than a guessed schedule.
+
+A reported deployment commit is observable only when its local environment, supported repository and full commit
+are unambiguous. Bind it to the existing serving-build observer; a generic blocked timeout or a build artifact
+is not proof that the serving hub contains that commit.

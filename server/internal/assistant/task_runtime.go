@@ -212,7 +212,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 			if block != nil && block.Recheck && wait != nil && wait.Until.IsZero() {
 				wait.Until = block.Due
 			}
-			if wait != nil && wait.WaitingOn == assistantwire.WaitExternal && wait.Until.IsZero() && runtimeWaitSource(current, wait) == "" && !sameReplyPR(pr, wait.Target.Ref) {
+			if wait != nil && wait.WaitingOn == assistantwire.WaitExternal && wait.Until.IsZero() && runtimeWaitSource(current, wait) == "" && runtimeDeploymentWait(wait) == nil && !sameReplyPR(pr, wait.Target.Ref) {
 				wait.Until = at.Add(unobservedExternalWait).UTC()
 				if old := st.WaitState; old != nil && old.WaitingOn == wait.WaitingOn && old.Target.Ref == wait.Target.Ref {
 					if !old.Until.IsZero() {

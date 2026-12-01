@@ -1079,7 +1079,10 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
 				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)},
 				Reason: clip(oneLine(waiting), 600), Until: at}
-		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) {
+		} else if deployment := reportedDeploymentWait(waiting); deployment != nil {
+			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
+				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: clip(oneLine(waiting), 600)}
+		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) {
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clip(oneLine(waiting), 600)}
 		}

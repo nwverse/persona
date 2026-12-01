@@ -54,6 +54,10 @@ func newTaskRuntimeBlock(t Todo, a SessionRef, w *assistantwire.TaskWaitState, p
 		b.Due = time.Time{}
 		return b, true
 	}
+	if runtimeDeploymentWait(w) != nil {
+		b.Due = time.Time{}
+		return b, false // The existing serving-commit observer supplies the event.
+	}
 	ref, checksTab := runtimeWaitPR(w.Target.Ref)
 	if w.WaitingOn == assistantwire.WaitExternal && (runtimeWaitSource(t, w) != "" || sameReplyPR(pr, ref)) {
 		if !checksTab {

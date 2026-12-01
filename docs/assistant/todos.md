@@ -1326,6 +1326,12 @@ independent reviews, multi-Agent ambiguity and existing scheduled wakes retain o
   park ledger. A new review or resumed work clears this follow-up placement.
 - A dated wait may name an RFC 3339 timestamp, or an ISO calendar date in the hub's time zone
   (midnight at that date). The existing one-minute to 30-day deadline bounds apply.
+- A report or closeout can also name a wait for a `local_hub` / local hub / local deployment of
+  `nwverse/persona` to contain one full 40-character commit SHA. This infers the existing
+  `deploy_contains` binding and observes the actual serving build; a candidate manifest alone does not wake it.
+  For example: `Wait for local_hub deployment of nwverse/persona to contain commit <full SHA>`.
+  Other repositories/environments, short or multiple commits, multiple repositories and own unfinished deployment
+  work are not inferred. They need explicit supported evidence or supervisor follow-up.
 - A deployment/release/natural-event wait may name its exact HTTP(S) source in `waiting`, or name
   the object's final path component and supply that URL as a `build` or `url` artifact.
   An unrelated artifact or a PR link alone is insufficient for a deployment object.

@@ -89,6 +89,7 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 		"Wait until X for the supervisor to read the full window",
 		"Wait 1 hour for the supervisor to verify",
 		"Wait between 21:10 and 21:50 for the supervisor to verify",
+		"Wait for upstream merge of https://github.com/example/project/pull/42 after I finish my review",
 	} {
 		t.Run(text, func(t *testing.T) {
 			s, f, task, c, now := runtimeWaitFixture(t)

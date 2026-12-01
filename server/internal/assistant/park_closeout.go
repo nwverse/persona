@@ -32,7 +32,7 @@ type automaticPark struct {
 var closeoutDate = lazyre.New(`\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))?\b`)
 var closeoutSource = lazyre.New(`https?://[^\s<>"]+`)
 var closeoutPRWait = lazyre.New(`(?i)\b(review|reviews|re-review|merge|merging)\b`)
-var closeoutOwnPRWork = lazyre.New(`(?i)\b(?:my|our|own)\s+(?:(?:final|upstream)\s+)*(?:review|merge|merging)\b|\b(?:i|we)\s+(?:(?:will|must|need to|have to)\s+)?(?:review|merge|finish|complete|fix|test|verify)\b|\b(?:review|merge|merging)\s+by\s+(?:me|us)\b`)
+var closeoutOwnPRWork = lazyre.New(`(?i)\b(?:my|our|own)\s+(?:(?:final|upstream)\s+)*(?:review|merge|merging)\b|\b(?:i|we)\s+(?:(?:will|must|need to|have to)\s+)?(?:review|merge|finish|complete|fix|test|verify|deploy)\b|\b(?:review|merge|merging)\s+by\s+(?:me|us)\b`)
 
 // The optional park line uses task_review's existing evidence contract, not another waiting schema.
 func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.Location) (Parked, bool) {
@@ -106,6 +106,10 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 			if input.Evidence.Kind == "date" {
 				input.Until = previous.Until.Format(time.RFC3339)
 			}
+		} else if deployment := reportedDeploymentWait(c.Waiting); deployment != nil {
+			input.WaitingOn = parkExternalEvent
+			input.Evidence = &ParkEvidence{Kind: parkExternalEvent, Target: c.Waiting, Wake: c.Waiting,
+				NextActor: nextActorExternal, Deploy: deployment}
 		} else if at, dated := reportedWaitDeadline(c.Waiting, now, loc); dated {
 			input.WaitingOn, input.Until = parkDate, at.Format(time.RFC3339)
 			input.Evidence = &ParkEvidence{Kind: "date", Target: c.Waiting, Wake: c.Waiting, NextActor: nextActorExternal}
@@ -351,6 +355,7 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 			return Parked{}, false
 		}
 		e.Kind = parkExternalEvent
+		e.Deploy = runtimeDeploymentWait(w)
 		e.URL = runtimeWaitSource(t, w)
 		if githubParkPRURL(e.URL) != "" && upstreamCloseout(w.Reason) {
 			e.PREvent = prEventTerminalOrReview
@@ -359,7 +364,7 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 				e.PREvent = prEventMerged
 			}
 		}
-		if e.URL == "" {
+		if e.URL == "" && e.Deploy == nil {
 			// The runtime report names the wait. A timer can bring it back without claiming a provider subscription.
 			deadline := w.Until
 			if deadline.IsZero() {
