@@ -141,14 +141,14 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 			return refusal(proto.CodexAnswerBusy, "The native options changed.", nil)
 		}
 	}
+	if o.Options[len(o.Options)-1].Label != "Other" {
+		return refusal(proto.CodexAnswerBusy, "The native answer editor already has a draft.", nil)
+	}
 	answer := strings.TrimSpace(r.Answers[q.Question])
 	target := matchOption(o.Options[:len(q.Options)], answer)
 	custom := target == nil
 	if custom {
 		last := &o.Options[len(o.Options)-1]
-		if last.Label != "Other" {
-			return refusal(proto.CodexAnswerBusy, "The native answer editor already has a draft.", nil)
-		}
 		target = last
 	}
 	if o.Selected() == nil {

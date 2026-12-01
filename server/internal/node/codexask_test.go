@@ -814,7 +814,7 @@ func TestTerminalCodexAnswerChecksRolloutWhileScreenLooksIdle(t *testing.T) {
 }
 
 func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
-	for _, outcome := range []string{"confirmed", "custom", "wrong question", "unknown pane", "lost receipt", "draft", "custom draft", "compaction", "multiple questions", "legacy manager"} {
+	for _, outcome := range []string{"confirmed", "custom", "wrong question", "unknown pane", "lost receipt", "draft", "custom draft", "compaction", "multiple questions", "legacy manager", "native draft choice"} {
 		t.Run(outcome, func(t *testing.T) {
 			n, f, path := codexNode(t, proto.StatusWorking, cxAsyncCall, cxAsyncOut, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy"}}`)
 			collapsed := "• Working (10s • esc to interrupt)\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6 low · /private/tmp/project\n"
@@ -828,7 +828,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 				collapsed = strings.ReplaceAll(collapsed, "Ask Codex to do anything", "A local draft")
 			}
 			labels := []string{"Red", "Green", "Blue", "Other"}
-			if outcome == "custom draft" {
+			if outcome == "custom draft" || outcome == "native draft choice" {
 				labels[3] = "Local native draft"
 			}
 			selected := 0

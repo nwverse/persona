@@ -176,7 +176,7 @@ func ReadCodex(screen string) CodexScreen {
 		}
 	}
 	if strings.Contains(last, "main prompt") {
-		return CodexScreen{View: CodexAsyncPane, Question: codexAsyncQuestion(plain), Compacting: strings.Contains(strings.Join(plain, "\n"), "• Compacting context")}
+		return CodexScreen{View: CodexAsyncPane, Question: codexAsyncQuestion(plain), Compacting: strings.Contains(strings.Join(plain, "\n"), "Compacting context")}
 	}
 	if i := codexBox(plain); i >= 0 {
 		s := CodexScreen{View: CodexComposer, Draft: codexDraft(raw, plain, i, colorless(screen))}
