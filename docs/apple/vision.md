@@ -43,15 +43,20 @@ wrapped in a visionOS shell of its own (`apple/Vision/`). The approach follows t
 
 ## Build, run, screenshot
 
-Run `scripts/ci/apple.sh vision` for an isolated build, install and launch smoke check on a fresh Vision Pro simulator.
-It builds the embedded extensions, uses ad hoc signing and synthetic configuration, and needs no Hub or developer account.
-Put the rustup-managed `cargo` on `PATH` (with Homebrew rustup, prepend `$(brew --prefix rustup)/bin`).
-Locally it uses the selected Xcode and requires an installed visionOS 26.0.x runtime by default; for a different installed
-runtime, pass its version explicitly (for example, `PERSONA_VISION_RUNTIME_VERSION=27.2 scripts/ci/apple.sh vision`).
-The lane prints its evidence directory and removes only the simulator it created. The hosted equivalent is the `vision`
-lane in Apple CI (`apple-test.yml`), pinned to Xcode 26.0.1 and visionOS 26.0.x. It is dispatched separately from iOS
-and uploads a screenshot; the smoke checks launch and process survival, not that the screenshot matches a reference.
-Running on a newer local Xcode does not replace the hosted compatibility check.
+Both lanes run `scripts/ci/apple.sh vision` on a fresh Vision Pro simulator.
+
+| Lane | Toolchain and runtime | Run and find evidence |
+| --- | --- | --- |
+| Local smoke | Selected Xcode and an installed visionOS runtime; defaults to 26.0.x. | Run `scripts/ci/apple.sh vision`. For another installed version, use `PERSONA_VISION_RUNTIME_VERSION=27.2 scripts/ci/apple.sh vision`, replacing 27.2 with that version. The script prints the evidence directory. |
+| Hosted compatibility | Pinned Xcode 26.0.1 and visionOS 26.0.x. | Dispatch the `vision` lane in [Apple CI](../../.github/workflows/apple-test.yml) separately from iOS. The workflow uploads `vision-demo.png` on success. |
+
+Put the rustup-managed `cargo` on `PATH` for local runs (with Homebrew rustup, prepend `$(brew --prefix rustup)/bin`).
+A local pass does not replace the pinned hosted check.
+
+Both lanes build `PersonaVision` and its embedded extensions, install and launch with synthetic demo data, capture a
+nonempty `vision-demo.png`, and check that the app is still running after capture. Inspect the screenshot for the demo
+window; the script does not compare it to a reference. The lane removes only its own simulator. It uses ad hoc simulator
+signing and does not verify a real Hub connection, developer or distribution signing, or physical Vision Pro behavior.
 
 ```bash
 eval "$(python3 scripts/persona_config.py env)"
