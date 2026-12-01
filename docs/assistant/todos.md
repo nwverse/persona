@@ -1269,6 +1269,13 @@ A ready bound PR with no submitted review of its current head raises `park_pr_re
 readiness on that head. A new head or observed draft restarts the clock. A successful, recent source read must confirm
 the PR is still ready and unreviewed before the supervisor is told, once per park and head.
 
+**Muted Inbox events for explicit waits (#19415).** With Inbox task forwarding enabled, a notification that
+matches a task's exact current waiting URL can notify its supervisor even when the ordinary Inbox item was
+automatically filed by a mute. The item stays muted. Ordinary task associations, bare object numbers, stale events,
+background chat history, manually filed items and ambiguous task matches do not bypass a mute. Visibility exclusions,
+self-authored filtering and forwarding receipts still apply. The notification is untrusted evidence for the supervisor
+to verify, never proof of approval or permission to restart the worker.
+
 **Serving version wait (#18954).** An `external_event` can supply `evidence.deploy_contains` instead of a URL.
 Its fields are `environment: "local_hub"`, `repository: "nwverse/persona"` and `commit` (a full 40-digit hex SHA).
 The existing deployment pass takes the serving hub's build commit, then verifies equality or Git ancestry. For
