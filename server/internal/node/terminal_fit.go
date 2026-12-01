@@ -276,8 +276,11 @@ func (n *Node) terminalFit(ctx context.Context, id string, f host.Fitter, pane h
 			book.drop(pane.String(), rec.ID)
 		}
 		unlock()
-		if errors.Is(err, host.ErrAttachBusy) {
+		switch {
+		case errors.Is(err, host.ErrAttachBusy):
 			return nil, &rpc.Error{Code: "attach_busy", Message: err.Error()}
+		case errors.Is(err, host.ErrUnsupported): // an Orca without the call: the plain view, as before
+			return nil, errNoTermStream
 		}
 		return nil, err
 	}

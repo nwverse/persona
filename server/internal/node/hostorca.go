@@ -40,6 +40,7 @@ type orcaHost struct {
 
 	mu       sync.Mutex
 	terms    map[string]orcart.Terminal // pane key -> terminal, from the last terminal.list
+	termsAt  time.Time                  // when that list came
 	procs    map[string][]orcaProc
 	procsErr error
 	procsAt  time.Time
@@ -258,7 +259,7 @@ func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Term
 			delete(h.agentTabs, key)
 		}
 	}
-	h.failErr, h.terms, h.rekeyed = nil, byPane, rekeyed
+	h.failErr, h.terms, h.rekeyed, h.termsAt = nil, byPane, rekeyed, time.Now()
 	return terms, tabs, nil
 }
 

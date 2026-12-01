@@ -296,6 +296,8 @@ class AppServices @Inject constructor(
         override val events = runtime.events
         override fun subscribe(key: SessionKey, epoch: String?, after: Int, size: TerminalSize?, takeover: Boolean) =
             routed(key).let { (terminal, plain) -> terminal.subscribe(plain, epoch, after, size, takeover) }
+        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean) =
+            routed(key).let { (terminal, plain) -> terminal.subscribeFit(plain, epoch, after, size, takeover) }
         override fun unsubscribe(key: SessionKey) {
             runCatching { routed(key) }.getOrNull()?.let { (terminal, plain) -> terminal.unsubscribe(plain) }
         }

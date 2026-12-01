@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -122,12 +123,13 @@ func (h *orcaHost) FitHeld(ctx context.Context, hold string) error {
 	if err != nil {
 		return err
 	}
-	t, ok := h.termByHandle(o.Handle)
-	if !ok {
+	t, ok, at := h.termByHandle(o.Handle)
+	if !ok || time.Since(at) > orcaFitListAge {
+		// The node's own refresh lists every second; a drive without one (or a terminal missing from it) lists again.
 		if _, _, err := h.terminals(ctx); err != nil {
 			return err
 		}
-		if t, ok = h.termByHandle(o.Handle); !ok {
+		if t, ok, _ = h.termByHandle(o.Handle); !ok {
 			return host.Mark(fmt.Errorf("orca: the terminal in %s is gone", o.Pane), host.ErrGone)
 		}
 	}
@@ -159,16 +161,20 @@ func takenBack(err error) error {
 	return host.Mark(host.Mark(err, host.ErrTakenOver), host.ErrTakenBack)
 }
 
-// termByHandle is the terminal with that handle in the last listing, whatever pane key Orca gives it now.
-func (h *orcaHost) termByHandle(handle string) (orcart.Terminal, bool) {
+// orcaFitListAge: a listing older than this is not trusted to say a fitted terminal is still there.
+var orcaFitListAge = 3 * time.Second
+
+// termByHandle is the terminal with that handle in the last listing, whatever pane key Orca gives it now, and when
+// that listing came.
+func (h *orcaHost) termByHandle(handle string) (orcart.Terminal, bool, time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, t := range h.terms {
 		if t.Handle == handle {
-			return t, true
+			return t, true, h.termsAt
 		}
 	}
-	return orcart.Terminal{}, false
+	return orcart.Terminal{}, false, h.termsAt
 }
 
 // Unfit gives the terminal back its size from before (resizeForClient "restore"). Orca refusing it because no fit of
