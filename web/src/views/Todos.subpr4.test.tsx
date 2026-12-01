@@ -373,7 +373,7 @@ describe("Sub-PR 4/4: Keyboard triage, visible row ⋯ menu & SharedBlockersStri
     expect(host.querySelectorAll('[data-testid="shared-blocker-chip"]')).toHaveLength(2);
     const dot = host.querySelector<HTMLElement>('[data-testid="shared-blocker-status-dot"]')!;
     expect(dot.dataset.targetStatus).toBe("needs_you");
-    expect(dot.className).toContain("bg-attention");
+    expect(dot.className).toContain("bg-status-needs");
 
     const toggle = host.querySelector<HTMLButtonElement>('[data-testid="shared-blockers-toggle"]')!;
     expect(toggle.textContent).toContain("+1");

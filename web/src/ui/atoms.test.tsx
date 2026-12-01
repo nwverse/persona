@@ -40,7 +40,7 @@ describe("state pill semantic fills", () => {
     expect(pending).toContain("bg-field text-green");
     expect(pending).not.toContain("bg-green-tint");
     const needs = renderToStaticMarkup(<StatePill state="needs_you" />);
-    expect(needs).toContain("bg-field text-attention");
+    expect(needs).toContain("bg-field text-status-needs-ink");
     expect(needs).not.toMatch(/bg-(red|orange|green)-tint/);
   });
 });

@@ -53,9 +53,9 @@ export function TodoViewHeader({
                     if (boardOn || calendarOn) showView("list");
                     jumpToNeedsYou();
                   }}
-                  className="touch-hit inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-field px-2.5 text-submeta font-medium whitespace-nowrap text-attention tabular-nums shadow-hairline transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent max-sm:hidden"
+                  className="touch-hit inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-field px-2.5 text-submeta font-medium whitespace-nowrap text-status-needs-ink tabular-nums shadow-hairline transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent max-sm:hidden"
                 >
-                  <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden />
+                  <span className="size-1.5 shrink-0 rounded-full bg-status-needs" aria-hidden />
                   {t("todos.v2_header_needs_you", { count: headerNeedsYouCount })}
                 </button>
               ) : null

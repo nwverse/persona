@@ -117,7 +117,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
               {decisionTodos.length > 0 && (
                 <section data-overview-needs-you>
-                  <Rule title={t("assistant-tasks.tray_needs_you")} count={decisionTodos.length} tone="text-attention" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
+                  <Rule title={t("assistant-tasks.tray_needs_you")} count={decisionTodos.length} tone="text-status-needs-ink" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
                   <div className="flex flex-col gap-1.5">
                     <Suspense fallback={null}>
                       <OverviewNeedsYouDecisions todos={decisionTodos} />
@@ -146,7 +146,7 @@ function Headline({ greeting, date, done, meetings, follow, failed, needs }: { g
   const parts = [
     done > 0 && tRich("overview-morning.head_done", { count: done, n: n(done, "text-green") }),
     meetings > 0 && tRich("overview-morning.head_meetings", { count: meetings, n: n(meetings, "text-accent") }),
-    follow > 0 && tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-attention") }),
+    follow > 0 && tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-status-needs-ink") }),
   ].filter((x) => x !== false);
   const mainChat = { name: "persona" as const };
   return (
@@ -160,7 +160,7 @@ function Headline({ greeting, date, done, meetings, follow, failed, needs }: { g
           {failed > 0 && <span className="inline-flex items-center gap-1.5"><Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}</span>}
           {needs > 0 && (
             <a href={href(mainChat)} onClick={(e) => onLinkClick(e, mainChat)} className={cx("inline-flex items-center gap-1.5 hover:text-ink")}>
-              <span aria-hidden className="size-1.5 rounded-full bg-attention" />
+              <span aria-hidden className="size-1.5 rounded-full bg-status-needs" />
               {t("overview-morning.needs", { count: needs })}
               <Icon name="arrowRight" size={12} stroke={2.2} />
             </a>

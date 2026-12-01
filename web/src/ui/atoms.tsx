@@ -91,7 +91,7 @@ export function Loading({ label = t("common.loading") }: { label?: string }) {
 /** A state as a word in a pill; `awaiting`: seen and awaiting the user's reply, a quiet pending mark (#5096). */
 export function StatePill({ state, awaiting = false, waiting = false, dot = true }: { state: StatusMarkState; awaiting?: boolean; /** working only on background commands that wait (#6045) */ waiting?: boolean; /** false beside a dot that already says the state (an Agent's header, #3956): the words alone */ dot?: boolean }) {
   const tone: Record<StatusMarkState, string> = {
-    needs_you: "bg-field text-attention",
+    needs_you: "bg-field text-status-needs-ink",
     working: "bg-field text-orange",
     done: "bg-green-tint text-green",
     error: "bg-danger-wash text-red",
