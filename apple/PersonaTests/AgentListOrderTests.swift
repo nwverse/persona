@@ -384,9 +384,9 @@ import PersonaWire
 
     @Test func stateSectionsFollowTheRanksAndTheFolds() {
         let live = [session("idle", "idle"), session("work", "working"), session("unread", "unread"), session("needs", "needs_you")]
-        // The five phases' order (P5b): Needs you, Error, Working, Done (the unread one), Idle.
-        #expect(rows(.state, folded: ["state/idle"]).states(live).map(\.sessionID) == ["needs", "work", "unread"])
-        #expect(rows(.state).states(live).map(\.sessionID) == ["needs", "work", "unread", "idle"])
+        // The five phases' order (#19617): Error, Needs you, Done (the unread one), Working, Idle.
+        #expect(rows(.state, folded: ["state/idle"]).states(live).map(\.sessionID) == ["needs", "unread", "work"])
+        #expect(rows(.state).states(live).map(\.sessionID) == ["needs", "unread", "work", "idle"])
     }
 
     @Test func theHeldAgentStaysWhereTheArrowsFoundIt() {
@@ -394,10 +394,10 @@ import PersonaWire
         let live = [session("work", "working", updated: 10), read]
         let g = SpaceGroup(id: "s", machineID: "m", spaceID: "w1", group: "", name: "app", index: 0, sessions: live)
         let shown = rows(.space, held: read.key).spaces(active: [g], quiet: [], hosts: nil).map(\.key)
-        // Held in Done's place, after Working (P5b), and the arrows step from there.
-        #expect(shown == [live[0].key, read.key])
-        #expect(AgentListRows.step(shown, from: read.key, by: -1) == live[0].key)
-        #expect(rows(.state, folded: ["state/idle"], held: read.key).states(live).map(\.sessionID) == ["work", "read"])
+        // Held in Done's place, ahead of Working (#19617), and the arrows step from there.
+        #expect(shown == [read.key, live[0].key])
+        #expect(AgentListRows.step(shown, from: read.key, by: 1) == live[0].key)
+        #expect(rows(.state, folded: ["state/idle"], held: read.key).states(live).map(\.sessionID) == ["read", "work"])
     }
 
     /// By Repository: a working tree's nested spaces (Orca's child worktrees, #3075) follow its agents while "N children" is open.
