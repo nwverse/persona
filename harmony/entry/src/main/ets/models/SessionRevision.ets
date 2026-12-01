@@ -34,6 +34,7 @@ import type {
   RewindEligibility,
   RewindEligibilityItem,
   RewindEligibilitySession,
+  RewindTurnCounts,
   SelectedBranchRef,
   TailBranchSummary,
   ViewerRole,
@@ -390,7 +391,7 @@ export class SessionRevision {
     return this.eligibility(itemId).confirmNotice;
   }
 
-  laterTurnCounts(itemId: string): { readonly turnsAfter: number; readonly hiddenBackgroundTurns: number } {
+  laterTurnCounts(itemId: string): RewindTurnCounts {
     return countLaterTurns(this.items, itemId, sessionRevisionEntry);
   }
 
@@ -869,7 +870,7 @@ export class SessionRevision {
     const sessRow = typeof model.revisionSessionRow === 'function' ? model.revisionSessionRow(row) : row;
     const convRow = typeof model.revisionConversationRow === 'function' ? model.revisionConversationRow(row) : undefined;
     const sessData = sessRow.data();
-    const convData = convRow ? convRow.data() : {};
+    const convData: Record<string, Object> = convRow ? convRow.data() : {};
     const caps = extractCapabilities(sessData) ?? extractCapabilities(convData);
     const sid = sessionId(row);
     const assistant = row.kind === 'conversation' || Wire.bool(sessData, 'assistant') || Wire.bool(convData, 'assistant');
