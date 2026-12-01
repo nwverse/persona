@@ -503,6 +503,8 @@ func linksOn(p string) []string {
 	return links
 }
 
+var verifyResources = VerifyResources
+
 // Run is RunCommand: carry the sandbox's loopback port to the proxy's socket, run the program with this process's
 // stdin, stdout and stderr, pass on the signals the hub sends, and exit as it does.
 func Run(args []string, stderr io.Writer) int {
@@ -521,7 +523,7 @@ func Run(args []string, stderr io.Writer) int {
 		if mErr != nil || cErr != nil {
 			return 2
 		}
-		if err := VerifyResources(memory, cpu, args[3]); err != nil {
+		if err := verifyResources(memory, cpu, args[3]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
