@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -440,71 +440,74 @@ func (p *reusedIDProvider) Network(ctx context.Context) (proto.MachineNetworkRep
 }
 
 func TestMCPCancellationPreservesReusedRequestID(t *testing.T) {
-	p := &reusedIDProvider{
-		fakeProvider:    &fakeProvider{},
-		firstStarted:    make(chan struct{}),
-		firstCancelled:  make(chan struct{}),
-		releaseFirst:    make(chan struct{}),
-		secondStarted:   make(chan struct{}),
-		secondCancelled: make(chan struct{}),
-		releaseSecond:   make(chan struct{}),
-	}
-	var releaseFirstOnce, releaseSecondOnce sync.Once
-	unblockFirst := func() { releaseFirstOnce.Do(func() { close(p.releaseFirst) }) }
-	unblockSecond := func() { releaseSecondOnce.Do(func() { close(p.releaseSecond) }) }
+	synctest.Test(t, func(t *testing.T) {
+		p := &reusedIDProvider{
+			fakeProvider:    &fakeProvider{},
+			firstStarted:    make(chan struct{}),
+			firstCancelled:  make(chan struct{}),
+			releaseFirst:    make(chan struct{}),
+			secondStarted:   make(chan struct{}),
+			secondCancelled: make(chan struct{}),
+			releaseSecond:   make(chan struct{}),
+		}
+		var releaseFirstOnce, releaseSecondOnce sync.Once
+		unblockFirst := func() { releaseFirstOnce.Do(func() { close(p.releaseFirst) }) }
+		unblockSecond := func() { releaseSecondOnce.Do(func() { close(p.releaseSecond) }) }
 
-	pr, pw := io.Pipe()
-	var out bytes.Buffer
-	done := make(chan error, 1)
-	go func() {
-		done <- ServeMCP(context.Background(), "dev", p, pr, &out)
-	}()
-	var (
-		waitOnce sync.Once
-		serveErr error
-	)
-	waitServe := func() error {
-		waitOnce.Do(func() { serveErr = <-done })
-		return serveErr
-	}
-	t.Cleanup(func() {
+		pr, pw := io.Pipe()
+		var out bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeMCP(context.Background(), "dev", p, pr, &out)
+		}()
+		var (
+			waitOnce sync.Once
+			serveErr error
+		)
+		waitServe := func() error {
+			waitOnce.Do(func() { serveErr = <-done })
+			return serveErr
+		}
+		t.Cleanup(func() {
+			unblockFirst()
+			unblockSecond()
+			_ = pw.Close()
+			_ = waitServe()
+		})
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_storage","arguments":{}}}`+"\n")
+		<-p.firstStarted
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n")
+		<-p.firstCancelled
+
+		// Reuse request ID 1 while the cancelled first call is still unwinding.
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_network","arguments":{}}}`+"\n")
+		<-p.secondStarted
+
+		// Let the first call finish its inflight cleanup deterministically, then cancel the second call.
 		unblockFirst()
-		unblockSecond()
+		synctest.Wait()
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n")
+		synctest.Wait()
+		select {
+		case <-p.secondCancelled:
+		default:
+			unblockSecond()
+			t.Fatal("second request with reused id 1 was not cancelled after older cancelled call unwound")
+		}
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n")
 		_ = pw.Close()
-		_ = waitServe()
+		if err := waitServe(); err != nil {
+			t.Fatalf("ServeMCP: %v", err)
+		}
+		text := out.String()
+		if strings.Contains(text, `"id":1`) {
+			t.Fatalf("cancelled request 1 produced a response: %s", text)
+		}
+		if !strings.Contains(text, `"id":2`) {
+			t.Fatalf("ping 2 missing from output: %s", text)
+		}
 	})
-
-	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_storage","arguments":{}}}`+"\n")
-	<-p.firstStarted
-	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n")
-	<-p.firstCancelled
-
-	// Reuse request ID 1 while the cancelled first call is still unwinding.
-	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_network","arguments":{}}}`+"\n")
-	<-p.secondStarted
-
-	// Let the first call unwind its inflight cleanup, then cancel the second call.
-	unblockFirst()
-	time.Sleep(25 * time.Millisecond)
-
-	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n")
-	select {
-	case <-p.secondCancelled:
-	case <-time.After(200 * time.Millisecond):
-		unblockSecond()
-		t.Fatal("second request with reused id 1 was not cancelled after older cancelled call unwound")
-	}
-
-	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n")
-	_ = pw.Close()
-	if err := waitServe(); err != nil {
-		t.Fatalf("ServeMCP: %v", err)
-	}
-	text := out.String()
-	if strings.Contains(text, `"id":1`) {
-		t.Fatalf("cancelled request 1 produced a response: %s", text)
-	}
-	if !strings.Contains(text, `"id":2`) {
-		t.Fatalf("ping 2 missing from output: %s", text)
-	}
 }
