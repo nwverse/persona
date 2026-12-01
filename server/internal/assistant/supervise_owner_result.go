@@ -176,8 +176,7 @@ func (s *Service) ownerResultAgents(ctx context.Context, t Todo, turn taskTurn) 
 			continue
 		}
 		listed := slices.ContainsFunc(agents, func(row proto.Session) bool {
-			return row.MachineID == link.MachineID &&
-				(row.SessionID == link.SessionID || slices.Contains(row.Aliases(), link.SessionID))
+			return row.MachineID == link.MachineID && sessionNamesID(row, link.SessionID)
 		})
 		if listed {
 			continue

@@ -41,6 +41,15 @@ func archiveOwnerDeliveryWorker(s *Service, online bool) *fleetDevs {
 	return devs
 }
 
+func archivedOwnerAliasRow(agent TodoAgent, session string) proto.Session {
+	row := proto.Session{
+		MachineID: agent.MachineID, SessionID: session, Agent: "agy", PaneID: session + "-pane",
+		Status: proto.StatusWorking, State: proto.StateWorking, Starting: true,
+	}
+	row.SetAliases([]string{agent.SessionID})
+	return row
+}
+
 func TestOwnerResultArchivedAgent(t *testing.T) {
 	t.Run("closed transcript accepts in cardless original supervision round", func(t *testing.T) {
 		s, _, _, todo, at := archivedOwnerDeliveryTask(t, true)
@@ -70,6 +79,77 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
 		assertOwnerResultNotice(t, s, todo, at)
+	})
+
+	t.Run("alias-only live worker is not archived", func(t *testing.T) {
+		s, _, devs, todo, _ := archivedOwnerDeliveryTask(t, true)
+		agent := todo.Agents[0]
+		devs.setSessions(agent.MachineID, []proto.Session{archivedOwnerAliasRow(agent, "pane-alias-live")})
+		if physicalSessionUnlisted(devs, agent.MachineID, agent.SessionID) {
+			t.Fatal("an alias-only live row must not count as an unlisted archived session")
+		}
+		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
+			"verdict": reviewAccepted,
+			"note":    investigationAnswer,
+		}))
+		assertOwnerResultRefused(t, s, todo.ID, err)
+	})
+
+	t.Run("live probe rediscovering alias refuses", func(t *testing.T) {
+		s, _, devs, todo, _ := archivedOwnerDeliveryTask(t, true)
+		agent := todo.Agents[0]
+		row := archivedOwnerAliasRow(agent, "pane-alias-probe")
+		devs.mu.Lock()
+		devs.machines[agent.MachineID].call = func(method string, _ json.RawMessage) (any, error) {
+			if method == DeviceSessionsList {
+				return map[string]any{"sessions": []proto.Session{row}}, nil
+			}
+			return map[string]any{}, nil
+		}
+		devs.mu.Unlock()
+
+		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
+			"verdict": reviewAccepted,
+			"note":    investigationAnswer,
+		}))
+		assertOwnerResultRefused(t, s, todo.ID, err)
+	})
+
+	t.Run("alias fork refuses", func(t *testing.T) {
+		s, _, devs, todo, _ := archivedOwnerDeliveryTask(t, true)
+		agent := todo.Agents[0]
+		rows := []proto.Session{
+			archivedOwnerAliasRow(agent, "pane-alias-fork-a"),
+			archivedOwnerAliasRow(agent, "pane-alias-fork-b"),
+		}
+		devs.setSessions(agent.MachineID, rows)
+		devs.mu.Lock()
+		devs.machines[agent.MachineID].call = func(method string, _ json.RawMessage) (any, error) {
+			if method == DeviceSessionsList {
+				return map[string]any{"sessions": rows}, nil
+			}
+			return map[string]any{}, nil
+		}
+		devs.mu.Unlock()
+
+		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
+			"verdict": reviewAccepted,
+			"note":    investigationAnswer,
+		}))
+		assertOwnerResultRefused(t, s, todo.ID, err)
+	})
+
+	t.Run("alias reappearing before commit refuses final guard", func(t *testing.T) {
+		s, _, devs, todo, _ := archivedOwnerDeliveryTask(t, true)
+		delivery := s.ownerResultDelivery(t.Context(), todo.Origin, todo, conclusionInput{Note: investigationAnswer})
+		if delivery == nil || delivery.messageID() == "" {
+			t.Fatal("the archived worker must establish its delivery proof before the final guard")
+		}
+		agent := todo.Agents[0]
+		devs.setSessions(agent.MachineID, []proto.Session{archivedOwnerAliasRow(agent, "pane-alias-commit")})
+		if delivery.current(s, todoNow(s, todo.ID)) {
+			t.Fatal("the final guard accepted after a live pane reappeared through its alias")
+		}
 	})
 
 	t.Run("live probe rediscovering session refuses", func(t *testing.T) {

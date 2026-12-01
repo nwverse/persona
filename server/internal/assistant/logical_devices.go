@@ -784,15 +784,22 @@ func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalC
 }
 
 // physicalSessionUnlisted reports that a live machine's current-connection
-// inventory is known and does not contain session. It performs no I/O, so a
-// transaction guard can use it to reject a session that has reappeared or a
-// machine whose replacement connection has not supplied a list yet.
+// inventory is known and contains neither session nor one of its aliases. Any
+// match, including ambiguous alias forks, makes the worker live and fail-closed.
+// It performs no I/O, so a transaction guard can use it to reject a session that
+// has reappeared or a machine whose replacement connection has not supplied a list yet.
 func physicalSessionUnlisted(physical Devices, machine, session string) bool {
 	if physical == nil {
 		return false
 	}
-	if _, found := physical.Session(machine, session); found {
+	list, known := physical.Sessions(machine)
+	if !known {
 		return false
+	}
+	for _, row := range list {
+		if sessionNamesID(row, session) {
+			return false
+		}
 	}
 	if live, ok := physical.(currentConnectionListState); ok {
 		return live.CurrentConnectionListed(machine)
@@ -841,7 +848,7 @@ func (s *Service) physicalSessionMissing(ctx context.Context, machine, session s
 		}
 	}
 	for _, row := range sessions {
-		if row.SessionID == session {
+		if sessionNamesID(row, session) {
 			return false
 		}
 	}
