@@ -71,13 +71,12 @@ class RealAssistantRepository(
         AssistantManagerChoice.current.value == request.choice
 
     private fun decode(data: JsonObject, request: Request): AssistantSnapshot {
-        val machine = data.string("machine_id")
         val main = data.string("main")
         val conversations = data.array("conversations").map { JsonCodec.decodeFromJsonElement<Session>(it) }
         (conversations.map { it.sessionId } + main).filter { it.isNotEmpty() }
             .forEach { noteConversation(it, request) }
         return AssistantSnapshot(
-            if (machine.isNotEmpty() && main.isNotEmpty()) SessionKey(machine, main) else null,
+            mainSessionOf(data),
             conversations, request.manager, request.owner,
             leaders = directionLeaderCacheOf(data) ?: leadersOf(data),
             directionNames = directionNameCacheOf(data),
@@ -509,8 +508,13 @@ class RealAssistantRepository(
     }
 }
 
-private fun mainSessionOf(data: JsonObject): SessionKey? {
-    val machine = data.string("machine_id")
+/**
+ * The main conversation of `GET /api/v1/assistant`: `main` on the computer Main is routed to (`main_machine_id`, set when
+ * Main runs on a computer other than the default one), else on the default computer (`machine_id`; also what a hub
+ * without `main_machine_id` sends). The web and iOS clients read it the same way (#19434).
+ */
+internal fun mainSessionOf(data: JsonObject): SessionKey? {
+    val machine = data.string("main_machine_id").ifEmpty { data.string("machine_id") }
     val main = data.string("main")
     return if (machine.isNotEmpty() && main.isNotEmpty()) SessionKey(machine, main) else null
 }

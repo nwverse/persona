@@ -1305,22 +1305,22 @@ export struct AgentListPage {
       Row({ space: this.compactRoot ? 0 : 6 }) {
         Stack({ alignContent: Alignment.End }) {
           Scroll(this.quickScroller) {
-            Row({ space: 4 }) {
+            Row({ space: this.compactRoot ? 2 : 4 }) {
               ForEach(this.shownQuickFilters, (key: string) => {
                 Button({ type: ButtonType.Capsule }) {
-                  Row({space:4}) {
+                  Row({space: this.compactRoot ? 3 : 4}) {
                     if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(5).height(5)
                       .fill(key === 'needsYou' ? Colors.needs : key === 'unread' ? Colors.unread : key === 'working' ? Colors.working : Colors.secondary)
-                    Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale))
+                    Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale))
                       .fontWeight(this.workspace.quickFilter === key ? FontWeight.Bold : FontWeight.Normal)
                       .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
                     if (key !== 'all' && this.workspace.filterCounts[key] !== undefined) Text(String(Wire.number(this.workspace.filterCounts,key)))
-                      .fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
-                  }.padding({left:8,right:8,top:4,bottom:4}).borderRadius(Tokens.radiusCapsule)
+                      .fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+                  }.padding({left:this.compactRoot ? 6 : 8,right:this.compactRoot ? 6 : 8,top:4,bottom:4}).borderRadius(Tokens.radiusCapsule)
                     .backgroundColor(this.compactRoot && this.workspace.quickFilter === key ? Colors.selection : Color.Transparent)
                     .animation(Motion.state(this.environment.reduceMotion))
                 }
-                  .height(this.quickHeight()).constraintSize({minWidth:this.quickHeight()}).padding(0)
+                  .height(this.quickHeight()).constraintSize({minWidth:this.compactRoot ? 36 : this.quickHeight()}).padding(0)
                   .backgroundColor(this.compactRoot ? Color.Transparent : this.workspace.quickFilter === key ? Colors.selection : Colors.control)
                   .animation(Motion.state(this.environment.reduceMotion))
                   .accessibilityText(tr(QUICK_LABELS[key]))
@@ -1335,7 +1335,7 @@ export struct AgentListPage {
                     this.revealQuickFilter(key);
                   }).id('agents.quick.' + key)
               }, (key: string) => key)
-            }.padding({left:4,right:18})
+            }.padding({left:4,right:this.compactRoot ? 14 : 18})
           }.width('100%').height(this.quickHeight()).align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
             .id('agents.quick')
           Row()

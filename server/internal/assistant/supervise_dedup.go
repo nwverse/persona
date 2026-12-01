@@ -112,6 +112,7 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 func keyIsNews(kind string) bool {
 	switch kind {
 	case sigLoopNoop, sigParkedDue, sigParkDecided, sigInbox, sigOwnerCannot, sigRecheck, sigUndecidable, sigDeliveryHold, sigFailed, sigStarted, sigAllStopped, sigDecisionReply, sigHandoffResult, sigAgentSendReplies, sigEstimateDue, sigOverdue, sigTimedOut, sigCardlessWait, sigReviewNudge, sigTodoReady, sigPRMerged, sigParentCloseout, sigNeedsUserExternalInfo, sigOutageRecovery, sigRecovered,
+		sigStuck, sigStuckEscalated, // each stuck stretch and its escalation is news (stuck_watch.go)
 		sigCheck: // a check's run, or the owner's answer to its decision: an Agent that only runs tools says the same all along
 		return true
 	}
@@ -126,7 +127,7 @@ func keyIsNews(kind string) bool {
 func keptUntilChange(g superviseSignal) bool {
 	switch g.Kind {
 	case sigReport:
-		return g.Report != upReportQuestion && g.Report != upReportBlocked
+		return strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.Report != upReportQuestion && g.Report != upReportBlocked
 	case sigIdle, sigUnjudged, sigStalled, sigNoProgress, sigLoopNoop, sigReview, sigOrphaned, sigInterrupted, sigOverdue, sigTimedOut:
 		return true
 	}

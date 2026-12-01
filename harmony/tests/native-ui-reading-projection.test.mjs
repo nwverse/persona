@@ -357,7 +357,8 @@ test('the main plan budgets fixed siblings independently of its own rendered edg
   density = 3.5;
   Object.assign(env, { windowWidthPx: 1280, windowHeightPx: 2832, safeBottomPx: 2734, safeTopPx: 136.5 });
   const phone = room(403, 183, 98);
-  assert.ok(Math.abs(phone - 433.72) < 0.5);
+  // Wave 14: compact slab phones (<680vp) cap auto-expanded main Plan Card at 44% of dockRoom so transcript remains visible.
+  assert.ok(Math.abs(phone - Math.round(dock.dockRoom * 0.44)) < 0.5 && phone < 433.72);
   assert.doesNotMatch(method('measuredMainPlanRoom', cards), /cardBottom|measuredDockHeight/);
   assert.doesNotMatch(method('mainDockSpace', conversation), /controlsHeight|editorHeight/);
   main.model.decision = { kind: 'plan' };

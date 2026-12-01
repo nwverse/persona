@@ -20,6 +20,8 @@ class ComposerKeyboardTest {
         expanded: Boolean = false,
         alt: Boolean = false,
         returnKeySends: Boolean = false,
+        canPasteImage: Boolean = false,
+        clipboardHasImage: Boolean = false,
     ) = ComposerKeyInput(
         key = key,
         press = press,
@@ -34,6 +36,8 @@ class ComposerKeyboardTest {
         expandedEditor = expanded,
         altPressed = alt,
         returnKeySends = returnKeySends,
+        canPasteImage = canPasteImage,
+        clipboardHasImage = clipboardHasImage,
     )
 
     @Test fun ordinaryAndShiftReturnStayWithTheField() {
@@ -91,6 +95,36 @@ class ComposerKeyboardTest {
     @Test fun unrelatedKeysAndShortcutHelpPassThrough() {
         assertEquals(ComposerKeyAction.PassThrough, composerKeyAction(input(key = ComposerKey.Other, ctrl = true)))
         assertEquals(ComposerKeyAction.PassThrough, composerKeyAction(input(key = ComposerKey.Other, returnKeySends = true)))
+    }
+
+    @Test fun ctrlAndMetaVPasteImagesOnlyWhenEligibleAndPassTextThrough() {
+        assertEquals(
+            ComposerKeyAction.PasteImage,
+            composerKeyAction(input(key = ComposerKey.Paste, ctrl = true, canPasteImage = true, clipboardHasImage = true)),
+        )
+        assertEquals(
+            ComposerKeyAction.PasteImage,
+            composerKeyAction(input(key = ComposerKey.Paste, meta = true, canPasteImage = true, clipboardHasImage = true)),
+        )
+        // Held key auto-repeat consumes without pasting duplicate images; key-up passes through.
+        assertEquals(
+            ComposerKeyAction.Consume,
+            composerKeyAction(input(key = ComposerKey.Paste, ctrl = true, repeatCount = 1, canPasteImage = true, clipboardHasImage = true)),
+        )
+        assertEquals(
+            ComposerKeyAction.PassThrough,
+            composerKeyAction(input(key = ComposerKey.Paste, ctrl = true, press = ComposerKeyPress.Up, canPasteImage = true, clipboardHasImage = true)),
+        )
+        // Plain V, Alt+Ctrl/Meta+V, plain-text/empty clipboard, disabled/sending/no-service, and active IME composition pass through.
+        for (passthrough in listOf(
+            input(key = ComposerKey.Paste, canPasteImage = true, clipboardHasImage = true),
+            input(key = ComposerKey.Paste, ctrl = true, alt = true, canPasteImage = true, clipboardHasImage = true),
+            input(key = ComposerKey.Paste, meta = true, alt = true, canPasteImage = true, clipboardHasImage = true),
+            input(key = ComposerKey.Paste, ctrl = true, canPasteImage = true, clipboardHasImage = false),
+            input(key = ComposerKey.Paste, meta = true, canPasteImage = true, clipboardHasImage = false),
+            input(key = ComposerKey.Paste, ctrl = true, canPasteImage = false, clipboardHasImage = true),
+            input(key = ComposerKey.Paste, ctrl = true, composing = true, canPasteImage = true, clipboardHasImage = true),
+        )) assertEquals(ComposerKeyAction.PassThrough, composerKeyAction(passthrough))
     }
 
     @Test fun breakTypedRecognizesOnlyASingleInsertedNewline() {

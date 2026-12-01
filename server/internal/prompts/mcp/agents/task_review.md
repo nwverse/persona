@@ -4,7 +4,7 @@ For accepted outcome=done, check each done_when once (met=true, evidence or arti
 
 Give accepted outcome/reason/link (direct PR/MR/doc if available). Read-only acceptance: visible reply after latest Agent turn, or result in reason/note in original chat. Hub passes verification unless user_check. Reversible needs_user defaults to recommend at 24h/deadline; recheck at 24h. can_wait needs low cost, nobody blocked today, no deadline <12h. Clarify owner replies without repeating or acting irreversibly/externally.
 
-Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.{{template "shared/mcp_language" .}}
+Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. To cancel an investigation follow-up at the owner's explicit decision, pass owner_cancel_decision_id from that follow-up and explain the choice in note; the same supervisor must own its source findings. The source retains the binding and owner-abandonment record; no completion is fabricated. Viewing alone permits untouched cancellation.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -18,6 +18,10 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     "verdict": {
       "type": "string",
       "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "findings"]
+    },
+    "owner_cancel_decision_id": {
+      "type":"string",
+      "description":"cancelled only: exact current owner-answer decision ID on this follow-up, interpreted by its supervisor as cancelling it. Requires note. Records owner abandonment on source findings before closing; never counts as completion."
     },
     "findings_review": {
       "type": "object",
