@@ -363,3 +363,16 @@ it("keeps AGY available when only one model is quota exhausted", async () => {
   await flush();
   expect(onPick).toHaveBeenCalled();
 });
+
+it("does not disable healthy effort variants when one AGY tier is exhausted", async () => {
+  const onPick = vi.fn(async () => true);
+  const provider: PanelProvider = { ...agy, models: agy.models!.map((m) => m.defaultEffort === "high" ? { ...m, unavailable: "Quota exhausted" } : m) };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-low" } }} scope="assistant" onPick={onPick} />));
+  await flush();
+  const exhausted = rows().find((r) => r.dataset.panelRow === "model:agy\ngemini-4-neon-high")!;
+  expect(exhausted.getAttribute("aria-disabled")).toBe("true");
+  expect(levels().map((b) => b.dataset.panelLevel)).toEqual(["low", "medium", "xhigh"]);
+  act(() => levels().find((b) => b.dataset.panelLevel === "xhigh")!.click());
+  await flush();
+  expect(onPick).toHaveBeenCalledWith({ provider: "agy", model: "gemini-4-neon-xhigh" });
+});
