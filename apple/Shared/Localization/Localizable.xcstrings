@@ -1,6 +1,102 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@ · %lld / %lld": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$lld / %3$lld"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@ – %@": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ – %2$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@: %lld messages, most at %@": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@: %2$lld messages, most at %3$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@：メッセージ %2$lld 件、最多は %3$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@：%2$lld 条消息，最多在 %3$@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "%@: no messages": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: no messages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：メッセージなし"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：没有消息"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld files have uncommitted changes. They stay in the folder.": {
       "extractionState": "manual",
       "localizations": {
@@ -24,6 +120,66 @@
         }
       }
     },
+    "%lld to-dos [Weekly Review]": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-do"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld to-dos"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ToDo %lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件待办"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "A source that is off is left out, and the review says so on its last page.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A source that is off is left out, and the review says so on its last page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフにしたソースは読まれず、レビューの最後のページにそう書かれます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关掉的来源不会被读，回顾最后一页会写明。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Also show chat app sessions (BotMux)": {
       "extractionState": "manual",
       "localizations": {
@@ -46,6 +202,30 @@
           }
         }
       }
+    },
+    "And %lld more": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "And %lld more"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか %lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %lld 项"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "archivedAgents.empty": {
       "extractionState": "manual",
@@ -622,6 +802,30 @@
         }
       }
     },
+    "Day [Weekly Review]": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Day"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "曜日"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "星期"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Decoded [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -713,6 +917,54 @@
           }
         }
       }
+    },
+    "Every Week": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "毎週"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Failed [Weekly Review]": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未作成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未生成"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Final reply sent to Lark [BotMux]": {
       "extractionState": "manual",
@@ -852,6 +1104,78 @@
         }
       }
     },
+    "Next Page": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next Page"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次のページ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一页"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No reviews yet.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No reviews yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだレビューはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有回顾。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Off by default. You can always review your week now, below.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off by default. You can always review your week now, below."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "初期設定はオフです。下の「今週を振り返る」でいつでも作成できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。随时可以在下面「回顾这一周」。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Open Orca on that computer to reconnect.": {
       "extractionState": "manual",
       "localizations": {
@@ -920,6 +1244,150 @@
           }
         }
       }
+    },
+    "Persona is looking back over your last seven days. This page updates by itself.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona is looking back over your last seven days. This page updates by itself."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が直近 7 日間を振り返っています。このページは自動で更新されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 正在回看你最近七天。这一页会自己更新。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Persona looks back over your last seven days: what got done, what hasn’t moved, where the work went and when you were busy.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona looks back over your last seven days: what got done, what hasn’t moved, where the work went and when you were busy."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が直近 7 日間を振り返ります：できたこと、止まっていること、力を注いだところ、忙しかった時間帯。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 回看你最近七天：做成了什么、卡在哪、精力花在哪、什么时候在忙。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Prepare a Review Every Week": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prepare a Review Every Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "毎週レビューを作成する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周自动生成回顾"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Preparing": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "準備中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "整理中"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Preparing your review…": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing your review…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューを準備しています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在整理你的回顾…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Previous Page": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous Page"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前のページ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一页"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Quoted message [BotMux]": {
       "extractionState": "manual",
@@ -1013,6 +1481,30 @@
         }
       }
     },
+    "Review My Week": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review My Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週を振り返る"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾这一周"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Review what Persona remembers here or correct it in a chat.": {
       "extractionState": "manual",
       "localizations": {
@@ -1036,6 +1528,30 @@
         }
       }
     },
+    "Reviews": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reviews"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Sent to Lark [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -1058,6 +1574,30 @@
           }
         }
       }
+    },
+    "settings.search.weekly_review": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "weekly review, retrospective, look back, week summary"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週次レビュー 振り返り 1週間のまとめ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周回顾 周回顾 复盘 回顾一周"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Shows the name of the tab the agent runs in. Syncs across your devices.": {
       "extractionState": "manual",
@@ -1288,6 +1828,78 @@
           }
         }
       }
+    },
+    "This review couldn’t be prepared.": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This review couldn’t be prepared."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このレビューを作成できませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这份回顾没能生成。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Times only, never what you wrote": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Times only, never what you wrote"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時刻のみ。内容は読みません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只看时间，从不读内容"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Titles, projects, and when each was made, changed and finished": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Titles, projects, and when each was made, changed and finished"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タイトル、プロジェクト、作成・変更・完了の日時"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标题、所属项目，以及新建、改动和完成的时间"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Triggered message [BotMux]": {
       "extractionState": "manual",
@@ -229283,6 +229895,30 @@
       },
       "extractionState": "manual"
     },
+    "Weekly Review": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekly Review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週次レビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周回顾"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Weight [Health Home]": {
       "extractionState": "manual",
       "localizations": {
@@ -229511,6 +230147,30 @@
           }
         }
       }
+    },
+    "What the Review Reads": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What the Review Reads"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューが読むもの"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾读哪些内容"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "What This Computer Can Do": {
       "localizations": {
@@ -230559,6 +231219,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "Persona 和飞书里驱动的 Agent 要你回答、批准时，在飞书里发卡片，点一下就行"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "When You Wrote to Persona": {
+      "comment": "Weekly review (docs/assistant/weekly-review.md)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When You Wrote to Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona にメッセージを送った時刻"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你给 Persona 发消息的时间"
           }
         }
       },

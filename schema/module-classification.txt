@@ -336,6 +336,7 @@ apple apple/Modules core
 apple apple/Modules/Health health
 apple apple/Modules/ScreenShare screen-share
 apple apple/Modules/Voice voice
+apple apple/Modules/WeeklyReview weekly-review
 apple apple/PersonaCallIntents voice
 apple apple/PersonaLink screen-share
 # The independent pairing/menu-bar UI belongs to the core, not the optional screen-sharing feature.
