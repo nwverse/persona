@@ -195,6 +195,35 @@ func (s *service) prepare(ctx context.Context, id assistantwire.WeeklyReviewID) 
 	}
 	if err := s.records().put(ctx, out); err != nil {
 		s.logf("save %s: %v", id, err)
+		return
+	}
+	s.announce(ctx, out, l, loc)
+}
+
+// announce pushes the owner once when the week's scheduled review is ready; a tap opens it, with its meeting times
+// (#19126). A review the owner prepared by hand is not pushed: they are on its page. s.mu is held.
+func (s *service) announce(ctx context.Context, r assistantwire.WeeklyReview, l i18n.Lang, loc *time.Location) {
+	if r.State != assistantwire.WeeklyReviewStateReady {
+		return
+	}
+	if week, err := s.records().scheduled(ctx); err != nil || week != r.ID {
+		return
+	}
+	if done, err := s.records().pushed(ctx); err != nil || done == r.ID {
+		return
+	}
+	end, err := time.Parse(time.RFC3339, r.To)
+	if err != nil {
+		return
+	}
+	_, _, _, week := windowAt(end, loc)
+	title := i18n.T(l, "weekly-review.ready_push_title", i18n.Args{"week": week})
+	if err := s.port.Push(ctx, title, i18n.T(l, "weekly-review.ready_push_body"), "/reviews/"+string(r.ID)); err != nil {
+		s.logf("push %s: %v", r.ID, err)
+		return
+	}
+	if err := s.records().markPushed(ctx, r.ID); err != nil {
+		s.logf("keep %s as pushed: %v", r.ID, err)
 	}
 }
 
