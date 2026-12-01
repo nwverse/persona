@@ -335,7 +335,7 @@ func (w *orcaWorktreeFixture) orcaProjects(kind string, extra ...map[string]any)
 		id := fmt.Sprintf("added%d", len(projects))
 		projects[id] = project{path, "git"}
 		row := orcarttest.Worktree(id+"::"+path, path, "refs/heads/"+branchOfPath(path))
-		row["isMainWorktree"], row["hostId"], row["repoId"] = false, "local", id
+		row["isMainWorktree"], row["hostId"], row["repoId"], row["worktreeInstanceId"] = false, "local", id, id+"-instance"
 		rows = append(rows, row)
 		w.o.SetWorktrees(rows...)
 		return map[string]any{"repo": map[string]any{"id": id, "path": path, "kind": "git"}}

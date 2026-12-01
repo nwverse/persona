@@ -7,10 +7,11 @@ package node
 //	PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v
 //
 // PERSONA_ORCA_ISO_SERVER is an Orca server install: the directory holding orcad/orcad-server.js and
-// runtimes/node-*/bin/node (Orca 1.4.277 checked). Each test starts its own headless Orca server with a temporary HOME,
+// runtimes/node-*/bin/node (Orca 1.4.277 and 1.4.284 checked). Each test starts its own headless Orca server with a temporary HOME,
 // profile and loopback port, and drives Persona's own Orca host and client against it: a terminal opened for a start,
 // a program started in it, text typed and keys pressed, the terminal closed; a pane split and the new one closed, a tab
-// renamed, a tab closed whole, the worktree renamed; a worktree made and removed. Nothing reaches the user's Orca: the
+// renamed, a tab closed whole, the worktree renamed; a worktree made and removed, a folder project's made with Git and removed
+// (#13363). Nothing reaches the user's Orca: the
 // client is pinned to the temporary runtime's metadata, nothing is written unless that metadata, the runtime that
 // answers and the process it names are the temporary ones, the process scan keeps only processes with the temporary
 // HOME, and at the end only processes with that HOME are stopped, each by PID after checking its environment, never by
@@ -520,6 +521,16 @@ func TestOrcaIsolatedFolderProjectWorktree(t *testing.T) {
 	if !listed {
 		t.Fatalf("Orca does not list %s under the folder project's workspace", created.SpaceID)
 	}
+	// The Agent's tab opens in it by its id, as a start's does.
+	tab, err := o.h.CreateSlot(ctx, created.SpaceID, created.Path, "iso-task")
+	if err != nil || tab.SpaceID != created.SpaceID {
+		t.Fatalf("open the task's terminal there: %+v %v", tab, err)
+	}
+	o.inFront(t, tab.Pane, "cat", false) // the shell is up
+	if err := o.h.Close(ctx, tab.Pane, tab.SpaceID, tab.SlotID); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	o.terminalGone(t, "the task's terminal closed", func(term orcart.Terminal) bool { return term.PaneKey() == tab.Pane.ID })
 
 	n := &Node{home: o.home, paths: map[string]string{}, agents: map[string]host.Agent{}, panes: map[string]string{},
 		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
