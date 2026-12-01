@@ -782,16 +782,21 @@ export struct AgentListPage {
         Row({ space: 6 }) {
           Text(this.groupTitle(binding.value))
             .fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
-          Text(String(binding.value.totalRowCount)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+          Text(String(this.groupHeaderCount(binding.value))).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
           Blank().layoutWeight(1)
           SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
             .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
         }.width('100%').constraintSize({ minHeight: 44 })
       }.width('100%').padding({ left: 4, right: 5 }).backgroundColor(Color.Transparent)
         .accessibilityText(this.groupTitle(binding.value) + ' · ' +
-          String(binding.value.totalRowCount) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
+          String(this.groupHeaderCount(binding.value)) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
         .onClick(() => this.workspace.toggleFold(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
     }.width('100%').padding({ top: 6 }).alignItems(HorizontalAlign.Start)
+  }
+  private groupHeaderCount(group: AgentWorkspaceGroup): number {
+    const held = group.id === 'state/done' || group.id === 'state/unread' || group.id === 'state/just_finished'
+      ? group.heldSeenIds.length : 0;
+    return Math.max(0, group.totalRowCount - held);
   }
   @Builder activityTotal(value:number) {
     Text(String(value)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(Colors.secondary)
@@ -1584,7 +1589,7 @@ export struct AgentListPage {
           SymbolGlyph($r('sys.symbol.xmark'))
             .fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale))
             .fontColor([Colors.secondary])
-          Text(tr('agents_clear_seen').replace('{count}', String(this.workspace.keptSeenCount)))
+          Text(tr('agents_clear_seen').replace('{count}', String(this.workspace.clearSeenCount())))
             .fontSize(15)
             .maxFontScale(Tokens.interfaceScaleFor(15))
             .fontWeight(FontWeight.Medium)
@@ -1885,7 +1890,7 @@ export struct AgentListPage {
         if (!this.externalSearchControls && shouldShowPersonalAgentsHeading(this.workspace.quickFilter, this.workspace.search, this.personalAgentCount)) this.personalAgentsHeadingRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.agentIntroducedUnreadCount > 0) this.agentIntroducedUnreadRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.unreadShownRows.length > 0) this.markAllSeenRow()
-        if (this.workspace.quickFilter === 'unread' && this.workspace.keepSeenUnread && this.workspace.keptSeenCount > 0) this.clearSeenRow()
+        if (this.workspace.clearSeenCount() > 0 && (this.workspace.heldSeenCount > 0 || (this.workspace.quickFilter === 'unread' && this.workspace.keepSeenUnread))) this.clearSeenRow()
         ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
             ListItemGroup({ header: () => this.groupHeader(binding) }) {
               ForEach(this.displayRows(binding), (rowBinding: BoundAgentRow) => this.groupRow(rowBinding, binding.value.id,

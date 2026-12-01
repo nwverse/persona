@@ -178,14 +178,52 @@ test('keepSeenUnread keptSeenCount counts only kept seen rows and clearFilterKep
   assert.equal(workspace.keptSeenCount, 0);
   assert.deepEqual(workspace.visibleRows().map((r) => r.id), ['u1', 'u2']);
 
-  // Mark u1 seen while viewing unread: u1 stays visible and keptSeenCount becomes 1
+  // Mark u1 seen while viewing unread: u1 stays in place inside state/done (ahead of older u2) and keptSeenCount becomes 1
   client.sessions = [sessionRow('u1', 'idle', '2026-11-26T05:00:00Z'), u2];
   workspace.update(client);
   assert.equal(workspace.keptSeenCount, 1);
-  assert.deepEqual(workspace.visibleRows().map((r) => [r.id, r.state]), [['u2', 'unread'], ['u1', 'idle']]);
+  assert.equal(workspace.heldSeenCount, 1);
+  assert.deepEqual(workspace.groups.map((g) => g.id), ['state/done']);
+  assert.deepEqual(workspace.groups[0].heldSeenIds, ['work|m1|u1']);
+  assert.deepEqual(workspace.visibleRows().map((r) => [r.id, r.state]), [['u1', 'idle'], ['u2', 'unread']]);
 
-  // Clear seen removes u1 and drops keptSeenCount back to 0 while keeping u2
+  // Clear seen removes u1 and drops keptSeenCount/heldSeenCount back to 0 while keeping u2
   workspace.clearFilterKept();
   assert.equal(workspace.keptSeenCount, 0);
+  assert.equal(workspace.heldSeenCount, 0);
   assert.deepEqual(workspace.visibleRows().map((r) => r.id), ['u2']);
+});
+
+test('opening an Unread or Just finished row holds it in place across freeze rebuilds until pull-to-refresh or Clear seen (#12583)', async () => {
+  const u1 = sessionRow('u1', 'unread', '2026-11-26T05:00:00Z');
+  const u2 = sessionRow('u2', 'unread', '2026-11-26T04:59:00Z');
+  const seenBefore = sessionRow('old', 'idle', '2026-11-26T05:05:00Z');
+  const { client } = makeFixture([u1, u2, seenBefore]);
+  const workspace = createAgentWorkspace();
+  await workspace.open(client);
+
+  assert.deepEqual(workspace.groups.map((g) => g.id), ['state/done', 'state/idle']);
+  assert.deepEqual(workspace.visibleRows().map((r) => r.id), ['u1', 'u2']);
+
+  // Tap u1 to open its chat: selectRow holds it in seenThisVisit, entering detail freezes, optimistic seen marks it idle.
+  workspace.selectRow(u1);
+  workspace.setReadingDetail(true);
+  client.sessions = [sessionRow('u1', 'idle', '2026-11-26T05:00:00Z'), u2, seenBefore];
+  workspace.update(client, true);
+  assert.deepEqual(workspace.visibleRows().map((r) => [r.id, r.state]), [['u1', 'idle'], ['u2', 'unread']]);
+  assert.equal(workspace.heldSeenCount, 1);
+  assert.equal(workspace.clearSeenCount(), 1);
+
+  // Returning from chat keeps u1 in place in state/done (drawn as Seen, excluded from unreadShownRows) until refresh.
+  workspace.setReadingDetail(false);
+  assert.deepEqual(workspace.groups.map((g) => g.id), ['state/done', 'state/idle']);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => [r.id, r.state]), [['u1', 'idle'], ['u2', 'unread']]);
+  assert.deepEqual(workspace.groups[0].heldSeenIds, ['work|m1|u1']);
+  assert.deepEqual(workspace.unreadShownRows.map((r) => r.id), ['u2']);
+
+  // Pull-to-refresh releases visit-held rows so u1 folds into state/idle.
+  await workspace.refresh(client);
+  assert.equal(workspace.heldSeenCount, 0);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => r.id), ['u2']);
+  assert.deepEqual(workspace.groups[0].heldSeenIds, []);
 });
