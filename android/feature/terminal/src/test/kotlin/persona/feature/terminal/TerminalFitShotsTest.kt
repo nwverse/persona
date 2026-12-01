@@ -46,9 +46,11 @@ class TerminalFitShotsTest {
         override val features = MutableStateFlow(setOf("terminal_stream", "terminal_control", "terminal_fit"))
         override val events = MutableSharedFlow<ServerEvent>(replay = 1)
         override fun subscribe(key: SessionKey, epoch: String?, after: Int, size: TerminalSize?, takeover: Boolean) = true
-        // The computer decides the size it gives (Orca keeps a fit within its bounds): 44 × 30 here, whatever the view's grid.
-        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean) =
-            events.tryEmit(TerminalControlEvent(key.machineId, key.sessionId, "fitted", 44, 30))
+        var asked = false
+        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean): Boolean {
+            asked = true
+            return true
+        }
         override fun unsubscribe(key: SessionKey) = Unit
         override fun input(key: SessionKey, text: String, size: TerminalSize?, scroll: Int, at: TerminalCellPosition?, click: TerminalCellPosition?) = false
         override suspend fun screen(key: SessionKey) = TerminalScreen(
@@ -72,6 +74,10 @@ class TerminalFitShotsTest {
             }
         }
         fun settle() { repeat(8) { rule.mainClock.advanceTimeBy(250); Thread.sleep(20) }; rule.mainClock.advanceTimeByFrame() }
+        settle()
+        check(transport.asked) { "the page did not ask for the fit" }
+        // The hub's answer: the computer decides the size it gives (Orca keeps a fit within its bounds), 44 × 30 here.
+        check(transport.events.tryEmit(TerminalControlEvent("lab", "s1", "fitted", 44, 30)))
         for (s in AppStyle.entries) for (d in listOf(false, true)) {
             style = s; dark = d
             settle()
