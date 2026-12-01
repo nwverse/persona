@@ -173,5 +173,12 @@
   "err_lark_agent_launcher": "Lark /agent にはバックグラウンド実行に対応するランチャー（Claude Code、Codex、またはアシスタント対応ランタイム）か Messages API 接続が必要です。",
   "status_circuit_open": "エラー率が高いため（{failures}/{calls}）、{until} まで一時停止中です",
   "status_circuit_open_fallback": "エラー率が高いため（{failures}/{calls}）、{until} まで予備 {fallback} に切り替えています",
-  "status_circuit_half_open": "直近 {failures}/{calls} 件失敗のため復旧プローブ中です"
+  "status_circuit_half_open": "直近 {failures}/{calls} 件失敗のため復旧プローブ中です",
+  "perm_source_explicit": "「{purpose}」専用に設定",
+  "perm_source_parent": "「{parent}」から継承",
+  "perm_source_safety_boundary": "安全境界（フルアクセスを継承しない）",
+  "perm_source_global_default": "全体のデフォルト権限",
+  "perm_source_implicit_bypass": "全体デフォルト未設定時の暗黙フォールバック",
+  "perm_source_launcher_default": "ランチャーのデフォルト",
+  "err_permission_mode_meeting_room": "会議中チャットは制限付きゲストとして実行されるため、権限モードは設定できません"
 }

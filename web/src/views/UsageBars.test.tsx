@@ -67,21 +67,26 @@ describe("the sidebar's usage strip", () => {
     // all samples older than three days
     expect(renderToStaticMarkup(<UsageBars accounts={[account("a", 10, 10, { sampled_at: iso(-80 * H) })]} now={NOW} />)).toBe("");
   });
-  it("shows the two lowest-headroom accounts with remaining width, remainingTone color, and explicit remaining prefix", () => {
+  it("shows the two lowest-headroom accounts as single-row circular progress rings with remainingTone color and localized tooltips", () => {
     // a: r=80 (green), b: r=15 (orange), c: r=40 (green), d: r=98 used -> r=2 (red)
     const html = renderToStaticMarkup(<UsageBars accounts={[account("a", 10, 20), account("b", 85, 30), account("c", 50, 60), account("d", 98, 10)]} now={NOW} />);
     expect(html.match(/role="progressbar"/g)).toHaveLength(2);
+    expect(html.match(/data-usage-ring="true"/g)).toHaveLength(2);
     expect(html).toContain("账号 d");
     expect(html).toContain("账号 b");
     expect(html).not.toContain("账号 a");
     expect(html).not.toContain("账号 c");
     expect(html).toContain("剩 2%");
     expect(html).toContain("剩 15%");
-    expect(html).toMatch(/bg-red[^>]*style="width:2%/);
-    expect(html).toMatch(/bg-orange[^>]*style="width:15%/);
+    expect(html).toContain(">2%<");
+    expect(html).toContain(">15%<");
+    expect(html).toMatch(/aria-valuenow="2"[^>]*data-tone="red"/);
+    expect(html).toMatch(/aria-valuenow="15"[^>]*data-tone="orange"/);
+    expect(html).toContain("text-red");
+    expect(html).toContain("text-orange");
     expect(html).toContain('aria-expanded="false"');
   });
-  it("ranks protected accounts by headroom h = r - R and localizes collapsed remaining prefixes across zh-Hans, en, ja", async () => {
+  it("ranks protected accounts by headroom h = r - R and localizes collapsed remaining tooltips across zh-Hans, en, ja", async () => {
     const prot = account("prot", 70, 20, { name: "Protected seat" });
     prot.windows[0].protect_percent = 80; // r=30, R=20, h=10 -> orange
     const low = account("low", 85, 10, { name: "Raw low" }); // r=15, R=0, h=15 -> orange
@@ -100,7 +105,7 @@ describe("the sidebar's usage strip", () => {
         expect(html.indexOf("Protected seat")).toBeLessThan(html.indexOf("Raw low"));
         expect(html).toContain(wantProt);
         expect(html).toContain(wantLow);
-        expect(html).toMatch(/bg-orange[^>]*style="width:30%/);
+        expect(html).toMatch(/aria-valuenow="30"[^>]*data-tone="orange"/);
       } finally {
         await initI18n("zh-Hans");
       }
@@ -134,7 +139,7 @@ describe("the sidebar's usage strip", () => {
     expect(html).toContain("Antigravity");
     expect(html).toContain("剩 62%");
     expect(html).not.toContain("剩 0%");
-    expect(html).toMatch(/bg-green[^>]*style="width:62%/);
+    expect(html).toMatch(/aria-valuenow="62"[^>]*data-tone="green"/);
 
     const allDepleted: UsageAccount = {
       ...multiPool,
@@ -146,7 +151,8 @@ describe("the sidebar's usage strip", () => {
     };
     const depletedHtml = renderToStaticMarkup(<UsageBars accounts={[allDepleted]} now={NOW} />);
     expect(depletedHtml).toContain("剩 0%");
-    expect(depletedHtml).toMatch(/bg-red[^>]*style="width:0%/);
+    expect(depletedHtml).toMatch(/aria-valuenow="0"[^>]*data-tone="red"/);
+    expect(depletedHtml).toContain("conic-gradient(currentColor 0%");
   });
   it("toggles the right-hand usage side panel on click, keeps it open on inside clicks, and closes on toggle", async () => {
     const host = document.createElement("div");
@@ -690,12 +696,13 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripBtn().querySelectorAll('[role="progressbar"]')).toHaveLength(1);
       expect(stripBtn().textContent).toContain("Antigravity · Gemini Models");
       expect(stripBtn().textContent).toContain("7d");
-      expect(stripBtn().textContent).toContain("剩 75%");
+      expect(stripBtn().textContent).toContain("75%");
       expect(stripBtn().textContent).not.toContain("12%");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("75");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("Antigravity · Gemini Models 7d");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("剩余 75%");
       expect(stripBtn().querySelector(`[data-usage-window="${gemini7dPin}"]`)?.getAttribute("title")).toContain("MacBook");
+      expect(stripBtn().querySelector(`[data-usage-window="${gemini7dPin}"]`)?.getAttribute("title")).toContain("剩 75%");
 
       // Also pin DeepSeek balance and Codex Pro 7d (30% used -> 70% remaining): exact pinned order is preserved
       await act(async () => document.querySelector<HTMLButtonElement>('[data-usage-pin="ds"]')!.click());
@@ -705,7 +712,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripText.indexOf("Antigravity · Gemini Models")).toBeLessThan(stripText.indexOf("CNY 12.34"));
       expect(stripText.indexOf("CNY 12.34")).toBeLessThan(stripText.indexOf("Codex Pro"));
       expect(stripBtn().querySelectorAll('[role="progressbar"]')).toHaveLength(2);
-      expect(stripBtn().textContent).toContain("剩 70%");
+      expect(stripBtn().textContent).toContain("70%");
       expect(stripBtn().textContent).not.toContain("15%");
 
       // If Gemini Models 7d disappears from live data, surviving pins stay rendered; popover counts 2 live items
@@ -727,8 +734,8 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       await act(async () => document.querySelector<HTMLButtonElement>(`[data-usage-pin-window="${codex7dPin}"]`)!.click());
       expect(localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY)).toBe(JSON.stringify([gemini7dPin]));
       expect(document.querySelector("[data-usage-pinned-bar]")?.textContent).toContain("固定项暂不可用");
-      expect(stripBtn().textContent).toContain("Codex Pro剩 15%");
-      expect(stripBtn().textContent).toContain("Antigravity剩 88%");
+      expect(stripBtn().textContent).toContain("Codex Pro15%");
+      expect(stripBtn().textContent).toContain("Antigravity88%");
       expect(stripBtn().textContent).not.toContain("Gemini Models");
 
       // Reset to automatic clears stored pins
@@ -767,7 +774,8 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       // Pin agy 7d (20% used -> 80% remaining) despite setItem throwing: UI updates and stays updated across further toggles
       await act(async () => document.querySelector<HTMLButtonElement>(`[data-usage-pin-window="${agy7dPin}"]`)!.click());
       expect(stripBtn().textContent).toContain("Antigravity");
-      expect(stripBtn().textContent).toContain("剩 80%");
+      expect(stripBtn().textContent).toContain("80%");
+      expect(stripBtn().querySelector(`[data-usage-window="${agy7dPin}"]`)?.getAttribute("title")).toContain("剩 80%");
 
       // Unpin codex: only agy 7d remains instead of reverting to stored '["codex"]'
       await act(async () => document.querySelector<HTMLButtonElement>('[data-usage-pin="codex"]')!.click());

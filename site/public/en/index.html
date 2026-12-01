@@ -270,6 +270,8 @@ h1 .say path{fill:none;stroke:var(--cheek);stroke-width:7;stroke-linecap:round}
 .path h3{margin:0 0 8px;font-size:20px}
 .path p{margin:0 0 18px;font-size:15px;line-height:1.7;color:var(--body)}
 .path .btn{margin-top:auto;padding:13px 18px;font-size:15px}
+.path-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:auto}
+.path-actions .btn{margin-top:0}
 .path.first{background:var(--cheek-tint)}
 .cmd{position:relative;width:100%;margin:0 0 14px;padding:12px 44px 12px 14px;background:var(--ink);color:#E9E8F0;border-radius:14px;font:400 12.5px/1.6 var(--mono)}
 /* One line that scrolls sideways (a narrow screen must not break the address); the copy button stays put outside it. */
@@ -696,8 +698,10 @@ html:not(.js) .sw::after,.ext.in .sw::after{transform:translateX(16px)}
         <li><b>Connect your computers</b><span>If Claude Code is already installed on the hub machine, that machine becomes your first computer. To add others, click “Add computer” in the web app and follow the on-screen instructions.</span></li>
         <li><b>Connect a model</b><span>Use your existing Claude Code setup, or paste an API key.</span></li>
       </ol>
-      <a class="btn btn-paper" href="https://github.com/nwverse/persona/blob/main/docs/operations/getting-started.md" target="_blank" rel="noopener">Read the full installation guide</a>
-      <a class="btn btn-paper" href="/en/releases/">Download other releases</a>
+      <div class="path-actions">
+        <a class="btn btn-paper" href="https://github.com/nwverse/persona/blob/main/docs/operations/getting-started.md" target="_blank" rel="noopener">Read the full installation guide</a>
+        <a class="btn btn-paper" href="/en/releases/">Download other releases</a>
+      </div>
     </div>
   </div>
 </section>
