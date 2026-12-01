@@ -684,11 +684,45 @@ export struct KnowledgeWorkspacePage {
         Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => { this.workspace.setKind(kind); });
       }).id('knowledge.kind.'+kind)
   }
+  @Computed get compactKinds(): boolean {
+    return !!this.landingMenu || (this.rootWidth > 0 && this.rootWidth < 600);
+  }
   @Builder kindBar() {
-    Flex({wrap:FlexWrap.Wrap,space:{main:LengthMetrics.vp(this.kindsLayout===2 ? 4 : this.kindsLayout===0 ? 8 : 6),cross:LengthMetrics.vp(8)}}) {
-      ForEach(this.visibleKinds(),(kind:string)=>{ this.kindChip(kind) },(kind:string)=>kind)
-    }.width('100%').onAreaChange((_previous:Area,area:Area)=>{ const width=Number(area.width);if (width!==this.kindsWidth)this.kindsWidth=width; })
-      .id('knowledge.kinds')
+    if (this.compactKinds) {
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Row({ space: Tokens.spaceS }) {
+            ForEach(this.visibleKinds(), (kind: string) => { this.kindChip(kind); }, (kind: string) => kind)
+          }
+          .padding({ right: 20 })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Start)
+        .width('100%')
+        .id('knowledge.kinds')
+
+        Row()
+          .width(24)
+          .height(38)
+          .linearGradient({
+            direction: GradientDirection.Right,
+            colors: [
+              [Colors.groupedTransparent, 0],
+              [Colors.grouped, 1]
+            ]
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+      }
+      .width('100%')
+      .onAreaChange((_previous: Area, area: Area) => { const width = Number(area.width); if (width !== this.kindsWidth) this.kindsWidth = width; })
+    } else {
+      Flex({wrap:FlexWrap.Wrap,space:{main:LengthMetrics.vp(this.kindsLayout===2 ? 4 : this.kindsLayout===0 ? 8 : 6),cross:LengthMetrics.vp(8)}}) {
+        ForEach(this.visibleKinds(),(kind:string)=>{ this.kindChip(kind) },(kind:string)=>kind)
+      }.width('100%').onAreaChange((_previous:Area,area:Area)=>{ const width=Number(area.width);if (width!==this.kindsWidth)this.kindsWidth=width; })
+        .id('knowledge.kinds')
+    }
   }
   @Builder tagFilter() {
     if (this.workspace.tags.length || this.workspace.tag) {
@@ -728,8 +762,9 @@ export struct KnowledgeWorkspacePage {
       }.width('100%').onAreaChange((_:Area,area:Area)=>{this.filterWidth=Number(area.width);})
       if (!this.workspace.query.trim()) {
         Column() { this.kindBar() }.width('100%').margin({
-          top:this.landingMenu ? PhoneStyle.formSize(48,41,this.environment.fontScale) : (this.environment.fontScale>1.3 ? 28 : 36),
-          bottom:this.landingMenu ? PhoneStyle.formSize(9,3,this.environment.fontScale) : 0})
+          top: this.compactKinds ? Tokens.spaceS : (this.environment.fontScale > 1.3 ? 28 : 36),
+          bottom: this.compactKinds ? Tokens.spaceXs : 0
+        })
         if (!this.landingMenu && this.separateTagLine() && (this.workspace.tags.length || this.workspace.tag)) this.tagFilter()
       }
       Refresh({ refreshing: $$this.refreshing }) { List() {
@@ -1285,10 +1320,9 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingHeading(key:string) {
-    Row() {
-      Text(tr(key)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Medium)
-        .fontColor(Colors.secondary).width('100%')
-    }.width('100%').constraintSize({minHeight:this.recordingMetric(40.3,47.7)}).padding({left:20,right:20})
+    Column() {
+      PersonaSectionLabel({ text: tr(key) })
+    }.width('100%').padding({ left: Tokens.spaceL, right: Tokens.spaceL })
   }
   @Builder recordingFootnote(key:string) {
     Text(tr(key)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
@@ -1369,29 +1403,31 @@ export struct KnowledgeWorkspacePage {
               if (notes) this.openSafeLink(Wire.text(notes,'extra'));
             }).id('knowledge.recording.imported_notes')
         }
-        this.recordingHeading('phone_kb_confirmed')
-        Column({space:6}) {
-          if (Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned')) Text(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned'))
-            .fontSize(17).fontColor(Colors.ink).width('100%').padding({left:20,right:20,top:4,bottom:4}).copyOption(CopyOptions.LocalDevice).id('knowledge.facts.value')
-          if (!this.workspace.loading && !this.workspace.error && Object.keys(this.workspace.detail).length>0 && !this.workspace.supportsExpectedPinned) Text(tr('phone_conditional_read_only'))
-            .fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:8,bottom:8}).id('knowledge.facts.read_only')
-          if (this.workspace.supportsExpectedPinned) Button({type:ButtonType.Normal}) {
-            Row({space:12}) {
-              SymbolGlyph(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? Symbols.edit : Symbols.plus).fontSize('17vp').fontColor([Colors.link])
-              Text(tr(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? 'recording_facts_edit' : 'phone_kb_add_fact')).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).fontColor(Colors.link)
-            }.width('100%').padding({top:16.15,bottom:16.15})
-          }.width('100%').constraintSize({minHeight:this.recordingMetric(52.3,59.3)})
-            .padding({left:20,right:20,top:0,bottom:0}).backgroundColor(Color.Transparent)
-            .onClick(() => this.openFacts()).id('knowledge.facts.open')
-        }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
-          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
-          .shadow(PhoneStyle.cardElevation(this.environment.dark))
-          .bindSheet(this.facts.open,this.recordingFactsEditor(),{height:this.facts.baseline ? SheetSize.MEDIUM : SheetSize.LARGE,
-            detents:this.facts.baseline ? [SheetSize.MEDIUM,SheetSize.LARGE] : [SheetSize.LARGE,SheetSize.MEDIUM],
-            dragBar:true,showClose:false,backgroundColor:Colors.grouped,keyboardAvoidMode:SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
-            onWillDismiss:(action:DismissSheetAction) => { if (!this.workspace.busy && !this.factsChanged()) { this.facts.close(); action.dismiss(); } }})
-        this.recordingFootnote('phone_kb_fact_note')
-        if (Wire.text(this.workspace.detail,'summary')) {
+        if (this.workspace.supportsExpectedPinned || !!Wire.text(Wire.object(this.workspace.detail, 'meta'), 'pinned')) {
+          this.recordingHeading('phone_kb_confirmed')
+          Column({space:6}) {
+            if (Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned')) Text(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned'))
+              .fontSize(17).fontColor(Colors.ink).width('100%').padding({left:20,right:20,top:4,bottom:4}).copyOption(CopyOptions.LocalDevice).id('knowledge.facts.value')
+            if (!this.workspace.loading && !this.workspace.error && Object.keys(this.workspace.detail).length>0 && !this.workspace.supportsExpectedPinned) Text(tr('phone_conditional_read_only'))
+              .fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:8,bottom:8}).id('knowledge.facts.read_only')
+            if (this.workspace.supportsExpectedPinned) Button({type:ButtonType.Normal}) {
+              Row({space:12}) {
+                SymbolGlyph(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? Symbols.edit : Symbols.plus).fontSize('17vp').fontColor([Colors.link])
+                Text(tr(Wire.text(Wire.object(this.workspace.detail,'meta'),'pinned') ? 'recording_facts_edit' : 'phone_kb_add_fact')).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).fontColor(Colors.link)
+              }.width('100%').padding({top:16.15,bottom:16.15})
+            }.width('100%').constraintSize({minHeight:this.recordingMetric(52.3,59.3)})
+              .padding({left:20,right:20,top:0,bottom:0}).backgroundColor(Color.Transparent)
+              .onClick(() => this.openFacts()).id('knowledge.facts.open')
+          }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
+            .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            .bindSheet(this.facts.open,this.recordingFactsEditor(),{height:this.facts.baseline ? SheetSize.MEDIUM : SheetSize.LARGE,
+              detents:this.facts.baseline ? [SheetSize.MEDIUM,SheetSize.LARGE] : [SheetSize.LARGE,SheetSize.MEDIUM],
+              dragBar:true,showClose:false,backgroundColor:Colors.grouped,keyboardAvoidMode:SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
+              onWillDismiss:(action:DismissSheetAction) => { if (!this.workspace.busy && !this.factsChanged()) { this.facts.close(); action.dismiss(); } }})
+          this.recordingFootnote('phone_kb_fact_note')
+        }
+        if (Wire.text(this.workspace.detail,'summary').trim() && Wire.text(this.workspace.detail,'summary').trim() !== this.workspace.selected.detail.trim()) {
           this.recordingHeading('phone_kb_profile')
           RecordingProfileCard() {
             MarkdownText({text:Wire.text(this.workspace.detail,'summary'),recapReading:true,profileReading:true,
@@ -1434,8 +1470,9 @@ export struct KnowledgeWorkspacePage {
           if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'importance')) Text(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'importance') + ' · ' + tr('knowledge_relevance') + ' ' + String(Wire.number(Wire.object(this.workspace.detail, 'meta'), 'relevance')))
             .fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
           if (this.workspace.selected.detail) Text(this.workspace.selected.detail).fontSize(Tokens.body).width('100%')
-        if (Wire.text(this.workspace.detail, 'summary')) {
-          Column({ space: Tokens.gap }) { Text(tr(this.workspace.selected.path === 'recordings' ? 'knowledge_recording_summary' : 'knowledge_profile')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+        if (Wire.text(this.workspace.detail, 'summary').trim() && Wire.text(this.workspace.detail, 'summary').trim() !== this.workspace.selected.detail.trim()) {
+          Column({ space: Tokens.gap }) {
+            PersonaSectionLabel({ text: tr(this.workspace.selected.path === 'recordings' ? 'knowledge_recording_summary' : 'knowledge_profile') })
             MarkdownText({ text: Wire.text(this.workspace.detail, 'summary'), onLink: (url: string) => this.openSafeLink(url) })
           }.width('100%').alignItems(HorizontalAlign.Start).padding(16).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
@@ -1852,9 +1889,9 @@ export struct KnowledgeWorkspacePage {
   @Builder recordingSection(detail: Binding<Record<string, Object>>) {
     Column({ space: Tokens.gap }) {
       if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
-        Text(tr('knowledge_minutes')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+        PersonaSectionLabel({ text: tr('knowledge_minutes') })
           .id('knowledge.recording.minutes')
-        if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), onLink: (url: string) => this.openSafeLink(url) })
+        if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
         this.minutesDebatesSection(detail.value)
         ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {
           Row({ space: Tokens.gap }) { Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
@@ -1863,7 +1900,7 @@ export struct KnowledgeWorkspacePage {
         }, (action: Record<string, Object>, index: number) => JSON.stringify([index, Wire.text(action, 'id'), JSON.stringify(action)]))
         if (this.selectedActions.length) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_minutes_add_todos')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_minutes_add_todos', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_minutes_add_todos')).bindTips(tr('knowledge_minutes_add_todos')).onClick(() => this.confirmAddTodos())
       } else if (this.minutesWaitLine(detail.value).line !== 'none') {
-        Text(tr('knowledge_minutes')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
+        PersonaSectionLabel({ text: tr('knowledge_minutes') })
         Row({ space: Tokens.gap }) {
           LoadingProgress().width(16).height(16).color(Colors.link)
           Text(this.minutesWaitText(this.minutesWaitLine(detail.value)))
@@ -1877,12 +1914,9 @@ export struct KnowledgeWorkspacePage {
       if (this.transcriptView(detail.value).rows.length > 0 || this.transcriptView(detail.value).trimmedAt || Wire.rows(detail.value, 'segments').length) {
         Column({ space: Tokens.spaceS }) {
           Row({ space: Tokens.spaceS }) {
-            Text(tr('knowledge_transcript') + (this.transcriptView(detail.value).segmentCount > 0 ? ' · ' + String(this.transcriptView(detail.value).segmentCount) : ''))
-              .fontSize(Tokens.body)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.body))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.ink)
-              .layoutWeight(1)
+            PersonaSectionLabel({
+              text: tr('knowledge_transcript') + (this.transcriptView(detail.value).segmentCount > 0 ? ' · ' + String(this.transcriptView(detail.value).segmentCount) : '')
+            }).layoutWeight(1)
 
             if (this.transcriptView(detail.value).rows.length > 0) {
               Button(tr(this.transcriptReviewOpen ? 'close' : 'recording_transcript_review'), { type: ButtonType.Capsule })
