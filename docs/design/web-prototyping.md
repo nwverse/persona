@@ -40,7 +40,7 @@ stitch upload screen /path/to/baseline.png --project <project-id> --title "Task 
 stitch edit screen <reference-screen-id> --project <project-id> --design-system <design-system-id> --prompt "Make only the annotated change; preserve the reference components and layout."
 ```
 
-Keep generated caches and upload metadata outside the worktree. Do not accept service terms on another person's behalf.
+Keep generated caches and upload metadata outside the worktree. Follow the account owner's explicit authorization when completing service onboarding.
 If upload or reference editing is unavailable, report that boundary; a text-only generation is not a screenshot-based edit.
 
 ## 3. Make a bounded change in Stitch
