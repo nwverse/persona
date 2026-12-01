@@ -481,10 +481,12 @@ nonisolated struct AgentListProjection: Sendable {
             }
             let groups = SpaceGroup.build(result.unpinned, byProject: true).map { group in
                 var group = group
-                group.projectFolder = folders[group.id]
+                // A folder's own group (`looseFolder`) is that folder's even where the complete rows joined it to a space.
+                group.projectFolder = folders[group.id] ?? group.looseFolder.map { AgentProjectFolder(machine: group.machineRef, cwd: $0, qualifier: nil) }
                 let scope = aggregateScope(group, settings: settings)
                 result.scopes[group.id] = scope
-                group.bounded = settings.pagedGroups.contains(group.group)
+                // A folder's own group has no hub scope of its own (its scope would count the whole computer): its rows.
+                group.bounded = settings.pagedGroups.contains(group.group) && group.looseFolder == nil
                 return group
             }
             let pinned = groups.filter { settings.pinned($0) && !settings.muted($0) }

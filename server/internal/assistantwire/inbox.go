@@ -26,6 +26,7 @@ var InboxRoutes = []string{
 	"GET /api/v1/inbox/done",
 	"GET /api/v1/inbox/done/days",
 	"GET /api/v1/inbox/{id}",
+	"GET /api/v1/inbox/{id}/senders",
 	"POST /api/v1/inbox/{id}/done",
 	"POST /api/v1/inbox/{id}/draft",
 	"POST /api/v1/inbox/{id}/reply",
@@ -186,18 +187,23 @@ type InboxChatTitleResult struct {
 }
 
 // InboxOutboundPrepareParams asks the extension manager to prepare outbound
-// sender options across enabled CapOutboundSend connectors before showing a
-// manual message_send approval card.
+// sender options across enabled CapOutboundSend connectors before showing an
+// outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
 	Text            string                          `json:"text"`
 	Mentions        []connectorwire.OutboundMention `json:"mentions,omitempty"`
 	DefaultIdentity connectorwire.OutboundIdentity  `json:"default_identity,omitempty"`
+	ReplyTo         string                          `json:"reply_to,omitempty"`
+	ReplyInThread   bool                            `json:"reply_in_thread,omitempty"`
+	SourceAccount   string                          `json:"source_account,omitempty"`
 }
 
 // InboxOutboundOption is one connector-qualified, sanitized sender option
-// returned by InboxOutboundPrepare.
+// returned by InboxOutboundPrepare. DispatchTarget is server-internal metadata
+// binding the option to the exact target that prepared it (either the original
+// target or a phase-2 canonical_target) and must never be trusted from clients.
 type InboxOutboundOption struct {
 	Key               proto.SenderKey                 `json:"key"`
 	Connector         string                          `json:"connector"`
@@ -206,6 +212,7 @@ type InboxOutboundOption struct {
 	Detail            string                          `json:"detail,omitempty"`
 	Identity          connectorwire.OutboundIdentity  `json:"identity"`
 	ChatScope         connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
+	DispatchTarget    string                          `json:"dispatch_target,omitempty"`
 	ResolvedTarget    string                          `json:"resolved_target,omitempty"`
 	ResolvedName      string                          `json:"resolved_name,omitempty"`
 	Disabled          bool                            `json:"disabled,omitempty"`
@@ -219,6 +226,15 @@ type InboxOutboundPrepareResult struct {
 	Options []InboxOutboundOption `json:"options,omitempty"`
 }
 
+// InboxSendersResponse is the strongly-typed response for
+// GET /api/v1/inbox/{id}/senders: the sanitized outbound sender choices for an
+// IM inbox item (empty for non-IM or non-replyable items) and the server-chosen
+// default sender key, if any.
+type InboxSendersResponse struct {
+	Options       []proto.SenderOption `json:"options"`
+	DefaultSender proto.SenderKey      `json:"default_sender,omitempty"`
+}
+
 // InboxOutboundSendParams dispatches an owner-approved outbound message to a
 // single connector and sender option.
 type InboxOutboundSendParams struct {
@@ -230,6 +246,8 @@ type InboxOutboundSendParams struct {
 	ResolvedTarget string                          `json:"resolved_target,omitempty"`
 	Text           string                          `json:"text"`
 	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	ReplyTo        string                          `json:"reply_to,omitempty"`
+	ReplyInThread  bool                            `json:"reply_in_thread,omitempty"`
 }
 
 // InboxOutboundSendResult carries the single-channel delivery outcome and

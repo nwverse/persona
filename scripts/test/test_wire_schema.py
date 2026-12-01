@@ -127,6 +127,20 @@ def inbox_sources():
             yield "InboxStoredSources", f"{where}.input.stored_sources", stored
 
 
+def inbox_offers():
+    """(definition, sample) of every item, suggestion and hand-off offer inbox-offers expects (#19151)."""
+    for where, c in domain_cases("inbox-offers"):
+        e = c["expected"]
+        if "handoff" in e:
+            yield "InboxHandoffOffers", f"{where}.expected.handoff", e["handoff"]
+        elif "actions" in e["offers"]:
+            yield "InboxSuggestionOffers", f"{where}.expected.offers", e["offers"]
+        else:
+            yield "InboxItemOffers", f"{where}.expected.offers", e["offers"]
+            for key, offered in e["offers"].items():
+                yield "InboxOffered", f"{where}.expected.offers.{key}", offered
+
+
 def wire_ids():
     """(definition, sample) of every ID and AgentRef in ids/ids.json."""
     for where, c in domain_cases("ids"):
@@ -216,13 +230,27 @@ def prompt_caches():
         yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
 
 
+def weekly_reviews():
+    """(definition, sample) of every weekly review shape weekly-review pins (#19125)."""
+    for where, c in domain_cases("weekly-review"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
+def urgent_call_values():
+    """(definition, sample) of every urgent-call bus wire value."""
+    for where, c in domain_cases("urgent-call"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
 SAMPLES = {"agent-view.schema.json": agent_views, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
-           "inbox-sources.schema.json": inbox_sources, "integrations-projection.schema.json": integrations_projections,
+           "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
+           "integrations-projection.schema.json": integrations_projections,
            "machine-handoff.schema.json": machine_handoffs, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
-           "recents.schema.json": recent_setups,
+           "recents.schema.json": recent_setups, "urgent-call.schema.json": urgent_call_values,
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
-           "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits}
+           "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
+           "weekly-review.schema.json": weekly_reviews}
 
 
 def walk(validator, here, schema, value, at, reached):

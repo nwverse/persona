@@ -35,5 +35,12 @@
   "larkcli_missing_permission": "lark-cli にこのチャットへ送信する権限がありません。",
   "larkcli_not_signed_in": "lark-cli にサインインしていないか、ログインの有効期限が切れています。",
   "larkcli_missing_send_as_user": "lark-cli に im:message:send_as_user 権限がありません。",
-  "larkcli_unsupported_target": "lark-cli には oc_ 形式のチャットIDが必要です。"
+  "larkcli_unsupported_target": "lark-cli には oc_ 形式のチャットIDが必要です。",
+  "larkcli_cross_channel_thread_unsupported": "lark-cli ではこのメッセージの元のスレッドにチャネルをまたいで返信できません。",
+  "larkcli_cross_channel_reply_as_new": "元のメッセージを引用せず、このチャットに新しいメッセージとして送信します。",
+  "larkcli_chat_excluded": "このチャットはプライベートチャットの表示制限により lark-cli から送信できません。",
+  "larkcli_reply_target_mismatch": "返信元のメッセージは選択されたチャットに属していません。",
+  "invalid_sender_selection": "選択された送信者は無効または利用できないため、送信していません。",
+  "outbound_send_refused": "選択された送信者により送信が拒否されました。送信していません。",
+  "outbound_send_unavailable": "選択された送信者は現在利用できません。送信していません。"
 }
