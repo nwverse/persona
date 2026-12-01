@@ -70,8 +70,8 @@ func TestCriterionRevisionExpiresOnlyChangedEvidence(t *testing.T) {
 	}
 	s.observeCriterionBuild(context.Background(), "build-2", time.Now().UTC())
 	got = formatTodo(todoNow(s, task.ID)).Supervision.Criteria[1]
-	if !got.Artifacts[0].Stale || got.Artifacts[0].Build != "build-1" || got.Artifacts[0].CurrentBuild != "build-2" {
-		t.Fatalf("build drift missing: %+v", got)
+	if got.Artifacts[0].Stale || got.Artifacts[0].Build != "build-1" || got.Artifacts[0].CurrentBuild != "build-2" {
+		t.Fatalf("build identity alone invalidated proof: %+v", got)
 	}
 }
 
@@ -226,7 +226,7 @@ func TestCriterionObservationsPersistSeparately(t *testing.T) {
 	s, f, task := newSupervisedServiceOn(t, database)
 	task = seedCriterionEvidence(t, s, task)
 	before := todoNow(s, task.ID).Supervision.UpdatedAt
-	s.observeCriterionPR(context.Background(), task.ID, TodoPRStatus{URL: task.Supervision.Criteria[0].Artifacts[0].URL, HeadOID: "new-head", State: "merged", CheckedAt: time.Now().UTC()})
+	s.observeCriterionPR(context.Background(), task.ID, TodoPRStatus{URL: task.Supervision.Criteria[0].Artifacts[0].URL, HeadOID: "new-head", State: "open", CheckedAt: time.Now().UTC()})
 	restarted := newServiceOn(t, f, database)
 	if err := restarted.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
@@ -259,5 +259,25 @@ func TestCriterionReturnDoesNotRenewExpiredProof(t *testing.T) {
 	checked := formatTodo(todoNow(s, task.ID)).Supervision.Criteria[0]
 	if checked.Artifacts[0].HeadOid != "new-head" || checked.Artifacts[0].Stale {
 		t.Fatal("owner recheck failed to capture current head")
+	}
+}
+
+func TestCriterionMergedProofRemainsSatisfied(t *testing.T) {
+	at := time.Now().UTC()
+	for _, cached := range []bool{false, true} {
+		t.Run(map[bool]string{false: "provider facts", true: "observation cache"}[cached], func(t *testing.T) {
+			artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/12", HeadOid: "checked-head", Stale: true}
+			task := Todo{}
+			if cached {
+				task.criterionObservations = []assistantwire.CriterionArtifact{{Kind: artifact.Kind, URL: artifact.URL, CurrentHeadOid: "merge-head", ObservedState: "merged", ObservedAt: at.Format(time.RFC3339Nano), VersionChangedAt: at.Format(time.RFC3339Nano)}}
+			} else {
+				task.OtherPRs = []TodoPRStatus{{URL: artifact.URL, State: "merged", HeadOID: "merge-head", CheckedAt: at}}
+			}
+			proofAt := at.Add(-time.Hour)
+			result := criterionView(task, db.TodoCriterion{State: "met", EvidenceAt: &proofAt, Artifacts: []assistantwire.CriterionArtifact{artifact}})
+			if result.State != "met" || result.Artifacts[0].Stale {
+				t.Fatalf("terminal merge invalidated checked proof: %+v", result)
+			}
+		})
 	}
 }

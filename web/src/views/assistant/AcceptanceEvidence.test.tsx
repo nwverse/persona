@@ -15,7 +15,7 @@ describe("criterion evidence", () => {
   });
   it("does not present old observations as current", () => {
     const html = renderToStaticMarkup(<AcceptanceEvidence todo={{ ...todo, pr_status: {
-      url: "https://github.com/example/demo/pull/12", state: "merged", draft: false,
+      url: "https://github.com/example/demo/pull/12", state: "open", draft: false,
       review: "approved", checks: "success", conflicts: false, checked_at: "2000-01-01T00:00:00Z",
     } }} entry={{ criterion: "PR delivered", mark: "met", evidence: "https://github.com/example/demo/pull/12" }} />);
     expect(html).toContain("状态未知");
@@ -37,11 +37,11 @@ describe("criterion evidence", () => {
     expect(html).toContain("build-1");
     expect(html).toContain("build-2");
   });
-  it("does not keep old artifact-only PR observations looking current", () => {
+  it("retains terminal merged artifact observations regardless of age", () => {
     const artifact = { kind: "pr" as const, url: "https://github.com/example/demo/pull/12", observed_state: "merged", observed_at: "2000-01-01T00:00:00Z" };
     const old = renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{ criterion: "Delivery", mark: "met", artifacts: [artifact] }} />);
-    expect(old).toContain("状态未知");
-    expect(old).not.toContain("已合入");
+    expect(old).toContain("已合入");
+    expect(old).not.toContain("状态未知");
     const fresh = renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{ criterion: "Delivery", mark: "met", artifacts: [{ ...artifact, observed_at: new Date().toISOString() }] }} />);
     expect(fresh).toContain("已合入");
   });
@@ -59,3 +59,23 @@ it("renders drive and share evidence from linked Windows nodes", () => {
   expect(html).toContain('alt="preview.png"');
  }
 });
+
+ it("retains old forge-confirmed merged delivery facts", () => {
+ const html = renderToStaticMarkup(<AcceptanceEvidence todo={{...todo, pr_status: {url:"https://github.com/example/demo/pull/12",state:"merged",draft:false,review:"approved",checks:"success",conflicts:false,checked_at:"2000-01-01T00:00:00Z"}}} entry={{criterion:"Delivery",mark:"met",evidence:"https://github.com/example/demo/pull/12"}} />);
+ expect(html).toContain("已合入");
+ expect(html).not.toContain("状态未知");
+ });
+
+ it("does not let old task facts mask a merged criterion observation", () => {
+ const url="https://github.com/example/demo/pull/12";
+ const html=renderToStaticMarkup(<AcceptanceEvidence todo={{...todo,other_prs:[{url,state:"open",draft:false,review:"required",checks:"pending",conflicts:false,checked_at:"2000-01-01T00:00:00Z"}]}} entry={{criterion:"Delivery",mark:"met",artifacts:[{kind:"pr",url,observed_state:"merged",observed_at:new Date().toISOString()}]}} />);
+ expect(html).toContain("已合入");
+ expect(html).not.toContain("状态未知");
+ expect(html).not.toContain("待评审");
+ });
+
+ it.each([['included','已确认核对时的改动仍在服。'],['unknown','暂无法核实核对时的改动是否仍在服。'],['not_in','已确认核对时的改动不再在服。']])("shows deployment containment %s separately from build identity",(observed_state,label)=>{
+ const html=renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{criterion:"Deployment",mark:"met",artifacts:[{kind:"deploy",head_oid:"a".repeat(40),build:"old",current_build:"new",observed_at:new Date().toISOString(),observed_state}]}} />);
+ expect(html).toContain(label);
+ expect(html).toContain("new");
+ });

@@ -44,7 +44,7 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 		a := &artifacts[i]
 
 		for _, observation := range t.criterionObservations {
-			if observation.Kind != a.Kind || triageNormalizePRURL(observation.URL) != triageNormalizePRURL(a.URL) {
+			if observation.Kind != a.Kind || triageNormalizePRURL(observation.URL) != triageNormalizePRURL(a.URL) || a.Kind == assistantwire.CriterionArtifactKindDeploy && observation.HeadOid != a.HeadOid {
 				continue
 			}
 			observedAt, _ := time.Parse(time.RFC3339Nano, observation.ObservedAt)
@@ -55,6 +55,10 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			a.CurrentHeadOid, a.CurrentBuild, a.ObservedAt, a.ObservedState, a.VersionChangedAt = observation.CurrentHeadOid, observation.CurrentBuild, observation.ObservedAt, observation.ObservedState, observation.VersionChangedAt
 			changedAt, _ := time.Parse(time.RFC3339Nano, observation.VersionChangedAt)
 			a.Stale = (a.HeadOid != "" && a.CurrentHeadOid != "" && a.HeadOid != a.CurrentHeadOid || a.Build != "" && a.CurrentBuild != "" && a.Build != a.CurrentBuild) || proofAt != nil && changedAt.After(*proofAt)
+		}
+		if a.Kind == assistantwire.CriterionArtifactKindDeploy {
+			// A build identity is not proof that a checked change was removed.
+			a.Stale = a.ObservedState == "not_in"
 		}
 		if a.Kind != assistantwire.CriterionArtifactKindPr {
 			continue
@@ -67,6 +71,9 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			if f.CheckedAt.Before(prior) {
 				continue
 			}
+			if a.ObservedState == "merged" && f.State != "merged" {
+				continue
+			}
 			a.CurrentHeadOid, a.ObservedAt = f.HeadOID, f.CheckedAt.UTC().Format(time.RFC3339Nano)
 			a.ObservedState = "review"
 			if f.State == "merged" || f.State == "closed" {
@@ -77,6 +84,10 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			if a.HeadOid != "" && f.HeadOID != "" && a.HeadOid != f.HeadOID {
 				a.Stale = true
 			}
+		}
+		// A forge-confirmed merge is terminal; later head observations cannot revoke it.
+		if a.Kind == assistantwire.CriterionArtifactKindPr && a.ObservedState == "merged" {
+			a.Stale = false
 		}
 	}
 	return artifacts
@@ -116,6 +127,7 @@ func projectCriterionReviews(t *Todo) {
 }
 
 func (s *Service) criterionReviewRoutes() {
+	s.criterionEvidenceRefreshRoutes()
 	s.handle("POST /api/v1/todos/{id}/criteria/review", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot review criteria"))
@@ -187,7 +199,7 @@ func (s *Service) criterionReviewRoutes() {
 			for i := range c.Artifacts {
 				a := &c.Artifacts[i]
 				if in.Action == "pass" {
-					if a.Stale && a.CurrentHeadOid == "" && a.CurrentBuild == "" {
+					if a.Kind == assistantwire.CriterionArtifactKindDeploy && a.Stale || a.Stale && a.CurrentHeadOid == "" && a.CurrentBuild == "" {
 						return false
 					}
 
@@ -196,7 +208,7 @@ func (s *Service) criterionReviewRoutes() {
 					if a.Stale && !eligible {
 						return false
 					}
-					if eligible && a.CurrentHeadOid != "" {
+					if eligible && a.Kind == assistantwire.CriterionArtifactKindPr && a.CurrentHeadOid != "" {
 						a.HeadOid = a.CurrentHeadOid
 					}
 					if eligible && a.CurrentBuild != "" {
@@ -308,24 +320,14 @@ func (s *Service) refreshServingCriterionBuilds(ctx context.Context) {
 	if err != nil || build == "" {
 		return
 	}
-	s.observeCriterionBuild(ctx, build, time.Now().UTC())
+	hub, err := s.runningHubCommit(ctx)
+	if err != nil {
+		return
+	}
+	s.observeCriterionDeployment(ctx, build, hub, time.Now().UTC())
 }
 
+// Legacy callers can report identity without claiming commit containment.
 func (s *Service) observeCriterionBuild(ctx context.Context, build string, at time.Time) {
-	s.todos.mu.RLock()
-	var ids []string
-	for id, t := range s.todos.todos {
-		if t.DoneAt == nil && slices.ContainsFunc(registeredDeliverables(*t), func(a assistantwire.CriterionArtifact) bool {
-			return a.Kind == assistantwire.CriterionArtifactKindDeploy && a.URL == ""
-		}) {
-			ids = append(ids, id)
-		}
-	}
-	s.todos.mu.RUnlock()
-	for _, id := range ids {
-		observation := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindDeploy, CurrentBuild: build, ObservedAt: at.UTC().Format(time.RFC3339Nano)}
-		if err := s.recordCriterionObservation(ctx, id, observation); err != nil {
-			s.logf("task %s: criterion build observation: %v", id, err)
-		}
-	}
+	s.observeCriterionDeployment(ctx, build, "", at)
 }

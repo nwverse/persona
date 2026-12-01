@@ -61,7 +61,7 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 	rows := slices.Clone(b.byTodo[id])
 	index := -1
 	for i, old := range rows {
-		if old.Kind == observation.Kind && triageNormalizePRURL(old.URL) == triageNormalizePRURL(observation.URL) {
+		if old.Kind == observation.Kind && triageNormalizePRURL(old.URL) == triageNormalizePRURL(observation.URL) && (old.Kind != assistantwire.CriterionArtifactKindDeploy || old.HeadOid == observation.HeadOid) {
 			index = i
 			break
 		}
@@ -74,8 +74,13 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 			b.mu.Unlock()
 			return nil
 		}
+		// A merged PR cannot reopen; reject inconsistent later provider observations.
+		if old.Kind == assistantwire.CriterionArtifactKindPr && old.ObservedState == "merged" && observation.ObservedState != "merged" {
+			b.mu.Unlock()
+			return nil
+		}
 		observation.VersionChangedAt = old.VersionChangedAt
-		if old.CurrentHeadOid != "" && observation.CurrentHeadOid != "" && old.CurrentHeadOid != observation.CurrentHeadOid || old.CurrentBuild != "" && observation.CurrentBuild != "" && old.CurrentBuild != observation.CurrentBuild {
+		if old.CurrentHeadOid != "" && observation.CurrentHeadOid != "" && old.CurrentHeadOid != observation.CurrentHeadOid || old.Kind != assistantwire.CriterionArtifactKindDeploy && old.CurrentBuild != "" && observation.CurrentBuild != "" && old.CurrentBuild != observation.CurrentBuild {
 			observation.VersionChangedAt = observation.ObservedAt
 		}
 		if old == observation {
@@ -103,7 +108,7 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 		current := slices.Clone(task.criterionObservations)
 		found := false
 		for i, old := range current {
-			if old.Kind == observation.Kind && triageNormalizePRURL(old.URL) == triageNormalizePRURL(observation.URL) {
+			if old.Kind == observation.Kind && triageNormalizePRURL(old.URL) == triageNormalizePRURL(observation.URL) && (old.Kind != assistantwire.CriterionArtifactKindDeploy || old.HeadOid == observation.HeadOid) {
 				found = true
 				prior, _ := time.Parse(time.RFC3339Nano, old.ObservedAt)
 				at, _ := time.Parse(time.RFC3339Nano, observation.ObservedAt)

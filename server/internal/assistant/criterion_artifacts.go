@@ -63,6 +63,10 @@ func cleanCriterionArtifacts(t Todo, input []assistantwire.CriterionArtifact) ([
 				return nil, fmt.Errorf("artifacts: URL required")
 			}
 		case assistantwire.CriterionArtifactKindDeploy:
+			if a.HeadOid != "" && (len(a.HeadOid) != 40 || !isHex(a.HeadOid)) {
+				return nil, fmt.Errorf("artifacts: checked deployment commit must be a full SHA")
+			}
+			a.HeadOid = strings.ToLower(a.HeadOid)
 			if strings.TrimSpace(a.Build) == "" {
 				return nil, fmt.Errorf("artifacts: checked deployment build required")
 			}

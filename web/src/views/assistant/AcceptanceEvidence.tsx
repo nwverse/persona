@@ -1,6 +1,11 @@
+import { useState } from "react";
 import { formatDate, t } from "../../i18n";
-import { fileThumbURL } from "../../lib/api";
+import { credentialOwner, enc, errorText, fileThumbURL } from "../../lib/api";
 import { fileName, isWindowsDrivePath } from "../../lib/files";
+import { MANAGER_HEADER } from "../../lib/manager-choice";
+import { apiOp } from "../../lib/ops";
+import { hubHas, putTodo, useStore } from "../../lib/store";
+import { Button } from "../../ui/atoms";
 import { openPanel } from "../../lib/panel";
 import type { ChecklistEntry } from "../../lib/supervision";
 import { useTodoMinute } from "../../lib/todo-owner-needs";
@@ -20,6 +25,27 @@ function freshObservation(at?: string): boolean {
   return age >= 0 && age <= PR_STATUS_FRESH_MS;
 }
 
+function RefreshObservation({ todo, url }: { todo: Todo; url: string }) {
+ const [busy, setBusy] = useState(false);
+ const [error, setError] = useState("");
+ const supported = useStore((state) => hubHas(state.features, "todo_criterion_review"));
+ async function refresh() {
+  if (busy) return;
+  setBusy(true); setError("");
+  const owner = credentialOwner();
+  try {
+   const result = await apiOp<{todo:Todo}>(`/todos/${enc(todo.id)}/evidence/refresh`, {method:"POST",headers:todo.manager?{[MANAGER_HEADER]:todo.manager}:undefined,body:JSON.stringify({url})});
+   if (credentialOwner()===owner) putTodo({...result.todo,manager:todo.manager});
+  } catch (error) { if (credentialOwner()===owner) setError(errorText(error)); }
+  finally {setBusy(false);}
+ }
+ return <span className="flex flex-wrap items-center gap-1 text-submeta text-ink-3">
+  <span>{t("criterion-review.acceptance_observation_old")}</span>
+  {supported && <Button size="sm" tone="quiet" busy={busy} disabled={busy} onClick={() => void refresh()}>{t("criterion-review.acceptance_refresh")}</Button>}
+  {error && <span role="alert">{t("criterion-review.acceptance_failed",{error})}</span>}
+ </span>;
+}
+
 /** Keep claims and dated external observations side by side; never infer a merge from prose. */
 export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: ChecklistEntry }) {
   useTodoMinute(); // Age labels expire even when provider reads fail and no task snapshot moves.
@@ -36,12 +62,15 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
       {agent && entry.evidence && <ReplyFiles text={entry.evidence} mid={agent.machine_id} cwd={agent.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: agent.machine_id, path: file.path, readOnly: true })} />}
       {facts.map((p) => {
         if (!p) return null;
-        const known = freshObservation(p.checked_at);
-        const state = !known ? "unknown" : p.state === "merged" ? "merged" : p.state === "closed" ? "closed" : p.conflicts ? "conflicts" : "review";
+        const mergedArtifact = artifacts.find((a) => a.kind === "pr" && normalizedPR(a.url ?? "") === normalizedPR(p.url) && a.observed_state === "merged");
+        const known = p.state === "merged" || !!mergedArtifact || freshObservation(p.checked_at);
+        const observedAt = mergedArtifact?.observed_at || p.checked_at;
+        const state = !known ? "unknown" : p.state === "merged" || mergedArtifact ? "merged" : p.state === "closed" ? "closed" : p.conflicts ? "conflicts" : "review";
         return <div key={p.url} data-testid="acceptance-pr" className="flex flex-wrap gap-2">
           <a href={evidenceURL(p.url)} target="_blank" rel="noopener noreferrer" className="text-accent underline">{p.title || p.url}</a>
           <span>{t(`criterion-review.acceptance_${state}`)}</span>
-          <time dateTime={p.checked_at}>{t("criterion-review.acceptance_observed", { time: formatDate(p.checked_at, { dateStyle: "short", timeStyle: "short" }) })}</time>
+          {!known && <RefreshObservation todo={todo} url={p.url} />}
+          <time dateTime={observedAt}>{t("criterion-review.acceptance_observed", { time: formatDate(observedAt, { dateStyle: "short", timeStyle: "short" }) })}</time>
         </div>;
       })}
       {artifacts.map((a, i) => {
@@ -58,9 +87,11 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
         if (a.kind === "deploy") return <div key={i} className="flex flex-col gap-1">
           {url && <a href={url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{a.label || url}</a>}
           <span>{t("criterion-review.acceptance_build")}: <code>{freshObservation(a.observed_at) && a.current_build || t("criterion-review.acceptance_unknown")}</code>{a.build && <span> · {t("criterion-review.acceptance_recorded_build")}: <code>{a.build}</code></span>}</span>
+          <span className="text-submeta text-ink-3">{t(`criterion-review.acceptance_deploy_${!a.head_oid ? "unpinned" : a.observed_state === "included" ? "included" : a.observed_state === "not_in" ? "removed" : "unverified"}`)}</span>
           {a.observed_at && Number.isFinite(Date.parse(a.observed_at)) && <time dateTime={a.observed_at} className="text-submeta text-ink-3">{t("criterion-review.acceptance_observed", { time: formatDate(a.observed_at, { dateStyle: "short", timeStyle: "short" }) })}</time>}
         </div>;
-        if (url && a.kind === "pr" && !facts.some((p) => p && normalizedPR(p.url) === normalizedPR(url))) return <div key={i}><a href={url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{a.label || url}</a> · {t(`criterion-review.acceptance_${freshObservation(a.observed_at) && a.observed_state && ["merged", "closed", "review", "conflicts"].includes(a.observed_state) ? a.observed_state : "unknown"}`)}
+        if (url && a.kind === "pr" && !facts.some((p) => p && normalizedPR(p.url) === normalizedPR(url))) return <div key={i}><a href={url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{a.label || url}</a> · {t(`criterion-review.acceptance_${(a.observed_state === "merged" || freshObservation(a.observed_at)) && a.observed_state && ["merged", "closed", "review", "conflicts"].includes(a.observed_state) ? a.observed_state : "unknown"}`)}
+          {a.observed_state !== "merged" && !freshObservation(a.observed_at) && <RefreshObservation todo={todo} url={url} />}
           {a.observed_at && Number.isFinite(Date.parse(a.observed_at)) && <time dateTime={a.observed_at} className="block text-submeta text-ink-3">{t("criterion-review.acceptance_observed", { time: formatDate(a.observed_at, { dateStyle: "short", timeStyle: "short" }) })}</time>}
         </div>;
         if (url && a.kind !== "pr") return <a key={i} href={url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{a.label || url}</a>;
