@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1068,6 +1069,21 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if a.Kind == upReportBlocked {
 		fillReportedWaitTime(a.Wait)
 	}
+	// Only terminal wait reports infer a schedule; ordinary progress can quote dates.
+	if a.Wait == nil && (a.Phase == nil || *a.Phase == assistantwire.TaskPhaseWaiting) && (a.Kind == upReportBlocked || a.Kind == upReportDone) {
+		waiting := a.Text
+		if c, _, ok := closeout.Parse(a.Text); ok {
+			waiting = c.Waiting
+		}
+		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !closeoutOwnPRWork.MatchString(waiting) && (a.Kind == upReportBlocked || reportedWaitIntent(waiting)) {
+			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)},
+				Reason: clip(oneLine(waiting), 600), Until: at}
+		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) {
+			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clip(oneLine(waiting), 600)}
+		}
+	}
 	phase, err := readTaskRuntimeReport(a.Phase, a.Wait)
 	if err != nil {
 		return "", err
@@ -1142,6 +1158,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
 		return "", err
 	}
+	if a.Wait != nil && !a.Wait.Until.IsZero() && waitsForSupervisor(t, a.Wait) {
+		a.Wait.WaitingOn = assistantwire.WaitDate
+	}
 	supervisorWait := waitsForSupervisor(t, a.Wait)
 	if supervisorWait {
 		if text != a.Wait.Reason {
@@ -1164,6 +1183,10 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		return "", err
 	}
+	if a.Wait == nil && !supervisorWait && (a.Kind == upReportBlocked || a.Kind == upReportDone && reportedWaitIntent(text)) {
+		text = clip(text, 1700) + "\nNo observable wait or deadline was recorded. Supervisor: record task_review parked with evidence and until, or arrange an explicit reminder before leaving this blocked."
+	}
+
 	evidence := make([]string, 0, len(a.Evidence))
 	for _, e := range a.Evidence {
 		if e = clip(strings.TrimSpace(e), 300); e != "" && len(evidence) < 8 {

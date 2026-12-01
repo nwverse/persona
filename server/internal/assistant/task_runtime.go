@@ -237,7 +237,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 		}
 		return true, nil
 	})
-	if err == nil && changed && wait != nil && wait.WaitingOn == assistantwire.WaitExternal {
+	if err == nil && changed && wait != nil && (wait.WaitingOn == assistantwire.WaitExternal || wait.WaitingOn == assistantwire.WaitDate) {
 		s.retryCloseoutBackfill(t.ID)
 	}
 	return err

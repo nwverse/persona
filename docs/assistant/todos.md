@@ -1312,6 +1312,18 @@ This changes neither acceptance nor deployment, and needs no new feature switch.
 Missing or conflicting evidence, owner decisions, working/queued/errored Agents, interactions,
 independent reviews, multi-Agent ambiguity and existing scheduled wakes retain ordinary supervision.
 
+- Terminal Agent reports (`blocked` or `done`) can declare a deadline in their wait text without a
+  separate `wait_state`. Structured waits remain preferred. A supervisor handoff with an explicit `until`
+  becomes a date wait: the supervisor's required action is retained as the reason, and the stopped current
+  Agent enters the existing automatic parking path. An untimed handoff still wakes the supervisor immediately.
+  A report without a parseable wait explicitly asks its supervisor to record a park or reminder.
+- A single `HH:MM` in explicit wait language means today in the hub's time zone, only if still at least one
+  minute away. Past clocks, multiple times and durations are not guessed. Use RFC 3339 to specify another day.
+  A dated future action may name the supervisor or owner as the next actor; an immediate owner approval or
+  decision still belongs in `needs_user`.
+- After the existing three hourly `parked_due` resends and one further hour without handling, the server's
+  shared To-dos projection puts the task in Needs you without inventing an owner question or changing its
+  park ledger. A new review or resumed work clears this follow-up placement.
 - A dated wait may name an RFC 3339 timestamp, or an ISO calendar date in the hub's time zone
   (midnight at that date). The existing one-minute to 30-day deadline bounds apply.
 - A deployment/release/natural-event wait may name its exact HTTP(S) source in `waiting`, or name

@@ -40,7 +40,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 	if !ok || closeoutDisproved(c) {
 		return Parked{}, false
 	}
-	if c.Unblock == unblockUser || c.Unblock == unblockAgent {
+	if (c.Unblock == unblockUser || c.Unblock == unblockAgent) && !reportedTimedAction(c.Waiting, now, loc) {
 		return Parked{}, false
 	}
 	if c.Waiting == "" && c.Unblock == unblockOther && (c.Delivery == deliveryPR || c.Delivery == deliveryMerged || c.Delivery == deliveryOff) {
@@ -106,14 +106,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 			if input.Evidence.Kind == "date" {
 				input.Until = previous.Until.Format(time.RFC3339)
 			}
-		} else if date := closeoutDate.FindString(c.Waiting); date != "" {
-			at, err := time.Parse(time.RFC3339, date)
-			if len(date) == len(time.DateOnly) {
-				at, err = time.ParseInLocation(time.DateOnly, date, loc)
-			}
-			if err != nil {
-				return Parked{}, false
-			}
+		} else if at, dated := reportedWaitDeadline(c.Waiting, now, loc); dated {
 			input.WaitingOn, input.Until = parkDate, at.Format(time.RFC3339)
 			input.Evidence = &ParkEvidence{Kind: "date", Target: c.Waiting, Wake: c.Waiting, NextActor: nextActorExternal}
 		} else if source := prSource; source != "" && upstreamCloseout(c.Waiting) {
@@ -161,7 +154,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 
 func upstreamCloseout(waiting string) bool {
 	// i18n-ignore: literal Agent upstream-wait inputs, not a sent-contact assertion.
-	intent := closeoutPRWait.MatchString(waiting) || containsAny(waiting, []string{"评审", "复审", "复评", "合并", "レビュー", "マージ"})
+	intent := closeoutPRWait.MatchString(waiting) || containsAny(waiting, []string{"评审", "复审", "复评", "合并", "合入", "レビュー", "マージ"})
 	// i18n-ignore: require an external actor; generic pending/waiting wording is not evidence of one.
 	external := containsAny(strings.ToLower(waiting), []string{"upstream", "maintainer", "reviewer", "上游", "维护者", "评审人", "评审者", "メンテナー", "レビュアー", "レビュー担当"})
 	return intent && external
@@ -193,7 +186,8 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		return t, false
 	}
 	timedRuntimeWait := t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil &&
-		t.WaitState.WaitingOn == assistantwire.WaitExternal && !waitsForSupervisor(t, t.WaitState) && runtimeWaitSource(t, t.WaitState) == ""
+		(t.WaitState.WaitingOn == assistantwire.WaitDate ||
+			t.WaitState.WaitingOn == assistantwire.WaitExternal && !waitsForSupervisor(t, t.WaitState) && runtimeWaitSource(t, t.WaitState) == "")
 	agents := s.taskAgentsIn(ctx, t, lists)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && lists[a.MachineID].err != nil {
@@ -358,6 +352,13 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 		}
 		e.Kind = parkExternalEvent
 		e.URL = runtimeWaitSource(t, w)
+		if githubParkPRURL(e.URL) != "" && upstreamCloseout(w.Reason) {
+			e.PREvent = prEventTerminalOrReview
+			// i18n-ignore: literal Agent merge-wait input.
+			if containsAny(strings.ToLower(w.Reason), []string{"merge", "合入", "合并", "マージ"}) {
+				e.PREvent = prEventMerged
+			}
+		}
 		if e.URL == "" {
 			// The runtime report names the wait. A timer can bring it back without claiming a provider subscription.
 			deadline := w.Until

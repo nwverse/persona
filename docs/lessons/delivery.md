@@ -97,3 +97,11 @@ Keep valid default-role delivery bindings and unrelated legacy stage PRs untouch
 A satisfied dependency is another delivery projection, not an immutable fact. If removing the merged-delivery evidence
 leaves the prerequisite open, revalidate it at the readiness boundary and reopen only eligible unfinished, unstarted
 dependents into a new epoch. Completed prerequisites and started or completed dependents keep their old round.
+
+## A reported wait needs a durable wake
+
+A blocked report is a message, not a timer. Normalize a timed supervisor handoff into a date wait before testing
+whether the supervisor must act immediately. Keep the next action as the parking reason; do not turn a future
+observation readback into an immediate owner decision. Use the existing parking ledger and provider observers,
+including their restart guards and bounded reminders. An ambiguous clock or unbound event needs the supervisor to
+record evidence and a deadline rather than a guessed schedule.

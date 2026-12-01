@@ -165,6 +165,8 @@ type Supervision struct {
 
 // Parked is what a parked task waits for: why, until when, on what kind of thing.
 type Parked struct {
+	// FollowUpAt is the durable reminder exhaustion deadline; no owner question is invented.
+	FollowUpAt time.Time                     `json:"follow_up_at,omitempty"`
 	Reason     string                        `json:"reason"`
 	Until      time.Time                     `json:"until"`
 	WaitingOn  string                        `json:"waiting_on"`

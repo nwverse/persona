@@ -802,6 +802,9 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 			FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt}
 		if p := v.Parked; p != nil {
 			parked := &projection.Parked{Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn}
+			if receipt := v.parking(); receipt != nil && receipt.Handoff == nil && !receipt.DueAt.IsZero() && receipt.DueResends >= maxParkedDueResends {
+				parked.FollowUpAt = laterTime(receipt.DueAt, receipt.Until).Add(parkedDueResendAfter)
+			}
 			if p.Evidence != nil {
 				ev := &projection.ParkEvidence{
 					Kind:          p.Evidence.Kind,
