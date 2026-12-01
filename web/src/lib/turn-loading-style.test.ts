@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   resolveTurnLoadingIcon,
   setTurnLoadingIcon,
@@ -26,6 +26,7 @@ describe("turn-loading-style preferences", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     localStorage.clear();
   });
 
@@ -91,6 +92,45 @@ describe("turn-loading-style preferences", () => {
       dispatchEvent(new StorageEvent("storage", { key: TURN_LOADING_SURFACE_KEY }));
     });
     expect(seen).toBe("ring:glow");
+    act(() => root.unmount());
+  });
+
+  it("keeps in-memory fallback active when localStorage throws QuotaExceededError and resets on storage sync", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+
+    const host = document.createElement("div");
+    let root!: Root;
+    let seen = "";
+    function Probe() {
+      const icon = useTurnLoadingIcon();
+      const surface = useTurnLoadingSurface();
+      seen = `${icon}:${surface}`;
+      return createElement("span", null, seen);
+    }
+    act(() => {
+      root = createRoot(host);
+      root.render(createElement(Probe));
+    });
+    expect(seen).toBe("auto:plain");
+
+    act(() => {
+      setTurnLoadingIcon("grid");
+      setTurnLoadingSurface("capsule");
+    });
+    expect(turnLoadingIcon()).toBe("grid");
+    expect(turnLoadingSurface()).toBe("capsule");
+    expect(seen).toBe("grid:capsule");
+
+    // Cross-tab storage event clears fallback so persisted storage wins again.
+    vi.restoreAllMocks();
+    localStorage.setItem(TURN_LOADING_ICON_KEY, "pulse");
+    act(() => {
+      dispatchEvent(new StorageEvent("storage", { key: TURN_LOADING_ICON_KEY }));
+    });
+    expect(turnLoadingIcon()).toBe("pulse");
+    expect(seen).toBe("pulse:capsule");
     act(() => root.unmount());
   });
 });

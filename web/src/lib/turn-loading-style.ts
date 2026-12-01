@@ -17,37 +17,50 @@ const subscribe = (l: () => void) => (listeners.add(l), () => void listeners.del
 
 function localChoice<T extends string>(key: string, valid: readonly T[], def: T) {
   let mem = def;
+  let memFallback = false;
   const get = (): T => {
     try {
-      const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(key);
-      return raw !== null && (valid as readonly string[]).includes(raw) ? (raw as T) : def;
+      if (typeof localStorage === "undefined") return memFallback ? mem : def;
+      const raw = localStorage.getItem(key);
+      if (raw !== null && (valid as readonly string[]).includes(raw)) return raw as T;
+      return memFallback ? mem : def;
     } catch {
       return mem;
     }
   };
   const set = (v: T) => {
-    mem = v;
+    const next = (valid as readonly string[]).includes(v) ? v : def;
+    mem = next;
     try {
-      if (typeof localStorage !== "undefined") {
-        if (v === def) localStorage.removeItem(key);
-        else localStorage.setItem(key, v);
+      if (typeof localStorage === "undefined") {
+        memFallback = true;
+      } else {
+        if (next === def) localStorage.removeItem(key);
+        else localStorage.setItem(key, next);
+        memFallback = false;
       }
     } catch {
       // not kept: the next page starts with the default
+      memFallback = true;
     }
     notify();
   };
-  return [get, set, () => useSyncExternalStore(subscribe, get, get)] as const;
+  const sync = () => {
+    memFallback = false;
+    notify();
+  };
+  return [get, set, () => useSyncExternalStore(subscribe, get, get), sync] as const;
 }
 
-export const [turnLoadingIcon, setTurnLoadingIcon, useTurnLoadingIcon] = localChoice(TURN_LOADING_ICON_KEY, TURN_LOADING_ICONS, "auto");
-export const [turnLoadingSurface, setTurnLoadingSurface, useTurnLoadingSurface] = localChoice(TURN_LOADING_SURFACE_KEY, TURN_LOADING_SURFACES, "plain");
+export const [turnLoadingIcon, setTurnLoadingIcon, useTurnLoadingIcon, syncTurnLoadingIcon] = localChoice(TURN_LOADING_ICON_KEY, TURN_LOADING_ICONS, "auto");
+export const [turnLoadingSurface, setTurnLoadingSurface, useTurnLoadingSurface, syncTurnLoadingSurface] = localChoice(TURN_LOADING_SURFACE_KEY, TURN_LOADING_SURFACES, "plain");
 
 export const resolveTurnLoadingIcon = (choice: TurnLoadingIcon, mode: "assistant" | "agents"): Exclude<TurnLoadingIcon, "auto"> =>
   choice === "auto" ? (mode === "assistant" ? "persona" : "arc") : choice;
 
 if (typeof window !== "undefined") {
-  addEventListener("storage", (e) => {
-    if (e.key === null || e.key === TURN_LOADING_ICON_KEY || e.key === TURN_LOADING_SURFACE_KEY) notify();
+  window.addEventListener("storage", (e) => {
+    if (e.key === null || e.key === TURN_LOADING_ICON_KEY) syncTurnLoadingIcon();
+    if (e.key === null || e.key === TURN_LOADING_SURFACE_KEY) syncTurnLoadingSurface();
   });
 }

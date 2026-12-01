@@ -588,6 +588,8 @@ describe("foreground Stop and Esc are hidden when only background work remains",
   });
 
   it("Agent chats surface active action in stream while dock bar omits duplicate foreground verb and owns timer (Route 2)", async () => {
+    const { turnCapsule } = await import("./TurnStatusCapsule");
+    await turnCapsule.load();
     captured.session = { machine_id: "hub", session_id: "c1", title: "Agent", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: false } as Session;
     transcript.items = [
       { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Inspect and test", ts: "2026-11-13T01:00:00Z" },

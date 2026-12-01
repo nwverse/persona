@@ -5,7 +5,7 @@ import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/ch
 import { useSessionLive } from "../../lib/live";
 import { useStore } from "../../lib/store";
 import type { Item } from "../../lib/types";
-import { actionSummary, groupTitle, liveActionLabel, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, workDuration, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
+import { actionSummary, groupTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, workDuration, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflows";
 import type { Step } from "../../lib/turns";
 import { Collapse, cx, Spinner, useNow } from "../../ui/atoms";
@@ -166,9 +166,9 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
     setWasLive(g.live);
     if (p.nested && p.rowsLive && wasLive) setRemembered(false);
   }
-  const actions = useMemo(() => actionSummary(g), [g]);
+  const actions = useMemo(() => (p.nested ? actionSummary(g) : null), [p.nested, g]);
   const topLiveCapsule = !p.nested && g.live;
-  const heading = p.nested && actions.text ? actions.text : topLiveCapsule && p.liveLabel ? p.liveLabel : groupTitle(g);
+  const heading = p.nested && actions?.text ? actions.text : topLiveCapsule && p.liveLabel ? p.liveLabel : groupTitle(g);
   const [loading, setLoading] = useState(false);
   // a fetch that failed (the hub restarting, the network): the group says so, and "Retry" runs it again
   const [failed, setFailed] = useState(false);
@@ -238,17 +238,16 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foldKey, expandFold, attempt]);
   const compactHeader = !p.nested && !g.live;
-  const stepCount = topLiveCapsule ? collectToolSteps(g.children).length : 0;
   const hasLiveClock = !p.nested && g.live && g.startedAt !== undefined;
   const inlineElapsed = hasLiveClock && !p.hideClock;
   const chevron = <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />;
   const disclosure = opens && chevron;
-  const leadingIcon = p.nested && actions.text && actions.icon
+  const leadingIcon = p.nested && actions?.text && actions.icon
     ? <Icon name={actions.icon} size={14} />
     : g.live
       ? <Spinner size={14} />
       : null;
-  const titleText = p.nested && actions.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
+  const titleText = p.nested && actions?.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
   const liveHasMeta = loading || inlineElapsed;
   return (
     <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
@@ -259,7 +258,8 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
             mode={style === "assistant" ? "assistant" : "agents"}
             phase="working"
             tone="warm"
-            label={liveActionLabel(g, style, heading)}
+            label={heading}
+            liveGroup={g}
             meta={liveHasMeta ? (
               <>
                 {loading && <Spinner size={11} />}
@@ -273,7 +273,6 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
             open={open}
             onClick={toggle}
             title={titleText}
-            breathSignal={stepCount}
           />
         </>
       ) : (
@@ -287,15 +286,9 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
           className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "motion-safe:animate-[fade-in_220ms_var(--ease-out-strong)_both]", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
         >
           {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
-          <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)] text-tool-ink", compactHeader || !inlineElapsed ? "min-w-0 truncate" : "shrink-0")}>{heading}</span>
+          <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)] text-tool-ink", compactHeader ? "min-w-0 truncate" : "shrink-0")}>{heading}</span>
           {compactHeader && disclosure}
           {loading && <Spinner size={11} />}
-          {hasLiveClock && (p.hideClock ? <LiveClockPresence /> : (
-            <>
-              <span className="shrink-0 translate-y-[1px] text-[length:var(--chat-secondary)] text-ink-3" aria-hidden="true">·</span>
-              <Elapsed since={g.startedAt!} />
-            </>
-          ))}
           {!compactHeader && disclosure}
         </button>
       )}
@@ -544,7 +537,7 @@ function Elapsed({ since, alignCapsule = false }: { since: number; alignCapsule?
       data-work-elapsed
       className={cx(
         "shrink-0 font-mono text-[12px] text-tool-ink tabular-nums",
-        alignCapsule ? "h-[22px] leading-[22px]" : "translate-y-[1px]",
+        alignCapsule ? "turn-capsule-line h-[1lh]" : "translate-y-[1px]",
       )}
     >
       {workDuration(Math.max(0, now - since))}

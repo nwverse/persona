@@ -136,8 +136,8 @@ export function RunningStatusBar({ mid, sid, wait, ...props }: RunningStatusProp
 }
 
 /** In front of the last state the bar knows, while the hub is out of reach. */
-function Disconnected() {
-  return <span className="shrink-0 text-ink-3" data-running-offline>{t("chat-runningstatusbar.disconnected")} ·</span>;
+function Disconnected({ sep = true }: { sep?: boolean }) {
+  return <span className="shrink-0 text-ink-3" data-running-offline>{t("chat-runningstatusbar.disconnected")}{sep ? " ·" : ""}</span>;
 }
 
 /** The bar of an agent that only waits in the background (#6045): still, timed from when it began. */
@@ -308,6 +308,7 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
   ) : null;
   const time = <span data-running-elapsed>{elapsedText(elapsed)}</span>;
   const hideLeft = Boolean(hideForegroundVerb && working && !retry && !offline && !done && !behind && !usage && !task && !compacting);
+  const offlineOnly = Boolean(hideForegroundVerb && working && offline && !retry && !done && !behind && !usage && !task && !compacting);
   return (
     <div
       data-running-status={phase}
@@ -323,8 +324,8 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
           style={breath.cycle && !done && !hidden && !(breath.cycle % 2) ? { ...fade, animationName: "status-breath-again" } : fade}
         >
           <Icon name={icon} size={14} stroke={done ? 2.5 : undefined} className={`shrink-0 ${iconTone} ${done ? "" : "-translate-y-px"}`} />
-          {offline && <Disconnected />}
-          {behind ? <BackgroundWords line={bg} /> : task ? <BackgroundCommandWords line={task} now={now} />
+          {offline && <Disconnected sep={!offlineOnly} />}
+          {offlineOnly ? null : behind ? <BackgroundWords line={bg} /> : task ? <BackgroundCommandWords line={task} now={now} />
             : <span className={!retry && phase === "on" && !done ? "chat-shimmer truncate" : "truncate"} data-running-verb title={retry?.error}>{words}</span>}
         </div>
       )}

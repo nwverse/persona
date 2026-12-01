@@ -447,10 +447,33 @@ describe("liveActionLabel (Route 2)", () => {
     const childStep: ToolStep = {
       kind: "tool",
       id: "child:sub-agent-1#0",
-      use: { id: "child:sub-agent-1#0", seq: 1, role: "assistant", kind: "tool_use", tool_name: "OpenSession", tool_use_id: "child:sub-agent-1", tool_input: { title: "Backend tests" } },
+      use: { id: "child:sub-agent-1#0", seq: 1, role: "assistant", kind: "tool_use", tool_name: "Agent", tool_use_id: "child:sub-agent-1", tool_input: {} },
       images: [],
     };
-    expect(liveActionLabel(group([childStep], true), "assistant", "正在处理…")).toBe("正在协调 Backend tests");
+    expect(liveActionLabel(group([childStep], true), "assistant", "正在处理…")).toBe("正在处理…");
+    expect(liveActionLabel(group([tool("e1", "Edit", { file_path: "/src/App.tsx" }, false), childStep], true), "assistant", "正在处理…")).toBe("正在编辑 App.tsx");
+
+    const innerClosed: WorkGroupNode = { kind: "group", id: "work-closed", children: [{ kind: "step", step: tool("b0", "Bash", { command: "stale" }, false) }], live: false };
+    const innerLive: WorkGroupNode = { kind: "group", id: "work-open", children: [{ kind: "step", step: tool("r2", "Read", { file_path: "/src/main.ts" }, false) }], live: true };
+    const timelineClosedOnly: WorkGroupNode = { kind: "group", id: "work-tl-1", children: [innerClosed, { kind: "step", step: { kind: "text", id: "a1#0", item: { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Done." } } }], live: true };
+    expect(liveActionLabel(timelineClosedOnly, "agents", "正在思考…")).toBe("正在思考…");
+    const timelineWithLiveInner: WorkGroupNode = { kind: "group", id: "work-tl-2", children: [innerClosed, innerLive], live: true };
+    expect(liveActionLabel(timelineWithLiveInner, "agents", "正在思考…")).toBe("正在读取 main.ts");
+
+    // Super Rules 0 & 4: Assistant mode never leaks raw patterns, URLs, or internal prompts, and WebFetch reads cleanly in Agents.
+    expect(liveActionLabel(group([tool("g1", "Grep", { pattern: "\\bsecret_token\\s*=" }, false)], true), "assistant", "正在搜索文件…")).toBe("正在搜索文件…");
+    expect(liveActionLabel(group([tool("g2", "Grep", { pattern: "\\bsecret_token\\s*=", path: "/src/auth.ts" }, false)], true), "assistant", "正在搜索文件…")).toBe("正在搜索 auth.ts");
+    expect(liveActionLabel(group([tool("g3", "Glob", { pattern: "**/*.secret.ts" }, false)], true), "assistant", "正在搜索文件…")).toBe("正在搜索文件…");
+    expect(liveActionLabel(group([tool("wf1", "WebFetch", { url: "https://docs.example.com/private?token=secret" }, false)], true), "assistant", "正在读取网页…")).toBe("正在读取网页…");
+    expect(liveActionLabel(group([tool("wf2", "WebFetch", { url: "https://docs.example.com/private?token=secret" }, false)], true), "agents", "正在工作…")).toBe("正在读取 docs.example.com");
+    expect(liveActionLabel(group([tool("ag2", "Agent", { prompt: "Internal prompt reading /etc/passwd" }, false)], true), "assistant", "正在处理…")).toBe("正在处理…");
+    expect(liveActionLabel(group([tool("ag3", "Agent", { prompt: "Inspect build failure" }, false)], true), "agents", "正在工作…")).toBe("正在协调 Inspect build failure");
+
+    // Surrogate-pair-safe truncation around emoji boundaries
+    const emojiCmd = group([tool("em1", "Bash", { command: `${"a".repeat(36)}🚀bc` }, false)], true);
+    const emojiOut = liveActionLabel(emojiCmd, "agents");
+    expect(emojiOut).toBe(`正在运行 ${"a".repeat(36)}🚀…`);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emojiOut)).toBe(false);
 
     const longCmd = group([tool("c1", "Bash", { command: "go test\n  -count=1 ./internal/assistant/handler/extra_long_package_name" }, false)], true);
     expect(liveActionLabel(longCmd, "agents")).toBe("正在运行 go test -count=1 ./internal/assistant…");

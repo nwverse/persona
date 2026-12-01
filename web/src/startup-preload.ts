@@ -661,7 +661,14 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
 // eager UI or startup i18n strings; origin/main left 15 B under 488,227 B, and the new lazy chunk preload entry in App's
 // `__vite__mapDeps` plus brotli chunk-hash shifts measure en 485,943 B, ja 488,295 B, zh-Hans 486,930 B. Raise the budget
 // by 68 B to the measured ja size plus 10 B of room.
-export const FIRST_SCREEN_BUDGET = 488_305;
+// Unified turn status capsule + single-verb foreground handoff: `TurnStatusCapsuleBody.tsx`, `turn-capsule.css`,
+// `turn-loading-style.ts`, `live-action.ts`, `LookSettings.tsx`, and `lib-work-groups.live_*` stay off both the first
+// screen and idle tier (`TurnStatusCapsule.tsx` cold shell + `onDemand` chunk entry, `ChatView` `hideForegroundVerb` /
+// `liveLabel` handoff, `RunningStatusBar` `hideLeft` / `offlineOnly`, and `WorkGroup` capsule shell); `origin/main`
+// (`93167c1251`, `#19412`) left 55 B under 488,305 B, and the unified tree measures en 486,304 B, ja 488,644 B,
+// zh-Hans 487,296 B (core-only: en 485,690 B, ja 488,030 B, zh-Hans 486,682 B). Raise the budget to the measured ja
+// size plus 10 B of room.
+export const FIRST_SCREEN_BUDGET = 488_654;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

@@ -454,9 +454,28 @@ describe("hideForegroundVerb (Route 2 zero duplication)", () => {
     expect(retryHtml).toContain("data-running-verb");
     expect(retryHtml).toContain("1/5");
 
-    const offlineHtml = render({ live: { elapsed_s: 12 }, working: true, offline: true, hideForegroundVerb: true });
-    expect(offlineHtml).toContain("data-running-verb");
+    const offlineHtml = render({ live: { elapsed_s: 12 }, working: true, offline: true, step: tool("Bash"), hideForegroundVerb: true });
     expect(offlineHtml).toContain("data-running-offline");
+    expect(offlineHtml).toContain("连接已断开");
+    expect(offlineHtml).not.toContain("连接已断开 ·");
+    expect(offlineHtml).not.toContain("data-running-verb");
+    expect(offlineHtml).not.toContain("Bash 运行中…");
+    expect(offlineHtml).not.toContain("正在思考…");
+
+    const offlineRetryHtml = render({
+      live: { retry_error: "429 Too Many Requests", retry_attempt: 1, retry_max: 5 },
+      working: true,
+      offline: true,
+      hideForegroundVerb: true,
+    });
+    expect(offlineRetryHtml).toContain("连接已断开 ·");
+    expect(offlineRetryHtml).toContain("data-running-verb");
+    expect(offlineRetryHtml).toContain("1/5");
+
+    const offlineCompactHtml = render({ live: { verb: "Compacting conversation" }, working: true, offline: true, hideForegroundVerb: true });
+    expect(offlineCompactHtml).toContain("连接已断开 ·");
+    expect(offlineCompactHtml).toContain("data-running-verb");
+    expect(offlineCompactHtml).toContain("正在压缩上下文…");
 
     const compactHtml = render({ live: { verb: "Compacting conversation" }, working: true, hideForegroundVerb: true });
     expect(compactHtml).toContain("data-running-verb");

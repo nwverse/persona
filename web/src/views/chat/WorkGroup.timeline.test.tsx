@@ -3,7 +3,7 @@
 // between, opening with it (super rule 2: opening the summary shows every tool call); thoughts with words are rows.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const live = vi.hoisted(() => ({ thinking: false }));
 vi.mock("../../lib/live", async (load) => ({ ...(await load<typeof import("../../lib/live")>()), useSessionLive: () => (live.thinking ? { thinking: true } : null) }));
@@ -15,6 +15,11 @@ import { ChatContext, type ChatContextValue } from "./chat-context";
 import { forgetExpanded } from "./expanded";
 import { revealItem, undoReveals } from "./search-reveal";
 import { SegmentView } from "./SegmentView";
+import { turnCapsule } from "./TurnStatusCapsule";
+
+beforeAll(async () => {
+  await turnCapsule.load();
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const T0 = Date.parse("2026-11-04T10:00:00Z");

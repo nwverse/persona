@@ -2,7 +2,7 @@
 // #2602: every conversation shares one collapsed summary and one replace-in-place latest text slot.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { emptyTaskIndex } from "../../lib/tasks";
 import type { Item } from "../../lib/types";
@@ -11,6 +11,11 @@ import type { WorkLineStyle } from "../../lib/work-groups";
 import { ChatContext, type ChatContextValue } from "./chat-context";
 import { forgetExpanded, openExpanded } from "./expanded";
 import { SegmentView } from "./SegmentView";
+import { turnCapsule } from "./TurnStatusCapsule";
+
+beforeAll(async () => {
+  await turnCapsule.load();
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const T0 = Date.parse("2026-11-04T10:00:00Z");

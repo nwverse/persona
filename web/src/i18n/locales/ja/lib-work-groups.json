@@ -16,7 +16,7 @@
   "actions_search": "{count} 回検索",
   "live_run": "{target} を実行中",
   "live_edit": "{target} を編集中",
-  "live_read": "{target} を読取中",
+  "live_read": "{target} を読み取り中",
   "live_search": "{target} を検索中",
-  "live_agent": "{target} を連携中"
+  "live_agent": "{target} と連携中"
 }
