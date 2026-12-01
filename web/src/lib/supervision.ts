@@ -1,3 +1,4 @@
+import type { CriterionArtifact } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { isLegacyCodexRouteNotice } from "./compatibility";
 import type { Todo } from "./todos";
@@ -116,10 +117,12 @@ export interface Supervision {
   auto_review?: AutoReview;
 }
 
+export type { CriterionArtifact } from "./criterion-evidence-wire";
 export interface CriterionStatus {
   criterion: string;
   state: "pending" | "met" | "not_met";
   evidence?: string;
+  artifacts?: CriterionArtifact[];
   at?: string;
   /** agent:<machine>/<session>, supervisor:<conversation>, or judge. */
   by?: string;
@@ -235,12 +238,13 @@ export function reviewBadge(todo: Pick<Todo, "done_at" | "decision_review"> & { 
   return { label: t("assistant-tasks.review_ongoing"), tone: "muted" };
 }
 
-export type CheckMark = "met" | "missing" | "open" | "unchecked";
+export type CheckMark = "met" | "missing" | "open" | "unchecked" | "stale";
 
 export interface ChecklistEntry {
   criterion: string;
   mark: CheckMark;
   evidence?: string;
+  artifacts?: CriterionArtifact[];
   at?: string;
   by?: string;
 }
@@ -258,8 +262,9 @@ export function checklist(sup: Supervision | undefined): ChecklistEntry[] {
   for (const c of current ?? sup.reviews?.flatMap((r) => r.checks ?? []) ?? []) {
     latest.set(c.criterion, {
       criterion: c.criterion,
-      mark: "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
+      mark: "artifacts" in c && c.artifacts?.some((a) => a.stale) ? "stale" : "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
       evidence: c.evidence || undefined,
+      artifacts: "artifacts" in c ? c.artifacts : undefined,
       ...("state" in c ? { at: c.at, by: c.by } : {}),
     });
   }

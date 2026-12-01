@@ -583,5 +583,21 @@
   "v2_direction_active_count": "{count} 件の進行中タスク",
   "v2_live_filtered_count": "{count} 件の一致する項目を表示中",
   "v2_new_type_auto": "種類：自動",
-  "v2_new_direction_none": "方向：なし"
+  "v2_new_direction_none": "方向：なし",
+  "acceptance_met": "満たしている",
+  "acceptance_missing": "満たしていない",
+  "acceptance_open": "証拠不足",
+  "acceptance_unchecked": "未確認",
+  "acceptance_agent": "Agent の報告",
+  "acceptance_supervisor": "監督者が確認",
+  "acceptance_build": "稼働ビルド",
+  "acceptance_unknown": "状態不明",
+  "acceptance_merged": "マージ済み",
+  "acceptance_conflicts": "競合",
+  "acceptance_review": "レビュー待ち",
+  "acceptance_closed": "クローズ済み",
+  "acceptance_observed": "確認日時 {time}",
+  "acceptance_progress": "{count} 達成",
+  "acceptance_stale": "証拠が古くなりました。再確認が必要です",
+  "acceptance_recorded_build": "確認時のビルド"
 }

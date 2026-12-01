@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "criterion-evidence.schema.json",
+  "title": "Criterion evidence",
+  "description": "Optional typed evidence on a task criterion. Recorded revisions are immutable claims; current observations and stale are server-projected facts.",
+  "x-out": {
+    "go": "server/internal/assistantwire/criterion_evidence_gen.go",
+    "ts": "web/src/lib/criterion-evidence-wire.ts"
+  },
+  "$defs": {
+    "CriterionArtifactKind": {
+      "type": "string",
+      "enum": [
+        "pr",
+        "file",
+        "image",
+        "url",
+        "deploy"
+      ],
+      "x-enum": "closed"
+    },
+    "CriterionArtifact": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CriterionArtifactKind"
+        },
+        "url": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "head_oid": {
+          "type": "string"
+        },
+        "build": {
+          "type": "string"
+        },
+        "current_build": {
+          "type": "string"
+        },
+        "stale": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

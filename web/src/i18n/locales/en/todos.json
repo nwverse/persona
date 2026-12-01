@@ -599,5 +599,21 @@
   "v2_live_filtered_count_one": "Showing {count} matching to-do",
   "v2_live_filtered_count_other": "Showing {count} matching to-dos",
   "v2_new_type_auto": "Type: Auto",
-  "v2_new_direction_none": "Direction: None"
+  "v2_new_direction_none": "Direction: None",
+  "acceptance_met": "Satisfied",
+  "acceptance_missing": "Not satisfied",
+  "acceptance_open": "Evidence missing",
+  "acceptance_unchecked": "Not checked",
+  "acceptance_agent": "Agent report",
+  "acceptance_supervisor": "Supervisor checked",
+  "acceptance_build": "Serving build",
+  "acceptance_unknown": "Status unknown",
+  "acceptance_merged": "Merged",
+  "acceptance_conflicts": "Conflicts",
+  "acceptance_review": "Awaiting review",
+  "acceptance_closed": "Closed",
+  "acceptance_observed": "Observed {time}",
+  "acceptance_progress": "{count} satisfied",
+  "acceptance_stale": "Evidence expired; check again",
+  "acceptance_recorded_build": "Checked build"
 }

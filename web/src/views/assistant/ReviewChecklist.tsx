@@ -10,12 +10,14 @@ import { openMergePRs, triage } from "../../lib/todo-triage";
 import type { Todo, SessionLookup } from "../../lib/todos";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { AcceptanceEvidence } from "./AcceptanceEvidence";
 import { ReviewBadge } from "./Supervision";
 import { TaskWaitInfo } from "./TaskWaitInfo";
 
 const BriefResultExtras = lazy(() => import("./TaskBrief").then((m) => ({ default: m.BriefResultExtras })));
 
 const MARK: Record<CheckMark, { icon: "check" | "x" | "clock" | "minus"; className: string; label: () => string }> = {
+  stale: { icon: "clock", className: "text-orange", label: () => t("todos.acceptance_stale") },
   met: { icon: "check", className: "text-green", label: () => t("assistant-tasks.review_met") },
   missing: { icon: "x", className: "text-red", label: () => t("assistant-tasks.review_missing") },
   open: { icon: "clock", className: "text-ink-3", label: () => t("assistant-tasks.review_open") },
@@ -90,13 +92,14 @@ export function ReviewChecklist({
             const m = MARK[c.mark];
             const author = evidenceAuthorLabel(c.by, authorCtx);
             return (
-              <li key={c.criterion} className="flex items-start gap-2 text-[13px]">
+              <li key={c.criterion} className="flex items-start gap-2 rounded-control bg-surface p-3 text-body shadow-hairline">
                 <span role="img" aria-label={m.label()} title={m.label()} className={cx("mt-0.5 shrink-0", m.className)}>
                   <Icon name={m.icon} size={13} stroke={2.4} />
                 </span>
-                <span className="flex min-w-0 flex-col">
+                <div className="flex min-w-0 flex-1 flex-col">
                   <span className="text-ink">{c.criterion}</span>
-                  {c.evidence && <span className="text-[12px] text-ink-3 select-text">{c.evidence}</span>}
+                  <span className={cx("text-meta", m.className)}>{t(`todos.acceptance_${c.mark}`)}</span>
+                  <AcceptanceEvidence todo={todo} entry={c} />
                   {(c.at || author) && (
                     <span className="flex flex-wrap gap-x-1.5 text-[11px] text-ink-3">
                       {author && <span data-testid="review-evidence-author">{author}</span>}
@@ -107,7 +110,7 @@ export function ReviewChecklist({
                       )}
                     </span>
                   )}
-                </span>
+                </div>
               </li>
             );
           })}

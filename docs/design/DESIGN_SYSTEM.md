@@ -816,6 +816,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
 
 ### 3.3 Cards and surfaces
 
+Web task acceptance uses one inset card per criterion: readable status, original evidence, dated external observations, and reviewer provenance. Existing authenticated file/HTML viewers and image thumbnails open the evidence. Unknown or old PR observations never imply a current merge. Review-list progress counts the criteria marked met by the current ledger.
+
+
 | Component | Use | Source |
 | --- | --- | --- |
 | `.surface(in:)` | floating panels: composer, strips, toasts, notices | `apple/Persona/DesignSystem/Styling.swift:8` |

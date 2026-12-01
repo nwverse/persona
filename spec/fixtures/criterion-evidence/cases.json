@@ -1,0 +1,60 @@
+{
+  "cases": [
+    {
+      "name": "pr",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "pr",
+          "url": "https://github.com/example/demo/pull/12",
+          "head_oid": "abc123"
+        }
+      }
+    },
+    {
+      "name": "file",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "file",
+          "machine_id": "demo",
+          "path": "/tmp/export.html"
+        }
+      }
+    },
+    {
+      "name": "image",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "image",
+          "machine_id": "demo",
+          "path": "/tmp/preview.png"
+        }
+      }
+    },
+    {
+      "name": "url",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "url",
+          "url": "https://example.com/result",
+          "label": "Result"
+        }
+      }
+    },
+    {
+      "name": "deploy",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "deploy",
+          "build": "build-1",
+          "current_build": "build-2",
+          "stale": true
+        }
+      }
+    }
+  ]
+}
