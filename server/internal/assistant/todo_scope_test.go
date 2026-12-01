@@ -84,6 +84,8 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 		"I can't sleep since the new dose, please book the clinic"
 	health := identity.HealthDir("/home/owner")
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
+		// The legacy view carries live run questions into the list text used below.
+		setTodosV2Enabled(t, e.s, false)
 		ctx := context.Background()
 		// Universal-main supervision requires the fixture's supervisor to be the actual main conversation (#5732).
 		setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
@@ -434,7 +436,7 @@ func TestTodoEventsLeaveOutHiddenTodos(t *testing.T) {
 			}
 			return got
 		}
-		if got := told("created", 1); len(got) == 1 && changedOf(t, got[0]).ID != plain {
+		if got := told("created", 1); len(got) == 1 && changedOf(t, got[0]).ID.String() != plain {
 			t.Errorf("created: %s", got[0].raw)
 		}
 		e.must("PATCH", "/api/v1/todos/"+hidden, `{"title":"Renamed in the space"}`)
@@ -473,7 +475,7 @@ func TestTodoEventsLeaveOutHiddenTodos(t *testing.T) {
 		e.must("DELETE", "/api/v1/todos/"+hidden, "")
 		e.must("DELETE", "/api/v1/todos/"+plain, "")
 		if got := told("deleted", 1); len(got) == 1 {
-			if c := changedOf(t, got[0]); c.ID != plain || c.What != "deleted" || c.Title != "Renew it" {
+			if c := changedOf(t, got[0]); c.ID.String() != plain || c.What != "deleted" || c.Title != "Renew it" {
 				t.Errorf("deleted: %s", got[0].raw)
 			}
 		}
