@@ -243,7 +243,9 @@ func TestFeishuAgentDoneLooks(t *testing.T) {
 }
 
 // With pushes on and agent_done off (the default), ordinary background-agent completions stay off
-// the Feishu bot DM, while failures, cut-offs, blocked runs, and needs-reply turns still deliver.
+// the Feishu bot DM (even if the title starts with an alert emoji), while failures (TurnError,
+// FailureReason, TurnErrorKind-only, cut-off), blocked runs (with or without Line), and needs-reply
+// turns still deliver.
 func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
 	needsLarkLayer(t)
 	t.Run("ordinary completion stays off Feishu DM by default", func(t *testing.T) {
@@ -261,15 +263,49 @@ func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
 		}
 	})
 
+	t.Run("normal completion titled with alert emoji stays green and suppressed by default", func(t *testing.T) {
+		ft := newFleetTest(t)
+		answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: true})
+		sess := agentSession()
+		sess.Title = "⚠️ Fix flaky test"
+		sess.LastText = "All tests green."
+		head, text := doneAlertIn(i18n.En, sess, false)
+		ft.s.feishuAgentDone("mac", sess, head, text, "Mac", false)
+		if got := ft.f.appParams(AppFeishu, FeishuPost); len(got) != 0 {
+			t.Fatalf("alert-titled normal completion posted %d cards with agent_done=false, want 0: %+v", len(got), got)
+		}
+
+		// When opted in via agent_done=true, it renders green and keeps its full title intact.
+		answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: true, AgentDone: true})
+		ft.s.feishuAgentDone("mac", sess, head, text, "Mac", false)
+		posts := ft.f.appParams(AppFeishu, FeishuPost)
+		if len(posts) != 1 {
+			t.Fatalf("alert-titled normal completion with agent_done=true posted %d cards, want 1", len(posts))
+		}
+		card, _ := posts[0]["card"].(string)
+		if !strings.Contains(card, `"template":"green"`) || !strings.Contains(card, `"title":{"tag":"plain_text","content":"⚠️ Fix flaky test"}`) {
+			t.Fatalf("alert-titled normal completion misclassified or stripped:\n%s", card)
+		}
+	})
+
 	for _, tc := range []struct {
 		name      string
 		edit      func(*proto.Session)
 		wantColor string
+		wantBody  string
 	}{
-		{"failed", func(s *proto.Session) { s.Agent, s.TurnError = "agy", "exit status 1" }, "red"},
-		{"cut off", func(s *proto.Session) { s.LastText = "API Error: 529 overloaded" }, "red"},
-		{"blocked", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "等待审批"} }, "orange"},
-		{"awaits reply", func(s *proto.Session) { s.Agent, s.AwaitsReply, s.LastText = "agy", true, "继续合入吗？" }, "orange"},
+		{"failed", func(s *proto.Session) { s.Agent, s.TurnError = "agy", "exit status 1" }, "red", "exit status 1"},
+		{"failure reason", func(s *proto.Session) { s.Agent, s.FailureReason = "agy", "Host stopped turn on fatal error" }, "red", "Host stopped turn on fatal error"},
+		{"turn error kind only", func(s *proto.Session) {
+			s.Agent, s.TurnError, s.TurnErrorKind, s.LastText = "agy", "", proto.TurnErrorTransient, ""
+		}, "red", interruptedSummary},
+		{"cut off", func(s *proto.Session) { s.LastText = "API Error: 529 overloaded" }, "red", "529 overloaded"},
+		{"blocked", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "等待审批"} }, "orange", "等待审批"},
+		{"blocked without line", func(s *proto.Session) {
+			s.Work = &proto.WorkState{Phase: proto.WorkBlocked}
+			s.LastText = "需要确认发布窗口"
+		}, "orange", "需要确认发布窗口"},
+		{"awaits reply", func(s *proto.Session) { s.Agent, s.AwaitsReply, s.LastText = "agy", true, "继续合入吗？" }, "orange", "继续合入吗？"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFleetTest(t)
@@ -285,6 +321,9 @@ func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
 			card, _ := posts[0]["card"].(string)
 			if !strings.Contains(card, `"template":"`+tc.wantColor+`"`) {
 				t.Fatalf("%s card missing template %s:\n%s", tc.name, tc.wantColor, card)
+			}
+			if tc.wantBody != "" && !strings.Contains(card, tc.wantBody) {
+				t.Fatalf("%s card missing body %q:\n%s", tc.name, tc.wantBody, card)
 			}
 		})
 	}

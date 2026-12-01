@@ -13,20 +13,23 @@ import (
 
 func TestAgentDoneState(t *testing.T) {
 	for _, c := range []struct {
-		head   string
-		asks   bool
+		v      assistantwire.LarkAgentDone
 		title  string
 		color  string
 		tagKey string
 	}{
-		{"修登录", false, "修登录", "green", "agent_tag_done"},
-		{"修登录", true, "修登录", "orange", "agent_tag_asks"},
-		{"⏳ 修登录", false, "修登录", "orange", "agent_tag_blocked"},
-		{"⚠️ 修登录", false, "修登录", "red", "agent_tag_failed"},
+		{assistantwire.LarkAgentDone{Head: "修登录"}, "修登录", "green", "agent_tag_done"},
+		{assistantwire.LarkAgentDone{Head: "⚠️ Fix flaky test"}, "⚠️ Fix flaky test", "green", "agent_tag_done"},
+		{assistantwire.LarkAgentDone{Head: "⏳ Wait for CI"}, "⏳ Wait for CI", "green", "agent_tag_done"},
+		{assistantwire.LarkAgentDone{Head: "修登录", AwaitsReply: true}, "修登录", "orange", "agent_tag_asks"},
+		{assistantwire.LarkAgentDone{Head: "⏳ 修登录", Blocked: true}, "修登录", "orange", "agent_tag_blocked"},
+		{assistantwire.LarkAgentDone{Head: "修登录", Blocked: true}, "修登录", "orange", "agent_tag_blocked"},
+		{assistantwire.LarkAgentDone{Head: "⚠️ 修登录", Failed: true}, "修登录", "red", "agent_tag_failed"},
+		{assistantwire.LarkAgentDone{Head: "修登录", Failed: true}, "修登录", "red", "agent_tag_failed"},
 	} {
-		title, color, tag := agentDoneState(c.head, c.asks)
+		title, color, tag := agentDoneState(c.v)
 		if title != c.title || color != c.color || tag != "assistant-feishu_cards."+c.tagKey {
-			t.Errorf("%q asks=%v: %q %q %q", c.head, c.asks, title, color, tag)
+			t.Errorf("%+v: %q %q %q", c.v, title, color, tag)
 		}
 	}
 }
@@ -65,12 +68,12 @@ func TestAgentDoneLayering(t *testing.T) {
 		layer := s.layer
 		ref := assistantwire.SessionRef{MachineID: "mac", SessionID: "s1"}
 
-		// Ordinary normal completions are suppressed.
+		// Ordinary normal completions are suppressed, even if the task title starts with an alert emoji.
 		layer.AgentDone(ref, func(context.Context) (assistantwire.LarkAgentDone, bool) {
 			return assistantwire.LarkAgentDone{Head: "Build service", Text: "Done.", Place: "Mac"}, true
 		})
 		layer.AgentDone(assistantwire.SessionRef{MachineID: "mac", SessionID: "s2"}, func(context.Context) (assistantwire.LarkAgentDone, bool) {
-			return assistantwire.LarkAgentDone{Head: "Lint repo", Text: "All clean.", Place: "Mac"}, true
+			return assistantwire.LarkAgentDone{Head: "⚠️ Fix flaky test", Text: "All clean.", Place: "Mac"}, true
 		})
 		if got := len(f.appParams(AppFeishu, FeishuPost)); got != 0 {
 			t.Fatalf("routine completions posted %d cards, want 0", got)
@@ -79,12 +82,12 @@ func TestAgentDoneLayering(t *testing.T) {
 			t.Fatalf("routine completions updated %d cards, want 0", got)
 		}
 
-		// Failed, blocked, and needs-reply turns still deliver immediately.
+		// Failed, blocked, and needs-reply turns still deliver immediately via structured flags.
 		layer.AgentDone(ref, func(context.Context) (assistantwire.LarkAgentDone, bool) {
-			return assistantwire.LarkAgentDone{Head: "⚠️ Build service", Text: "Upstream 503", Place: "Mac"}, true
+			return assistantwire.LarkAgentDone{Head: "⚠️ Build service", Text: "Upstream 503", Place: "Mac", Failed: true}, true
 		})
 		layer.AgentDone(ref, func(context.Context) (assistantwire.LarkAgentDone, bool) {
-			return assistantwire.LarkAgentDone{Head: "⏳ Build service", Text: "Waiting on approval", Place: "Mac"}, true
+			return assistantwire.LarkAgentDone{Head: "⏳ Build service", Text: "Waiting on approval", Place: "Mac", Blocked: true}, true
 		})
 		layer.AgentDone(ref, func(context.Context) (assistantwire.LarkAgentDone, bool) {
 			return assistantwire.LarkAgentDone{Head: "Build service", Text: "Which branch?", Place: "Mac", AwaitsReply: true}, true
@@ -123,7 +126,7 @@ func TestAgentDoneLayering(t *testing.T) {
 			return assistantwire.LarkAgentDone{Head: "Build service", Text: "Done.", Place: "Mac"}, true
 		})
 		layer.AgentDone(ref, func(context.Context) (assistantwire.LarkAgentDone, bool) {
-			return assistantwire.LarkAgentDone{Head: "⚠️ Build service", Text: "Failed", Place: "Mac"}, true
+			return assistantwire.LarkAgentDone{Head: "⚠️ Build service", Text: "Failed", Place: "Mac", Failed: true}, true
 		})
 		if got := len(f.appParams(AppFeishu, FeishuPost)); got != 0 {
 			t.Fatalf("pushes=false posted %d cards, want 0", got)

@@ -79,7 +79,9 @@ func TestAgentDoneDigestCoalescesNormalCompletions(t *testing.T) {
 
 	// A failed turn is not routine: it goes out at once as its own card.
 	now = now.Add(time.Minute)
-	layer.AgentDone(to, digestView("⚠️修登录", "失败了", "s1"))
+	layer.AgentDone(to, func(context.Context) (assistantwire.LarkAgentDone, bool) {
+		return assistantwire.LarkAgentDone{Head: "⚠️修登录", Text: "失败了", Place: "Mac", Secondary: "dev", ThreadTitle: "Claude", Failed: true}, true
+	})
 	if got := len(f.appParams(AppFeishu, FeishuPost)); got != 2 {
 		t.Fatalf("failure posted %d cards total, want 2", got)
 	}

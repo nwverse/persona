@@ -76,8 +76,7 @@ func (l *Layer) digestAgentDone(ctx context.Context, s core, to assistantwire.Se
 
 	// First in the window: the ordinary card, so a single completion still reads and replies as before.
 	if first {
-		card, fallback := agentDoneCard(s.botLang(ctx), v.Head, v.Text, v.Place, v.Secondary, v.AwaitsReply,
-			s.openButton(ctx, to.MachineID, to.SessionID))
+		card, fallback := agentDoneCard(s.botLang(ctx), v, s.openButton(ctx, to.MachineID, to.SessionID))
 		mid, err := s.botPost(ctx, "", card, fallback)
 		if err != nil {
 			s.logf("bots: agent done: %v", err)

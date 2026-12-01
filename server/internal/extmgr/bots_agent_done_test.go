@@ -49,6 +49,18 @@ func TestBotAgentDoneSettingRoundTrip(t *testing.T) {
 			t.Fatalf("after PUT %s: features = %v, want agent_done %v and unrelated switches preserved", tc.body, features, tc.want)
 		}
 	}
+
+	// Partial PUT touching another feature must preserve agent_done=true.
+	if code, out := w.do(t, "PUT", "/api/v1/bots/feishu", `{"features":{"agent_done":true}}`); code != 200 {
+		t.Fatalf("PUT enable agent_done: %d, %v", code, out)
+	}
+	if code, out := w.do(t, "PUT", "/api/v1/bots/feishu", `{"features":{"agents":true}}`); code != 200 {
+		t.Fatalf("PUT partial agents: %d, %v", code, out)
+	}
+	features := agentDoneBotFeatures(t, w)
+	if features["agent_done"] != true || features["agents"] != true {
+		t.Fatalf("after partial PUT agents=true: features = %v, want agent_done=true preserved", features)
+	}
 }
 
 // Settings persisted before agent_done existed keep pushes on while reading agent_done as off,
