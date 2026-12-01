@@ -1291,9 +1291,9 @@ terminal counts as given back.
 
 - **Taken back at the computer** (Orca's restore, its window laying the terminal out again): every 2 s the drive checks
   the window size of the terminal's tty (the shell's, from `terminal.inspectProcess`), and on a desktop Orca its display
-  mode turning `desktop`; Orca's phone app fitting it counts too. The drive then ends as `taken` (`terminal.end`
-  `taken_back`, "Someone at the computer took this terminal back" in the app) and is not fitted again until someone
-  takes control again.
+  mode turning `desktop`. The drive then ends as `taken` (`terminal.end` `taken_back`: "Someone at the computer took
+  this terminal back" in the app; Orca's phone app fitting it ends it as taken by another program) and is not fitted
+  again until someone takes control again.
 - **Never left at the phone's size**: before the fit, the node writes it to `terminal-fits.json` in its directory
   (there only while a fit is), and drops it once given back. A node killed before it gave one back finds it when it
   starts again and gives it back first, through Orca even when the machine's engine set no longer holds it; a record

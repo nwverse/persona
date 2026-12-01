@@ -97,6 +97,8 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
     private var unsupported = false
     /** The hub fitted this terminal to the phone on this page (it streams nothing: taking it again fits it again). */
     private var fittable = false
+    /** The last subscription asked for the fit along with control. */
+    private var askedFit = false
     private var resize: Job? = null
     private var retryAt = 0L
     private var failures = 0
@@ -134,9 +136,10 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
                     if (!viewing && now >= retryAt) subscribe()
                     if (now < pollAt) { delay(250); continue }
                     val version = revision
-                    // A fitted terminal is read by screen too, at the phone's size: it stays fitted.
-                    _state.update { it.copy(control = if (it.control == TerminalControl.Fitted) TerminalControl.Fitted else TerminalControl.Watching,
-                        streaming = false) }
+                    // A fitted terminal is read by screen too, at the phone's size: it stays fitted (and the question whether
+                    // to take one from Orca's phone app stays up).
+                    _state.update { it.copy(control = if (it.control == TerminalControl.Fitted || it.control == TerminalControl.Busy) it.control
+                        else TerminalControl.Watching, streaming = false) }
                     try {
                         val screen = transport.screen(key)
                         val lines = withContext(parserDispatcher) {
@@ -315,7 +318,7 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
         val sent = if (size != null && fit) transport.subscribeFit(key, frames.epoch, frames.seq, size, force)
             else transport.subscribe(key, frames.epoch, frames.seq, size, drive && force)
         if (sent) {
-            viewing = true; subscribed = stream || refit; appliedPhone = size
+            viewing = true; subscribed = stream || refit; appliedPhone = size; askedFit = size != null && fit
             _state.update {
                 val control = if (!drive) TerminalControl.Watching
                     else if (it.control == TerminalControl.Active) TerminalControl.Active else TerminalControl.Starting
@@ -329,10 +332,14 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
         if (!subscribed) return
         if (frame.error != null) {
             subscribed = false; unsupported = frame.unsupported; frames.forget()
-            _state.update { it.copy(control = TerminalControl.Watching, fit = null) }
+            // Orca's own phone app has the terminal (busy, asked with fit): nothing streams it either, so the question
+            // stays up and its "Take over" fits it.
+            val busy = frame.unsupported && _state.value.control == TerminalControl.Busy
+            if (busy && askedFit) fittable = true
+            _state.update { it.copy(control = if (busy) TerminalControl.Busy else TerminalControl.Watching, fit = null, fittable = fittable) }
             // A fitted terminal let go (taken back, the lease): read by screen as before, which is no failure; what the
             // hub said about it stays.
-            if (frame.unsupported && fittable) return
+            if (frame.unsupported && (fittable || busy)) return
             failed(if (frame.error?.contains("not running") == true) TerminalNote.NoTerminal else TerminalNote.StreamStopped)
             return
         }

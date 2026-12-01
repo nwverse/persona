@@ -313,6 +313,40 @@ func TestFitOnAnOrcaWithoutTheMethod(t *testing.T) {
 	}
 }
 
+// Orca refusing the fit (a request its schema does not take: nothing done) is the plain view, not an error the app
+// would retry; no record stays.
+func TestFitRefusedByOrcaIsThePlainView(t *testing.T) {
+	n, o, _, _ := fitNode(t)
+	o.Unknown(orcart.FitMethod, "clientId") // as an Orca whose schema had no client id would refuse it
+	if _, err := n.terminalWatch(context.Background(), fitPane, fitControl(44, 30)); !errors.Is(err, errNoTermStream) {
+		t.Fatalf("watch = %v, want the plain view", err)
+	}
+	if c, r := o.Size(fitHandle); c != 120 || r != 40 || fitFileThere(n) {
+		t.Fatalf("Orca has %dx%d, record %v", c, r, fitFileThere(n))
+	}
+}
+
+// A fit whose answer failed, so Orca may have made it: the node gives it back at once and keeps no record.
+func TestFitWithAnUnknownOutcomeIsGivenBack(t *testing.T) {
+	n, o, _, _ := fitNode(t)
+	o.Handle(orcart.FitMethod, func(p map[string]any) any {
+		if p["mode"] == "mobile-fit" {
+			return orcarttest.Refuse("runtime_error", "resize_failed") // made (the fake applied it), the answer lost
+		}
+		return map[string]any{"terminal": map[string]any{"handle": fitHandle, "cols": 120, "rows": 40, "mode": "desktop-fit"}}
+	})
+	_, err := n.terminalWatch(context.Background(), fitPane, fitControl(44, 30))
+	if err == nil || errors.Is(err, errNoTermStream) {
+		t.Fatalf("watch = %v, want the failure", err)
+	}
+	if c, r := o.Size(fitHandle); c != 120 || r != 40 {
+		t.Fatalf("Orca has %dx%d, want the computer's size back", c, r)
+	}
+	if _, restores := fits(o); restores != 1 || fitFileThere(n) {
+		t.Fatalf("%d restores, record %v", restores, fitFileThere(n))
+	}
+}
+
 // An app that cannot drive a terminal by reading its screen (no fit) gets the plain view; nothing is fitted.
 func TestNoFitWithoutTheAppsWord(t *testing.T) {
 	n, o, _, _ := fitNode(t)

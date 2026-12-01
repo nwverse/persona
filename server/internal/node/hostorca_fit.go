@@ -102,10 +102,14 @@ func (h *orcaHost) Fit(ctx context.Context, pane host.PaneRef, cols, rows int, t
 		return 0, 0, "", fmt.Errorf("orca: cannot keep a record of the fit, so none is made: %w", err)
 	}
 	fitted, err := h.c.Fit(ctx, t.Target(), orcart.ClientID, cols, rows)
-	if err != nil {
-		if orcart.Refused(err) || orcart.FitGone(err) {
-			return 0, 0, "", h.missingErr(orcart.FitMethod, err) // nothing done
-		}
+	switch {
+	case orcart.IsCode(err, "method_not_found"):
+		return 0, 0, "", h.missingErr(orcart.FitMethod, err) // nothing done; not offered again on this runtime
+	case orcart.Refused(err) || orcart.FitGone(err):
+		// Nothing done (a request this Orca's schema refuses, a terminal without a process): the plain view, as before,
+		// rather than an error the app would retry.
+		return 0, 0, "", host.Mark(fmt.Errorf("orca: the terminal in %s cannot take the phone's size: %w", pane.ID, err), host.ErrUnsupported)
+	case err != nil:
 		return 0, 0, o.encode(), orcaErr(err)
 	}
 	o.Cols, o.Rows = fitted.Size()

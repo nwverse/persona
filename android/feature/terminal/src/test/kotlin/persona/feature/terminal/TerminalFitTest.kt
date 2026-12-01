@@ -113,6 +113,33 @@ class TerminalFitTest {
         } finally { Dispatchers.resetMain() }
     }
 
+    @Test fun orcasPhoneAppHasItTheQuestionStaysAndTakeOverFitsIt() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val transport = FakeTerminal()
+            transport.features.value = fitFeatures
+            val model = TerminalViewModel(key, transport, dispatcher)
+            model.grid(TerminalSize(44, 30))
+            val run = launch { model.run() }
+            runCurrent()
+            try {
+                transport.events.emit(TerminalControlEvent("machine", "session", "busy", error = "Another program on the computer is using this terminal"))
+                transport.events.emit(TerminalEvent("machine", "session", error = "unsupported: read by screen", unsupported = true))
+                advanceTimeBy(1500); runCurrent()
+                assertEquals("the question stays while the screen is read", TerminalControl.Busy, model.state.value.control)
+                model.takeOver(force = true)
+                runCurrent()
+                val again = transport.subscriptions.last()
+                assertTrue(again.fit)
+                assertTrue("taking it from Orca's phone app is the user's word", again.takeover)
+                transport.events.emit(fitted(44, 30))
+                advanceTimeBy(300); runCurrent()
+                assertEquals(TerminalControl.Fitted, model.state.value.control)
+            } finally { run.cancelAndJoin() }
+        } finally { Dispatchers.resetMain() }
+    }
+
     @Test fun aHubWithoutFitsSubscribesAsBefore() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
