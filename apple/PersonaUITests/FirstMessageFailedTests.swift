@@ -70,13 +70,14 @@ final class FirstMessageFailedTests: XCTestCase {
         shot("menu")
         try mock("n=0&delay=4") // long enough to see it spin up again
         resend.tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "正在准备…")).firstMatch.waitForExistence(timeout: 3), // i18n-ignore
+        // The first message's typing line (`FirstMessagePending`): Sending…, since #5315.
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "正在发送…")).firstMatch.waitForExistence(timeout: 3), // i18n-ignore
                       "spinning up again")
         XCTAssertFalse(failedMark.exists)
         shot("resending")
         XCTAssertTrue(failedMark.waitForNonExistence(timeout: 15))
         // The conversation opened: the welcome and the spinning-up line are gone, the words are there once.
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "正在准备…")).firstMatch.waitForNonExistence(timeout: 15)) // i18n-ignore
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "正在发送…")).firstMatch.waitForNonExistence(timeout: 15)) // i18n-ignore
         sleep(2)
         XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", words)).count, 1, "shown once")
         shot("resent")
@@ -104,10 +105,11 @@ final class FirstMessageFailedTests: XCTestCase {
                                               shots: "health")
     }
 
-    /// A domain space's home does the same with its own (#19500). Needs the mock's spaces (MOCK_SPACES=1).
+    /// A domain space's home does the same with its own (#19500). Needs the mock's spaces (MOCK_SPACES=1); the first one
+    /// listed, whose rows stay clear of the sidebar's foot (New Chat and Settings float over the list's last rows).
     @MainActor func testDomainSpaceShowsItsOwnFailedFirstMessage() throws {
-        try pageShowsItsOwnFailedFirstMessage(row: "sidebar-space-home-qa-plain", section: "sidebar-space-qa-plain",
-                                              launch: ["-openAssistantPage", "space:qa-plain"], ready: "space-privacy", shots: "space",
+        try pageShowsItsOwnFailedFirstMessage(row: "sidebar-space-home-qa-finance", section: "sidebar-space-qa-finance",
+                                              launch: ["-openAssistantPage", "space:qa-finance"], ready: "space-privacy", shots: "space",
                                               skipWithout: "needs the mock hub's domain spaces (MOCK_SPACES=1)")
     }
 
@@ -163,8 +165,9 @@ final class FirstMessageFailedTests: XCTestCase {
             XCTAssertTrue(button.waitForExistence(timeout: 20), "no sidebar button:\n\(app.debugDescription)")
             button.tap()
         }
-        let list = app.descendants(matching: .any)["assistant-sidebar"].firstMatch
-        let scroll = { if list.exists { list.swipeUp() } else { self.app.swipeUp() } }
+        // By one of the list's rows: the foot's buttons carry the sidebar's identifier too (`drawerSettingsButton`).
+        let anchor = app.buttons["sidebar-health"].firstMatch
+        let scroll = { if anchor.exists && anchor.isHittable { anchor.swipeUp() } else { self.app.swipeUp() } }
         if let section {
             let header = app.buttons[section].firstMatch
             _ = header.waitForExistence(timeout: 10)

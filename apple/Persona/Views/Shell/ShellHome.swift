@@ -178,7 +178,8 @@ private struct AtMostHeight: Layout {
 }
 
 /// Why a new conversation's first message did not start (#1368), over the composer: Persona's new conversation and a
-/// space's page (`FailedFirstMessage`, #19500) say it the same way.
+/// space's page (`FailedFirstMessage`, #19500) say it the same way, whole in every style. Over a space's composer with
+/// the keyboard up the page is short, and the Liquid Glass line was cut to one line with an ellipsis.
 struct StartErrorNote: View {
     var text: String
 
@@ -189,6 +190,7 @@ struct StartErrorNote: View {
             Label(text, systemImage: Theme.Icon.error)
                 .font(Theme.Font.caption)
                 .foregroundStyle(Theme.danger)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, Theme.Space.l)
         }
     }
