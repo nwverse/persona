@@ -264,7 +264,7 @@ The browser check opens Overview, permission/plan cards, green/orange/AI workflo
   `--shots` takes the screenshots below in English, wide and phone width, light and dark; without `--channel` it drives Playwright's own Chromium (a Linux machine), and `--inter` points at the Inter font files a machine without Inter needs for the shots to look like the app.
   Engine host sets (#2576: the machine page's checklist, Make default, none enabled, Revert, Save sending `{hosts, default}`, New Agent's "Open in",
   "Also open in …"): start the mock hub with `MOCK_ENGINE_SETS=1`, then run
-  `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>]` (wide / narrow × light / dark).
+  `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>] [--part new-agent]` (wide / narrow × light / dark; `--part new-agent` checks New Agent's Open in alone: Paseo's own launchers for `?host=paseo`, the note when a pick goes back to its default, the pick back with Orca, #19313; `--channel chromium` drives Playwright's own browser).
   New agent's recent setups (#2134: two starts remembered, the cards with an offline and a Full access one, a tap filling every field without starting, the ⋯ removing one and clearing them): start the mock hub with `MOCK_MANAGERS=1` (else the MacBook is another manager's) and `npx vite`, then run
   `node web/e2e/recent-setups.mjs <web URL> --hub <mock hub URL> [--shots <dir>] [--channel msedge]` (wide / phone width × light / dark).
   A to-do's due date, reminder and priority (#1683: the Tasks list's line, the detail's editor, changes reaching the hub): start the mock hub and `npx vite`, then run
@@ -3401,6 +3401,14 @@ and Android follow in #5117.
   box says "{launcher} can't run on {computer}, so its default is used" (Cindy: a choice the target can't run falls back
   to its default). Following Model settings stays following; a choice the sheet merely restored gives way to the next
   computer's own (its default and latest setup, #2134); a recent setup card brings its own.
+- **Another engine** (#19313, `lib/new-agent-host.ts`): on a computer with several engines, picking another one in **Open
+  in**, or a workspace of another engine, reads that host's launchers (`machineLaunchers(mid, { host })`,
+  `GET /api/v1/machines/{mid}/launchers?host=`; the default's without `host`), once per computer and host while the sheet
+  is open. Until they are in, the pill keeps the current choice with its spinner, off, and Start waits (no other list
+  flashes in); a failed read is the line under the box with **Retry**, which reads that host's list again. A launcher picked
+  that the new list has stays; one it lacks gives way to that host's default with the same line under the box, "{launcher}
+  can't run in {engine}, so its default is used", and comes back with its model and effort on a host that has it, until
+  something else is picked. Effort and permission mode are checked against the launcher that runs as for any change.
 - **What a start sends** is unchanged: `POST /api/v1/sessions` with `launcher`, `model` and `effort` as `startPicks`
   decides them; with untouched settings none of them.
 - **Deviations from Cindy**: a Persona launcher is a provider and an engine at once, so another engine is another
