@@ -262,6 +262,7 @@ export struct InboxWorkspacePage {
   @Local handoffText: string = '';
   @Local pickerBusy: boolean = false;
   @Local mediaBusy: boolean = false;
+  @Local refreshing: boolean = false;
   @Local error: string = '';
   private active: boolean = false;
   private pendingHandoff: boolean = false;
@@ -385,6 +386,50 @@ export struct InboxWorkspacePage {
     return !this.workspace.isHandled(row) && (Wire.bool(data, 'urgent') || inboxTier(data) === 'action');
   }
   private async refreshList(): Promise<void> { await this.workspace.refresh(); }
+  private openHandoffForRow(row: ResourceRow): void {
+    if (row.kind !== 'inbox') { this.openRow(row); return; }
+    const copy = ResourceRow.from(row.data(), row.kind);
+    copy.id = row.id; copy.title = row.title; copy.group = row.group; copy.manager = row.manager;
+    copy.machine = row.machine; copy.session = row.session; copy.path = row.path;
+    const data = copy.data();
+    data['open_handoff'] = true;
+    copy.raw = JSON.stringify(data);
+    this.onOpen(copy);
+  }
+  @Builder inboxSwipeStart(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.workspace.isHandled(row) ? $r('sys.symbol.arrow_counterclockwise') : Symbols.check)
+          .fontSize('18vp').fontColor([Color.White])
+        Text(tr(this.workspace.isHandled(row) ? 'reopen' : 'done'))
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.swipePositiveBg)
+    .height('100%')
+    .constraintSize({ minWidth: 76 })
+    .borderRadius(PhoneStyle.cardRadius)
+    .onClick(() => {
+      Haptics.success();
+      this.workspace.processInboxRow(row).catch(() => undefined);
+    })
+  }
+  @Builder inboxSwipeEnd(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph($r('sys.symbol.paperplane')).fontSize('18vp').fontColor([Colors.onAction])
+        Text(tr('inbox_handoff_title')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.action)
+    .height('100%')
+    .constraintSize({ minWidth: 88 })
+    .borderRadius(PhoneStyle.cardRadius)
+    .onClick(() => {
+      Haptics.tap();
+      this.openHandoffForRow(row);
+    })
+  }
   private openMailCompose(): void {
     if (!this.model.mailModuleAllowed()) return;
     this.activeSheet = 'mail'; this.sheetOpen = true; this.workspace.openMailCompose();
@@ -832,7 +877,8 @@ export struct InboxWorkspacePage {
       }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8})
       Column() { this.sourceBar() }.width('100%').margin({top:5})
       if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
-      if (this.workspace.loading) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      if (this.workspace.loading && !this.refreshing) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 10 }) {
         ForEach(this.sections,(section:BoundInboxSection) => {
           if (!section.sourceGroup || this.groupOpen(section.tier)) ListItemGroup({header:() => this.sectionHeading(section), space: 8}) {
@@ -860,7 +906,27 @@ export struct InboxWorkspacePage {
               .padding({left:14,right:14,top:12,bottom:12}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
               .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
               .shadow(PhoneStyle.cardElevation(this.environment.dark))
-          }.onClick(() => this.openRow(binding.value)).accessibilityGroup(true).id('inbox.' + inboxLineKey(binding.value))
+          }.swipeAction(binding.value.kind === 'inbox' && this.model.connected && this.workspace.canWrite() ? {
+            start: {
+              builder: () => this.inboxSwipeStart(binding.value),
+              actionAreaDistance: 56,
+              onEnterActionArea: () => Haptics.selection(),
+              onAction: () => {
+                Haptics.success();
+                this.workspace.processInboxRow(binding.value).catch(() => undefined);
+              }
+            },
+            end: {
+              builder: () => this.inboxSwipeEnd(binding.value),
+              actionAreaDistance: 56,
+              onEnterActionArea: () => Haptics.selection(),
+              onAction: () => {
+                Haptics.tap();
+                this.openHandoffForRow(binding.value);
+              }
+            },
+            edgeEffect: SwipeEdgeEffect.Spring
+          } : undefined).onClick(() => this.openRow(binding.value)).accessibilityGroup(true).id('inbox.' + inboxLineKey(binding.value))
         }, (binding: BoundRow<ResourceRow>) => binding.key)
             }
           }
@@ -874,8 +940,12 @@ export struct InboxWorkspacePage {
         if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() { Text(tr(this.workspace.search.trim() ? 'no_results' : 'flow_inbox_section_empty')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).padding(Tokens.page).width('100%') }
         }
-      }.lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
-        .layoutWeight(1).width('100%').margin({top:12}).padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),bottom:Tokens.inset})
+      }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
+        .width('100%').height('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),bottom:Tokens.inset})
+      }.layoutWeight(1).width('100%').margin({top:12}).onRefreshing(() => {
+        this.refreshing = true;
+        this.refreshList().finally(() => { this.refreshing = false; });
+      })
       Row() { this.inboxSearch(true) }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_old: Area, area: Area) => { const w = Number(area.width); if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w; })

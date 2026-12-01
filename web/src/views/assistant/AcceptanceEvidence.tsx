@@ -32,7 +32,7 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
       {facts.map((p) => {
         if (!p) return null;
         const age = Date.now() - Date.parse(p.checked_at);
-        const known = age >= 0 && age <= PR_STATUS_FRESH_MS;
+        const known = p.state === "merged" || age >= 0 && age <= PR_STATUS_FRESH_MS;
         const state = !known ? "unknown" : p.state === "merged" ? "merged" : p.state === "closed" ? "closed" : p.conflicts ? "conflicts" : "review";
         return <div key={p.url} data-testid="acceptance-pr" className="flex flex-wrap gap-2">
           <a href={evidenceURL(p.url)} target="_blank" rel="noopener noreferrer" className="text-accent underline">{p.title || p.url}</a>

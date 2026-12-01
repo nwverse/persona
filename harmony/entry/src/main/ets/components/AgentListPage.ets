@@ -12,6 +12,7 @@ import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
 import { recommendedOptionTitle, interactionToolName } from '../models/InteractionDecision';
 import { agentPaneSource } from '../core/AgentListAdapter';
 import { herdrTabName } from '../core/SessionNaming';
+import { fastTextHash } from '../core/StreamMarkdown';
 import { WorktreeChange } from '../models/WorktreeActions';
 import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
@@ -120,6 +121,7 @@ export struct AgentListPage {
   @Event onRepositoryOpen: (kind:string,key:string) => void = () => {};
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
   @Event onSearchMode: (editing: boolean) => void = () => {};
+  @Param dismissSearchRevision: number = 0;
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
@@ -221,6 +223,13 @@ export struct AgentListPage {
   @Monitor('workspace.groups', 'workspace.groupingMode') rowsChanged(): void { this.syncRowBindings(); }
   @Monitor('rail', 'groupBindings', 'workspace.unpinnedRows') railBindingsChanged(): void { this.syncRailBindings(); }
   @Monitor('readingDetail') detailChanged(): void { this.workspace.setReadingDetail(this.readingDetail); }
+  @Monitor('dismissSearchRevision') dismissSearchRequested(): void {
+    this.focusSearch = false;
+    this.searchField.stopEditing();
+    this.workspace.setSearch('');
+    this.searchOpen = false;
+    this.setSearchEditing(false);
+  }
 
   private syncRailBindings(): void {
     if (!this.rail) {
@@ -801,7 +810,7 @@ export struct AgentListPage {
                 .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
               if (card.quickOptions().length) this.decisionChoices(card,binding)
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
-          },(card:AgentDecisionCard) => card.key+card.request.raw)
+          },(card:AgentDecisionCard) => card.key + ':' + card.request.revision + ':' + card.request.status + ':' + fastTextHash(card.request.raw))
         }.width('100%').padding({bottom:19})
         if (!this.detachedDecisionRows && !this.endsSurface(binding,'state/needs')) {
           Divider().strokeWidth(1).color(Colors.systemControls && Colors.styleID==='glass' ?
@@ -886,6 +895,48 @@ export struct AgentListPage {
       else this.agentRow(this.taskRowsByKey.get(row.key())!,this.workspace.groupingMode,depth)
     }
   }
+  @Builder agentSwipeStart(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.workspace.canMarkSeen(row) ? Symbols.check : Symbols.expand)
+          .fontSize('18vp').fontColor([this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction])
+        Text(tr(this.workspace.canMarkSeen(row) ? 'agent_mark_seen' : 'open'))
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(this.workspace.canMarkSeen(row) ? Colors.swipePositiveBg : Colors.action)
+    .height('100%')
+    .constraintSize({ minWidth: 80 })
+    .onClick(() => {
+      if (this.workspace.canMarkSeen(row)) {
+        Haptics.success();
+        this.workspace.markSeen(row).catch(() => undefined);
+      } else {
+        Haptics.tap();
+        this.openRow(row);
+      }
+    })
+  }
+
+  @Builder agentSwipeEnd(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph($r(this.workspace.isMuted(row) ? 'sys.symbol.bell' : 'sys.symbol.bell_slash'))
+          .fontSize('18vp').fontColor([Color.White])
+        Text(tr(this.workspace.isMuted(row) ? 'unmute' : 'mute'))
+          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.swipeWarningBg)
+    .height('100%')
+    .constraintSize({ minWidth: 80 })
+    .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
+    .onClick(() => {
+      Haptics.tap();
+      this.workspace.toggleMute(row).catch(() => undefined);
+    })
+  }
+
   @Builder agentRow(binding: BoundAgentRow, groupId: string, depth:number=0) {
     ListItem() {
       Column() {
@@ -966,6 +1017,33 @@ export struct AgentListPage {
       .borderRadius({ topLeft: this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, topRight: this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0,
         bottomLeft: this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, bottomRight: this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0 })
       .shadow(this.endsSurface(binding, groupId) ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
+      .swipeAction({
+        start: {
+          builder: () => this.agentSwipeStart(binding.bound.value),
+          actionAreaDistance: 56,
+          onEnterActionArea: () => Haptics.selection(),
+          onAction: () => {
+            const row = binding.bound.value;
+            if (this.workspace.canMarkSeen(row)) {
+              Haptics.success();
+              this.workspace.markSeen(row).catch(() => undefined);
+            } else {
+              Haptics.tap();
+              this.openRow(row);
+            }
+          }
+        },
+        end: this.workspace.rowOnline(binding.bound.value) && !this.workspace.busy ? {
+          builder: () => this.agentSwipeEnd(binding.bound.value),
+          actionAreaDistance: 56,
+          onEnterActionArea: () => Haptics.selection(),
+          onAction: () => {
+            Haptics.tap();
+            this.workspace.toggleMute(binding.bound.value).catch(() => undefined);
+          }
+        } : undefined,
+        edgeEffect: SwipeEdgeEffect.Spring
+      })
       .onClick(() => this.openRow(binding.bound.value))
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.onVisible(binding.bound.value, visible ? ratio : 0))
       .onDisAppear(() => this.onVisible(binding.bound.value, 0))
@@ -1453,7 +1531,7 @@ export struct AgentListPage {
           }
         }
         ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)
-      }
+      }.cachedCount(5)
       .width('100%')
       .height('100%')
       .alignListItem(ListItemAlign.Center)
@@ -1500,7 +1578,7 @@ export struct AgentListPage {
         } else if (!this.workspace.hasRows() && !this.workspace.loading) ListItem() {
           Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).padding(Tokens.page).width('100%')
         }.id('agents.empty')
-      }.width('100%').height('100%').onAreaChange((_:Area,area:Area)=>{this.listWidth=Number(area.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(5).width('100%').height('100%').onAreaChange((_:Area,area:Area)=>{this.listWidth=Number(area.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
     }
   }

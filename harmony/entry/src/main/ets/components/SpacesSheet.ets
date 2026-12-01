@@ -79,6 +79,8 @@ function spaceSymbol(token: string): Resource {
 export struct SpacesSheet {
   @Require @Param model: ClientModel;
   @Param initialSlug: string = '';
+  @Param backRevision: number = 0;
+  @Event onCanStepBackChange: (canStepBack: boolean) => void = () => {};
   @Event onOpenConversation: (row: ResourceRow) => void = () => {};
   @Event onClose: () => void = () => {};
 
@@ -86,6 +88,8 @@ export struct SpacesSheet {
   @Local private mode: SpacesMode = 'list';
   @Local private supported: boolean = true;
   @Local private loading: boolean = false;
+  @Local private pullRefreshing: boolean = false;
+  @Local private pressedSlug: string = '';
   @Local private loadError: string = '';
   @Local private allTracks: AssistantTrack[] = [];
   @Local private selectedSlug: string = '';
@@ -135,7 +139,18 @@ export struct SpacesSheet {
     this.archiving = false;
     this.createBusy = false;
     this.lastScope = this.model.scope();
+    this.onCanStepBackChange(this.mode !== 'list');
     void this.loadTracks();
+  }
+
+  @Monitor('mode')
+  onModeChanged(): void {
+    this.onCanStepBackChange(this.mode !== 'list');
+  }
+
+  @Monitor('backRevision')
+  onBackRequested(): void {
+    if (this.mode !== 'list') this.handleHeaderClose();
   }
 
   aboutToDisappear(): void {
@@ -681,6 +696,7 @@ export struct SpacesSheet {
       .layoutWeight(1)
       .padding({ bottom: Tokens.spaceXl })
     } else {
+      Refresh({ refreshing: $$this.pullRefreshing }) {
       List({ space: Tokens.spaceS }) {
         ForEach(this.visibleSpaces, (track: AssistantTrack) => {
           ListItem() {
@@ -734,7 +750,7 @@ export struct SpacesSheet {
             }
             .width('100%')
             .padding(0)
-            .backgroundColor(Colors.sheetCard)
+            .backgroundColor(this.pressedSlug === track.slug ? Colors.pressOverlay : Colors.sheetCard)
             .borderRadius(PhoneStyle.cardRadius)
             .border({
               width: PhoneStyle.surfaceEdgeWidth(0.5),
@@ -742,15 +758,56 @@ export struct SpacesSheet {
               radius: PhoneStyle.cardRadius
             })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Down) this.pressedSlug = track.slug;
+              else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                if (this.pressedSlug === track.slug) this.pressedSlug = '';
+              }
+            })
             .onClick(() => this.openSpaceHome(track.slug))
             .id('spaces.item.' + track.slug)
-          }
+          }.swipeAction(!track.archived && this.model.connected && !this.archiving ? {
+            end: {
+              builder: () => this.archiveSwipeEnd(track),
+              actionAreaDistance: 56,
+              onEnterActionArea: () => Haptics.selection(),
+              onAction: () => {
+                if (!this.archiving) {
+                  Haptics.selection();
+                  this.confirmArchiveSpace(track);
+                }
+              }
+            },
+            edgeEffect: SwipeEdgeEffect.Spring
+          } : undefined)
         }, (track: AssistantTrack) => track.slug + ':' + String(track.revision) + ':' + track.title)
       }
       .width('100%')
-      .layoutWeight(1)
+      .height('100%')
       .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceL })
+      }.layoutWeight(1).width('100%').onRefreshing(() => {
+        this.pullRefreshing = true;
+        this.loadTracks().finally(() => { this.pullRefreshing = false; });
+      })
     }
+  }
+
+  @Builder archiveSwipeEnd(track: AssistantTrack) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph($r('sys.symbol.archivebox')).fontSize('18vp').fontColor([Color.White])
+        Text(tr('space_archive_action')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.swipeDangerBg)
+    .height('100%')
+    .constraintSize({ minWidth: 88 })
+    .borderRadius(PhoneStyle.cardRadius)
+    .enabled(!this.archiving)
+    .onClick(() => {
+      Haptics.selection();
+      this.confirmArchiveSpace(track);
+    })
   }
 
   @Builder spaceHomeContent() {
