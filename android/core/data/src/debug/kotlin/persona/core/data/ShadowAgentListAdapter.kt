@@ -214,6 +214,9 @@ private fun unsupported(input: AgentListAdapter.Input): String? = when {
     input.settings.heldSeen.isNotEmpty() -> "held-set-scope"
     input.settings.grouping !in listOf(AgentGrouping.State, AgentGrouping.Space, AgentGrouping.Machine,
         AgentGrouping.Repo, AgentGrouping.MachineSpace) -> "unsupported-grouping"
+    input.settings.sort == persona.core.domain.sort.AgentSort.Structural -> "unsupported-sort"
+    input.settings.spaceOrder != null && input.settings.grouping in listOf(AgentGrouping.Space, AgentGrouping.MachineSpace) ->
+        "unsupported-space-order"
     input.settings.quick !in listOf(AgentQuickFilter.All, AgentQuickFilter.NeedsYou, AgentQuickFilter.Unread,
         AgentQuickFilter.Working, AgentQuickFilter.BackgroundWaiting) -> "unsupported-quick-filter"
     input.settings.queryAncestors.isNotEmpty() -> "unsupported-query-ancestors"

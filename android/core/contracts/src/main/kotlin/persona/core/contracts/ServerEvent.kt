@@ -13,6 +13,9 @@ import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -126,9 +129,25 @@ data class MessageSendStateEvent(
     @kotlinx.serialization.Transient val socketGeneration: Long? = null,
 ) : ServerEvent
 
+/** Decodes an optional boolean flag tolerantly: only JSON boolean `true` reads as true; other shapes read as false. */
+object LenientTrueBooleanSerializer : KSerializer<Boolean> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("LenientTrueBoolean", PrimitiveKind.BOOLEAN)
+    override fun deserialize(decoder: Decoder): Boolean {
+        val jsonDecoder = decoder as? JsonDecoder ?: return runCatching { decoder.decodeBoolean() }.getOrDefault(false)
+        val primitive = jsonDecoder.decodeJsonElement() as? JsonPrimitive ?: return false
+        return !primitive.isString && primitive.booleanOrNull == true
+    }
+    override fun serialize(encoder: Encoder, value: Boolean) = encoder.encodeBoolean(value)
+}
+
 /** A bounded runtime list invalidation hint, never a completed HTTP baseline. */
 @Serializable
-data class SessionsListEvent(val revision: String) : ServerEvent
+data class SessionsListEvent(
+    val revision: String,
+    @SerialName("space_order")
+    @Serializable(with = LenientTrueBooleanSerializer::class)
+    val spaceOrder: Boolean = false,
+) : ServerEvent
 
 @KeepGeneratedSerializer
 @Serializable(with = MachinesEventSerializer::class)

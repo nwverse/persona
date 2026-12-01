@@ -1688,10 +1688,12 @@ private val AgentQuickFilter.label: String @Composable get() = stringResource(wh
 internal val AgentSort.label: String @Composable get() = stringResource(when (this) {
     AgentSort.State -> R.string.agents_sort_state
     AgentSort.Updated -> R.string.agents_sort_updated
+    AgentSort.Structural -> R.string.agents_sort_structural
 })
 internal val AgentSort.icon get() = when (this) {
     AgentSort.State -> PhIcons.FunnelSimple
     AgentSort.Updated -> PhIcons.Clock
+    AgentSort.Structural -> PersonaIcons.fixedOrder
 }
 internal val AgentRange.label: String @Composable get() = stringResource(when (this) {
     AgentRange.Running -> R.string.agents_range_running

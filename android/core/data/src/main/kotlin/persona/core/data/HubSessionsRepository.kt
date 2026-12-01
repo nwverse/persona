@@ -49,6 +49,8 @@ class HubSessionsRepository(
     /** Held rows are the whole collection, not a bounded window. */
     private val Mode.holdsAll get() = this == Mode.Legacy || this == Mode.Complete
     private var listCapability: Boolean? = null
+    private var spaceOrderCapability: Boolean? = null
+    private var currentSpaceOrder: List<SpaceOrderRef>? = null
     private var generation = 0L
     private var activeRequest: Job? = null
     // The cursor belongs to the frozen baseline, NEVER to a delta's newer revision.
@@ -57,9 +59,11 @@ class HubSessionsRepository(
     // Only opaque cursor history grows while traversing the snapshot, never a global row/change cache.
     private val pageStarts = mutableListOf<String?>(null)
     private data class LoadedPage(val index: Int, val keys: Set<SessionKey>)
+    private data class ListInvalidation(val revision: String, val spaceOrder: Boolean = false)
+    private data class CompleteBaseline(val rows: List<Session>, val revision: String, val spaceOrder: List<SpaceOrderRef>?)
     private val loadedPages = ArrayDeque<LoadedPage>()
-    /** A hint's revision, or "" for a local invalidation that must read. */
-    private val invalidations = Channel<String>(Channel.CONFLATED)
+    /** A hint's revision (plus whether space order changed with no row change), or "" for a local invalidation. */
+    private val invalidations = Channel<ListInvalidation>(Channel.CONFLATED)
 
     private val restored = scope.async {
         val machines = snapshots.restore<List<Machine>>("machines")
@@ -96,7 +100,7 @@ class HubSessionsRepository(
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             connection.events.collect { event ->
                 if (event is SessionsListEvent) {
-                    invalidations.trySend(event.revision)
+                    invalidations.trySend(ListInvalidation(event.revision, event.spaceOrder))
                     return@collect
                 }
                 restored.await()
@@ -104,10 +108,17 @@ class HubSessionsRepository(
                     when (event) {
                         is Hello -> {
                             val enabled = "sessions_list" in event.features
+                            val hasSpaceOrder = SESSIONS_SPACE_ORDER in event.features
+                            val hadSpaceOrder = spaceOrderCapability == true
                             val changed = (listCapability != null && listCapability != enabled) ||
                                 (mode == Mode.Legacy && enabled) || (mode == Mode.Paged && !enabled) ||
                                 (mode == Mode.Complete && !enabled)
                             listCapability = enabled
+                            spaceOrderCapability = hasSpaceOrder
+                            if (!hasSpaceOrder) {
+                                currentSpaceOrder = null
+                                mutableListStatus.update { it.copy(spaceOrder = null) }
+                            }
                             if (changed) {
                                 generation++
                                 activeRequest?.cancel()
@@ -119,7 +130,9 @@ class HubSessionsRepository(
                                 }
                                 verifiedLists.value = VerifiedSessionLists()
                                 mutableListStatus.update { SessionListStatus(filter = it.filter) }
-                                invalidations.trySend("")
+                                invalidations.trySend(ListInvalidation(""))
+                            } else if (hasSpaceOrder && !hadSpaceOrder && (mode == Mode.Paged || mode == Mode.Complete)) {
+                                invalidations.trySend(ListInvalidation(checkpoint.orEmpty(), spaceOrder = true))
                             }
                             return@withLock
                         }
@@ -179,7 +192,13 @@ class HubSessionsRepository(
                 delay(INVALIDATION_DELAY_MS)
                 var hint = first
                 // Coalesce a burst, retaining hints during HTTP; a local invalidation always reads.
-                while (true) { val next = invalidations.tryReceive().getOrNull() ?: break; hint = if (hint.isEmpty()) hint else next }
+                while (true) {
+                    val next = invalidations.tryReceive().getOrNull() ?: break
+                    hint = ListInvalidation(
+                        revision = if (hint.revision.isEmpty() || next.revision.isEmpty()) "" else next.revision,
+                        spaceOrder = hint.spaceOrder || next.spaceOrder,
+                    )
+                }
                 try { quietly { recoverDelta(hint) } }
                 catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive() }
             }
@@ -254,9 +273,10 @@ class HubSessionsRepository(
             loadedPages.clear()
             loadedPages.add(LoadedPage(0, page.sessions.take(WINDOW_SIZE).mapTo(mutableSetOf()) { it.key }))
             checkpoint = page.revision
+            keepSpaceOrder(page.spaceOrder)
             mutableSessions.value = page.sessions.take(WINDOW_SIZE)
             verifiedLists.value = VerifiedSessionLists(machines = verifiedLists.value.machines)
-            mutableListStatus.update { it.copy(paged = true, loaded = true, hasMore = page.hasMore, hasPrevious = false, total = page.total) }
+            mutableListStatus.update { it.copy(paged = true, loaded = true, hasMore = page.hasMore, hasPrevious = false, total = page.total, spaceOrder = currentSpaceOrder) }
             persist()
         }
         try { refreshMetadata(epoch, filter, includeMachines = true) }
@@ -305,7 +325,7 @@ class HubSessionsRepository(
             resetPages()
             if (mode != Mode.Legacy && !keepFirstPaint) mutableSessions.value = emptyList()
             verifiedLists.value = VerifiedSessionLists()
-            mutableListStatus.value = SessionListStatus(paged = mode == Mode.Paged, filter = filter)
+            mutableListStatus.value = SessionListStatus(paged = mode == Mode.Paged, filter = filter, spaceOrder = currentSpaceOrder)
             generation
         }
         try {
@@ -354,10 +374,12 @@ class HubSessionsRepository(
                 mutableSessions.value = if (previous) added + retained else retained + added
                 if (page.nextCursor != null && target.first + 1 == pageStarts.size) pageStarts.add(page.nextCursor)
                 checkpoint = reconciled.revision
+                keepSpaceOrder(reconciled.spaceOrder ?: page.spaceOrder)
                 mutableListStatus.update { it.copy(
                     hasMore = loadedPages.last().index + 1 in pageStarts.indices,
                     hasPrevious = loadedPages.first().index > 0,
                     total = reconciled.total,
+                    spaceOrder = currentSpaceOrder,
                 ) }
                 persist()
             }
@@ -367,10 +389,11 @@ class HubSessionsRepository(
     }
 
     /** [hint] is the `sessions_list` revision that woke this read, or "" for a local invalidation. */
-    private suspend fun recoverDelta(hint: String = "") = request { epoch, filter ->
+    private suspend fun recoverDelta(hint: ListInvalidation = ListInvalidation("")) = request { epoch, filter ->
         val (heldMode, since) = lock.withLock {
-            // The checkpoint already holds this revision: nothing changed since the last read.
-            if (mode == Mode.Complete && hint.isNotEmpty() && hint == checkpoint) return@request
+            val reordered = hint.spaceOrder && supportsSpaceOrder()
+            // The checkpoint already holds this revision: nothing changed since the last read, unless space_order moved.
+            if (mode == Mode.Complete && hint.revision.isNotEmpty() && hint.revision == checkpoint && !reordered) return@request
             mode to if (mode == Mode.Paged || mode == Mode.Complete) checkpoint else null
         }
         if (since == null) {
@@ -384,13 +407,14 @@ class HubSessionsRepository(
             lock.withLock {
                 if (epoch != generation) return@withLock
                 checkpoint = last.revision
+                keepSpaceOrder(last.spaceOrder)
                 if (complete) {
-                    mutableListStatus.update { it.copy(total = mutableSessions.value.size) }
+                    mutableListStatus.update { it.copy(total = mutableSessions.value.size, spaceOrder = currentSpaceOrder) }
                     verifyHeld()
                     // Serializing every row on each hint kept the phone busy; the snapshot is a first-paint hint.
                     persistLater()
                 } else {
-                    mutableListStatus.update { it.copy(total = last.total) }
+                    mutableListStatus.update { it.copy(total = last.total, spaceOrder = currentSpaceOrder) }
                     persist()
                 }
             }
@@ -408,8 +432,10 @@ class HubSessionsRepository(
         candidates: MutableMap<SessionKey, Session>? = null,
     ): SessionListPage {
         var cursor: String? = null
+        var latestSpaceOrder: List<SpaceOrderRef>? = null
         while (true) {
             val page = transport.sessionPage(filter, cursor = cursor, since = since)
+            if (page.spaceOrder != null) latestSpaceOrder = page.spaceOrder
             currentCoroutineContext().ensureActive()
             lock.withLock {
                 check(epoch == generation) { "Session filter changed" }
@@ -432,7 +458,7 @@ class HubSessionsRepository(
                     changes.forEach { (key, row) -> if (window.containsKey(key)) window[key] = row }
                 }
             }
-            if (!page.hasMore) return page
+            if (!page.hasMore) return if (latestSpaceOrder != null && page.spaceOrder == null) page.copy(spaceOrder = latestSpaceOrder) else page
             val next = requireNotNull(page.nextCursor) { "Missing session delta cursor" }
             require(next != cursor) { "Repeated session delta cursor" }
             cursor = next
@@ -482,36 +508,39 @@ class HubSessionsRepository(
             fallbackLegacy(epoch)
             return
         }
-        val (rows, baselineAt) = baseline
+        val (rows, baselineAt, order) = baseline
         lock.withLock {
             if (epoch != generation) return
             mode = Mode.Complete
             resetPages()
             baselineRevision = baselineAt
             checkpoint = baselineAt
+            keepSpaceOrder(order)
             if (machinesChanged <= before) mutableMachines.value = machines
             mutableSessions.value = rows.map { session ->
                 revisionChanges[session.key]?.takeIf { it > (session.rev ?: Long.MIN_VALUE) }?.let { session.copy(rev = it) } ?: session
             }
             revisionChanges.clear()
-            mutableListStatus.update { it.copy(paged = false, loaded = true, hasMore = false, hasPrevious = false, total = rows.size) }
+            mutableListStatus.update { it.copy(paged = false, loaded = true, hasMore = false, hasPrevious = false, total = rows.size, spaceOrder = currentSpaceOrder) }
             verifyHeld()
             persist()
         }
     }
 
     /** Every page of one snapshot; a snapshot that expires part way (five minutes) is read again from page one. */
-    private suspend fun completeRows(): Pair<List<Session>, String> {
+    private suspend fun completeRows(): CompleteBaseline {
         var attempts = 0
         while (true) {
             val rows = ArrayList<Session>()
             var cursor: String? = null
+            var latestSpaceOrder: List<SpaceOrderRef>? = null
             try {
                 while (true) {
                     val page = transport.sessionPage(COMPLETE_QUERY, cursor = cursor)
                     currentCoroutineContext().ensureActive()
                     rows += page.sessions
-                    if (!page.hasMore) return rows to page.revision
+                    if (page.spaceOrder != null) latestSpaceOrder = page.spaceOrder
+                    if (!page.hasMore) return CompleteBaseline(rows, page.revision, latestSpaceOrder)
                     val next = requireNotNull(page.nextCursor) { "Missing session page cursor" }
                     require(next != cursor) { "Repeated session page cursor" }
                     cursor = next
@@ -522,11 +551,26 @@ class HubSessionsRepository(
         }
     }
 
+    /** Called under [lock]. True when the hub advertises `sessions_space_order`. */
+    private fun supportsSpaceOrder(): Boolean =
+        spaceOrderCapability ?: (connection.lastHello?.let { SESSIONS_SPACE_ORDER in it.features } == true)
+
+    /** Called under [lock]. Keeps the hub's space order while advertised; ignores it when the hub dropped the feature. */
+    private fun keepSpaceOrder(order: List<SpaceOrderRef>?) {
+        if (spaceOrderCapability == false) {
+            currentSpaceOrder = null
+            return
+        }
+        if (order != null && supportsSpaceOrder()) currentSpaceOrder = order
+    }
+
     private suspend fun fallbackLegacy(epoch: Long) {
         lock.withLock {
             if (epoch != generation) return
             mode = Mode.Legacy
+            currentSpaceOrder = null
             resetPages()
+            mutableListStatus.update { it.copy(spaceOrder = null) }
         }
         legacyRefresh(epoch)
     }
@@ -604,7 +648,7 @@ class HubSessionsRepository(
         if (retry) {
             // Only the manager knows whether Retry will send, check for an earlier delivery, or need another decision.
             // A new socket row can already have arrived while the action was in flight.
-            invalidations.trySend("")
+            invalidations.trySend(ListInvalidation(""))
             return
         }
         restored.await()
@@ -621,7 +665,7 @@ class HubSessionsRepository(
             mutableAdoptedSessions.value = (mutableAdoptedSessions.value.filterNot { it.key == session.key } + session).takeLast(WINDOW_SIZE)
             if (mutableSessions.value.any { it.key == session.key }) return@withLock
             // A single start response isn't authoritative filtered membership. Reconcile the bounded list instead.
-            if (mode == Mode.Paged) { invalidations.trySend(""); return@withLock }
+            if (mode == Mode.Paged) { invalidations.trySend(ListInvalidation("")); return@withLock }
             sessionChanges[session.machineId] = ++revision
             mutableSessions.value = (mutableSessions.value + session).let { if (mode.holdsAll) it else it.take(WINDOW_SIZE) }
             persist()

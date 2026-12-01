@@ -56,17 +56,20 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
         }
     }) { maps -> maps.fold(emptyMap()) { acc, one -> acc + one } }
     override val listStatus = stacks.merged(SessionListStatus(), { stack ->
-        combine(stack.repositories.sessions.listStatus, listNamespaces) { status, namespaces ->
+        combine(stack.repositories.sessions.listStatus, listNamespaces, stack.connection.serverFeatures) { status, namespaces, features ->
             if (namespaces?.contains(stack.names.namespace) == false) SessionListStatus(loaded = true)
             else status.copy(
                 filter = status.filter.copy(hiddenBotmuxHubs = if (null in status.filter.hiddenBotmuxHubs) setOf(stack.namespace) else emptySet()),
                 counts = status.counts.copy(machine = status.counts.machine.mapKeys { (id, _) -> stack.names.machineId(id) }),
                 machineCounts = status.machineCounts.copy(machine = status.machineCounts.machine.mapKeys { (id, _) -> stack.names.machineId(id) }),
+                spaceOrder = status.spaceOrder?.takeIf { SESSIONS_SPACE_ORDER in features }
+                    ?.map { it.copy(machineId = stack.names.machineId(it.machineId)) },
             )
         }
     }) { statuses ->
         fun totals(map: (SessionListCounts) -> Map<String, Int>, machines: Boolean = false) = statuses.flatMap { map(if (machines) it.machineCounts else it.counts).entries }
             .groupBy({ it.key }, { it.value }).mapValues { (_, values) -> values.sum() }
+        val mergedSpaceOrder = statuses.mapNotNull { it.spaceOrder }.takeIf { it.isNotEmpty() }?.flatten()
         SessionListStatus(
             paged = statuses.any { it.paged }, loaded = statuses.isNotEmpty() && statuses.all { it.loaded },
             loading = statuses.any { it.loading }, failed = statuses.any { it.failed },
@@ -79,6 +82,7 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
             machineCounts = SessionListCounts(total = statuses.sumOf { it.machineCounts.total }, machine = totals({ it.machine }, true),
                 project = totals({ it.project }, true), group = totals({ it.group }, true), state = totals({ it.state }, true)),
             filter = SessionListFilter(hiddenBotmuxHubs = statuses.flatMapTo(mutableSetOf()) { it.filter.hiddenBotmuxHubs }),
+            spaceOrder = mergedSpaceOrder,
         )
     }
     override suspend fun setListFilter(filter: SessionListFilter) = stacks.forEach { stack ->

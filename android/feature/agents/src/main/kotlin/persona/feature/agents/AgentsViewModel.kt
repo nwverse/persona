@@ -340,7 +340,8 @@ internal class AgentsViewModel(
         val initialFolded = if (foldsAuthority == rawGrouping || settings.query.isNotEmpty())
             settings.folded else localPrefs.folds[prefs.grouping].orEmpty()
         val requested = settings.copy(grouping = prefs.grouping, sort = prefs.sort, folded = initialFolded,
-            workspaces = workspaces.filter { it.machineId in admittedMachines })
+            workspaces = workspaces.filter { it.machineId in admittedMachines },
+            spaceOrder = pagination.spaceOrder)
         // A paged search already matched the words on the hub, including matches outside the truncated row summary.
         val projection = if (pagination.paged) requested.copy(query = AgentQuery.parse(requested.query).conditions) else requested
         val all = scopedAgentList(rows, knownMachines, prefs, projection.copy(quick = AgentQuickFilter.All, kept = emptySet()),
@@ -354,7 +355,7 @@ internal class AgentsViewModel(
             requested.copy(quick = AgentQuickFilter.All, kept = emptySet())
         } else requested
         val context = listOf(prefs.range, effective.grouping, effective.sort, hidden, effective.quick, effective.query, effective.machineFilter,
-            prefs.pins, todos, directions, effective.workspaces)
+            prefs.pins, todos, directions, effective.workspaces, effective.spaceOrder)
         if (context != previousContext) previous = null
         previousContext = context
         val effectiveScope = visitScope.copy(quick = effective.quick)
@@ -396,9 +397,9 @@ internal class AgentsViewModel(
             // one throttled build behind, and a page built before the load must not say the list is in.
             loaded = pagination.loaded).let { state ->
             // Computer projects use the same held marker as the main projection; ordinary space members stay as before.
-            val spaces = agentSpaces(rows.map {
+            val spaces = orderSpacesByHub(agentSpaces(rows.map {
                 it.copy(heldInList = it.id == heldSession).placingSeenRow(visitPlaces[it.id], prefs.mutes)
-            })
+            }), pagination.spaceOrder)
             state.copy(spaces = spaces, spacesById = spacesByGroup(result, prefs.grouping, spaces), directionsAvailable = directions != null,
                 tapEpoch = maxOf(effective.tapEpoch, ops.tapEpoch), hiddenSessions = hiddenSessions.mapTo(mutableSetOf()) { it.key })
         }
@@ -678,21 +679,27 @@ internal class AgentsViewModel(
             if (current.query.isEmpty()) current.copy(kept = emptySet(), tapEpoch = epoch, pendingGrouping = group, folded = targetFolds)
             else { stashedFolds = targetFolds; current.copy(kept = emptySet(), tapEpoch = epoch, pendingGrouping = group) }
         }
+        fun revertPending() {
+            if (settings.value.pendingGrouping != group) return
+            val back = stamp(ListTapMotionKind.Layout)
+            foldsAuthority = previousAuthority
+            settings.update { current ->
+                if (current.pendingGrouping != group) current
+                else if (current.query.isEmpty()) current.copy(kept = emptySet(), tapEpoch = back, pendingGrouping = null, folded = previousFolded)
+                else { stashedFolds = previousFolded; current.copy(kept = emptySet(), tapEpoch = back, pendingGrouping = null) }
+            }
+        }
         localChange {
             try {
-                preferences.grouping(group)
-                settings.update { current -> if (current.pendingGrouping == group) current.copy(pendingGrouping = null) else current }
+                val applied = preferences.grouping(group)
+                if (applied) {
+                    settings.update { current -> if (current.pendingGrouping == group) current.copy(pendingGrouping = null) else current }
+                } else {
+                    revertPending()
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (settings.value.pendingGrouping == group) {
-                    val back = stamp(ListTapMotionKind.Layout)
-                    foldsAuthority = previousAuthority
-                    settings.update { current ->
-                        if (current.pendingGrouping != group) current
-                        else if (current.query.isEmpty()) current.copy(kept = emptySet(), tapEpoch = back, pendingGrouping = null, folded = previousFolded)
-                        else { stashedFolds = previousFolded; current.copy(kept = emptySet(), tapEpoch = back, pendingGrouping = null) }
-                    }
-                }
+                revertPending()
                 throw e
             }
         }

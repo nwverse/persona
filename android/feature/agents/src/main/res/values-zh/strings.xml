@@ -582,6 +582,7 @@
     <string name="agents_menu_sort">排序：%1$s</string>
     <string name="agents_sort_state">状态优先</string>
     <string name="agents_sort_updated">最近更新</string>
+    <string name="agents_sort_structural">固定顺序</string>
     <string name="agents_empty_search_title">没有找到「%1$s」</string>
     <string name="agents_empty_search_hint">空间、标签、会话的标题和内容都能搜，换个词试试。</string>
     <string name="agents_empty_first_title">开始第一个开发会话</string>
