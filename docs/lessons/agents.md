@@ -2002,3 +2002,10 @@ worker. Its check budget must cover the pre-spawn shared-capacity admission wait
 timing out must remove that queued admission so it cannot start late. A caller joining someone else's startup bounds
 only its own wait and must not cancel the owner. Test both no late start after capacity is released and a later check
 passing once capacity is available.
+
+## Session revisions do not date request context (#19461)
+
+A native revision can advance for tool output or status changes without a new model request. Conversely, two
+requests can report the same input token count. Neither a changed revision nor an unchanged count proves stale
+context. Preserve request sampling time from the transcript and compare it with accepted input and compaction
+boundaries. A valid below-threshold sample must suppress every output, step, and byte fallback.

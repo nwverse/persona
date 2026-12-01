@@ -1231,9 +1231,11 @@ transcript/usage updates arrive shortly after turn end while the conversation st
 - **Thresholds**: when `context_tokens` is reported and plausible, the trigger is 75% of the effective compaction
   window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by default; `0`
   follows `context_window`) — or an explicitly saved `assistant.idle_auto_compact_tokens`. When `context_tokens` is
-  unreported or remains unchanged across turns, the fallback checks incremental steps (`160`), uncompacted item byte
+  unreported, implausible, or its `context_sample_at` predates accepted input or a known compaction, the fallback checks
+  incremental steps (`160`), uncompacted item byte
   volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
-  (`80,000`) since the last compaction.
+  (`80,000`) since the last compaction. A valid below-threshold context suppresses all fallbacks; a changed opaque
+  session revision or an unchanged token count alone does not make the request sample stale.
 - **Safety and silence**: the manager triggers `assistant.compact` only for the active main conversation while it is
   confirmed idle (no running turn, background work, queued or undelivered messages, queued relays, pending interactions,
   usage-limit/unrecoverable turn errors, or post-turn input within the quiet window). An in-flight latch prevents
