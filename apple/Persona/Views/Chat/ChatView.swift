@@ -4125,6 +4125,9 @@ struct ChatView: View {
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {
                     Text(shownTitle).font(Theme.Font.heading).lineLimit(1).truncationMode(.tail)
+                    if style == .assistant || session?.assistant == true {
+                        ConversationTopicsInlineBadge(key: key)
+                    }
                     if chevron {
                         ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
                     }

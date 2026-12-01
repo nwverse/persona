@@ -215,6 +215,32 @@ interface AssistantManagement {
     /** Sets what extension [id] may read (PUT …/extension-trust/{id}); answers it as the hub kept it. */
     suspend fun setExtensionTrust(id: String, trust: ExtensionTrust): ExtensionTrust =
         throw UnsupportedOperationException("Extension trust unavailable")
+
+    /**
+     * Reads one logical conversation's review board (`GET /api/v1/assistant/conversations/{id}/topics`,
+     * feature `conversation_topics`). Older or unready managers return `capability = Unavailable`, never zero counts.
+     */
+    suspend fun conversationTopics(session: SessionKey): persona.core.contracts.ConversationTopicsRead =
+        persona.core.contracts.ConversationTopicsRead(capability = persona.core.contracts.ConversationTopicsCapability.Unavailable)
+
+    /** Schedules an asynchronous incremental organization pass (`POST …/topics/refresh`, 202 Accepted). */
+    suspend fun refreshConversationTopics(session: SessionKey): Unit =
+        throw UnsupportedOperationException("Conversation topics unavailable")
+
+    /** Adds an owner-authored topic synchronously without a model call (`POST …/topics/items`). */
+    suspend fun addConversationTopic(
+        session: SessionKey,
+        input: persona.core.contracts.ConversationTopicAddInput,
+    ): persona.core.contracts.ConversationTopicsRead =
+        throw UnsupportedOperationException("Conversation topics unavailable")
+
+    /** Applies an owner correction or deletion tombstone synchronously (`PATCH …/topics/items/{item_id}`). */
+    suspend fun patchConversationTopic(
+        session: SessionKey,
+        itemId: String,
+        input: persona.core.contracts.ConversationTopicPatchInput,
+    ): persona.core.contracts.ConversationTopicsRead =
+        throw UnsupportedOperationException("Conversation topics unavailable")
 }
 
 /** One message a chat was found by (`docs/protocol/protocol.md` "Assistant chat search"). `ranges` are UTF-16 `[start, end)` in [snippet]. */
