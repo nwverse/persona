@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -66,6 +67,9 @@ func TestCriterionDeployProofUsesCommitContainment(t *testing.T) {
 				}
 			}
 			if tc.stale {
+				if slices.Contains(got.Review.Actions, assistantwire.CriterionActionPass) {
+					t.Fatal("excluded deployment still offers a pass")
+				}
 				writeDeployed(t, s, newHub, mergeSHA+" restored change")
 				s.observeCriterionDeployment(context.Background(), "another-build", newHub, time.Now().UTC().Add(time.Second))
 				restored := formatTodo(todoNow(s, task.ID)).Supervision.Criteria[1]

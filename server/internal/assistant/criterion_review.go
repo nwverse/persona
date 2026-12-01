@@ -117,7 +117,9 @@ func projectCriterionReviews(t *Todo) {
 		c = criterionView(*t, c)
 		if t.DoneAt == nil {
 			actions := []assistantwire.CriterionAction{assistantwire.CriterionActionReturn}
-			if strings.TrimSpace(c.Evidence) != "" || len(c.Artifacts) > 0 {
+			if (strings.TrimSpace(c.Evidence) != "" || len(c.Artifacts) > 0) && !slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool {
+				return a.Kind == assistantwire.CriterionArtifactKindDeploy && a.Stale
+			}) {
 				actions = append([]assistantwire.CriterionAction{assistantwire.CriterionActionPass}, actions...)
 			}
 			c.Review = &assistantwire.CriterionReview{Revision: criterionRevision(*t, c), Actions: actions}
