@@ -931,3 +931,244 @@ func TestTakeoverRestrictedToOwnerRole(t *testing.T) {
 		t.Fatalf("Takeover(p_delegated_owner): group=%+v run=%+v err=%v", afterDelegate, paused2, err)
 	}
 }
+
+func TestSubmitTurnEnforcesGroupOwnershipAndQuarantineBounds(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{
+		Mode: collabwire.RunPolicyModeLinear,
+	})
+
+	other, err := eng.CreateGroup(ctx, collabwire.CreateGroupRequest{
+		ID:         "grp_other",
+		Name:       "Other Group",
+		Visibility: collabwire.GroupVisibilityPrivate,
+		DefaultPolicy: collabwire.RunPolicy{
+			Mode: collabwire.RunPolicyModeLinear,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(grp_other): %v", err)
+	}
+	for _, m := range []collabwire.AddMemberRequest{
+		{GroupID: other.ID, ParticipantID: "p_owner", DisplayName: "Owner", Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleOwner},
+		{GroupID: other.ID, ParticipantID: "p_coder", DisplayName: "Coder", Kind: collabwire.ParticipantKindCodingAgent, Role: collabwire.GroupMemberRoleMember},
+	} {
+		if _, err := eng.AddMember(ctx, m); err != nil {
+			t.Fatalf("AddMember(%s in other): %v", m.ParticipantID, err)
+		}
+	}
+	if _, _, err := eng.Takeover(ctx, other.ID, "p_owner", "advance other epoch"); err != nil {
+		t.Fatalf("Takeover(other): %v", err)
+	}
+
+	// Run 1 in grp_core starts and completes cleanly in epoch 1.
+	r1Post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder finish task 1",
+	})
+	if err != nil || r1Post.Run == nil || r1Post.Run.ActiveTurn == nil {
+		t.Fatalf("r1 PostMessage: %+v (%v)", r1Post, err)
+	}
+	r1Permit := *r1Post.Run.ActiveTurn
+
+	// Cross-group BuildTurnContext and SubmitTurn referencing grp_core's run under grp_other must fail with ErrNotFound.
+	crossPermit := r1Permit
+	crossPermit.GroupID = other.ID
+	if _, err := eng.BuildTurnContext(ctx, crossPermit); !errors.Is(err, collab.ErrNotFound) {
+		t.Fatalf("BuildTurnContext cross-group: got %v, want ErrNotFound", err)
+	}
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: crossPermit,
+		Text:   "Cross-group injection",
+	}); !errors.Is(err, collab.ErrNotFound) {
+		t.Fatalf("SubmitTurn cross-group: got %v, want ErrNotFound", err)
+	}
+
+	r1Done, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: r1Permit,
+		Text:   "Task 1 done.",
+	})
+	if err != nil || r1Done.Run.Status != collabwire.GroupRunStatusConverged {
+		t.Fatalf("r1 SubmitTurn: %+v (%v)", r1Done, err)
+	}
+
+	// Forged cross-group or cross-speaker replay of a completed turn must not hit cached dedupe.
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: crossPermit,
+		Text:   "Cross-group replay",
+	}); !errors.Is(err, collab.ErrNotFound) {
+		t.Fatalf("SubmitTurn cross-group replay: got %v, want ErrNotFound", err)
+	}
+	wrongSpeakerReplay := r1Permit
+	wrongSpeakerReplay.SpeakerID = "p_reviewer"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: wrongSpeakerReplay,
+		Text:   "Wrong-speaker replay",
+	}); err == nil {
+		t.Fatal("SubmitTurn wrong-speaker replay succeeded unexpectedly")
+	}
+
+	// Run 2 starts in epoch 1, and owner takes over (advancing grp_core to epoch 2).
+	r2Post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder start task 2",
+	})
+	if err != nil || r2Post.Run == nil || r2Post.Run.ActiveTurn == nil {
+		t.Fatalf("r2 PostMessage: %+v (%v)", r2Post, err)
+	}
+	revokedPermit := *r2Post.Run.ActiveTurn
+	if _, _, err := eng.Takeover(ctx, g.ID, "p_owner", "pause task 2"); err != nil {
+		t.Fatalf("Takeover(r2): %v", err)
+	}
+
+	// Historical completed Run 1 was not stopped by takeover; a new stale-epoch turn against Run 1 must be rejected.
+	staleCompleted := r1Permit
+	staleCompleted.TurnID = "turn_unissued_on_r1"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: staleCompleted,
+		Text:   "Late write onto already-completed run 1",
+	}); !errors.Is(err, collab.ErrStaleTurnPermit) {
+		t.Fatalf("SubmitTurn on completed run after later takeover: got %v, want ErrStaleTurnPermit", err)
+	}
+
+	// Observer, non-holder speaker, fabricated TurnID, and non-stale epoch on taken-over Run 2 must all be rejected.
+	obsPermit := revokedPermit
+	obsPermit.SpeakerID = "p_observer"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: obsPermit,
+		Text:   "Observer turn",
+	}); !errors.Is(err, collab.ErrUnauthorizedSpeaker) {
+		t.Fatalf("observer SubmitTurn: got %v, want ErrUnauthorizedSpeaker", err)
+	}
+
+	nonHolder := revokedPermit
+	nonHolder.SpeakerID = "p_reviewer"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: nonHolder,
+		Text:   "Reviewer never held permit",
+	}); !errors.Is(err, collab.ErrUnauthorizedSpeaker) {
+		t.Fatalf("non-holder SubmitTurn: got %v, want ErrUnauthorizedSpeaker", err)
+	}
+
+	forgedTurnID := revokedPermit
+	forgedTurnID.TurnID = "turn_forged"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: forgedTurnID,
+		Text:   "Forged turn ID",
+	}); !errors.Is(err, collab.ErrStaleTurnPermit) {
+		t.Fatalf("forged TurnID SubmitTurn: got %v, want ErrStaleTurnPermit", err)
+	}
+
+	nonStaleEpoch := revokedPermit
+	nonStaleEpoch.Epoch = 2
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: nonStaleEpoch,
+		Text:   "Claiming new epoch on paused run",
+	}); !errors.Is(err, collab.ErrStaleTurnPermit) {
+		t.Fatalf("non-stale epoch SubmitTurn: got %v, want ErrStaleTurnPermit", err)
+	}
+
+	// Genuine revoked permit from epoch 1 is still quarantined cleanly.
+	quarantined, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: revokedPermit,
+		Text:   "Genuine in-flight reply from epoch 1",
+	})
+	if err != nil || !quarantined.Quarantined || !quarantined.Message.ReturnedAfterTakeover {
+		t.Fatalf("expected genuine revoked permit to be quarantined, got %+v (%v)", quarantined, err)
+	}
+}
+
+func TestConcurrentTakeoverAndSubmitTurnRaceSafety(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{
+		Mode: collabwire.RunPolicyModeLinear,
+	})
+
+	// Race concurrent Takeover and SubmitTurn calls across multiple epochs.
+	for round := 0; round < 24; round++ {
+		post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     fmt.Sprintf("@p_coder race round %d", round),
+		})
+		if err != nil || post.Run == nil || post.Run.ActiveTurn == nil {
+			t.Fatalf("round %d PostMessage: %+v (%v)", round, post, err)
+		}
+		permit := *post.Run.ActiveTurn
+
+		startGate := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_, _, _ = eng.Takeover(ctx, g.ID, "p_owner", "concurrent takeover")
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_, _ = eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+				Permit: permit,
+				Text:   "concurrent holder reply",
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			forged := permit
+			forged.SpeakerID = "p_reviewer"
+			_, _ = eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+				Permit: forged,
+				Text:   "concurrent non-holder reply",
+			})
+		}()
+		close(startGate)
+		wg.Wait()
+
+		// Ensure the group has no active run before starting the next round.
+		grpNow, err := eng.GetGroup(ctx, g.ID)
+		if err != nil {
+			t.Fatalf("round %d GetGroup: %v", round, err)
+		}
+		if grpNow.ActiveRunID != "" {
+			if _, _, err := eng.Takeover(ctx, g.ID, "p_owner", "clear active run"); err != nil {
+				t.Fatalf("round %d cleanup Takeover: %v", round, err)
+			}
+		}
+	}
+
+	// Exercise bounded eviction past 512 revoked permits and verify newest revoked permit remains enforced.
+	var newestPermit collabwire.TurnPermit
+	for i := 0; i < 530; i++ {
+		post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     fmt.Sprintf("@p_coder bounded eviction %d", i),
+		})
+		if err != nil || post.Run == nil || post.Run.ActiveTurn == nil {
+			t.Fatalf("eviction %d PostMessage: %+v (%v)", i, post, err)
+		}
+		newestPermit = *post.Run.ActiveTurn
+		if _, _, err := eng.Takeover(ctx, g.ID, "p_owner", "evict check"); err != nil {
+			t.Fatalf("eviction %d Takeover: %v", i, err)
+		}
+	}
+	forgedNewest := newestPermit
+	forgedNewest.SpeakerID = "p_reviewer"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: forgedNewest,
+		Text:   "wrong speaker on newest",
+	}); !errors.Is(err, collab.ErrUnauthorizedSpeaker) {
+		t.Fatalf("newest revoked permit wrong speaker: got %v, want ErrUnauthorizedSpeaker", err)
+	}
+	if res, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: newestPermit,
+		Text:   "holder reply on newest",
+	}); err != nil || !res.Quarantined {
+		t.Fatalf("newest revoked permit quarantine: %+v (%v)", res, err)
+	}
+}

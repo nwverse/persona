@@ -113,11 +113,11 @@ final class FirstMessageFailedTests: XCTestCase {
                                               skipWithout: "needs the mock hub's domain spaces (MOCK_SPACES=1)")
     }
 
-    /// A refusal (a coded failure, here `launcher_missing`): Persona's page says what to do on its readiness card, which a
-    /// space's page does not have, so Health's own failed first message keeps the reason (#19500).
+    /// A refusal (a coded failure, here `launcher_missing`): Persona's page says it and what to do on its readiness card
+    /// alone (#19633), which a space's page does not have, so Health's own failed first message says it there (#19500).
     @MainActor func testHealthShowsTheReasonOfARefusal() throws {
         try pageShowsItsOwnFailedFirstMessage(row: "sidebar-health", launch: ["-openShellPage", "health"], ready: "health-today",
-                                              shots: "health-refusal", code: "launcher_missing")
+                                              shots: "health-refusal", refusal: "launcher_missing")
     }
 
     /// Resend from Health's own failed first message in the Sidebar layout, where Health is the page's root (#8359): the
@@ -160,10 +160,11 @@ final class FirstMessageFailedTests: XCTestCase {
 
     /// The first message is sent from the page opened from the sidebar (`row`), as a person does; the second launch opens
     /// the page itself (`launch`), and nothing goes back to Persona's page after it. Looked up inside the page's
-    /// `failed-first-message`: Persona's page under it draws the same message.
+    /// `failed-first-message`: Persona's page under it draws the same message. `refusal`: the start is refused with that
+    /// code (a coded failure), else cut off on its way (the mock's `assistant_in_doubt`).
     @MainActor private func pageShowsItsOwnFailedFirstMessage(row: String, section: String? = nil, launch: [String], ready: String,
                                                                shots: String, skipWithout: String? = nil,
-                                                               code: String = "assistant_in_doubt") throws {
+                                                               refusal: String? = nil) throws {
         guard let hub else { throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)") }
         try mock("n=0&delay=0")
         app = launchPage(hub, [])
@@ -176,10 +177,21 @@ final class FirstMessageFailedTests: XCTestCase {
             deleteItem.tap()
             XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         }
-        try mock("n=1&delay=0&code=\(code)")
+        try mock("n=1&delay=0&code=\(refusal ?? "assistant_in_doubt")")
         type(words, into: composerField)
         app.buttons["shell-composer-send"].tap()
         XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
+        // Persona's page says why once: over its composer, or a refusal on its readiness card alone (onboarding 5.2; a
+        // space's refusal was said on both, #19633).
+        let why = "可能已经发出去了" // i18n-ignore
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", why)).firstMatch
+            .waitForExistence(timeout: 5), "why:\n\(app.debugDescription)")
+        if refusal != nil {
+            XCTAssertTrue(app.descendants(matching: .any)["readiness-card"].firstMatch.waitForExistence(timeout: 5),
+                          "a refusal's readiness card:\n\(app.debugDescription)")
+        }
+        XCTAssertEqual(places(saying: why), 1, "said once on Persona's page:\n\(app.debugDescription)")
+        shot("\(shots)-persona")
         app.terminate()
 
         app = launchPage(hub, launch)
@@ -199,6 +211,15 @@ final class FirstMessageFailedTests: XCTestCase {
         XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["shell-composer-send"].waitForExistence(timeout: 5), "the composer sends again, its draft kept")
         shot("\(shots)-deleted")
+    }
+
+    /// The places the app draws `text`: the elements whose label holds it with none inside them that does. A combined
+    /// element is listed with its parts still under it, its text with the same label (BeautifulUI's line over the
+    /// composer, `ShellErrorNote`), so every match would count that line twice.
+    @MainActor private func places(saying text: String) -> Int {
+        let saying = NSPredicate(format: "label CONTAINS %@", text)
+        return app.descendants(matching: .any).matching(saying).allElementsBoundByIndex
+            .filter { $0.descendants(matching: .any).matching(saying).count == 0 }.count
     }
 
     /// Opens a space's page from the sidebar, as a person does. A launch argument would open the page again each time

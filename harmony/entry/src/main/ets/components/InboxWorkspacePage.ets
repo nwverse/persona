@@ -1303,6 +1303,12 @@ export struct InboxWorkspacePage {
       else this.inboxList()
     }.width('100%').height('100%')
       .bindSheet($$this.sheetOpen, this.sheetContent(), { title: { title: tr(this.activeSheet === 'mail' ? 'mail_compose' : 'inbox_handoff_title') }, height: SheetSize.LARGE, showClose: true })
-      .bindSheet($$this.connectorThreadOpen, this.connectorThreadSheet(), { height: SheetSize.LARGE, showClose: false })
+      .bindSheet($$this.connectorThreadOpen, this.connectorThreadSheet(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+        backgroundColor: Colors.sheetBackground
+      })
   }
 }

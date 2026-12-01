@@ -1468,10 +1468,10 @@ export struct AgentListPage {
                 Row({ space: Tokens.spaceXs }) {
                   if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(5).height(5)
                     .fill(key === 'needsYou' ? Colors.needs : key === 'unread' ? Colors.unread : key === 'working' ? Colors.working : Colors.secondary)
-                  Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale))
+                  Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale))
                     .fontWeight(FontWeight.Medium).fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
                   if (key !== 'all' && typeof this.workspace.filterCounts[key] === 'number') Text(String(Wire.number(this.workspace.filterCounts,key)))
-                    .fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale)).fontWeight(FontWeight.Medium).fontFeature('tnum 1')
+                    .fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale)).fontWeight(FontWeight.Medium).fontFeature('tnum 1')
                     .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.secondary)
                 }
                 .backgroundColor(this.workspace.quickFilter === key ? Colors.selection : this.compactRoot ? Colors.surface : Colors.control)
@@ -1480,7 +1480,7 @@ export struct AgentListPage {
                 .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
                 .constraintSize({ minWidth: this.compactRoot ? 0 : this.quickHeight(), minHeight: this.compactRoot ? 0 : this.quickHeight() })
               }
-              .height(this.quickHeight()).constraintSize({minWidth:this.quickHeight()}).padding(0).backgroundColor(Color.Transparent)
+              .height(this.quickHeight()).constraintSize({minWidth:this.compactRoot ? 36 : this.quickHeight()}).padding(0).backgroundColor(Color.Transparent)
               .accessibilityText(tr(QUICK_LABELS[key]))
               .accessibilityDescription(key !== 'all' && typeof this.workspace.filterCounts[key] === 'number' ? String(Wire.number(this.workspace.filterCounts,key)) : '')
               .accessibilitySelected(this.workspace.quickFilter === key)

@@ -1137,15 +1137,16 @@ struct AssistantView: View {
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: false,
                                                   space: space, showsPage: model.showsPage(of: api))
-            // A space's page has no readiness card (#19500): its own failed message keeps the reason of a refusal too.
-            let reason = coded == nil || decision.failure != .show || space != nil ? error.shown : nil
+            // Persona's page says a refusal on its card alone; a space's page has no card, so a space's own failed
+            // message keeps a refusal's words apart, for that page (#19500, #19633).
+            let why = FailedStart.why(error.shown, refused: coded != nil, onCard: decision.failure == .show, space: space)
             withAnimation(Theme.Motion.standard) {
                 if decision.clearPending { pending = nil }
                 if decision.failure == .show { model.readiness.failure = coded }
                 if decision.failure == .show || decision.failure == .record {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
                                                          mayHaveStarted: FailedStart.mayHaveStarted(error),
-                                                         reason: reason, at: .now,
+                                                         reason: why.reason, refusal: why.refusal, at: .now,
                                                          manager: space == nil ? api.shownManager : nil))
                 }
             }

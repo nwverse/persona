@@ -790,11 +790,16 @@ nonisolated struct APIClient: Sendable {
         return try await get("/api/v1/health", as: H.self).ok
     }
 
-    /// Which hub this is (`GET /api/v1/health`: `hub_id`, `hub_name`; docs/archive/operations/plan-hub-mesh.md 2.6).
-    struct Identity: Decodable, Sendable {
+    /// Which hub this is (`GET /api/v1/health`: `hub_id`, `hub_name`, and `center.hub_id` on a linked member, #19592).
+    struct Identity: Decodable, Hashable, Sendable {
+        struct Center: Decodable, Hashable, Sendable {
+            var hubID: String?
+            enum CodingKeys: String, CodingKey { case hubID = "hub_id" }
+        }
         var hubID: String?
         var hubName: String?
-        enum CodingKeys: String, CodingKey { case hubID = "hub_id", hubName = "hub_name" }
+        var center: Center?
+        enum CodingKeys: String, CodingKey { case hubID = "hub_id", hubName = "hub_name", center }
     }
     func identity() async throws -> Identity { try await get("/api/v1/health", as: Identity.self) }
 
@@ -1500,8 +1505,11 @@ nonisolated struct APIClient: Sendable {
         /// `<page>#token=…`, asked for with `web`: opening it signs a browser in.
         var webURL: String?
         var webQR: QRRows?
+        /// Member hub HTTPS addresses that can relay pairing to the center when the center is unreachable (#19592).
+        /// Omitted when there are no eligible member hubs.
+        var via: [String]?
         enum CodingKeys: String, CodingKey {
-            case token, qr, expiresAt = "expires_at", pairLink = "pair_url", webURL = "web_url", webQR = "web_qr"
+            case token, qr, via, expiresAt = "expires_at", pairLink = "pair_url", webURL = "web_url", webQR = "web_qr"
         }
     }
     /// Settings › Devices › Connect New Device: a signed-in full device asks the hub for a pairing code; `web` is the page address the

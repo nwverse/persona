@@ -4,7 +4,6 @@ import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowSt
 import { useBotmuxMode } from "../lib/botmux-mode";
 import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
 import { useSpaceOrder } from "../lib/space-order";
-import { useSidebarPrefs } from "../lib/sidebar-pages";
 import { arrangePageList, SidebarPageList } from "./SidebarPageList";
 import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../lib/agents-snapshot";
 import { useSidebarEngaged } from "../lib/sidebar-engaged";
@@ -352,8 +351,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
-  const pagePrefs = useSidebarPrefs();
-  const pageList = useMemo(() => arrangePageList(sections, gridPages, gridMore, pagePrefs), [sections, gridPages, gridMore, pagePrefs]);
+  const pageList = useMemo(() => arrangePageList(sections, gridMore), [sections, gridMore]);
   const pageNotice = useMemo(() => (active ? <HubNoticeLine /> : null), [active]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   // a phone's drawer has the pages as two rows of icons, so its first screen reaches the Agents (#1996)
