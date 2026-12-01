@@ -162,4 +162,10 @@ interface AgentListDisplaySettings {
     suspend fun setUseHerdrTabName(enabled: Boolean) {
         throw UnsupportedOperationException("Updating use_herdr_tab_name is unsupported")
     }
+    /** Selected hub's `hide_agent_introduced_unread` setting; null while unsupported (older hub) or unread. */
+    val hideAgentIntroducedUnread: Flow<Boolean?> get() = kotlinx.coroutines.flow.flowOf(null)
+    /** Saves `hide_agent_introduced_unread` on the selected hub and caches the acknowledged value. */
+    suspend fun setHideAgentIntroducedUnread(enabled: Boolean) {
+        throw UnsupportedOperationException("Updating hide_agent_introduced_unread is unsupported")
+    }
 }

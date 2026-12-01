@@ -11891,6 +11891,46 @@
     {
       "name": "xiaoyi_pin_widget_added",
       "value": "ウィジェットをホーム画面に追加しました"
+    },
+    {
+      "name": "agents_hide_agent_introduced_unread",
+      "value": "エージェント開始セッションの未読通知を抑える"
+    },
+    {
+      "name": "agents_hide_agent_introduced_unread_hint",
+      "value": "エージェント（Codex、Antigravity、Claude、Persona）が開始したセッションの完了通知を省略し、既定で「未読」から非表示にします。承認や質問、エラーはそのまま通知されます。デバイス間で同期されます。"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hidden",
+      "value": "エージェント開始 {count} 件を非表示"
+    },
+    {
+      "name": "agents_agent_introduced_unread_shown",
+      "value": "エージェント開始 {count} 件を表示中"
+    },
+    {
+      "name": "agents_agent_introduced_unread_show",
+      "value": "表示"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hide",
+      "value": "非表示"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hint",
+      "value": "未読セッション {count} 件はエージェントが開始しました。"
+    },
+    {
+      "name": "agents_agent_introduced_unread_enable",
+      "value": "未読から隠す"
+    },
+    {
+      "name": "agents_agent_introduced_unread_dismiss",
+      "value": "ヒントを閉じる"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hint_one",
+      "value": "エージェントが開始した未読セッションが 1 件あります。"
     }
   ]
 }

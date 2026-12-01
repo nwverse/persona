@@ -222,6 +222,7 @@ private fun unsupported(input: AgentListAdapter.Input): String? = when {
     input.settings.queryAncestors.isNotEmpty() -> "unsupported-query-ancestors"
     input.settings.includeCodexHistory -> "unsupported-history"
     input.settings.hideBotmux -> "unsupported-botmux"
+    !input.settings.revealAgentIntroducedUnread && input.settings.hideAgentIntroducedUnreadHubs.isNotEmpty() -> "unsupported-agent-introduced-hubs"
     input.settings.hierarchy && input.sessions.any { it.hierarchyKnown || it.session.foldedUnder != null || it.session.children != null } ->
         "unsupported-hierarchy"
     input.settings.grouping in listOf(AgentGrouping.Repo, AgentGrouping.MachineSpace) &&

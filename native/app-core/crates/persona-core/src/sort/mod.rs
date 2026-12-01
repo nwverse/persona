@@ -114,22 +114,12 @@ impl Input {
     }
 
     fn muted(&self, session: &Session) -> bool {
-        let (_, mutes) = self.preferences(
-            session.app_hub_group.as_deref().unwrap_or(""),
-            session.manager.as_deref(),
-        );
-        if mutes.sessions.iter().any(|id| session.matches_preference(id)) {
-            return true;
-        }
-        if mutes.allowed.iter().any(|id| session.matches_preference(id)) {
-            return false;
-        }
-        let space = format!(
-            "{}/{}",
-            session.machine_id,
-            session.space_name.clone().unwrap_or_else(|| folder_name(&session.cwd))
-        );
-        mutes.spaces.contains(&space)
+        let (_, mutes) = self.preferences(session.app_hub_group.as_deref().unwrap_or(""), session.manager.as_deref());
+        if mutes.sessions.iter().any(|id| session.matches_preference(id)) { return true; }
+        if mutes.allowed.iter().any(|id| session.matches_preference(id)) { return false; }
+        if mutes.spaces.is_empty() { return false; }
+        let space_name = session.space_name.as_deref().unwrap_or_else(|| folder_name_str(&session.cwd));
+        mutes.spaces.iter().any(|s| s.strip_prefix(session.machine_id.as_str()).and_then(|r| r.strip_prefix('/')) == Some(space_name))
     }
 
     fn pinned_space(&self, space: &Space<'_>) -> bool {
@@ -227,6 +217,9 @@ pub struct Settings {
     /// The projection itself never reads a clock; without this field `since:` matches nothing.
     #[serde(default)]
     pub now: Option<String>,
+    /// Opt-in quiet mode: hide Agent-introduced sessions from Unread quick filter & counts (#19545). Off by default.
+    #[serde(default)]
+    pub hide_agent_introduced_unread: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -296,6 +289,8 @@ pub struct Counts {
     pub working: usize,
     #[serde(rename = "backgroundWaiting")]
     pub background_waiting: usize,
+    #[serde(rename = "agentIntroducedUnread", skip_serializing_if = "is_zero")]
+    pub agent_introduced_unread: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -363,6 +358,7 @@ struct Row {
     is_waiting: bool,
     background_waiting: bool,
     nested_subtask: bool,
+    agent_introduced: bool,
     space_kind: String,
     pane_id: Option<String>,
     pane_index: Option<i64>,
@@ -384,11 +380,11 @@ struct Row {
 }
 
 impl Row {
-    fn new(session: Session, input: &Input, view: Option<AgentView>) -> Self {
+    fn new(session: &Session, input: &Input, view: Option<AgentView>) -> Self {
         let state = AgentState::from_client(session.state.as_deref(), session.status.as_deref());
         let short_id = format!("{}/{}", session.machine_id, session.session_id);
-        let pinned = input.pinned(&session);
-        let muted = input.muted(&session);
+        let pinned = input.pinned(session);
+        let muted = input.muted(session);
         let space_name = session.space_name.clone().unwrap_or_else(|| folder_name(&session.cwd));
         let group = session.app_hub_group.as_deref().unwrap_or("");
         let machine_path = machine_path(
@@ -396,15 +392,12 @@ impl Row {
             session.manager.as_deref(),
             &session.machine_id,
         );
-        let prefix = if group.is_empty() {
-            String::new()
-        } else {
-            format!("{group}|")
-        };
         let row_id = if session.manager.as_deref().is_some_and(|manager| !manager.is_empty()) {
             format!("{}|{}", machine_path, session.session_id)
+        } else if group.is_empty() {
+            short_id.clone()
         } else {
-            format!("{prefix}{short_id}")
+            format!("{group}|{short_id}")
         };
         // iOS compares the complete SessionKey.path; a hub-less short id must not hold a same-named row in another hub.
         let held = input.settings.held.as_deref() == Some(row_id.as_str());
@@ -444,6 +437,7 @@ impl Row {
                         .is_none_or(|children| children.working == 0 && children.needs_you == 0)
             },
             nested_subtask: session.nested_subtask,
+            agent_introduced: session.is_agent_introduced(),
             space_kind: session.space_kind.clone().unwrap_or_default(),
             pane_id: session.pane_id.clone(),
             pane_index: session.pane_index,
@@ -680,35 +674,14 @@ impl Query {
                 .any(|subtask| self.matches(subtask, input))
     }
 
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.machines.is_empty() && self.projects.is_empty() && self.harnesses.is_empty()
+            && self.models.is_empty() && self.states.is_empty() && !self.pinned_only && !self.errors_only && self.since_hours.is_none()
+    }
+
     fn matches_one(&self, session: &Session, input: &Input) -> bool {
         if session.assistant {
             return false;
-        }
-        let machine = input.machines.iter().find(|machine| {
-            machine.id == session.machine_id
-                && machine.group.as_deref().unwrap_or("") == session.app_hub_group.as_deref().unwrap_or("")
-                && machine.manager.as_deref() == session.manager.as_deref()
-        });
-        let machine_name = machine.map_or("", |machine| machine.name.as_str()).to_lowercase();
-        let machine_path = machine_path(
-            session.app_hub_group.as_deref(),
-            session.manager.as_deref(),
-            &session.machine_id,
-        );
-        if !input.settings.machine_filter.is_empty() && machine_path != input.settings.machine_filter {
-            let legacy = session
-                .app_hub_group
-                .as_deref()
-                .map_or(session.machine_id.clone(), |group| {
-                    if group.is_empty() {
-                        session.machine_id.clone()
-                    } else {
-                        format!("{group}|{}", session.machine_id)
-                    }
-                });
-            if legacy != input.settings.machine_filter {
-                return false;
-            }
         }
         if input.settings.multi_hub
             && !input.settings.hub_filter.is_empty()
@@ -716,11 +689,18 @@ impl Query {
         {
             return false;
         }
-        if session.nested_match {
-            // A child admitted the query for this prepared root. Query predicates belong to that child; the ordinary
-            // parent still had to pass the assistant and selected-machine/hub scopes above.
-            return true;
+        let mut cached_mp: Option<String> = None;
+        if !input.settings.machine_filter.is_empty() {
+            let mp = machine_path(session.app_hub_group.as_deref(), session.manager.as_deref(), &session.machine_id);
+            if mp != input.settings.machine_filter {
+                let legacy = session.app_hub_group.as_deref().filter(|g| !g.is_empty()).map_or_else(|| session.machine_id.clone(), |g| format!("{g}|{}", session.machine_id));
+                if legacy != input.settings.machine_filter { return false; }
+            }
+            cached_mp = Some(mp);
         }
+        if session.nested_match || self.is_empty() { return true; }
+        let machine_name = input.machines.iter().find(|m| m.id == session.machine_id && m.group.as_deref().unwrap_or("") == session.app_hub_group.as_deref().unwrap_or("") && m.manager.as_deref() == session.manager.as_deref()).map_or("", |m| m.name.as_str()).to_lowercase();
+        let machine_path = cached_mp.unwrap_or_else(|| machine_path(session.app_hub_group.as_deref(), session.manager.as_deref(), &session.machine_id));
         let machine_path = machine_path.to_lowercase();
         if !self
             .machines
@@ -895,24 +875,43 @@ fn project_impl(input: &Input, oldest_first: bool) -> Projection {
         .filter(|(_, session)| query.matches(session, input))
         .map(|(index, session)| {
             let view = views.as_mut().and_then(|views| views[index].take());
-            Row::new(session.clone(), input, view)
+            Row::new(session, input, view)
         })
         .collect();
-    let counts = counts(&base);
+    let hide_agent_unread = input.settings.hide_agent_introduced_unread;
     let quick = input.settings.quick;
-    let matching: HashSet<&str> = if quick == Quick::All {
-        HashSet::new()
-    } else {
-        base.iter()
-            .filter(|row| quick_matches(row, quick))
-            .map(|row| row.id.as_str())
-            .collect()
-    };
-    let kept: HashSet<&str> = input.settings.kept.iter().map(String::as_str).collect();
-    let filtered: Vec<&Row> = base
-        .iter()
-        .filter(|row| quick == Quick::All || matching.contains(row.id.as_str()) || kept.contains(row.id.as_str()))
-        .collect();
+    let want_filter_counts = input.settings.include_filter_counts;
+    let kept: Option<HashSet<&str>> = (!input.settings.kept.is_empty())
+        .then(|| input.settings.kept.iter().map(String::as_str).collect());
+    let mut counts = Counts::default();
+    let mut filter_totals = Counts::default();
+    let mut filtered: Vec<&Row> = Vec::with_capacity(base.len());
+    for row in &base {
+        let cs = row.counted_state();
+        let needs_match = if row.view.is_some() { cs == AgentState::NeedsYou } else { row.state == AgentState::NeedsYou };
+        let unread_unmuted = cs == AgentState::Unread && !row.muted;
+        let agent_unread = unread_unmuted && row.agent_introduced;
+        let unread_match = unread_unmuted && (!hide_agent_unread || !row.agent_introduced);
+        let working_match = cs == AgentState::Working && !row.muted;
+        let bg_match = row.background_waiting && !row.muted;
+        if !row.nested_subtask {
+            match cs {
+                AgentState::NeedsYou if row.view.is_some() => counts.needs_you += usize::from(row.view.as_ref().is_some_and(|v| v.counted == Some(true))),
+                AgentState::NeedsYou => counts.needs_you += 1,
+                AgentState::Unread => { counts.agent_introduced_unread += usize::from(agent_unread); counts.unread += usize::from(!(hide_agent_unread && agent_unread)); }
+                AgentState::Working => counts.working += 1,
+                _ => {}
+            }
+            counts.background_waiting += usize::from(bg_match);
+        }
+        if want_filter_counts {
+            filter_totals.needs_you += usize::from(needs_match); filter_totals.unread += usize::from(unread_match);
+            filter_totals.working += usize::from(working_match); filter_totals.background_waiting += usize::from(bg_match);
+            filter_totals.agent_introduced_unread += usize::from(agent_unread);
+        }
+        let matched = match quick { Quick::All => true, Quick::NeedsYou => needs_match, Quick::Unread => unread_match, Quick::Working => working_match, Quick::BackgroundWaiting => bg_match };
+        if matched || kept.as_ref().is_some_and(|k| k.contains(row.id.as_str())) { filtered.push(row); }
+    }
     let filtered_ids = input
         .settings
         .inventory
@@ -968,7 +967,7 @@ fn project_impl(input: &Input, oldest_first: bool) -> Projection {
         .then(|| tab_rows(&unpinned, &groups, &input.settings));
     Projection {
         counts,
-        filter_counts: input.settings.include_filter_counts.then(|| filter_counts(&base)),
+        filter_counts: want_filter_counts.then_some(filter_totals),
         groups,
         rows,
         unread_shown,
@@ -1024,50 +1023,6 @@ fn agent_views(input: &Input) -> Vec<Option<AgentView>> {
 #[doc(hidden)]
 pub fn project_with_order(input: &Input) -> Projection {
     project_impl(input, true)
-}
-
-fn counts(base: &[Row]) -> Counts {
-    let mut counts = Counts::default();
-    for row in base.iter().filter(|row| !row.nested_subtask) {
-        match row.counted_state() {
-            // The five-phase list counts the manager's `counted`, which leaves muted, quiet and held rows out.
-            AgentState::NeedsYou if row.view.is_some() => {
-                counts.needs_you += usize::from(row.view.as_ref().is_some_and(|view| view.counted == Some(true)));
-            }
-            // ChatsView.count(_:) counts by countedState without excluding mutes (the filter bar's
-            // `filterCounts` is a separate predicate, AgentFilter.matches, which does exclude them).
-            AgentState::NeedsYou => counts.needs_you += 1,
-            AgentState::Unread => counts.unread += 1,
-            AgentState::Working => counts.working += 1,
-            _ => {}
-        }
-        if row.background_waiting && !row.muted {
-            counts.background_waiting += 1;
-        }
-    }
-    counts
-}
-
-fn quick_matches(row: &Row, quick: Quick) -> bool {
-    match quick {
-        Quick::All => true,
-        Quick::NeedsYou if row.view.is_some() => row.counted_state() == AgentState::NeedsYou,
-        Quick::NeedsYou => row.state == AgentState::NeedsYou,
-        Quick::Unread => row.counted_state() == AgentState::Unread && !row.muted,
-        Quick::Working => row.counted_state() == AgentState::Working && !row.muted,
-        Quick::BackgroundWaiting => row.background_waiting && !row.muted,
-    }
-}
-
-fn filter_counts(base: &[Row]) -> Counts {
-    let mut totals = Counts::default();
-    for row in base {
-        totals.needs_you += usize::from(quick_matches(row, Quick::NeedsYou));
-        totals.unread += usize::from(quick_matches(row, Quick::Unread));
-        totals.working += usize::from(quick_matches(row, Quick::Working));
-        totals.background_waiting += usize::from(quick_matches(row, Quick::BackgroundWaiting));
-    }
-    totals
 }
 
 fn ordered<'a>(rows: impl IntoIterator<Item = &'a Row>, by_rank: bool) -> Vec<&'a Row> {
@@ -1794,6 +1749,10 @@ fn ids(rows: &[&Row]) -> Vec<String> {
     rows.iter().map(|row| row.id.clone()).collect()
 }
 
+fn folder_name_str(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
 fn folder_name(path: &str) -> String {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_owned()
+    folder_name_str(path).to_owned()
 }

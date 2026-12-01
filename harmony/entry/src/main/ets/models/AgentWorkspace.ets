@@ -125,6 +125,8 @@ export class AgentWorkspace {
   @Trace groups: AgentWorkspaceGroup[] = [];
   @Trace unpinnedRows: ResourceRow[] = [];
   @Trace unreadShownRows: ResourceRow[] = [];
+  @Trace agentIntroducedUnreadCount: number = 0;
+  @Trace revealAgentIntroducedUnread: boolean = false;
   @Trace quickFilter: string = 'all';
   @Trace filterCounts:Record<string,Object> = {};
   @Trace groupingMode: string = 'state';
@@ -237,6 +239,7 @@ export class AgentWorkspace {
     this.externalSelection = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.projectRows = undefined; this.historyRows = []; this.historyLoaded = false; this.frozenGroups = undefined;
     this.supervisorQueue = undefined;
     this.quickFilter = 'all'; this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = [];
+    this.agentIntroducedUnreadCount = 0; this.revealAgentIntroducedUnread = false;
     this.keepSeenUnread = client.keepSeenUnread === true;
     this.filterKept = this.keepSeenUnread ? (this.retainedKeptByScope.get(this.viewScope) || []).slice() : [];
     this.keptSeenCount = 0;
@@ -290,7 +293,7 @@ export class AgentWorkspace {
     }
     this.supervisorQueue = undefined;
     this.projectRows = undefined;
-    this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = []; this.keptSeenCount = 0;
+    this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.agentIntroducedUnreadCount = 0; this.filterKept = []; this.keptSeenCount = 0;
     this.revision++; this.openingView = false; this.client = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.historyRows = []; this.historyLoaded = false;
     this.frozenGroups = undefined; this.readingDetail = false;
     if (this.persistTimer !== -1) clearTimeout(this.persistTimer);
@@ -376,9 +379,22 @@ export class AgentWorkspace {
 
   setQuickFilter(value: string): void {
     if (!['all', 'needsYou', 'working', 'unread', 'backgroundWaiting', 'feishu', 'terminal'].includes(value)) return;
+    if (value !== 'unread') this.revealAgentIntroducedUnread = false;
     this.releaseFreeze(); this.filterKept = []; this.keptSeenCount = 0;
     if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
     this.quickFilter = value; this.rebuild(); this.refreezeAfterFilter(); this.saveViewLater();
+  }
+
+  toggleRevealAgentIntroducedUnread(): void {
+    this.releaseFreeze();
+    this.revealAgentIntroducedUnread = !this.revealAgentIntroducedUnread;
+    this.filterKept = [];
+    this.rebuild();
+    this.refreezeAfterFilter();
+  }
+
+  hidesAgentIntroducedUnread(): boolean {
+    return !this.revealAgentIntroducedUnread && Boolean(this.client?.hideAgentIntroducedUnread);
   }
 
   groupingOptions(): string[] {
@@ -1049,6 +1065,7 @@ export class AgentWorkspace {
       unpinned = projection.unpinned || [];
       unreadIds = projection.unread_shown || [];
       this.filterCounts = projection.filter_counts || {};
+      this.agentIntroducedUnreadCount = Wire.number(projection.counts, 'agentIntroducedUnread');
     } catch (_) {
       // Preserve both rows and action authority from the same successful snapshot.
       this.error = 'failed';
@@ -1186,6 +1203,7 @@ export class AgentWorkspace {
       }),
       coreSettings: { 'sort': 'state', 'folded': this.quickFilter !== 'all' && this.filterKept.length > 0 && !this.folded.includes('state/idle') && !this.folded.includes('!state/idle') ? this.folded.concat(['!state/idle']) : this.folded, 'expanded_idle': this.expandedIdle, 'expanded_quiet': this.expandedQuiet,
         'compact': this.compactDisplay, 'history': this.history, 'include_filter_counts': true, 'now': new Date().toISOString(), 'held': this.heldSession,
+        'hide_agent_introduced_unread': this.hidesAgentIntroducedUnread(),
         'agent_view': true },
       interactions: this.viewCards(),
       preferencesFor: (row: AgentListRow): AgentListPreferences => this.preferencesFor(row.source as ResourceRow),

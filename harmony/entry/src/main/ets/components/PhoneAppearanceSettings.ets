@@ -163,35 +163,18 @@ export struct PhoneAppearanceSettings {
       if (glow) Divider().color(Colors.divider).strokeWidth(0.5).margin({left:60})
     }.width('100%')
   }
-  @Builder herdrTabSwitch() {
+  @Builder displaySwitch(titleKey: string, hintKey: string, isOn: boolean, saving: boolean, isHerdr: boolean, onChange: (v: boolean) => void) {
     Row({ space: 12 }) {
       Column({ space: 3 }) {
-        Text(tr('agents_use_herdr_tab_name'))
-          .fontSize(17)
-          .maxFontScale(Tokens.interfaceScaleFor(17))
-          .fontColor(Colors.ink)
-        Text(tr('agents_use_herdr_tab_name_hint'))
-          .fontSize(13)
-          .maxFontScale(Tokens.interfaceScaleFor(13))
-          .fontColor(Colors.secondary)
+        Text(tr(titleKey)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
+        Text(tr(hintKey)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      Toggle({ type: ToggleType.Switch, isOn: this.model.useHerdrTabName })
-        .selectedColor(Colors.positive)
-        .enabled(!this.model.agentsDisplaySaving && this.model.connected && !this.model.demo)
-        .accessibilityText(tr('agents_use_herdr_tab_name'))
-        .accessibilityDescription(tr('agents_use_herdr_tab_name_hint'))
-        .id('settings.appearance.herdr_tab_name')
-        .onChange((value: boolean) => {
-          if (this.active && value !== this.model.useHerdrTabName) {
-            Haptics.selection();
-            this.model.setUseHerdrTabName(value);
-          }
-        })
-    }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
-      .shadow(PhoneStyle.cardElevation(this.environment.dark))
-      .margin({ top: 16 })
+      if (isHerdr) {
+        Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.positive).enabled(!saving && this.model.connected && !this.model.demo).accessibilityText(tr(titleKey)).accessibilityDescription(tr(hintKey)).id('settings.appearance.herdr_tab_name').onChange((v: boolean) => { if (this.active && v !== isOn) { Haptics.selection(); onChange(v); } })
+      } else {
+        Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.positive).enabled(!saving && this.model.connected && !this.model.demo).accessibilityText(tr(titleKey)).accessibilityDescription(tr(hintKey)).id('settings.appearance.hide_agent_introduced_unread').onChange((v: boolean) => { if (this.active && v !== isOn) { Haptics.selection(); onChange(v); } })
+      }
+    }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 }).backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius).border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius }).shadow(PhoneStyle.cardElevation(this.environment.dark)).margin({ top: 16 })
   }
   @Builder keepSeenUnreadSwitch() {
     Row({ space: 12 }) {
@@ -223,6 +206,8 @@ export struct PhoneAppearanceSettings {
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
       .margin({ top: 12 })
   }
+  @Builder herdrTabSwitch() { this.displaySwitch('agents_use_herdr_tab_name', 'agents_use_herdr_tab_name_hint', this.model.useHerdrTabName, this.model.agentsDisplaySaving, true, (v: boolean) => { this.model.setUseHerdrTabName(v); }) }
+  @Builder quietAgentIntroducedSwitch() { this.displaySwitch('agents_hide_agent_introduced_unread', 'agents_hide_agent_introduced_unread_hint', this.model.hideAgentIntroducedUnread, this.model.hideAgentIntroducedUnreadSaving, false, (v: boolean) => { this.model.setHideAgentIntroducedUnread(v); }) }
   @Builder nextSuggestionsSwitch() {
     if (this.model.nextSuggestionsValue !== null) {
       Column({ space: Tokens.spaceXs }) {
@@ -561,6 +546,7 @@ export struct PhoneAppearanceSettings {
             this.nextSuggestionsSwitch()
             if (this.model.agentsDisplaySupported) this.herdrTabSwitch()
             if (this.model.keepSeenUnreadSupported) this.keepSeenUnreadSwitch()
+            if (this.model.hideAgentIntroducedUnreadSupported) this.quietAgentIntroducedSwitch()
           }
           else if (page==='phone_look_color') { this.colors(); this.caption('phone_look_color_footer'); }
           else if (page==='phone_look_style') { this.styles(); this.caption('phone_look_style_footer'); this.textSizeChoices(); this.caption('phone_look_text_footer'); }
@@ -570,6 +556,7 @@ export struct PhoneAppearanceSettings {
             this.choices(page)
             if (page==='phone_look_layout' && this.model.agentsDisplaySupported) this.herdrTabSwitch()
             if (page==='phone_look_layout' && this.model.keepSeenUnreadSupported) this.keepSeenUnreadSwitch()
+            if (page==='phone_look_layout' && this.model.hideAgentIntroducedUnreadSupported) this.quietAgentIntroducedSwitch()
             if (page==='phone_look_scheme' || page==='phone_look_navigation') this.caption(page+'_footer')
           }
         }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:page==='appearance' || page==='phone_look_layout' ? 0 : 35,bottom:28})

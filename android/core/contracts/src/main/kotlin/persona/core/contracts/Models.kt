@@ -644,6 +644,8 @@ data class Session(
     @SerialName("parent_machine_id") val parentMachineId: String? = null,
     @SerialName("root_session_id") val rootSessionId: String? = null,
     @SerialName("is_subagent") val isSubagent: Boolean = false,
+    /** Introduced by an agent (Codex, Antigravity, Claude, or Persona manager) rather than opened directly by the user. */
+    @SerialName("agent_introduced") val agentIntroduced: Boolean = false,
     @SerialName("asking_parent_session_id") val askingParentSessionId: String? = null,
     /** The listed ancestor whose chat owns this child (sessions_hierarchy). */
     @SerialName("folded_under") val foldedUnder: String? = null,
@@ -910,6 +912,8 @@ data class Session(
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
+    /** True when the session was introduced by an agent or Persona manager rather than opened directly by the user. */
+    val isAgentIntroduced: Boolean get() = agentIntroduced || isSubagent
     /** The listed ancestor's key (`folded_under_machine_id` when cross-machine, else `machine_id`); null when not folded. */
     val foldedUnderKey: SessionKey?
         get() = foldedUnder?.takeIf(String::isNotBlank)?.let {

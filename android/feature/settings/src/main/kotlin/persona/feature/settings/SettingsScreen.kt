@@ -570,6 +570,9 @@ private fun SettingsPageContent(
             if (displaySettings != null) item("herdr-tab-name") {
                 AgentHerdrTabNameSetting(displaySettings)
             }
+            if (displaySettings != null) item("hide-agent-introduced-unread") {
+                AgentQuietIntroducedUnreadSetting(displaySettings)
+            }
         }
         "desktops" -> DesktopsPage(deviceController, services.desktops.takeUnless { services.demo }, paired && services.deviceSettings != null, back)
         "storage" -> StoragePage(back, services.clearCacheFiles, footer = deviceFeedback)

@@ -666,6 +666,12 @@ internal fun AgentsScreen(
             if (!requestsInMenu && page.preferences.range != AgentRange.History) item("request-history") {
                 JRow(stringResource(R.string.agents_requests_history), onClick = { allRequests = true })
             }
+            if (page.settings.quick == AgentQuickFilter.Unread && page.list.agentIntroducedUnreadCount > 0) item("agent-introduced-unread") {
+                AgentIntroducedUnreadBanner(page.list.agentIntroducedUnreadCount, page.list.hiddenAgentIntroducedUnreadCount,
+                    page.preferences.agentIntroducedUnreadSupportedHubs.isNotEmpty(), page.preferences.agentIntroducedUnreadHintDismissed,
+                    page.settings.revealAgentIntroducedUnread, model::toggleRevealAgentIntroducedUnread, model::enableHideAgentIntroducedUnread,
+                    model::dismissAgentIntroducedUnreadHint)
+            }
             if (page.settings.quick == AgentQuickFilter.Unread && page.list.unreadShown.isNotEmpty()) item("mark-read") {
                 // The same set iOS counts and marks: the list's unread ids, whichever groups (or none) draw them.
                 val markAll = remember(page.list, page.sessions) {

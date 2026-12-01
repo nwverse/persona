@@ -339,7 +339,9 @@ internal class AgentsViewModel(
         val rawGrouping = settings.pendingGrouping ?: localPrefs.grouping
         val initialFolded = if (foldsAuthority == rawGrouping || settings.query.isNotEmpty())
             settings.folded else localPrefs.folds[prefs.grouping].orEmpty()
+        val hideAgentHubs = group?.let { prefs.hideAgentIntroducedUnreadHubs.intersect(setOf(it.namespace)) } ?: prefs.hideAgentIntroducedUnreadHubs
         val requested = settings.copy(grouping = prefs.grouping, sort = prefs.sort, folded = initialFolded,
+            hideAgentIntroducedUnreadHubs = hideAgentHubs,
             workspaces = workspaces.filter { it.machineId in admittedMachines },
             spaceOrder = pagination.spaceOrder)
         // A paged search already matched the words on the hub, including matches outside the truncated row summary.
@@ -354,7 +356,7 @@ internal class AgentsViewModel(
             if (pagination.loaded && !pagination.loading) this.settings.compareAndSet(settings, settings.copy(quick = AgentQuickFilter.All, kept = emptySet()))
             requested.copy(quick = AgentQuickFilter.All, kept = emptySet())
         } else requested
-        val context = listOf(prefs.range, effective.grouping, effective.sort, hidden, effective.quick, effective.query, effective.machineFilter,
+        val context = listOf(prefs.range, effective.grouping, effective.sort, hidden, hideAgentHubs, effective.revealAgentIntroducedUnread, effective.quick, effective.query, effective.machineFilter,
             prefs.pins, todos, directions, effective.workspaces, effective.spaceOrder)
         if (context != previousContext) previous = null
         previousContext = context
@@ -434,7 +436,11 @@ internal class AgentsViewModel(
                     AgentQuickFilter.Feishu -> counts.larkGroups(projected.list.counts)
                     AgentQuickFilter.BackgroundWaiting -> counts.backgroundWaiting
                     AgentQuickFilter.Working -> ((counts.state[AgentState.Working.wire] ?: 0) - counts.backgroundWaiting).coerceAtLeast(0)
-                    AgentQuickFilter.Unread -> ((counts.state[AgentState.Unread.wire] ?: 0) - clearedUnread).coerceAtLeast(0)
+                    AgentQuickFilter.Unread -> {
+                        val hiding = !projected.settings.revealAgentIntroducedUnread && projected.settings.hideAgentIntroducedUnreadHubs.isNotEmpty()
+                        val raw = (counts.state[AgentState.Unread.wire] ?: 0) - (if (hiding) counts.agentIntroducedUnread else 0)
+                        (raw - clearedUnread).coerceAtLeast(0)
+                    }
                     else -> filter.state?.let { counts.state[it.wire] ?: 0 }
                         ?: if (filter == AgentQuickFilter.All) counts.total else projected.list.counts[filter] ?: 0
                 }
@@ -452,7 +458,8 @@ internal class AgentsViewModel(
                     repoCount = it.project.size, spaceCount = it.group.size, waitingInBackground = it.backgroundWaiting) } ?: machine
             }
             projected.copy(
-                list = projected.list.copy(counts = quickCounts, groups = countedGroups, machines = countedMachines), allCount = counts.total,
+                list = projected.list.copy(counts = quickCounts, groups = countedGroups, machines = countedMachines,
+                    agentIntroducedUnreadCount = maxOf(projected.list.agentIntroducedUnreadCount, counts.agentIntroducedUnread)), allCount = counts.total,
                 machineCounts = projected.machines.sortedBy { !it.online }.map { MachineCount(it, machineCounts.machine[it.id] ?: 0) },
                 machineTotal = machineCounts.total,
                 groupCounts = machineCounts.machine.entries.groupBy { GroupKeys.namespaceOf(it.key) }
@@ -600,7 +607,17 @@ internal class AgentsViewModel(
     fun filter(filter: AgentQuickFilter) {
         resetSeenVisit()
         previous = null
-        settings.update { it.copy(quick = filter, kept = emptySet()) }
+        settings.update { it.copy(quick = filter, kept = emptySet(), revealAgentIntroducedUnread = filter == AgentQuickFilter.Unread && it.revealAgentIntroducedUnread) }
+    }
+    fun toggleRevealAgentIntroducedUnread() { previous = null; settings.update { it.copy(revealAgentIntroducedUnread = !it.revealAgentIntroducedUnread, kept = emptySet()) } }
+    fun dismissAgentIntroducedUnreadHint() { viewModelScope.launch { preferences.dismissAgentIntroducedUnreadHint() } }
+    fun enableHideAgentIntroducedUnread() {
+        viewModelScope.launch {
+            try {
+                preferences.setHideAgentIntroducedUnreadForHub(true, groupFilter.value?.namespace)
+                previous = null; settings.update { it.copy(revealAgentIntroducedUnread = false, kept = emptySet()) }
+            } catch (c: CancellationException) { throw c } catch (e: Exception) { _failure.value = e }
+        }
     }
     fun sort(sort: AgentSort) = localChange { previous = null; preferences.sort(sort) }
     fun range(range: AgentRange) = localChange {

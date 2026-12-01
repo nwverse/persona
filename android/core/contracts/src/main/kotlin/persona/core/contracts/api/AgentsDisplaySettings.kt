@@ -119,6 +119,7 @@ data class AgentsDisplaySettings(
     val sortSupported: Boolean = sort != null,
     /** True when the hub response carried `row_style` (even `""` or an unknown future word); false on older hubs omitting it. */
     val rowStyleSupported: Boolean = rowStyle != null,
+    val hideAgentIntroducedUnread: Boolean? = null,
 )
 
 /**
@@ -158,6 +159,7 @@ object AgentsDisplaySettingsSerializer : KSerializer<AgentsDisplaySettings> {
             groupingSupported = groupingSupported,
             sortSupported = sortSupported,
             rowStyleSupported = rowStyleSupported,
+            hideAgentIntroducedUnread = obj.optionalBoolean("hide_agent_introduced_unread"),
         )
     }
 
@@ -172,6 +174,7 @@ object AgentsDisplaySettingsSerializer : KSerializer<AgentsDisplaySettings> {
                 if (value.groupingSupported || value.grouping != null) put("grouping", value.grouping?.wire.orEmpty())
                 if (value.sortSupported || value.sort != null) put("sort", value.sort?.wire.orEmpty())
                 if (value.rowStyleSupported || value.rowStyle != null) put("row_style", value.rowStyle?.wire.orEmpty())
+                value.hideAgentIntroducedUnread?.let { put("hide_agent_introduced_unread", it) }
             },
         )
     }
@@ -196,6 +199,9 @@ interface AgentDisplayApi {
     /** Persists the hub-wide Agents list row style (`PUT {"row_style": ...}`, #18851/#18770). */
     suspend fun setRowStyle(rowStyle: AgentsDisplayRowStyle): AgentsDisplaySettings =
         throw UnsupportedOperationException("Updating row_style is unsupported")
+    /** Persists the hub-wide "Quiet Agent-introduced sessions" preference. */
+    suspend fun setHideAgentIntroducedUnread(enabled: Boolean): AgentsDisplaySettings =
+        throw UnsupportedOperationException("Updating hide_agent_introduced_unread is unsupported")
 }
 
 /** Stable pairing identity for the cache; namespace is only the row's identifier in the merged list. */

@@ -11891,6 +11891,46 @@
     {
       "name": "xiaoyi_pin_widget_added",
       "value": "服务卡片已添加到桌面"
+    },
+    {
+      "name": "agents_hide_agent_introduced_unread",
+      "value": "减少 Agent 引入会话的未读提示"
+    },
+    {
+      "name": "agents_hide_agent_introduced_unread_hint",
+      "value": "默认跳过由 Agent（Codex、Antigravity、Claude 或 Persona）自行引入会话的完成推送，并在「完成未看」中将其隐藏；需要你确认的审批、提问与报错仍会正常提醒。此设置会在你的设备间同步。"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hidden",
+      "value": "已隐藏 {count} 个 Agent 引入会话"
+    },
+    {
+      "name": "agents_agent_introduced_unread_shown",
+      "value": "已显示 {count} 个 Agent 引入会话"
+    },
+    {
+      "name": "agents_agent_introduced_unread_show",
+      "value": "显示"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hide",
+      "value": "隐藏"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hint",
+      "value": "有 {count} 个完成未看会话由 Agent 自行引入。"
+    },
+    {
+      "name": "agents_agent_introduced_unread_enable",
+      "value": "开启降噪"
+    },
+    {
+      "name": "agents_agent_introduced_unread_dismiss",
+      "value": "关闭提示"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hint_one",
+      "value": "有 1 个未读会话由 Agent 自行引入。"
     }
   ]
 }

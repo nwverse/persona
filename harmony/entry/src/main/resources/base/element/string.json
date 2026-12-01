@@ -11891,6 +11891,46 @@
     {
       "name": "xiaoyi_pin_widget_added",
       "value": "Widget pinned to home screen"
+    },
+    {
+      "name": "agents_hide_agent_introduced_unread",
+      "value": "Quiet Agent-introduced sessions"
+    },
+    {
+      "name": "agents_hide_agent_introduced_unread_hint",
+      "value": "Skip finished notifications and hide sessions introduced by Agents (Codex, Antigravity, Claude, or Persona) from Unread by default. Approvals and questions always stay visible. Syncs across your devices."
+    },
+    {
+      "name": "agents_agent_introduced_unread_hidden",
+      "value": "{count} agent-introduced hidden"
+    },
+    {
+      "name": "agents_agent_introduced_unread_shown",
+      "value": "Showing {count} agent-introduced"
+    },
+    {
+      "name": "agents_agent_introduced_unread_show",
+      "value": "Show"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hide",
+      "value": "Hide"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hint",
+      "value": "{count} unread sessions were started by Agents."
+    },
+    {
+      "name": "agents_agent_introduced_unread_enable",
+      "value": "Quiet in Unread"
+    },
+    {
+      "name": "agents_agent_introduced_unread_dismiss",
+      "value": "Dismiss tip"
+    },
+    {
+      "name": "agents_agent_introduced_unread_hint_one",
+      "value": "1 unread session was started by an Agent."
     }
   ]
 }

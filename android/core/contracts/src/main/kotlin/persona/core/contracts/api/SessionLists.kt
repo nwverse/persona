@@ -104,6 +104,8 @@ data class SessionListCounts(
      */
     @SerialName("background_waiting") val backgroundWaiting: Int = 0,
     @SerialName("pane_source") val paneSource: Map<String, Int> = emptyMap(),
+    /** How many of [state]'s unread sessions were introduced by an agent (`sessions_agent_introduced`); 0 from older hubs. */
+    @SerialName("agent_introduced_unread") val agentIntroducedUnread: Int = 0,
 )
 
 /** An older hub cannot serve bounded lists; callers may use its legacy list API. */

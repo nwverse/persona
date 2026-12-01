@@ -818,4 +818,17 @@
     <string name="agents_orch_custom_placeholder">モデル ID（省略可）</string>
     <string name="agents_orch_err_recursive">Planner と Executor に Orchestrator モデルは指定できません。</string>
     <string name="agents_orch_err_model_id">Orchestrator ロールモデル ID が無効です。</string>
+    <plurals name="agents_agent_introduced_unread_hidden">
+        <item quantity="other">エージェント開始 %d 件を非表示</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_shown">
+        <item quantity="other">エージェント開始 %d 件を表示中</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_hint">
+        <item quantity="other">未読セッション %d 件はエージェントが開始しました。</item>
+    </plurals>
+    <string name="agents_agent_introduced_unread_show">表示</string>
+    <string name="agents_agent_introduced_unread_hide">非表示</string>
+    <string name="agents_agent_introduced_unread_enable">未読から隠す</string>
+    <string name="agents_agent_introduced_unread_dismiss">ヒントを閉じる</string>
 </resources>
