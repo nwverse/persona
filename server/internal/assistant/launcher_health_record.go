@@ -192,6 +192,7 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 				rec.LimitModels, rec.LimitResets, rec.ResetsAt = left, resets, familiesReset(left, resets)
 				rec.CheckedAt, rec.Source = at, r.source
 				rec.Model = r.model
+				rec.recordModelCooldown(r, at)
 			}
 			return keep(shrunk)
 		}
@@ -244,6 +245,7 @@ func (s *Service) recordHealth(ctx context.Context, machine, launcher string, r 
 			rec.State = healthFailing
 		}
 	}
+	rec.recordModelCooldown(r, at)
 	b.rev++
 	rec.rev = b.rev
 	out := *rec
@@ -473,8 +475,12 @@ func (s *Service) recordLauncherSessionLimit(ctx context.Context, machine string
 	}
 	now := time.Now()
 	res := healthResult{err: lim.TurnError, agent: sess.Agent, model: sess.Model, scope: sess.QuotaScope(), source: healthSourceSession, kind: errKindUsageLimit}
+	agy := sess.Agent == "agy" || sess.Launcher == "agy"
+	if agy {
+		res.at = lim.UpdatedAt
+	}
 	if reset, ok := usageLimitReset(lim); ok && reset.Sub(now) <= healthLimitMax {
-		if !reset.After(now) {
+		if !agy && !reset.After(now) {
 			return // the limit it met is over
 		}
 		res.resetsAt = &reset
@@ -487,7 +493,7 @@ func (s *Service) recordLauncherSessionLimit(ctx context.Context, machine string
 		if res.at.IsZero() || res.at.After(now) {
 			res.at = now
 		}
-		if now.Sub(res.at) >= healthStale {
+		if !agy && now.Sub(res.at) >= healthStale {
 			return
 		}
 	}

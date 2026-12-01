@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +24,7 @@ func sessionLimitModels(sess proto.Session, text string) []string {
 
 // agyModelQuota returns only the exact model's live evidence. Unknown models never exclude the whole launcher.
 func (r LauncherHealth) agyModelQuota(model string) (*time.Time, bool) {
-	if !r.agyQuota() || !r.unusable() || model == "" {
+	if !r.agyQuota() || r.State == healthOK || model == "" {
 		return nil, false
 	}
 	key := "model:" + strings.ToLower(model)
@@ -31,9 +33,6 @@ func (r LauncherHealth) agyModelQuota(model string) (*time.Time, bool) {
 			continue
 		}
 		if reset, ok := r.limitResets()[name]; ok {
-			if !reset.After(time.Now()) {
-				return nil, false
-			}
 			return &reset, true
 		}
 		return nil, true
@@ -63,4 +62,67 @@ func (s *Service) launcherModelQuotaView(ctx context.Context, machine, launcher 
 		}
 	}
 	return limits
+}
+
+const agyQuotaCooldownInitial = 15 * time.Minute
+const agyQuotaCooldownMax = 2 * time.Hour
+
+type modelQuotaCooldown struct {
+	Failures  int       `json:"failures"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+func (c modelQuotaCooldown) delay() time.Duration {
+	delay := agyQuotaCooldownInitial
+	for n := 1; n < c.Failures && delay < agyQuotaCooldownMax; n++ {
+		delay *= 2
+	}
+	return min(delay, agyQuotaCooldownMax)
+}
+
+// A reset is only an estimate. Only a real successful call clears a model's quota failure.
+func (r LauncherHealth) agyQuotaProbe(now time.Time) (model string, due bool) {
+	var earliest time.Time
+	for _, key := range r.limitModels() {
+		if !strings.HasPrefix(key, "model:") {
+			continue
+		}
+		cooldown, ok := r.ModelCooldowns[key]
+		if !ok {
+			cooldown = modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
+		}
+		next := cooldown.CheckedAt.Add(cooldown.delay())
+		if model == "" || next.Before(earliest) {
+			model = strings.TrimPrefix(key, "model:")
+			earliest = next
+		}
+	}
+	if model == "" {
+		earliest = r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).delay())
+	}
+	return model, !now.Before(earliest)
+}
+
+func (r *LauncherHealth) recordModelCooldown(result healthResult, at time.Time) {
+	if !r.agyQuota() || r.State == healthOK {
+		r.ModelCooldowns = nil
+		return
+	}
+	r.ModelCooldowns = maps.Clone(r.ModelCooldowns)
+	if r.ModelCooldowns == nil {
+		r.ModelCooldowns = map[string]modelQuotaCooldown{}
+	}
+	key := "model:" + strings.ToLower(result.model)
+	if result.ok {
+		delete(r.ModelCooldowns, key)
+	} else if result.model != "" {
+		cooldown := r.ModelCooldowns[key]
+		cooldown.Failures++
+		cooldown.CheckedAt = at
+		r.ModelCooldowns[key] = cooldown
+	}
+	maps.DeleteFunc(r.ModelCooldowns, func(key string, _ modelQuotaCooldown) bool { return !slices.Contains(r.LimitModels, key) })
+	if len(r.ModelCooldowns) == 0 {
+		r.ModelCooldowns = nil
+	}
 }

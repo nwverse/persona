@@ -83,7 +83,7 @@ export function LauncherRow({
               {detail}
             </span>
           )}
-          {p.unavailableUntil && <span className="block text-submeta text-ink-3">{t("ui-modelpanel.quota_exhausted")} · {quotaReset(p.unavailableUntil)}</span>}
+          {p.unavailableUntil && <span className="block text-submeta text-ink-3">{t("ui-modelpanel.quota_exhausted")} · {t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })}</span>}
           {p.idNote && <span className="block truncate font-mono text-submeta text-ink-3">{p.idNote}</span>}
           {p.alsoNote && <span className="block truncate text-submeta text-ink-3">{p.alsoNote}</span>}
         </span>

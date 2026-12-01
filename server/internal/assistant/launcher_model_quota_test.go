@@ -45,7 +45,7 @@ func TestAGYQuotaIsModelScopedAndSuccessCorrectsItsOwnModel(t *testing.T) {
 	}
 }
 
-func TestAGYUnknownModelAndExpiredQuotaNeverDisableOtherModels(t *testing.T) {
+func TestAGYUnknownModelAndEstimatedResetNeverDisableOtherModels(t *testing.T) {
 	s, _ := launcherHealthHub(t)
 	ctx := context.Background()
 	reset := time.Now().Add(time.Hour)
@@ -61,8 +61,8 @@ func TestAGYUnknownModelAndExpiredQuotaNeverDisableOtherModels(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	h.ResetsAt = &past
 	h.LimitResets = map[string]time.Time{"model:gemini-4-carbon": past}
-	if _, bad := h.agyModelQuota("gemini-4-carbon"); bad {
-		t.Fatal("expired quota blocked model")
+	if _, bad := h.agyModelQuota("gemini-4-carbon"); !bad {
+		t.Fatal("an estimated reset incorrectly proved recovery")
 	}
 }
 

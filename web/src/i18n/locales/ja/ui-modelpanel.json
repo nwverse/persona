@@ -57,5 +57,6 @@
   "speed_ultrafast": "超高速",
   "no_levels": "このモデルには選べる思考の強さがありません",
   "choose_route": "エンジンとチャネル",
-  "back_to_models": "モデル別に選ぶ"
+  "back_to_models": "モデル別に選ぶ",
+  "quota_reset_estimate": "予定：{reset}"
 }

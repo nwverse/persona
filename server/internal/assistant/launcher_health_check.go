@@ -28,7 +28,11 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 	defer cancel()
 	observed, _ := s.launcherHealth(ctx, machine, launcher)
 	params := map[string]any{"name": launcher}
-	if observed.Kind == errKindUsageLimit && observed.unusable() {
+	if observed.agyQuota() {
+		if model, _ := observed.agyQuotaProbe(time.Now()); model != "" {
+			params["model"] = model
+		}
+	} else if observed.Kind == errKindUsageLimit && observed.unusable() {
 		if models := observed.limitModels(); len(models) > 0 {
 			params["model"] = strings.TrimPrefix(models[0], "model:") // one known family or exact model per probe
 		}
@@ -241,7 +245,11 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 		if whileFailing[name] && !(ok && r.unusable()) && !recoverQuota && !(asked && name == only) {
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
-		if only == "" {
+		if only == "" && recoverQuota && r.agyQuota() {
+			if _, due := r.agyQuotaProbe(time.Now()); !due {
+				continue
+			}
+		} else if only == "" {
 			since := time.Since(r.CheckedAt)
 			interval := cfg.interval
 			if recoverQuota && interval > healthQuotaRecheck {

@@ -469,5 +469,6 @@ it("projects hub model quota metadata without disabling AGY", () => {
   } }));
   expect(result.providers[0].unavailable).toBeUndefined();
   expect(result.providers[0].models?.[0].unavailable).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(result.providers[0].models?.[0].unavailable).toContain(t("ui-modelpanel.quota_reset_estimate", { reset: "" }).trim());
   expect(result.providers[0].models?.[1].unavailable).toBeUndefined();
 });

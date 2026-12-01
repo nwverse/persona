@@ -83,7 +83,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
         const limits = e.list?.unavailable_models;
         if (!limits || !Object.prototype.hasOwnProperty.call(limits, m.id)) return m;
         const reset = limits[m.id];
-        return { ...m, unavailable: [t("ui-modelpanel.quota_exhausted"), reset && quotaReset(reset)].filter(Boolean).join(" · ") };
+        return { ...m, unavailable: [t("ui-modelpanel.quota_exhausted"), reset && t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(reset) })].filter(Boolean).join(" · ") };
       });
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs

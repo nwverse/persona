@@ -62,7 +62,7 @@ export function LauncherColumn({ providers, state, quotas, side, saved, frozen, 
             <ProviderMark engine={p.engine} label={p.engineLabel} size={16} />
             <span className="min-w-0 flex-1">
               <span className="block truncate">{label}</span>
-              {p.unavailableUntil && <span className="block text-submeta text-ink-3">{t("ui-modelpanel.quota_exhausted")} · {quotaReset(p.unavailableUntil)}</span>}
+              {p.unavailableUntil && <span className="block text-submeta text-ink-3">{t("ui-modelpanel.quota_exhausted")} · {t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })}</span>}
             </span>
             {current && <span aria-label={t("ui-modelpanel.current_launcher")} title={t("ui-modelpanel.current_launcher")} className="size-1.5 shrink-0 rounded-full bg-accent" />}
             {quota && <span className={cx("shrink-0 text-submeta tabular-nums", quota.tone === "red" ? "text-red" : quota.tone === "orange" ? "text-orange" : "text-ink-3")}>{quota.remaining}%</span>}

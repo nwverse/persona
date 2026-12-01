@@ -91,7 +91,8 @@ var (
 
 const defaultHealthInterval = 30 * time.Minute
 
-// Known subscription failures must recover even while general scans and repair are off.
+// Other subscription failures recover while general scans and repair are off.
+// AGY uses independent per-model cooldowns (15 minutes through two hours), not this interval.
 const healthQuotaRecheck = 5 * time.Minute
 
 // defaultRepairPermission: the repair agent runs ssh and edits CLI settings; under the default mode it would stop on
@@ -127,6 +128,8 @@ type LauncherHealth struct {
 	// or exact Antigravity model IDs prefixed with "model:";
 	// none: the limit names no family, and any model's answer shows it is over (recordHealth's merge rules).
 	LimitModels []string `json:"limit_models,omitempty"`
+	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
+	ModelCooldowns map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -368,6 +371,9 @@ func (r LauncherHealth) unusable() bool {
 	if r.State == "" || r.State == healthOK {
 		return false
 	}
+	if r.agyQuota() {
+		return true
+	} // estimated reset times never prove recovery
 	if reset, ok := r.limitReset(); ok {
 		return time.Now().Before(reset)
 	}
@@ -458,7 +464,7 @@ func (s *Service) launcherUnusable(ctx context.Context, machine, launcher string
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
 	limited, _ := s.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		return sess.QuotaScope() == "" && sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit &&
-			sess.TurnError != "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now()) &&
+			sess.TurnError != "" && (sess.Agent == "agy" || launcher == "agy" || sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
 			(!ok || r.State != healthOK || sess.UpdatedAt.After(r.CheckedAt))
 	})
 	for _, sess := range limited {

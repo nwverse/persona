@@ -57,5 +57,6 @@
   "speed_ultrafast": "Ultrafast",
   "no_levels": "No thinking effort to choose for this model",
   "choose_route": "Engine & channel",
-  "back_to_models": "By model"
+  "back_to_models": "By model",
+  "quota_reset_estimate": "Estimated: {reset}"
 }
