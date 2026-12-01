@@ -522,6 +522,71 @@ func TestProviderModelEffortBackfill(t *testing.T) {
 	}
 }
 
+// A Claude Code row no one gave levels (a Claude Code that does not know the model yet, a gateway's /v1/models row) on
+// a provider set up only through its env takes the catalog's for its model, whatever its spelling; levels Claude Code
+// gave stay, and a model the catalog knows none for, another family's and another agent's rows get none. The
+// catalog's verdicts read the rows the list cached, so the provider's Opus 5.5 is offered at every level there too.
+func TestClaudeCodeRowsWithoutLevelsTakeTheCatalogs(t *testing.T) {
+	s, f, _ := modelService(t)
+	putLaunchers(t, s, storedLauncher{DisplayName: "Gateway", ManagedLauncher: proto.ManagedLauncher{Name: "gw"}})
+	f.agentModels = map[string][]proto.AgentModel{
+		"gw": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5[1m]"},
+			{ID: "vendor/claude-opus-5-5", Name: "Opus 5.5 (vendor)", Description: "From gateway"},
+			{ID: "claude-opus-5-5-20261101", Description: "From gateway"},
+			{ID: "claude-sonnet-5", Efforts: []string{"low", "high"}},
+			{ID: "claude-haiku-4-5"},
+			{ID: "glm-5.2", Description: "From gateway"},
+		},
+		"codex-gw": {{ID: "claude-opus-5-5"}},
+	}
+	levels := func(launcher string) map[string][]string {
+		t.Helper()
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+launcher+"/models?purpose=assistant", "")
+		var got proto.LauncherModels
+		if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+			t.Fatalf("%s model list: %d %s", launcher, r.Code, r.Body.String())
+		}
+		out := map[string][]string{}
+		for _, m := range got.Models {
+			out[m.ID] = m.Efforts
+		}
+		return out
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	rows := levels("gw")
+	for id, want := range map[string][]string{
+		"default":                  all,
+		"vendor/claude-opus-5-5":   all,
+		"claude-opus-5-5-20261101": all,
+		"claude-sonnet-5":          {"low", "high"},
+		"claude-haiku-4-5":         nil,
+		"glm-5.2":                  nil,
+	} {
+		if !slices.Equal(rows[id], want) {
+			t.Errorf("gw %s: levels %v, want %v", id, rows[id], want)
+		}
+	}
+	if got := levels("codex-gw")["claude-opus-5-5"]; len(got) != 0 {
+		t.Errorf("a Codex row took the catalog's Claude levels: %v", got)
+	}
+
+	code, body := launcherCall(t, s, "GET", "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil || code != http.StatusOK {
+		t.Fatalf("catalog: %d %s", code, body)
+	}
+	var efforts []string
+	for _, v := range cat.Verdicts {
+		if v.Spec.Channel == "gw" && v.Spec.Model == "claude-opus-5-5[1m]" {
+			efforts = append(efforts, v.Spec.Effort)
+		}
+	}
+	if !slices.Equal(efforts, all) {
+		t.Errorf("catalog verdicts for the provider's default model: efforts %q, want %q", efforts, all)
+	}
+}
+
 func keptOf(t *testing.T, out map[string]json.RawMessage) ([]string, []keptPurpose) {
 	t.Helper()
 	var assigned []string

@@ -155,6 +155,58 @@ func TestEffortClampedAndSuffixFolded(t *testing.T) {
 	}
 }
 
+// A Claude model no one gave thinking levels (a gateway's list, a launcher set up only through its env, whose alias
+// names the model) is offered at every level the catalog knows for it, in any spelling, rather than once at its
+// default: the model panel offered Opus 5.5 at "Automatic" alone. A model the catalog does not know, one that takes no
+// level, a launcher that names no model and a runtime that takes no level are judged once, as before.
+func TestVerdictsOfferTheCatalogsLevelsForAModelWithoutItsOwn(t *testing.T) {
+	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
+		machines: map[string]proto.MachineReadiness{}}
+	messages := []proto.WireProtocol{proto.ProtocolAnthropicMessages}
+	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude", Endpoints: messages,
+		Models: []proto.ChannelModel{
+			{Canonical: "claude-opus-5-5[1m]", Name: "Opus 5.5"},
+			{Canonical: "vendor/claude-opus-5-5-20261101"},
+			{Canonical: "relay-large", DefaultEffort: "high"},
+			{Canonical: "claude-opus-5", EffortWire: &proto.EffortWire{Via: proto.EffortNone}},
+		}}
+	d.channels["omp-gw"] = proto.ChannelSupply{Name: "omp-gw", Kind: proto.ChannelManaged, Runtime: "omp", Endpoints: messages,
+		Models: []proto.ChannelModel{{Canonical: "claude-opus-5-5"}}}
+	for _, name := range []string{"shell:work", "shell:plain"} {
+		d.channels[name] = proto.ChannelSupply{Name: name, Kind: proto.ChannelExternalShell, Runtime: "claude"}
+	}
+	d.machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude", "omp"},
+		Channels: []string{"gw", "omp-gw", "shell:work", "shell:plain"}}
+	d.aliases = []execAlias{
+		{name: "work", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "shell:work", Model: "claude-opus-5-5[1m]"}},
+		{name: "plain", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "shell:plain"}},
+	}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
+
+	got := map[string][]string{}
+	for _, v := range d.verdicts("m1", i18n.Lang("en")) {
+		if !v.Recommended {
+			t.Fatalf("not recommended: %+v", v)
+		}
+		key := v.Spec.Channel + " " + v.Spec.Model
+		got[key] = append(got[key], v.Spec.Effort)
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5[1m]":             all,
+		"gw vendor/claude-opus-5-5-20261101": all,
+		"shell:work claude-opus-5-5[1m]":     all,
+		"gw relay-large":                     {"high"},
+		"gw claude-opus-5":                   {""},
+		"omp-gw claude-opus-5-5":             {""},
+		"shell:plain ":                       {""},
+	} {
+		if !slices.Equal(got[key], want) {
+			t.Errorf("%s: efforts %q, want %q", key, got[key], want)
+		}
+	}
+}
+
 const testChannel = `{"base_url":"https://gw.example.com","api_key":"` + fakeKey + `",
 	"endpoints":["anthropic_messages","openai_responses"],
 	"models":[{"canonical":"m1","efforts":["low","high"]}],

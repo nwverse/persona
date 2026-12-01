@@ -18,8 +18,8 @@ export function EffortSlider({ stops, value, recommended, unsetLabel, onChange, 
   stops: string[];
   /** The level now; one not among the stops sits at the first, or with `unsetLabel` "" is none at all. */
   value: string;
-  /** What no level set is called ("Model default"): the bar has no fill and the thumb is a hollow ring at the start
-   *  until a level is chosen. */
+  /** What no level set is called ("Launcher or model default"): the bar has no fill and the thumb is a hollow ring at
+   *  the start until a level is chosen. */
   unsetLabel?: string;
   /** The model's default level: its bubble says "Recommended". */
   recommended?: string;
