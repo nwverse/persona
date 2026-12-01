@@ -47,6 +47,8 @@ function Harness({
   defaultSender,
   busy = false,
   loading = false,
+  disabled = false,
+  variant = "cards",
   compactSingle = true,
   actionTone = "send",
 }: {
@@ -55,6 +57,8 @@ function Harness({
   defaultSender?: string;
   busy?: boolean;
   loading?: boolean;
+  disabled?: boolean;
+  variant?: "cards" | "chip";
   compactSingle?: boolean;
   actionTone?: "allow" | "send";
 }) {
@@ -63,9 +67,10 @@ function Harness({
   return (
     <OutboundSenderPicker
       selection={selection}
-      variant="cards"
+      variant={variant}
       compactSingle={compactSingle}
       actionTone={actionTone}
+      disabled={disabled}
     />
   );
 }
@@ -297,5 +302,128 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     });
     expect(latest.selectedKey).toBe(botOption.key);
     expect(radioByKey(userOption.key).getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("variant='chip' applies progressive disclosure for 0, 1-default, hint, disabled, and empty-default options", () => {
+    // 0 options -> null
+    act(() => root.render(<Harness variant="chip" options={[]} defaultSender="" />));
+    expect(host.innerHTML).toBe("");
+
+    // Single enabled option matching default with no hint -> quiet static pill (no button/popover)
+    const dmUser: SenderOption = { ...userOption, chat_scope: "owner_dm" };
+    act(() => root.render(<Harness variant="chip" options={[dmUser]} defaultSender={dmUser.key} />));
+    const staticPill = host.querySelector('[data-outbound-sender="chip-static"]');
+    expect(staticPill).not.toBeNull();
+    expect(staticPill?.textContent).toContain(dmUser.label);
+    expect(staticPill?.querySelector('[data-sender-scope="owner_dm"]')?.textContent).toBe(t("chat-interactions.outbound_scope_owner_dm"));
+    expect(host.querySelector('[data-outbound-sender="chip"]')).toBeNull();
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+
+    // Single option with hint -> interactive chip showing inline hint
+    const withHint: SenderOption = { ...userOption, hint: "Sent as a new message." };
+    act(() => root.render(<Harness variant="chip" options={[withHint]} defaultSender={withHint.key} />));
+    expect(host.querySelector('[data-outbound-sender="chip"]')).not.toBeNull();
+    expect(host.querySelector("[data-sender-hint]")?.textContent).toBe(withHint.hint);
+
+    // Single disabled option -> interactive chip showing unavailable reason and blocking send
+    act(() => root.render(<Harness variant="chip" options={[disabledBotOption]} defaultSender={disabledBotOption.key} />));
+    expect(host.querySelector('[data-outbound-sender="chip"]')).not.toBeNull();
+    expect(host.querySelector("[data-sender-unavailable-reason]")?.textContent).toBe(disabledBotOption.unavailable_reason);
+    expect(latest.canSend).toBe(false);
+
+    // Single enabled personal option with empty defaultSender -> NEVER auto-promotes user
+    act(() => root.render(<Harness variant="chip" options={[userOption]} defaultSender="" />));
+    const chip = host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
+    expect(chip).not.toBeNull();
+    expect(chip.textContent).toContain(t("chat-interactions.outbound_sender_choose"));
+    expect(latest.selectedKey).toBe("");
+    expect(latest.canSend).toBe(false);
+  });
+
+  it("variant='chip' opens anchored radiogroup popover, supports keyboard nav, keeps disabled inspectable, and closes on Escape / outside-click restoring focus", async () => {
+    const dmBot: SenderOption = { ...disabledBotOption, chat_scope: "bot_dm" };
+    const dmOwner: SenderOption = { ...userOption, chat_scope: "owner_dm", hint: "Direct chat as you." };
+    act(() => root.render(<Harness variant="chip" options={[dmBot, dmOwner]} defaultSender={dmBot.key} />));
+
+    const trigger = () => host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+    expect(trigger().querySelector('[data-sender-scope="bot_dm"]')?.textContent).toBe(t("chat-interactions.outbound_scope_bot_dm"));
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+
+    // Open via click -> popover opens and focuses active radio
+    act(() => trigger().click());
+    await flush();
+    expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+    expect(document.activeElement).toBe(radios()[0]);
+
+    // Clicking disabled option keeps popover open with unavailable_reason visible
+    act(() => radioByKey(dmBot.key).click());
+    await flush();
+    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+    expect(host.querySelector("[data-sender-unavailable-reason]")?.textContent).toBe(dmBot.unavailable_reason);
+    expect(latest.canSend).toBe(false);
+
+    // ArrowDown moves selection & focus inside radiogroup without closing popover
+    keydown(radios()[0], "ArrowDown");
+    await flush();
+    expect(latest.selectedKey).toBe(dmOwner.key);
+    expect(document.activeElement).toBe(radios()[1]);
+    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+    expect(host.querySelector("[data-sender-hint]")?.textContent).toBe("Direct chat as you.");
+
+    // Escape closes popover (stopping propagation to enclosing dialogs) and restores focus to trigger
+    let leakedEscape = false;
+    const parentEsc = () => { leakedEscape = true; };
+    window.addEventListener("keydown", parentEsc);
+    keydown(radios()[1], "Escape");
+    await flush();
+    window.removeEventListener("keydown", parentEsc);
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger());
+    expect(leakedEscape).toBe(false);
+
+    // ArrowDown on closed trigger opens popover again
+    keydown(trigger(), "ArrowDown");
+    await flush();
+    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+
+    // Outside click on non-focusable body closes popover and restores focus to trigger
+    act(() => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+
+    // Re-open and click an enabled option -> selects, closes popover, and restores focus to trigger
+    act(() => trigger().click());
+    await flush();
+    act(() => radioByKey(dmOwner.key).click());
+    await flush();
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+    expect(latest.selectedKey).toBe(dmOwner.key);
+    expect(latest.canSend).toBe(true);
+  });
+
+  it("variant='chip' locks trigger and closes popover when loading, busy, or disabled", async () => {
+    const opts = [botOption, userOption];
+    act(() => root.render(<Harness variant="chip" options={opts} defaultSender={botOption.key} />));
+    const trigger = () => host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
+    act(() => trigger().click());
+    await flush();
+    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+
+    // Flip loading=true -> popover closes and trigger disables
+    act(() => root.render(<Harness variant="chip" options={opts} defaultSender={botOption.key} loading />));
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(trigger().disabled).toBe(true);
+    expect(latest.canSend).toBe(false);
+
+    // External disabled prop (e.g. submitting) also locks trigger
+    act(() => root.render(<Harness variant="chip" options={opts} defaultSender={botOption.key} disabled />));
+    expect(trigger().disabled).toBe(true);
   });
 });

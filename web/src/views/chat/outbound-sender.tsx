@@ -1,7 +1,8 @@
-import { useId, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { t } from "../../i18n";
 import type { SenderOption } from "../../lib/types";
 import { cx } from "../../ui/atoms";
+import { Icon } from "../../ui/icons";
 
 export interface OutboundSenderSelectionParams {
   /** Stable identity for this card/dialog scope so changing items/versions resets explicit picks. */
@@ -38,16 +39,18 @@ export interface OutboundSenderSelection {
 
 export interface OutboundSenderPickerProps {
   selection: OutboundSenderSelection;
-  /** "cards" renders the accessible radio list (with optional progressive disclosure for a single option). */
-  variant?: "cards";
+  /** "cards" renders the accessible radio list; "chip" renders a compact composer pill with an anchored radiogroup popover. */
+  variant?: "cards" | "chip";
   /** Copy tone: "allow" for approval cards, "send" for direct/suggestion send surfaces. */
   actionTone?: "allow" | "send";
-  /** When true, a single enabled option matching defaultSender with no hint renders as a compact single-line indicator. */
+  /** When true, a single enabled option matching defaultSender with no hint renders as a quiet non-interactive indicator/pill. */
   compactSingle?: boolean;
-  /** Wrapper spacing/layout class. Defaults to "mt-2". */
+  /** Wrapper spacing/layout class. Defaults to "mt-2" for "cards" and "" for "chip". */
   className?: string;
   /** Adds data-permission-sender on the fieldset for PermissionCard compatibility. */
   permissionMarker?: boolean;
+  /** External lock (e.g. while a composer submit is in flight) combined with selection.busy || selection.loading. */
+  disabled?: boolean;
 }
 
 function senderOptionsSignature(options: readonly SenderOption[]): string {
@@ -179,23 +182,34 @@ export function useOutboundSenderSelection({
   };
 }
 
+function isFocusableOutsideTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement
+    && Boolean(target.closest('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"]),[contenteditable="true"]'));
+}
+
 /** Shared lazy outbound sender picker with progressive disclosure:
  *  - 0 options -> null
- *  - 1 enabled option matching default with no hint (when compactSingle is true) -> compact single-line identity indicator
- *  - multiple options, disabled option, missing default, or hint -> full accessible role="radiogroup" cards */
+ *  - 1 enabled option matching default with no hint (when compactSingle is true) -> compact single-line indicator ("cards") or quiet static pill ("chip")
+ *  - multiple options, disabled option, missing default, or hint -> full accessible role="radiogroup" cards, either inline ("cards") or in an anchored popover ("chip") */
 export function OutboundSenderPicker({
   selection,
   variant = "cards",
   actionTone = "send",
   compactSingle = true,
-  className = "mt-2",
+  className,
   permissionMarker = false,
+  disabled = false,
 }: OutboundSenderPickerProps) {
   const labelId = useId();
-  if (!selection.hasOptions) return null;
+  const popoverId = useId();
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
 
   const {
     options: list,
+    hasOptions,
     defaultKey,
     selectedKey,
     selected,
@@ -209,18 +223,100 @@ export function OutboundSenderPicker({
     onGroupKeyDown,
   } = selection;
 
+  const locked = busy || loading || disabled;
   const singleCompact = compactSingle
-    && variant === "cards"
+    && hasOptions
     && list.length === 1
     && Boolean(selected && selected.key && selected.key === defaultKey && !selected.disabled && !hintText);
 
+  if (open && (variant !== "chip" || !hasOptions || singleCompact || locked)) {
+    setOpen(false);
+  }
+  const isOpen = variant === "chip" && open && hasOptions && !singleCompact && !locked;
+
+  const focusIndexRef = useRef(focusIndex);
+  focusIndexRef.current = focusIndex;
+
+  const closePopover = useCallback((restoreFocus: boolean) => {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    popoverRef.current?.querySelector<HTMLElement>(`[data-sender-option="${focusIndexRef.current}"]`)?.focus();
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover(true);
+    };
+    const onOutside = (e: Event) => {
+      const target = e.target;
+      if (containerRef.current && target instanceof Node && containerRef.current.contains(target)) return;
+      closePopover(!isFocusableOutsideTarget(target));
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target;
+      if (containerRef.current && target instanceof Node && containerRef.current.contains(target)) return;
+      closePopover(false);
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onOutside, true);
+    document.addEventListener("mousedown", onOutside, true);
+    document.addEventListener("click", onOutside, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onOutside, true);
+      document.removeEventListener("mousedown", onOutside, true);
+      document.removeEventListener("click", onOutside, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+    };
+  }, [isOpen, closePopover]);
+
+  if (!hasOptions) return null;
+
+  const resolvedClass = className ?? (variant === "chip" ? "" : "mt-2");
+
   if (singleCompact && selected) {
     const scopeCue = scopeCueLabel(selected.chat_scope);
+    if (variant === "chip") {
+      return (
+        <div
+          data-outbound-sender="chip-static"
+          data-sender-key={selected.key}
+          className={cx("inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-chip bg-inset px-2 py-0.5 text-xs text-ink-3 shadow-hairline", resolvedClass)}
+        >
+          <span className="shrink-0">{t("chat-interactions.outbound_sender_label")}</span>
+          <span className="min-w-0 truncate font-medium text-ink-2">{selected.label}</span>
+          {scopeCue && (
+            <span
+              data-sender-scope={selected.chat_scope}
+              className={cx(
+                "rounded-chip px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap",
+                selected.chat_scope === "owner_dm"
+                  ? "bg-accent-tint text-accent-ink"
+                  : "bg-inset text-ink-2 shadow-hairline",
+              )}
+            >
+              {scopeCue}
+            </span>
+          )}
+        </div>
+      );
+    }
     return (
       <div
         data-outbound-sender="compact"
         data-sender-key={selected.key}
-        className={cx("flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ink-3", className)}
+        className={cx("flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ink-3", resolvedClass)}
       >
         <span className="shrink-0">{t("chat-interactions.outbound_sender_label")}</span>
         <span className="min-w-0 truncate font-medium text-ink-2">{selected.label}</span>
@@ -254,10 +350,10 @@ export function OutboundSenderPicker({
     ? "chat-interactions.outbound_sender_none_available"
     : "chat-interactions.outbound_sender_none_available_send";
 
-  return (
+  const radioCards = (fieldsetClassName?: string) => (
     <fieldset
-      disabled={busy || loading}
-      className={cx("flex min-w-0 flex-col gap-1.5", className)}
+      disabled={locked}
+      className={cx("flex min-w-0 flex-col gap-1.5", fieldsetClassName)}
       data-outbound-sender="cards"
       data-permission-sender={permissionMarker ? "" : undefined}
     >
@@ -284,7 +380,12 @@ export function OutboundSenderPicker({
               tabIndex={i === focusIndex ? 0 : -1}
               data-sender-option={i}
               data-sender-key={opt.key}
-              onClick={() => select(opt.key)}
+              onClick={() => {
+                select(opt.key);
+                if (variant === "chip" && !locked && !isDisabled && Boolean(opt.key)) {
+                  closePopover(true);
+                }
+              }}
               className={cx(
                 "touch-hit flex w-full items-start gap-2 rounded-control px-2.5 py-1.5 text-left transition-colors",
                 isSelected
@@ -366,4 +467,102 @@ export function OutboundSenderPicker({
       )}
     </fieldset>
   );
+
+  if (variant === "chip") {
+    const selectedScopeCue = selected ? scopeCueLabel(selected.chat_scope) : "";
+    const attention = !selected || Boolean(selected.disabled);
+    return (
+      <div ref={containerRef} className={cx("relative inline-flex max-w-full flex-wrap items-center gap-1.5", resolvedClass)}>
+        <button
+          ref={triggerRef}
+          type="button"
+          disabled={locked}
+          data-outbound-sender="chip"
+          data-sender-key={selectedKey || undefined}
+          aria-haspopup="dialog"
+          aria-expanded={isOpen}
+          aria-controls={isOpen ? popoverId : undefined}
+          onClick={() => {
+            if (!locked) setOpen((v) => !v);
+          }}
+          onKeyDown={(e) => {
+            if (locked) return;
+            if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !isOpen) {
+              e.preventDefault();
+              setOpen(true);
+            }
+          }}
+          className={cx(
+            "touch-hit inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-chip px-2 py-1 text-xs transition-colors disabled:opacity-50",
+            attention
+              ? "bg-inset text-attention shadow-hairline ring-1 ring-line-strong hover:bg-hover"
+              : isOpen
+                ? "bg-field text-ink shadow-hairline ring-1 ring-accent"
+                : "bg-surface text-ink-2 shadow-hairline hover:bg-hover",
+          )}
+        >
+          <span className="shrink-0 text-ink-3">{t("chat-interactions.outbound_sender_label")}</span>
+          <span className={cx("min-w-0 truncate font-medium", attention ? "text-attention" : "text-ink")}>
+            {selected
+              ? selected.label
+              : t(hasEnabled ? "chat-interactions.outbound_sender_choose" : "chat-interactions.outbound_sender_unavailable")}
+          </span>
+          {selected && selectedScopeCue && (
+            <span
+              data-sender-scope={selected.chat_scope}
+              className={cx(
+                "rounded-chip px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap",
+                selected.chat_scope === "owner_dm"
+                  ? "bg-accent-tint text-accent-ink"
+                  : "bg-inset text-ink-2 shadow-hairline",
+              )}
+            >
+              {selectedScopeCue}
+            </span>
+          )}
+          {selected?.disabled && (
+            <span
+              data-sender-unavailable-badge
+              className="rounded-chip bg-inset px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap text-attention shadow-hairline"
+            >
+              {t("chat-interactions.outbound_sender_unavailable")}
+            </span>
+          )}
+          <Icon name="chevron" size={12} className="shrink-0 text-ink-3" />
+        </button>
+        {!isOpen && !selected && (
+          <span role="status" data-sender-status className="min-w-0 text-xs leading-snug text-attention">
+            {t(hasEnabled ? pickRequiredKey : noneAvailableKey)}
+          </span>
+        )}
+        {!isOpen && selected?.disabled && (
+          <span role="status" data-sender-status className="min-w-0 text-xs leading-snug text-attention">
+            {unavailableReason
+              ? <span data-sender-unavailable-reason>{unavailableReason}</span>
+              : t(hasEnabled ? pickAvailableKey : noneAvailableKey)}
+          </span>
+        )}
+        {!isOpen && selected && !selected.disabled && hintText && (
+          <span role="status" data-sender-hint className="min-w-0 text-xs leading-snug text-ink-3">
+            {hintText}
+          </span>
+        )}
+        {isOpen && (
+          <div
+            ref={popoverRef}
+            id={popoverId}
+            role="dialog"
+            aria-labelledby={labelId}
+            data-outbound-sender-popover=""
+            className="absolute bottom-full left-0 z-30 mb-1.5 max-h-72 w-72 max-w-full overflow-y-auto rounded-card border border-line bg-surface p-2 shadow-raised"
+            style={{ maxWidth: "min(20rem, calc(100vw - 2rem))" }}
+          >
+            {radioCards()}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return radioCards(resolvedClass);
 }
