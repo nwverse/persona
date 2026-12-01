@@ -114,10 +114,10 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
   const author = evidenceAuthorLabel(c.by, authorCtx);
   const role = c.by?.trim().startsWith("agent:") ? t("criterion-review.acceptance_agent") : c.by?.trim().startsWith("supervisor:") ? t("criterion-review.acceptance_supervisor") : undefined;
   return (
-    <li className="py-3 text-body first:pt-2 last:pb-1">
+    <li className="py-3 text-meta first:pt-2 last:pb-1">
       <div className="flex items-baseline gap-2">
         <span aria-label={m.label()} className={cx("inline-flex shrink-0 items-center gap-1 text-meta", m.className)}>{c.mark === "unchecked" && <Icon name="minus" size={13} stroke={2.4} />}{t(`criterion-review.acceptance_${c.mark}`)}</span>
-        {passed ? <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setExpanded(!expanded)} className="touch-hit flex min-w-0 items-center gap-1 text-left text-ink">
+        {passed ? <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setExpanded(!expanded)} className="touch-hit flex min-w-0 items-center gap-1 text-left text-ink pointer-coarse:min-h-11">
           <span className="min-w-0 [overflow-wrap:anywhere]">{c.criterion}</span><Icon name={open ? "chevron" : "chevronRight"} size={12} className="shrink-0 text-ink-3" />
         </button> : <span className="min-w-0 text-ink [overflow-wrap:anywhere]">{c.criterion}</span>}
       </div>
@@ -127,7 +127,7 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
           {c.return_reason && <p className="mt-1 text-meta text-ink-2">{t("criterion-review.acceptance_return_reason", { reason: c.return_reason })}</p>}
         </div>}
       </div>
-      <div className="mt-1.5 flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1">
+      <div className="mt-2 flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1">
         {(c.at || author) && <span className="flex flex-wrap gap-x-1.5 text-submeta text-ink-3">
           {passed ? <span data-testid="review-evidence-author" className="text-green">{t("criterion-review.acceptance_owner_passed")}</span> : <>
             {role && <span>{role} ·</span>}
