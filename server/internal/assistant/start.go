@@ -798,12 +798,14 @@ type mainHandoff struct {
 	Until     time.Time `json:"until"`
 	// For: the new main conversation it waits in, started without a message (Android starts it empty, then sends).
 	// A cleared external choice reserves this ID before its start, so retries cannot create another conversation.
-	For          string `json:"for,omitempty"`
-	FromLauncher string `json:"from_launcher,omitempty"`
-	FromModel    string `json:"from_model,omitempty"`
-	Summary      string `json:"summary,omitempty"`
-	Partial      bool   `json:"partial,omitempty"`
-	Recent       []struct {
+	For             string                     `json:"for,omitempty"`
+	FromLauncher    string                     `json:"from_launcher,omitempty"`
+	FromModel       string                     `json:"from_model,omitempty"`
+	Summary         string                     `json:"summary,omitempty"`
+	SummarySource   proto.HandoffSummarySource `json:"summary_source,omitempty"`
+	SummaryFallback string                     `json:"summary_fallback,omitempty"`
+	Partial         bool                       `json:"partial,omitempty"`
+	Recent          []struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
 	} `json:"recent,omitempty"`
@@ -1438,6 +1440,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if id, _ := p.Params["client_msg_id"].(string); id != "" {
 		s.availOwnerSent(p.MachineID, p.SessionID, id, time.Now()) // a replay opens no reply wait (availability.go)
 	}
+	s.noteMainAutoCompactInput(p.MachineID, p.SessionID)
 	text, said := p.Params["text"].(string)
 	if said {
 		p.Params["text"] = prompts.ProtectUserMessage(text)

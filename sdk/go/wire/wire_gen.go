@@ -368,6 +368,7 @@ type Contributes struct {
 	TextLookup          []TextLookupItem         `json:"text_lookup,omitempty"`
 	MemorySources       []MemorySourceItem       `json:"memory_sources,omitempty"`
 	DiskOffload         []DiskOffloadItem        `json:"disk_offload,omitempty"`
+	WebShells           []WebShellItem           `json:"web_shells,omitempty"`
 	CloudHosts          []CloudHostItem          `json:"cloud_hosts,omitempty"`
 	Messaging           []MessagingItem          `json:"messaging,omitempty"`
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
@@ -380,7 +381,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "cloud_hosts", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -412,7 +413,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "cloud_hosts", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -431,6 +432,25 @@ type SkillItem struct {
 	// The directory, relative to the package (or to the data directory with source data).
 	Dir    string `json:"dir"`
 	Source string `json:"source,omitempty"`
+}
+
+// WebShellID: identifies one web_shells contribution within its extension.
+type WebShellID string
+
+// String returns the ID as it is on the wire.
+func (v WebShellID) String() string { return string(v) }
+
+// WebShellItem: A static Web/Desktop frontend bundle (docs "Web shells", #15396): a package directory containing
+// index.html and static assets, served on the hub origin only when the user explicitly selects it, with a guaranteed
+// ?shell=builtin fallback.
+type WebShellItem struct {
+	ID WebShellID `json:"id"`
+	// Display name shown in Settings › Appearance.
+	Name string `json:"name"`
+	// Short summary of the layout or workflow this shell provides.
+	Description string `json:"description,omitempty"`
+	// Directory inside the package containing index.html and static assets.
+	Dir string `json:"dir"`
 }
 
 // ContentSource: where a skill's or a prompt's files are: package (the default) or data, the extension's data
@@ -5087,6 +5107,17 @@ type ConnectorKBItem struct {
 	BodyHash string `json:"body_hash,omitempty"`
 	// The item's text (a document as Markdown, a meeting's transcript), bounded by the source.
 	Content string `json:"content,omitempty"`
+	// The document's summary, as kb.get shows it.
+	Summary string `json:"summary,omitempty"`
+	// The document's information category, a lowercase slug (a value that is not one is left out). health, finance,
+	// relationships, emotion and legal_id make it sensitive.
+	Category string `json:"category,omitempty"`
+	// The document carries sensitive information: reads follow sensitive-information gating.
+	Sensitive bool `json:"sensitive,omitempty"`
+	// When the content last changed at the source (kb.recent's by_modified).
+	ModifiedAt time.Time `json:"modified_at,omitzero"`
+	// The store's: who owns a controlled document (kb.put_doc). A connector's is ignored.
+	Writer *ConnectorKBDocWriter `json:"writer,omitempty"`
 	// Every place the content was read from.
 	Sources      []ConnectorKBSourceRef `json:"sources,omitempty"`
 	Importance   string                 `json:"importance,omitempty"`
@@ -5117,6 +5148,13 @@ type ConnectorKBProvenance struct {
 	By       string                `json:"by"`
 	At       time.Time             `json:"at"`
 	Evidence []ConnectorKBEvidence `json:"evidence,omitempty"`
+}
+
+// ConnectorKBDocWriter: who owns a controlled knowledge-base document and the digest of its last write (kb.put_doc).
+type ConnectorKBDocWriter struct {
+	By  string    `json:"by"`
+	Sum string    `json:"sum"`
+	At  time.Time `json:"at"`
 }
 
 type ConnectorKBEvidence struct {
@@ -9439,6 +9477,7 @@ var newDef = map[string]func() any{
 	"StoragePermission":              func() any { return new(StoragePermission) },
 	"Contributes":                    func() any { return new(Contributes) },
 	"SkillItem":                      func() any { return new(SkillItem) },
+	"WebShellItem":                   func() any { return new(WebShellItem) },
 	"PromptItem":                     func() any { return new(PromptItem) },
 	"ThemeColors":                    func() any { return new(ThemeColors) },
 	"ThemeItem":                      func() any { return new(ThemeItem) },
@@ -9756,6 +9795,7 @@ var newDef = map[string]func() any{
 	"ConnectorKBItem":                func() any { return new(ConnectorKBItem) },
 	"ConnectorKBSourceRef":           func() any { return new(ConnectorKBSourceRef) },
 	"ConnectorKBProvenance":          func() any { return new(ConnectorKBProvenance) },
+	"ConnectorKBDocWriter":           func() any { return new(ConnectorKBDocWriter) },
 	"ConnectorKBEvidence":            func() any { return new(ConnectorKBEvidence) },
 	"ConnectorDocTitleParams":        func() any { return new(ConnectorDocTitleParams) },
 	"ConnectorDocTitle":              func() any { return new(ConnectorDocTitle) },

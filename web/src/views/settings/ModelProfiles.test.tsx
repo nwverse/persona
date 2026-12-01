@@ -8,7 +8,8 @@ vi.hoisted(() => {
 });
 vi.mock("../../lib/store", () => ({ onHubEvent: () => () => {} }));
 import { initI18n, t } from "../../i18n";
-import type { ModelPurpose } from "../../lib/model-config";
+import type { ModelBinding, ModelPurpose } from "../../lib/model-config";
+import type { ModelProfile, ModelProfileSaveInput } from "../../lib/model-profiles";
 import { modeTitle } from "../../lib/session-actions";
 import { ModelProfiles } from "./ModelProfiles";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -125,7 +126,7 @@ it("edits name, purposes, launchers, and tiers interactively via shared pickers 
   active: true,
   changes: [],
   purposes: {
-   assistant: { provider: "launcher.gw", model: "sonnet-4", effort: "medium" },
+   assistant: { provider: "launcher.gw", model: "sonnet-4", effort: "medium", permission_mode: "acceptEdits" },
    kb: { provider: "launcher.api_fast", model: "fast-1", effort: "low" },
   },
   launchers: {
@@ -231,7 +232,7 @@ it("edits name, purposes, launchers, and tiers interactively via shared pickers 
   // 1) Update profile name.
   setVal(dialog().querySelector<HTMLInputElement>(`input[aria-label="${t("settings-modelprofiles.name")}"]`)!, "Economy Plus");
 
-  // 2) Change assistant model via shared ModelPicker and set permission_mode.
+  // 2) Change assistant model via shared ModelPicker; permission_mode has no control here.
   const assistantCard = dialog().querySelector<HTMLElement>('[data-testid="profile-purpose-assistant"]')!;
   await vi.waitFor(() => {
    const picker = [...assistantCard.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) => b.textContent?.includes("Sonnet 4"));
@@ -242,7 +243,7 @@ it("edits name, purposes, launchers, and tiers interactively via shared pickers 
   await flush();
   await act(async () => [...assistantCard.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent?.includes("Opus 4"))!.click());
   await flush();
-  setVal(assistantCard.querySelector<HTMLSelectElement>("select[data-permission-mode-select]")!, "acceptEdits");
+  expect(assistantCard.querySelector("select[data-permission-mode-select]")).toBeNull();
   await flush();
 
   // 3) Change kb model via Direct API discovered select (never shows permission_mode).
@@ -266,14 +267,14 @@ it("edits name, purposes, launchers, and tiers interactively via shared pickers 
   await act(async () => btn(t("settings-modelprofiles.add_launcher"), dialog()).click());
   await flush();
 
-  // 5) Add a new Agent preset (tier) with a permission_mode.
+  // 5) Add a new Agent preset (tier) without a permission_mode control.
   await act(async () => btn(t("settings-modelprofiles.add_tier"), dialog()).click());
   await flush();
   const newTier = [...dialog().querySelectorAll<HTMLElement>('[data-testid^="profile-tier-edit-"]')].at(-1)!;
   setVal(newTier.querySelector<HTMLInputElement>(`input[aria-label="${t("settings-modelprofiles.tier_name")}"]`)!, "fast");
   setVal(newTier.querySelector<HTMLSelectElement>(`select[aria-label="${t("settings-modelprofiles.tier_launcher")}"]`)!, "other");
   await flush();
-  setVal(newTier.querySelector<HTMLSelectElement>("select[data-permission-mode-select]")!, "plan");
+  expect(newTier.querySelector("select[data-permission-mode-select]")).toBeNull();
   await flush();
   setVal(newTier.querySelector<HTMLInputElement>(`input[aria-label="${t("settings-modelprofiles.tier_description")}"]`)!, "Quick mechanical tasks");
   await flush();
@@ -298,7 +299,7 @@ it("edits name, purposes, launchers, and tiers interactively via shared pickers 
    },
    tiers: {
     standard: { launcher: "gw", model: "sonnet-4", effort: "medium", description: "Default coding" },
-    fast: { launcher: "other", permission_mode: "plan", description: "Quick mechanical tasks" },
+    fast: { launcher: "other", description: "Quick mechanical tasks" },
    },
   });
   expect(JSON.stringify(puts[0].body)).not.toMatch(/api_key|token|secret/i);
@@ -386,7 +387,7 @@ it("keeps edits on 409 conflict and allows reloading latest revision", async () 
  }
 });
 
-it("displays a preset's and purpose's permission_mode using the shared mode label", async () => {
+it("keeps preset and purpose permission modes out of model summaries", async () => {
  await initI18n("en");
  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ revision: 1, profiles: [{ id: "safe", name: "Safe", changes: [],
   purposes: { assistant: { provider: "launcher.claude", permission_mode: "acceptEdits" } },
@@ -397,9 +398,181 @@ it("displays a preset's and purpose's permission_mode using the shared mode labe
   await act(async () => { root.render(<ModelProfiles onChanged={() => {}} />); }); await flush();
   act(() => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Safe"))!.click()); await flush();
   const tierRows = [...document.querySelectorAll('[data-testid="model-profile-tiers"] li')].map((li) => li.textContent);
-  expect(tierRows[0]).toContain(modeTitle("plan"));
+  expect(tierRows[0]).not.toContain(modeTitle("plan"));
   const purposeRows = [...document.querySelectorAll('[data-testid="model-profile-purposes"] li')].map((li) => li.textContent);
-  expect(purposeRows[0]).toContain(modeTitle("acceptEdits"));
+  expect(purposeRows[0]).not.toContain(modeTitle("acceptEdits"));
+ } finally {
+  await act(async () => root.unmount()); host.remove();
+ }
+});
+
+it("keeps permission_mode unchanged when a model preset replaces the whole model binding", async () => {
+ await initI18n("en");
+ const providers = [
+  { id: "launcher.gw", name: "Team gateway", kind: "launcher" as const, agent: "claude" },
+  { id: "launcher.other", name: "Other launcher", kind: "launcher" as const, agent: "claude" },
+  { id: "api.messages", name: "Messages API", kind: "api" as const, api: "messages" as const, agent: "claude" },
+ ];
+ let purpose: ModelPurpose = {
+  id: "assistant", category_id: "assistant", name: "Main chat", group: "Default", kind: "launcher",
+  override: { provider: "launcher.gw", model: "sonnet-4", effort: "medium", permission_mode: "bypassPermissions" },
+  effective: { provider: "launcher.gw", model: "sonnet-4", effort: "medium", permission_mode: "bypassPermissions" },
+  revision: 7, fields: ["provider", "model", "effort", "permission_mode"], provider_ids: providers.map((p) => p.id),
+ };
+ let targetBinding: ModelBinding = { provider: "api.messages", model: "opus-4", effort: "high", permission_mode: "plan" };
+ let revision = 1;
+ const patches: Record<string, unknown>[] = [];
+ const puts: Record<string, unknown>[] = [];
+ const posts: string[] = [];
+ vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const path = String(input).split("?")[0];
+  const method = init?.method ?? "GET";
+  if (path.endsWith("/model-config") && method === "GET") return Response.json({ purposes: [purpose], providers });
+  if (path.endsWith("/model-config/purposes/assistant") && method === "PATCH") {
+   patches.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+   return Response.json({ error: "unexpected post-apply repair" }, { status: 500 });
+  }
+  if (path.endsWith("/model-profiles/economy") && method === "PUT") {
+   const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+   puts.push(body);
+   targetBinding = (body.purposes as Record<string, ModelBinding>).assistant;
+   revision++;
+   return Response.json({ revision, active: "", profiles: [{ id: "economy", name: "Economy", changes: [], purposes: { assistant: targetBinding }, tiers: {} }] });
+  }
+  if (path.endsWith("/model-profiles/economy/apply") && method === "POST") {
+   posts.push(path);
+   // The existing Hub route replaces the whole binding, now with the already-preserved permission value.
+   purpose = { ...purpose, override: { ...targetBinding }, effective: { ...targetBinding }, revision: purpose.revision + 1 };
+   return Response.json({ revision: 2, active: "economy", profiles: [{ id: "economy", name: "Economy", active: true, changes: [], purposes: { assistant: targetBinding }, tiers: {} }] });
+  }
+  if (path.endsWith("/model-profiles") && method === "GET") {
+   return Response.json({ revision, active: "", profiles: [{ id: "economy", name: "Economy", changes: [], purposes: { assistant: targetBinding }, tiers: {} }] });
+  }
+  return Response.json({ error: `unexpected ${method} ${path}` }, { status: 404 });
+ }));
+ const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
+ const flush = async () => { for (let i = 0; i < 10; i++) await act(async () => { await Promise.resolve(); }); };
+ const btn = (text: string, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find((b) => b.textContent?.includes(text))!;
+ try {
+  await act(async () => { root.render(<ModelProfiles providers={providers} purposes={[purpose]} onChanged={() => {}} />); }); await flush();
+  await act(async () => btn("Economy", host).click()); await flush();
+  await act(async () => btn(t("settings-modelprofiles.apply"), document.querySelector('[role="dialog"]')!).click());
+  await vi.waitFor(() => expect(posts).toHaveLength(1));
+  await flush();
+  expect(posts).toEqual(["/api/v1/model-profiles/economy/apply"]);
+  expect(patches).toEqual([]);
+  expect(puts).toHaveLength(1);
+  expect(puts[0]).toMatchObject({
+   revision: 1,
+   purposes: { assistant: { provider: "api.messages", model: "opus-4", effort: "high", permission_mode: "bypassPermissions" } },
+  });
+  expect(purpose.override).toEqual({ provider: "api.messages", model: "opus-4", effort: "high", permission_mode: "bypassPermissions" });
+ } finally {
+  await act(async () => root.unmount()); host.remove();
+ }
+});
+
+it("aborts a preset apply when the live permission revision changes during preparation", async () => {
+ await initI18n("en");
+ const providers = [{ id: "launcher.claude", name: "Claude Code", kind: "launcher" as const, agent: "claude" }];
+ let purpose: ModelPurpose = {
+  id: "assistant", category_id: "assistant", name: "Main chat", group: "Default", kind: "launcher",
+  override: { provider: "launcher.claude", permission_mode: "bypassPermissions" },
+  effective: { provider: "launcher.claude", permission_mode: "bypassPermissions" },
+  revision: 7, fields: ["provider", "model", "effort", "permission_mode"],
+ };
+ let target: ModelBinding = { provider: "launcher.claude", permission_mode: "plan" };
+ const posts: string[] = [];
+ vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const path = String(input).split("?")[0];
+  const method = init?.method ?? "GET";
+  if (path.endsWith("/model-config")) return Response.json({ purposes: [purpose], providers });
+  if (path.endsWith("/model-profiles/economy") && method === "PUT") {
+   const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+   target = (body.purposes as Record<string, ModelBinding>).assistant;
+   // Another device writes Safety & approvals after the target was prepared.
+   purpose = { ...purpose, override: { ...purpose.override, permission_mode: "default" }, effective: { ...purpose.effective, permission_mode: "default" }, revision: 8 };
+   return Response.json({ revision: 2, active: "", profiles: [{ id: "economy", name: "Economy", changes: [], purposes: { assistant: target }, tiers: {} }] });
+  }
+  if (path.endsWith("/model-profiles/economy/apply") && method === "POST") posts.push(path);
+  if (path.endsWith("/model-profiles") && method === "GET") return Response.json({ revision: 1, active: "", profiles: [{ id: "economy", name: "Economy", changes: [], purposes: { assistant: target }, tiers: {} }] });
+  return Response.json({ error: "not found" }, { status: 404 });
+ }));
+ const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
+ const flush = async () => { for (let i = 0; i < 10; i++) await act(async () => { await Promise.resolve(); }); };
+ const btn = (text: string, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find((b) => b.textContent?.includes(text))!;
+ try {
+  await act(async () => { root.render(<ModelProfiles providers={providers} purposes={[purpose]} onChanged={() => {}} />); }); await flush();
+  await act(async () => btn("Economy", host).click()); await flush();
+  await act(async () => btn(t("settings-modelprofiles.apply"), document.querySelector('[role="dialog"]')!).click()); await flush();
+  expect(posts).toEqual([]);
+  expect(purpose.revision).toBe(8);
+  expect(purpose.override.permission_mode).toBe("default");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t("settings-modelprofiles.conflict"));
+ } finally {
+  await act(async () => root.unmount()); host.remove();
+ }
+});
+
+it("preserves every active Agent preset candidate permission before applying another profile", async () => {
+ await initI18n("en");
+ const providers = [
+  { id: "launcher.claude", name: "Claude Code", kind: "launcher" as const, agent: "claude" },
+  { id: "launcher.codex", name: "Codex", kind: "launcher" as const, agent: "codex" },
+ ];
+ const activeProfile: ModelProfile = {
+  id: "performance", name: "Performance", changes: [],
+  tiers: { review: { launcher: "claude", permission_mode: "plan", candidates: [
+   { launcher: "claude", model: "active-review", permission_mode: "plan" },
+   { launcher: "claude", permission_mode: "acceptEdits" },
+  ] } },
+ };
+ let target: ModelProfile = {
+  id: "economy", name: "Economy", changes: [],
+  tiers: { review: { launcher: "codex", permission_mode: "bypassPermissions", candidates: [
+   { launcher: "codex", model: "target-review", permission_mode: "bypassPermissions" },
+   { launcher: "codex", permission_mode: "default" },
+  ] } },
+ };
+ let revision = 1;
+ let prepared: ModelProfileSaveInput | undefined;
+ const posts: string[] = [];
+ const snapshot = (active: string) => ({
+  revision, active,
+  profiles: [{ ...activeProfile, active: active === "performance" }, { ...target, active: active === "economy" }],
+ });
+ vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const path = String(input).split("?")[0];
+  const method = init?.method ?? "GET";
+  if (path.endsWith("/model-config")) return Response.json({ purposes: [], providers });
+  if (path.endsWith("/model-profiles/economy") && method === "PUT") {
+   prepared = JSON.parse(String(init?.body)) as ModelProfileSaveInput;
+   target = { ...target, tiers: prepared.tiers };
+   revision++;
+   return Response.json(snapshot("performance"));
+  }
+  if (path.endsWith("/model-profiles/economy/apply") && method === "POST") {
+   posts.push(path);
+   return Response.json(snapshot("economy"));
+  }
+  if (path.endsWith("/model-profiles") && method === "GET") return Response.json(snapshot("performance"));
+  return Response.json({ error: "not found" }, { status: 404 });
+ }));
+ const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
+ const flush = async () => { for (let i = 0; i < 10; i++) await act(async () => { await Promise.resolve(); }); };
+ const btn = (text: string, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find((b) => b.textContent?.includes(text))!;
+ try {
+  await act(async () => { root.render(<ModelProfiles providers={providers} purposes={[]} onChanged={() => {}} />); }); await flush();
+  await act(async () => btn("Economy", host).click()); await flush();
+  await act(async () => btn(t("settings-modelprofiles.apply"), document.querySelector('[role="dialog"]')!).click());
+  await vi.waitFor(() => expect(posts).toHaveLength(1));
+  await flush();
+  expect(prepared?.tiers?.review?.candidates).toEqual([
+   { launcher: "codex", model: "target-review", permission_mode: "plan" },
+   { launcher: "codex", permission_mode: "acceptEdits" },
+  ]);
+  expect(prepared?.tiers?.review?.permission_mode).toBe("plan");
+  expect(prepared?.tiers?.review?.candidates?.[0]?.model).toBe("target-review");
  } finally {
   await act(async () => root.unmount()); host.remove();
  }
@@ -566,6 +739,7 @@ it("previews drifted fields before applying and captures current into active pro
   const path = String(input).split("?")[0];
   const method = init?.method ?? "GET";
   if (method === "GET" && path.endsWith("/model-profiles")) return Response.json(snapshot());
+  if (method === "GET" && path.endsWith("/model-config")) return Response.json({ purposes, providers });
   if (method === "PUT" && path.endsWith("/model-profiles/performance")) {
    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
    calls.push({ method, path, body });
@@ -1145,6 +1319,7 @@ it("supports Save & Apply on active scheme and keeps saved template on apply fai
  let revision = 1;
  let failApply = true;
  const calls: string[] = [];
+ const writeRevisions: unknown[] = [];
  let profileData: Record<string, unknown> = {
   id: "economy",
   name: "Economy",
@@ -1161,9 +1336,11 @@ it("supports Save & Apply on active scheme and keeps saved template on apply fai
   }
   if (path.endsWith("/model-profiles/economy") && init?.method === "PUT") {
    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+   writeRevisions.push(body.revision);
+   if (body.revision !== revision) return Response.json({ error: "stale editor revision" }, { status: 409 });
    calls.push(`PUT:${String(body.name)}`);
    revision++;
-   profileData = { ...profileData, name: String(body.name) };
+   profileData = { ...profileData, ...body };
    return Response.json({ revision, active: "economy", profiles: [profileData] });
   }
   if (path.endsWith("/model-profiles/economy/apply") && init?.method === "POST") {
@@ -1174,7 +1351,7 @@ it("supports Save & Apply on active scheme and keeps saved template on apply fai
   }
   if (path.endsWith("/launchers")) return Response.json({ launchers: [] });
   if (path.endsWith("/models")) return Response.json({ agent: "claude", models: [] });
-  return Response.json({ purposes: [], providers: [] });
+  return Response.json({ purposes: [{ id: "assistant", kind: "launcher", override: { permission_mode: "bypassPermissions" }, effective: { permission_mode: "bypassPermissions" }, revision: 1, fields: ["provider", "model", "effort", "permission_mode"] }], providers: [] });
  }));
  const onChanged = vi.fn();
  const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
@@ -1204,7 +1381,8 @@ it("supports Save & Apply on active scheme and keeps saved template on apply fai
   await act(async () => dialog().querySelector<HTMLButtonElement>('[data-testid="profile-save-and-apply-button"]')!.click());
   await flush();
 
-  expect(calls).toEqual(["PUT:Economy Updated", "POST:/apply"]);
+  expect(calls).toEqual(["PUT:Economy Updated", "PUT:Economy Updated", "POST:/apply"]);
+  expect(writeRevisions).toEqual([1, 2]);
   expect(dialog().querySelector('[data-testid="profile-save-error"]')?.textContent).toContain("apply failed");
   expect(dialog().querySelector('[data-testid="model-profile-editor"]')).not.toBeNull();
   expect(nameInput().value).toBe("Economy Updated");
@@ -1215,7 +1393,8 @@ it("supports Save & Apply on active scheme and keeps saved template on apply fai
   await act(async () => dialog().querySelector<HTMLButtonElement>('[data-testid="profile-save-and-apply-button"]')!.click());
   await flush();
 
-  expect(calls).toEqual(["PUT:Economy Updated", "POST:/apply", "PUT:Economy Applied", "POST:/apply"]);
+  expect(calls).toEqual(["PUT:Economy Updated", "PUT:Economy Updated", "POST:/apply", "PUT:Economy Applied", "POST:/apply"]);
+  expect(writeRevisions).toEqual([1, 2, 3]);
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(onChanged).toHaveBeenCalled();
  } finally {

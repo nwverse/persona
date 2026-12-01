@@ -429,6 +429,7 @@ export interface Contributes {
   text_lookup?: TextLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
+  web_shells?: WebShellItem[];
   cloud_hosts?: CloudHostItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
@@ -448,6 +449,30 @@ export interface SkillItem {
   /** The directory, relative to the package (or to the data directory with source data). */
   dir: string;
   source?: ContentSource;
+}
+
+/**
+ * Identifies one web_shells contribution within its extension.
+ */
+export type WebShellID = string & { readonly __brand: "WebShellID" };
+/** A WebShellID from its raw string. */
+export function webShellID(raw: string): WebShellID {
+  return raw as WebShellID;
+}
+
+/**
+ * A static Web/Desktop frontend bundle (docs "Web shells", #15396): a package directory containing index.html and
+ * static assets, served on the hub origin only when the user explicitly selects it, with a guaranteed ?shell=builtin
+ * fallback.
+ */
+export interface WebShellItem {
+  id: WebShellID;
+  /** Display name shown in Settings › Appearance. */
+  name: string;
+  /** Short summary of the layout or workflow this shell provides. */
+  description?: string;
+  /** Directory inside the package containing index.html and static assets. */
+  dir: string;
 }
 
 /**
@@ -5549,6 +5574,19 @@ export interface ConnectorKBItem {
   body_hash?: string;
   /** The item's text (a document as Markdown, a meeting's transcript), bounded by the source. */
   content?: string;
+  /** The document's summary, as kb.get shows it. */
+  summary?: string;
+  /**
+   * The document's information category, a lowercase slug (a value that is not one is left out). health, finance,
+   * relationships, emotion and legal_id make it sensitive.
+   */
+  category?: string;
+  /** The document carries sensitive information: reads follow sensitive-information gating. */
+  sensitive?: boolean;
+  /** When the content last changed at the source (kb.recent's by_modified). */
+  modified_at?: string;
+  /** The store's: who owns a controlled document (kb.put_doc). A connector's is ignored. */
+  writer?: ConnectorKBDocWriter;
   /** Every place the content was read from. */
   sources?: ConnectorKBSourceRef[];
   importance?: string;
@@ -5582,6 +5620,15 @@ export interface ConnectorKBProvenance {
   by: string;
   at: string;
   evidence?: ConnectorKBEvidence[];
+}
+
+/**
+ * Who owns a controlled knowledge-base document and the digest of its last write (kb.put_doc).
+ */
+export interface ConnectorKBDocWriter {
+  by: string;
+  sum: string;
+  at: string;
 }
 
 export interface ConnectorKBEvidence {

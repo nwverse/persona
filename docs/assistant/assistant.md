@@ -1221,6 +1221,34 @@ After a failed attempt the node waits 5 minutes before retrying. The delay doubl
 up to 4 hours. Sessions the runtime reports as permanently unreadable wait for new activity or for context to fall
 below the threshold. Those events also clear the failure count and cooldown.
 
+### Post-turn idle automatic compaction for the main conversation (#14686)
+
+Because Antigravity (`agy`) and other external runtimes do not run Claude Code's node-side idle reaper or
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` injection, the manager (`server/internal/assistant/main_auto_compact.go`) also
+evaluates the main conversation's context load once a turn finishes and settles idle (and re-checks if delayed
+transcript/usage updates arrive shortly after turn end while the conversation stays idle):
+
+- **Thresholds**: when `context_tokens` is reported and plausible, the trigger is 75% of the effective compaction
+  window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by default; `0`
+  follows `context_window`) — or an explicitly saved `assistant.idle_auto_compact_tokens`. When `context_tokens` is
+  unreported or remains unchanged across turns, the fallback checks incremental steps (`160`), uncompacted item byte
+  volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
+  (`80,000`) since the last compaction.
+- **Safety and silence**: the manager triggers `assistant.compact` only for the active main conversation while it is
+  confirmed idle (no running turn, background work, queued or undelivered messages, queued relays, pending interactions,
+  usage-limit/unrecoverable turn errors, or post-turn input within the quiet window). An in-flight latch prevents
+  re-entrancy, cooldowns bound retries (`15` minutes after completion, `10` minutes after failure, `1` minute after a
+  `busy`/`compacting` refusal), and `assistant.idle_auto_compact = false` disables automatic triggering.
+- **Antigravity runtime path**: `node/assistant_runtime_compact.go` sends bare `/compact` with the runtime's dedicated
+  assistant environment (`caps.assistant_environment`). The manager's trigger is an ordinary `assistant.compact`, so the
+  node publishes the runtime's own status while it runs: only node-initiated silent compactions (the Antigravity idle
+  sweep below) keep the pre-compaction `idle`/`done` status while `compaction.state == "running"` (#16628). For
+  Antigravity sessions the node's idle sweep and early `main_compact_window` trigger usually act first; the manager's
+  check covers runtimes without one and fallbacks when `context_tokens` is unreported. Both paths share the node's
+  `compacting` refusal, so they never run at once. `integrations/antigravity/lib/runtime.js` treats `CHECKPOINT` as
+  exported work and excludes standalone `/compact` turns from empty-response retry/failure, and `lib/map.js` drops the
+  phantom `/compact` line agy appends to a request that already quotes `/compact` or was truncated.
+
 ### Impossible gateway usage (2026-11-06, #3300)
 
 Claude Code estimates context from the last reply's `usage`. Some gateways report zero for every reply in a turn, then total all request inputs in the last reply (85k-token chat reported 1.7M):
@@ -1272,7 +1300,7 @@ Web, iOS and Android offer it when the hub advertises `assistant_compact`; progr
 screen. "Clear context" and "New main chat" remain main-only. This manual action does not change automatic compaction
 windows or any main-only automatic policy.
 
-- Same path as idle compaction: write `/compact` into an existing process, or start with `--resume` (chat's previous launcher / model); Codex uses `thread/compact/start`; runtime chats unsupported.
+- Same path as idle compaction: write `/compact` into an existing process, or start with `--resume` (chat's previous launcher / model); Codex uses `thread/compact/start`; assistant-capable runtimes such as Antigravity receive bare `/compact` via `session.send` (`node/assistant_runtime_compact.go`) and refuse `only_running: true`.
   A Codex Agent on an app-server takes the same call when sent `/compact` alone (#10188, [codex.md](../integrations/codex.md) "Sessions on the daemon (app-server route)").
   A guest conversation (a meeting's room too, which the manager compacts in long meetings: [meeting-minutes.md](meeting-minutes.md) "Long meetings: lean batches and compaction (#8253)") resumes as on any message, with its guest flags and settings from its record; one whose launcher runs another agent by now is refused, nothing started (#8253). The manager compacting a room sends `only_running: true`: a process that is not running is refused with `not_running` instead of being started only to be compacted (an older node ignores the field).
   Answering or already compacting returns 409, not queued: users can't see when a `/compact` queued behind a turn begins.
@@ -1667,12 +1695,13 @@ says the choice went to the supervisor) and an exact option the owner names in t
 hears only what the supervisor then sends it, and the card says the choice went to the supervisor. An answer already
 in the Agent's chat (named there, or `task_decided` with `told_agent`) tells the supervisor the Agent has it rather
 than "not told", and its card names the option without saying the Agent did not get it. An answer in the owner's own
-words still goes the ordinary way, to the Agent with no `check` signal, and its card says so. Choosing another
+words also goes to the supervisor as a `check` signal after it is recorded. The conversation route returns an empty
+feed item, and the card shows the answer as recorded for supervisor follow-up. Choosing another
 approach asks the supervisor for a proposal within existing permissions, not permission to spend, send or widen
 scope. The decision's 24-hour deadline only revisits it; the hub never applies the proposed strategy change by
 default. Existing notification preferences still apply.
 For a worker supervised by a task-leader Agent, the conversation above that leader reviews the decision through
-its existing authority and receives the owner's option; the worker stays supervised by its leader.
+its existing authority and receives the owner's answer. The worker stays supervised by its leader.
 Another pending owner decision is never overwritten; a failed escalation is retried on a later assessment.
 The first escalation attempt's run identity is saved with the assessment before creating its review. If the
 review succeeded but the final escalation-marker write failed, later assessments or restart replays recognize
@@ -3123,10 +3152,14 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 `in_doubt`; reconciliation continues from the activated state. The existing history loop and session-list changes wake
 queued items after a restart.
 
-The handoff summary never holds a switch up: `summarizeLogicalHandoff` makes one call to the knowledge-processing model
-within `logicalSummaryTimeout` (20 seconds). When that model is paused, not set up, fails, returns nothing or does not
-answer in time, the switch goes on at once with the recent turns, the earlier summary if any, and the handoff marked
-partial, so the new session is told some history is missing. Waiting out a paused model used to keep switches
+The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
+(including `agy` transcript `CHECKPOINT.content`, capped at 12,000 UTF-8 bytes) before falling back to
+`summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
+(60 seconds). When that model is paused, not set up, fails, returns nothing or does not answer in time, the switch goes
+on at once with the recent turns, the earlier summary if any, and the handoff marked partial, so the new session is told
+some history is missing. Handoff batch items expose optional `summary_source` (`runtime`, `persisted`, `model`,
+`previous`, or `none`) and `summary_fallback` (non-empty when fallback degradation occurred) once handoff preparation
+completes. Waiting out a paused model used to keep switches
 `preparing` for hours while their conversations refused every message. The summary prompt names open or in-flight work,
 unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted, its summary is
 capped at 12,000 UTF-8 bytes; truncation is valid UTF-8, keeps the trailing ellipsis and marks the handoff partial.
@@ -3185,13 +3218,12 @@ creating two logical roots for the same physical chat.
 
 ## Idle cache keepalive (#12786)
 
-Settings > Assistant > Keep idle chats ready is on by default. Only the main
+Idle cache keepalive is managed automatically and has no Web settings controls. Only the main
 conversation and ids registered in `assistant.leaders` may refresh a provider
 cache. Background supervision, ordinary conversations, workers and subagents are
 excluded. Native Claude-family launchers are supported; Codex and other runtimes
 are not supported yet. The default interval is 55 minutes (1–55), with at most 24
-consecutive requests (1–144). Genuine input resets the count. Turning the switch
-off stops refreshes without breaking an already proxied conversation.
+consecutive requests (1–144). Genuine input resets the count.
 
 The node resolves the launcher's original endpoint using its existing configuration
 resolution, then places a loopback `ANTHROPIC_BASE_URL` in that process's environment
