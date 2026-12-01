@@ -156,6 +156,66 @@ func TestConversationTopicsInputBudgetDoesNotCoverTheUnreadTail(t *testing.T) {
 	}
 }
 
+func TestConversationTopicsPagedHistoryBudgetRewindsCoverage(t *testing.T) {
+	s, _, _, runtime, _ := conversationTopicIntegrationFixture(t)
+	after := 0
+	items := make([]proto.Item, logicalPageLimit(historyParams{After: &after})+1)
+	for i := range items {
+		items[i] = proto.Item{ID: fmt.Sprintf("item-%d", i+1), Seq: i + 1, Role: "user", Kind: proto.KindText,
+			Text: strings.Repeat("x", conversationTopicItemRunes)}
+	}
+	runtime.items = items
+	resolved, err := s.resolveConversationTopics(t.Context(), "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := s.readConversationTopicHistory(t.Context(), resolved, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, truncated, budgetCutoff := conversationTopicMaterials(items)
+	if !truncated || budgetCutoff == 0 {
+		t.Fatalf("test input did not exceed the rune budget: cutoff=%d", budgetCutoff)
+	}
+	if history.throughSeq >= budgetCutoff || history.throughSeq != budgetCutoff-1 {
+		t.Fatalf("coverage = (%q, %d), budget cutoff = %d", history.throughID, history.throughSeq, budgetCutoff)
+	}
+	runtime.mu.Lock()
+	reads := runtime.reads
+	runtime.mu.Unlock()
+	if reads < 2 {
+		t.Fatalf("test input used %d page(s), want a paginated read", reads)
+	}
+}
+
+func TestConversationTopicsOversizeGoalCommitsFailure(t *testing.T) {
+	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
+	topic := conversationTopicModelTopic{ID: "topic-a", Title: "Choose the release date", Status: "needs_action", SourceItemID: "item-1"}
+	model.results = []conversationTopicModelResult{
+		{Goal: "Keep the existing goal", Topics: []conversationTopicModelTopic{topic}},
+		{Goal: strings.Repeat("界", 501), Topics: []conversationTopicModelTopic{topic}},
+	}
+	resolved, err := s.resolveConversationTopics(t.Context(), "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.organizeConversationTopics(t.Context(), resolved); err != nil {
+		t.Fatal(err)
+	}
+	runtime.items = append(runtime.items, proto.Item{ID: "item-2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "New work arrived"})
+	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: 101})
+	if err := s.organizeConversationTopics(t.Context(), resolved); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := d.AssistantConversationTopics(t.Context(), resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Board.Freshness != "error" || snapshot.Board.LastError != "organization_failed" || snapshot.Board.Goal != "Keep the existing goal" || snapshot.Board.Version != 2 {
+		t.Fatalf("oversize goal did not commit a recoverable failure: %+v", snapshot.Board)
+	}
+}
+
 func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 	s, _, d, _, _ := conversationTopicIntegrationFixture(t)
 	ctx := t.Context()

@@ -124,7 +124,7 @@ func checkedTopic(record Record) (conversationtopics.Status, error) {
 			_, f := outcome.Unpack(conversationtopics.ParseConversationID(id.raw))
 			bad = f != nil
 		}
-		if bad || len(id.raw) > 512 {
+		if bad || utf8.RuneCountInString(id.raw) > 512 {
 			return conversationtopics.StatusNeedsAction(), errors.New("invalid " + id.name)
 		}
 	}

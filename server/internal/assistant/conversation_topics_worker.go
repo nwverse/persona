@@ -211,6 +211,7 @@ func (s *Service) readConversationTopicHistory(ctx context.Context, resolved con
 		out.throughID = snapshot.Board.CoveredThroughItemID
 		out.throughSeq = after
 	}
+	previousID, previousSeq := out.throughID, out.throughSeq
 	for pageIndex := 0; pageIndex < conversationTopicHistoryPages; pageIndex++ {
 		cursor := after
 		page, err := s.logicalHistoryPage(ctx, resolved.store, resolved.logical, historyParams{
@@ -239,7 +240,6 @@ func (s *Service) readConversationTopicHistory(ctx context.Context, resolved con
 		}
 		after = next
 	}
-	previousID, previousSeq := out.throughID, out.throughSeq
 	materials, clipped, budgetCutoff := conversationTopicMaterials(out.items)
 	out.materials = materials
 	out.incomplete = out.incomplete || clipped
@@ -399,7 +399,7 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 		LogicalConversationID: board.LogicalConversationID, Goal: board.Goal, CoveredThroughItemID: board.CoveredThroughItemID,
 		CoveredThroughSeq: board.CoveredThroughSeq, History: board.History, Epoch: board.Epoch, ProjectionVersion: board.ProjectionVersion,
 		Freshness: board.Freshness, UpdatedAt: board.UpdatedAt}); err != nil {
-		return err
+		return s.commitConversationTopicFailure(ctx, resolved, snapshot)
 	}
 	updated, err := resolved.store.ApplyAssistantConversationTopicsAutomatic(ctx, resolved.key, expected, board, merged)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {

@@ -67,7 +67,7 @@ type AssistantConversationTopicSnapshot struct {
 const assistantConversationTopicBoardColumns = `logical_conversation_id,machine_id,space,goal,version,covered_through_item_id,covered_through_seq,history,epoch,projection_version,freshness,last_error,updated_at`
 
 func validAssistantConversationTopicKey(key AssistantConversationTopicKey) bool {
-	return strings.TrimSpace(key.MachineID) != "" && strings.TrimSpace(key.LogicalConversationID) != "" && len(key.Space) <= 512
+	return strings.TrimSpace(key.MachineID) != "" && strings.TrimSpace(key.LogicalConversationID) != "" && utf8.RuneCountInString(key.Space) <= 512
 }
 
 func validAssistantConversationTopicExpected(expected int64) bool {
@@ -182,7 +182,7 @@ func assistantConversationTopicTransaction(ctx context.Context, d *DB, key Assis
 
 func validAssistantConversationTopicBoard(board AssistantConversationTopicBoardRow, key AssistantConversationTopicKey) error {
 	if board.UpdatedAt.IsZero() || board.CoveredThroughSeq < 0 || board.Epoch < 0 || board.ProjectionVersion < 0 ||
-		utf8.RuneCountInString(board.Goal) > 500 || len(board.CoveredThroughItemID) > 512 || utf8.RuneCountInString(board.LastError) > 2000 {
+		utf8.RuneCountInString(board.Goal) > 500 || utf8.RuneCountInString(board.CoveredThroughItemID) > 512 || utf8.RuneCountInString(board.LastError) > 2000 {
 		return errors.New("invalid assistant conversation topic board")
 	}
 	switch board.Freshness {
@@ -202,8 +202,8 @@ func validAssistantConversationTopicBoard(board AssistantConversationTopicBoardR
 
 func validAssistantConversationTopicRow(topic AssistantConversationTopicRow, key AssistantConversationTopicKey) error {
 	if topic.LogicalConversationID != key.LogicalConversationID || topic.ID == "" || utf8.RuneCountInString(topic.ID) > 64 ||
-		strings.TrimSpace(topic.Title) == "" || len(topic.Title) > 640 || len(topic.Resolution) > 4000 ||
-		len(topic.TodoID) > 512 || len(topic.TargetConversationID) > 512 || len(topic.SourceItemID) > 512 || topic.UpdatedAt.IsZero() {
+		strings.TrimSpace(topic.Title) == "" || utf8.RuneCountInString(topic.Title) > 160 || utf8.RuneCountInString(topic.Resolution) > 1000 ||
+		utf8.RuneCountInString(topic.TodoID) > 512 || utf8.RuneCountInString(topic.TargetConversationID) > 512 || utf8.RuneCountInString(topic.SourceItemID) > 512 || topic.UpdatedAt.IsZero() {
 		return errors.New("invalid assistant conversation topic")
 	}
 	switch topic.Status {

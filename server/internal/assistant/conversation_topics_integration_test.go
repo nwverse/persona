@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -41,6 +42,12 @@ func (m *conversationTopicIntegrationModel) Calls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.calls
+}
+
+type conversationTopicReadFailureStore struct{ *db.DB }
+
+func (s *conversationTopicReadFailureStore) AssistantConversationTopics(context.Context, db.AssistantConversationTopicKey) (*db.AssistantConversationTopicSnapshot, error) {
+	return nil, errors.New("synthetic conversation topic read failure")
 }
 
 func conversationTopicIntegrationFixture(t *testing.T) (*Service, *fakeHub, *db.DB, *historyRuntime, *conversationTopicIntegrationModel) {
@@ -195,6 +202,70 @@ func TestConversationTopicsUserHandoffRequiresVerifiedEvidence(t *testing.T) {
 	}
 	if read := conversationTopicReadHTTP(t, s); read.Board.Version != 0 || len(read.Board.Topics) != 0 || model.Calls() != 0 {
 		t.Fatalf("refused handoff wrote state or called the model: %+v calls=%d", read.Board, model.Calls())
+	}
+}
+
+func TestConversationTopicsMainConversationUsesBoundMachine(t *testing.T) {
+	s, f, d, _, model := conversationTopicIntegrationFixture(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "other", "remote-main", "remote-segment", "claude", "remote-history"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "other", SessionID: "remote-main", Space: ""}}); err != nil {
+		t.Fatal(err)
+	}
+	f.setSessions("other", proto.Session{SessionID: "remote-main", MachineID: "other", Assistant: true, Archived: true, Rev: 100})
+	setSettings(t, s, func(cfg *Settings) { cfg.MachineID, cfg.Main, cfg.MainMachineID = "server", "remote-main", "other" })
+	resolved, err := s.conversationTopicsFromRequest(ctx, "remote-main")
+	if err != nil || resolved.key.MachineID != "other" {
+		t.Fatalf("main conversation resolved to %+v, %v", resolved.key, err)
+	}
+	w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/remote-main/topics/items",
+		`{"expected_version":0,"title":"Owner-added topic","status":"needs_action"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("main conversation add: %d %s", w.Code, w.Body)
+	}
+	var read assistantwire.ConversationTopicsRead
+	if err := json.Unmarshal(w.Body.Bytes(), &read); err != nil || read.Board == nil || len(read.Board.Topics) != 1 || !read.Board.Persistent {
+		t.Fatalf("main conversation add projection: %+v %v", read, err)
+	}
+	id := read.Board.Topics[0].ID
+	w = conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/remote-main/topics/items/"+string(id),
+		`{"expected_version":1,"title":"Updated on the bound machine"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("main conversation patch: %d %s", w.Code, w.Body)
+	}
+	w = conversationTopicHTTP(t, s, http.MethodGet, "/api/v1/assistant/conversations/remote-main/topics", "")
+	read = assistantwire.ConversationTopicsRead{}
+	if err := json.Unmarshal(w.Body.Bytes(), &read); err != nil || w.Code != http.StatusOK || read.Board == nil || !read.Board.Persistent || model.Calls() != 0 {
+		t.Fatalf("main conversation read: %d %+v %v calls=%d", w.Code, read, err, model.Calls())
+	}
+}
+
+func TestConversationTopicsUserTitleIsNormalizedBeforePersistence(t *testing.T) {
+	s, _, _, _, _ := conversationTopicIntegrationFixture(t)
+	title := strings.Repeat("界", 160)
+	body, err := json.Marshal(assistantwire.ConversationTopicAddInput{Title: " \n" + title + "\t ", Status: assistantwire.ConversationTopicNeedsAction})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items", string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("normalized title add: %d %s", w.Code, w.Body)
+	}
+	read := conversationTopicReadHTTP(t, s)
+	if len(read.Board.Topics) != 1 || read.Board.Topics[0].Title != title {
+		t.Fatalf("stored title was not normalized: %+v", read.Board.Topics)
+	}
+}
+
+func TestConversationTopicsPatchReadFailureIsUnavailable(t *testing.T) {
+	s, _, d, _, _ := conversationTopicIntegrationFixture(t)
+	s.setStore(func() Store { return &conversationTopicReadFailureStore{DB: d} })
+	w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/topic-a",
+		`{"expected_version":1,"title":"Must not be written"}`)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "conversation_topics_unavailable") {
+		t.Fatalf("storage read failure = %d %s", w.Code, w.Body)
 	}
 }
 

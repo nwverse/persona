@@ -67,7 +67,12 @@ func (s *Service) resolveConversationTopics(ctx context.Context, machine, id str
 }
 
 func (s *Service) conversationTopicsFromRequest(ctx context.Context, id string) (conversationTopicResolved, error) {
-	return s.resolveConversationTopics(ctx, s.settings(ctx).MachineID, id)
+	cfg := s.settings(ctx)
+	machine := cfg.MachineID
+	if id == cfg.Main {
+		machine = cfg.mainRouteMachine()
+	}
+	return s.resolveConversationTopics(ctx, machine, id)
 }
 
 func conversationTopicLabels(lang i18n.Lang) assistantwire.ConversationTopicLabels {
@@ -188,13 +193,12 @@ func (s *Service) conversationTopicsRead(ctx context.Context, resolved conversat
 	return out
 }
 
-func conversationTopicUser(record conversationtopicsadapt.Record, proof string) error {
+func conversationTopicUser(record conversationtopicsadapt.Record, proof string) (conversationtopicsadapt.Record, error) {
 	verified := proof == "todo" && record.TodoID != "" || proof == "delivered" && record.TargetConversationID != ""
 	if record.Status == "handed_off" && !verified {
-		return errConversationTopicsUnverifiedHandoff
+		return conversationtopicsadapt.Record{}, errConversationTopicsUnverifiedHandoff
 	}
-	_, err := conversationtopicsadapt.User(record, proof)
-	return err
+	return conversationtopicsadapt.User(record, proof)
 }
 
 func writeConversationTopicError(w http.ResponseWriter, err error) {
@@ -271,13 +275,15 @@ func (s *Service) conversationTopicRoutes() {
 			ID: string(in.ID), Title: in.Title, Status: string(in.Status), Resolution: in.Resolution, TodoID: string(in.TodoID),
 			TargetConversationID: string(in.TargetConversationID), SourceItemID: string(in.SourceItemID), UserOverride: true, UpdatedAt: now}
 		proof, err := s.conversationTopicProof(r.Context(), resolved, nil, topic)
+		var normalized conversationtopicsadapt.Record
 		if err == nil {
-			err = conversationTopicUser(conversationTopicRecord(topic), proof)
+			normalized, err = conversationTopicUser(conversationTopicRecord(topic), proof)
 		}
 		if err != nil {
 			writeConversationTopicError(w, err)
 			return
 		}
+		topic = conversationTopicStoredRow(normalized)
 		snapshot, err := resolved.store.ApplyAssistantConversationTopicUserAdd(r.Context(), resolved.key, in.ExpectedVersion, topic)
 		if err != nil {
 			writeConversationTopicError(w, err)
@@ -302,7 +308,11 @@ func (s *Service) conversationTopicRoutes() {
 			return
 		}
 		current, err := resolved.store.AssistantConversationTopics(r.Context(), resolved.key)
-		if err != nil || current == nil {
+		if err != nil {
+			writeConversationTopicError(w, errors.Join(errConversationTopicsUnavailable, err))
+			return
+		}
+		if current == nil {
 			writeConversationTopicError(w, db.ErrAssistantConversationTopicNotFound)
 			return
 		}
@@ -349,13 +359,15 @@ func (s *Service) conversationTopicRoutes() {
 		}
 		topic.UpdatedAt = now
 		proof, err := s.conversationTopicProof(r.Context(), resolved, current, topic)
+		var normalized conversationtopicsadapt.Record
 		if err == nil {
-			err = conversationTopicUser(conversationTopicRecord(topic), proof)
+			normalized, err = conversationTopicUser(conversationTopicRecord(topic), proof)
 		}
 		if err != nil {
 			writeConversationTopicError(w, err)
 			return
 		}
+		topic = conversationTopicStoredRow(normalized)
 		snapshot, err := resolved.store.ApplyAssistantConversationTopicUserPatch(r.Context(), resolved.key, in.ExpectedVersion, topic)
 		if err != nil {
 			writeConversationTopicError(w, err)

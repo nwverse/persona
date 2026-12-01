@@ -69,17 +69,27 @@ func TestAssistantConversationTopicsRealPostgresMigrationAndIncrementalLifecycle
 
 func TestAssistantConversationTopicsRealPostgresMultibyteLimits(t *testing.T) {
 	d, ctx := openConversationTopicDB(t), context.Background()
+	key := conversationTopicTestKey()
+	key.Space = strings.Repeat("界", 512)
 	board := conversationTopicTestBoard(1, "item-1", "error")
+	board.Space = key.Space
 	board.Goal = strings.Repeat("界", 500)
+	board.CoveredThroughItemID = strings.Repeat("é", 512)
 	board.LastError = strings.Repeat("é", 2000)
-	topicID := strings.Repeat("界", 64)
-	created, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, conversationTopicTestKey(), 0, board,
-		[]AssistantConversationTopicRow{conversationTopicTestTopic(topicID)})
+	topic := conversationTopicTestTopic(strings.Repeat("界", 64))
+	topic.Title = strings.Repeat("界", 160)
+	topic.Resolution = strings.Repeat("é", 1000)
+	topic.TodoID = strings.Repeat("界", 512)
+	topic.TargetConversationID = strings.Repeat("é", 512)
+	topic.SourceItemID = strings.Repeat("界", 512)
+	created, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, key, 0, board, []AssistantConversationTopicRow{topic})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Board.Goal != board.Goal || created.Board.LastError != board.LastError || len(created.Topics) != 1 || created.Topics[0].ID != topicID {
-		t.Fatal("valid multibyte board metadata or topic ID did not survive the rune-limited columns")
+	if created.Board.Goal != board.Goal || created.Board.Space != key.Space || created.Board.CoveredThroughItemID != board.CoveredThroughItemID || created.Board.LastError != board.LastError ||
+		len(created.Topics) != 1 || created.Topics[0].ID != topic.ID || created.Topics[0].Title != topic.Title || created.Topics[0].Resolution != topic.Resolution ||
+		created.Topics[0].TodoID != topic.TodoID || created.Topics[0].TargetConversationID != topic.TargetConversationID || created.Topics[0].SourceItemID != topic.SourceItemID {
+		t.Fatal("valid multibyte metadata did not survive the rune-limited columns")
 	}
 }
 
