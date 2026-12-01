@@ -494,8 +494,8 @@ func (o *orcaIso) node(t *testing.T, companion ...proto.Session) *Node {
 	return n
 }
 
-// agyRows are the agy sessions the node lists, as session@pane.
-func agyRows(t *testing.T, n *Node) []string {
+// isoAgyRows are the agy sessions the node lists, as "session@pane (title)".
+func isoAgyRows(t *testing.T, n *Node) []string {
 	t.Helper()
 	var rows []string
 	for _, s := range listSessions(t, n) {
@@ -600,7 +600,7 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 		t.Fatalf("the lock's state %v, want held (/proc/locks)", st)
 	}
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})
-	if rows := agyRows(t, n); len(rows) != 1 || !strings.HasPrefix(rows[0], paneRow+"@"+paneID+" (Isolated agy task)") {
+	if rows := isoAgyRows(t, n); len(rows) != 1 || !strings.HasPrefix(rows[0], paneRow+"@"+paneID+" (Isolated agy task)") {
 		t.Fatalf("agy rows %q, want the Orca pane's %s alone, titled as the companion titles it", rows, paneRow)
 	}
 	if id, a, held := n.agyOpenCall("session.send", row); !held || id != paneRow || a.PaneID != paneID {
@@ -650,7 +650,7 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 	}
 	waitWithin(t, 20*time.Second, "the stand-in in front, by the process scan", func() bool { return len(agyIn(second.Pane)) > 0 })
 	secondRow := otherSession(host.Agent{Agent: agyAgent, PaneID: second.Pane.String()})
-	if rows := agyRows(t, n); len(rows) != 1 || !strings.HasPrefix(rows[0], secondRow+"@"+second.Pane.String()) {
+	if rows := isoAgyRows(t, n); len(rows) != 1 || !strings.HasPrefix(rows[0], secondRow+"@"+second.Pane.String()) {
 		t.Fatalf("agy rows %q, want the second terminal's %s alone", rows, secondRow)
 	}
 	const msg = "persona-iso-agy-message"
