@@ -2970,11 +2970,28 @@ final class AppModel {
         guard let api = api(key.group) else { return }
         do {
             let res = try await api.items(key, beforeSeq: nil)
-            settle(key, applyBatch(chat(key), kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore))
+            let store = chat(key)
+            let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore)
+            store.applyBranchOverlay(items: res.items, tailBranches: res.tailBranches)
+            settle(key, gap)
         } catch {
             let store = chat(key)
             store.error = error.shown
             store.historyNotFound = error.isHistoryNotFound
+        }
+    }
+
+    /// Silently refreshes authoritative `branch_group` and `tail_branches` from `GET /items` without resetting or flashing (#18238).
+    func refreshBranchOverlay(_ key: SessionKey) async {
+        guard let api = api(key.group) else { return }
+        let store = chat(key)
+        do {
+            let page = try await api.items(key, beforeSeq: nil)
+            let gap = applyBatch(store, kind: .latest, items: page.items, span: page.span, backlog: true, hasMore: page.hasMore)
+            store.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
+            settle(key, gap)
+        } catch {
+            // Best-effort live overlay sync; the next full reload will pick up updated branch metadata.
         }
     }
 
@@ -3012,7 +3029,9 @@ final class AppModel {
             guard shouldApply?() ?? true else { return }
             guard let r = response else { return }
             guard shouldApply?() ?? true else { return }
-            switch applyBatch(store, kind: .after, items: r.items, span: r.span, moreAfter: r.moreAfter == true) {
+            let gap = applyBatch(store, kind: .after, items: r.items, span: r.span, moreAfter: r.moreAfter == true)
+            store.applyTailBranches(r.tailBranches, authoritative: false)
+            switch gap {
             case .none: completed = true; return
             case .fill: continue
             case .reload: await reload(key, shouldApply: shouldApply); completed = true; return
@@ -3035,7 +3054,9 @@ final class AppModel {
         do {
             let page = try await api.items(key, beforeSeq: nil)
             guard shouldApply?() ?? true else { return }
-            replaceBatch(chat(key), items: page.items, hasMore: page.hasMore, span: page.span)
+            let targetStore = chat(key)
+            replaceBatch(targetStore, items: page.items, hasMore: page.hasMore, span: page.span)
+            targetStore.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
             #if os(iOS)
             pendingSpeechBacklog.remove(key)
             #endif
@@ -3839,7 +3860,7 @@ final class AppModel {
                 existingChat(SessionKey(group: receipt.key.group, machineID: machineID, sessionID: sessionID))?
                     .receiveSendReceipt(id, state: state)
             }
-        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter):
+        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches):
             #if os(iOS)
             if backlog {
                 if moreAfter, isSubscribed(key), UIDevice.current.userInterfaceIdiom == .phone { pendingSpeechBacklog.insert(key) }
@@ -3851,10 +3872,16 @@ final class AppModel {
             #endif
             if backlog { connection.caughtUp(Self.catchUpPart(key)) }
             let store = chat(key)
+            let hadTailBranches = !store.tailBranches.isEmpty
             let gap = applyBatch(store, kind: backlog && span.from == nil ? .latest : .pushed, items: items, span: span,
                                  backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)
+            if let tailBranches { store.applyTailBranches(tailBranches, authoritative: true) }
             ChatTrace.shared.note(key, ChatTrace.batch(items, span: span, backlog: backlog, gap: gap, resets: store.resets, covered: store.covered))
             settle(key, gap)
+            if !backlog, tailBranches == nil, hadTailBranches,
+               items.contains(where: { $0.role == "user" && $0.kind == .text && $0.queued != true }) {
+                Task { await refreshBranchOverlay(key) }
+            }
             // The streamed message landed in the transcript: stop drawing its live copy (and the newer one kept back).
             // An agent's is matched against the newest items by the store itself (`ChatStore.agentStreamed`).
             if !store.liveIsAgents, store.landed(items, pending: deltas.pendingText(key)) {
@@ -4544,9 +4571,14 @@ final class AppModel {
             // The hub is out of reach: the message waits (clock, Sends when connected) instead of failing after a timeout.
             let socket = socket(key.group)
             // A socket that dropped a moment ago (a hub restart) is coming back: send, it keeps trying through the gap.
-            let outcome: SendOutcome = socket?.takesWrites == true
+            // An in-place edit Phase-2 retry (`editGroupID != nil`) also attempts HTTP delivery directly so it never
+            // requires a socket handshake to retry an already-rewound message.
+            let outcome: SendOutcome = (socket?.takesWrites == true || msg.editGroupID != nil)
                 ? await sendPending(key, msg, clearDraft: clearDraft) : .waiting
             settleSend(key, msg.id, outcome)
+            if outcome == .sent, msg.editGroupID != nil {
+                Task { await refreshBranchOverlay(key) }
+            }
         }
     }
     private struct DirectSendRetryKey: Hashable {
@@ -5021,36 +5053,50 @@ final class AppModel {
         }
     }
 
-    /// Rewind to Here (#2915): the node walks Claude Code's /rewind back to before the message with this item id (`Rewind`).
-    /// `text` (the bubble's words) goes back into the composer when Claude's own box was emptied. One at a time per
-    /// session; the chat's list reloads by itself (the node changes the transcript's `history` token).
+    /// Rewind to Here (#2915, #18238): rewinds an Agent session or assistant conversation back to before `itemID`.
+    /// `text` (the bubble's words) goes back into the composer when Claude's terminal box was emptied. One at a time per
+    /// session; triggers a silent branch overlay refresh so `tail_branches` appear live without waiting for manual reload.
     @discardableResult
     func rewind(_ key: SessionKey, items: [Item], at itemID: String, text: String, restore: Rewind.Restore) async -> Bool {
         guard let api = api(key.group), rewinding.insert(key).inserted else { return false }
         defer { rewinding.remove(key) }
         toast = Toast(String(localized: "Rewinding…"))
-        // A session whose node declares rewind (#6294): its own lines, and no Claude input box to have kept the message.
-        let offer = Rewind.offer(session(key))
+        // A session whose node declares rewind (#6294) or an assistant conversation (#18238): its own lines, and no Claude input box.
+        let currentSession = session(key)
+        let offer = Rewind.offer(currentSession)
+        let effectiveRestore: Rewind.Restore = offer.assistant ? .conversation : restore
+        let store = chat(key)
         do {
             var full: String?
             if let cut = Rewind.cutItem(items, id: itemID, anyLine: offer.declared) { full = try await api.fullItem(key, id: cut).text }
-            guard let target = Rewind.target(items, id: itemID, full: full, anyLine: offer.declared) else {
+            guard let target = Rewind.target(items, id: itemID, full: full, anyLine: offer.declared, allowImageOnly: offer.editInPlace) else {
                 toast = Toast(String(localized: "This message has no text, so you can't rewind to it"), style: .error)
                 return false
             }
-            let data = try await api.rewind(key, prompt: target.prompt, occurrence: target.occurrence,
-                                            promptsAfter: target.promptsAfter, restore: restore.rawValue)
+            let data = try await api.rewind(
+                key,
+                prompt: target.prompt,
+                occurrence: target.occurrence,
+                promptsAfter: target.promptsAfter,
+                restore: effectiveRestore.rawValue,
+                targetItemID: itemID,
+                expectedHistory: store.history,
+                reason: "rewind"
+            )
             let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
             if result.inputCleared == true {
                 drafts[key] = text
-                toast = Toast(Rewind.done(result, asked: restore), style: .success)
-            } else if offer.declared {
-                toast = Toast(Rewind.done(result, asked: restore), style: .success)
+                toast = Toast(Rewind.done(result, asked: effectiveRestore), style: .success)
+            } else if offer.declared || offer.assistant {
+                toast = Toast(Rewind.done(result, asked: effectiveRestore), style: .success)
             } else {
-                let done = Rewind.done(result, asked: restore)
+                let done = Rewind.done(result, asked: effectiveRestore)
                 toast = Toast(String(localized: "\(done)。\(Rewind.inputKept)"), style: .info)
             }
             Haptics.success()
+            if result.branchID != nil || result.branchGroupID != nil || result.history != nil {
+                Task { await refreshBranchOverlay(key) }
+            }
             return true
         } catch {
             if error.isOffline { notDone(); return false }
@@ -5058,6 +5104,86 @@ final class AppModel {
             Haptics.error()
             return false
         }
+    }
+
+    /// Outcome of Phase 1 of an in-place message edit (`POST /rewind` with `reason: "edit"`, #18238).
+    struct InPlaceEditRewindOutcome: Sendable {
+        var editGroupID: String?
+        var clearDraft: String?
+        var result: Rewind.Result
+    }
+
+    /// Phase 1 of in-place edit (#18238): rewinds conversation-only to before `itemID` and waits for terminal draft
+    /// settle on Claude terminal sessions (never on Assistant / Codex / Antigravity / runtime sessions).
+    func rewindForInPlaceEdit(_ key: SessionKey, items: [Item], at itemID: String) async throws -> InPlaceEditRewindOutcome {
+        guard let api = api(key.group) else {
+            throw APIError(status: 503, message: String(localized: "Can't reach the hub"))
+        }
+        guard rewinding.insert(key).inserted else {
+            throw APIError(status: 409, message: String(localized: "Rewinding…"))
+        }
+        defer { rewinding.remove(key) }
+        let currentSession = session(key)
+        let offer = Rewind.offer(currentSession)
+        let store = chat(key)
+        var full: String?
+        if let cut = Rewind.cutItem(items, id: itemID, anyLine: offer.declared) {
+            full = try await api.fullItem(key, id: cut).text
+        }
+        guard let target = Rewind.target(items, id: itemID, full: full, anyLine: offer.declared, allowImageOnly: offer.editInPlace) else {
+            throw APIError(status: 400, message: String(localized: "This message has no text, so you can't rewind to it"))
+        }
+        let data = try await api.rewind(
+            key,
+            prompt: target.prompt,
+            occurrence: target.occurrence,
+            promptsAfter: target.promptsAfter,
+            restore: Rewind.Restore.conversation.rawValue,
+            targetItemID: itemID,
+            expectedHistory: store.history,
+            reason: "edit"
+        )
+        let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
+        var clearDraft: String? = nil
+        if RewindEditEligibility.needsTerminalDraftSettle(currentSession) {
+            try? await clock.sleep(for: .milliseconds(1500))
+            clearDraft = result.prompt ?? target.prompt
+        }
+        return InPlaceEditRewindOutcome(editGroupID: result.branchGroupID, clearDraft: clearDraft, result: result)
+    }
+
+    /// Phase 2 of in-place edit (#18238): sends the replacement message carrying `edit_group_id` and optional
+    /// `reuse_images_from_item_id`. If sending fails, the message remains in `store.pending` as `.failed` so
+    /// Retry send re-attempts ONLY `/messages` without ever repeating `/rewind`.
+    @discardableResult
+    func sendInPlaceEditReplacement(_ key: SessionKey, text: String, editGroupID: String?,
+                                    reuseImagesFromItemID: String?, clearDraft: String?) async -> (messageID: UUID, outcome: SendOutcome) {
+        var msg = PendingMessage(text: text, images: [])
+        msg.editGroupID = editGroupID
+        msg.reuseImagesFromItemID = reuseImagesFromItemID
+        msg.editClearDraft = clearDraft
+        let store = chat(key)
+        store.pending.append(msg)
+        store.beginSendFeedback(msg)
+        saveOutbox()
+        let outcome = await sendPending(key, msg, clearDraft: clearDraft)
+        let settled = settleSend(key, msg.id, outcome) ?? outcome
+        if settled == .sent {
+            Haptics.success()
+            Task { await refreshBranchOverlay(key) }
+        } else {
+            Haptics.error()
+        }
+        return (msg.id, settled)
+    }
+
+    /// Fetches a read-only historical branch payload for `key` (#18238), forwarding the session's manager header when set.
+    func conversationBranch(_ key: SessionKey, branchID: String) async throws -> ConversationBranch {
+        guard let api = api(key.group) else {
+            throw APIError(status: 503, message: String(localized: "Can't reach the hub"))
+        }
+        let routed = api.manager(session(key)?.manager)
+        return try await routed.conversationBranch(key, branchID: branchID)
     }
 
     @discardableResult

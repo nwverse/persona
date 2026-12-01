@@ -3189,13 +3189,12 @@ creating two logical roots for the same physical chat.
 
 ## Idle cache keepalive (#12786)
 
-Settings > Assistant > Keep idle chats ready is on by default. Only the main
+Idle cache keepalive is managed automatically and has no Web settings controls. Only the main
 conversation and ids registered in `assistant.leaders` may refresh a provider
 cache. Background supervision, ordinary conversations, workers and subagents are
 excluded. Native Claude-family launchers are supported; Codex and other runtimes
 are not supported yet. The default interval is 55 minutes (1–55), with at most 24
-consecutive requests (1–144). Genuine input resets the count. Turning the switch
-off stops refreshes without breaking an already proxied conversation.
+consecutive requests (1–144). Genuine input resets the count.
 
 The node resolves the launcher's original endpoint using its existing configuration
 resolution, then places a loopback `ANTHROPIC_BASE_URL` in that process's environment

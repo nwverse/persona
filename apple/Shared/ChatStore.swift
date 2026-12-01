@@ -521,6 +521,61 @@ final class ChatStore {
     /// twice as a chat opens) leaves its work open: folded again, its row had already fetched it and stayed on
     /// "Loading N steps…" (#6038). Starting over forgets them. By the fold's id, the fold as the page brought it.
     @ObservationIgnored private var opened: [String: Item] = [:]
+    /// Detached historical branches returned by `GET /items` (`tail_branches`, #18238) after pure rewinds.
+    var tailBranches: [BranchSummary] = []
+    /// Known `branch_group` metadata by item ID (#18238). Kept beside `items` so live WebSocket item pushes that
+    /// bypass the assistant branch overlay never wipe `‹ 2/2 ›` pills while `items` stays identical to `PersonaCore`.
+    private(set) var branchGroupsByItemID: [String: BranchGroup] = [:]
+    /// Incremented whenever authoritative branch overlay metadata updates (`branchGroupsByItemID` / `tailBranches`).
+    private(set) var branchOverlayVersion: Int = 0
+
+    /// Transcript items with any preserved `branch_group` overlay re-attached for rendering and branch projection.
+    var itemsWithBranchGroups: [Item] {
+        guard !branchGroupsByItemID.isEmpty else { return items }
+        return items.map { item in
+            guard item.branchGroup == nil, let preserved = branchGroupsByItemID[item.id] else { return item }
+            var copy = item
+            copy.branchGroup = preserved
+            return copy
+        }
+    }
+
+    /// Applies authoritative branch overlay metadata from a full `GET /items` page without resetting the list.
+    func applyBranchOverlay(items pageItems: [Item], tailBranches: [BranchSummary]?) {
+        var changed = false
+        for item in pageItems {
+            if let group = item.branchGroup {
+                if branchGroupsByItemID[item.id] != group {
+                    branchGroupsByItemID[item.id] = group
+                    changed = true
+                }
+            } else if branchGroupsByItemID[item.id] != nil {
+                branchGroupsByItemID.removeValue(forKey: item.id)
+                changed = true
+            }
+        }
+        let nextTail = tailBranches ?? []
+        if self.tailBranches != nextTail {
+            self.tailBranches = nextTail
+            changed = true
+        }
+        if changed { branchOverlayVersion &+= 1 }
+    }
+
+    /// Updates `tailBranches` from an incremental `/items` or WebSocket batch.
+    func applyTailBranches(_ branches: [BranchSummary]?, authoritative: Bool) {
+        guard let branches else {
+            if authoritative && !tailBranches.isEmpty {
+                tailBranches = []
+                branchOverlayVersion &+= 1
+            }
+            return
+        }
+        if tailBranches != branches {
+            tailBranches = branches
+            branchOverlayVersion &+= 1
+        }
+    }
 
     init(key: SessionKey, cacheFolder: URL? = nil) {
         self.key = key
@@ -531,6 +586,9 @@ final class ChatStore {
             // current group's hub.
             items = Self.withImageRefs(cached.items, key)
             ids = Set(items.map(\.id))
+            for it in items {
+                if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+            }
             hasMore = cached.hasMore
             history = cached.history
             covered = cached.covered ?? (cached.items.last?.seq ?? 0)
@@ -615,6 +673,8 @@ final class ChatStore {
         items = []
         ids = []
         opened = [:]
+        branchGroupsByItemID = [:]
+        tailBranches = []
         newestFrom = nil
         liveSince = 0 // the new file's seqs started over
         covered = 0
@@ -690,6 +750,10 @@ final class ChatStore {
         var inOrder = !deduplicated // Keeping the last cached copies can move an older line behind a newer one.
         var added: [Item] = []
         for it in Self.withImageRefs(fresh, key) {
+            if let group = it.branchGroup, branchGroupsByItemID[it.id] != group {
+                branchGroupsByItemID[it.id] = group
+                branchOverlayVersion &+= 1
+            }
             if let i = indices[it.id] {
                 if items[i] != it {
                     if (items[i].seq, items[i].part) != (it.seq, it.part) { inOrder = false }
@@ -1098,6 +1162,7 @@ final class ChatStore {
         items = []
         ids = []
         opened = [:]
+        branchGroupsByItemID = [:]
         newestFrom = latest.first.map { ($0.seq, $0.part) }
         self.hasMore = hasMore
         historyNotFound = false
@@ -1807,8 +1872,17 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var queuedMode: Bool?
     /// The latest effort choice seen while this message waited. Kept across app and node restarts.
     var requiredEffort: String?
+    /// In-place edit branch group returned by Phase-1 rewind (`edit_group_id`, #18238). Preserved across retries.
+    var editGroupID: String? = nil
+    /// Source item ID whose images the server reuses on an in-place edit (`reuse_images_from_item_id`, #18238).
+    var reuseImagesFromItemID: String? = nil
+    /// Draft text to clear in a terminal Claude input box on Phase-2 send or retry (`clear_draft`, #18238).
+    var editClearDraft: String? = nil
 
-    private enum CodingKeys: String, CodingKey { case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, requiredEffort }
+    private enum CodingKeys: String, CodingKey {
+        case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, requiredEffort
+        case editGroupID, reuseImagesFromItemID, editClearDraft
+    }
 
     /// Only on this phone as far as it knows: failed, or waiting for the network. Deleting it (its long press, its mark's
     /// menu) drops the bubble and its outbox entry and sends nothing (#4626). One being sent may be arriving and a sent
