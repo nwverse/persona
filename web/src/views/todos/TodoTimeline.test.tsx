@@ -1,0 +1,234 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TodoRound, TodoTimelineEntry } from "../../lib/todo-view-wire";
+
+const apiMock = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/api", async (original) => ({
+  ...(await original<typeof import("../../lib/api")>()),
+  api: (...args: unknown[]) => apiMock(...args),
+}));
+
+const { ApiError } = await import("../../lib/api");
+const { initI18n, t } = await import("../../i18n");
+const { TodoTimelineSection: TodoTimeline } = await import("./TodoTimeline");
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+const flush = async () => {
+  for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+};
+const draw = async (todoId = "todo-1", manager?: string, updatedAt?: string) => {
+  await act(async () => root.render(<TodoTimeline todoId={todoId} manager={manager} updatedAt={updatedAt} />));
+  await flush();
+};
+const entry = (id: string, type: TodoTimelineEntry["type"], text?: string, line?: TodoTimelineEntry["line"]): TodoTimelineEntry => ({
+  id,
+  type,
+  at: `2026-12-01T09:${id.replace(/\D/g, "").padStart(2, "0").slice(-2)}:00Z`,
+  actor: { kind: type === "instruction" || type === "answer" ? "owner" : "persona" },
+  ...(text ? { text } : {}),
+  ...(line ? { line } : {}),
+});
+const round = (id: string, kind: TodoRound["kind"], entries: TodoTimelineEntry[], header?: TodoTimelineEntry): TodoRound => ({
+  id,
+  kind,
+  at: entries[0]?.at ?? header?.at ?? "2026-12-01T09:00:00Z",
+  ...(header ? { header } : {}),
+  entries,
+});
+const section = () => host.querySelector<HTMLElement>("[data-testid=todo-timeline]");
+const rows = () => [...host.querySelectorAll<HTMLElement>("[data-testid=todo-timeline-entry]")];
+
+beforeEach(async () => {
+  await initI18n("en");
+  apiMock.mockReset();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  document.body.innerHTML = "";
+});
+
+describe("TodoTimeline", () => {
+  it("draws owner work, decisions, cardless supervision, a busy-service pause and hand-offs from the real round shape", async () => {
+    const rounds = [
+      round("start", "start", [
+        entry("1", "run_started", undefined, { key: "run_started", args: { run: "Release helper" } }),
+        entry("2", "run", "Writing the summary"),
+      ]),
+      round("decision", "owner", [entry("3", "decision", "Use the simpler option")], entry("4", "answer", "Keep it simple")),
+      round("background", "background", [
+        entry("5", "report", "Checked the release notes without opening a card"),
+        entry("6", "report", "The service is busy. Waiting before trying again.", { key: "report", args: { kind: "blocked" } }),
+        entry("7", "review", "The second check looks good", { key: "review", args: { verdict: "rework" } }),
+      ]),
+    ];
+    apiMock.mockResolvedValueOnce({ rounds });
+    await draw();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-timeline-toggle]")!.click());
+    await flush();
+
+    expect(section()?.textContent).toContain("Activity");
+    const text = section()?.textContent ?? "";
+    for (const wanted of [
+      "Release helper started",
+      "Writing the summary",
+      "Keep it simple",
+      "Use the simpler option",
+      "Checked the release notes without opening a card",
+      "The service is busy. Waiting before trying again.",
+      "The second check looks good",
+    ]) expect(text).toContain(wanted);
+    expect(rows().map((row) => row.dataset.entryType)).toEqual([
+      "run_started", "run", "answer", "decision", "report", "report", "review",
+    ]);
+  });
+
+  it("shows only the latest four at first and clearly expands and collapses", async () => {
+    const rounds = [round("many", "background", Array.from({ length: 7 }, (_, i) => entry(String(i + 1), "report", `Update ${i + 1}`)))];
+    apiMock.mockResolvedValueOnce({ rounds });
+    await draw();
+
+    expect(rows().map((row) => row.textContent)).toEqual(["Update 4", "Update 5", "Update 6", "Update 7"].map((text) => expect.stringContaining(text)));
+    const toggle = host.querySelector<HTMLButtonElement>("[data-testid=todo-timeline-toggle]")!;
+    expect(toggle.textContent).toBe(t("todo-timeline.show_more"));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect(rows()).toHaveLength(7);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toBe(t("todo-timeline.show_less"));
+    await act(async () => toggle.click());
+    expect(rows()).toHaveLength(4);
+  });
+
+  it("stays hidden for no events and skips unknown newer event types", async () => {
+    apiMock.mockResolvedValueOnce({ rounds: [] });
+    await draw();
+    expect(section()).toBeNull();
+
+    apiMock.mockResolvedValueOnce({ rounds: [round("future", "background", [{ ...entry("1", "report", "Known"), type: "future_kind" } as unknown as TodoTimelineEntry])] });
+    await draw("todo-2");
+    expect(section()).toBeNull();
+  });
+
+  it.each([404, 501])("silently disappears on an old hub's %d with no error copy or console error", async (status) => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      apiMock.mockRejectedValueOnce(new ApiError(status, "missing route", {}));
+      await draw();
+      expect(section()).toBeNull();
+      expect(host.textContent).not.toContain(t("todo-timeline.load_failed"));
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("offers a quiet retry after a 503 and then draws the recovered activity", async () => {
+    apiMock.mockRejectedValueOnce(new ApiError(503, "try later", {}));
+    await draw();
+    expect(section()?.textContent).toContain(t("todo-timeline.load_failed"));
+    const retry = host.querySelector<HTMLButtonElement>("[data-testid=todo-timeline-retry]")!;
+    expect(retry.textContent).toBe(t("todo-timeline.retry"));
+
+    apiMock.mockResolvedValueOnce({ rounds: [round("ok", "background", [entry("1", "report", "Recovered")])] });
+    await act(async () => retry.click());
+    await flush();
+    expect(section()?.textContent).toContain("Recovered");
+    expect(section()?.textContent).not.toContain(t("todo-timeline.load_failed"));
+  });
+
+  it("aborts the old read and cannot overwrite a newly selected to-do when the old answer arrives late", async () => {
+    let resolveOld!: (value: unknown) => void;
+    const oldRead = new Promise((resolve) => { resolveOld = resolve; });
+    apiMock.mockImplementationOnce((_path, init) => {
+      const signal = (init as { signal: AbortSignal }).signal;
+      return oldRead.finally(() => expect(signal.aborted).toBe(true));
+    });
+    await draw("old");
+    apiMock.mockResolvedValueOnce({ rounds: [round("new", "background", [entry("2", "report", "New to-do activity")])] });
+    await draw("new");
+
+    await act(async () => resolveOld({ rounds: [round("old", "background", [entry("1", "report", "Old to-do activity")])] }));
+    await flush();
+    expect(section()?.textContent).toContain("New to-do activity");
+    expect(section()?.textContent).not.toContain("Old to-do activity");
+  });
+
+  it("does not repeat an answer whose question is already shown as the main line", async () => {
+    const repeated = entry("ask", "ask", "Need a date?");
+    repeated.question = "Need a date?";
+    apiMock.mockResolvedValueOnce({ rounds: [round("ask", "background", [repeated])] });
+    await draw();
+    const row = rows()[0]!;
+    expect(row.textContent?.split("Need a date?").length).toBe(2);
+  });
+
+  it("refreshes when the to-do changes without collapsing the reader's expanded history", async () => {
+    apiMock.mockResolvedValueOnce({ rounds: [round("many", "background", Array.from({ length: 7 }, (_, i) => entry(String(i + 1), "report", `Update ${i + 1}`)))] });
+    await draw();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-timeline-toggle]")!.click());
+    expect(rows()).toHaveLength(7);
+
+    apiMock.mockResolvedValueOnce({ rounds: [round("new", "background", Array.from({ length: 5 }, (_, i) => entry(String(8 + i), "report", `New update ${i + 1}`)))] });
+    await draw("todo-1", undefined, "2026-12-01T10:00:00Z");
+    expect(apiMock).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("[data-testid=todo-timeline-toggle]")?.getAttribute("aria-expanded")).toBe("true");
+    expect(rows()).toHaveLength(5);
+  });
+
+  it("skips unknown entry types without showing a raw enum", async () => {
+    const hub = entry("hub", "relay", "The hub passed this on");
+    hub.actor = { kind: "hub" };
+    const lead = entry("lead", "decision", "The lead decided");
+    lead.actor = { kind: "lead" };
+    const future = entry("future", "report", "Future");
+    future.type = "future_kind" as TodoTimelineEntry["type"];
+    apiMock.mockResolvedValueOnce({ rounds: [round("actors", "background", [hub, lead, future as TodoTimelineEntry])] });
+
+    await draw();
+    expect(section()?.textContent).toContain("Hub");
+    expect(section()?.textContent).toContain("Lead");
+    expect(rows()).toHaveLength(2);
+  });
+
+  it("has a localized fallback for a closed entry without a line key", async () => {
+    const closed = entry("closed", "closed");
+    delete (closed as Partial<TodoTimelineEntry>).line;
+    apiMock.mockResolvedValueOnce({ rounds: [round("closed", "background", [closed])] });
+    await draw();
+    expect(section()?.textContent).toContain(t("todo-timeline.entry_closed"));
+    expect(section()?.textContent).not.toContain("todo-timeline.entry_closed");
+  });
+
+  it("keeps en, zh-Hans and ja complete and out of the startup namespace list", async () => {
+    const [en, zh, ja, startup] = await Promise.all([
+      import("../../i18n/locales/en/todo-timeline.json"),
+      import("../../i18n/locales/zh-Hans/todo-timeline.json"),
+      import("../../i18n/locales/ja/todo-timeline.json"),
+      import("../../i18n/startup-namespaces.json"),
+    ]);
+    expect(Object.keys(en.default).sort()).toEqual(Object.keys(zh.default).sort());
+    expect(Object.keys(en.default).sort()).toEqual(Object.keys(ja.default).sort());
+    expect(startup.default).not.toContain("todo-timeline");
+
+    for (const lang of ["en", "zh-Hans", "ja"] as const) {
+      await initI18n(lang);
+      apiMock.mockResolvedValueOnce({ rounds: [round(lang, "background", [entry("1", "report", `Words ${lang}`)])] });
+      await draw(lang);
+      expect(section()?.querySelector("h2")?.textContent).toBe(t("todo-timeline.title"));
+      expect(section()?.textContent).not.toContain("todo-timeline.title");
+      await act(async () => root.unmount());
+      root = createRoot(host);
+    }
+  });
+});
