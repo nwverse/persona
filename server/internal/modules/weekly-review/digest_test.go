@@ -171,7 +171,9 @@ func TestDigestDaily(t *testing.T) {
 	s, port, _ := digestWeek(t, "en")
 	loc := port.loc
 	ctx := context.Background()
-	at := func(day, hour, minute int) { s.now = func() time.Time { return time.Date(2026, 12, day, hour, minute, 0, 0, loc) } }
+	at := func(day, hour, minute int) {
+		s.now = func() time.Time { return time.Date(2026, 12, day, hour, minute, 0, 0, loc) }
+	}
 	port.setting = json.RawMessage(`{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":true,"knowledge":true}}`)
 	at(2, 4, 0)
 	s.digestDaily(ctx)

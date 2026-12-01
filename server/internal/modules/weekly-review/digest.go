@@ -28,7 +28,7 @@ const (
 	// digestAfter is how long after midnight yesterday is digested: messages and minutes that arrive late are in.
 	digestAfter = 3 * time.Hour
 	// digestRetry is how long the daily digest waits after a failed try.
-	digestRetry = time.Hour
+	digestRetry   = time.Hour
 	digestTimeout = 2 * time.Minute
 	// The bounds of one day's reading.
 	digestWords     = 200

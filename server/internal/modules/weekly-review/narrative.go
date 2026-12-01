@@ -27,8 +27,8 @@ const (
 
 // narrative is the model's answer.
 type narrative struct {
-	Highlights []narrativeItem    `json:"highlights"`
-	Next       []narrativeItem    `json:"next"`
+	Highlights []narrativeItem   `json:"highlights"`
+	Next       []narrativeItem   `json:"next"`
 	Scripts    map[string]string `json:"scripts"`
 }
 
