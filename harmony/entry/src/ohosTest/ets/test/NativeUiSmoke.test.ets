@@ -341,7 +341,7 @@ async function scrollHorizontalForId(
   timeoutMs: number = 8000,
   step: string = 'scrollHorizontalForId'
 ): Promise<Component> {
-  const target = await waitForId(driver, targetId, timeoutMs, step);
+  await waitForId(driver, targetId, timeoutMs, step);
   try {
     const displaySize = await driver.getDisplaySize();
     const scroller = await driver.findComponent(ON.id(scrollerId));

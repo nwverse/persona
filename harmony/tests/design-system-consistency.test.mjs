@@ -471,4 +471,11 @@ test('Wave 14: slab-phone contrast, sheetCard over sheetBackground, groupedTrans
   assert.match(index, /symbolStartIcon:/);
   assert.match(index, /showShortcuts:\s*this\.wide\(\)/);
   assert.match(index, /shell\.header\.top_scrim/);
+
+  const md = readEts('components/MarkdownText.ets');
+  assert.match(md, /tableCellWidth\([^)]*\):\s*number\s*\{\s*if\s*\(this\.fitContent\)\s*return\s+Tokens\.markdownTableCell;/);
+  assert.match(md, /onAreaChange\([\s\S]*?if\s*\(this\.fitContent\)\s*return;/);
+  const codeCard = md.slice(md.indexOf('@Builder codeBlockCard('), md.indexOf('@Builder blockView('));
+  assert.doesNotMatch(codeCard, /\bColors\.(link|secondary|pressOverlay|selection|positive|unreadWash)\b/);
+  assert.doesNotMatch(codeCard, /this\.environment\.dark/);
 });

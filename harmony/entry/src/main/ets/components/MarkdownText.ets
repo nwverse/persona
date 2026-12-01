@@ -158,8 +158,8 @@ export struct MarkdownText {
     return Colors.codeCanvas;
   }
   private effectiveCodeCanvasFadeStart(): ResourceColor {
-    if (this.forceTheme === 'light') return Colors.surfaceTransparent;
-    if (this.forceTheme === 'dark') return Colors.groupedTransparent;
+    if (this.forceTheme === 'light') return Colors.exportCardLightBgTransparent;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBgTransparent;
     return Colors.codeCanvasTransparent;
   }
   private effectiveCodeHunk(): ResourceColor {
@@ -173,9 +173,39 @@ export struct MarkdownText {
     return Colors.surface;
   }
   private effectiveTableSurfaceFadeStart(): ResourceColor {
-    if (this.forceTheme === 'light') return Colors.surfaceTransparent;
-    if (this.forceTheme === 'dark') return Colors.groupedTransparent;
+    if (this.forceTheme === 'light') return Colors.exportCardLightSurfaceTransparent;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkSurfaceTransparent;
     return Colors.surfaceTransparent;
+  }
+  private effectiveLink(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBubble;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBubble;
+    return Colors.link;
+  }
+  private effectivePressOverlay(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightPress;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkPress;
+    return Colors.pressOverlay;
+  }
+  private effectiveSelection(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightSelection;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkSelection;
+    return Colors.selection;
+  }
+  private effectivePositive(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightPositive;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkPositive;
+    return Colors.positive;
+  }
+  private effectiveUnreadWash(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightPositiveWash;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkPositiveWash;
+    return Colors.unreadWash;
+  }
+  private effectiveCardBorder(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBorder;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBorder;
+    return PhoneStyle.cardBorder(this.isDarkTheme());
   }
   private effectiveTableHeader(): ResourceColor {
     if (this.forceTheme === 'light') return Colors.exportCardLightBg;
@@ -266,6 +296,7 @@ export struct MarkdownText {
   }
 
   private tableCellWidth(table: MarkdownBlock): number {
+    if (this.fitContent) return Tokens.markdownTableCell;
     const cols = this.tableColumnCount(table);
     if (cols <= 3) {
       if (this.containerWidth > 0) {
@@ -277,6 +308,7 @@ export struct MarkdownText {
   }
 
   private tableOverflows(table: MarkdownBlock): boolean {
+    if (this.fitContent) return this.tableColumnCount(table) >= 4;
     const cols = this.tableColumnCount(table);
     if (cols >= 4) return true;
     if (this.containerWidth <= 0) return false;
@@ -361,19 +393,19 @@ export struct MarkdownText {
           .maxFontScale(Tokens.interfaceScaleFor(11))
           .fontWeight(FontWeight.Bold)
           .letterSpacing(0.6)
-          .fontColor(Colors.link)
+          .fontColor(this.effectiveLink())
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 })
-          .backgroundColor(Colors.pressOverlay)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusBadge })
+          .backgroundColor(this.effectivePressOverlay())
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.effectiveCardBorder(), radius: Tokens.radiusBadge })
           .borderRadius(Tokens.radiusBadge)
         if (countCodeLines(block.text) > 0) {
           Text(formatCodeLineCount(countCodeLines(block.text)))
             .fontFamily('monospace')
             .fontSize(Tokens.typeLabel)
             .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
-            .fontColor(Colors.secondary)
+            .fontColor(this.effectiveSecondary())
             .maxLines(1)
         }
         Blank().layoutWeight(1)
@@ -381,23 +413,23 @@ export struct MarkdownText {
           Row({ space: Tokens.spaceXs }) {
             SymbolGlyph(this.isCodeWrapped(blockKey) ? $r('sys.symbol.arrow_left_arrow_right') : $r('sys.symbol.textformat'))
               .fontSize('12vp')
-              .fontColor([this.isCodeWrapped(blockKey) ? Colors.link : Colors.secondary])
+              .fontColor([this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveSecondary()])
             Text(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
               .fontSize(Tokens.typeLabel)
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.isCodeWrapped(blockKey) ? Colors.link : Colors.secondary)
+              .fontColor(this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveSecondary())
               .maxLines(1)
           }
         }
           .height(26)
           .padding({ left: 9, right: 9 })
           .backgroundColor(this.isCodeWrapped(blockKey)
-            ? Colors.selection
-            : Colors.pressOverlay)
+            ? this.effectiveSelection()
+            : this.effectivePressOverlay())
           .border({
             width: PhoneStyle.surfaceEdgeWidth(0.5),
-            color: this.isCodeWrapped(blockKey) ? Colors.link : PhoneStyle.cardBorder(this.environment.dark),
+            color: this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveCardBorder(),
             radius: Tokens.radiusCapsule
           })
           .responseRegion({ x: -4, y: -9, width: 68, height: Tokens.controlBar })
@@ -409,25 +441,25 @@ export struct MarkdownText {
           Row({ space: Tokens.spaceXs }) {
             SymbolGlyph(this.copiedCodeKey === blockKey ? Symbols.check : IconActions.symbol('copy'))
               .fontSize('12.5vp')
-              .fontColor([this.copiedCodeKey === blockKey ? Colors.positive : Colors.secondary])
+              .fontColor([this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary()])
             Text(this.copiedCodeKey === blockKey ? tr('copied') : tr('copy'))
               .fontSize(Tokens.typeLabel)
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.copiedCodeKey === blockKey ? Colors.positive : Colors.secondary)
+              .fontColor(this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary())
               .maxLines(1)
           }
         }
           .height(26)
           .padding({ left: 10, right: 10 })
           .backgroundColor(this.copiedCodeKey === blockKey
-            ? Colors.unreadWash
-            : Colors.pressOverlay)
+            ? this.effectiveUnreadWash()
+            : this.effectivePressOverlay())
           .border({
             width: this.copiedCodeKey === blockKey ? 0.5 : PhoneStyle.surfaceEdgeWidth(0.5),
             color: this.copiedCodeKey === blockKey
-              ? Colors.positive
-              : PhoneStyle.cardBorder(this.environment.dark),
+              ? this.effectivePositive()
+              : this.effectiveCardBorder(),
             radius: Tokens.radiusCapsule
           })
           .responseRegion({ x: -6, y: -9, width: 76, height: Tokens.controlBar })
@@ -561,7 +593,7 @@ export struct MarkdownText {
           ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.tableRow(row, block, rowIndex),
             (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
         }
-          .width('100%')
+          .width(this.fitContent ? undefined : '100%')
           .backgroundColor(this.effectiveTableSurface())
           .borderRadius(12)
           .clip(true)
@@ -635,6 +667,7 @@ export struct MarkdownText {
     }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
       .padding({ top: this.recapProse ? this.recapTopInset() : 0 })
       .onAreaChange((_before: Area, area: Area) => {
+        if (this.fitContent) return;
         const w = Number(area.width);
         if (Number.isFinite(w) && w > 0 && Math.abs(w - this.containerWidth) > 0.5) {
           this.containerWidth = w;

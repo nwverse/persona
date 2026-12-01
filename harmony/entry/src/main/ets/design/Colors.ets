@@ -123,6 +123,18 @@ class NativeColors {
   readonly exportCardDarkBubble: ResourceColor = $r('app.color.export_card_dark_bubble');
   readonly exportCardDarkOnBubble: ResourceColor = $r('app.color.export_card_dark_on_bubble');
   readonly exportCardDarkBorder: ResourceColor = $r('app.color.export_card_dark_border');
+  readonly exportCardLightBgTransparent: ResourceColor = $r('app.color.export_card_light_bg_transparent');
+  readonly exportCardLightSurfaceTransparent: ResourceColor = $r('app.color.export_card_light_surface_transparent');
+  readonly exportCardLightPress: ResourceColor = $r('app.color.export_card_light_press');
+  readonly exportCardLightSelection: ResourceColor = $r('app.color.export_card_light_selection');
+  readonly exportCardLightPositive: ResourceColor = $r('app.color.export_card_light_positive');
+  readonly exportCardLightPositiveWash: ResourceColor = $r('app.color.export_card_light_positive_wash');
+  readonly exportCardDarkBgTransparent: ResourceColor = $r('app.color.export_card_dark_bg_transparent');
+  readonly exportCardDarkSurfaceTransparent: ResourceColor = $r('app.color.export_card_dark_surface_transparent');
+  readonly exportCardDarkPress: ResourceColor = $r('app.color.export_card_dark_press');
+  readonly exportCardDarkSelection: ResourceColor = $r('app.color.export_card_dark_selection');
+  readonly exportCardDarkPositive: ResourceColor = $r('app.color.export_card_dark_positive');
+  readonly exportCardDarkPositiveWash: ResourceColor = $r('app.color.export_card_dark_positive_wash');
 }
 
 export const Colors: NativeColors = new NativeColors();
