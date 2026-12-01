@@ -57,6 +57,14 @@ export function TodoBulkBar({ bulk }: { bulk: TodoBulk }) {
               {t("todos.retry")}
             </button>
           </>
+        ) : s.undo && count === 0 ? (
+          <>
+            <span className="truncate">{t("todos.bulk_completed", { count: s.undo.count })}</span>
+            <span aria-hidden className="shrink-0 text-ink-3">·</span>
+            <button type="button" data-testid="todos-bulk-undo" onClick={s.undo.run} className="shrink-0 font-medium whitespace-nowrap text-accent-ink hover:underline">
+              {t("lib-agents.undo")}
+            </button>
+          </>
         ) : (
           <span className="truncate">{t("todos.bulk_selected", { count })}</span>
         )}

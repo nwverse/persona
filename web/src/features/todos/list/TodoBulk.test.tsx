@@ -175,7 +175,7 @@ describe("selecting several to-dos", () => {
     expect(status()).toBe(t("todos.bulk_selected", { count: 4 }));
   });
 
-  it("completes each picked to-do with its own PATCH, and one Undo reopens them all", async () => {
+  it("completes each picked to-do with its own PATCH, and one Undo on the bar (no toast over it) reopens them all", async () => {
     await selectMode();
     await press(rowButton("t1"));
     await press(rowButton("t3"));
@@ -184,10 +184,11 @@ describe("selecting several to-dos", () => {
     expect(picked()).toEqual([]);
     expect(getState().todos.filter((x) => x.done_at).map((x) => x.id).sort()).toEqual(["t1", "t3"]);
 
-    const toast = [...document.querySelectorAll<HTMLElement>("[role=status], [role=alert], div")].find((el) => el.textContent?.startsWith(t("todos.bulk_completed", { count: 2 })));
-    expect(toast).toBeTruthy();
+    // the bar says it, with Undo, where Cancel stays in reach
+    expect(q("[data-testid=todos-bulk-status]")?.textContent).toContain(t("todos.bulk_completed", { count: 2 }));
+    expect([...document.querySelectorAll("[data-toast], [role=alert]")].some((el) => el.textContent?.includes(t("todos.bulk_completed", { count: 2 })))).toBe(false);
     api.mockClear();
-    await press([...document.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === t("lib-agents.undo")).pop()!);
+    await press(q("[data-testid=todos-bulk-undo]"));
     expect(writes("PATCH").sort()).toEqual([["/todos/t1", { done: false }], ["/todos/t3", { done: false }]]);
     expect(getState().todos.filter((x) => x.done_at)).toEqual([]);
   });
@@ -255,7 +256,9 @@ describe("selecting several to-dos", () => {
     expect(writes("PATCH")).toEqual([["/todos/t3", { done: true }]]);
     expect(picked()).toEqual([]);
     expect(q("[data-testid=todo-bulk-error]")).toBeNull();
-    expect(status()).toBe(t("todos.bulk_selected", { count: 0 }));
+    // the retried complete went through: the bar offers its Undo, for that one
+    expect(status()).toContain(t("todos.bulk_completed", { count: 1 }));
+    expect(q("[data-testid=todos-bulk-undo]")).not.toBeNull();
   });
 });
 

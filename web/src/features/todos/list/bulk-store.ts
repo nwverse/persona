@@ -17,6 +17,8 @@ export type BulkState = {
   progress: { done: number; total: number } | null;
   /** What the last batch did (Retry repeats it). */
   last?: BulkAction;
+  /** A batch of completes just went through: the bar says so with Undo for a few seconds (no toast over the bar). */
+  undo?: { count: number; run: () => void } | null;
 };
 
 const OFF: BulkState = { on: false, selected: new Set(), failed: new Map(), progress: null };

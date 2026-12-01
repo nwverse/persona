@@ -15,6 +15,8 @@ import { TodoBulkStore, useBulkOn, type BulkAction } from "./bulk-store";
 
 /** How many calls are in flight at once. */
 const POOL = 4;
+/** How long a batch's Undo stays on the bar (or in the toast once the bar is gone). */
+const UNDO_MS = 5000;
 
 /** A to-do the batch leaves alone, with why (a concern is closed by its report, not by a tick). */
 class Skipped extends Error {}
@@ -98,7 +100,7 @@ export function useTodoBulk({
     const succeeded = new Set<string>();
     const completed: { todo: Todo; saved: Todo }[] = [];
     let through = 0;
-    store.set({ progress: { done: 0, total: items.length }, failed: new Map(), last: action });
+    store.set({ progress: { done: 0, total: items.length }, failed: new Map(), last: action, undo: null });
     await eachLimited(items, POOL, async (todo) => {
       if (who !== credentialOwner()) return;
       try {
@@ -139,27 +141,31 @@ export function useTodoBulk({
       store.set({ progress: null, failed, selected: new Set([...after.selected].filter((id) => !succeeded.has(id))) });
     }
     if (action.kind === "complete" && completed.length > 0) {
-      toast(t("todos.bulk_completed", { count: completed.length }), "ok", {
-        label: t("lib-agents.undo"),
-        durationMs: 4000,
-        // reopens each one still as this batch left it, as the row's own Undo does
-        run: () => {
-          let error = "";
-          void eachLimited(completed, POOL, async ({ todo, saved }) => {
-            const now = current(todo);
-            if (!now || (now.done_at ?? null) !== (saved.done_at ?? null) || (now.reopened_at ?? null) !== (saved.reopened_at ?? null)) return;
-            try {
-              const back = await updateTodo(todo.id, { done: false }, todo.manager);
-              if (back && who === credentialOwner()) putCompletion(back, todo.manager);
-            } catch (e) {
-              error = errorText(e);
-            }
-          }).then(() => {
-            if (error && who === credentialOwner()) toast(t("todos.action_failed", { error }), "error");
-            void refreshTodos().catch(() => {});
-          });
-        },
-      });
+      // reopens each one still as this batch left it, as the row's own Undo does
+      const reopen = () => {
+        let error = "";
+        void eachLimited(completed, POOL, async ({ todo, saved }) => {
+          const now = current(todo);
+          if (!now || (now.done_at ?? null) !== (saved.done_at ?? null) || (now.reopened_at ?? null) !== (saved.reopened_at ?? null)) return;
+          try {
+            const back = await updateTodo(todo.id, { done: false }, todo.manager);
+            if (back && who === credentialOwner()) putCompletion(back, todo.manager);
+          } catch (e) {
+            error = errorText(e);
+          }
+        }).then(() => {
+          if (error && who === credentialOwner()) toast(t("todos.action_failed", { error }), "error");
+          void refreshTodos().catch(() => {});
+        });
+      };
+      if (store.get().on) {
+        // on the bar, where the batch was asked for, for a few seconds: a toast there covered the bar's Cancel
+        const undo = { count: completed.length, run: () => { store.set({ undo: null }); reopen(); } };
+        store.set({ undo });
+        setTimeout(() => { if (store.get().undo === undo) store.set({ undo: null }); }, UNDO_MS);
+      } else {
+        toast(t("todos.bulk_completed", { count: completed.length }), "ok", { label: t("lib-agents.undo"), durationMs: UNDO_MS, run: reopen });
+      }
     }
     if (action.kind === "delete" && succeeded.size > 0) {
       latest.current.onDeleted?.([...succeeded]);
