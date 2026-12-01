@@ -201,6 +201,10 @@ object HubLinks {
             "sent" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
             "models" -> HubPage.Screen(query.value("purpose")?.let { ModelPurposeRoute(it, manager) }
                 ?: SettingsPageRoute(SettingsPage.ModelConfig))
+            "prompts" -> HubPage.Screen(SavedPromptsRoute)
+            "general" -> HubPage.Screen(SettingsPageRoute(SettingsPage.General))
+            "appearance" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance))
+            "advanced" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced))
             "extensions" -> HubPage.Screen(query.value("extension")?.let { ExtensionRoute(it, manager = manager) }
                 ?: SettingsPageRoute(SettingsPage.Extensions))
             "connectors" -> when (query.value("connector")) {

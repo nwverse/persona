@@ -51,6 +51,10 @@ class SettingsSheetNavigatorTest {
             override fun back() = Unit
         }
         val sheet = SettingsSheetNavigator(pages, { error("Closed before returning to Settings") }, outside)
+        sheet.navigate(SavedPromptsRoute)
+        assertEquals(listOf(SettingsRoute, SavedPromptsRoute), pages)
+        sheet.back()
+        assertEquals(listOf(SettingsRoute), pages)
         sheet.navigate(AssistantSettingsRoute)
         assertEquals(listOf(SettingsRoute, AssistantSettingsRoute), pages)
         sheet.navigate(ModelPurposeRoute("chat"))

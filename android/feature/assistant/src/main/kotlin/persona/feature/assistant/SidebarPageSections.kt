@@ -10,6 +10,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.api.SidebarPageGroup
 import persona.core.contracts.api.SidebarPrefs
+import persona.core.contracts.api.canonicalSidebarPageKey
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JBadge
 import persona.core.designsystem.JGroupItem
@@ -22,7 +23,7 @@ import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
-import persona.core.contracts.api.canonicalSidebarPageKey
+import persona.core.domain.navigation.SIDEBAR_SETTINGS_PAGE
 import persona.core.domain.navigation.arrangeSidebarSections
 
 internal data class SidebarPageEntry(
@@ -51,6 +52,7 @@ internal fun buildSidebarPageEntries(
     pages: List<NavItem>,
     onPage: (String) -> Unit,
     shadedPlace: String?,
+    onSettings: (() -> Unit)? = null,
 ): List<SidebarPageEntry> = buildList {
     if (onInbox != null) {
         add(SidebarPageEntry(
@@ -115,34 +117,22 @@ internal fun buildSidebarPageEntries(
             onClick = { onPage(page.key) },
         ))
     }
+    if (onSettings != null) {
+        add(SidebarPageEntry(
+            navKey = SIDEBAR_SETTINGS_PAGE,
+            label = stringResource(R.string.assistant_open_settings),
+            icon = PersonaIcons.settings,
+            onClick = onSettings,
+        ))
+    }
 }
 
-@Composable
-internal fun buildExtraSidebarPageEntries(
-    extraPages: Boolean,
-    onInfo: (AssistantInfo) -> Unit,
-): List<SidebarPageEntry> = if (!extraPages) emptyList() else listOf(
-    SidebarPageEntry(
-        navKey = "_session",
-        label = stringResource(AssistantInfo.Session.title),
-        icon = PersonaIcons.info,
-        onClick = { onInfo(AssistantInfo.Session) },
-    ),
-    SidebarPageEntry(
-        navKey = "_launcher",
-        label = stringResource(AssistantInfo.Launcher.title),
-        icon = PersonaIcons.run,
-        onClick = { onInfo(AssistantInfo.Launcher) },
-    ),
-)
-
 /**
- * Draws the sidebar's page sections in synced user order and groups, folding hidden and overflow extension pages
- * into an expandable More section at the end of the default Pages group.
+ * Draws the sidebar's page sections in synced user order and groups, folding secondary and unplaced pages into an
+ * expandable More section at the end of the default Pages group (single source of truth with Web `sidebar-pages.ts`).
  */
 internal fun LazyListScope.sidebarPageSections(
     entries: List<SidebarPageEntry>,
-    extraEntries: List<SidebarPageEntry>,
     prefs: SidebarPrefs,
     drawer: Boolean,
     merged: Boolean,
@@ -156,11 +146,11 @@ internal fun LazyListScope.sidebarPageSections(
         groupOf = { it.group },
     )
     val visibleSections = arranged.sections.filter { section ->
-        section.pages.isNotEmpty() || (section.id == "" && (arranged.more.isNotEmpty() || extraEntries.isNotEmpty()))
+        section.pages.isNotEmpty() || (section.id == "" && arranged.more.isNotEmpty())
     }
     val singleDefaultSection = visibleSections.size == 1 && visibleSections[0].id == "" && visibleSections[0].title == null
     if (singleDefaultSection && !drawer && !merged) {
-        item(key = "sidebar-pages-legacy-header") { JSectionHeader(stringResource(R.string.assistant_more)) }
+        item(key = "sidebar-pages-legacy-header") { JSectionHeader(stringResource(R.string.assistant_sidebar_pages)) }
     }
     visibleSections.forEach { section ->
         val isDefaultGroup = section.id == ""
@@ -170,7 +160,7 @@ internal fun LazyListScope.sidebarPageSections(
                 JSectionHeader(heading, sub = merged)
             }
         }
-        val groupPages = if (isDefaultGroup) section.pages + extraEntries else section.pages
+        val groupPages = section.pages
         val hasMore = isDefaultGroup && arranged.more.isNotEmpty()
         val expandedMoreCount = if (hasMore && moreExpanded) arranged.more.size else 0
         val totalRows = groupPages.size + (if (hasMore) 1 else 0) + expandedMoreCount

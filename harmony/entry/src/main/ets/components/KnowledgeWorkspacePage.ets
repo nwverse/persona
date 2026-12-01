@@ -598,7 +598,7 @@ export struct KnowledgeWorkspacePage {
         ForEach(this.tagOptions(), (option: SelectOption, index: number) => {
           MenuItem({ content: option.value }).selected((this.workspace.tag ? '#' + this.workspace.tag : tr('knowledge_all_tags')) === option.value).selectIcon(true)
             .onClick(() => this.selectTag(index))
-        }, (option: SelectOption) => JSON.stringify(option.value))
+        }, (option: SelectOption) => String(option.value))
       }
     }.width(Tokens.popupWidth)
   }
@@ -629,7 +629,7 @@ export struct KnowledgeWorkspacePage {
       Text(hit.entry.title || hit.entry.id).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
       Text(this.kindLabel(hit.entry.path) + ' · ' + String(hit.count)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
       ForEach(hit.hits.slice(0,2), (line:string,index:number) => Text(line).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary)
-        .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}), (line:string,index:number) => JSON.stringify([index, line]))
+        .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}), (line:string,index:number) => String(index) + ':' + line)
     }.width('100%').padding(14).alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -758,6 +758,7 @@ export struct KnowledgeWorkspacePage {
         if (!this.landingMenu && !this.separateTagLine() && !this.workspace.query.trim() && (this.workspace.tags.length || this.workspace.tag))
           Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.filter).fontSize('16vp').fontColor([Colors.link]) }
             .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('knowledge_filter_tag')+' · '+(this.workspace.tag || tr('knowledge_all_tags')))
+            .responseRegion(ButtonStyles.touchRegion(38))
             .bindMenu(this.knowledgeFilters).id('knowledge.filters')
       }.width('100%').onAreaChange((_:Area,area:Area)=>{this.filterWidth=Number(area.width);})
       if (!this.workspace.query.trim()) {
@@ -822,7 +823,7 @@ export struct KnowledgeWorkspacePage {
           }
         }
 
-      }.width('100%').height('100%') }.onRefreshing(() => {
+      }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
     }.width('100%').height('100%').padding({left:this.knowledgeSidePadding(),right:this.knowledgeSidePadding(),top:this.landingMenu ? 4 : 6,bottom:8}).backgroundColor(Colors.grouped)
@@ -900,6 +901,7 @@ export struct KnowledgeWorkspacePage {
 
   @Builder recordingHome() {
     Column({space:6}) {
+      Refresh({ refreshing: $$this.refreshing }) {
       List() {
         ListItem() {
           Column() {
@@ -993,7 +995,7 @@ export struct KnowledgeWorkspacePage {
               .shadow(PhoneStyle.cardElevation(this.environment.dark))
               .onClick(() => { Haptics.tap(); this.openRecording(entry.id); }).id('recordings.local.' + entry.id)
           }.margin({top:10})
-        }, (entry:KnowledgeRecordingEntry) => JSON.stringify([entry.id,entry.title,entry.duration,entry.uploadState,entry.transcriptionState]))
+        }, (entry:KnowledgeRecordingEntry) => entry.id + ':' + entry.title + ':' + String(entry.duration) + ':' + entry.uploadState + ':' + entry.transcriptionState)
         if (this.demoRecordingEntries().length > 0) ListItem() {
           PhoneSectionTitle({ text: tr('knowledge_kind_recordings'), trailing: String(this.demoRecordingEntries().length) })
         }.margin({ top: 18 })
@@ -1010,7 +1012,11 @@ export struct KnowledgeWorkspacePage {
             .shadow(PhoneStyle.cardElevation(this.environment.dark))
             .onClick(() => { Haptics.tap(); this.onAllMeetings(); }).id('recordings.all')
         }.margin({top:18})
-      }.width('100%').contentStartOffset(35).layoutWeight(1).id('recordings.list')
+      }.cachedCount(5).width('100%').height('100%').contentStartOffset(35).id('recordings.list')
+      }.layoutWeight(1).width('100%').onRefreshing(() => {
+        this.refreshing = true;
+        this.workspace.refresh().finally(() => { this.refreshing = false; });
+      })
       if (this.model.isRecordingModuleAllowed() || this.recording.canStop()) {
         Row() {
           Button({type:ButtonType.Capsule}) {
@@ -1165,13 +1171,13 @@ export struct KnowledgeWorkspacePage {
         Text(tr('knowledge_search_matches')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
         ForEach(this.workspace.matches, (match: Record<string, Object>, index: number) => Text(Wire.text(match, 'line'))
           .fontSize(Tokens.meta).width('100%').id('knowledge.match.' + String(index)),
-          (match: Record<string, Object>, index: number) => JSON.stringify([index, Wire.text(match, 'id'), JSON.stringify(match)]))
+          (match: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(match, 'id') + ':' + Wire.text(match, 'line'))
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
     if (Wire.strings(this.workspace.detail, 'log').length) {
       Column({ space: Tokens.gap }) { Text(tr('knowledge_timeline')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
         ForEach(Wire.strings(this.workspace.detail, 'log').slice().reverse(), (line: string, index: number) => Text(line).fontSize(Tokens.meta).width('100%')
-          .id('knowledge.timeline.' + String(index)), (line: string, index: number) => JSON.stringify([index, line]))
+          .id('knowledge.timeline.' + String(index)), (line: string, index: number) => String(index) + ':' + line)
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
   }
@@ -1222,6 +1228,7 @@ export struct KnowledgeWorkspacePage {
         Button({type:ButtonType.Normal}) {
           Text(tr('ks_undo')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium).fontColor(Colors.link)
         }.height(32).padding(0).backgroundColor(Color.Transparent).enabled(!this.workspace.busy)
+          .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
           .accessibilityText(tr('ks_undo')).onClick(() => { this.undoFacts().catch(() => {}); }).id('knowledge.facts.undo')
       }.constraintSize({maxWidth:'94%',minHeight:44}).margin({top:8}).padding({left:16,right:16,top:4,bottom:4})
         .backgroundColor(Colors.surface).borderRadius(Tokens.radiusCapsule)
@@ -1491,12 +1498,12 @@ export struct KnowledgeWorkspacePage {
                     Button(Wire.text(source,'name') || Wire.text(source,'id'),{buttonStyle:ButtonStyleMode.TEXTUAL})
                       .fontSize(14).fontColor(Colors.link).onClick(() => this.openRelated(source))
                   }
-                }, (source:Record<string,Object>) => JSON.stringify([Wire.text(source,'kind'),Wire.text(source,'id')]))
+                }, (source:Record<string,Object>) => Wire.text(source,'kind') + ':' + Wire.text(source,'id') + ':' + Wire.text(source,'name'))
               }.width('100%').alignItems(HorizontalAlign.Start).padding(14).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
                 .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
                 .shadow(PhoneStyle.cardElevation(this.environment.dark))
                 .id('knowledge.point.' + Wire.text(point,'id'))
-            }, (point:Record<string,Object>) => JSON.stringify(point))
+            }, (point:Record<string,Object>, index: number) => String(index) + ':' + Wire.text(point,'id') + ':' + Wire.text(point,'text') + ':' + Wire.text(point,'when'))
           }
           if (this.workspace.selected.path === 'recordings' && this.importedMeeting()) {
             Button({type:ButtonType.Normal}) {
@@ -1579,7 +1586,7 @@ export struct KnowledgeWorkspacePage {
           Column({ space: Tokens.gap }) {
             Text(tr('knowledge_related_moments')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
             ForEach(Wire.rows(this.workspace.detail, 'moments'), (moment: Record<string, Object>) => Button({ type: ButtonType.Normal }) { this.navigationLabel(Wire.text(moment, 'author') + ' · ' + Wire.text(moment, 'text')) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding(0).width('100%').onClick(() => this.loadMoment(Wire.text(moment, 'id'))).id('knowledge.moment.' + Wire.text(moment, 'id')),
-              (moment: Record<string, Object>, index: number) => JSON.stringify([index, Wire.text(moment, 'id'), JSON.stringify(moment)]))
+              (moment: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(moment, 'id') + ':' + Wire.text(moment, 'text'))
             if (this.momentText) MarkdownText({ text: this.momentText, onLink: (url: string) => this.openSafeLink(url) })
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
@@ -1604,7 +1611,7 @@ export struct KnowledgeWorkspacePage {
         Text(tr('knowledge_related')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontWeight(FontWeight.Medium)
         ForEach(Wire.rows(detail.value, 'links'), (item: Record<string, Object>) => {
           Button({ type: ButtonType.Normal }) { this.navigationLabel(Wire.text(item, 'title', Wire.text(item, 'id'))) }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).padding(0).width('100%').onClick(() => this.openRelated(item)).id('knowledge.related.' + Wire.text(item, 'kind') + '.' + Wire.text(item, 'id'))
-        }, (item: Record<string, Object>, index: number) => JSON.stringify([index, Wire.text(item, 'kind') + '/' + Wire.text(item, 'id'), JSON.stringify(item)]))
+        }, (item: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(item, 'kind') + '/' + Wire.text(item, 'id') + ':' + Wire.text(item, 'title'))
       }.width('100%').alignItems(HorizontalAlign.Start)
     }
   }
@@ -1897,7 +1904,7 @@ export struct KnowledgeWorkspacePage {
           Row({ space: Tokens.gap }) { Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
             Text(Wire.text(action, 'what')).fontSize(Tokens.meta).layoutWeight(1)
           }.width('100%').id('knowledge.minutes.action.' + Wire.text(action, 'id'))
-        }, (action: Record<string, Object>, index: number) => JSON.stringify([index, Wire.text(action, 'id'), JSON.stringify(action)]))
+        }, (action: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what'))
         if (this.selectedActions.length) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_minutes_add_todos')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_minutes_add_todos', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_minutes_add_todos')).bindTips(tr('knowledge_minutes_add_todos')).onClick(() => this.confirmAddTodos())
       } else if (this.minutesWaitLine(detail.value).line !== 'none') {
         PersonaSectionLabel({ text: tr('knowledge_minutes') })
@@ -2103,7 +2110,7 @@ export struct KnowledgeWorkspacePage {
             )
             .alignItems(VerticalAlign.Top)
             .id('knowledge.transcript.' + String(index))
-          }, (line: TranscriptRow, index: number) => JSON.stringify([index, JSON.stringify(line)]))
+          }, (line: TranscriptRow, index: number) => String(index) + ':' + line.id + ':' + line.clock + ':' + line.speaker + ':' + String(line.bookmark) + ':' + line.text)
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)

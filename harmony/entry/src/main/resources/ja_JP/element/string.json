@@ -11431,6 +11431,354 @@
     {
       "name": "starred_count_subtitle",
       "value": "{count} 件のスター付き"
+    },
+    {
+      "name": "talk_capsule_switch_keyboard",
+      "value": "キーボードに切り替え"
+    },
+    {
+      "name": "talk_capsule_switch_hold",
+      "value": "長押し音声入力に切り替え"
+    },
+    {
+      "name": "talk_capsule_hold",
+      "value": "長押しで文字起こし"
+    },
+    {
+      "name": "talk_capsule_hold_queue",
+      "value": "長押しでメモを追加"
+    },
+    {
+      "name": "talk_capsule_hold_hint",
+      "value": "長押しして話してください"
+    },
+    {
+      "name": "talk_capsule_speak_now",
+      "value": "お話しください…"
+    },
+    {
+      "name": "talk_capsule_transcribing",
+      "value": "文字起こし中…"
+    },
+    {
+      "name": "talk_capsule_slide_cancel",
+      "value": "上にスライドでキャンセル"
+    },
+    {
+      "name": "talk_capsule_release_cancel",
+      "value": "離してキャンセル"
+    },
+    {
+      "name": "talk_capsule_slide_edit",
+      "value": "右にスライドで編集"
+    },
+    {
+      "name": "talk_capsule_release_edit",
+      "value": "離して編集"
+    },
+    {
+      "name": "talk_capsule_release_send",
+      "value": "離して送信"
+    },
+    {
+      "name": "talk_capsule_release_queue",
+      "value": "離してキューに追加"
+    },
+    {
+      "name": "talk_capsule_demo_unavailable",
+      "value": "ローカルデモでは音声認識を利用できません。"
+    },
+    {
+      "name": "topics_title",
+      "value": "話題の整理"
+    },
+    {
+      "name": "topics_badge_needs_action",
+      "value": "{count} 件の要対応トピック"
+    },
+    {
+      "name": "topics_needs_action",
+      "value": "要対応"
+    },
+    {
+      "name": "topics_handed_off",
+      "value": "引き継ぎ済み"
+    },
+    {
+      "name": "topics_resolved",
+      "value": "解決済み"
+    },
+    {
+      "name": "topics_other",
+      "value": "その他"
+    },
+    {
+      "name": "topics_fresh",
+      "value": "記録されたトピックは最新です"
+    },
+    {
+      "name": "topics_stale",
+      "value": "新しい内容の整理待ちです"
+    },
+    {
+      "name": "topics_incomplete",
+      "value": "このレビューは未完了です"
+    },
+    {
+      "name": "topics_error",
+      "value": "前回の整理に失敗しました"
+    },
+    {
+      "name": "topics_unknown",
+      "value": "レビュー状態が不明です"
+    },
+    {
+      "name": "topics_unavailable",
+      "value": "トピック整理は利用できません"
+    },
+    {
+      "name": "topics_pending_delivery",
+      "value": "配信待ち"
+    },
+    {
+      "name": "topics_todo_unknown",
+      "value": "タスク状態不明"
+    },
+    {
+      "name": "topics_todo_unavailable",
+      "value": "タスクを利用できません"
+    },
+    {
+      "name": "topics_todo_failed_start",
+      "value": "開始に失敗"
+    },
+    {
+      "name": "topics_todo_canceled",
+      "value": "キャンセル済み"
+    },
+    {
+      "name": "topics_view_message",
+      "value": "メッセージを表示"
+    },
+    {
+      "name": "topics_open_todo",
+      "value": "タスクを開く"
+    },
+    {
+      "name": "topics_reopen",
+      "value": "再開"
+    },
+    {
+      "name": "topics_mark_resolved",
+      "value": "解決済みにする"
+    },
+    {
+      "name": "topics_delete_title",
+      "value": "トピックを削除しますか？"
+    },
+    {
+      "name": "topics_add_title",
+      "value": "見落としトピックを追加"
+    },
+    {
+      "name": "topics_add_placeholder",
+      "value": "話し合った内容または要対応事項"
+    },
+    {
+      "name": "topics_resolve_title",
+      "value": "トピックを解決済みにする"
+    },
+    {
+      "name": "topics_outcome_placeholder",
+      "value": "結果を一言で（例：完了・見送り）"
+    },
+    {
+      "name": "topics_outcome_completed",
+      "value": "完了"
+    },
+    {
+      "name": "topics_outcome_declined",
+      "value": "見送りに決定"
+    },
+    {
+      "name": "conversation_topics_conflict",
+      "value": "別の場所で更新されました。最新版を読み込みます。"
+    },
+    {
+      "name": "needs_time_minutes_ago",
+      "value": "{n} 分前"
+    },
+    {
+      "name": "needs_time_hours_ago",
+      "value": "{n} 時間前"
+    },
+    {
+      "name": "needs_time_asked",
+      "value": "{when} に質問"
+    },
+    {
+      "name": "needs_time_due",
+      "value": "期限 {time}"
+    },
+    {
+      "name": "needs_time_left_under_min",
+      "value": "残り 1 分未満"
+    },
+    {
+      "name": "needs_time_left_span",
+      "value": "残り {span}"
+    },
+    {
+      "name": "needs_time_just_overdue",
+      "value": "期限超過直後"
+    },
+    {
+      "name": "needs_time_overdue_span",
+      "value": "{span} 超過"
+    },
+    {
+      "name": "needs_time_still_waiting",
+      "value": "待機中"
+    },
+    {
+      "name": "needs_time_unit_minutes",
+      "value": "{n} 分"
+    },
+    {
+      "name": "needs_time_unit_hours",
+      "value": "{n} 時間"
+    },
+    {
+      "name": "needs_time_unit_days",
+      "value": "{n} 日"
+    },
+    {
+      "name": "inbox_try_again",
+      "value": "再試行"
+    },
+    {
+      "name": "agents_keep_seen_unread",
+      "value": "既読の未読行をその場に保持"
+    },
+    {
+      "name": "agents_keep_seen_unread_hint",
+      "value": "未読フィルターから開いた行を、更新またはクリアまでその場に残します。"
+    },
+    {
+      "name": "agents_clear_seen",
+      "value": "既読をクリア ({count})"
+    },
+    {
+      "name": "close_space_menu",
+      "value": "スペースを閉じる…"
+    },
+    {
+      "name": "close_space_title",
+      "value": "「{name}」を閉じますか？"
+    },
+    {
+      "name": "close_space_workspace",
+      "value": "ワークスペース"
+    },
+    {
+      "name": "close_space_workspace_closes",
+      "value": "ターミナルワークスペースを閉じ、シェルを停止します。フォルダ・ファイル・ブランチは保持されます。"
+    },
+    {
+      "name": "close_space_workspace_stays",
+      "value": "ワークスペースは開いたままになります。"
+    },
+    {
+      "name": "close_space_dirty",
+      "value": "{count} 件の未コミット変更はフォルダに残ります。"
+    },
+    {
+      "name": "close_space_footer",
+      "value": "閉じた Agent はアーカイブへ移動します。10 分以内なら元に戻せます。"
+    },
+    {
+      "name": "close_space_blocked",
+      "value": "実行中の Agent があるため、完了または停止後に閉じてください。"
+    },
+    {
+      "name": "close_space_confirm",
+      "value": "スペースを閉じる"
+    },
+    {
+      "name": "close_space_done",
+      "value": "スペースを閉じました"
+    },
+    {
+      "name": "close_space_undone",
+      "value": "{count} 件の Agent を復元しました"
+    },
+    {
+      "name": "close_space_undone_partly",
+      "value": "一部の Agent を復元できませんでした。アーカイブから復元してください。"
+    },
+    {
+      "name": "close_space_agent_closes",
+      "value": "終了します"
+    },
+    {
+      "name": "close_space_agent_archives",
+      "value": "停止中：アーカイブへ移動"
+    },
+    {
+      "name": "close_space_agent_gone",
+      "value": "すでに終了"
+    },
+    {
+      "name": "close_space_agent_stays",
+      "value": "開いたまま維持"
+    },
+    {
+      "name": "close_space_too_old",
+      "value": "この Hub はスペースの終了に未対応です。"
+    },
+    {
+      "name": "chat_unread_separator",
+      "value": "ここから未読メッセージ"
+    },
+    {
+      "name": "chat_turn_prev",
+      "value": "前の質問へ"
+    },
+    {
+      "name": "chat_turn_next",
+      "value": "次の質問へ"
+    },
+    {
+      "name": "session_tools_control_fitted",
+      "value": "スマホ最適化 {cols}×{rows}"
+    },
+    {
+      "name": "session_tools_control_taken_back",
+      "value": "ホストに制御が戻されました。"
+    },
+    {
+      "name": "terminal_taken_back",
+      "value": "ホストに制御が戻されました。"
+    },
+    {
+      "name": "topics_empty",
+      "value": "トピックはまだありません。"
+    },
+    {
+      "name": "space_changed",
+      "value": "閉じる前にスペースが変更されました。更新してやり直してください。"
+    },
+    {
+      "name": "inbox_retry_stale",
+      "value": "この受信トレイ項目は更新されました。"
+    },
+    {
+      "name": "inbox_retry_disabled",
+      "value": "設定またはポリシーでアシスタント処理が無効になっています。"
+    },
+    {
+      "name": "inbox_reply_policy_blocked",
+      "value": "返信ポリシーによりこの項目の自動再試行が制限されています。"
     }
   ]
 }

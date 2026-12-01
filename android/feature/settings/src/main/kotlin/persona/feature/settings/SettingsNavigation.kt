@@ -42,6 +42,8 @@ fun SettingsPage.toInitialPage(): String = when (this) {
     SettingsPage.StandingAuthorizations -> "standing-authorizations"
     SettingsPage.DigitalAssistant -> "digital-assistant"
     SettingsPage.SidebarPages -> "sidebar-pages"
+    SettingsPage.General -> "general"
+    SettingsPage.Advanced -> "advanced"
 }
 
 /** The legacy ledger page opens at its new location; the root and unknown names have no destination. */
@@ -64,7 +66,7 @@ internal fun isAssistantSettingsPage(page: String): Boolean =
 /** Whether the settings destination [key] is one of the current assistant's (its pages and what they open). */
 fun isAssistantSettingsDestination(key: androidx.navigation3.runtime.NavKey): Boolean = when (key) {
     is persona.core.navigation.SettingsPageRoute -> key.page in assistantPages
-    persona.core.navigation.AssistantSettingsRoute, is persona.core.navigation.ModelPurposeRoute, is persona.core.navigation.ModelProviderRoute,
+    persona.core.navigation.AssistantSettingsRoute, persona.core.navigation.SavedPromptsRoute, is persona.core.navigation.ModelPurposeRoute, is persona.core.navigation.ModelProviderRoute,
     is persona.core.navigation.ExtensionRoute, is persona.core.navigation.ExtensionUiRoute, persona.core.navigation.ExtensionMarketRoute,
     is persona.core.navigation.ExtensionCatalogRoute, persona.core.navigation.ExtensionMarketsRoute, is persona.core.navigation.ConnectorRoute,
     is persona.core.navigation.ChannelRoute -> true

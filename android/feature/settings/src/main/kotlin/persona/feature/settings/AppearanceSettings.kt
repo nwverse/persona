@@ -150,7 +150,8 @@ private fun SeenAgentsOptions(settings: AgentListDisplaySettings) {
 
 @Composable
 private fun SidebarOptions(store: AppStyleStore) {
-    val current by store.sidebar.collectAsState()
+    val picked by store.sidebarChoice.collectAsState()
+    val current = SidebarLayout.effective(picked, LocalWindowLayout.current.regular)
     JSectionHeader(stringResource(R.string.settings_sidebar))
     JSegmented(
         listOf(
@@ -161,6 +162,15 @@ private fun SidebarOptions(store: AppStyleStore) {
         { store.setSidebar(SidebarLayout.entries[it]) },
         modifier = Modifier.testTag("settings-sidebar-layout"),
     )
+    if (picked == null) {
+        Spacer(Modifier.height(Tokens.Space.s))
+        Text(
+            stringResource(R.string.settings_sidebar_auto_hint),
+            style = PersonaTheme.type.caption,
+            color = PersonaTheme.palette.ink3,
+            modifier = Modifier.testTag("settings-sidebar-auto-hint"),
+        )
+    }
 }
 
 @Composable

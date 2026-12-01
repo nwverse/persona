@@ -53,4 +53,13 @@
     <string name="settings_use_herdr_tab_name_hint">エージェントが動いているタブの名前を表示します。この設定はデバイス間で同期されます。</string>
     <string name="settings_herdr_tab_name_saving">セッション名の設定を保存中…</string>
     <string name="settings_herdr_tab_name_retry">再試行</string>
+    <string name="settings_home_prompts">保存したプロンプト</string>
+    <string name="settings_home_prompts_detail">どのチャットでも / で呼び出せるプロンプト</string>
+    <string name="settings_search_prompts_aliases">保存したプロンプト 保存済みプロンプト プロンプト スラッシュ / テンプレート 定型文</string>
+    <string name="settings_home_general">一般</string>
+    <string name="settings_home_general_detail">言語、サイドバー、翻訳、このアプリについて</string>
+    <string name="settings_search_general_aliases">一般 言語 サイドバー ナビゲーション 翻訳 このアプリについて 更新 バージョン</string>
+    <string name="settings_home_advanced">詳細</string>
+    <string name="settings_home_advanced_detail">アシスタント、デバイス、受信箱の設定</string>
+    <string name="settings_search_advanced_aliases">詳細 アシスタント 管理 デバイス ペアリング ネイティブチャット 受信箱</string>
 </resources>

@@ -33,7 +33,6 @@ data class SidebarOrganizerPage(
     val label: String,
     val icon: PhIcon,
     val group: SidebarPageGroup? = null,
-    val locked: Boolean = false,
 )
 
 data class SettingsServices(

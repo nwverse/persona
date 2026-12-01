@@ -24,6 +24,8 @@ class SettingsSearchAliasesTest {
             Triple(SettingsPage.Diagnostics, R.string.settings_home_connection, listOf(R.string.settings_diag_title, R.string.settings_hub_address, R.string.settings_row_pairing)),
             Triple(SettingsPage.About, R.string.settings_home_about, listOf(R.string.settings_about_persona, R.string.settings_update_check)),
             Triple(SettingsPage.Connectors, R.string.settings_section_connectors, listOf(R.string.settings_sent_title, R.string.settings_phone_data_title)),
+            Triple(SettingsPage.General, R.string.settings_home_general, listOf(R.string.settings_language_title, R.string.settings_sidebar_pages_title, R.string.settings_translation_title, R.string.settings_home_about)),
+            Triple(SettingsPage.Advanced, R.string.settings_home_advanced, listOf(R.string.settings_managers_title, R.string.settings_devices_title, R.string.settings_update_v7_native_title)),
         )
         for (language in listOf("en", "zh-CN", "ja")) {
             val config = Configuration(context.resources.configuration).apply { setLocale(Locale.forLanguageTag(language)) }

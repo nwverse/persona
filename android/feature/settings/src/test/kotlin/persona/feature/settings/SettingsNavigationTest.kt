@@ -7,6 +7,7 @@ import persona.core.navigation.ChatRoute
 import persona.core.navigation.ConnectorRoute
 import persona.core.navigation.ManagerRoute
 import persona.core.navigation.ModelPurposeRoute
+import persona.core.navigation.SavedPromptsRoute
 import persona.core.navigation.SettingsPage
 import persona.core.navigation.SettingsPageRoute
 import persona.core.navigation.SettingsRoute
@@ -52,6 +53,8 @@ class SettingsNavigationTest {
             SettingsPage.StandingAuthorizations to "standing-authorizations",
             SettingsPage.DigitalAssistant to "digital-assistant",
             SettingsPage.SidebarPages to "sidebar-pages",
+            SettingsPage.General to "general",
+            SettingsPage.Advanced to "advanced",
         )
         assertEquals(SettingsPage.entries.toSet(), pages.keys)
         assertEquals(pages.size, pages.values.toSet().size)
@@ -81,7 +84,7 @@ class SettingsNavigationTest {
             assertEquals(page.name, page in assistants, isAssistantSettingsDestination(SettingsPageRoute(page)))
             assertEquals(page.name, page in assistants, isAssistantSettingsPage(page.toInitialPage()))
         }
-        listOf(AssistantSettingsRoute, ModelPurposeRoute("agent.triage", "m-2"), ConnectorRoute("github", "m-2"))
+        listOf(AssistantSettingsRoute, SavedPromptsRoute, ModelPurposeRoute("agent.triage", "m-2"), ConnectorRoute("github", "m-2"))
             .forEach { assertTrue("$it", isAssistantSettingsDestination(it)) }
         listOf(SettingsRoute, ManagerRoute("m-2")).forEach { assertFalse("$it", isAssistantSettingsDestination(it)) }
         assertTrue(isAssistantSettingsPage("connector/github"))
@@ -94,6 +97,9 @@ class SettingsNavigationTest {
         val sheet = mutableListOf<NavKey>(SettingsRoute, SettingsPageRoute(SettingsPage.Connectors), ConnectorRoute("github", "m-2"))
         assertTrue(closeAssistantSettings(sheet))
         assertEquals(listOf<NavKey>(SettingsRoute), sheet)
+        val promptsSheet = mutableListOf<NavKey>(SettingsRoute, SavedPromptsRoute)
+        assertTrue(closeAssistantSettings(promptsSheet))
+        assertEquals(listOf<NavKey>(SettingsRoute), promptsSheet)
         // A tab a link pushed Settings › Mail onto (its add form in place): back to the chat it came from.
         val tab = mutableListOf<NavKey>(AssistantRoute, ChatRoute("server", "s1"), SettingsPageRoute(SettingsPage.Mail))
         assertTrue(closeAssistantSettings(tab))

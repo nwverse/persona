@@ -11431,6 +11431,354 @@
     {
       "name": "starred_count_subtitle",
       "value": "{count} 条星标"
+    },
+    {
+      "name": "talk_capsule_switch_keyboard",
+      "value": "切换到键盘"
+    },
+    {
+      "name": "talk_capsule_switch_hold",
+      "value": "切换到按住说话"
+    },
+    {
+      "name": "talk_capsule_hold",
+      "value": "按住说话"
+    },
+    {
+      "name": "talk_capsule_hold_queue",
+      "value": "按住补充说明"
+    },
+    {
+      "name": "talk_capsule_hold_hint",
+      "value": "请按住说话"
+    },
+    {
+      "name": "talk_capsule_speak_now",
+      "value": "请开始说话…"
+    },
+    {
+      "name": "talk_capsule_transcribing",
+      "value": "正在转写…"
+    },
+    {
+      "name": "talk_capsule_slide_cancel",
+      "value": "上滑取消"
+    },
+    {
+      "name": "talk_capsule_release_cancel",
+      "value": "松开取消"
+    },
+    {
+      "name": "talk_capsule_slide_edit",
+      "value": "右滑编辑"
+    },
+    {
+      "name": "talk_capsule_release_edit",
+      "value": "松开编辑文字"
+    },
+    {
+      "name": "talk_capsule_release_send",
+      "value": "松开发送"
+    },
+    {
+      "name": "talk_capsule_release_queue",
+      "value": "松开加入队列"
+    },
+    {
+      "name": "talk_capsule_demo_unavailable",
+      "value": "本地演示模式下语音转写不可用。"
+    },
+    {
+      "name": "topics_title",
+      "value": "讨论主题"
+    },
+    {
+      "name": "topics_badge_needs_action",
+      "value": "{count} 个主题待处理"
+    },
+    {
+      "name": "topics_needs_action",
+      "value": "待处理"
+    },
+    {
+      "name": "topics_handed_off",
+      "value": "已转交"
+    },
+    {
+      "name": "topics_resolved",
+      "value": "已解决"
+    },
+    {
+      "name": "topics_other",
+      "value": "其他"
+    },
+    {
+      "name": "topics_fresh",
+      "value": "已记录主题均为最新"
+    },
+    {
+      "name": "topics_stale",
+      "value": "有新内容等待整理"
+    },
+    {
+      "name": "topics_incomplete",
+      "value": "当前整理尚未完整"
+    },
+    {
+      "name": "topics_error",
+      "value": "上次整理失败"
+    },
+    {
+      "name": "topics_unknown",
+      "value": "整理状态未知"
+    },
+    {
+      "name": "topics_unavailable",
+      "value": "当前暂不支持对话主题整理"
+    },
+    {
+      "name": "topics_pending_delivery",
+      "value": "等待送达"
+    },
+    {
+      "name": "topics_todo_unknown",
+      "value": "待办状态未知"
+    },
+    {
+      "name": "topics_todo_unavailable",
+      "value": "关联待办不可用"
+    },
+    {
+      "name": "topics_todo_failed_start",
+      "value": "启动失败"
+    },
+    {
+      "name": "topics_todo_canceled",
+      "value": "已取消"
+    },
+    {
+      "name": "topics_view_message",
+      "value": "查看原消息"
+    },
+    {
+      "name": "topics_open_todo",
+      "value": "打开待办"
+    },
+    {
+      "name": "topics_reopen",
+      "value": "重新打开"
+    },
+    {
+      "name": "topics_mark_resolved",
+      "value": "标记为已解决"
+    },
+    {
+      "name": "topics_delete_title",
+      "value": "删除该主题？"
+    },
+    {
+      "name": "topics_add_title",
+      "value": "补充遗漏主题"
+    },
+    {
+      "name": "topics_add_placeholder",
+      "value": "讨论了什么或仍需处理什么？"
+    },
+    {
+      "name": "topics_resolve_title",
+      "value": "标记主题为已解决"
+    },
+    {
+      "name": "topics_outcome_placeholder",
+      "value": "一句话结论（如已完成或决定不做）"
+    },
+    {
+      "name": "topics_outcome_completed",
+      "value": "已完成"
+    },
+    {
+      "name": "topics_outcome_declined",
+      "value": "决定不再推进"
+    },
+    {
+      "name": "conversation_topics_conflict",
+      "value": "主题列表已在别处更新，正在刷新最新版本。"
+    },
+    {
+      "name": "needs_time_minutes_ago",
+      "value": "{n} 分钟前"
+    },
+    {
+      "name": "needs_time_hours_ago",
+      "value": "{n} 小时前"
+    },
+    {
+      "name": "needs_time_asked",
+      "value": "提问于 {when}"
+    },
+    {
+      "name": "needs_time_due",
+      "value": "截止 {time}"
+    },
+    {
+      "name": "needs_time_left_under_min",
+      "value": "剩余不足 1 分钟"
+    },
+    {
+      "name": "needs_time_left_span",
+      "value": "剩余 {span}"
+    },
+    {
+      "name": "needs_time_just_overdue",
+      "value": "刚刚逾期"
+    },
+    {
+      "name": "needs_time_overdue_span",
+      "value": "已逾期 {span}"
+    },
+    {
+      "name": "needs_time_still_waiting",
+      "value": "仍在等待"
+    },
+    {
+      "name": "needs_time_unit_minutes",
+      "value": "{n} 分钟"
+    },
+    {
+      "name": "needs_time_unit_hours",
+      "value": "{n} 小时"
+    },
+    {
+      "name": "needs_time_unit_days",
+      "value": "{n} 天"
+    },
+    {
+      "name": "inbox_try_again",
+      "value": "重试处理"
+    },
+    {
+      "name": "agents_keep_seen_unread",
+      "value": "保留已读的「完成未看」条目"
+    },
+    {
+      "name": "agents_keep_seen_unread_hint",
+      "value": "从「完成未看」打开的条目会以已看状态留在原位，切换页面后不立即消失，直到刷新或清理。"
+    },
+    {
+      "name": "agents_clear_seen",
+      "value": "清理已看 ({count})"
+    },
+    {
+      "name": "close_space_menu",
+      "value": "关闭空间…"
+    },
+    {
+      "name": "close_space_title",
+      "value": "关闭“{name}”？"
+    },
+    {
+      "name": "close_space_workspace",
+      "value": "工作区"
+    },
+    {
+      "name": "close_space_workspace_closes",
+      "value": "其终端工作区将关闭，内部终端进程会停止；目录、文件与分支保持不变。"
+    },
+    {
+      "name": "close_space_workspace_stays",
+      "value": "其工作区将保持打开。"
+    },
+    {
+      "name": "close_space_dirty",
+      "value": "{count} 个文件有未提交更改，仍将保留在目录中。"
+    },
+    {
+      "name": "close_space_footer",
+      "value": "关闭的 Agent 会移至已归档列表。10 分钟内可撤销；之后可在归档列表中逐个恢复。"
+    },
+    {
+      "name": "close_space_blocked",
+      "value": "此空间中有 Agent 正在忙碌，请等待其完成或停止后再关闭空间。"
+    },
+    {
+      "name": "close_space_confirm",
+      "value": "关闭空间"
+    },
+    {
+      "name": "close_space_done",
+      "value": "空间已关闭"
+    },
+    {
+      "name": "close_space_undone",
+      "value": "已恢复 {count} 个 Agent"
+    },
+    {
+      "name": "close_space_undone_partly",
+      "value": "部分 Agent 未能恢复，请在已归档列表中逐个恢复。"
+    },
+    {
+      "name": "close_space_agent_closes",
+      "value": "将关闭"
+    },
+    {
+      "name": "close_space_agent_archives",
+      "value": "未运行：移至已归档"
+    },
+    {
+      "name": "close_space_agent_gone",
+      "value": "已不存在"
+    },
+    {
+      "name": "close_space_agent_stays",
+      "value": "保持打开"
+    },
+    {
+      "name": "close_space_too_old",
+      "value": "当前 Hub 版本暂不支持关闭空间，请先更新。"
+    },
+    {
+      "name": "chat_unread_separator",
+      "value": "以下为新消息"
+    },
+    {
+      "name": "chat_turn_prev",
+      "value": "上一轮提问"
+    },
+    {
+      "name": "chat_turn_next",
+      "value": "下一轮提问"
+    },
+    {
+      "name": "session_tools_control_fitted",
+      "value": "手机适配 {cols}×{rows}"
+    },
+    {
+      "name": "session_tools_control_taken_back",
+      "value": "控制权已被主机收回。"
+    },
+    {
+      "name": "terminal_taken_back",
+      "value": "控制权已被主机收回。"
+    },
+    {
+      "name": "topics_empty",
+      "value": "暂无议题。"
+    },
+    {
+      "name": "space_changed",
+      "value": "关闭前空间已发生变化，请刷新后重试。"
+    },
+    {
+      "name": "inbox_retry_stale",
+      "value": "该收件箱条目已更新。"
+    },
+    {
+      "name": "inbox_retry_disabled",
+      "value": "设置或策略已关闭助理自动处理。"
+    },
+    {
+      "name": "inbox_reply_policy_blocked",
+      "value": "回复策略限制了该条目的自动重试。"
     }
   ]
 }

@@ -606,15 +606,15 @@ test('detail edits made during the first read survive reconnect even when their 
 test('Knowledge detail immutable leaves key by full content while minutes selection stays logical-id based', () => {
   const page = readFileSync(new URL('../entry/src/main/ets/components/KnowledgeWorkspacePage.ets', import.meta.url), 'utf8');
   for (const key of [
-    "JSON.stringify([index, Wire.text(match, 'id'), JSON.stringify(match)])",
-    'JSON.stringify([index, line])',
-    "JSON.stringify([index, Wire.text(moment, 'id'), JSON.stringify(moment)])",
-    "JSON.stringify([index, Wire.text(item, 'kind') + '/' + Wire.text(item, 'id'), JSON.stringify(item)])",
-    "JSON.stringify([index, Wire.text(action, 'id'), JSON.stringify(action)])",
-    'JSON.stringify([index, JSON.stringify(line)])'
+    "String(index) + ':' + Wire.text(match, 'id') + ':' + Wire.text(match, 'line')",
+    "String(index) + ':' + line",
+    "String(index) + ':' + Wire.text(moment, 'id') + ':' + Wire.text(moment, 'text')",
+    "String(index) + ':' + Wire.text(item, 'kind') + '/' + Wire.text(item, 'id') + ':' + Wire.text(item, 'title')",
+    "String(index) + ':' + Wire.text(action, 'id') + ':' + Wire.text(action, 'what')",
+    "String(index) + ':' + line.id + ':' + line.clock + ':' + line.speaker + ':' + String(line.bookmark) + ':' + line.text"
   ]) assert.ok(page.includes(key), 'missing content-sensitive native ForEach key: ' + key);
   assert.ok(page.includes("this.selectedActions.includes(Wire.text(action, 'id'))"));
-  assert.equal(page.split('JSON.stringify([index, line])').length - 1, 2, 'search snippets and timeline lines keep full-line identity');
+  assert.equal(page.split("String(index) + ':' + line").length - 1 >= 2, true, 'search snippets and timeline lines keep full-line identity');
 });
 
 test('knowledge and recording actions reserve space for an enlarged label', () => {

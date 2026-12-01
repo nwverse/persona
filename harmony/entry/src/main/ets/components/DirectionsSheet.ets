@@ -38,12 +38,16 @@ import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
 export struct DirectionsSheet {
   @Require @Param model: ClientModel;
   @Param initialDirectionId: string = '';
+  @Param backRevision: number = 0;
+  @Event onCanStepBackChange: (canStepBack: boolean) => void = () => {};
   @Event onOpenSession: (row: ResourceRow) => void = () => {};
   @Event onClose: () => void = () => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private supported: boolean = true;
   @Local private loading: boolean = false;
+  @Local private pullRefreshing: boolean = false;
+  @Local private pressedDirId: string = '';
   @Local private loadError: string = '';
   @Local private directions: DirectionNode[] = [];
   @Local private selectedId: string = '';
@@ -63,7 +67,18 @@ export struct DirectionsSheet {
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.onCanStepBackChange(!!this.selectedId);
     void this.loadTree();
+  }
+
+  @Monitor('selectedId')
+  onSelectedDirectionChanged(): void {
+    this.onCanStepBackChange(!!this.selectedId);
+  }
+
+  @Monitor('backRevision')
+  onBackRequested(): void {
+    if (this.selectedId) this.selectedId = '';
   }
 
   aboutToDisappear(): void {
@@ -310,6 +325,7 @@ export struct DirectionsSheet {
         'directions.empty'
       )
     } else {
+      Refresh({ refreshing: $$this.pullRefreshing }) {
       List({ space: Tokens.spaceS }) {
         ForEach(this.directions, (dir: DirectionNode) => {
           ListItem() {
@@ -369,7 +385,7 @@ export struct DirectionsSheet {
             }
             .width('100%')
             .padding(0)
-            .backgroundColor(Colors.sheetCard)
+            .backgroundColor(this.pressedDirId === dir.id ? Colors.pressOverlay : Colors.sheetCard)
             .borderRadius(PhoneStyle.cardRadius)
             .border({
               width: PhoneStyle.surfaceEdgeWidth(0.5),
@@ -377,14 +393,24 @@ export struct DirectionsSheet {
               radius: PhoneStyle.cardRadius
             })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Down) this.pressedDirId = dir.id;
+              else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                if (this.pressedDirId === dir.id) this.pressedDirId = '';
+              }
+            })
             .onClick(() => this.openDirection(dir.id))
             .id('directions.row.' + dir.id)
           }
         }, (dir: DirectionNode) => dir.id + ':' + String(dir.running) + ':' + String(dir.tasks.length))
       }
       .width('100%')
-      .layoutWeight(1)
+      .height('100%')
       .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceL })
+      }.layoutWeight(1).width('100%').onRefreshing(() => {
+        this.pullRefreshing = true;
+        this.loadTree().finally(() => { this.pullRefreshing = false; });
+      })
     }
   }
 

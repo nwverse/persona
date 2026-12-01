@@ -15,6 +15,9 @@ internal fun settingsFormerEntryAliases(resources: Resources, page: SettingsPage
             R.string.settings_developing_title, R.string.settings_developing_export)
         SettingsPage.Diagnostics -> listOf(R.string.settings_diag_title, R.string.settings_hub_address, R.string.settings_row_pairing)
         SettingsPage.Connectors -> listOf(R.string.settings_row_mail, R.string.settings_phone_data_title, R.string.settings_sent_title, R.string.settings_row_lark)
+        SettingsPage.General -> listOf(R.string.settings_language_title, R.string.settings_sidebar_pages_title,
+            R.string.settings_translation_title, R.string.settings_home_about, R.string.settings_about_persona, R.string.settings_update_check)
+        SettingsPage.Advanced -> listOf(R.string.settings_managers_title, R.string.settings_devices_title, R.string.settings_update_v7_native_title)
         else -> emptyList()
     }
     return names.joinToString(" ") { resources.getString(it) }

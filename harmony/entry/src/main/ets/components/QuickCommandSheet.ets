@@ -37,7 +37,9 @@ export struct QuickCommandSheet {
   @Event onSelectEntry: (entry: QuickCommandEntry) => void = () => {};
   @Event onClose: () => void = () => {};
   @Local private query: string = '';
+  @Local private pressedEntryId: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
+  private searchFieldController: TextInputController = new TextInputController();
 
   private sessionInputs(): QuickSessionInput[] {
     const rows = this.model.directoryReady && this.model.directorySessions.length
@@ -228,6 +230,7 @@ export struct QuickCommandSheet {
         SymbolGlyph(this.entrySymbol(entry))
           .fontSize('15vp')
           .fontColor([entry.iconKey === 'xiaoyi' ? Colors.ai : this.toneColor(entry.tone)])
+          .symbolEffect(new PulseSymbolEffect(), !this.env.reduceMotion && entry.iconKey === 'xiaoyi')
       }
     }
     .width(32)
@@ -276,7 +279,13 @@ export struct QuickCommandSheet {
     }
     .width('100%')
     .padding(0)
-    .backgroundColor(Color.Transparent)
+    .backgroundColor(this.pressedEntryId === entry.id ? Colors.pressOverlay : Color.Transparent)
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) this.pressedEntryId = entry.id;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedEntryId === entry.id) this.pressedEntryId = '';
+      }
+    })
     .onClick(() => this.triggerEntry(entry))
     .id('quick.palette.item.' + entry.id)
   }
@@ -295,7 +304,7 @@ export struct QuickCommandSheet {
           .fontSize(Tokens.interfaceFontVp(16, this.env.fontScale))
           .fontColor([Colors.secondary])
           .flexShrink(0)
-        TextInput({ text: this.query, placeholder: tr('quick_palette_placeholder') })
+        TextInput({ text: this.query, controller: this.searchFieldController, placeholder: tr('quick_palette_placeholder') })
           .layoutWeight(1)
           .height(Tokens.controlBar - Tokens.spaceSm)
           .fontSize(Tokens.typeSecondary)
@@ -387,6 +396,7 @@ export struct QuickCommandSheet {
         .layoutWeight(1)
         .align(Alignment.TopStart)
         .scrollBar(BarState.Off)
+        .onScrollStart(() => this.searchFieldController.stopEditing())
         .animation(Motion.state(this.env.reduceMotion))
       }
     }

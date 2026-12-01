@@ -11431,6 +11431,354 @@
     {
       "name": "starred_count_subtitle",
       "value": "{count} starred"
+    },
+    {
+      "name": "talk_capsule_switch_keyboard",
+      "value": "Switch to Keyboard"
+    },
+    {
+      "name": "talk_capsule_switch_hold",
+      "value": "Switch to Hold to Talk"
+    },
+    {
+      "name": "talk_capsule_hold",
+      "value": "Hold to Transcribe"
+    },
+    {
+      "name": "talk_capsule_hold_queue",
+      "value": "Hold to Add Note"
+    },
+    {
+      "name": "talk_capsule_hold_hint",
+      "value": "Hold to speak"
+    },
+    {
+      "name": "talk_capsule_speak_now",
+      "value": "Speak now…"
+    },
+    {
+      "name": "talk_capsule_transcribing",
+      "value": "Transcribing…"
+    },
+    {
+      "name": "talk_capsule_slide_cancel",
+      "value": "Slide up to cancel"
+    },
+    {
+      "name": "talk_capsule_release_cancel",
+      "value": "Release to Cancel"
+    },
+    {
+      "name": "talk_capsule_slide_edit",
+      "value": "Slide right to edit"
+    },
+    {
+      "name": "talk_capsule_release_edit",
+      "value": "Release to Edit"
+    },
+    {
+      "name": "talk_capsule_release_send",
+      "value": "Release to Send"
+    },
+    {
+      "name": "talk_capsule_release_queue",
+      "value": "Release to Queue"
+    },
+    {
+      "name": "talk_capsule_demo_unavailable",
+      "value": "Speech recognition is unavailable in local demo mode."
+    },
+    {
+      "name": "topics_title",
+      "value": "What we talked about"
+    },
+    {
+      "name": "topics_badge_needs_action",
+      "value": "{count} topics need action"
+    },
+    {
+      "name": "topics_needs_action",
+      "value": "Needs action"
+    },
+    {
+      "name": "topics_handed_off",
+      "value": "Handed off"
+    },
+    {
+      "name": "topics_resolved",
+      "value": "Resolved"
+    },
+    {
+      "name": "topics_other",
+      "value": "Other"
+    },
+    {
+      "name": "topics_fresh",
+      "value": "Recorded topics are up to date"
+    },
+    {
+      "name": "topics_stale",
+      "value": "New content is waiting to be organized"
+    },
+    {
+      "name": "topics_incomplete",
+      "value": "This review is incomplete"
+    },
+    {
+      "name": "topics_error",
+      "value": "The last organization attempt failed"
+    },
+    {
+      "name": "topics_unknown",
+      "value": "Review status is unknown"
+    },
+    {
+      "name": "topics_unavailable",
+      "value": "Conversation review is unavailable"
+    },
+    {
+      "name": "topics_pending_delivery",
+      "value": "Waiting for delivery"
+    },
+    {
+      "name": "topics_todo_unknown",
+      "value": "To-do status unknown"
+    },
+    {
+      "name": "topics_todo_unavailable",
+      "value": "To-do unavailable"
+    },
+    {
+      "name": "topics_todo_failed_start",
+      "value": "Start failed"
+    },
+    {
+      "name": "topics_todo_canceled",
+      "value": "Canceled"
+    },
+    {
+      "name": "topics_view_message",
+      "value": "View message"
+    },
+    {
+      "name": "topics_open_todo",
+      "value": "Open to-do"
+    },
+    {
+      "name": "topics_reopen",
+      "value": "Reopen"
+    },
+    {
+      "name": "topics_mark_resolved",
+      "value": "Mark Resolved"
+    },
+    {
+      "name": "topics_delete_title",
+      "value": "Delete topic?"
+    },
+    {
+      "name": "topics_add_title",
+      "value": "Add Missed Topic"
+    },
+    {
+      "name": "topics_add_placeholder",
+      "value": "What was discussed or still needs action?"
+    },
+    {
+      "name": "topics_resolve_title",
+      "value": "Mark Topic Resolved"
+    },
+    {
+      "name": "topics_outcome_placeholder",
+      "value": "One-line outcome (e.g. done or decided not to do)"
+    },
+    {
+      "name": "topics_outcome_completed",
+      "value": "Completed"
+    },
+    {
+      "name": "topics_outcome_declined",
+      "value": "Decided not to proceed"
+    },
+    {
+      "name": "conversation_topics_conflict",
+      "value": "This review changed elsewhere. Refreshing latest version."
+    },
+    {
+      "name": "needs_time_minutes_ago",
+      "value": "{n} min ago"
+    },
+    {
+      "name": "needs_time_hours_ago",
+      "value": "{n} h ago"
+    },
+    {
+      "name": "needs_time_asked",
+      "value": "Asked {when}"
+    },
+    {
+      "name": "needs_time_due",
+      "value": "due {time}"
+    },
+    {
+      "name": "needs_time_left_under_min",
+      "value": "<1 min left"
+    },
+    {
+      "name": "needs_time_left_span",
+      "value": "{span} left"
+    },
+    {
+      "name": "needs_time_just_overdue",
+      "value": "just past due"
+    },
+    {
+      "name": "needs_time_overdue_span",
+      "value": "overdue by {span}"
+    },
+    {
+      "name": "needs_time_still_waiting",
+      "value": "still waiting"
+    },
+    {
+      "name": "needs_time_unit_minutes",
+      "value": "{n} min"
+    },
+    {
+      "name": "needs_time_unit_hours",
+      "value": "{n} h"
+    },
+    {
+      "name": "needs_time_unit_days",
+      "value": "{n} d"
+    },
+    {
+      "name": "inbox_try_again",
+      "value": "Try Again"
+    },
+    {
+      "name": "agents_keep_seen_unread",
+      "value": "Keep read Unread rows in place"
+    },
+    {
+      "name": "agents_keep_seen_unread_hint",
+      "value": "Rows opened from Unread stay visible as seen across navigation until refreshed or cleared."
+    },
+    {
+      "name": "agents_clear_seen",
+      "value": "Clear seen ({count})"
+    },
+    {
+      "name": "close_space_menu",
+      "value": "Close Space…"
+    },
+    {
+      "name": "close_space_title",
+      "value": "Close “{name}”?"
+    },
+    {
+      "name": "close_space_workspace",
+      "value": "Workspace"
+    },
+    {
+      "name": "close_space_workspace_closes",
+      "value": "Its terminal workspace closes, and the shells in it stop. The folder, its files and the branch stay."
+    },
+    {
+      "name": "close_space_workspace_stays",
+      "value": "Its workspace stays open."
+    },
+    {
+      "name": "close_space_dirty",
+      "value": "{count} files have uncommitted changes. They stay in the folder."
+    },
+    {
+      "name": "close_space_footer",
+      "value": "Closed Agents move to Archived Agents. You can undo for 10 minutes; after that, restore them there one by one."
+    },
+    {
+      "name": "close_space_blocked",
+      "value": "An Agent here is busy. Wait for it to finish or stop it, then close the space."
+    },
+    {
+      "name": "close_space_confirm",
+      "value": "Close Space"
+    },
+    {
+      "name": "close_space_done",
+      "value": "Space closed"
+    },
+    {
+      "name": "close_space_undone",
+      "value": "Restored {count} Agents"
+    },
+    {
+      "name": "close_space_undone_partly",
+      "value": "Some Agents could not be restored. Restore them from Archived Agents."
+    },
+    {
+      "name": "close_space_agent_closes",
+      "value": "Closes"
+    },
+    {
+      "name": "close_space_agent_archives",
+      "value": "Not running: moves to Archived"
+    },
+    {
+      "name": "close_space_agent_gone",
+      "value": "Already gone"
+    },
+    {
+      "name": "close_space_agent_stays",
+      "value": "Stays open"
+    },
+    {
+      "name": "close_space_too_old",
+      "value": "This hub cannot close spaces yet. Update it first."
+    },
+    {
+      "name": "chat_unread_separator",
+      "value": "New messages"
+    },
+    {
+      "name": "chat_turn_prev",
+      "value": "Previous user turn"
+    },
+    {
+      "name": "chat_turn_next",
+      "value": "Next user turn"
+    },
+    {
+      "name": "session_tools_control_fitted",
+      "value": "Phone {cols}×{rows}"
+    },
+    {
+      "name": "session_tools_control_taken_back",
+      "value": "Control was taken back by the host."
+    },
+    {
+      "name": "terminal_taken_back",
+      "value": "Control was taken back by the host."
+    },
+    {
+      "name": "topics_empty",
+      "value": "No topics yet."
+    },
+    {
+      "name": "space_changed",
+      "value": "This space changed before closing. Refresh and try again."
+    },
+    {
+      "name": "inbox_retry_stale",
+      "value": "This inbox item was updated meanwhile."
+    },
+    {
+      "name": "inbox_retry_disabled",
+      "value": "Assistant handling is disabled in settings or policy."
+    },
+    {
+      "name": "inbox_reply_policy_blocked",
+      "value": "Reply policy blocked automatic retry for this item."
     }
   ]
 }

@@ -9,6 +9,7 @@
     <string name="settings_sidebar">侧边栏</string>
     <string name="settings_sidebar_separate">分开</string>
     <string name="settings_sidebar_merged">合并</string>
+    <string name="settings_sidebar_auto_hint">未手动选择时会自动适配：平板与展开的折叠屏默认合并，手机默认分开。</string>
     <string name="settings_needs_you_auto_open">进入主对话时自动展开「要你处理」</string>
     <string name="settings_needs_you_auto_open_hint">进入主对话且有待处理事项时自动展开。底部数量胶囊始终保留，可随时手动展开或收起。</string>
     <string name="settings_return_key_sends">按回车发送</string>
