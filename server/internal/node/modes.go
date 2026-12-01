@@ -885,8 +885,11 @@ func (n *Node) tuiSetMode(ctx context.Context, id, pane, mode string) (bool, err
 // empty), so the /effort command is not appended to someone's draft.
 func tuiPromptEmpty(screen string) bool {
 	text, ok := tuiPromptText(screen)
-	return ok && (text == "" || strings.HasPrefix(text, `Try "`))
+	return ok && promptTextEmpty(text)
 }
+
+// promptTextEmpty: the box's text (tuiPromptText) is nothing typed: no text, or the new-session tip.
+func promptTextEmpty(text string) bool { return text == "" || strings.HasPrefix(text, `Try "`) }
 
 // tuiPromptText is the text of the last `❯` row of a plain screen, with the rows under it when a rule closes them (the
 // box's bottom rule: a draft that wraps or has several lines), trimmed; ok is false when no row starts with `❯`.
@@ -909,14 +912,6 @@ func tuiPromptText(screen string) (string, bool) {
 		return strings.TrimSpace(strings.Join(rows, "\n")), true
 	}
 	return "", false
-}
-
-// promptHasDraft: something the user typed sits in Claude's input box. Read with colors where the host can, so the
-// grey next-message suggestion Claude Code shows after a turn (and its new-session tip) count as empty; a plain read
-// can only tell the tip apart (tuiPromptEmpty). It types nothing, so on a plain screen any other text counts.
-func (n *Node) promptHasDraft(ctx context.Context, pane string) (bool, error) {
-	b, err := n.claudeBox(ctx, pane, false)
-	return b.draft, err
 }
 
 // boxState is Claude's input box before a command goes into it.
@@ -951,12 +946,21 @@ func (n *Node) claudeBox(ctx context.Context, pane string, probe bool) (boxState
 	if !probe {
 		return boxState{text: text, draft: true, plain: true}, nil
 	}
-	switch v, probed := n.probeClaudeBox(ctx, pane, text); {
+	b, _ := n.probedBox(ctx, pane, text)
+	return b, nil
+}
+
+// probedBox is the state of Claude's box on a plain screen showing text (not empty), told by the box probe where the
+// pane's host can probe (probeClaudeBox, whose err it passes on: the box is then unclear).
+func (n *Node) probedBox(ctx context.Context, pane, text string) (boxState, error) {
+	switch v, probed, err := n.probeClaudeBox(ctx, pane, text); {
 	case !probed:
 		return boxState{text: text, draft: true, plain: true}, nil
-	case v == boxSuggestion:
+	case err != nil:
+		return boxState{text: text, draft: true, unclear: true}, err
+	case v == boxSuggestion():
 		return boxState{text: text}, nil
-	case v == boxDraft:
+	case v == boxDraft():
 		return boxState{text: text, draft: true}, nil
 	}
 	return boxState{text: text, draft: true, unclear: true}, nil

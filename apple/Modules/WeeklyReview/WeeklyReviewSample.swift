@@ -59,6 +59,10 @@ nonisolated enum WeeklyReviewSample {
             .init(kind: .summary, title: w("The week in numbers", "这周的几个数字"), lead: w("12 done, 8 new.", "完成 12 件，新增 8 件。"), // i18n-ignore: sample hub data
                   measures: [m(w("Done", "完成"), 12, .todos), m(w("New", "新增"), 8, .todos), // i18n-ignore: sample hub data
                              m(w("Messages to Persona", "发给 Persona 的消息"), 64, .messages)]), // i18n-ignore: sample hub data
+            .init(kind: .highlights, title: w("What mattered", "这周的要点"), // i18n-ignore: sample hub data
+                  items: [.init(text: w("The sign-in redesign shipped", "登录页改版上线了"), detail: w("Tests pass; it goes out on Monday", "测试都过了，周一发布")), // i18n-ignore: sample hub data
+                          .init(text: w("The billing proposal has its outline", "账单方案有了大纲"), detail: w("Decided in the weekly sync", "周会上定下来的")), // i18n-ignore: sample hub data
+                          .init(text: w("Two days went to reviewing Agents' work", "两天主要在看 Agent 的产出"))]), // i18n-ignore: sample hub data
             .init(kind: .done, title: w("What got done", "做成了什么"), // i18n-ignore: sample hub data
                   items: [.init(text: w("Ship the sign-in redesign", "登录页改版上线"), project: "example-app", at: "2026-12-03T15:20:00+08:00"), // i18n-ignore: sample hub data
                           .init(text: w("Write the release notes", "写完发布说明"), project: "example-app", at: "2026-12-03T10:05:00+08:00"), // i18n-ignore: sample hub data
@@ -75,13 +79,20 @@ nonisolated enum WeeklyReviewSample {
             .init(kind: .rhythm, title: w("When you were active", "你什么时候在忙"), // i18n-ignore: sample hub data
                   lead: w("64 messages to Persona, most between 09:00 and 12:00.", "给 Persona 发了 64 条消息，多在 09:00 到 12:00 之间。"), // i18n-ignore: sample hub data
                   days: zip(dates, [1, 0, 3, 4, 3, 2, 2]).map { .init(date: $0, hours: hours($1)) }),
+            .init(kind: .next, title: w("First up next week", "下周先做"), // i18n-ignore: sample hub data
+                  items: [.init(text: w("Send the billing proposal", "把账单方案发出去"), detail: w("Due next week", "下周截止")), // i18n-ignore: sample hub data
+                          .init(text: w("Confirm the icons with the designer", "和设计师确认图标"))]), // i18n-ignore: sample hub data
             .init(kind: .sources, title: w("What this review read", "这份回顾读了什么"), // i18n-ignore: sample hub data
                   items: [.init(text: w("To-dos", "待办"), detail: w("42 to-dos", "42 件待办")), // i18n-ignore: sample hub data
-                          .init(text: w("When you wrote to Persona", "你给 Persona 发消息的时间"), detail: w("Times only, no text", "只看时间，不读内容"))]), // i18n-ignore: sample hub data
+                          .init(text: w("When you wrote to Persona", "你给 Persona 发消息的时间"), detail: w("Times only, no text", "只看时间，不读内容")), // i18n-ignore: sample hub data
+                          .init(text: w("What you wrote to Persona", "你对 Persona 说的话"), detail: w("64 messages", "64 条消息")), // i18n-ignore: sample hub data
+                          .init(text: w("What the Agents concluded", "Agent 的结论"), detail: w("31 turns", "31 轮")), // i18n-ignore: sample hub data
+                          .init(text: w("Chats and mail", "聊天和邮件"), detail: w("12 chats, counted per day", "12 个聊天（按天计）")), // i18n-ignore: sample hub data
+                          .init(text: w("Projects and meetings", "项目和会议"), detail: w("Project updates: 9 · Meetings: 2", "项目动态 9 条 · 会议 2 场"))]), // i18n-ignore: sample hub data
         ]
         let review = WeeklyReview(id: id, state: .ready, from: from, to: to, version: 1, title: title, updatedAt: to, pages: pages)
         let summary = WeeklyReviewSummary(id: id, state: .ready, from: from, to: to, version: 1, title: title, updatedAt: to)
-        return Sample(settings: .init(enabled: true, weekday: 5, time: "17:00", sources: .init(todos: true, assistant: true)),
+        return Sample(settings: .init(enabled: true, weekday: 5, time: "17:00", sources: .init(todos: true, assistant: true, conversations: true, agents: true, chats: true, knowledge: true)),
                       list: [summary], review: review)
     }
     #endif
