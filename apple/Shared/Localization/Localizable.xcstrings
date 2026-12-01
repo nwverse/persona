@@ -14819,6 +14819,29 @@
         }
       }
     },
+    "%lld rewound histories · View": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld rewound histories · View"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "巻き戻した履歴 %lld 件 · 表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已回退 %lld 段历史 · 查看"
+          }
+        }
+      }
+    },
     "%lld running": {
       "localizations": {
         "en": {
@@ -18132,6 +18155,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "会議の発言 1 件"
+          }
+        }
+      }
+    },
+    "1 rewound history · View": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 rewound history · View"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "巻き戻した履歴 1 件 · 表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已回退 1 段历史 · 查看"
           }
         }
       }
@@ -32643,6 +32689,29 @@
       },
       "extractionState": "manual"
     },
+    "Archived [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アーカイブ済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档"
+          }
+        }
+      }
+    },
     "Are you still there? Say what you'd like to do, or say “hang up”.": {
       "localizations": {
         "en": {
@@ -36893,6 +36962,29 @@
         }
       }
     },
+    "Before summary [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before summary"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要約より前"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "早于上下文压缩"
+          }
+        }
+      }
+    },
     "Behind pace": {
       "localizations": {
         "en": {
@@ -40976,6 +41068,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Can't edit right now (%@).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can't edit right now (%@)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今は編集できません（%@）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前暂时无法编辑（%@）。"
+          }
+        }
+      }
     },
     "Can't find the app's main window": {
       "localizations": {
@@ -52997,6 +53112,29 @@
       },
       "extractionState": "manual"
     },
+    "Confirm & send": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm & send"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認して送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认并发送"
+          }
+        }
+      }
+    },
     "Confirm Card Action": {
       "localizations": {
         "en": {
@@ -60314,6 +60452,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Couldn't load previous version: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load previous version: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴バージョンを読み込めませんでした：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载历史版本：%@"
+          }
+        }
+      }
     },
     "Couldn't load replies": {
       "localizations": {
@@ -75286,6 +75447,29 @@
         }
       }
     },
+    "Earlier engine [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Earlier engine"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジン切替前"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换引擎之前"
+          }
+        }
+      }
+    },
     "Earlier messages compacted": {
       "localizations": {
         "en": {
@@ -75834,6 +76018,29 @@
       },
       "extractionState": "manual"
     },
+    "Edit as new [Message Menu]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit as new"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集して再送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑并重发"
+          }
+        }
+      }
+    },
     "Edit candidate": {
       "localizations": {
         "en": {
@@ -75878,6 +76085,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Edit message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージを編集"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑消息"
+          }
+        }
+      }
     },
     "Edit name": {
       "extractionState": "manual",
@@ -76016,6 +76246,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Edited, version %lld of %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edited, version %1$lld of %2$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集済み、全%2$lld版中%1$lld版目"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已编辑，当前第 %1$lld 版，共 %2$lld 版"
+          }
+        }
+      }
     },
     "Editing %@ [Work Line]": {
       "localizations": {
@@ -86940,6 +87193,29 @@
       },
       "extractionState": "manual"
     },
+    "Go back to before this message. Tasks, messages, or settings already issued won't be undone.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go back to before this message. Tasks, messages, or settings already issued won't be undone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメッセージの前に巻き戻します。開始済みのタスク、送信済みメッセージ、変更済み設定は元に戻りません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回退到这条消息之前。已发出的任务、消息和设置不会撤销。"
+          }
+        }
+      }
+    },
     "Go back to before this message: everything after it is removed from Claude, and this message goes back into the input box.": {
       "localizations": {
         "en": {
@@ -88059,6 +88335,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有静音、折叠或标为完成的群"
+          }
+        }
+      }
+    },
+    "Guest conversation [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guest conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ゲスト会話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "访客对话"
           }
         }
       }
@@ -92466,6 +92765,29 @@
         }
       }
     },
+    "Image only [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画像のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅图片消息"
+          }
+        }
+      }
+    },
     "Image sent to %@'s clipboard": {
       "extractionState": "manual",
       "localizations": {
@@ -92535,6 +92857,29 @@
         }
       }
     },
+    "Images from this message will be kept.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Images from this message will be kept."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメッセージの画像はそのまま残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原消息中的图片将保留。"
+          }
+        }
+      }
+    },
     "Images in Chats": {
       "localizations": {
         "en": {
@@ -92557,6 +92902,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Images not supported [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Images not supported"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画像付きのその場編集に未対応"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不支持带图原地编辑"
+          }
+        }
+      }
     },
     "Images, videos, and files from Lark messages": {
       "localizations": {
@@ -94088,6 +94456,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "包含"
+          }
+        }
+      }
+    },
+    "Includes %lld collapsed background or relayed messages.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes %lld collapsed background or relayed messages."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "折りたたまれたバックグラウンドまたは他チャットからのメッセージ %lld 件を含みます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "含 %lld 条已折叠的后台或他处消息。"
+          }
+        }
+      }
+    },
+    "Includes 1 collapsed background or relayed message.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes 1 collapsed background or relayed message."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "折りたたまれたバックグラウンドまたは他チャットからのメッセージ 1 件を含みます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "含 1 条已折叠的后台或他处消息。"
           }
         }
       }
@@ -105431,6 +105845,29 @@
         }
       }
     },
+    "Loading previous version…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading previous version…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴バージョンを読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载历史版本…"
+          }
+        }
+      }
+    },
     "Loading replies…": {
       "localizations": {
         "en": {
@@ -111127,6 +111564,29 @@
       },
       "extractionState": "manual"
     },
+    "Messages before a conversation summary can't be rewound or edited in place. Use Edit as new instead.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages before a conversation summary can't be rewound or edited in place. Use Edit as new instead."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話の要約より前のメッセージは巻き戻しやその場編集ができません。「編集して再送信」をご利用ください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "早于上下文压缩的消息无法回退或原地编辑，可使用「编辑并重发」。"
+          }
+        }
+      }
+    },
     "Messages conversations and people in the knowledge base, and Messages items in the Inbox, will be deleted. Messages on that Mac aren't affected.": {
       "localizations": {
         "en": {
@@ -111149,6 +111609,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Messages from an earlier engine or computer can't be rewound or edited in place. Use Edit as new instead.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages from an earlier engine or computer can't be rewound or edited in place. Use Edit as new instead."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジンまたはコンピューター切替前のメッセージは巻き戻しやその場編集ができません。「編集して再送信」をご利用ください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换引擎或电脑之前的消息无法回退或原地编辑，可使用「编辑并重发」。"
+          }
+        }
+      }
     },
     "Messages from the Last 7 Days": {
       "localizations": {
@@ -118929,6 +119412,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Next version": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next version"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次のバージョン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一版本"
+          }
+        }
+      }
     },
     "Next wake-up %@ (%@)": {
       "localizations": {
@@ -126920,6 +127426,29 @@
         }
       }
     },
+    "Not editable [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not editable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集不可"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不可编辑"
+          }
+        }
+      }
+    },
     "Not enough storage. Saved recordings won't be lost.": {
       "localizations": {
         "en": {
@@ -128214,6 +128743,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Not supported [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not supported"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未対応"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前不支持"
+          }
+        }
+      }
     },
     "Not sure it was saved [To-dos List]": {
       "extractionState": "manual",
@@ -148944,6 +149496,29 @@
         }
       }
     },
+    "Previous version": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous version"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前のバージョン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一版本"
+          }
+        }
+      }
+    },
     "Primary Device": {
       "extractionState": "manual",
       "localizations": {
@@ -151307,6 +151882,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "提问、回复和待你处理的工作"
+          }
+        }
+      }
+    },
+    "Queued [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排队中"
           }
         }
       }
@@ -161344,6 +161942,29 @@
         }
       }
     },
+    "Retry send [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry send"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新发送"
+          }
+        }
+      }
+    },
     "Retrying in %lld seconds": {
       "localizations": {
         "en": {
@@ -161490,6 +162111,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "按回车发送"
+          }
+        }
+      }
+    },
+    "Return to current": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return to current"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のバージョンに戻る"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回当前版本"
+          }
+        }
+      }
+    },
+    "Return to current (%lld/%lld)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return to current (%1$lld/%2$lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のバージョンに戻る（%1$lld/%2$lld）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回当前版本（%1$lld/%2$lld）"
+          }
+        }
+      }
+    },
+    "Return to the current version to keep chatting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return to the current version to keep chatting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のバージョンに戻ると続けて送信できます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回当前版本后可继续发送"
           }
         }
       }
@@ -170513,6 +171203,144 @@
       },
       "extractionState": "manual"
     },
+    "Sending replaces this message (code files on your computer won't be reverted).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending replaces this message (code files on your computer won't be reverted)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのメッセージが置き換わります（コンピューター上のコードファイルは戻りません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送后将替换此消息（不还原电脑上的代码文件）。"
+          }
+        }
+      }
+    },
+    "Sending replaces this message (tasks, messages, or settings already issued won't be undone).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending replaces this message (tasks, messages, or settings already issued won't be undone)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのメッセージが置き換わります（開始済みのタスク、送信済みメッセージ、変更済み設定は元に戻りません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送后将替换此消息（已发出的任务、消息和设置不会撤销）。"
+          }
+        }
+      }
+    },
+    "Sending replaces this message and folds %lld later turns into history (code files on your computer won't be reverted).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending replaces this message and folds %lld later turns into history (code files on your computer won't be reverted)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのメッセージが置き換わり、以降の %lld ターンが履歴に折りたたまれます（コンピューター上のコードファイルは戻りません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送后将替换此消息，其后 %lld 轮收起至历史分支（不还原电脑上的代码文件）。"
+          }
+        }
+      }
+    },
+    "Sending replaces this message and folds %lld later turns into history (tasks, messages, or settings already issued won't be undone).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending replaces this message and folds %lld later turns into history (tasks, messages, or settings already issued won't be undone)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのメッセージが置き換わり、以降の %lld ターンが履歴に折りたたまれます（開始済みのタスク、送信済みメッセージ、変更済み設定は元に戻りません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送后将替换此消息，其后 %lld 轮收起至历史分支（已发出的任务、消息和设置不会撤销）。"
+          }
+        }
+      }
+    },
+    "Sending replaces this message and folds 1 later turn into history (code files on your computer won't be reverted).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending replaces this message and folds 1 later turn into history (code files on your computer won't be reverted)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのメッセージが置き換わり、以降の 1 ターンが履歴に折りたたまれます（コンピューター上のコードファイルは戻りません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送后将替换此消息，其后 1 轮收起至历史分支（不还原电脑上的代码文件）。"
+          }
+        }
+      }
+    },
+    "Sending replaces this message and folds 1 later turn into history (tasks, messages, or settings already issued won't be undone).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending replaces this message and folds 1 later turn into history (tasks, messages, or settings already issued won't be undone)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのメッセージが置き換わり、以降の 1 ターンが履歴に折りたたまれます（開始済みのタスク、送信済みメッセージ、変更済み設定は元に戻りません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送后将替换此消息，其后 1 轮收起至历史分支（已发出的任务、消息和设置不会撤销）。"
+          }
+        }
+      }
+    },
     "Sending the missing audio to the hub…": {
       "extractionState": "manual",
       "localizations": {
@@ -178061,6 +178889,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Some older entries were omitted.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some older entries were omitted."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "古い記録の一部は省略されています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分较早记录已省略。"
+          }
+        }
+      }
     },
     "Some personal agents can't be listed right now": {
       "localizations": {
@@ -186492,6 +187343,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Switching [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切り替え中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换中"
+          }
+        }
+      }
     },
     "Switching connections is unavailable. Refresh the conversation and try again.": {
       "extractionState": "manual",
@@ -205170,6 +206044,29 @@
         }
       }
     },
+    "This conversation updated while you were editing. Review your message and confirm again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation updated while you were editing. Review your message and confirm again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集中に会話が更新されました。内容を確認してからもう一度送信してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑期间对话内容已更新，请确认内容后再发送。"
+          }
+        }
+      }
+    },
     "This conversation's context is sealed. Continue in a new session instead.": {
       "extractionState": "manual",
       "localizations": {
@@ -209148,6 +210045,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "这条消息已经撤回过了。"
+          }
+        }
+      }
+    },
+    "This message was edited (version %lld/%lld).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message was edited (version %1$lld/%2$lld)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメッセージは編集済みです（バージョン %1$lld/%2$lld）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该消息已被编辑（版本 %1$lld/%2$lld）。"
           }
         }
       }
@@ -225434,6 +226354,29 @@
         }
       }
     },
+    "View only [Rewind Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閲覧のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读"
+          }
+        }
+      }
+    },
     "View only: another program on the computer is using this terminal": {
       "localizations": {
         "en": {
@@ -225594,6 +226537,29 @@
       },
       "extractionState": "manual"
     },
+    "Viewing historical version · Read-only": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Viewing historical version · Read-only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴バージョンを表示中 · 読み取り専用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在查看历史版本 · 只读"
+          }
+        }
+      }
+    },
     "Viewing subagent: %@, read-only": {
       "localizations": {
         "en": {
@@ -225616,6 +226582,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Viewing version %lld/%lld · Read-only": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Viewing version %1$lld/%2$lld · Read-only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴バージョンを表示中（%1$lld/%2$lld）· 読み取り専用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在查看历史版本（%1$lld/%2$lld）· 只读"
+          }
+        }
+      }
     },
     "Visible Area": {
       "localizations": {
