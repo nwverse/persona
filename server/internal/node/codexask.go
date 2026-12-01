@@ -784,7 +784,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 				return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 			}
 		}
-		if waitUntilIdle && !r.Dismiss && !r.Cancel && r.Action != "interrupt_and_deliver" {
+		if waitUntilIdle && allowNative && !r.Dismiss && !r.Cancel && r.Action != "interrupt_and_deliver" {
 			return codexAnswerWaiting("This Claude question has no confirmed hook response channel; sending through its inbox would interrupt the turn.", "claude_hook_unavailable")
 		}
 		return n.outsideAnswer(ctx, session, id, r) // a Claude session's question outside Persona's terminals

@@ -56,7 +56,7 @@ func (s *Service) deliverCodexAnswer(ctx context.Context, p *pending, r proto.Re
 		"session_id": ix.SessionID, "id": ix.ID, "created_at": ix.CreatedAt,
 		"resolution": r, "wait_until_idle": true,
 	}
-	if ix.CanAnswerWorking {
+	if ix.CanAnswerWorking || ix.CanInterruptAnswer {
 		params["allow_native_question"] = true
 	}
 	for {

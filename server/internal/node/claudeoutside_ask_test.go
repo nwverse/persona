@@ -136,11 +136,11 @@ func TestOutsideAnswerRequiresExplicitInterruptWithoutHook(t *testing.T) {
 	if !cards[0].CanQueueAnswer || !cards[0].CanInterruptAnswer || cards[0].CanAnswerWorking {
 		t.Fatalf("unsafe fallback capabilities: %+v", cards[0])
 	}
-	if err := n.codexAnswerAtDelivery(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, false); refusalCode(err) != proto.CodexAnswerBusy || len(inbox.users()) != 0 {
+	if err := n.codexAnswerAtDelivery(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, true); refusalCode(err) != proto.CodexAnswerBusy || len(inbox.users()) != 0 {
 		t.Fatalf("an ordinary answer interrupted the question: %v", err)
 	}
 	resolution.Action = "interrupt_and_deliver"
-	if err := n.codexAnswerAtDelivery(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, false); err != nil {
+	if err := n.codexAnswerAtDelivery(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, true); err != nil {
 		t.Fatalf("answer returned error: %v", err)
 	}
 	priority, _ := inboxPriority(t, inbox, 0)
