@@ -262,6 +262,13 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 			if c.Evidence != "" {
 				fmt.Fprintf(&b, "\n   %s", c.Evidence)
 			}
+			if len(c.Artifacts) > 0 {
+				artifacts, err := json.Marshal(c.Artifacts)
+				if err != nil {
+					return "", err
+				}
+				fmt.Fprintf(&b, "\n   artifacts: %s", artifacts)
+			}
 			b.WriteString("\n")
 		}
 	}
