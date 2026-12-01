@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,7 +27,7 @@ import (
 // operational questions:
 //   1. How many times did the human intervene in the last 24h, and why?
 //   2. Which approval type, background model purpose, or stalled task repeated/failed the most?
-//   3. What concrete rule or config action is recommended (strictly factual, never suggesting send-as-user auto-approval)?
+//   3. What concrete rule or config action is recommended (strictly factual, never suggesting send-as-user or 1:1 DM auto-approval)?
 
 const (
 	selfCheckDefaultHours    = 24
@@ -36,8 +37,8 @@ const (
 	selfCheckRecMaxPerBucket = 3
 )
 
-type selfCheckSentAsUserStore interface {
-	SentAsUsers(ctx context.Context, before int64, limit int, connector string) ([]db.SentAsUser, int64, error)
+type selfCheckSentAsUserArchiveStore interface {
+	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error)
 }
 
 type botRuleCandidate struct {
@@ -60,7 +61,16 @@ func toSelfCheckApprovalKind(kind string) assistantwire.SelfCheckApprovalKind {
 	}
 }
 
-// selfCheckAt builds the read-only self-check summary over the trailing windowHours ending at now.
+func selfCheckScenarioLabel(lang i18n.Lang, scenario string) string {
+	switch scenario {
+	case "assistant_message", "inbox_reply":
+		return i18n.T(lang, "assistant-outbound."+scenario)
+	default:
+		return scenario
+	}
+}
+
+// selfCheckAt builds the read-only self-check summary over the trailing half-open window [since, until).
 func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int) assistantwire.SelfCheckReport {
 	if loc == nil {
 		loc = time.UTC
@@ -96,7 +106,7 @@ func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Loca
 
 	s.collectSelfCheckInterventions(ctx, &rep, since, until, loc)
 	rep.Hotspots.FailingPurposes = s.collectSelfCheckPurposes(ctx, until, windowHours)
-	rep.Hotspots.StalledTasks = s.collectSelfCheckStalled(until)
+	rep.Hotspots.StalledTasks = s.collectSelfCheckStalled(ctx, until)
 	botCandidates := s.collectSelfCheckBotCandidates(ctx, since, until)
 	rep.Recommendations = buildSelfCheckRecommendations(lang, &rep, botCandidates)
 	rep.Lines = renderSelfCheckLines(lang, rep)
@@ -104,27 +114,74 @@ func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Loca
 }
 
 func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assistantwire.SelfCheckReport, since, until time.Time, loc *time.Location) {
+	// Postgres confirmation/north-star queries use inclusive <= $2 on microsecond timestamptz; subtract 1µs for [since, until).
+	inclusiveUntil := until.Add(-time.Microsecond)
+	if inclusiveUntil.Before(since) {
+		inclusiveUntil = since
+	}
+
 	st := s.store()
-	confStore, hasConf := st.(confirmationStore)
-	if !hasConf {
-		rep.Interventions.Unknown = true
-	} else {
-		rows, err := confStore.ConfirmationCounts(ctx, since, until)
+	loaded := false
+
+	// Prefer NorthStarCards as the single source of truth so Manual/AutoAuthorized totals and ByCategory are computed
+	// from the exact same probeDir-filtered half-open [since, until) card set.
+	if nsStore, hasNS := st.(northStarStore); hasNS {
+		cards, err := nsStore.NorthStarCards(ctx, since, inclusiveUntil)
 		if err != nil {
-			s.logf("self_check: confirmation counts: %v", err)
+			s.logf("self_check: north star cards: %v", err)
+		} else {
+			loaded = true
+			inWindow := func(t *time.Time) bool { return t != nil && !t.Before(since) && t.Before(until) }
+			grouped := map[string]*assistantwire.SelfCheckCategoryCount{}
+			for _, c := range cards {
+				if probeDir(c.Cwd) {
+					continue
+				}
+				manual := inWindow(c.UserNotifiedAt)
+				auto := inWindow(c.AutoAuthorizedAt)
+				if !manual && !auto {
+					continue
+				}
+				cat := strings.TrimSpace(c.ToolName)
+				if cat == "" {
+					cat = cmp.Or(c.Kind, "unknown")
+				}
+				entry := grouped[cat]
+				if entry == nil {
+					entry = &assistantwire.SelfCheckCategoryCount{Category: cat, Kind: toSelfCheckApprovalKind(c.Kind)}
+					grouped[cat] = entry
+				}
+				if manual {
+					rep.Interventions.Manual++
+					entry.Manual++
+				}
+				if auto {
+					rep.Interventions.AutoAuthorized++
+					entry.AutoAuthorized++
+				}
+			}
+			byCat := make([]assistantwire.SelfCheckCategoryCount, 0, len(grouped))
+			for _, entry := range grouped {
+				byCat = append(byCat, *entry)
+			}
+			s.finalizeSelfCheckCategories(rep, byCat)
+		}
+	}
+
+	if !loaded {
+		confStore, hasConf := st.(confirmationStore)
+		if !hasConf {
 			rep.Interventions.Unknown = true
 		} else {
-			for _, row := range rows {
-				rep.Interventions.Manual += row.UserNotified
-				rep.Interventions.AutoAuthorized += row.AutoAuthorized
-			}
-			if total := rep.Interventions.Manual + rep.Interventions.AutoAuthorized; total > 0 {
-				rep.Interventions.AutoRate = float64(rep.Interventions.AutoAuthorized) / float64(total)
-			}
-			byCat := s.selfCheckCategoriesFromCards(ctx, since, until)
-			if len(byCat) == 0 && len(rows) > 0 {
+			rows, err := confStore.ConfirmationCounts(ctx, since, inclusiveUntil)
+			if err != nil {
+				s.logf("self_check: confirmation counts: %v", err)
+				rep.Interventions.Unknown = true
+			} else {
 				byKind := map[string]*assistantwire.SelfCheckCategoryCount{}
 				for _, row := range rows {
+					rep.Interventions.Manual += row.UserNotified
+					rep.Interventions.AutoAuthorized += row.AutoAuthorized
 					k := cmp.Or(row.Kind, "unknown")
 					entry := byKind[k]
 					if entry == nil {
@@ -134,22 +191,11 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 					entry.Manual += row.UserNotified
 					entry.AutoAuthorized += row.AutoAuthorized
 				}
+				byCat := make([]assistantwire.SelfCheckCategoryCount, 0, len(byKind))
 				for _, entry := range byKind {
 					byCat = append(byCat, *entry)
 				}
-			}
-			slices.SortFunc(byCat, func(a, b assistantwire.SelfCheckCategoryCount) int {
-				return cmp.Or(b.Manual-a.Manual, b.AutoAuthorized-a.AutoAuthorized, strings.Compare(a.Category, b.Category))
-			})
-			rep.Interventions.ByCategory = byCat
-			for _, cat := range byCat {
-				if cat.Manual <= 0 {
-					continue
-				}
-				rep.Hotspots.TopManualApprovals = append(rep.Hotspots.TopManualApprovals, cat)
-				if len(rep.Hotspots.TopManualApprovals) >= selfCheckTopLimit {
-					break
-				}
+				s.finalizeSelfCheckCategories(rep, byCat)
 			}
 		}
 	}
@@ -165,7 +211,17 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 	}
 	bugSources := map[string]int{}
 	for day := range daySet {
-		tally := tallyCards(s.cardsOn(ctx, day))
+		rows, ok := s.cardsOnChecked(ctx, day)
+		if !ok {
+			rep.Interventions.CardsUnknown = true
+			rep.Interventions.CardsPushed = 0
+			rep.Interventions.CardsHeld = 0
+			rep.Interventions.CardBugs = 0
+			rep.Interventions.TopCardBug = ""
+			rep.Interventions.TopCardBugN = 0
+			return
+		}
+		tally := tallyCards(rows)
 		rep.Interventions.CardsPushed += tally.Total
 		rep.Interventions.CardsHeld += tally.Held
 		rep.Interventions.CardBugs += tally.ByKind[cardCatNone]
@@ -181,54 +237,34 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 	}
 }
 
-func (s *Service) selfCheckCategoriesFromCards(ctx context.Context, since, until time.Time) []assistantwire.SelfCheckCategoryCount {
-	nsStore, ok := s.store().(northStarStore)
-	if !ok {
-		return nil
+func (s *Service) finalizeSelfCheckCategories(rep *assistantwire.SelfCheckReport, byCat []assistantwire.SelfCheckCategoryCount) {
+	if total := rep.Interventions.Manual + rep.Interventions.AutoAuthorized; total > 0 {
+		rep.Interventions.AutoRate = float64(rep.Interventions.AutoAuthorized) / float64(total)
 	}
-	cards, err := nsStore.NorthStarCards(ctx, since, until)
-	if err != nil {
-		s.logf("self_check: north star cards: %v", err)
-		return nil
-	}
-	inWindow := func(t *time.Time) bool { return t != nil && !t.Before(since) && !t.After(until) }
-	grouped := map[string]*assistantwire.SelfCheckCategoryCount{}
-	for _, c := range cards {
-		if probeDir(c.Cwd) {
+	slices.SortFunc(byCat, func(a, b assistantwire.SelfCheckCategoryCount) int {
+		return cmp.Or(b.Manual-a.Manual, b.AutoAuthorized-a.AutoAuthorized, strings.Compare(a.Category, b.Category))
+	})
+	rep.Interventions.ByCategory = byCat
+	for _, cat := range byCat {
+		if cat.Manual <= 0 {
 			continue
 		}
-		manual := inWindow(c.UserNotifiedAt)
-		auto := inWindow(c.AutoAuthorizedAt)
-		if !manual && !auto {
-			continue
-		}
-		cat := strings.TrimSpace(c.ToolName)
-		if cat == "" {
-			cat = cmp.Or(c.Kind, "unknown")
-		}
-		entry := grouped[cat]
-		if entry == nil {
-			entry = &assistantwire.SelfCheckCategoryCount{Category: cat, Kind: toSelfCheckApprovalKind(c.Kind)}
-			grouped[cat] = entry
-		}
-		if manual {
-			entry.Manual++
-		}
-		if auto {
-			entry.AutoAuthorized++
+		rep.Hotspots.TopManualApprovals = append(rep.Hotspots.TopManualApprovals, cat)
+		if len(rep.Hotspots.TopManualApprovals) >= selfCheckTopLimit {
+			break
 		}
 	}
-	out := make([]assistantwire.SelfCheckCategoryCount, 0, len(grouped))
-	for _, entry := range grouped {
-		out = append(out, *entry)
-	}
-	return out
 }
 
 func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time, windowHours int) []assistantwire.SelfCheckPurposeFailure {
 	byPurpose := map[string]assistantwire.SelfCheckPurposeFailure{}
+	liveHealthy := map[string]bool{}
 
 	for _, snap := range s.purposeHealth.snapshots("") {
+		if snap.State == assistantwire.PurposeCircuitClosed && snap.WindowCalls >= purposeCircuitMinSamples && snap.WindowFailures == 0 {
+			liveHealthy[snap.Purpose] = true
+			continue
+		}
 		if snap.WindowFailures == 0 && snap.TotalFailures == 0 && snap.State == assistantwire.PurposeCircuitClosed {
 			continue
 		}
@@ -265,6 +301,11 @@ func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time,
 				if u.Calls <= 0 || u.Failures <= 0 {
 					continue
 				}
+				// If the current live binding has already proven healthy (>= minSamples with 0 failures),
+				// do not resurrect stale pre-switch DB failures from a previously replaced provider.
+				if liveHealthy[purpose] {
+					continue
+				}
 				rate := float64(u.Failures) / float64(u.Calls)
 				existing, exists := byPurpose[purpose]
 				if !exists {
@@ -277,8 +318,11 @@ func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time,
 					}
 					continue
 				}
-				// Preserve live tripped window stats when circuit is open/half-open; otherwise merge larger DB totals.
+				// Preserve live tripped window stats when circuit is open/half-open; when adopting larger cross-provider
+				// DB totals on a closed entry, clear Provider/Model so older failures are never misattributed.
 				if existing.CircuitState == assistantwire.PurposeCircuitClosed && u.Calls > existing.Calls {
+					existing.Provider = ""
+					existing.Model = ""
 					existing.Calls = u.Calls
 					existing.Failures = u.Failures
 					existing.FailureRate = rate
@@ -322,8 +366,13 @@ func purposeFailureMoreSevere(a, b assistantwire.SelfCheckPurposeFailure) bool {
 	return a.Purpose < b.Purpose
 }
 
-func (s *Service) collectSelfCheckStalled(now time.Time) assistantwire.SelfCheckStalledSummary {
+func (s *Service) collectSelfCheckStalled(ctx context.Context, now time.Time) assistantwire.SelfCheckStalledSummary {
 	summary := assistantwire.SelfCheckStalledSummary{Samples: []assistantwire.SelfCheckStalledTask{}}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		s.logf("self_check: load todos: %v", err)
+		summary.Unknown = true
+		return summary
+	}
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		if t == nil || t.DoneAt != nil || t.CancelledAt != nil || t.SomedayUntil != nil || t.isConcern() {
@@ -377,15 +426,31 @@ func (s *Service) collectSelfCheckStalled(now time.Time) assistantwire.SelfCheck
 	return summary
 }
 
-// collectSelfCheckBotCandidates finds strictly verified bot-channel targets (channel=larkcli, identity=bot,
-// let_through.kind=card) manually approved >= selfCheckBotRepeatMin times in [since, until] without an existing
-// standing authorization. Owner-identity (send-as-user) rows are ALWAYS excluded.
+// verifyBotGroupCandidate performs a fail-closed read-only check via AppInbox to ensure target is an active,
+// visibility-permitted group chat (never a 1:1 bot_dm/owner_dm, disabled, or excluded chat) for bot-identity sends.
+func (s *Service) verifyBotGroupCandidate(ctx context.Context, channel, target string) bool {
+	options := s.prepareOutboundOptions(ctx, channel, target, parsedOutboundMessage{}, "bot")
+	for _, opt := range options {
+		if opt.Connector == channel &&
+			opt.Identity == connectorwire.OutboundIdentityBot &&
+			!opt.Disabled &&
+			opt.ChatScope == connectorwire.OutboundChatScopeGroup {
+			return true
+		}
+	}
+	return false
+}
+
+// collectSelfCheckBotCandidates finds strictly verified bot-channel group targets (channel=larkcli, identity=bot,
+// let_through.kind=card, outcome=sent|already_delivered, non-recalled, verified active group scope) manually approved
+// >= selfCheckBotRepeatMin times in [since, until) without an existing standing authorization.
+// Owner-identity (send-as-user) rows and 1:1 DMs are ALWAYS excluded.
 func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, until time.Time) []botRuleCandidate {
-	st, ok := s.store().(selfCheckSentAsUserStore)
+	st, ok := s.store().(selfCheckSentAsUserArchiveStore)
 	if !ok {
 		return nil
 	}
-	rows, _, err := st.SentAsUsers(ctx, 0, db.SentAsUserMost, "larkcli")
+	rows, err := st.SentAsUsersForArchive(ctx, "larkcli", since, until)
 	if err != nil {
 		s.logf("self_check: sent_as_user: %v", err)
 		return nil
@@ -396,7 +461,8 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	}
 	counts := map[key]int{}
 	for _, row := range rows {
-		if row.At.Before(since) || row.At.After(until) || row.Connector != "larkcli" || row.Action != "message_send" {
+		if row.At.Before(since) || !row.At.Before(until) || row.RecalledAt != nil ||
+			row.Connector != "larkcli" || row.Action != "message_send" {
 			continue
 		}
 		var target struct {
@@ -413,11 +479,15 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		var through struct {
 			Kind     string `json:"kind"`
 			Scenario string `json:"scenario"`
+			Outcome  string `json:"outcome"`
 		}
 		if json.Unmarshal(row.LetThrough, &through) != nil {
 			continue
 		}
 		if through.Kind != "card" {
+			continue
+		}
+		if through.Outcome != "sent" && through.Outcome != "already_delivered" {
 			continue
 		}
 		if through.Scenario != "assistant_message" && through.Scenario != "inbox_reply" {
@@ -426,7 +496,7 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		counts[key{target: target.Chat, scenario: through.Scenario}]++
 	}
 
-	var out []botRuleCandidate
+	var preverified []botRuleCandidate
 	for k, n := range counts {
 		if n < selfCheckBotRepeatMin {
 			continue
@@ -435,18 +505,32 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		if err != nil || grant != nil {
 			continue
 		}
-		out = append(out, botRuleCandidate{
+		preverified = append(preverified, botRuleCandidate{
 			channel:  "larkcli",
 			target:   k.target,
 			scenario: k.scenario,
 			count:    n,
 		})
 	}
-	slices.SortFunc(out, func(a, b botRuleCandidate) int {
+	slices.SortFunc(preverified, func(a, b botRuleCandidate) int {
 		return cmp.Or(b.count-a.count, strings.Compare(a.target, b.target), strings.Compare(a.scenario, b.scenario))
 	})
-	if len(out) > selfCheckRecMaxPerBucket {
-		out = out[:selfCheckRecMaxPerBucket]
+
+	verifiedGroup := map[string]bool{}
+	var out []botRuleCandidate
+	for _, cand := range preverified {
+		allowed, checked := verifiedGroup[cand.target]
+		if !checked {
+			allowed = s.verifyBotGroupCandidate(ctx, cand.channel, cand.target)
+			verifiedGroup[cand.target] = allowed
+		}
+		if !allowed {
+			continue
+		}
+		out = append(out, cand)
+		if len(out) >= selfCheckRecMaxPerBucket {
+			break
+		}
 	}
 	return out
 }
@@ -454,14 +538,19 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckReport, botCandidates []botRuleCandidate) []assistantwire.SelfCheckRecommendation {
 	var recs []assistantwire.SelfCheckRecommendation
 
-	// 1. Bot-channel standing authorization candidates (never send-as-user).
+	// 1. Verified bot-channel group standing authorization candidates (never send-as-user or 1:1 DM).
 	for _, cand := range botCandidates {
 		recs = append(recs, assistantwire.SelfCheckRecommendation{
-			Code:   assistantwire.SelfCheckRecStandingAuthBot,
-			Target: cand.target,
-			Count:  cand.count,
+			Code:     assistantwire.SelfCheckRecStandingAuthBot,
+			Target:   cand.target,
+			Scenario: cand.scenario,
+			Count:    cand.count,
 			Message: i18n.T(lang, "assistant-self_check.rec_standing_auth_bot", i18n.Args{
-				"channel": cand.channel, "target": cand.target, "count": cand.count, "hours": rep.WindowHours,
+				"channel":  cand.channel,
+				"target":   cand.target,
+				"scenario": selfCheckScenarioLabel(lang, cand.scenario),
+				"count":    cand.count,
+				"hours":    rep.WindowHours,
 			}),
 		})
 	}
@@ -498,7 +587,7 @@ func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckR
 	}
 
 	// 3. Repeated non-decision platform cards (card ledger bugs).
-	if rep.Interventions.CardBugs >= 2 && rep.Interventions.TopCardBug != "" {
+	if !rep.Interventions.CardsUnknown && rep.Interventions.CardBugs >= 2 && rep.Interventions.TopCardBug != "" {
 		recs = append(recs, assistantwire.SelfCheckRecommendation{
 			Code:   assistantwire.SelfCheckRecCardLedgerBugs,
 			Target: rep.Interventions.TopCardBug,
@@ -510,7 +599,7 @@ func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckR
 	}
 
 	// 4. Stalled task backlog (parked / needs_user).
-	if st := rep.Hotspots.StalledTasks; st.Total >= 3 || st.NeedsUser >= 2 {
+	if st := rep.Hotspots.StalledTasks; !st.Unknown && (st.Total >= 3 || st.NeedsUser >= 2) {
 		recs = append(recs, assistantwire.SelfCheckRecommendation{
 			Code:  assistantwire.SelfCheckRecStalledBacklog,
 			Count: st.Total,
@@ -523,9 +612,9 @@ func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckR
 	// 5. Healthy zero-intervention day OR explicit owner-boundary manual confirmation reminder.
 	if len(recs) == 0 {
 		switch {
-		case !rep.Interventions.Unknown && rep.Interventions.Manual == 0 &&
-			len(rep.Hotspots.FailingPurposes) == 0 && rep.Hotspots.StalledTasks.Total == 0 &&
-			rep.Interventions.CardBugs == 0:
+		case !rep.Interventions.Unknown && !rep.Interventions.CardsUnknown && !rep.Hotspots.StalledTasks.Unknown &&
+			rep.Interventions.Manual == 0 && len(rep.Hotspots.FailingPurposes) == 0 &&
+			rep.Hotspots.StalledTasks.Total == 0 && rep.Interventions.CardBugs == 0:
 			recs = append(recs, assistantwire.SelfCheckRecommendation{
 				Code: assistantwire.SelfCheckRecHealthyDay,
 				Message: i18n.T(lang, "assistant-self_check.rec_healthy_day", i18n.Args{
@@ -594,11 +683,19 @@ func renderSelfCheckLines(lang i18n.Lang, rep assistantwire.SelfCheckReport) []s
 		}))
 	default:
 		cats := formatSelfCheckCategories(lang, rep.Interventions.ByCategory)
-		lines = append(lines, i18n.T(lang, "assistant-self_check.q1_summary", i18n.Args{
-			"manual": rep.Interventions.Manual, "auto": rep.Interventions.AutoAuthorized, "categories": cats,
-		}))
+		if cats == "" {
+			lines = append(lines, i18n.T(lang, "assistant-self_check.q1_summary_plain", i18n.Args{
+				"manual": rep.Interventions.Manual, "auto": rep.Interventions.AutoAuthorized,
+			}))
+		} else {
+			lines = append(lines, i18n.T(lang, "assistant-self_check.q1_summary", i18n.Args{
+				"manual": rep.Interventions.Manual, "auto": rep.Interventions.AutoAuthorized, "categories": cats,
+			}))
+		}
 	}
-	if rep.Interventions.CardsPushed > 0 || rep.Interventions.CardsHeld > 0 || rep.Interventions.CardBugs > 0 {
+	if rep.Interventions.CardsUnknown {
+		lines = append(lines, i18n.T(lang, "assistant-self_check.q1_cards_unknown"))
+	} else if rep.Interventions.CardsPushed > 0 || rep.Interventions.CardsHeld > 0 || rep.Interventions.CardBugs > 0 {
 		lines = append(lines, i18n.T(lang, "assistant-self_check.q1_cards", i18n.Args{
 			"pushed": rep.Interventions.CardsPushed, "held": rep.Interventions.CardsHeld, "bugs": rep.Interventions.CardBugs,
 		}))
@@ -629,7 +726,10 @@ func renderSelfCheckLines(lang i18n.Lang, rep assistantwire.SelfCheckReport) []s
 		}
 		hasHotspot = true
 	}
-	if st := rep.Hotspots.StalledTasks; st.Total > 0 {
+	if rep.Hotspots.StalledTasks.Unknown {
+		lines = append(lines, i18n.T(lang, "assistant-self_check.q2_stalled_unknown"))
+		hasHotspot = true
+	} else if st := rep.Hotspots.StalledTasks; st.Total > 0 {
 		lines = append(lines, i18n.T(lang, "assistant-self_check.q2_stalled", i18n.Args{
 			"total": st.Total, "parked": st.Parked, "needs_user": st.NeedsUser,
 		}))
@@ -683,7 +783,7 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 		}
 		break
 	}
-	if st := rep.Hotspots.StalledTasks; st.Total > 0 {
+	if st := rep.Hotspots.StalledTasks; !st.Unknown && st.Total > 0 {
 		out = append(out, i18n.T(lang, "assistant-self_check.brief_stalled", i18n.Args{
 			"total": st.Total, "parked": st.Parked, "needs_user": st.NeedsUser,
 		}))
@@ -691,7 +791,11 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 	for _, rec := range rep.Recommendations {
 		if rec.Code == assistantwire.SelfCheckRecStandingAuthBot {
 			out = append(out, i18n.T(lang, "assistant-self_check.brief_bot_rule", i18n.Args{
-				"channel": "larkcli", "target": rec.Target, "count": rec.Count, "hours": rep.WindowHours,
+				"channel":  "larkcli",
+				"target":   rec.Target,
+				"scenario": selfCheckScenarioLabel(lang, rec.Scenario),
+				"count":    rec.Count,
+				"hours":    rep.WindowHours,
 			}))
 			break
 		}

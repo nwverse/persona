@@ -32,17 +32,23 @@ func (s *Service) modelUsageStore() modelUsageStore {
 // (shutdown, an abandoned request; as kbCountedModel does) is neither.
 func (s *Service) countedClient(purpose, operation, provider string, c ai.Config) *ai.Client {
 	return s.countedClientWithHealth(purpose, operation, provider, c,
-		purposeHealthKey{Purpose: purpose, Provider: provider, Model: c.Model}, false, false)
+		purposeHealthKey{Purpose: purpose, Provider: provider, Model: c.Model}, false, 0, false)
 }
 
-func (s *Service) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey purposeHealthKey, isProbe, degradedPassthrough bool) *ai.Client {
+func (s *Service) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey purposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool) *ai.Client {
 	route := "api"
 	if c.RunLauncher != "" {
 		route = "cli"
 	} else if c.ViaMachine != "" {
 		route = "api_via_node"
 	}
-	return s.aiClient(c).WithResult(func(reply ai.Reply, err error) {
+	client := s.aiClient(c)
+	if isProbe {
+		client = client.WithPanicCleanup(func() {
+			s.purposeHealth.releaseProbe(healthKey, probeToken)
+		})
+	}
+	return client.WithResult(func(reply ai.Reply, err error) {
 		u := reply.Usage
 		var cliQuota *modelQuotaError
 		var cliRateLimit *modelRateLimitError
@@ -50,11 +56,11 @@ func (s *Service) countedClientWithHealth(purpose, operation, provider string, c
 		paused, _ := modelPaused(err)
 		if u == (ai.Usage{}) && ((paused && !cliRan) || ai.IsNotConfigured(err) || errors.Is(err, context.Canceled)) {
 			if isProbe {
-				s.purposeHealth.releaseProbe(healthKey)
+				s.purposeHealth.releaseProbe(healthKey, probeToken)
 			}
 			return
 		}
-		s.purposeHealth.record(healthKey, err, isProbe, degradedPassthrough, s.logf)
+		s.purposeHealth.record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.logf)
 		result := "ok"
 		if err != nil {
 			result = "error"

@@ -81,6 +81,7 @@ type SelfCheckCategoryCount struct {
 // SelfCheckInterventions answers Q1: how often the owner intervened in the window and why.
 type SelfCheckInterventions struct {
 	Unknown        bool                     `json:"unknown,omitempty"`
+	CardsUnknown   bool                     `json:"cards_unknown,omitempty"`
 	Manual         int                      `json:"manual"`
 	AutoAuthorized int                      `json:"auto_authorized"`
 	AutoRate       float64                  `json:"auto_rate"`
@@ -114,6 +115,7 @@ type SelfCheckStalledTask struct {
 
 // SelfCheckStalledSummary counts stalled supervised tasks and lists the oldest samples.
 type SelfCheckStalledSummary struct {
+	Unknown       bool                   `json:"unknown,omitempty"`
 	Total         int                    `json:"total"`
 	Parked        int                    `json:"parked"`
 	NeedsUser     int                    `json:"needs_user"`
@@ -131,10 +133,11 @@ type SelfCheckHotspots struct {
 
 // SelfCheckRecommendation answers Q3: one concrete, factual rule/config action.
 type SelfCheckRecommendation struct {
-	Code    SelfCheckRecCode `json:"code"`
-	Target  string           `json:"target,omitempty"`
-	Count   int              `json:"count,omitempty"`
-	Message string           `json:"message"`
+	Code     SelfCheckRecCode `json:"code"`
+	Target   string           `json:"target,omitempty"`
+	Scenario string           `json:"scenario,omitempty"`
+	Count    int              `json:"count,omitempty"`
+	Message  string           `json:"message"`
 }
 
 // SelfCheckReport is the structured daily self-check payload and its localized summary lines.

@@ -605,13 +605,19 @@ func (s *Service) cardStore() Store {
 
 // cardsOn is a copy of the counts of day (2006-01-02).
 func (s *Service) cardsOn(ctx context.Context, day string) []cardCount {
+	rows, _ := s.cardsOnChecked(ctx, day)
+	return rows
+}
+
+// cardsOnChecked is cardsOn paired with whether the card ledger store loaded cleanly.
+func (s *Service) cardsOnChecked(ctx context.Context, day string) ([]cardCount, bool) {
 	b := &s.cards
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.cardsLoadedLocked(ctx) {
-		return nil
+		return nil, false
 	}
-	return slices.Clone(b.days[day])
+	return slices.Clone(b.days[day]), true
 }
 
 // cardTally is one day's count: pushed to the phone in all, of each kind (1-6 decisions, 7 owner-subscribed alerts
