@@ -308,3 +308,139 @@ func TestNotificationsLogFailedLoadDoesNotOverwritePersistedLog(t *testing.T) {
 		t.Fatalf("prior notification or ack state lost after recovery: %+v", list.Notifications)
 	}
 }
+
+func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
+	ft := newFleetTest(t)
+	s := ft.s
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	ft.sessions("mac", proto.Session{
+		MachineID: "mac",
+		SessionID: "sess-long",
+		Title:     "Deep audit",
+		Assistant: true,
+		Status:    proto.StatusDone,
+		LastText:  "Deep audit completed with 0 regressions",
+		UpdatedAt: now,
+	})
+
+	longTask := Task{ID: "job-long", Title: "Deep audit", RunMachineID: "mac", RunSessionID: "sess-long"}
+	legacyTask := Task{ID: "job-legacy", Title: "Legacy check", RunMachineID: "mac", RunSessionID: "sess-legacy"}
+	s.fleetTakeSnapshot(Snapshot{Tasks: []assistantwire.TaskView{
+		{ID: longTask.ID, Label: longTask.Title, RunMachineID: longTask.RunMachineID, RunSessionID: longTask.RunSessionID},
+		{ID: legacyTask.ID, Label: legacyTask.Title, RunMachineID: legacyTask.RunMachineID, RunSessionID: legacyTask.RunSessionID},
+	}})
+
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		t.Fatalf("lockedSchedule: %v", err)
+	}
+	sc.tasks = []Task{longTask, legacyTask}
+	sc.runs = []ScheduleRun{
+		// 20-minute routine run whose finish arrives via notifyFinishedNow well past the old 10m window.
+		{
+			ID:        "r-long",
+			Kind:      "routine",
+			RefID:     "job-long",
+			Title:     "Deep audit",
+			At:        now.Add(-20 * time.Minute),
+			Status:    runOK,
+			MachineID: "mac",
+			SessionID: "sess-long",
+		},
+		// Legacy routine run (no run_id on its persisted finish record) that finished 18m after start.
+		{
+			ID:        "r-legacy-1",
+			Kind:      "routine",
+			RefID:     "job-legacy",
+			Title:     "Legacy check",
+			At:        now.Add(-25 * time.Minute),
+			Status:    runOK,
+			MachineID: "mac",
+			SessionID: "sess-legacy",
+		},
+		// Subsequent run in the same session 2m after r-legacy-1 finished, with no notification of its own.
+		{
+			ID:        "r-legacy-2",
+			Kind:      "routine",
+			RefID:     "job-legacy",
+			Title:     "Legacy check",
+			At:        now.Add(-5 * time.Minute),
+			Status:    runOK,
+			MachineID: "mac",
+			SessionID: "sess-legacy",
+		},
+	}
+	sc.mu.Unlock()
+
+	// Seed a legacy persisted routine_done record (empty RunID) 18m after r-legacy-1 started.
+	s.notifs.mu.Lock()
+	if err := s.loadNotificationsLocked(ctx); err != nil {
+		s.notifs.mu.Unlock()
+		t.Fatalf("loadNotificationsLocked: %v", err)
+	}
+	s.notifs.items = append(s.notifs.items, assistantwire.NotificationRecord{
+		ID:        "ntf_legacy_long",
+		Kind:      assistantwire.NotificationKindRoutinePush,
+		Source:    "routine_done",
+		Title:     "Legacy check",
+		Body:      "Completed after 18 minutes",
+		At:        now.Add(-7 * time.Minute),
+		MachineID: "mac",
+		SessionID: "sess-legacy",
+		TaskID:    "job-legacy",
+		TaskTitle: "Legacy check",
+		Ack:       assistantwire.UnhandledNotificationAck(),
+	})
+	if err := s.saveNotificationsLocked(ctx, now); err != nil {
+		s.notifs.mu.Unlock()
+		t.Fatalf("saveNotificationsLocked: %v", err)
+	}
+	s.notifs.mu.Unlock()
+
+	// Simulate the 20-minute turn for r-long starting right after r-long.At and finishing now.
+	tb := s.turnsBook()
+	tb.working("mac/sess-long", now.Add(-20*time.Minute+5*time.Second))
+	gen := tb.ended("mac/sess-long", now.Add(-time.Minute), false)
+	s.notifyFinishedNow("mac", "sess-long", gen, s.notifyTimings(), supervisionEnd{})
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET notifications status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var list assistantwire.NotificationsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	// Expect exactly 3 entries:
+	// 1. routine_done for r-long (linked by RunID, no duplicate run:r-long)
+	// 2. run:r-legacy-2 (uncovered subsequent run, not masked by r-legacy-1's finish record)
+	// 3. ntf_legacy_long (legacy record covering r-legacy-1 at +18m, no duplicate run:r-legacy-1)
+	if len(list.Notifications) != 3 {
+		t.Fatalf("got %d notifications, want 3: %+v", len(list.Notifications), list.Notifications)
+	}
+	var sawLongDone, sawLegacyDone, sawLegacy2 bool
+	for _, it := range list.Notifications {
+		switch {
+		case it.Source == "routine_done" && string(it.SessionID) == "sess-long":
+			sawLongDone = true
+			if string(it.RunID) != "r-long" || string(it.TaskID) != "job-long" || it.RunStatus != assistantwire.NotificationRunStatusOK {
+				t.Fatalf("routine_done for long run missing run linkage: %+v", it)
+			}
+		case string(it.ID) == "run:r-long":
+			t.Fatalf("long routine run duplicated as fallback run:r-long: %+v", list.Notifications)
+		case string(it.ID) == "run:r-legacy-1":
+			t.Fatalf("legacy long routine run duplicated as fallback run:r-legacy-1: %+v", list.Notifications)
+		case string(it.ID) == "ntf_legacy_long":
+			sawLegacyDone = true
+		case string(it.ID) == "run:r-legacy-2":
+			sawLegacy2 = true
+		}
+	}
+	if !sawLongDone || !sawLegacyDone || !sawLegacy2 {
+		t.Fatalf("unexpected notification set (long=%v legacy=%v legacy2=%v): %+v", sawLongDone, sawLegacyDone, sawLegacy2, list.Notifications)
+	}
+}

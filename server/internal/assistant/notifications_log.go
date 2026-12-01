@@ -29,7 +29,9 @@ const (
 	maxNotificationTitleRunes = 160
 	maxNotificationBodyRunes  = 600
 	runNotificationPrefix     = "run:"
-	runNotificationDedupSpan  = 10 * time.Minute
+	// runNotificationDedupAfter spans runWatchTimeout (30m) plus doneDelay/jitter so notifications
+	// emitted late in a long routine turn still correlate to their ScheduleRun.
+	runNotificationDedupAfter = runWatchTimeout + 5*time.Minute
 )
 
 var errNotificationsUnavailable = errors.New("assistant notifications unavailable")
@@ -154,6 +156,61 @@ func (s *Service) scheduledTaskForSession(ctx context.Context, machine, session 
 	return "", "", false
 }
 
+func scheduleRunEligible(run ScheduleRun) bool {
+	return run.ID != "" && !run.OwnerSkipped && !run.ConditionSkipped && !run.Ended && run.Status != runSkipped
+}
+
+func scheduleRunMatchesSession(run ScheduleRun, machine, session string) bool {
+	if session == "" || run.SessionID != session {
+		return false
+	}
+	return machine == "" || run.MachineID == "" || run.MachineID == machine
+}
+
+// scheduleRunForSession returns the latest executed ScheduleRun in (machine, session) that
+// owns a turn starting at turnStart (when known) and finishing or notifying at at.
+func (s *Service) scheduleRunForSession(ctx context.Context, machine, session string, turnStart, at time.Time) (ScheduleRun, bool) {
+	if session == "" {
+		return ScheduleRun{}, false
+	}
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		return ScheduleRun{}, false
+	}
+	defer sc.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	ref := at
+	if !turnStart.IsZero() {
+		ref = turnStart
+	}
+	var best ScheduleRun
+	found := false
+	for _, run := range sc.runs {
+		if !scheduleRunEligible(run) || run.At.IsZero() || !scheduleRunMatchesSession(run, machine, session) {
+			continue
+		}
+		if run.At.After(ref.Add(reportLead)) {
+			continue
+		}
+		matched := false
+		if !turnStart.IsZero() && turnStart.Sub(run.At) <= reportSlack {
+			matched = true
+		} else if delta := at.Sub(run.At); delta >= -reportLead && delta <= runNotificationDedupAfter {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		if !found || run.At.After(best.At) {
+			best = run
+			found = true
+		}
+	}
+	return best, found
+}
+
 // recordNotification appends a notify_user or scheduled-task push record to the durable log and broadcasts an update.
 func (s *Service) recordNotification(ctx context.Context, in notificationEntry) {
 	title := clip(strings.TrimSpace(in.title), maxNotificationTitleRunes)
@@ -176,11 +233,24 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		}
 	}
 	taskID, taskTitle := in.taskID, in.taskTitle
-	if taskID == "" && in.sessionID != "" {
+	if (taskID == "" || taskTitle == "") && in.sessionID != "" {
 		if tid, title, ok := s.scheduledTaskForSession(ctx, in.machineID, in.sessionID); ok {
-			taskID = tid
+			if taskID == "" {
+				taskID = tid
+			}
 			if taskTitle == "" {
 				taskTitle = title
+			}
+		}
+	}
+	runID, runStatus := in.runID, in.runStatus
+	if runID == "" && taskID != "" && in.sessionID != "" {
+		if run, ok := s.scheduleRunForSession(ctx, in.machineID, in.sessionID, time.Time{}, at); ok {
+			runID = run.ID
+			if runStatus == "" {
+				if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() {
+					runStatus = st
+				}
 			}
 		}
 	}
@@ -204,8 +274,8 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		TodoID:            wireids.TodoID(todoID),
 		TaskID:            assistantwire.ScheduledTaskID(taskID),
 		TaskTitle:         clip(strings.TrimSpace(taskTitle), maxNotificationTitleRunes),
-		RunID:             assistantwire.ScheduleRunID(in.runID),
-		RunStatus:         in.runStatus,
+		RunID:             assistantwire.ScheduleRunID(runID),
+		RunStatus:         runStatus,
 		Space:             in.space,
 		Held:              in.held,
 		HeldReason:        in.heldReason,
@@ -233,20 +303,56 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 }
 
-func notificationCoversRun(items []assistantwire.NotificationRecord, run ScheduleRun) bool {
+func sessionRunBounds(runs []ScheduleRun, target ScheduleRun) (prevAt, nextAt time.Time) {
+	if target.SessionID == "" || target.At.IsZero() {
+		return time.Time{}, time.Time{}
+	}
+	for _, other := range runs {
+		if other.ID == target.ID || !scheduleRunEligible(other) || other.At.IsZero() {
+			continue
+		}
+		if !scheduleRunMatchesSession(other, target.MachineID, target.SessionID) {
+			continue
+		}
+		if other.At.Before(target.At) {
+			if prevAt.IsZero() || other.At.After(prevAt) {
+				prevAt = other.At
+			}
+		} else if other.At.After(target.At) {
+			if nextAt.IsZero() || other.At.Before(nextAt) {
+				nextAt = other.At
+			}
+		}
+	}
+	return prevAt, nextAt
+}
+
+func notificationCoversRun(items []assistantwire.NotificationRecord, run ScheduleRun, prevRunAt, nextRunAt time.Time) bool {
 	for _, it := range items {
 		if run.ID != "" && string(it.RunID) == run.ID {
 			return true
 		}
-		if run.SessionID != "" && string(it.SessionID) == run.SessionID && !run.At.IsZero() && !it.At.IsZero() {
-			diff := it.At.Sub(run.At)
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= runNotificationDedupSpan {
-				return true
-			}
+		// A notification explicitly linked to a different run never masks this run.
+		if it.RunID != "" {
+			continue
 		}
+		if run.SessionID == "" || string(it.SessionID) != run.SessionID || run.At.IsZero() || it.At.IsZero() {
+			continue
+		}
+		if run.MachineID != "" && it.MachineID != "" && string(it.MachineID) != run.MachineID {
+			continue
+		}
+		delta := it.At.Sub(run.At)
+		if delta < -reportLead || delta > runNotificationDedupAfter {
+			continue
+		}
+		if !nextRunAt.IsZero() && !it.At.Before(nextRunAt) {
+			continue
+		}
+		if delta < 0 && !prevRunAt.IsZero() && !it.At.Before(prevRunAt) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -319,7 +425,8 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 			if run.SessionID == "" && run.Status != runFailed {
 				continue
 			}
-			if notificationCoversRun(recorded, run) {
+			prevAt, nextAt := sessionRunBounds(sc.runs, run)
+			if notificationCoversRun(recorded, run, prevAt, nextAt) {
 				continue
 			}
 			runEntries = append(runEntries, runToNotification(run, ackedRuns))
