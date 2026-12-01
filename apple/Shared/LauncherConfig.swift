@@ -203,13 +203,6 @@ nonisolated struct LauncherDetail: Codable, Hashable, Sendable {
         default: "Claude Code"
         }
     }
-
-    /// 786432 → "786K", 1000000 → "1M".
-    static func tokens(_ n: Int) -> String {
-        if n >= 1_000_000, n % 100_000 == 0 { return String(format: n % 1_000_000 == 0 ? "%.0fM" : "%.1fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return "\(n / 1_000)K" }
-        return "\(n)"
-    }
 }
 
 /// One Test Availability run on a machine: a real one-word request through the launcher.
