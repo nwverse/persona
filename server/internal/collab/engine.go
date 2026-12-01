@@ -278,7 +278,15 @@ func (e *Engine) AddMember(ctx context.Context, req collabwire.AddMemberRequest)
 	if !binding.EndpointKind.Valid() {
 		return collabwire.GroupMember{}, fmt.Errorf("%w: invalid endpoint kind %q", ErrInvalidInput, binding.EndpointKind)
 	}
+	existing, exists, err := e.store.GetMember(ctx, req.GroupID, req.ParticipantID)
+	if err != nil {
+		return collabwire.GroupMember{}, err
+	}
 	now := e.now()
+	joinedAt := now
+	if exists && !existing.JoinedAt.IsZero() {
+		joinedAt = existing.JoinedAt
+	}
 	member := collabwire.GroupMember{
 		GroupID:       req.GroupID,
 		ParticipantID: req.ParticipantID,
@@ -287,17 +295,19 @@ func (e *Engine) AddMember(ctx context.Context, req collabwire.AddMemberRequest)
 		Kind:          kind,
 		Role:          role,
 		Binding:       binding,
-		JoinedAt:      now,
+		JoinedAt:      joinedAt,
 	}
 	if err := e.store.PutMember(ctx, member); err != nil {
 		return collabwire.GroupMember{}, err
 	}
-	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindMemberJoined,
-		GroupID: req.GroupID,
-		Detail:  fmt.Sprintf("member %s (%s) joined", member.ParticipantID, member.Kind),
-		At:      now,
-	})
+	if !exists {
+		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindMemberJoined,
+			GroupID: req.GroupID,
+			Detail:  fmt.Sprintf("member %s (%s) joined", member.ParticipantID, member.Kind),
+			At:      now,
+		})
+	}
 	return member, nil
 }
 
@@ -1045,8 +1055,18 @@ func (e *Engine) ConfirmRoundtableAgenda(ctx context.Context, groupID collabwire
 	if !ok {
 		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s", ErrNotFound, runID)
 	}
-	if run.RoundtablePhase != collabwire.RoundtablePhaseDraftAgenda {
-		return collabwire.GroupRun{}, fmt.Errorf("%w: cannot confirm agenda from phase %s", ErrInvalidTransition, run.RoundtablePhase)
+	if run.GroupID != g.ID {
+		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s does not belong to group %s", ErrNotFound, runID, groupID)
+	}
+	if run.Policy.Mode != collabwire.RunPolicyModeRoundtable {
+		return collabwire.GroupRun{}, fmt.Errorf("%w: ConfirmRoundtableAgenda applies only to roundtable runs", ErrInvalidPolicy)
+	}
+	if run.Status != collabwire.GroupRunStatusQueued ||
+		run.StopReason != "" ||
+		run.RoundtablePhase != collabwire.RoundtablePhaseDraftAgenda ||
+		g.ActiveRunID != run.ID {
+		return collabwire.GroupRun{}, fmt.Errorf("%w: cannot confirm agenda for run %s (status=%s, phase=%s, stop_reason=%s, active_run=%s)",
+			ErrInvalidTransition, run.ID, run.Status, run.RoundtablePhase, run.StopReason, g.ActiveRunID)
 	}
 	actor, isMember, err := e.store.GetMember(ctx, groupID, actorID)
 	if err != nil {
@@ -1055,6 +1075,13 @@ func (e *Engine) ConfirmRoundtableAgenda(ctx context.Context, groupID collabwire
 	if !isMember || (actorID != run.Policy.ChairID && actor.Role != collabwire.GroupMemberRoleOwner && actor.Role != collabwire.GroupMemberRoleChair) {
 		return collabwire.GroupRun{}, ErrUnauthorizedSpeaker
 	}
+	now := e.now()
+	if !run.DeadlineAt.IsZero() && now.After(run.DeadlineAt) {
+		if err := e.stopRunWithReasonLocked(ctx, &g, &run, collabwire.RunStopReasonTimeoutGuardrail, now); err != nil {
+			return collabwire.GroupRun{}, err
+		}
+		return run, fmt.Errorf("%w: %s", ErrGuardrailTripped, collabwire.RunStopReasonTimeoutGuardrail)
+	}
 	if len(agenda) > 0 {
 		run.Agenda = slices.Clone(agenda)
 	}
@@ -1062,7 +1089,7 @@ func (e *Engine) ConfirmRoundtableAgenda(ctx context.Context, groupID collabwire
 	if err != nil {
 		return collabwire.GroupRun{}, err
 	}
-	if err := e.confirmRoundtableLocked(ctx, &g, &run, members, e.now()); err != nil {
+	if err := e.confirmRoundtableLocked(ctx, &g, &run, members, now); err != nil {
 		return collabwire.GroupRun{}, err
 	}
 	return run, nil
@@ -1190,11 +1217,14 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 	if !ok {
 		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s", ErrNotFound, req.RunID)
 	}
+	if run.GroupID != g.ID {
+		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s does not belong to group %s", ErrNotFound, req.RunID, req.GroupID)
+	}
 	if run.Policy.Mode != collabwire.RunPolicyModeRoundtable {
 		return collabwire.GroupRun{}, fmt.Errorf("%w: ChairEvaluate applies only to roundtable runs", ErrInvalidPolicy)
 	}
-	if run.Status != collabwire.GroupRunStatusRunning {
-		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s is %s", ErrInvalidTransition, run.ID, run.Status)
+	if run.Status != collabwire.GroupRunStatusRunning || run.StopReason != "" || g.ActiveRunID != run.ID {
+		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s is %s (active_run=%s)", ErrInvalidTransition, run.ID, run.Status, g.ActiveRunID)
 	}
 	if run.RoundtablePhase != collabwire.RoundtablePhaseFeedbackWindow &&
 		!(run.RoundtablePhase == collabwire.RoundtablePhaseStatements && run.ActiveTurn == nil) {

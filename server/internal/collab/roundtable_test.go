@@ -395,3 +395,57 @@ func TestRoundtableDraftAgendaReconcilesMentionWithoutOrphanRun(t *testing.T) {
 		t.Fatalf("Takeover on confirmed roundtable: %+v (%v)", paused, err)
 	}
 }
+
+func TestConfirmRoundtableAgendaRejectsPausedAndSupersededDrafts(t *testing.T) {
+	ctx := context.Background()
+	eng, g, clock := setupRoundtableGroup(t, 3, 2)
+
+	draft, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{
+		GroupID:       g.ID,
+		Topic:         "Storage compaction rollout",
+		Agenda:        []string{"Evaluate tail latency"},
+		AutoConfirm:   false,
+		InitiatedByID: "p_owner",
+	})
+	if err != nil || draft.Status != collabwire.GroupRunStatusQueued || draft.RoundtablePhase != collabwire.RoundtablePhaseDraftAgenda {
+		t.Fatalf("StartRoundtable(draft): %+v (%v)", draft, err)
+	}
+
+	// Owner takes over while roundtable is still in draft_agenda -> paused with StopReason=owner_takeover.
+	clock.Advance(time.Second)
+	_, pausedDraft, err := eng.Takeover(ctx, g.ID, "p_owner", "aborting draft roundtable")
+	if err != nil || pausedDraft == nil || pausedDraft.Status != collabwire.GroupRunStatusPaused || pausedDraft.StopReason != collabwire.RunStopReasonOwnerTakeover {
+		t.Fatalf("Takeover(draft): %+v (%v)", pausedDraft, err)
+	}
+
+	// Confirming the taken-over draft must be rejected and must not resurrect it.
+	if _, err := eng.ConfirmRoundtableAgenda(ctx, g.ID, draft.ID, "p_chair", nil); !errors.Is(err, collab.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition confirming paused draft after takeover, got %v", err)
+	}
+	storedDraft, err := eng.GetRun(ctx, draft.ID)
+	if err != nil || storedDraft.Status != collabwire.GroupRunStatusPaused || storedDraft.ActiveTurn != nil {
+		t.Fatalf("paused draft mutated after rejected confirm: %+v (%v)", storedDraft, err)
+	}
+	grpAfterTakeover, _ := eng.GetGroup(ctx, g.ID)
+	if grpAfterTakeover.ActiveRunID != "" {
+		t.Fatalf("expected group.ActiveRunID empty after rejected confirm, got %q", grpAfterTakeover.ActiveRunID)
+	}
+
+	// Start a new linear run, then verify confirming the stale draft is still rejected and cannot overwrite ActiveRunID.
+	clock.Advance(time.Second)
+	linearPost, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder check compaction metrics",
+	})
+	if err != nil || linearPost.Run == nil || linearPost.Run.ActiveTurn == nil {
+		t.Fatalf("PostMessage linear run: %+v (%v)", linearPost, err)
+	}
+	if _, err := eng.ConfirmRoundtableAgenda(ctx, g.ID, draft.ID, "p_chair", nil); !errors.Is(err, collab.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition confirming superseded draft while linear run active, got %v", err)
+	}
+	grpAfterLinear, _ := eng.GetGroup(ctx, g.ID)
+	if grpAfterLinear.ActiveRunID != linearPost.Run.ID {
+		t.Fatalf("expected ActiveRunID=%s preserved, got %q", linearPost.Run.ID, grpAfterLinear.ActiveRunID)
+	}
+}

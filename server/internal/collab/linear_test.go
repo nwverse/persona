@@ -685,3 +685,89 @@ func TestLinearActiveRunReconcilesNewMentionsWithoutParallelRun(t *testing.T) {
 		}
 	})
 }
+
+func TestAddMemberUpdatePreservesJoinedAtOrderAndDoesNotReemitJoin(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	var joinEvents int
+	eng := collab.NewEngine(
+		collab.NewMemoryStore(),
+		collab.WithClock(clock.Now),
+		collab.WithEventListener(func(ev collabwire.CollabEvent) {
+			if ev.Kind == collabwire.CollabEventKindMemberJoined {
+				joinEvents++
+			}
+		}),
+	)
+
+	g, err := eng.CreateGroup(ctx, collabwire.CreateGroupRequest{
+		ID:   "grp_members",
+		Name: "Member Ordering",
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	if _, err := eng.AddMember(ctx, collabwire.AddMemberRequest{
+		GroupID: g.ID, ParticipantID: "p_owner", DisplayName: "Owner",
+		Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleOwner,
+	}); err != nil {
+		t.Fatalf("AddMember(p_owner): %v", err)
+	}
+	clock.Advance(10 * time.Second)
+	coderOrig, err := eng.AddMember(ctx, collabwire.AddMemberRequest{
+		GroupID: g.ID, ParticipantID: "p_coder", DisplayName: "Coder",
+		Kind: collabwire.ParticipantKindCodingAgent, Role: collabwire.GroupMemberRoleMember,
+	})
+	if err != nil {
+		t.Fatalf("AddMember(p_coder): %v", err)
+	}
+	clock.Advance(10 * time.Second)
+	if _, err := eng.AddMember(ctx, collabwire.AddMemberRequest{
+		GroupID: g.ID, ParticipantID: "p_reviewer", DisplayName: "Reviewer",
+		Kind: collabwire.ParticipantKindPersonaAgent, Role: collabwire.GroupMemberRoleReviewer,
+	}); err != nil {
+		t.Fatalf("AddMember(p_reviewer): %v", err)
+	}
+	if joinEvents != 3 {
+		t.Fatalf("expected 3 initial member_joined events, got %d", joinEvents)
+	}
+
+	// Update existing member p_coder at a later timestamp: JoinedAt, ListMembers order, and member_joined count must hold.
+	clock.Advance(30 * time.Second)
+	coderUpdated, err := eng.AddMember(ctx, collabwire.AddMemberRequest{
+		GroupID:       g.ID,
+		ParticipantID: "p_coder",
+		DisplayName:   "Coder Pro",
+		Avatar:        "https://example.invalid/coder-pro.png",
+		Kind:          collabwire.ParticipantKindCodingAgent,
+		Role:          collabwire.GroupMemberRoleChair,
+		Binding: collabwire.ParticipantBinding{
+			EndpointKind: collabwire.BindingEndpointKindCodingA2a,
+			Capabilities: []collabwire.BindingCapability{
+				collabwire.BindingCapabilityStructuredReply,
+				collabwire.BindingCapabilityNonImpersonatingSend,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddMember(update p_coder): %v", err)
+	}
+	if !coderUpdated.JoinedAt.Equal(coderOrig.JoinedAt) {
+		t.Fatalf("expected JoinedAt preserved (%s), got %s", coderOrig.JoinedAt, coderUpdated.JoinedAt)
+	}
+	if coderUpdated.DisplayName != "Coder Pro" || coderUpdated.Role != collabwire.GroupMemberRoleChair || coderUpdated.Avatar != "https://example.invalid/coder-pro.png" {
+		t.Fatalf("expected updated member fields persisted, got %+v", coderUpdated)
+	}
+	if joinEvents != 3 {
+		t.Fatalf("updating an existing member must not re-emit member_joined; got %d events", joinEvents)
+	}
+
+	members, err := eng.ListMembers(ctx, g.ID)
+	if err != nil {
+		t.Fatalf("ListMembers: %v", err)
+	}
+	if len(members) != 3 || members[0].ParticipantID != "p_owner" || members[1].ParticipantID != "p_coder" || members[2].ParticipantID != "p_reviewer" {
+		t.Fatalf("expected ListMembers order [p_owner p_coder p_reviewer] preserved, got %+v", members)
+	}
+}
