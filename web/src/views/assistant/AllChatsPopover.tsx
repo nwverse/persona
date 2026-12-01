@@ -90,8 +90,9 @@ export function AllChatsPopover({ open, onClose, anchor, chats, activeKey, route
       className="fixed z-50 flex flex-col rounded-card bg-surface shadow-overlay"
       style={{ left: place.left, top: place.top, width: WIDTH, maxHeight: place.maxHeight }}
     >
+      {/* the field's 6 px corner: the card's 14 px less the 8 px padding (concentric) */}
       <div className="p-2 pb-1">
-        <label className="flex h-8 items-center gap-2 rounded-control bg-field px-2.5 text-ink-3">
+        <label className="flex h-8 items-center gap-2 rounded-chip bg-field px-2.5 text-ink-3">
           <Icon name="search" size={13} stroke={2} />
           <input
             ref={input}
