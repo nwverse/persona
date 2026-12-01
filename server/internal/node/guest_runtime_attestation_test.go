@@ -411,12 +411,70 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			}
 		}
-		_, err := n.assistantSend(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		roomID := "room-escalated-retry-1"
+		ctx := withNewID(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), roomID)
+		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "escalated permission mode") {
 			t.Fatalf("expected permission escalation failure, got: %v", err)
 		}
 		if !slices.Contains(closed, "agy-escalated-1") {
 			t.Fatalf("escalated guest session must be closed fail-closed, closed=%v", closed)
+		}
+		if _, exists := n.state.get("agy-escalated-1"); exists {
+			t.Fatal("aborted attested guest session state must be removed so room retries start fresh")
+		}
+		if got := n.findGuestRoomSession(roomID); got != "" {
+			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after aborted start", roomID, got)
+		}
+	})
+
+	t.Run("attested session-id mismatch clears attested state for retry", func(t *testing.T) {
+		n, hub := runtimeNode(t)
+		n.dir = filepath.Join(n.home, ".persona")
+		assistantHub(hub)
+		fr, _ := dialBuiltinAgyForInbox(t, n, "builtin-guest-mismatch", map[string]any{"guest_isolation": true})
+		workerPID := spawnTestWorkerChild(t)
+		var closed []string
+		fr.answer = func(method string, raw json.RawMessage) (any, error) {
+			switch method {
+			case "session.start":
+				var p map[string]any
+				_ = json.Unmarshal(raw, &p)
+				token, _ := p["guest_token"].(string)
+				var attRes map[string]any
+				_ = fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
+					"session_id":  "agy-attested-a",
+					"kind":        guestMeeting,
+					"tools":       []string{"agent_read"},
+					"guest_token": token,
+					"worker_pid":  workerPID,
+				}, &attRes)
+				return map[string]any{"session": proto.Session{SessionID: "agy-other-b", Agent: agyAgent, Cwd: n.home, Status: proto.StatusIdle}}, nil
+			case "session.close":
+				var p struct {
+					SessionID string `json:"session_id"`
+				}
+				_ = json.Unmarshal(raw, &p)
+				closed = append(closed, p.SessionID)
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		}
+		roomID := "room-mismatch-retry-1"
+		ctx := withNewID(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), roomID)
+		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") {
+			t.Fatalf("expected isolation attestation failure, got: %v", err)
+		}
+		if !slices.Contains(closed, "agy-attested-a") || !slices.Contains(closed, "agy-other-b") {
+			t.Fatalf("both mismatched sessions must be closed, closed=%v", closed)
+		}
+		if _, exists := n.state.get("agy-attested-a"); exists {
+			t.Fatal("attested guest state must be removed on session-id mismatch")
+		}
+		if got := n.findGuestRoomSession(roomID); got != "" {
+			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after mismatch", roomID, got)
 		}
 	})
 

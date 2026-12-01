@@ -365,6 +365,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if pendingGuest != nil {
 				if attestedID, ok := n.runtimes.attestedGuestSessionOf(pendingGuest); ok && attestedID != "" {
 					n.closeUnattestedRuntimeSession(ctx, h, attestedID)
+					if n.state != nil {
+						n.state.delete(attestedID)
+					}
 				}
 			}
 			return "", n.localizeSupervisionRefusal(ctx, err)
@@ -394,15 +397,24 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				releaseEnv()
 				if s.SessionID != "" {
 					n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
+					if n.state != nil {
+						n.state.delete(s.SessionID)
+					}
 				}
 				if attestedID != "" && attestedID != s.SessionID {
 					n.closeUnattestedRuntimeSession(ctx, h, attestedID)
+					if n.state != nil {
+						n.state.delete(attestedID)
+					}
 				}
 				return "", errors.New("guest session failed isolation attestation")
 			}
 			if s.PermissionMode == "auto" || s.PermissionMode == proto.ModeBypass || s.PermissionMode == proto.ModePlan {
 				releaseEnv()
 				n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
+				if n.state != nil {
+					n.state.delete(s.SessionID)
+				}
 				return "", errors.New("guest session escalated permission mode")
 			}
 		}
