@@ -266,7 +266,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
               </span>
             ) : (
               <Button tone="primary" icon="check" busy={taking === "busy"} disabled={replyBusy || replyUncertain} title={takeTitle(what, todo.title)} onClick={take}>
-                {takeLabel(what, false)}
+                {what === "accept" && todo.supervision?.criteria?.some((c) => c.review) ? t("criterion-review.acceptance_pass_task") : takeLabel(what, false)}
               </Button>
             ))}
           {taking === "idle" && <VerificationFollowUp todo={todo} />}

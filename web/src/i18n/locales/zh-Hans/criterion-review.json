@@ -29,5 +29,6 @@
   "acceptance_open_detail": "展开全文",
   "acceptance_decisions": "待你决定",
   "acceptance_verifications": "待你验收",
-  "acceptance_return_reason": "打回原因：{reason}"
+  "acceptance_return_reason": "打回原因：{reason}",
+  "acceptance_pass_task": "通过整个待办"
 }

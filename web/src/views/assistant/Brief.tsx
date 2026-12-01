@@ -106,6 +106,7 @@ export function AcceptRow({ row, verification, stacked = false, admission, onBus
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
   const button = acceptLabel(row);
+  if (!row.outcome && verification?.supervision?.criteria?.some((c) => c.review)) button.label = t("criterion-review.acceptance_pass_task");
   // the primary button (and the settled word) on its own full-width line while the row is narrow
   const full = stacked ? "w-full" : "@max-md:w-full";
   const deciding = row.outcome === "decide";

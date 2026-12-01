@@ -446,7 +446,6 @@ var Routes = []string{
 	"PUT /api/v1/todos/{id}/someday",
 	"DELETE /api/v1/todos/{id}/someday",
 	"POST /api/v1/todos/{id}/accept",
-	"POST /api/v1/todos/{id}/criteria/review",
 	"POST /api/v1/todos/{id}/decision-dismiss",
 	"POST /api/v1/todos/{id}/decision-undo-dismiss",
 	// Any answer to a to-do's own ask, by the id its view lists (todo_asks_routes.go, #10465).

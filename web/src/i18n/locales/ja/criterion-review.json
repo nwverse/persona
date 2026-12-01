@@ -29,5 +29,6 @@
   "acceptance_open_detail": "全文を開く",
   "acceptance_decisions": "あなたの判断待ち",
   "acceptance_verifications": "あなたの検収待ち",
-  "acceptance_return_reason": "差戻し理由：{reason}"
+  "acceptance_return_reason": "差戻し理由：{reason}",
+  "acceptance_pass_task": "タスク全体を承認"
 }
