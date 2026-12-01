@@ -132,7 +132,7 @@ private struct WeeklyReviewSourcesSection: View {
             row(String(localized: "What the Agents Concluded"), String(localized: "The one line each Agent turn ends with"),
                 Theme.Icon.agents, "agents", \.agents)
             row(String(localized: "Chats and Mail"), String(localized: "What your knowledge base keeps of them"),
-                Theme.Icon.message, "chats", \.chats)
+                Theme.Icon.messages, "chats", \.chats)
             row(String(localized: "Projects and Meetings"),
                 String(localized: "Project timelines and meeting minutes in your knowledge base"),
                 Theme.Icon.knowledge, "knowledge", \.knowledge)
