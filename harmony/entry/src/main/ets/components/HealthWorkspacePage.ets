@@ -58,6 +58,7 @@ export struct HealthWorkspacePage {
   @Local private healthSyncState: HealthKitSyncState = 'unavailable';
   @Local private healthSyncSummary: HealthKitDailySummary | undefined = undefined;
   @Local private healthSyncBusy: boolean = false;
+  @Local private refreshing: boolean = false;
   private active: boolean = false;
   private routedKey: string = '';
   private pickerRevision: number = 0;
@@ -611,6 +612,7 @@ export struct HealthWorkspacePage {
   }
 
   @Builder home() {
+    Refresh({ refreshing: $$this.refreshing }) {
     Scroll() {
       Column({ space: 14 }) {
         HealthToday({intake:this.workspace.intake,model:this.model,resolving:this.workspace.loading,unavailable:this.workspace.error,onLink:(link:string) => this.onLink(link)})
@@ -641,7 +643,14 @@ export struct HealthWorkspacePage {
         }
       }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.page,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})
         .width('100%').alignItems(HorizontalAlign.Start)
-    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).layoutWeight(1).width('100%')
+    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).height('100%').width('100%')
+    }.layoutWeight(1).width('100%').onRefreshing(() => {
+      this.refreshing = true;
+      Promise.all([
+        this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve(),
+        this.refreshHealthKitSyncState().catch(() => undefined)
+      ]).finally(() => { this.refreshing = false; });
+    })
   }
 
   private draftOwner(): string {

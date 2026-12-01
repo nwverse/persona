@@ -479,3 +479,120 @@ test('Wave 14: slab-phone contrast, sheetCard over sheetBackground, groupedTrans
   assert.doesNotMatch(codeCard, /\bColors\.(link|secondary|pressOverlay|selection|positive|unreadWash)\b/);
   assert.doesNotMatch(codeCard, /this\.environment\.dark/);
 });
+
+test('Wave 15: ALL non-canvas UI .ets files contain zero hardcoded hex literals', () => {
+  // Tiny documented allowlist ONLY for true canvas/palette renderers and accent default constants.
+  const allowlist = new Set([
+    'design/Colors.ets',
+    'design/ThemeScope.ets',
+    'components/PhoneComposerGlow.ets',
+    'components/MachineChart.ets',
+    'components/MachineDirectory.ets',
+    'platform/ShareForwardImages.ets'
+  ]);
+  for (const file of listEtsFiles()) {
+    if (!file.endsWith('.ets') || allowlist.has(file)) continue;
+    const src = readEts(file);
+    const matches = src.match(/#[0-9A-Fa-f]{6,8}\b/g) || [];
+    assert.deepEqual(matches, [], `${file} contains hardcoded hex literals: ${matches.join(', ')}`);
+  }
+});
+
+test('Wave 15: primary slab-phone interactive Buttons meet >=44vp height or declare responseRegion', () => {
+  const guarded = [
+    'components/TodoWorkspacePage.ets',
+    'components/InteractionDecisionForm.ets',
+    'components/WorkStepsCard.ets',
+    'components/SessionTools.ets',
+    'components/FloatingToastOverlay.ets',
+    'components/TaskTrayStartActions.ets',
+    'components/KnowledgeWorkspacePage.ets',
+    'components/Conversation.ets',
+    'components/SettingsPage.ets',
+    'components/PhonePairingForm.ets',
+    'components/LiveViewSettingsCard.ets'
+  ];
+  for (const rel of guarded) {
+    const lines = readEts(rel).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!/\.(height|minHeight)\(\s*(1\d|2\d|3[0-9]|4[0-3]|Tokens\.controlCompact)\b/.test(line)) continue;
+      // Ignore pure layout bars/containers/TextInputs where no Button starts nearby.
+      const windowText = lines.slice(Math.max(0, i - 10), Math.min(lines.length, i + 8)).join('\n');
+      if (!/\bButton\s*\(/.test(windowText)) continue;
+      // Skip lines belonging to non-Button elements on the same line.
+      if (/\b(TextInput|LoadingProgress|Circle|Rect|Divider|Stack|Image|SymbolGlyph|Row|Column|Text)\b/.test(line)) continue;
+      const nearby = lines.slice(Math.max(0, i - 4), Math.min(lines.length, i + 6)).join('\n');
+      const hasTouchRegion = /responseRegion\(/.test(nearby) || /ButtonStyles\.(icon|iconPrimary|primary|secondary|quiet|chrome)/.test(nearby);
+      // Flag direct Button attribute lines (e.g. .height(30) right on Button).
+      if (/^\s*\}\s*\.(height|minHeight)\(|^\s*Button\b[\s\S]*\.(height|minHeight)\(/.test(lines.slice(Math.max(0, i - 2), i + 1).join('\n'))) {
+        assert.equal(hasTouchRegion, true, `${rel}:${i + 1} has <44vp Button without responseRegion: ${line.trim()}`);
+      }
+    }
+  }
+});
+
+test('Wave 15 architecture guards: zero JSON.stringify in ForEach keys, cachedCount on primary Lists, Index back/pan parity, swipeAction, Refresh, and symbolEffect', () => {
+  for (const file of listEtsFiles()) {
+    if (!file.endsWith('.ets')) continue;
+    const lines = readEts(file).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].includes('JSON.stringify')) continue;
+      const ctx = lines.slice(Math.max(0, i - 5), i + 1).join('\n');
+      assert.equal(/\bForEach\s*\(/.test(ctx), false, `${file}:${i + 1} uses JSON.stringify inside ForEach key`);
+    }
+  }
+
+  assert.match(readEts('components/Conversation.ets'), /\.cachedCount\(6\)/);
+  assert.match(readEts('components/Conversation.ets'), /reusable:\s*true/);
+  for (const rel of [
+    'components/AgentListPage.ets',
+    'components/TodoWorkspacePage.ets',
+    'components/InboxWorkspacePage.ets',
+    'components/KnowledgeWorkspacePage.ets'
+  ]) {
+    assert.match(readEts(rel), /\.cachedCount\(5\)/, `${rel} sets .cachedCount(5)`);
+  }
+
+  const index = readEts('pages/Index.ets');
+  assert.match(index, /private anyOverlayOpen\(\):\s*boolean/);
+  assert.match(index, /if\s*\([^\n]*this\.anyOverlayOpen\(\)\)\s*return;/);
+  assert.match(index, /private dismissTopOverlay\(\):\s*boolean/);
+  assert.match(index, /onBackPress\(\):\s*boolean\s*\{\s*return this\.dismissTopOverlay\(\);\s*\}/);
+  assert.match(index, /\.onBackPressed\(\(\):\s*boolean\s*=>\s*\{\s*if\s*\(this\.dismissTopOverlay\(\)\)\s*return true;/);
+  assert.match(index, /this\.spacesSheetCanStepBack/);
+  assert.match(index, /this\.directionsSheetCanStepBack/);
+
+  for (const rel of [
+    'components/TodoWorkspacePage.ets',
+    'components/AgentListPage.ets',
+    'components/InboxWorkspacePage.ets',
+    'components/StarredMessagesSheet.ets',
+    'components/SpacesSheet.ets'
+  ]) {
+    assert.match(readEts(rel), /\.swipeAction\(/, `${rel} wires ListItem.swipeAction`);
+  }
+
+  for (const rel of [
+    'components/TodoWorkspacePage.ets',
+    'components/InboxWorkspacePage.ets',
+    'components/KnowledgeWorkspacePage.ets',
+    'components/HealthWorkspacePage.ets',
+    'components/SpacesSheet.ets',
+    'components/DirectionsSheet.ets',
+    'components/StorageUsageSheet.ets'
+  ]) {
+    assert.match(readEts(rel), /Refresh\(\{\s*refreshing:/, `${rel} wires native Refresh`);
+  }
+
+  for (const rel of [
+    'components/MarkdownText.ets',
+    'components/PhoneDictationControl.ets',
+    'components/TodoWorkspacePage.ets',
+    'components/StarredMessagesSheet.ets',
+    'components/OwnerApprovalSheet.ets',
+    'components/QuickCommandSheet.ets'
+  ]) {
+    assert.match(readEts(rel), /\.symbolEffect\(/, `${rel} wires native SymbolGlyph.symbolEffect`);
+  }
+});

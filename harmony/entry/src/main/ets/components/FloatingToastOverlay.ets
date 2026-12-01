@@ -62,6 +62,7 @@ export struct FloatingToastOverlay {
             Button(this.toasts.current.actionTitle, { type: ButtonType.Capsule })
               .height(30)
               .padding({ left: 11, right: 11 })
+              .responseRegion({ x: 0, y: -7, width: '100%', height: Tokens.controlBar })
               .fontSize(Tokens.typeCaption)
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
               .fontWeight(FontWeight.Bold)

@@ -47,6 +47,8 @@ export struct StorageUsageSheet {
   @Local private currentPath: string = '';
   @Local private report: StorageUsageReport | undefined = undefined;
   @Local private loading: boolean = false;
+  @Local private pullRefreshing: boolean = false;
+  @Local private pressedBarId: string = '';
   @Local private scanning: boolean = false;
   @Local private errorInfo: StorageUsageErrorInfo | undefined = undefined;
 
@@ -391,6 +393,7 @@ export struct StorageUsageSheet {
         .alignItems(HorizontalAlign.Center)
         .id('storage.map.loading')
       } else if (this.report) {
+        Refresh({ refreshing: $$this.pullRefreshing }) {
         Scroll() {
           Column({ space: Tokens.spaceM }) {
             if (this.breadcrumbs().length > 1) {
@@ -550,7 +553,13 @@ export struct StorageUsageSheet {
                     }
                     .width('100%')
                     .padding(0)
-                    .backgroundColor(Color.Transparent)
+                    .backgroundColor(this.pressedBarId === bar.node.id ? Colors.pressOverlay : Color.Transparent)
+                    .onTouch((event: TouchEvent) => {
+                      if (event.type === TouchType.Down) this.pressedBarId = bar.node.id;
+                      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                        if (this.pressedBarId === bar.node.id) this.pressedBarId = '';
+                      }
+                    })
                     .onClick(() => this.drillInto(bar))
                     .id('storage.map.node.' + bar.node.id)
                   }, (bar: StorageUsageChildBar) => bar.node.id + ':' + String(bar.node.bytes))
@@ -573,8 +582,12 @@ export struct StorageUsageSheet {
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceXl })
         }
         .width('100%')
-        .layoutWeight(1)
+        .height('100%')
         .align(Alignment.TopStart)
+        }.layoutWeight(1).width('100%').onRefreshing(() => {
+          this.pullRefreshing = true;
+          this.loadUsage(this.currentPath, false).finally(() => { this.pullRefreshing = false; });
+        })
       }
     }
     .width('100%')
