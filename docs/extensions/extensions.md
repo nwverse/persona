@@ -380,6 +380,13 @@ is checked against the schema (and, for the built-in Messages extension, its one
 and the field's `x-confirm` sentence when the change turns it on). Only once approved is it saved, through the same path as Settings › Extensions (the extension restarts); a field the card showed that changed meanwhile
 (on another device) is not overwritten: nothing is saved and the assistant is told to read it again. Secrets never pass through it; manager.json's extensions and development installs are not listed.
 
+**Switching an extension on or off in a conversation**: every extension the user can switch is also `extension.<id>.enabled` in `persona_settings`, with or without a form.
+`get` says whether it is on, which pack members it would take with it and which enabled extensions depend on it. `set` takes `true` / `false`, or `{"enabled": false, "cascade": true}`
+to switch the dependents off too (without `cascade` a disable with dependents is refused before any card). It is always a phone card (`before → after`, plus the members and dependents it also switches);
+the key is classed `irreversible` (`proto.SettingDecisionClass`) and is never in the reversible-settings auto-approval list. Once approved it runs the same serialized switch as
+`PUT /api/v1/admin/extensions/{id}/enabled` (`switchExtensionCore`, packs and cascades included), after checking that the state, members and dependents still match the card; if not, nothing changes
+and the assistant is told to read it again. Declining or leaving the card unanswered changes nothing. manager.json's extensions and development installs are not listed.
+
 Extensions that use the Inbox **must** have `triage_rules`; see "General rules for the Inbox" below.
 
 ### General rules for the Inbox (#1730)
@@ -632,7 +639,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
   `GET /api/v1/ws`, its wake-up (the package is told of changes by an extension event instead, `agent.changed`, the other part of #17851); `GET /api/v1/recordings/{id}/live` (the package tells a meeting's room by its session row, `origin` `meeting` and `origin_ref` the recording);
   `GET /api/v1/channels` (the package names the built-in channels itself); and `POST /api/v1/machines/{mid}/files/mkdir` and `…/files/write`, a call's archive (the first package version writes none, and a hub with an archive computer set keeps the built-in).
 - **Token**: starts with `pext_`. Each time the hub starts an extension's program it signs a new one (revoking the old one at the same time) and gives it via the env vars `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN` (old names `PERSONA_*` given too)
-  and `initialize`'s `hub.url` / `hub.token` / `hub.scopes` (extensions running elsewhere get only `initialize`). It is revoked when the extension is disabled, upgraded, reconfigured or uninstalled, or when the start it was signed for does not come up (its `initialize` refused or failed), and a new one is signed at the next start.
+  and `initialize`'s `hub.url` / `hub.token` / `hub.scopes` (extensions running elsewhere get only `initialize`). In Go (`sdk/go/ext`), `ext.HubHTTPClient` (`ext.NewHubHTTPClient`, `ext.NewHubHTTPClientFromEnv`, `init.HubHTTPClient`, `hub.HTTPClient`) provides typed wrappers without automatic retries for `decisions.raise`, `notify`, `todos.read`/`todos.write` (including `external-run` and outcome decisions) and `leaders.read`/`leaders.write`. It is revoked when the extension is disabled, upgraded, reconfigured or uninstalled, or when the start it was signed for does not come up (its `initialize` refused or failed), and a new one is signed at the next start.
   Whenever the manager drops a token (revoked, or replaced by the next one) it tells the hub (`extensions.token_revoked`, the token's SHA-256), and the hub ends at once what that token has open over the relay streams to the manager, such as WebSockets and streams, as when a device is revoked. A request the hub forwards to the manager as a single bus call is not ended: one already under way completes. A request let in just before is ended as it starts. If telling the hub fails (a timeout, a dropped connection, a moment off the bus while the manager reconnects), the manager tries again a few times, for up to about a minute. A manager off the hub's bus cannot tell it, so when a manager's connection to the bus ends the hub ends, the same way, what all of its extensions' tokens have open; the token opens nothing new meanwhile, since the hub asks the manager whose a token is.
   An extension running elsewhere loses its token whenever its run ends, up or not (an idle stop, a lost connection), since its program goes on running; it gets a new one in the next `initialize`.
   Only the tokens the manager holds in memory open anything: extension processes are the manager's child processes and restart with it (`docs/operations/hub-restart.md`), and the new run signs new ones, so a token never outlives the run that signed it.
@@ -1360,8 +1367,8 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   not exist (its item, timeline, decisions and repositories, and every write: `PATCH`, its runs, spaces, decisions and
   repositories), and `todo.changed` and
   `todo.decision` are not sent of it; one that only cannot be told yet waits rather than being dropped, and is sent once
-  it can be told (judged again after 30 seconds, then less often, up to every 10 minutes; at most 512 wait; a manager
-  restart in between drops what waits). Nor is such a to-do answered as one that does not exist, which an extension
+  it can be told (judged again after 30 seconds, then less often, up to every 10 minutes; at most 512 wait; kept in the
+  manager's settings across restarts, #12216). Nor is such a to-do answered as one that does not exist, which an extension
   that mirrors the to-dos would take as a deletion (#12216): every route of it answers 503 `todo_not_told_yet` with
   `Retry-After`, `GET /api/v1/todos` leaves it out but says `"partial": true`, so keep your copy and read again later,
   and a store that cannot tell the to-dos' history answers 503 on the list and on their routes. Nor can a token take onto a to-do of its own a run of the space, one of such a
@@ -1373,8 +1380,8 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   space when the run's shell leaves it, and a space's unlink, move or void releases such a link rather than delete it.
   Such a task's outcome is not written into a knowledge-base project's timeline or worker memory (`memory.jsonl`) either, where `kb.read` would read it:
   one that only cannot be told yet waits, is written once the task is told outside the space and is
-  dropped once it is told in it (judged again as the events are; a manager restart in between drops it, and a closed task's
-  outcome stays in the to-do's decisions).
+  dropped once it is told in it (judged again as the events are; kept in the manager's settings across restarts, #12216,
+  and a closed task's outcome stays in the to-do's decisions).
   A chat's feed (`assistant.ask`) leaves out the same: the items, plans and task cards of such a to-do, a plan with a task in
   the space, every answered card, and the digests that gather many to-dos and cards at once (a routine's `brief`, the
   Today card).
@@ -2696,7 +2703,7 @@ An extension contributes `api` to provide a set of app-facing endpoints `/api/v1
   since 3c (#1520) the hub no longer has its own copy, and the migrated id is simply not reserved. How its Inbox entries stay unchanged: see
   `docs/protocol/connector-protocol.md` ("Connectors migrated out of hub").
 - `features` are added to the `features` of hello and `/health`: clients decide what to show based on features as before, and they disappear once the extension is disabled.
-- The extension sends the event `api.broadcast {type, …}`: the hub pushes it as-is to online clients (with `contribution` removed); `type` must be in `events`, otherwise it is dropped and logged. The manager reports the running extensions' `events` to the hub (the extensions' report, `events_declared: true`), which passes a manager's message of such a type only from that manager (from an older manager, whose report does not say, any type but the hub's own), never one of the hub's own types, and only about that manager's computers and sessions (`docs/assistant/managers.md`, "What the hub keeps of each manager").
+- The extension sends the event `api.broadcast {type, …}` (Go SDK: `hub.APIBroadcast(ctx, event, payload)`): the hub pushes it as-is to online clients (with `contribution` removed); `type` must be in `events`, otherwise it is dropped and logged. The manager reports the running extensions' `events` to the hub (the extensions' report, `events_declared: true`), which passes a manager's message of such a type only from that manager (from an older manager, whose report does not say, any type but the hub's own), never one of the hub's own types, and only about that manager's computers and sessions (`docs/assistant/managers.md`, "What the hub keeps of each manager").
 - Extensions that push in real time must stay resident: `api` requires `on_startup`.
 - **Send receipts** (#1503): writes listed in `receipts` (`method` is POST / PUT / PATCH / DELETE, `path` is a path under the prefix with `*` for one segment, `kind` is the receipt kind) get the hub's
   same receipt as its own sends (`withReplyReceipt`): the receipt id is derived from the request body's `client_id` and `kind` (or the caller's own `X-Persona-Op-Id`); a retry with the same id gets the first answer

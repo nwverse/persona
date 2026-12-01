@@ -8,6 +8,9 @@ import persona.core.contracts.Machine
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AgentWorkspace
+import persona.core.contracts.api.AgentsDisplayGrouping
+import persona.core.contracts.api.AgentsDisplaySort
+import persona.core.contracts.api.SpaceOrderRef
 import persona.core.contracts.countsAsNeedsYou
 import persona.core.contracts.generated.AgentPhase
 import persona.core.contracts.state
@@ -24,7 +27,7 @@ data class AgentListSettings(
     val folded: Set<String> = emptySet(),
     val expandedIdle: Set<String> = emptySet(),
     val expandedQuiet: Set<String> = emptySet(),
-    /** "By state" (default) or "Recently updated" (iOS `AgentSort`, kept on this phone). */
+    /** "Status first" (`priority`, default), "Recently updated" (`updated`), or "Fixed order" (`structural`). */
     val sort: AgentSort = AgentSort.State,
     /** botmux's sessions hidden from this list (web #2786, kept on this phone); "Lark group" shows them again. */
     val hideBotmux: Boolean = false,
@@ -51,6 +54,8 @@ data class AgentListSettings(
     val pendingFoldedTabs: Set<String>? = null,
     /** Where rows seen during this visit stay until the next list refresh. */
     val heldSeen: Map<String, AgentSeenPlace> = emptyMap(),
+    /** Hub-computed Agents list space order (`sessions_space_order`, #19150); null on older hubs. */
+    val spaceOrder: List<SpaceOrderRef>? = null,
 ) {
     private val nativePinnedWorkspaces by lazy {
         workspaces.filter { it.inRepositoryCatalog && it.nativePin != null }
@@ -63,13 +68,32 @@ data class AgentListSettings(
 }
 
 /**
- * How the list orders its agents (iOS `AgentSort`): the state first, or the latest update only. Under "By state" the
- * sections stay the states; only the rows' order inside them is by time either way.
+ * How the list orders its agents (`display-settings.sort`, #18750/#18770): `State` (`priority`: hub `view.rank`, then
+ * latest update, then session id), `Updated` (`updated`: latest update only), or `Structural` (`structural`: stable
+ * order of computers, spaces, tabs and panes).
  */
 enum class AgentSort {
-    State, Updated;
+    State, Updated, Structural;
+
+    /** Contract wire enum for `GET/PUT /api/v1/agents/display-settings` (`sort`, #18750/#18770). */
+    val displayWire: AgentsDisplaySort get() = when (this) {
+        State -> AgentsDisplaySort.Priority
+        Updated -> AgentsDisplaySort.Updated
+        Structural -> AgentsDisplaySort.Structural
+    }
+
+    /** `sort_by_activity` is true exactly when the effective sort is `updated` (#18750/#18770). */
+    val sortByActivity: Boolean get() = this == Updated
+
     companion object {
         fun fromPreference(value: String?): AgentSort = entries.firstOrNull { it.name == value } ?: State
+
+        /** Maps a validated contract [AgentsDisplaySort] value to this domain sort. */
+        fun fromDisplayWire(value: AgentsDisplaySort): AgentSort = when (value) {
+            AgentsDisplaySort.Priority -> State
+            AgentsDisplaySort.Updated -> Updated
+            AgentsDisplaySort.Structural -> Structural
+        }
     }
 }
 
@@ -89,6 +113,18 @@ enum class AgentGrouping {
     // Retained for callers of the original list projection; a stored "Space" preference migrates to MachineSpace.
     Space;
 
+    /** Contract wire enum for `GET/PUT /api/v1/agents/display-settings` (`grouping`, #18750/#18770). */
+    val displayWire: AgentsDisplayGrouping get() = when (this) {
+        Repo -> AgentsDisplayGrouping.Repo
+        MachineSpace, Space -> AgentsDisplayGrouping.Space
+        Todo -> AgentsDisplayGrouping.Todo
+        State -> AgentsDisplayGrouping.State
+        Machine -> AgentsDisplayGrouping.Machine
+        App -> AgentsDisplayGrouping.App
+        Recent -> AgentsDisplayGrouping.Recent
+        Direction -> AgentsDisplayGrouping.Direction
+    }
+
     companion object {
         /** A phone that never chose a grouping gets "By repository" (#2252, as iOS #2108); any stored choice keeps its own. */
         fun fromPreference(value: String?): AgentGrouping = when (value) {
@@ -106,6 +142,18 @@ enum class AgentGrouping {
          * before By App / Recently Used / By pinned (#9319).
          */
         val selectable = listOf(Repo, MachineSpace, State, Todo, Machine, App, Recent, Direction)
+
+        /** Maps a validated contract [AgentsDisplayGrouping] value to this domain grouping. */
+        fun fromDisplayWire(value: AgentsDisplayGrouping): AgentGrouping = when (value) {
+            AgentsDisplayGrouping.Repo -> Repo
+            AgentsDisplayGrouping.Space -> MachineSpace
+            AgentsDisplayGrouping.Todo -> Todo
+            AgentsDisplayGrouping.State -> State
+            AgentsDisplayGrouping.Machine -> Machine
+            AgentsDisplayGrouping.App -> App
+            AgentsDisplayGrouping.Recent -> Recent
+            AgentsDisplayGrouping.Direction -> Direction
+        }
     }
 }
 
@@ -319,8 +367,22 @@ fun buildFlatAgentList(
     // Under a quick filter, or sorted by "Recently updated", rows go by time only (iOS `AgentListOrder.byRank`).
     val byRank = !quick && settings.sort == AgentSort.State
     val latest = settings.sort == AgentSort.Updated
-    // the manager's rank (`view.rank`), the one order every client sorts by (docs/protocol/agent-states.md "Rank")
-    val comparator = compareBy<AgentSession> { if (byRank) it.view.rank else 0 }
+    val structural = !quick && settings.sort == AgentSort.Structural
+    val machinePlace = if (structural) machines.mapIndexed { index, m -> m.id to index }.toMap() else emptyMap()
+    // Stable structural placement matching web `machineSessionPresentation` (computers → spaces → tabs → panes).
+    val structuralComparator = compareBy<AgentSession>(
+        { machinePlace[it.session.machineId] ?: Int.MAX_VALUE },
+        { it.session.machineId },
+        { if (it.session.spaceId.isNullOrEmpty()) 1 else 0 },
+        { it.session.spaceIndex ?: Int.MAX_VALUE },
+        { it.session.spaceName?.takeIf(String::isNotEmpty) ?: it.session.spaceId.orEmpty() },
+        { it.session.spaceId.orEmpty() },
+        { if (it.session.slotId.isNullOrEmpty()) 1 else 0 },
+        { it.session.slotIndex ?: Int.MAX_VALUE },
+        { it.session.slotId.orEmpty() },
+    ).thenBy(PaneOrder) { it.session }.thenBy { it.id }
+    // Priority uses strictly the manager's `view.rank`, then latest update, then session id (docs/protocol/agent-states.md "Rank").
+    val comparator = if (structural) structuralComparator else compareBy<AgentSession> { if (byRank) it.view.rank else 0 }
         .thenByDescending { it.sortDate }.thenBy { it.session.sessionId }.thenBy { it.id }
     fun ordered(rows: List<AgentSession>) = rows.sortedWith(comparator)
     fun stays(row: AgentSession) = row.stays(mutes)
@@ -604,7 +666,12 @@ fun buildFlatAgentList(
             }
         }
         AgentGrouping.Space -> {
-            val spaces = agentSpaces(live, byProject = true)
+            val baseSpaces = agentSpaces(live, byProject = true)
+            val spaces = when {
+                structural -> baseSpaces.sortedWith(StructuralSpaceOrder)
+                settings.spaceOrder != null -> orderSpacesByHub(baseSpaces, settings.spaceOrder)
+                else -> baseSpaces
+            }
             // Folder metadata comes from every row the scope admits, before quick filters and pinned presentation:
             // filtering to one minority folder must not move the heading's qualifier or New Agent target.
             val projectFolders = projectFolders(agentSpaces(scoped, byProject = true), machines)

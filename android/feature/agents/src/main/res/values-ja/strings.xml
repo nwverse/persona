@@ -582,6 +582,7 @@
     <string name="agents_menu_sort">並び順：%1$s</string>
     <string name="agents_sort_state">状態優先</string>
     <string name="agents_sort_updated">最近の更新</string>
+    <string name="agents_sort_structural">固定順</string>
     <string name="agents_empty_search_title">「%1$s」は見つかりません</string>
     <string name="agents_empty_search_hint">スペース、タブ、セッションのタイトルと内容を検索できます。別の言葉で試してください。</string>
     <string name="agents_empty_first_title">最初の開発セッションを始めましょう</string>

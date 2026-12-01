@@ -213,6 +213,7 @@ private fun ReturnKeySendsOption(store: AppStyleStore) {
 private fun AgentsListLayout(settings: AgentListDisplaySettings) {
     val chosen by settings.display.collectAsState(AgentListDisplay.Default)
     val scope = rememberCoroutineScope()
+    androidx.compose.runtime.LaunchedEffect(settings) { settings.refreshHerdrTabName() }
     JSectionHeader(stringResource(R.string.settings_agents_layout))
     AgentListDisplay.entries.forEach { display ->
         LayoutOption(display, selected = display == chosen) {

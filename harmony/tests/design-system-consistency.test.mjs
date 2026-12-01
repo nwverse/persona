@@ -135,7 +135,13 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'widget/pages/PersonaWidgetCard.ets',
     'formability/PersonaFormAbility.ets',
     'platform/NativeFormSync.ets',
-    'platform/NativeHealthSync.ets'
+    'platform/NativeHealthSync.ets',
+    'components/NativeImageInspectorSheet.ets',
+    'platform/NativeShortcutsSync.ets',
+    'platform/NativeReadAloud.ets',
+    'platform/NativeHarmonyShare.ets',
+    'platform/NativeVisionTools.ets',
+    'platform/NativeHandPreference.ets'
   ];
 
   for (const file of guardedFiles) {
@@ -635,4 +641,12 @@ test('Wave 16: TalkCapsule, ConversationTopics, NeedsYouTime, BottomToast, and S
   assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.recording\.minutes/);
   assert.match(readEts('components/StarredMessagesSheet.ets'), /starred\.card\./);
   assert.match(readEts('components/TokenUsageSheet.ets'), /token\.usage\.summary/);
+  assert.match(readEts('components/SpacesSheet.ets'), /spaces\.md\.edit/);
+  assert.match(readEts('components/DirectionsSheet.ets'), /directions\.sheet/);
+  assert.match(readEts('components/StorageUsageSheet.ets'), /storage\.map\.volume/);
+  assert.match(readEts('components/ChatExportSheet.ets'), /chat\.export\.card\.canvas/);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.recording\.read_aloud/);
+  assert.match(readEts('components/NativeImageInspectorSheet.ets'), /image\.inspector\.sheet/);
+  assert.match(readEts('components/XiaoYiSettingsPage.ets'), /AddFormMenuItem\(/);
+  assert.match(readEts('components/MarkdownText.ets'), /SelectionContainer\(/);
 });

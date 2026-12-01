@@ -100,6 +100,12 @@ import {
   findAdjacentUserTurnIndex,
   findFirstUnreadLineIndex
 } from '../core/ChatDiagnostics';
+import { DocumentScanner, DocType, SaveOption } from '@kit.VisionKit';
+import { nativeHandPreference, NativeHandPreference } from '../platform/NativeHandPreference';
+import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeReadAloud';
+import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
+import { buildConversationSharePayload } from '../core/HarmonySharePayload';
+import { NativeVisionTools } from '../platform/NativeVisionTools';
 
 class ConversationFrame extends FrameCallback {
   private action: () => void;
@@ -279,6 +285,14 @@ export struct Conversation {
   @Local private talkOverlayHeard: string = '';
   @Local private talkOverlayTranscribing: boolean = false;
   @Local private talkOverlayPulse: number = 0;
+  @Local private handPref: NativeHandPreference = nativeHandPreference;
+  @Local private readAloud: NativeReadAloudController = nativeReadAloud;
+  @Local private docScannerSheet: boolean = false;
+  private docScannerOwner: ClientModel | undefined = undefined;
+  private docScannerGeneration: number = 0;
+  private docScannerScope: string = '';
+  private docScannerTarget: string = '';
+  private harmonyShareProviderId: string = 'conversation:' + util.generateRandomUUID();
   @Local revisions: SessionRevision = new SessionRevision();
   @Local revisionResult: string = '';
   @Local revisionCacheError: string = '';
@@ -1138,6 +1152,18 @@ export struct Conversation {
       new ComposerChoice(session, 'todo', tr('todos'), Symbols.calendar),
       new ComposerChoice(session, 'inbox', tr('inbox'), Symbols.inbox)
     ] : this.actionItems.map((item: SheetInfo, index: number) => new ComposerChoice(session, String(index), item.title, undefined, item.action));
+    if (session.kind === 'attachments') {
+      if (NativeVisionTools.isOcrSupported()) {
+        this.chooserItems = this.chooserItems.concat([
+          new ComposerChoice(session, 'ocr', tr('vision_ocr_extract'), Symbols.document)
+        ]);
+      }
+      if (NativeVisionTools.isDocScanSupported()) {
+        this.chooserItems = this.chooserItems.concat([
+          new ComposerChoice(session, 'doc_scan', tr('vision_scan_document'), Symbols.document)
+        ]);
+      }
+    }
     if (session.kind==='attachments' && this.showContextMenu) this.chooserItems=this.chooserItems.concat([new ComposerChoice(session,'actions',tr('more'),Symbols.apps)]);
 
     this.chooserHeights = this.chooserItems.map(() => Tokens.input * Math.max(1, this.environment.fontScale));
@@ -1203,16 +1229,18 @@ export struct Conversation {
     this.chooser.sync(this.model, true);
     if (session.owner !== this.model || !this.chooser.current(session) || session.kind === 'actions' && (!this.actionsVisible || session.request !== this.actionsRequest)) return;
     if (session.kind === 'actions') { this.closeChooser(session); choice.action?.(); return; }
-    const local = choice.key === 'photos' || choice.key === 'files';
+    const local = choice.key === 'photos' || choice.key === 'files' || choice.key === 'ocr' || choice.key === 'doc_scan';
     if (!local && !this.chooser.current(session, true)) return;
     this.closeChooser(session);
     if (choice.key === 'actions') this.requestComposerActions(session.preserveInput);
     else if (choice.key === 'photos') this.attachments.choosePhotos();
     else if (choice.key === 'files') this.attachments.chooseFiles();
+    else if (choice.key === 'ocr') { void this.runComposerOcr(); }
+    else if (choice.key === 'doc_scan') { this.openDocScanner(); }
     else { this.contextKind = choice.key; this.attachmentSheet = true; }
   }
   private itemEnabled(choice: ComposerChoice): boolean {
-    return this.composerAvailable() && choice.session.owner === this.model && this.chooser.current(choice.session, choice.session.kind === 'attachments' && !['photos', 'files'].includes(choice.key));
+    return this.composerAvailable() && choice.session.owner === this.model && this.chooser.current(choice.session, choice.session.kind === 'attachments' && !['photos', 'files', 'ocr', 'doc_scan'].includes(choice.key));
   }
   private nativeChooser(kind: string): boolean { const session = this.chooser.session; return this.chooser.shown && session?.kind === kind && !session.preserveInput; }
   private recordChooserHeight(choice: ComposerChoice, index: number, height: number): void {
@@ -1285,6 +1313,14 @@ export struct Conversation {
   }
   @Monitor('feed.items', 'feed.hasLoaded', 'feed.feedUnavailable') feedChanged(): void { this.syncTimeline(); this.timelinePositionChanged(); }
   @Monitor('active', 'model.selected', 'model.connected') feedContextChanged(): void { if (!this.active) { this.manuallyReading = false; this.readingMotion++; this.saveReading(); } else this.syncReading(); this.syncFeed(); this.syncAttachments(); this.syncRevision(); }
+  @Monitor('active', 'model.selected', 'model.connected') harmonyShareContextChanged(): void {
+    this.syncHarmonyShare();
+    if (this.docScannerSheet && (!this.active || this.model !== this.docScannerOwner ||
+      this.model.connectionGeneration() !== this.docScannerGeneration ||
+      this.model.scope() !== this.docScannerScope || this.model.target() !== this.docScannerTarget)) {
+      this.docScannerSheet = false;
+    }
+  }
   @Monitor('model.decision') decisionChanged(): void { this.measuredDecision = ''; this.refreshFeed(); this.scheduleReading(); }
   @Monitor('active', 'model.selected', 'model.profile', 'model.connected', 'model.personaQuestions')
   questionsContextChanged(): void { if (this.liftOpen && !this.currentLift()) this.closeOwnedLift(); this.questions.sync(this.model, this.active); }
@@ -1773,6 +1809,21 @@ export struct Conversation {
     Menu() {
       if (message.text) MenuItem({ content: tr('copy') }).onClick(() => this.copyMessage(message))
       if (message.text) MenuItem({ content: tr('use_as_context') }).onClick(() => this.model.useMessageContext(message))
+      if (message.role === 'assistant' && message.text.trim()) {
+        MenuItem({
+          content: tr(this.readAloud.active && this.readAloud.activeArticleId === (message.itemId || message.id) ? 'read_aloud_stop' : 'read_aloud'),
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.speaker_wave_2'))
+        })
+          .onClick(() => {
+            const id = message.itemId || message.id;
+            if (this.readAloud.active && this.readAloud.activeArticleId === id) {
+              void this.readAloud.stop();
+            } else {
+              void this.readAloudText(message.text, this.model.selected.title || tr('persona'), id);
+            }
+          })
+          .id('chat.message.read_aloud')
+      }
       if (!this.viewingHistory && !message.historical && this.messageEligibility(message).showEditAction) {
         MenuItem({
           content: tr(this.messageEligibility(message).actionLabel === 'edit' ? 'edit' : 'edit_as_new'),
@@ -1862,6 +1913,7 @@ export struct Conversation {
     this.mounted = true;
     this.questions.sync(this.model, this.active); this.chooser.sync(this.model, this.active);
     this.syncReading(); this.syncFeed(); this.syncAttachments(); this.syncRevision(); this.syncTimeline(); this.primaryStopChanged();
+    this.syncHarmonyShare();
     const target = this.model.target(); this.model.loadView('work:' + target).then((value: string) => {
       if (target === this.model.target() && value) { try { this.expanded = Wire.strings(Wire.parse(value), 'expanded'); } catch (_) {} }
     });
@@ -1870,6 +1922,8 @@ export struct Conversation {
     this.closeOwnedLift();
     this.seekingHit = ''; this.clearSearchHighlight();
     this.mounted = false;
+    this.docScannerSheet = false;
+    nativeHarmonyShare.unregister(this.harmonyShareProviderId);
     this.questions.retire(); this.actionIntent = undefined; this.chooser.retire();
     this.onLongDraftHeader(false); this.onPrimaryStop(false); this.saveReading(); this.readingEpoch++;
     if (this.feedTimer !== -1) clearTimeout(this.feedTimer); this.feedTimer = -1; this.feed.close(); this.feedKey = '';
@@ -1900,6 +1954,134 @@ export struct Conversation {
     const attachments = this.attachments;
     if (!this.active || this.sending || this.model.demo || image.target !== this.model.target() || this.attachmentKey !== image.target) return;
     void attachments.editReceivedImage(image.data, image.mime, image.target, image.scope, image.generation, image.hub);
+  }
+  private syncHarmonyShare(): void {
+    if (!this.mounted || !this.active) {
+      nativeHarmonyShare.unregister(this.harmonyShareProviderId);
+      return;
+    }
+    const winId = nativeHarmonyShare.resolveWindowId(this.getUIContext());
+    if (winId <= 0) return;
+    nativeHarmonyShare.register(this.harmonyShareProviderId, winId, async () => {
+      const payload = buildConversationSharePayload(
+        this.model.demo,
+        this.model.selected.title || tr('persona'),
+        this.model.messages
+      );
+      if (!payload) {
+        return {
+          clarifyMessage: tr(this.model.demo ? 'harmony_share_demo_blocked' : 'harmony_share_empty')
+        };
+      }
+      const data = buildTextSharedData(payload.title, payload.text);
+      if (!data) {
+        return { clarifyMessage: tr('harmony_share_empty') };
+      }
+      return { data: data };
+    });
+  }
+  private quoteSelectionFromMessage(message: ChatMessage, selectedText: string): void {
+    const model = this.model, generation = model.connectionGeneration(), scope = model.scope();
+    const author = message.role === 'user' ? tr('chat_lift_me') : this.composerAgentName();
+    model.quoteMessageContext(message, author, selectedText).then((stored: boolean): void => {
+      if (!stored || !this.active || this.model !== model || !model.owns(generation, scope) ||
+        model.target() !== message.ownerTarget || !model.sourceContext) return;
+      this.getUIContext().postFrameCallback(new ConversationFrame((): void => {
+        if (this.active && this.admission() && model.owns(generation, scope) && model.target() === message.ownerTarget) {
+          this.getUIContext().getFocusController().requestFocus('chat.input');
+        }
+      }));
+    });
+  }
+  private async createTodoFromSelection(selectedText: string): Promise<void> {
+    const created = await this.model.createTodoFromText(selectedText, this.model.selected.title || tr('persona'));
+    if (created) {
+      Haptics.success();
+      toastCenter.success(tr('todo_created_toast'));
+    } else {
+      Haptics.error();
+      toastCenter.error(tr('failed'));
+    }
+  }
+  private async readAloudText(text: string, title: string, articleId: string): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+    await nativeReadAloud.speak(ctx, text, title, articleId);
+  }
+  private insertTextIntoDraft(text: string): void {
+    const clean = (text || '').trim();
+    if (!clean || !this.composerAvailable() || this.sending || this.model.draftLoading) return;
+    const prev = this.model.draft.trim();
+    const next = prev ? prev + '\n\n' + clean : clean;
+    this.model.updateDraft(next.slice(0, Tokens.maxMessage));
+    this.getUIContext().postFrameCallback(new ConversationFrame((): void => {
+      if (this.active && this.admission()) {
+        this.getUIContext().getFocusController().requestFocus('chat.input');
+      }
+    }));
+  }
+  private quoteTextFromImage(text: string): void {
+    const clean = (text || '').trim();
+    if (!clean) return;
+    const quoted = clean.split(/\r?\n/).map((line: string): string => '> ' + line).join('\n');
+    this.insertTextIntoDraft(quoted);
+  }
+  private async runComposerOcr(): Promise<void> {
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const target = owner.target();
+    const res = await NativeVisionTools.pickImageAndRecognizeText();
+    if (!this.mounted || !this.active || this.model !== owner || !owner.owns(generation, scope) ||
+      owner.target() !== target || res.cancelled) return;
+    if (!res.supported) {
+      toastCenter.show(tr('vision_unavailable'));
+      return;
+    }
+    if (!res.text) {
+      toastCenter.show(tr('image_inspector_no_text'));
+      return;
+    }
+    Haptics.success();
+    this.insertTextIntoDraft(res.text);
+    toastCenter.success(tr('vision_ocr_inserted'));
+  }
+  private openDocScanner(): void {
+    if (!NativeVisionTools.isDocScanSupported()) {
+      toastCenter.show(tr('vision_unavailable'));
+      return;
+    }
+    this.docScannerOwner = this.model;
+    this.docScannerGeneration = this.model.connectionGeneration();
+    this.docScannerScope = this.model.scope();
+    this.docScannerTarget = this.model.target();
+    this.docScannerSheet = true;
+  }
+  @Builder docScannerContent() {
+    Column() {
+      DocumentScanner({
+        scannerConfig: {
+          supportType: [DocType.DOC, DocType.SHEET],
+          saveOptions: [SaveOption.PDF, SaveOption.JPG, SaveOption.EXCEL],
+          isGallerySupported: true,
+          maxShotCount: 10
+        },
+        onResult: (code: number, _saveType: SaveOption, uris: string[]) => {
+          const owner = this.docScannerOwner;
+          const generation = this.docScannerGeneration;
+          const scope = this.docScannerScope;
+          const target = this.docScannerTarget;
+          this.docScannerSheet = false;
+          if (!this.mounted || !this.active || !owner || this.model !== owner ||
+            !owner.owns(generation, scope) || owner.target() !== target || owner.demo) return;
+          if (code === 200 && Array.isArray(uris) && uris.length > 0) {
+            this.attachments.addDroppedUris(uris).catch(() => {});
+          }
+        }
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .id('chat.doc_scanner.sheet')
   }
   private messageBottomPad(entry: RepeatItem<ConversationLine>): number {
     const message = entry.item.message!;
@@ -2378,12 +2560,18 @@ export struct Conversation {
       if (entry.item.message!.ownerTarget === this.model.target()) ForEach(entry.item.message!.imagePaths, (path: string, index: number) => {
         TranscriptImage({ model: this.model, remotePath: path, active: this.active,
           sourceKey: this.imageKey(entry.item.message!, 'path', path, index), galleryEntries: this.imageGallery,
-          galleryIndex: this.imageIndex(entry.item.message!, 'path', path, index), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image) })
+          galleryIndex: this.imageIndex(entry.item.message!, 'path', path, index), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
+          onAskPersonaText: (text: string) => this.insertTextIntoDraft(text),
+          onQuoteText: (text: string) => this.quoteTextFromImage(text),
+          onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
       }, (path: string, index: number) => this.imageKey(entry.item.message!, 'path', path, index))
       ForEach(entry.item.message!.filePaths, (path: string) => { Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL }).height(Tokens.touch).onClick(() => this.onOpenFile(path)) }, (path: string) => path)
       if (entry.item.message!.imageId && entry.item.message!.ownerTarget === this.model.target()) TranscriptImage({ model: this.model, itemId: entry.item.message!.imageId, active: this.active,
         sourceKey: this.imageKey(entry.item.message!, 'item', entry.item.message!.imageId), galleryEntries: this.imageGallery,
-        galleryIndex: this.imageIndex(entry.item.message!, 'item', entry.item.message!.imageId), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image) })
+        galleryIndex: this.imageIndex(entry.item.message!, 'item', entry.item.message!.imageId), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
+        onAskPersonaText: (text: string) => this.insertTextIntoDraft(text),
+        onQuoteText: (text: string) => this.quoteTextFromImage(text),
+        onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
       if (this.revisions.editState === 'editing' && !this.viewingHistory && entry.item.message!.role === 'user' &&
         entry.item.message!.itemId && entry.item.message!.itemId === this.revisions.editItemId) {
         this.inlineEditBubble()
@@ -2391,7 +2579,15 @@ export struct Conversation {
         WithTheme({ colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT, theme: nativeMessageTheme(this.look, this.model.style, entry.item.message!.role === 'user', this.environment.dark) }) {
         MessageSurface({ sourceId: 'chat.lift.source.'+entry.item.id, own: entry.item.message!.role === 'user', agentPrompt: this.model.selected.kind === 'session' && entry.item.message!.role === 'user',
           personaReply: this.model.selected.kind === 'conversation' && entry.item.message!.role === 'assistant', maximum: entry.item.message!.role === 'user' ? Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch) : Tokens.readingMax }) {
-          if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({ model: this.model, feed: this.feed, message: entry.item.message!, active: this.active, streaming: this.isStreamingMessage(entry.item.message!), onLink: (address: string) => this.onLink(address), onOpenResource: (row: ResourceRow) => this.onOpenResource(row) })
+          if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({
+            model: this.model, feed: this.feed, message: entry.item.message!, active: this.active,
+            streaming: this.isStreamingMessage(entry.item.message!),
+            onLink: (address: string) => this.onLink(address),
+            onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
+            onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text),
+            onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
+            onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); }
+          })
           else Column({ space: 6 }) {
             MarkdownText({
               text: this.userBubbleFold(entry.item.message!, Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch)).foldable &&
@@ -2403,7 +2599,11 @@ export struct Conversation {
               agentReply: this.model.selected.kind === 'session' && entry.item.message!.role === 'assistant',
               agentPrompt: this.model.selected.kind === 'session' && entry.item.message!.role === 'user',
               agentFontScale: this.environment.fontScale, nativeTextSelection: !this.canLiftMessage(entry.item.message!), fitContent: entry.item.message!.role === 'user',
-              onSelectionChange: (selected: boolean) => this.selectReadingText(entry.item.id, selected), onLink: (address: string) => this.onLink(address)
+              onSelectionChange: (selected: boolean) => this.selectReadingText(entry.item.id, selected),
+              onLink: (address: string) => this.onLink(address),
+              onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text),
+              onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
+              onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); }
             })
             if (this.userBubbleFold(entry.item.message!, Math.max(Tokens.touch, Math.min(this.availableWidth, Tokens.readingMax) - Tokens.page * 2 - Tokens.touch)).foldable) {
               Button({ type: ButtonType.Normal }) {
@@ -2712,12 +2912,13 @@ export struct Conversation {
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => { const record = this.model.unresolvedWrites.find((item) => item.state === 'unknown' && !item.requiresReceipt); if (record) this.confirmChecked(record.id); })
         }.padding(Tokens.inset)
       }
-      Stack({ alignContent: Alignment.BottomEnd }) {
+      Stack({ alignContent: this.handPref.effectiveSide === 'left' ? Alignment.BottomStart : Alignment.BottomEnd }) {
         this.transcriptList()
         if (this.active && this.edgeScrubMarks.length >= 2) {
           ChatEdgeScrubOverlay({
             marks: this.edgeScrubMarks,
             viewportHeight: this.transcriptHeight,
+            side: this.handPref.effectiveSide,
             onJump: (mark: EdgeScrubMark) => this.jumpToEdgeMark(mark)
           })
         }
@@ -2748,7 +2949,7 @@ export struct Conversation {
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.environment.dark), radius: this.latestDiameter / 2 })
               .shadow(PhoneStyle.floatingElevation(this.environment.dark))
           }.width(this.latestDiameter+10).height(this.latestDiameter).padding(0).backgroundColor(Color.Transparent)
-            .margin({ right: Tokens.page, bottom: 14 })
+            .margin(this.handPref.effectiveSide === 'left' ? { left: Tokens.page, bottom: 14 } : { right: Tokens.page, bottom: 14 })
             .scale({ x: this.latestPressed ? MotionTokens.pressScale : 1, y: this.latestPressed ? MotionTokens.pressScale : 1 })
             .animation(Motion.release(this.environment.reduceMotion))
             .transition(Motion.fadeScale(this.environment.reduceMotion, 0.85))
@@ -3719,6 +3920,7 @@ export struct Conversation {
       .backgroundColor(this.legacyInterface || Colors.stylePage ? Colors.canvas : this.environment.dark ? Color.Black : Color.White)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
+      .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
       .onAreaChange((_before: Area, area: Area): void => {
       const height = Number(area.height);
       const width = Number(area.width);

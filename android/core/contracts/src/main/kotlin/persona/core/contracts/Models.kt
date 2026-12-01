@@ -596,6 +596,9 @@ data class ServiceTier(
 /** Hub hello feature advertising cross-machine subagent folding, orphan filtering, and parent_machine_id queries. */
 const val SESSIONS_CROSS_MACHINE_HIERARCHY = "sessions_cross_machine_hierarchy"
 
+/** Hub hello feature advertising server-computed Agents list space order (`with_space_order=1`, #19150). */
+const val SESSIONS_SPACE_ORDER = "sessions_space_order"
+
 @KeepGeneratedSerializer
 @Serializable(with = SessionSerializer::class)
 data class Session(

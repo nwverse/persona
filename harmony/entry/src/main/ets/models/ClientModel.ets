@@ -3,7 +3,7 @@ import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActi
 import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
 import { parseBranchGroup } from '../core/RewindEdit';
 import type { HubAccess } from '../core/HubAccess';
-import { liftedMessageWords } from '../core/Markdown';
+import { liftedMessageWords, markdownVisibleText, parseMarkdown } from '../core/Markdown';
 import type { ConversationRecapItem } from './Wire';
 import { AssistantViewModel } from './AssistantView';
 import { SshTunnel } from './SshTunnel';
@@ -1940,12 +1940,22 @@ export class ClientModel {
     this.draftRevision = util.generateRandomUUID();
     try { await this.persistDraft(); } catch (_) { if (this.owns(generation, scope) && this.target() === target) this.error = 'cache_unavailable'; }
   }
+  private matchesMessageSelection(source: string, plain: boolean, selection: string): boolean {
+    const lifted = liftedMessageWords(source, plain);
+    if (lifted.includes(selection)) return true;
+    const norm = (value: string): string => value.replace(/\s+/g, ' ').trim();
+    const target = norm(selection);
+    if (!target) return false;
+    if (norm(lifted).includes(target)) return true;
+    if (!plain && norm(markdownVisibleText(parseMarkdown(source))).includes(target)) return true;
+    return false;
+  }
   async quoteMessageContext(message: ChatMessage, author: string, selection?: string): Promise<boolean> {
     const target=this.target(),generation=this.generation,scope=this.scope();
     if (this.draftLoading || !message.text || message.ownerTarget!==target ||
       (!message.historical && !this.messages.some((item:ChatMessage) => item.id===message.id && item.text===message.text))) return false;
     const text=selection===undefined ? message.text : selection.trim();
-    if (!text || selection!==undefined && !liftedMessageWords(message.text,message.role==='user').includes(text)) return false;
+    if (!text || selection!==undefined && !this.matchesMessageSelection(message.text,message.role==='user',text)) return false;
     const previous=this.sourceContext,previousRevision=this.draftRevision,refs=this.draftContexts(previous);
     const id=message.itemId || message.id,part=selection===undefined ? '' : 'selection';
     if (id && refs.some((ref:Record<string,Object>) => Wire.text(ref,'kind')==='quote' && Wire.text(ref,'msg')===id &&
@@ -1961,6 +1971,35 @@ export class ClientModel {
     catch (_) {
       if (current()) { this.sourceContext=previous; this.draftRevision=previousRevision; this.error='cache_unavailable'; }
       return false;
+    }
+  }
+  private todoCreatingKeys: Set<string> = new Set();
+  async createTodoFromText(rawText: string, sourceTitle: string = ''): Promise<boolean> {
+    const cleaned = (rawText || '').trim();
+    if (!cleaned || (!this.connected && !this.demo)) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    const lines = cleaned.split(/\r?\n/).map((line: string): string => line.trim()).filter((line: string): boolean => line.length > 0);
+    const firstLine = (lines[0] || cleaned).slice(0, 120).trim();
+    if (!firstLine) return false;
+    const dedupKey = scope + '\0' + firstLine;
+    if (this.todoCreatingKeys.has(dedupKey)) return false;
+    this.todoCreatingKeys.add(dedupKey);
+    const noteParts: string[] = [];
+    if (sourceTitle.trim()) noteParts.push(sourceTitle.trim());
+    if (cleaned !== firstLine) noteParts.push(cleaned.slice(0, 4000));
+    const body = Wire.payload(['title'], [firstLine]);
+    if (noteParts.length > 0) body['notes'] = noteParts.join('\n\n');
+    try {
+      await repo.call('/api/v1/todos', 'POST', body, '', (): boolean => this.owns(generation, scope));
+      if (this.owns(generation, scope)) {
+        this.todoRead.change++;
+        this.refreshPhoneList('todo', repo, generation, scope, false).catch(() => {});
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      this.todoCreatingKeys.delete(dedupKey);
     }
   }
   @Trace interruptPendingKey: string = '';

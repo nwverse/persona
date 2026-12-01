@@ -23,6 +23,8 @@ data class SessionListStatus(
     val counts: SessionListCounts = SessionListCounts(),
     val machineCounts: SessionListCounts = SessionListCounts(),
     val filter: SessionListFilter = SessionListFilter(),
+    /** Hub-computed Agents list space order (`sessions_space_order`, #19150); null when unsupported or unread. */
+    val spaceOrder: List<SpaceOrderRef>? = null,
 )
 
 private val legacySessionListStatus: StateFlow<SessionListStatus> = MutableStateFlow(SessionListStatus(loaded = true))

@@ -605,6 +605,7 @@
     <string name="agents_menu_sort">Sort: %1$s</string>
     <string name="agents_sort_state">Status first</string>
     <string name="agents_sort_updated">Recently updated</string>
+    <string name="agents_sort_structural">Fixed order</string>
     <string name="agents_empty_search_title">Nothing found for “%1$s”</string>
     <string name="agents_empty_search_hint">Spaces, tabs, and session titles and contents are all searched. Try another word.</string>
     <string name="agents_empty_first_title">Start your first coding session</string>
