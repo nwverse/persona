@@ -2040,9 +2040,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
-  // the last exchange while the chat is at work, even while a message of yours on its way draws it finished (live needs
-  // !outgoing above): its words get no reply bar until the work is over (#5314, SegmentView `busy`)
-  const busySegment = useMemo(() => (lastLive ? lines.findLast((line) => line.kind === "segment")?.id : undefined), [lastLive, lines]);
+  // A pending send belongs to the next exchange. Keep the completed reply and its translation usable
+  // until that prompt reaches the transcript, matching chatLines' outgoing guard above.
+  const busySegment = useMemo(() => (lastLive && !outgoing ? lines.findLast((line) => line.kind === "segment")?.id : undefined), [lastLive, outgoing, lines]);
   // the last two exchanges are always drawn (the one going on, the one just done); those before them skip drawing while
   // off screen (SegmentView `offscreen`). Not on a touch-only screen: a script moving the view (keeping it still as one
   // is drawn) can stop a fling there.
