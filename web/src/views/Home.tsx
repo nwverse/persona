@@ -58,7 +58,7 @@ import { t } from "../i18n";
 import { markAllSeenLabel, STATE_LABEL, stateCount, stateName } from "../lib/state-labels";
 
 const OverviewMachineSection = lazyPage(() => import("./OverviewMachineSection").then((m) => m.OverviewMachineSection));
-const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.OverviewNeedsYouDecisions));
+const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.default));
 
 function greeting() {
   const h = new Date().getHours();
@@ -87,7 +87,8 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
   const todos = useScopedTodos();
   const decisionTodos = useMemo(() => homeNeedsYouDecisions(todos), [todos]);
   const actionable = useMemo(() => overviewActions({ outbox, sessions: agentSessions, machines, roster }), [outbox, agentSessions, machines, roster]);
-  const needsCount = interactions.length + decisionTodos.length + actionable.count;
+  const needsBase = interactions.length + decisionTodos.length;
+  const needsCount = needsBase + actionable.count;
   const loaded = useStore((s) => s.loaded);
   // connected, the hub's first answers are still on their way: "Loading", not "Connecting to the hub"
   const online = useStore((s) => s.conn === "online");
@@ -227,8 +228,8 @@ export function Home({ onNewAgent, onToggleSidebar }: { onNewAgent: () => void; 
             <OverviewNeedsYouDecisions todos={decisionTodos} />
           </Suspense>
         )}
-        {actionable.outbox.map((item, i) => <FailedOutboxRow key={item.key} item={item} i={interactions.length + decisionTodos.length + i} machine={name(item.mid)} />)}
-        {actionable.computers.map((item, i) => <ComputerActionRow key={item.key} item={item} i={interactions.length + decisionTodos.length + actionable.outbox.length + i} machines={machines} />)}
+        {actionable.outbox.map((item, i) => <FailedOutboxRow key={item.key} item={item} i={needsBase + i} machine={name(item.mid)} />)}
+        {actionable.computers.map((item, i) => <ComputerActionRow key={item.key} item={item} i={needsBase + actionable.outbox.length + i} machines={machines} />)}
       </Group>
     ),
     waiting_on_computer: loaded && groups.needs.length > 0 && (

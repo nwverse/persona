@@ -757,3 +757,47 @@ it("surfaces cross-direction needs_user to-do decisions in Overview's top-level 
     fake.todos = [];
   }
 });
+
+it("does not duplicate or double-count a needs_user to-do whose view reason is agent_asks or held for_briefing", async () => {
+  await loadPages();
+  const at = "2026-12-01T10:00:00Z";
+  const a = agent(1, 0, "needs_you");
+  const ix: Interaction = { id: "ix_agent_ask", kind: "permission", machine_id: "mac", session_id: a.session_id, tool_name: "Bash", tool_input: { command: "git status" } };
+  fake.todos = [
+    {
+      id: "todo_cw_agent",
+      title: "Finalize dining list",
+      origin: "dir-travel",
+      effective_direction_id: "dir-travel",
+      effective_direction_name: "Travel",
+      created_at: at,
+      updated_at: at,
+      agents: [{ machine_id: "mac", session_id: a.session_id, linked_at: at }],
+      supervision: { supervisor: "dir-travel", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Deferred decision" }] },
+      ask: { outcome: "decide", asked_at: at, verdict: "Deferred decision", for_briefing: true, options: [{ label: "A" }, { label: "B" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+    },
+    {
+      id: "todo_active_agent_ask",
+      title: "Ship migration",
+      origin: "dir-infra",
+      effective_direction_id: "dir-infra",
+      effective_direction_name: "Infra",
+      created_at: at,
+      updated_at: at,
+      agents: [{ machine_id: "mac", session_id: a.session_id, linked_at: at }],
+      supervision: { supervisor: "dir-infra", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Waiting on run" }] },
+      ask: { outcome: "decide", asked_at: at, verdict: "Waiting on run", options: [{ label: "Go" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+    },
+  ];
+  try {
+    const html = render([a], [ix]);
+    expect(html.match(/>需要你<\/h2><span[^>]*>(\d+)</)?.[1]).toBe("1");
+    expect(html).not.toContain('data-overview-decision="todo_cw_agent"');
+    expect(html).not.toContain('data-overview-decision="todo_active_agent_ask"');
+    expect(html).toContain("git status");
+  } finally {
+    fake.todos = [];
+  }
+});

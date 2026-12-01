@@ -3,8 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
+import { MANAGER_HEADER } from "../lib/manager-choice";
 import { reset } from "../lib/store";
 import type { Todo } from "../lib/todos";
+import * as atoms from "../ui/atoms";
 import { OverviewNeedsYouDecisions } from "./OverviewNeedsYouDecisions";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -117,5 +119,87 @@ describe("OverviewNeedsYouDecisions", () => {
     const noCardEl = host.querySelector('[data-overview-decision="todo_nocard"]')!;
     expect(noCardEl.querySelector("[data-overview-decision-direction]")?.textContent).toBe("Ops");
     expect(noCardEl.textContent).toContain("No chat card sent; confirm plan");
+  });
+
+  it("treats HTTP 409 as already handled, refreshes todos, and preserves the manager header without an error toast", async () => {
+    const toastSpy = vi.spyOn(atoms, "toast");
+    const calls: { url: string; method?: string; headers?: Record<string, string> }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({ url: String(url), method: init?.method, headers: Object.fromEntries(headers.entries()) });
+      if (String(url).includes("/accept")) {
+        return new Response(JSON.stringify({ error: "already answered", code: "conflict" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return Response.json({ todos: [] });
+    }));
+
+    const todo: Todo = {
+      id: "todo_409",
+      title: "Pick deployment window",
+      manager: "work",
+      origin: "dir-release",
+      effective_direction_id: "dir-release",
+      effective_direction_name: "Release",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "dir-release", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Pick window" }] },
+      ask: { outcome: "decide", asked_at: at, verdict: "Pick window", options: [{ label: "Tonight" }, { label: "Tomorrow" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[todo]} />));
+    const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Tonight"));
+    await act(async () => btn!.click());
+
+    const acceptCall = calls.find((c) => c.url.includes("/todos/todo_409/accept"));
+    expect(acceptCall?.headers?.[MANAGER_HEADER.toLowerCase()]).toBe("work");
+    expect(calls.some((c) => /\/todos(?:\?|$)/.test(c.url))).toBe(true);
+    expect(host.textContent).toContain(t("assistant-brief.handled"));
+    expect(toastSpy).not.toHaveBeenCalled();
+    toastSpy.mockRestore();
+  });
+
+  it("retries transient empty 503 gateway gaps on one-tap accept while preserving the manager header", async () => {
+    const toastSpy = vi.spyOn(atoms, "toast");
+    let acceptAttempts = 0;
+    const managerHeaders: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/accept")) {
+        acceptAttempts++;
+        managerHeaders.push(new Headers(init?.headers).get(MANAGER_HEADER));
+        if (acceptAttempts === 1) {
+          return new Response("", { status: 503 });
+        }
+        return Response.json({ delivered: "agent" });
+      }
+      return Response.json({ todos: [] });
+    }));
+
+    const todo: Todo = {
+      id: "todo_retry",
+      title: "Approve cache warmup",
+      manager: "ops",
+      origin: "dir-ops",
+      effective_direction_id: "dir-ops",
+      effective_direction_name: "Ops",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "dir-ops", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "Warm cache?" }] },
+      ask: { outcome: "decide", asked_at: at, verdict: "Warm cache?", options: [{ label: "Warm now" }, { label: "Wait" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[todo]} />));
+    const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Warm now"));
+    await act(async () => btn!.click());
+
+    expect(acceptAttempts).toBe(2);
+    expect(managerHeaders).toEqual(["ops", "ops"]);
+    expect(host.textContent).toContain(t("home.answered", { answer: "Warm now" }));
+    expect(toastSpy).not.toHaveBeenCalled();
+    toastSpy.mockRestore();
   });
 });

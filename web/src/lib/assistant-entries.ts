@@ -333,7 +333,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const supervisesHere = todo.supervision?.supervisor === conversation;
     const quietOwnerAskHere = todo.quiet && (isMain || supervisesHere) &&
       (reviewState(todo) === "user_check" ||
-        Boolean((taskReviewDecisionAsk(todo) || openSupervisorNeedsUser(todo)) && !input.deferred?.[decisionLaterKey(todo)]));
+        (openSupervisorNeedsUser(todo) && !input.deferred?.[decisionLaterKey(todo)]));
     // The hub's view decides when there is one, so this tray, the To-dos badge and the hub's needs_you agree.
     const hub = hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => carried.has(todo.id) && openOf(id));
     const item: NeedsYouTask = { kind: "task", key, todo, status, asks, countsOpen };
@@ -471,7 +471,7 @@ export function needsYouBySupervisor(items: readonly NeedsYouItem[], conversatio
       if (!shown.asks.length && reviewState(target) === "user_check") {
         supervisor = isMain ? conversation : target.supervision?.supervisor || target.origin || conversation;
       } else {
-        supervisor = (!shown.asks.length && (taskReviewDecisionAsk(target) || openSupervisorNeedsUser(target)) && target.supervision?.supervisor) || todo.origin || conversation;
+        supervisor = (!shown.asks.length && openSupervisorNeedsUser(target) && target.supervision?.supervisor) || todo.origin || conversation;
       }
     } else if (item.kind === "plan") {
       supervisor = item.plan.conversation || conversation;

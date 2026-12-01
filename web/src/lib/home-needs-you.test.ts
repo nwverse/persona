@@ -76,6 +76,20 @@ describe("homeNeedsYouDecisions", () => {
       makeTodo("agent-asks-only", {
         view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
       }),
+      makeTodo("can-wait-with-agent-asks", {
+        supervision: { supervisor: "dir-a", state: "needs_user", reviews: [{ at: t2, verdict: "needs_user" }] },
+        ask: { outcome: "decide", verdict: "Deferred", asked_at: t2, for_briefing: true },
+        view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+      }),
+      makeTodo("needs-user-with-agent-asks", {
+        supervision: { supervisor: "dir-a", state: "needs_user", reviews: [{ at: t2, verdict: "needs_user" }] },
+        ask: { outcome: "decide", verdict: "Choose option", asked_at: t2 },
+        view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+      }),
+      makeTodo("legacy-for-briefing", {
+        supervision: { supervisor: "dir-a", state: "needs_user", reviews: [{ at: t2, verdict: "needs_user" }] },
+        ask: { outcome: "decide", verdict: "Deferred without view", asked_at: t2, for_briefing: true },
+      }),
       makeTodo("working", {
         view: { phase: "working", section: "working", reason: "agent_running", rank: 0 },
       }),

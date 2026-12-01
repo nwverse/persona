@@ -1,7 +1,7 @@
 import { decisionDismissed, reviewState } from "./supervision";
 import { decisionLaterKey, openSupervisorNeedsUser, type NeedsYouItem } from "./assistant-entries";
 import { decisionKey } from "./decision-pager";
-import { heldDelivery, isClosedForHistory, openAsk, taskReviewDecisionAsk } from "./todos";
+import { heldDelivery, isClosedForHistory, openAsk } from "./todos";
 import { hubNeedsYou } from "./todo-triage";
 import type { Interaction } from "./types";
 
@@ -68,7 +68,7 @@ export function directUserWaiting(items: NeedsYouItem[], deferred: Record<string
       // assistantEntries already selects the explicit review asks that belong in this tray.
       const quietOwnerAsk = item.todo.quiet && item.todo.view?.section === "needs_you" &&
         (reviewState(item.todo) === "user_check" ||
-          Boolean((taskReviewDecisionAsk(item.todo) || openSupervisorNeedsUser(item.todo)) && !deferred[decisionLaterKey(item.todo)]));
+          (openSupervisorNeedsUser(item.todo) && !deferred[decisionLaterKey(item.todo)]));
       if (hub || quietOwnerAsk) {
         out.push({ ...item, asks: item.asks.filter((ix) => hubTaskInteraction(item.todo, ix)) });
         continue;

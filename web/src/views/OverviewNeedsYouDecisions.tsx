@@ -2,10 +2,11 @@
 // `needs_user` to-do decisions exist so the cold first screen stays under FIRST_SCREEN_BUDGET.
 import { useState } from "react";
 import { t } from "../i18n";
-import { api, enc, errorText } from "../lib/api";
+import { errorText } from "../lib/api";
 import { conversationTitle } from "../lib/conversations";
 import { useCachedDirectionNames } from "../lib/direction-names";
-import { defaultManager, MANAGER_HEADER } from "../lib/manager-choice";
+import { acceptBrief } from "../lib/accept-brief";
+import { defaultManager } from "../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../lib/router";
 import { refreshTodos, useStore } from "../lib/store";
 import { latestReview } from "../lib/supervision";
@@ -54,13 +55,9 @@ function OverviewDecisionRow({ todo }: { todo: Todo }) {
     if (!ask?.asked_at || sending || answered) return;
     setSending(option);
     try {
-      await api(`/todos/${enc(todo.id)}/accept`, {
-        method: "POST",
-        json: { asked_at: ask.asked_at, option },
-        headers: { [MANAGER_HEADER]: todo.manager || defaultManager() },
-      });
-      setAnswered(option);
-      void refreshTodos();
+      const res = await acceptBrief(todo.id, ask.asked_at, { option }, todo.manager || defaultManager());
+      setAnswered(res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : t("home.answered", { answer: option }));
+      if (res === "handled") void refreshTodos();
     } catch (e) {
       toast(t("assistant-brief.accept_failed", { error: errorText(e) }), "error");
     } finally {
@@ -94,7 +91,7 @@ function OverviewDecisionRow({ todo }: { todo: Todo }) {
       <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pl-10.5">
         {answered ? (
           <span className="inline-flex items-center gap-1 text-[12px] text-green">
-            {t("home.answered", { answer: answered })}
+            {answered}
           </span>
         ) : canQuickPick ? (
           <>
@@ -137,3 +134,5 @@ export function OverviewNeedsYouDecisions({ todos }: { todos: readonly Todo[] })
     </>
   );
 }
+
+export default OverviewNeedsYouDecisions;
