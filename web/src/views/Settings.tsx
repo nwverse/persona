@@ -27,6 +27,7 @@ import { LanguageRow } from "./settings/LanguageRow";
 import { AccountLanguageRow } from "./settings/AccountLanguageRow";
 import { AgentIconStyleRows, FontRows, PhoneNavRow, RecentChatsRow, SidebarIconsRow, SidebarUsageRow, SurfaceStyleRow, TextSizeRow, ThemeColorPicker, ToneRow } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
+import { showTurnedOnPage } from "../lib/sidebar-pages";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motion";
@@ -1036,7 +1037,7 @@ function General({ onModel }: { onModel: () => void }) {
           </Row>
           <RecentChatsRow />
           <Row label={t("settings.starred_messages")} hint={t("settings.starred_messages_hint")} wrapHint anchor="starred-messages">
-            <Switch on={starred} onChange={setStarredEnabled} label={t("settings.starred_messages")} />
+            <Switch on={starred} onChange={(on) => { setStarredEnabled(on); if (on) showTurnedOnPage("starred"); }} label={t("settings.starred_messages")} />
           </Row>
           <SidebarUsageRow />
           <UsageSettingsRow />
@@ -1556,7 +1557,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
                 </Button>
                 {/* the confirmation comes up right at the button (like the app), not as another dialog */}
                 {confirm && (
-                  <span className="absolute bottom-full left-0 mb-1.5 flex flex-col items-start gap-1 rounded-control bg-surface p-1 shadow-overlay" style={{ animation: `pop-in 160ms ${EASE} both` }}>
+                  <span className="absolute bottom-full left-0 mb-1.5 flex flex-col items-start gap-1 rounded-[12px] bg-surface p-1 shadow-overlay" style={{ animation: `pop-in 160ms ${EASE} both` }}>
                     {!managedProvider(l.source) && !!uses?.length && <span className="w-72 px-1 text-[12px] text-ink-2">{t("settings.hide_uses", { uses: uses.join(", ") })}</span>}
                     <Button tone="danger" onClick={() => void remove()}>
                       {managedProvider(l.source) ? t("settings.confirm_delete") : t("settings.confirm_hide")}

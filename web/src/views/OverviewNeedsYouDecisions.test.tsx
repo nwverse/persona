@@ -71,7 +71,7 @@ describe("OverviewNeedsYouDecisions", () => {
 
     const acceptCall = calls.find((c) => c.url.includes("/todos/todo_safe_1/accept") && c.method === "POST");
     expect(acceptCall?.body).toEqual({ asked_at: at, option: "Hold at 10%" });
-    expect(card.textContent).toContain(t("home.answered", { answer: "Hold at 10%" }));
+    expect(card.textContent).toContain(t("assistant-decisionrow.chosen", { option: "Hold at 10%" }));
   });
 
   it("opens detail for review on irreversible or card-less review-only needs_user tasks instead of one-tap submit", async () => {
@@ -198,7 +198,7 @@ describe("OverviewNeedsYouDecisions", () => {
 
     expect(acceptAttempts).toBe(2);
     expect(managerHeaders).toEqual(["ops", "ops"]);
-    expect(host.textContent).toContain(t("home.answered", { answer: "Warm now" }));
+    expect(host.textContent).toContain(t("assistant-decisionrow.chosen", { option: "Warm now" }));
     expect(toastSpy).not.toHaveBeenCalled();
     toastSpy.mockRestore();
   });
