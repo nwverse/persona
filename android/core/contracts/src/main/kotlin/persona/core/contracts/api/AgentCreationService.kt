@@ -25,6 +25,12 @@ interface AgentCreationService {
      * `default` is not read (New Agent reads [newAgentModel]).
      */
     suspend fun launcherList(machineId: String): AssistantLaunchers = AssistantLaunchers(launchers(machineId))
+    /**
+     * [launcherList] for a start in engine [host] (`?host=`, #19313): on a computer with several engines, what a start there
+     * can run (Paseo's providers alone where it is Paseo); null, the computer's default. An implementation without it
+     * answers the default's list, as an older hub does.
+     */
+    suspend fun launcherList(machineId: String, host: String?): AssistantLaunchers = launcherList(machineId)
     suspend fun directories(machineId: String, path: String = ""): AgentDirectories
     suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult
     suspend fun operation(operationId: String): AgentStartResult
