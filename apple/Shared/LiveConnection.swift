@@ -31,7 +31,7 @@ nonisolated enum ServerEvent: Sendable {
     case sessionsList(revision: String, changes: SessionListChanges? = nil)
     /// hasMore is nil when the event cannot know (a catch-up after since_seq): only pages from the end tell. moreAfter:
     /// the hub capped a catch-up, more came after these.
-    case items(SessionKey, [Item], backlog: Bool, hasMore: Bool?, span: ItemSpan, moreAfter: Bool)
+    case items(SessionKey, [Item], backlog: Bool, hasMore: Bool?, span: ItemSpan, moreAfter: Bool, tailBranches: [BranchSummary]? = nil)
     case screen(SessionKey, text: String, status: SessionStatus)
     case delta(SessionKey, text: String)
     /// Claude's current status line; nil clears it on recovery, turn end or unwatch.
@@ -141,6 +141,7 @@ nonisolated enum ServerEvent: Sendable {
         /// Session-list revisions are opaque strings; health-item revisions are integers.
         var revision: JSONValue?
         var items: [Item]?
+        var tailBranches: [BranchSummary]?
         var backlog: Bool?
         var hasMore: Bool?
         var moreAfter: Bool?
@@ -235,7 +236,7 @@ nonisolated enum ServerEvent: Sendable {
             case hubID = "hub_id", hubName = "hub_name", protocolVersion = "protocol", minAppBuild = "min_app_build", publicURL = "public_url"
             case settingsChanged = "settings_changed", olAccount = "ol_account"
             case machineID = "machine_id", sessionID = "session_id", hasMore = "has_more", callID = "call_id",
-                 moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq",
+                 moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", tailBranches = "tail_branches",
                  lastAssistantMessage = "last_assistant_message", feedIDs = "feed_ids", sessionIDs = "session_ids"
         }
     }
@@ -286,7 +287,8 @@ nonisolated enum ServerEvent: Sendable {
         case "items":
             guard let key else { return nil }
             return .items(key, e.items ?? [], backlog: e.backlog ?? false, hasMore: e.hasMore,
-                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq), moreAfter: e.moreAfter ?? false)
+                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq), moreAfter: e.moreAfter ?? false,
+                          tailBranches: e.tailBranches)
         case "screen":
             guard let key else { return nil }
             return .screen(key, text: e.text ?? "", status: e.status ?? .unknown)
@@ -402,8 +404,8 @@ nonisolated extension ServerEvent {
         switch self {
         case .machines(let list): return .machines(list.map { var m = $0; m.group = group; return m })
         case .sessions(let machine, let list): return .sessions(machineID: machine, list.map { var s = $0; s.group = group; return s })
-        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter):
-            return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter)
+        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches):
+            return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches)
         case .screen(let key, let text, let status): return .screen(k(key), text: text, status: status)
         case .delta(let key, let text): return .delta(k(key), text: text)
         case .live(let key, let live): return .live(k(key), live)

@@ -301,9 +301,15 @@ struct UserBubble: View, Equatable {
     var external: AutoConversationSource? = nil
     /// Which extension that was, whose own icon that line draws when it can (#10358).
     var opener: ConversationOpener? = nil
+    /// Version switcher state (`‹ 2/2 ›`) for messages replaced by an in-place edit (#18238).
+    var branchSwitcher: BranchSwitcherState? = nil
+    var onBranchPrev: (() -> Void)? = nil
+    var onBranchNext: (() -> Void)? = nil
     /// Only the message itself: the chat page re-evaluates its body on every hub push, and without this every row on
     /// screen (and in the lazy list's buffer) ran its body again too (about 45 a push on a long Persona conversation).
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.external == b.external && a.opener == b.opener }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.item == b.item && a.external == b.external && a.opener == b.opener && a.branchSwitcher == b.branchSwitcher
+    }
     @Environment(\.openFile) private var openFile
     @Environment(\.loadImage) private var loadImage
     @Environment(\.chatPin) private var pin
@@ -344,6 +350,9 @@ struct UserBubble: View, Equatable {
             if d.cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                     .accessibilityIdentifier("assistant-card-source")
+            }
+            if let branchSwitcher, let onBranchPrev, let onBranchNext {
+                BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
             }
         }
         .lookUpFiles(d.asked)
@@ -565,6 +574,23 @@ struct PendingBubble: View {
             if msg.state == .waiting {
                 Text("Sends when connected").font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
                     .transition(.opacity)
+            } else if msg.state == .failed, msg.editGroupID != nil {
+                HStack(spacing: Theme.Space.s) {
+                    if let failure = msg.failure, !failure.isEmpty {
+                        Text(failure)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(Theme.danger)
+                            .lineLimit(2)
+                    }
+                    Button(action: retry) {
+                        Label("Retry send [Rewind Edit]", systemImage: Theme.Icon.retry)
+                            .font(Theme.Font.labelStrong)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("chat.editRetrySend")
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)

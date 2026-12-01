@@ -322,8 +322,13 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// The plan id (`plan`) or the todo id (everything else).
     var ref: String?
     var body: JSONValue?
+    /// Item ID this feed entry is attributed after when projected inside a historical branch (`after_item_id`, #18238).
+    var afterItemID: String? = nil
 
-    enum CodingKeys: String, CodingKey { case id, conversation, at, kind, ref, body }
+    enum CodingKeys: String, CodingKey {
+        case id, conversation, at, kind, ref, body
+        case afterItemID = "after_item_id"
+    }
 
     /// A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced.
     var plan: TaskPlan? {

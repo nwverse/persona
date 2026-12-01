@@ -771,9 +771,13 @@ nonisolated struct APIClient: Sendable {
         var hasMore: Bool
         var history: String?
         var toSeq: Int?
+        var tailBranches: [BranchSummary]?
         /// A page counted back from the end (no from: it does not continue anything).
         var span: ItemSpan { ItemSpan(history: history, from: nil, to: toSeq) }
-        enum CodingKeys: String, CodingKey { case items, history; case hasMore = "has_more", toSeq = "to_seq" }
+        enum CodingKeys: String, CodingKey {
+            case items, history
+            case hasMore = "has_more", toSeq = "to_seq", tailBranches = "tail_branches"
+        }
     }
     struct ScreenResponse: Decodable { var text: String; var status: SessionStatus? }
     struct InteractionsResponse: Decodable { var interactions: [Interaction] }
@@ -1280,10 +1284,11 @@ nonisolated struct APIClient: Sendable {
         var history: String?
         var fromSeq: Int?
         var toSeq: Int?
+        var tailBranches: [BranchSummary]?
         var span: ItemSpan { ItemSpan(history: history, from: fromSeq, to: toSeq) }
         enum CodingKeys: String, CodingKey {
             case items, history
-            case moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq"
+            case moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", tailBranches = "tail_branches"
         }
     }
 
@@ -1318,9 +1323,12 @@ nonisolated struct APIClient: Sendable {
         var waitForEffort: Bool?
         var approvalReplyTo: String?
         var approvalReplyCreatedAt: String?
+        var editGroupID: String?
+        var reuseImagesFromItemID: String?
         enum CodingKeys: String, CodingKey {
             case text, images, launcher, model, via, clientMsgID = "client_msg_id", clearDraft = "clear_draft", todoID = "todo_id"
             case waitForEffort = "wait_for_effort", approvalReplyTo = "approval_reply_to", approvalReplyCreatedAt = "approval_reply_created_at"
+            case editGroupID = "edit_group_id", reuseImagesFromItemID = "reuse_images_from_item_id"
         }
     }
     /// launcher / model switch what a headless (assistant) conversation runs on from this message on. clientMsgID
@@ -1355,14 +1363,17 @@ nonisolated struct APIClient: Sendable {
 
     /// `send`, with the whole answer (`SendReply`).
     func sendReply(_ k: SessionKey, text: String, images: [ImagePayload] = [], launcher: String? = nil, model: String? = nil,
-                   clientMsgID: String, clearDraft: String? = nil, todoID: String? = nil, via: MessageVia? = nil, opID: UUID? = nil, holdsAgentMessages: Bool = false, waitForEffort: Bool = false) async throws -> SendReply {
+                   clientMsgID: String, clearDraft: String? = nil, todoID: String? = nil, via: MessageVia? = nil, opID: UUID? = nil,
+                   holdsAgentMessages: Bool = false, waitForEffort: Bool = false,
+                   editGroupID: String? = nil, reuseImagesFromItemID: String? = nil) async throws -> SendReply {
         let normalizedClientMsgID = clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedClientMsgID.isEmpty else {
             throw APIError(status: 400, message: "client_msg_id is required", fields: ["code": "codex_send_guard", "delivered": "none"])
         }
         let data = try await post(sp(k) + "/messages", body: SendBody(text: HubNaming.outbound(text, canonical: personaNaming), images: images.isEmpty ? nil : images, launcher: launcher,
                                                                       model: model, clientMsgID: normalizedClientMsgID, clearDraft: clearDraft, todoID: todoID, via: via,
-                                                                      waitForEffort: waitForEffort ? true : nil),
+                                                                      waitForEffort: waitForEffort ? true : nil,
+                                                                      editGroupID: editGroupID, reuseImagesFromItemID: reuseImagesFromItemID),
                                   timeout: 100, opID: opID, extraHeaders: holdsAgentMessages ? ["X-Persona-Features": UndeliveredMessage.agentHoldFeature] : [:])
         return (try? JSON.decoder.decode(SendReply.self, from: data)) ?? SendReply()
     }
@@ -1567,12 +1578,35 @@ nonisolated struct APIClient: Sendable {
     func fork(_ k: SessionKey, at itemID: String) async throws -> String {
         try await post(sp(k) + "/fork", body: ForkBody(at_item_id: itemID), timeout: 60, as: Forked.self).session_id
     }
-    private struct RewindBody: Encodable { var prompt: String; var occurrence: Int; var prompts_after: Int; var restore: String }
-    /// Rewind to Here (#2915): the node walks Claude Code's /rewind to before the message (up to 90 s on the node). Its
-    /// refusals (dialog_open, input_draft, rewind_busy, rewind_nothing, rewind_mismatch…) are 409 with a message to show.
-    func rewind(_ k: SessionKey, prompt: String, occurrence: Int, promptsAfter: Int, restore: String) async throws -> Data {
-        try await post(sp(k) + "/rewind", body: RewindBody(prompt: prompt, occurrence: occurrence, prompts_after: promptsAfter, restore: restore),
+    private struct RewindBody: Encodable {
+        var prompt: String
+        var occurrence: Int
+        var prompts_after: Int
+        var restore: String
+        var target_item_id: String?
+        var expected_history: String?
+        var reason: String?
+    }
+    /// Rewind to Here (#2915, #18238): rewinds an assistant conversation or Agent session to before the target message.
+    /// Optional `targetItemID`, `expectedHistory`, and `reason` ("rewind" | "edit") are omitted when nil so legacy
+    /// callers keep the exact 4-field request payload.
+    func rewind(_ k: SessionKey, prompt: String, occurrence: Int, promptsAfter: Int, restore: String,
+                targetItemID: String? = nil, expectedHistory: String? = nil, reason: String? = nil) async throws -> Data {
+        try await post(sp(k) + "/rewind",
+                       body: RewindBody(prompt: prompt, occurrence: occurrence, prompts_after: promptsAfter, restore: restore,
+                                        target_item_id: targetItemID, expected_history: expectedHistory, reason: reason),
                        timeout: 110)
+    }
+
+    /// Read-only historical branch payload (#18238): `GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{bid}`.
+    func conversationBranch(_ k: SessionKey, branchID: String) async throws -> ConversationBranch {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let mid = k.machineID.addingPercentEncoding(withAllowedCharacters: allowed) ?? k.machineID
+        let sid = k.sessionID.addingPercentEncoding(withAllowedCharacters: allowed) ?? k.sessionID
+        let bid = branchID.addingPercentEncoding(withAllowedCharacters: allowed) ?? branchID
+        let data = try await request("GET", "/api/v1/assistant/conversations/\(mid)/\(sid)/branches/\(bid)",
+                                     query: ["fold_work": "1", "lazy_images": "1"])
+        return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(ConversationBranch.self, from: data) }.value
     }
     /// Delete Chat: the hub takes it out of every app's list; the transcript stays on its computer.
     func deleteSession(_ k: SessionKey) async throws { try await delete(sp(k)) }
