@@ -35,6 +35,8 @@ type orcaHost struct {
 	// scan lists the agent processes in front in Orca's terminals, by pane key (scanOrcaProcs).
 	scan              func() (map[string][]orcaProc, error)
 	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
+	// termSize reads the window size of the terminal a process runs on (hostorca_fit.go); nil: orcaTTYSize.
+	termSize func(context.Context, int) (int, int, error)
 
 	mu       sync.Mutex
 	terms    map[string]orcart.Terminal // pane key -> terminal, from the last terminal.list
