@@ -182,8 +182,9 @@ final class FirstMessageFailedTests: XCTestCase {
         app.buttons["shell-composer-send"].tap()
         XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
         // Persona's page says why once: over its composer, or a refusal on its readiness card alone (onboarding 5.2; a
-        // space's refusal was said on both, #19633).
-        let why = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "可能已经发出去了")) // i18n-ignore
+        // space's refusal was said on both, #19633). Any element: the BeautifulUI style's line is one combined element,
+        // whose words are no static text of their own.
+        let why = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "可能已经发出去了")) // i18n-ignore
         XCTAssertTrue(why.firstMatch.waitForExistence(timeout: 5), "why:\n\(app.debugDescription)")
         if refusal != nil {
             XCTAssertTrue(app.descendants(matching: .any)["readiness-card"].firstMatch.waitForExistence(timeout: 5),
