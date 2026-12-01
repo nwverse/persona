@@ -129,7 +129,11 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'components/ConnectorThreadSheet.ets',
     'components/FileInfoSheet.ets',
     'components/SessionComposerModeChip.ets',
-    'models/KnowledgeListPresentation.ets'
+    'models/KnowledgeListPresentation.ets',
+    'widget/pages/PersonaWidgetCard.ets',
+    'formability/PersonaFormAbility.ets',
+    'platform/NativeFormSync.ets',
+    'platform/NativeHealthSync.ets'
   ];
 
   for (const file of guardedFiles) {
@@ -408,4 +412,30 @@ test('Wave 10: Spaces, Directions, PushIntercepts, OwnerApproval, and StorageUsa
     assert.match(src, /Tokens\.control(?:Bar|Touch)/, `${rel} enforces >=44vp touch targets`);
     assert.doesNotMatch(src, /#[0-9A-Fa-f]{6,8}\b/, `${rel} contains zero hardcoded hex literals`);
   }
+});
+
+test('Wave 12: Widget card, HealthKit sync, Continuation, and Drag-Drop wiring follow design-system and privacy rules', () => {
+  const card = readEts('widget/pages/PersonaWidgetCard.ets');
+  assert.match(card, /LocalStorage\.getShared\(\)/);
+  assert.match(card, /@Entry\(cardStorage\)/);
+  assert.match(card, /postCardAction\(/);
+  assert.doesNotMatch(card, /#[0-9A-Fa-f]{6,8}\b/);
+  assert.doesNotMatch(card, /ClientModel|UIAbility/);
+
+  const healthPage = readEts('components/HealthWorkspacePage.ets');
+  assert.match(healthPage, /isDemoSession\(\)/);
+  assert.match(healthPage, /Tokens\.controlBar/);
+  assert.match(healthPage, /health\.kit\.sync\.toggle/);
+  assert.match(healthPage, /health\.kit\.sync\.now/);
+
+  const conv = readEts('components/Conversation.ets');
+  assert.match(conv, /\.allowDrop\(/);
+  assert.match(conv, /\.onDrop\(/);
+  assert.match(conv, /sanitizeDropRecords\(/);
+
+  const moduleJson = JSON.parse(readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8'));
+  const entryAbility = moduleJson.module.abilities.find((a) => a.name === 'EntryAbility');
+  assert.equal(entryAbility?.continuable, true);
+  const formAbility = moduleJson.module.extensionAbilities.find((e) => e.name === 'PersonaFormAbility');
+  assert.equal(formAbility?.type, 'form');
 });

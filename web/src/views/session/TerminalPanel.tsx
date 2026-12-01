@@ -370,7 +370,7 @@ function PaneTerminal({
             {v.stale && !(resumable && v.offline) && <LinkStatus feed={feed} />}
             {v.uploading && <UploadStatus text={v.uploading} />}
             {takeBack && (
-              <div className="pointer-events-auto flex items-center gap-2 rounded-control bg-surface py-1.5 pr-1.5 pl-2.5 text-[12px] text-ink-2 shadow-raised" style={{ animation: "fade-in 160ms ease-out both" }}>
+              <div className="pointer-events-auto flex items-center gap-2 rounded-[12px] bg-surface py-1.5 pr-1.5 pl-2.5 text-[12px] text-ink-2 shadow-raised" style={{ animation: "fade-in 160ms ease-out both" }}>
                 <Icon name="info" size={13} className="shrink-0 text-ink-3" />
                 {/* a stream taken by another device says so; a terminal fitted to this panel says who took it (the hub's words: someone at the computer, Orca's phone app) */}
                 <span className="min-w-0 flex-1 truncate" title={v.note || undefined}>{v.why === "taken" && streaming ? t("session-terminalpanel.taken_elsewhere") : v.note}</span>
