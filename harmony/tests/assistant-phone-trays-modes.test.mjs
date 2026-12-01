@@ -110,6 +110,25 @@ test('main conversation combines manual and handed-out tasks, plans, draft repli
   assert.equal(rows.find(r=>r.id==='manual').status,'needs_you');assert.equal(rows.find(r=>r.id==='card').status,'working');
   assert.deepEqual(assistantTrayRows(todos,sessions,[],{},[],'owner','group','other','main',now).map(r=>r.id),['held','recent']);
 });
+
+test('a deferred turn error leaves the task out of Needs You in its conversation tray', () => {
+  const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/triage/triage.json', import.meta.url), 'utf8'));
+  const { input } = cases.find(({ name }) => name === 'deferred_work_card_after_turn_error');
+  const [stopped] = input.sessions;
+  const now = Date.parse(input.now);
+  const project = (fields = {}) => {
+    const row = session(stopped.session_id, stopped.state, { ...stopped, ...fields });
+    return assistantTrayRows([input.todo], [row], [], {}, [], 'owner', 'group', input.todo.origin, 'main', now)
+      .map(({ bucket, status }) => [bucket, status]);
+  };
+
+  assert.deepEqual(project(), [['progress', 'followup']]);
+  assert.deepEqual(project({ work: { ...stopped.work, phase: 'done', on: 'external' } }), [['progress', 'followup']]);
+  assert.deepEqual(project({ state: 'unread', work: { ...stopped.work, on: 'external' } }), [['progress', 'unread']]);
+  assert.deepEqual(project({ work: { ...stopped.work, deferred: false } }), [['needs', 'interrupted']]);
+  assert.deepEqual(project({ state: 'unread', turn_error_kind: 'usage_limit' }), [['progress', 'usage_limit']]);
+});
+
 test('Main lists normal open plans and direct user decisions while routing delegated questions, ordinary permissions, failed starts and supervisor reviews', async()=>{
   const {directUserRequest}=await import('../entry/src/main/ets/models/InteractionDecision.ets');
   const decision=(kind,raw={})=>directUserRequest({kind,raw:JSON.stringify({interaction:raw})});

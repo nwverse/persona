@@ -138,6 +138,8 @@ go server/internal/cliwire core
 go server/internal/claudeplugin core
 go server/internal/clitext core
 go server/internal/closeout core
+go server/internal/collabwire core
+go server/internal/collab core
 go server/internal/compat core
 go server/internal/compatprobe core
 go server/internal/configuration core

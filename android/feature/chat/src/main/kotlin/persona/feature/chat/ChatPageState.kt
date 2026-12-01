@@ -39,7 +39,7 @@ import persona.core.designsystem.*
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import persona.core.domain.ChatTaps
 import persona.core.domain.chatBubbles
-import persona.core.domain.shownUndelivered
+import persona.core.domain.KeptEchoBridge
 import persona.core.contracts.generated.AgentPhase
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.EmptyResponseGuards
@@ -1193,14 +1193,24 @@ internal fun rememberChatPageKeptMessages(session: Session?, renderStyle: ChatRe
     messages: List<OutboxMessage>, edits: MutableState<Map<String, UndeliveredEdit>>): List<UndeliveredMessage> {
     val keptSession = session.takeIf { renderStyle == ChatRenderStyle.Assistant || session?.assistant == true }
     var undeliveredEdits by edits
-    val keptMessages = remember(keptSession, items, messages, undeliveredEdits) {
-        shownUndelivered(keptSession, items, messages).mapNotNull { message ->
+    // A delivered input stays drawn until its transcript echo can be read (a new engine writes it seconds later).
+    val echoBridge = remember(keptSession?.key) { KeptEchoBridge() }
+    var echoHoldEnded by remember(echoBridge) { mutableIntStateOf(0) }
+    val keptMessages = remember(keptSession, items, messages, undeliveredEdits, echoHoldEnded) {
+        echoBridge.shown(keptSession, items, messages, System.currentTimeMillis()).mapNotNull { message ->
             val edit = undeliveredEdits[message.id]
             when {
                 edit == null -> message
                 edit.before == message -> edit.shown
                 else -> message
             }
+        }
+    }
+    val carrying = echoBridge.carrying
+    LaunchedEffect(echoBridge, carrying, echoHoldEnded) {
+        if (carrying) {
+            delay(KeptEchoBridge.DEFAULT_HOLD_MILLIS)
+            echoHoldEnded++
         }
     }
     // A successful action is visible while the row is unchanged; any newer authoritative value replaces it.

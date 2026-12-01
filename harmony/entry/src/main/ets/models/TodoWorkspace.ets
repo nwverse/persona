@@ -377,14 +377,13 @@ export function todoWorkspaceStatus(todo: TodoWorkspaceItem, sessions: ResourceR
     if (!session) continue;
     const data = session.data();
     const state = session.state || Wire.text(data, 'state', Wire.text(data, 'status'));
-    const turnError = Wire.text(data, 'turn_error');
-    const stopped = state === 'unread' || state === 'idle';
-    const interrupted = !!turnError && stopped && Wire.text(data, 'turn_error_kind') !== 'usage_limit';
+    const work = Wire.object(data, 'work');
+    const stoppedWithError = (state === 'unread' || state === 'idle') && !!Wire.text(data, 'turn_error');
+    const usageLimit = stoppedWithError && Wire.text(data, 'turn_error_kind') === 'usage_limit';
+    const interrupted = stoppedWithError && !usageLimit && !Wire.bool(work, 'deferred');
     if (state === 'needs_you' || interrupted) needsYou = true;
-    else if (!!turnError && stopped && Wire.text(data, 'turn_error_kind') === 'usage_limit') checking = true;
-    else if (state === 'unread') checking = true;
+    else if (usageLimit || state === 'unread') checking = true;
     else {
-      const work = Wire.object(data, 'work');
       const waitingOnWork = Wire.text(work, 'phase') === 'blocked' &&
         ['agent', 'external', 'transient'].includes(Wire.text(work, 'on'));
       if (state === 'working' || state === 'waiting' || Wire.bool(data, 'starting') || Wire.bool(data, 'background_working') || waitingOnWork) working = true;

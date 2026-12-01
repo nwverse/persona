@@ -668,6 +668,20 @@ test('a missing listed session never qualifies as continued or as a manual conti
   assert.equal(feed.canContinueReceipt(interrupted.id, missingSessionTodo.id), false);
 });
 
+test('an interrupted receipt honors work card deferral when offering Continue', async () => {
+  const todo = receiptTodo({agents: [{machine_id: 'machine-receipt', session_id: 'session-receipt'}]});
+  const interrupted = receipt('receipt-deferred-work', todo.id, 'interrupted', 'pending');
+  for (const [work, canContinue] of [[{deferred: true}, false], [{deferred: false}, true], [{}, true]]) {
+    const session = listedSession({turn_error: 'overloaded', work: {phase: 'blocked', on: 'user', ...work}});
+    const {feed} = await opened(async (call) => {
+      if (call.path.includes('/feed')) return feedPage([interrupted]);
+      if (call.path.startsWith('/api/v1/todos')) return {todos: [todo]};
+      return {};
+    }, {sessions: [session]});
+    assert.equal(feed.canContinueReceipt(interrupted.id, todo.id), canContinue, `work.deferred = ${work.deferred}`);
+  }
+});
+
 test('an unrecognized recovery acknowledgment blocks another write while reconciling authoritative cards', async () => {
  for(const action of ['retry','continue'])for(const mismatch of ['missing','id','origin','manager']){
   const task=receiptTodo(action==='retry'?{done_at:timestamp,start_error:'Launcher unavailable'}:{agents:[{machine_id:'machine-receipt',session_id:'session-receipt'}]});

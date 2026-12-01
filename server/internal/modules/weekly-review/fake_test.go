@@ -3,6 +3,7 @@ package weeklyreview
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // fakePort is the core as the module sees it, in memory.
@@ -31,12 +33,18 @@ type fakePort struct {
 	agents     []modapi.WeeklyReviewAgentLine
 	chats      []modapi.WeeklyReviewChatDay
 	lines      []modapi.WeeklyReviewLogLine
-	meetings   []modapi.WeeklyReviewMeeting
+	meetings   []modapi.WeeklyReviewMeetingDigest
 	readErr    error
 	reads      int
 	answers    map[string]string
 	answerErr  error
 	summarized []asked
+	// The meeting: the quiet hours (minutes after midnight) and how many to-dos BookMeeting made.
+	quiet    [2]int
+	quietOn  bool
+	bookings int
+	// pushes are the pushes sent: "title|body|link".
+	pushes []string
 }
 
 // asked is one call of the model.
@@ -84,7 +92,46 @@ func (p *fakePort) Save(_ context.Context, key string, raw json.RawMessage) erro
 }
 
 func (p *fakePort) Todos(context.Context) ([]modapi.WeeklyReviewTodo, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return slices.Clone(p.todos), p.todosErr
+}
+
+func (p *fakePort) QuietHours(context.Context) (int, int, bool) {
+	return p.quiet[0], p.quiet[1], p.quietOn
+}
+
+// BookMeeting moves the open to-do id, or adds one, as the core does.
+func (p *fakePort) BookMeeting(_ context.Context, id wireids.TodoID, title, notes string, at time.Time) (wireids.TodoID, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i := slices.IndexFunc(p.todos, func(t modapi.WeeklyReviewTodo) bool { return t.ID == id }); id != "" && i >= 0 &&
+		p.todos[i].State == modapi.WeeklyReviewTodoOpen {
+		p.todos[i].Due = at
+		return id, nil
+	}
+	p.bookings++
+	todo := wireids.TodoID(fmt.Sprintf("todo_meeting_%d", p.bookings))
+	p.todos = append(p.todos, modapi.WeeklyReviewTodo{ID: todo, Title: title, State: modapi.WeeklyReviewTodoOpen, Due: at})
+	return todo, nil
+}
+
+func (p *fakePort) CancelMeeting(_ context.Context, id wireids.TodoID) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.todos = slices.DeleteFunc(p.todos, func(t modapi.WeeklyReviewTodo) bool { return t.ID == id })
+	return nil
+}
+
+// todo is the to-do id as the fake holds it now.
+func (p *fakePort) todo(id wireids.TodoID) (modapi.WeeklyReviewTodo, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	i := slices.IndexFunc(p.todos, func(t modapi.WeeklyReviewTodo) bool { return t.ID == id })
+	if i < 0 {
+		return modapi.WeeklyReviewTodo{}, false
+	}
+	return p.todos[i], true
 }
 
 func (p *fakePort) OwnerMessages(_ context.Context, from, to time.Time) ([]time.Time, error) {
@@ -170,8 +217,8 @@ func (p *fakePort) ProjectLines(_ context.Context, from, _ time.Time, _ int) ([]
 	}), p.read()
 }
 
-func (p *fakePort) Meetings(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewMeeting, error) {
-	return within(p.meetings, func(m modapi.WeeklyReviewMeeting) time.Time { return m.At }, from, to), p.read()
+func (p *fakePort) Meetings(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewMeetingDigest, error) {
+	return within(p.meetings, func(m modapi.WeeklyReviewMeetingDigest) time.Time { return m.At }, from, to), p.read()
 }
 
 // asked are the model's calls of one kind.
@@ -200,4 +247,11 @@ func (p *fakePort) Summarize(_ context.Context, system, user string, _ int) (str
 		return "", p.answerErr
 	}
 	return p.answers[kind], nil
+}
+
+func (p *fakePort) Push(_ context.Context, title, body, link string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pushes = append(p.pushes, title+"|"+body+"|"+link)
+	return nil
 }

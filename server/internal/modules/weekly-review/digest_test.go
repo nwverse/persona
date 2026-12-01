@@ -39,7 +39,7 @@ func digestWeek(t *testing.T, lang string) (*service, *fakePort, time.Time) {
 	port.chats = []modapi.WeeklyReviewChatDay{{Chat: "Design team", Kind: modapi.WeeklyReviewChatKindChat, Date: "2026-12-02",
 		Lines: []string{"10:02 Sam: The new mockups are ready", "10:05 me: Thanks, I will look today"}}}
 	port.lines = []modapi.WeeklyReviewLogLine{{Project: "app", Line: "- 2026-12-02 15:10 · agent · Sign-in redesign merged"}}
-	port.meetings = []modapi.WeeklyReviewMeeting{{Title: "Weekly sync", At: dec(3, 11), Points: []string{"Billing proposal due next week"},
+	port.meetings = []modapi.WeeklyReviewMeetingDigest{{Title: "Weekly sync", At: dec(3, 11), Points: []string{"Billing proposal due next week"},
 		Decisions: []string{"Ship sign-in on Monday"}, Actions: []string{"Sam: final icons"}}}
 	port.answers = map[string]string{"digest": "- Drafted the billing outline\n- Sign-in redesign done", "narrative": digestNarrative}
 	return s, port, now
