@@ -695,15 +695,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const opening = Boolean(assistant) && !tr.items.length && outgoing > 0;
 
   // ── the middle of an agent's page: its conversation, or its terminal in place (lib/session-view.ts) ──
+  const [termKept, setTermKept] = useState(false);
   const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
-  const switchable = Boolean(inPage && hasCurrentTerminal);
+  // Once opened, the terminal owns its connection state. Inventory errors and transient session projections must
+  // not replace it with chat and rebuild xterm on the next update. Input remains authorized by the hub/node.
+  const switchable = Boolean(inPage && !assistant && (hasCurrentTerminal || termKept));
   const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
   const [view, setView] = useSessionView(mid, sid, switchable);
   // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
-  // not gone: coming back is instant). In the background, or when the agent stops being reachable, it lets the pane go.
-  const [termKept, setTermKept] = useState(false);
+  // not gone: coming back is instant). In the background while chat is shown, it lets the pane go.
   if (switchable && view === "term" && !termKept) setTermKept(true);
-  if (!switchable && termKept) setTermKept(false);
   useEffect(() => {
     // a failed prefetch is not an error yet: the lazy load retries it on the switch, under PageBoundary
     if (switchable) loadTerminal().catch(() => {});

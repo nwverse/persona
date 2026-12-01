@@ -1,5 +1,13 @@
 # Lessons: web UI and interactions
 
+## A terminal already opened owns its connection state (#19589)
+
+A pane inventory read can fail while keeping its cached layout, and a session refresh can briefly project a live
+Agent as history. Recomputing the active view from either answer unmounted xterm, exposed Chat, then rebuilt the
+terminal when the metadata recovered. Keep the opened terminal mounted until the user leaves it; let its feed show
+a disconnect. Test the real ChatView across inventory loss, capability loss, recovery and an explicit switch to Chat,
+asserting the same terminal element survives. This preserves presentation, never grants input authority.
+
 ## A clamped scroll at the end is not the reader leaving it (2026-12-01, #19453)
 
 The chat ended following when a scroll event moved the offset up while a press on the view itself was held (a scroll
