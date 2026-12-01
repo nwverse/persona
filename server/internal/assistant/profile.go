@@ -104,6 +104,10 @@ type Settings struct {
 	// "model_led" keeps all safety, ownership and anti-runaway guardrails while
 	// delegating workflow tactics to the assistant model and surfacing backlog hints.
 	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
+	// MaxReworkRounds configures the stalled/low-ROI rework cap per task before
+	// escalating to needs_user (and the model_led rework ROI reminder threshold).
+	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
+	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// RecordingDays is the old single retention of recordings (#3235): read as RecordingAudioDays while that is unset,
 	// and a write of it sets RecordingAudioDays (#16412).
 	RecordingDays *int `json:"recording_days,omitempty"`
@@ -142,7 +146,8 @@ type Settings struct {
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
-	// TodosV2 enables the unified experimental New To-dos & Tasks experience (#14538, #14584). nil is off (the default).
+	// TodosV2 enables the unified New To-dos & Tasks experience (#14538, #14584). An unset preference defaults to on.
+	// An explicit false opts out.
 	TodosV2 *bool `json:"todos_v2,omitempty"`
 	// RestartAutoResume resumes only supervised sessions proven interrupted by a manager or node restart.
 	// nil is off (the default). It is independent of todos_v2; when both are on this stricter path is used.
@@ -490,7 +495,7 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 }
 
 func (v Settings) workGuideOn() bool { return v.WorkGuide == nil || *v.WorkGuide }
-func (v Settings) todosV2On() bool   { return v.TodosV2 != nil && *v.TodosV2 }
+func (v Settings) todosV2On() bool   { return v.TodosV2 == nil || *v.TodosV2 }
 func (v Settings) restartAutoResumeOn() bool {
 	return v.RestartAutoResume != nil && *v.RestartAutoResume
 }
@@ -1027,6 +1032,7 @@ type assistantView struct {
 	TaskWorkspacePreference string `json:"task_workspace_preference"`
 	ReadonlyMode            string `json:"readonly_mode"`
 	OrchestrationPolicy     string `json:"orchestration_policy"`
+	MaxReworkRounds         int    `json:"max_rework_rounds"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int    `json:"recording_days"`
@@ -1150,6 +1156,7 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		TaskWorkspacePreference:      s.taskWorkspacePreference(ctx),
 		ReadonlyMode:                 readonlyModeOf(v),
 		OrchestrationPolicy:          orchestrationPolicyOf(v),
+		MaxReworkRounds:              maxReworkRoundsOf(v),
 		MainBackgroundFolded:         quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:      v.foldRoutineRelayReplies(),
 		WorkGuide:                    v.workGuideOn(),

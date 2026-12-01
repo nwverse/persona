@@ -1,11 +1,49 @@
 # Lessons: hub / node and networking
 
+## A probe that kills its CLI leaves the CLI's files, and every scan pays for them (2026-12-01, #19447)
+
+A hub machine's node used 275% CPU. Read-only sampling with inotify from another process on the same kernel (directory
+`IN_OPEN` events: no attach, no signal) showed each Claude `sessions/` directory listed ~50 times a second and all 419
+project directories ~30 times a second. Four things added up:
+
+- The Claude usage probe killed its claude right after reading, so Claude Code never removed `sessions/<pid>.json` and
+  its key file (it does on a clean exit: closing stdin ends it in about 0.5 s). 77% of 6,200 files were the probe's.
+  End a helper CLI by closing its input and waiting a moment; kill only when it does not go.
+- The probe stamped its time before it ran, and "activity since the last probe" then saw the probe's own file, so every
+  directory was probed every 5 minutes for good. When a look writes where activity is measured, time it from its end.
+  File times come from a coarse clock that can lag `time.Now` by a tick: a test sets them rather than writing "now".
+- `liveClaudes` listed, stat-ed and checked `/proc` for every file on each call (45 ms at 5,400 files). A scan over a
+  directory other programs fill should cost what its live entries cost: list it again only when its modification time
+  moves (with the racy-clean rule), and drop entries by one cheap fact about the system (the pids `/proc` lists) before
+  any per-file call. Below a few hundred files the per-file checks are cheaper: keep both ways.
+- Go's `filepath.Glob` reads every directory a wildcard matches even when the last element is a literal name
+  (`projects/*/<id>.jsonl`); `Lstat` the candidates instead (`globLiteralLast`).
+
 ## Detached runner lifetime and replay
 
 Detached process hosting needs a separate lifetime boundary, not only a process group: Linux service cleanup
 reaches the entire cgroup, while Windows supervisor jobs need both explicit child breakaway and permission on
 the enclosing job. A bounded replay journal must reject an expired cursor explicitly and subscribe to live output
 under the same lock used to read the replay tail (`docs/operations/node-update.md`, "Internal runner foundation").
+
+## `IN (SELECT … LIMIT n)` over a range is quadratic once the statistics miss the rows (2026-12-01, #19453)
+
+`db.ConversationItems` picked a run of rows with an inlined `ORDER BY … LIMIT $6` CTE and returned
+`seq IN (SELECT seq FROM selected)`. For a conversation the table statistics did not know (a session created after
+the last `ANALYZE`: every new segment of a logical conversation after an engine switch) or whose newest sequence
+numbers were past the histogram, Postgres estimated a few rows and chose a nested-loop semi join that re-ran the
+LIMIT subquery for every row of the range: 19 s for the newest 80 rows of a 30,000-line segment, 81 s (29.9 M rows
+removed by the join filter) for an `after_seq` page, and `/items` answered 502 at the hub's 29.5 s with the node
+never asked (`result=deadline took=0s sent=false`, the fallback running on an expired context).
+
+- When the picked rows are one contiguous run, select their bounds once (`MATERIALIZED` CTE read through scalar
+  subqueries, i.e. init plans) and read the page as one index range scan; no estimate can make that re-run per row.
+  Test the plan with `EXPLAIN (ANALYZE, FORMAT JSON)` on a conversation inserted after `ANALYZE`
+  (`TestConversationItemsPlanStaysBoundedWithoutStatistics`): fresh statistics hide the bad plan.
+- A durable read made while a reader waits gets its own bound (`historyDurableReadTimeout`), shorter than the
+  reader's: a slow database then falls back to the source with time left instead of spending the whole deadline.
+- Postgres' own log says which statement ate the time (`canceling statement due to user request` at the
+  millisecond of each 502) when the manager's log only shows the call that came after it.
 
 ## Reds only Postgres or a later hour shows: NUL map keys, fixture times near today (2026-11-29, #18274, #18276)
 

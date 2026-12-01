@@ -632,7 +632,7 @@ with node methods `panes.close` / `panes.split` / `panes.agent` / `panes.git` / 
   Results and refusals are codes (#1888): success carries an `outcome` (`fetched`, `up_to_date`, `pulled`, `nothing_to_push`, `pushed`) that web and iOS say in their own strings, with an English `message` for older clients; each refusal is a coded 409 the hub words in the client's language (`rpc-errors`: `no_directory`, `detached_head`, `no_upstream`, `uncommitted_changes`, `not_fast_forward`, `push_rejected`; `pull_failed` / `push_failed` / `fetch_failed` carry git's words), the node's words as `detail`. **Pull** uses existing `gitPull`: fast-forward only, reject uncommitted changes; **Fetch** `git fetch --no-recurse-submodules`.
   **Push** asks first in every client (#1883, like the Git panel's Push; Pull and Fetch don't change the remote and run at once). It requires branch/upstream and pending commits (otherwise the `nothing_to_push` outcome), explicit `refs/heads/<branch>:<upstream branch>` without `+`, preventing force push even if `remote.<name>.push = +…` is configured. A remote that rejects a branch behind it is `push_rejected` (pull first; git's words in `detail`).
   All timeout after 60 seconds, don't prompt for passwords (`GIT_TERMINAL_PROMPT=0`, askpass `false`), retain only last 2 KB output.
-- **iOS / Mac** (#3098): Agent-row long-press menus add Split, Git, Close Tab; space ⋯ adds Run Agent Here…, Git, same routes (`docs/apple/ios.md`, "Information architecture"). No standalone terminal; shell pane chosen in Run Agent Here… sheet.
+- **iOS / Mac** (#3098): Agent-row long-press menus add Split, Git, Close Tab; space ⋯ adds Run Agent Here…, Git, same routes, each where the host's `abilities` say it works, with the web's table for an older node (#17056; `docs/apple/ios.md`, "Information architecture"). No standalone terminal; shell pane chosen in Run Agent Here… sheet, which lists the free shells of the space's own host (herdr or Orca) and opens its new tab there.
 - **Apple errors** (#3586): an uncoded node refusal reaches the hub as 502 `internal`. `APIClient.nodeAction` marks that call so the existing sheet / toast keeps the node's actionable reason; other `internal` 5xx responses stay generic instead of exposing private exceptions.
 - **Coded since #17057**: the node's refusals and failures here are coded (`tab_gone`, `pane_gone`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed`, `tab_name_invalid`, Run Agent Here's `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown`, a host's `unsupported`), so the hub answers a 409 worded in the client's language with the engine's own words as `detail` (`docs/integrations/engines.md`, "Refusals in the reader's language"); an older node's still reach it as 502 `internal`.
 - **Measured** (herdr 0.9.5, local temporary tab): `go test -tags herdrlive -run TestLiveMenuActions ./internal/herdr/` (`HERDR_LIVE_WORKSPACE=<workspace id>`) creates/renames tab, splits twice, closes pane/tab, matching fake herdr node tests.
@@ -1261,9 +1261,36 @@ screen arrived shrunk or wrapped. Orca's local socket does have the sizing its o
 ### What has control
 
 The same action as on herdr: an app that drives the terminal (`terminal_subscribe` with `control`) and says it can
-drive one by reading its screen (`fit: true`, feature `terminal_fit`). Android says so; the web and iOS do not yet (the
-web's terminal panel types into a stream only, and iOS follows in #17056), so they keep the plain view at the computer's
-size. Watching without control keeps the computer's size.
+drive one by reading its screen (`fit: true`, feature `terminal_fit`). Android says so, and the web on a touch device
+(`(pointer: coarse)`, #19343, "The web" below); a desktop browser does not, and keeps the computer's size (the fit is
+Orca's phone mode), and iOS follows in #17056. Watching without control keeps the computer's size.
+
+### The web (#19343)
+
+The terminal panel (`web/src/views/session/terminal/feed.ts`) types into any terminal it reads by screen (an Orca
+terminal, or a node or herdr too old to stream), as Android and iOS do: what xterm and the key bar make goes through
+`POST …/keys` as text and key names (`web/src/lib/terminal-keys.ts`: the bytes turned back into the names `encodeKey`
+makes bytes of, ESC before a character read as alt, reports no key stands for left out). One request is on its way at
+a time; what is typed meanwhile rides in the next (text first, then keys; a backspace takes back text not sent yet,
+Android's `KeyBatcher`), and the screen is read again as soon as one is through, at the node's quicker pace for a while.
+A request the hub refuses (the node's typing gate: a shell in front of an Orca terminal takes no typed text) drops what
+waits behind it and says so in a toast with the hub's words. A pane address has no session, so it takes no `/keys`
+and is never fitted.
+
+The panel's **Control (type)** / **Watch** switch decides whether keys go in, as for a stream. On a touch device, a hub
+with `terminal_fit` and `terminal_control`, every control subscription says `fit: true` (a node that streams the
+terminal pays no attention); `fitted` gives the switch the phone's grid in its hint (`data-grid`), the screen is read
+at that size, and xterm keeps it while the panel changes size (the panel scrolls over it: one fit per drive). Like
+driving a stream, a fitted terminal reads no history above its screen. `taken`
+(someone at the computer took it back, Orca's phone app, another device) shows the hub's words with **Take control**,
+which asks for the fit again (with `takeover`); nothing fits it again on its own. `busy` (Orca's phone app has it)
+asks first, as for a herdr terminal, in words about a phone app holding it once the terminal is read by screen (the
+words name no engine). A fit nobody answers within ten seconds is given up at the hub and asked again at the backoff's
+turn, as a stream's subscription is.
+The size goes back on **Watch** (a subscription without `control`), on leaving the panel (`terminal_unsubscribe`), on
+`pagehide` (the page closing or going into the back-forward cache; `pageshow` from it, and a new connection's `hello`,
+ask for the fit again) and when the socket closes. A desktop browser reads the screen at the panel's width and types
+at the computer's size.
 
 ### Route
 
@@ -1279,8 +1306,8 @@ other apps ◀──terminal {unsupported:true}: read the screen
 - One fit per terminal per drive. A later size from the app (the keyboard, a rotation) is not fitted: a terminal the
   person at the computer took back is never fitted against them by a resize. Another device taking control is a drive
   of its own (fitted to it, with no size given back in between, as herdr's handover).
-- An app that can drive only a stream (the web's panel, which asks for control by default) asking for a terminal fitted
-  to a phone cannot drive it: it reads the screen at the phone's size, and the phone keeps it.
+- An app that does not say `fit` (a desktop browser's panel, which asks for control by default) asking for a terminal
+  fitted to a phone cannot take it: it reads the screen at the phone's size, and the phone keeps it.
 - Orca's own phone app having the terminal (`isPhoneFitted`) is `attach_busy`: the app asks before it takes it over
   (`takeover`), as for a herdr terminal another client holds.
 - The fit is made under Persona's client id (`persona`), the same on every run, so the node that restarts can give back
@@ -1323,3 +1350,8 @@ terminal counts as given back.
 - `orcart`: `TestFitAndUnfit`, `TestAutoRestoreFitIsRead`, `TestFitOnAnOlderOrca`. `orcaiso`:
   `TestOrcaIsolatedFitAndGiveBack` (the tty's size follows the fit and comes back; Orca's restore noticed).
 - Android: `TerminalFitTest`, `TerminalFitShotsTest`, `HubTerminalTransportTest`, `RealtimeContractTest`.
+- Web: `web/src/lib/terminal-keys.test.ts` (bytes to key names, every key bar key back to its name, the batching),
+  `web/src/views/session/terminal/feed-screen.test.ts` (typing through `/keys` on a desktop and a touch device, one
+  request at a time, a refusal, Watch, a pane address; the fit asked only on touch with `terminal_fit`, read at the size
+  given, Watch / Control, `pagehide` / `pageshow`, a new connection, taken back, Orca's phone app, an unanswered fit),
+  and the browser check `web/e2e/orca-terminal-typing.mjs` (390 and 1440 wide, light and dark).

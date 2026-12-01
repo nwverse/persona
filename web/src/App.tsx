@@ -44,10 +44,9 @@ import { Empty } from "./views/session/files/empty";
 import { AgentsPage } from "./views/AgentsPage";
 import { ChatView } from "./views/chat/ChatView";
 import { preloadCloseout } from "./views/chat/closeout-chunks";
-import { Home } from "./views/Home";
 import { PersonaAssistant } from "./views/PersonaAssistant";
 import { NewWorktreeHost } from "./views/NewWorktreeHost";
-import { CloseAgentHost } from "./views/CloseAgentHost";
+import { CloseAgentLauncher } from "./views/CloseAgentLauncher";
 import { CloseSpaceHost } from "./views/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
@@ -105,6 +104,8 @@ const Space = lazyPage(() => import("./views/spaces/Space").then((m) => m.Space)
 const History = lazyPage(() => import("./views/assistant/History").then((m) => m.History), { routes: ["history"] });
 const Profile = lazyPage(() => import("./views/assistant/Profile").then((m) => m.Profile), { routes: ["profile"] });
 const Routines = lazyPage(() => import("./views/assistant/Routines").then((m) => m.Routines), { routes: ["routines"] });
+// Overview, the morning glance (#overview): a chunk of its own, fetched at the start when it is the page opened
+const Home = lazyPage(() => import("./views/Home").then((m) => m.Home), { routes: ["home"] });
 const Inbox = lazyPage(() => import("./views/inbox/Inbox").then((m) => m.Inbox), { routes: ["inbox"] });
 const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m) => m.MessagesPage), { routes: ["messages"] });
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
@@ -707,7 +708,7 @@ function Shell() {
       main = <NotFound onToggleSidebar={toggle} />;
       break;
     default:
-      main = <Home onNewAgent={openNewAgent} onToggleSidebar={toggle} />;
+      main = <Home onToggleSidebar={toggle} />;
   }
 
   return (
@@ -819,7 +820,7 @@ function Shell() {
         </OverlayBoundary>
       )}
       <NewWorktreeHost />
-      <CloseAgentHost />
+      <CloseAgentLauncher />
       <CloseSpaceHost />
       <ForwardHost />
       <WorktreeActionsHost onOpenWorkspace={openWorkspaceInTree} />
