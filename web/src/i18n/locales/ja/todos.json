@@ -617,7 +617,7 @@
   "acceptance_progress": "{count} 達成",
   "acceptance_stale": "証拠が古くなりました。再確認が必要です",
   "acceptance_recorded_build": "確認時のビルド",
-"only_from_overview_other": "概要の期限切れ {count} 件",
+  "only_from_overview_other": "概要の期限切れ {count} 件",
   "show_all": "すべて表示",
   "mark_done_tip": "完了にする",
   "bulk_select": "選択",
