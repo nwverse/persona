@@ -37,24 +37,33 @@ var outboundPrivacySignals = lazyre.New("(?i)" + strings.Join([]string{
 	`\b(?:password|passcode|secret[_ -]?key|private[_ -]?key|api[_ -]?key|access[_ -]?key)\s*[:=]\s*\S{6,}`,
 	// Fields that identify a particular document, account or medical record.
 	`\b(?:medical records?|patient records?|medical diagnosis|lab results?|prescription|passport number|national id number|social security number|bank account number|routing number)\b`,
+	`\biban\b(?:\s*[:#]?\s*\r?\n\s*|[^\n]{0,16})[a-z]{2}\d{2}(?:[ -]?[a-z0-9]){11,30}\b`,
 	`病历|病歷|诊断书|診斷書|检验报告|檢驗報告|处方|處方|身份证号|身份證號|护照号码|護照號碼|银行卡号|銀行卡號|マイナンバー|診療記録|処方箋`, // i18n-ignore: matches words in an outgoing message
 	// Transfer terms must be accompanied by an amount-like value.
 	`(?:转账|轉帳|汇款|匯款|振込|wire transfer|bank transfer|remittance)[^\n]{0,24}[0-9一二三四五六七八九十百千万萬]`, // i18n-ignore: matches words in an outgoing message
 	`[0-9一二三四五六七八九十百千万萬][^\n]{0,24}(?:转账|轉帳|汇款|匯款|振込|wire transfer|bank transfer|remittance)`, // i18n-ignore: matches words in an outgoing message
 }, "|"))
 
-// Candidate 13-19 digit numbers and 18-character national ID shapes (optionally grouped with spaces, dots or hyphens).
-var outboundLongDigitCandidate = lazyre.New(`(?i)\b[0-9](?:[ .-]?[0-9]){16}[ .-]?[0-9x]\b|\b[0-9](?:[ .-]?[0-9]){12,18}\b`)
+// Candidate 13-19 digit numbers and 18-character Resident IDs ending in X/x (optionally grouped with spaces, dots or hyphens).
+// Restrict branch 1 to trailing X/x so RE2 leftmost-first matching does not truncate 19-digit numbers at 18 digits.
+var outboundLongDigitCandidate = lazyre.New(`(?i)\b[0-9](?:[ .-]?[0-9]){16}[ .-]?x\b|\b[0-9](?:[ .-]?[0-9]){12,18}\b`)
+
+// Candidate uppercase canonical IBANs (ISO 13616) validated by country length and Mod-97-10 checksum.
+var outboundIBANCandidate = lazyre.New(`\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30}\b`)
 
 // Contextual financial, identity, or credential keywords around a 13-19 digit candidate.
-// Avoid bare engineering words like "card" or "token" that frequently appear alongside platform IDs.
+// Avoid bare engineering words like "card", "token", or "account" that frequently appear alongside platform IDs.
 var outboundNumericPIIContext = lazyre.New("(?i)" + strings.Join([]string{
-	`\b(?:(?:credit|debit|bank|payment|atm)\s+card|card\s+(?:number|num|no\.?|#)|visa|mastercard|unionpay|amex|discover|jcb|cvv|cvc|iban|swift|bank\s+account|account\s+(?:number|num|no\.?)|routing\s+(?:number|no\.?)|ssn|social\s+security|passport|national\s+id|resident\s+id|id\s+card|tax\s+id|passcode|password|secret\s+key|private\s+key|access\s+key|api[\s_-]?key|credential)\b`,
-	`银行卡|銀行卡|信用卡|借记卡|借記卡|储蓄卡|儲蓄卡|卡号|卡號|银行账|銀行帳|银行帐|銀行賬|开户行|開戶行|收款账|收款帳|收款帐|收款賬|对公账|對公帳|身份证|身份證|证件号|證件號|护照|護照|社保卡|医保卡|醫保卡|公积金|公積金|密码|密碼|口令|密钥|密鑰|凭证|憑證|クレジットカード|口座番号|暗証番号|パスワード`, // i18n-ignore: matches words in an outgoing message
+	`\b(?:(?:credit|debit|bank|payment|atm)\s+card|(?:card|account|routing)\s*(?:number|num|no)|acct|visa|mastercard|unionpay|amex|discover|jcb|cvv|cvc|iban|swift|(?:bank|checking|savings?|wire|settlement|beneficiary)\s+account|account\s+holder|ssn|social\s+security|passport|national\s+id|resident\s+id|id\s+card|tax\s+id|passcode|password|secret\s+key|private\s+key|access\s+key|api[\s_-]?key|credential)\b`,
+	`\b(?:card|account|routing)\s*#`,
+	`银行卡|銀行卡|信用卡|借记卡|借記卡|储蓄卡|儲蓄卡|卡号|卡號|银行账|銀行帳|银行帐|銀行賬|开户行|開戶行|收款账|收款帳|收款帐|收款賬|对公账|對公帳|对公帐|對公賬|身份证|身份證|证件号|證件號|护照|護照|社保卡|医保卡|醫保卡|公积金|公積金|密码|密碼|口令|密钥|密鑰|凭证|憑證|クレジットカード|口座番号|暗証番号|パスワード`, // i18n-ignore: matches words in an outgoing message
 }, "|"))
 
 func hasOutboundPrivacySignal(normalized string) bool {
 	if outboundPrivacySignals.MatchString(normalized) {
+		return true
+	}
+	if hasValidIBAN(normalized) {
 		return true
 	}
 	return hasLongNumericPIISignal(normalized)
@@ -68,6 +77,67 @@ func hasLongNumericPIISignal(normalized string) bool {
 		}
 	}
 	return false
+}
+
+func hasValidIBAN(normalized string) bool {
+	for _, raw := range outboundIBANCandidate.FindAllString(normalized, -1) {
+		if isValidIBAN(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+var ibanCountryLengths = map[string]int{
+	"AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22,
+	"BH": 22, "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22,
+	"DK": 18, "DO": 28, "EE": 20, "EG": 29, "ES": 24, "FI": 18, "FO": 18, "FR": 27,
+	"GB": 22, "GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HR": 21, "HU": 28,
+	"IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27, "JO": 30, "KW": 30, "KZ": 20,
+	"LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21, "MC": 27, "MD": 24,
+	"ME": 22, "MK": 19, "MR": 27, "MT": 31, "MU": 30, "NL": 18, "NO": 15, "OM": 23,
+	"PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "SA": 24,
+	"SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "ST": 25, "SV": 28,
+	"TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20,
+}
+
+func isValidIBAN(raw string) bool {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == ' ' || c == '-':
+			continue
+		case c >= '0' && c <= '9' || c >= 'A' && c <= 'Z':
+			b.WriteByte(c)
+		default:
+			return false
+		}
+	}
+	compact := b.String()
+	if len(compact) < 15 || len(compact) > 34 {
+		return false
+	}
+	wantLen, ok := ibanCountryLengths[compact[:2]]
+	if !ok || len(compact) != wantLen {
+		return false
+	}
+	if compact[2] < '0' || compact[2] > '9' || compact[3] < '0' || compact[3] > '9' {
+		return false
+	}
+	rearranged := compact[4:] + compact[:4]
+	rem := 0
+	for i := 0; i < len(rearranged); i++ {
+		c := rearranged[i]
+		if c >= '0' && c <= '9' {
+			rem = (rem*10 + int(c-'0')) % 97
+		} else {
+			v := int(c-'A') + 10
+			rem = (rem*100 + v) % 97
+		}
+	}
+	return rem == 1
 }
 
 func compactNumericCandidate(raw string) string {
@@ -84,18 +154,30 @@ func compactNumericCandidate(raw string) string {
 
 func hasNumericPIIContext(text string, start, end int) bool {
 	left := start
-	for runes := 0; left > 0 && runes < 48; runes++ {
+	sawNL, onlyHSpace := false, false
+	for runes := 0; left > 0 && runes < 80; runes++ {
 		r, size := utf8.DecodeLastRuneInString(text[:left])
-		if r == '\n' || r == '\r' {
-			break
+		if r == '\n' {
+			if sawNL && onlyHSpace {
+				break
+			}
+			sawNL, onlyHSpace = true, true
+		} else if r != ' ' && r != '\t' && r != '\r' {
+			sawNL, onlyHSpace = false, false
 		}
 		left -= size
 	}
 	right := end
-	for runes := 0; right < len(text) && runes < 24; runes++ {
+	sawNL, onlyHSpace = false, false
+	for runes := 0; right < len(text) && runes < 32; runes++ {
 		r, size := utf8.DecodeRuneInString(text[right:])
-		if r == '\n' || r == '\r' {
-			break
+		if r == '\n' {
+			if sawNL && onlyHSpace {
+				break
+			}
+			sawNL, onlyHSpace = true, true
+		} else if r != ' ' && r != '\t' && r != '\r' {
+			sawNL, onlyHSpace = false, false
 		}
 		right += size
 	}

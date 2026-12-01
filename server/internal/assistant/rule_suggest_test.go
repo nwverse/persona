@@ -893,3 +893,27 @@ func TestRuleSuggestStrictlyForbidsUserIdentityMessageSends(t *testing.T) {
 		t.Fatalf("forbidden scope created a standing grant: %+v", list)
 	}
 }
+
+func TestRuleMessageSendDeduplicatesReplayedInteractionIDs(t *testing.T) {
+	ctx := context.Background()
+	s, ev := newRuleService(t)
+	const target = "oc_example_replay_group"
+	for i := range 5 {
+		ev.events = append(ev.events, db.WorkEvent{
+			At:   ruleAgo(time.Duration(10-i) * time.Hour),
+			Kind: ruleMessageSendEvent,
+			Detail: map[string]any{
+				"channel": "larkcli", "target": target, "scenario": "assistant_message",
+				"identity": "bot", "approved": true, "interaction": "ix_same_card_replayed",
+			},
+		})
+	}
+	runs := ruleMessageSendRuns(ev.events)
+	scope := ruleMessageStandingScope("larkcli", target, "assistant_message", "bot")
+	if got := runs[scope]; got == nil || got.n != 1 {
+		t.Fatalf("replayed interaction count = %+v, want n=1", got)
+	}
+	if sg := s.messageSendRuleSuggestion(ctx, "larkcli", target, "assistant_message", "bot", i18n.En); sg != nil {
+		t.Fatalf("replayed interaction ID must not trigger 3x rule suggestion: %+v", sg)
+	}
+}

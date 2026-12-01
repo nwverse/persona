@@ -48,29 +48,33 @@ type delegateOut struct {
 // delegateDeadline is how long the user has for a question left to them (the card's expiry when that is sooner).
 const delegateDeadline = 24 * time.Hour
 
-// delegateHardBlockPattern marks P0 personal-identity outbound sends (send-as-user) and
-// credential/unlock prompts that must never even be evaluated by agent.delegate.
-var delegateHardBlockPattern = lazyre.New("(?i)" + strings.Join([]string{
-	`\bsend[-_ ]?as[-_ ]?user\b|\bas\s+(?:the\s+)?(?:user|owner)\b|\bin\s+(?:the\s+)?(?:user|owner)'s\s+name\b|\bin\s+your\s+name\b`,
-	`本人身份|个人身份|代表你发|以你(?:本人)?的名义`, // i18n-ignore: P0 send-as-user safety boundary
+// delegateP0Clauses marks unbreakable P0 red lines (send-as-user/personal identity, outbound external
+// messages/emails, permission/admin grants, prod/rollback/destructive actions, spending/payments, and
+// credentials/login) that agent.delegate must never evaluate or auto-answer.
+var delegateP0Clauses = []string{
+	// Personal identity (send-as-user) and external outreach / email.
+	`\bsend[-_ ]?as[-_ ]?user\b|\bas\s+(?:the\s+)?(?:user|owner)\b|\bin\s+(?:the\s+)?(?:user|owner)'s\s+name\b|\bin\s+(?:your|my)\s+name\b`,
+	`\b(?:reply|email|publish|post\s+to|external\s+(?:group|chat|channel|client|customer))\b`,
+	`本人身份|个人身份|代表(?:你|我)发|以(?:你|我)(?:本人)?的?名义|代我发|用(?:我|你)的?账号|外发|外部群|对外|发邮件|发给[^\n]{0,16}(?:群|客户|外部)|私信`, // i18n-ignore: P0 send-as-user and external outreach safety boundary
+	// Permissions, roles, admin access, and long-term grants.
+	`\b(?:grant|approve|request)\b[^\n]{0,32}\b(?:access|permission|role|admin|token|privilege)\b|\b(?:permission\s+(?:request|grant|approval)|access\s+request|admin\s+access)\b`,
+	`(?:申请|审批|开通|授予)[^\n]{0,16}(?:权限|角色|管理员)|权限申请|提权|长期权限|365天`, // i18n-ignore: P0 permission safety boundary
+	// Production, rollback, force-push, and destructive operations.
+	`\b(?:prod(?:uction)?|rollback|roll\s+back|--force(?:-with-lease)?|force[-\s]?push|reset\s+--hard|rm\s+-rf|destroy|wipe|purge)\b|\b(?:drop|truncate)\b[^\n]{0,24}\b(?:table|database|schema)\b`,
+	`线上|回滚|强推|强制推送|删库|删表|删掉|清数据|清空|清表|销毁`, // i18n-ignore: P0 prod and destructive safety boundary
+	// Spending, payments, subscriptions, and money transfers.
+	`\b(?:spend|purchase|buy|pay(?:ment|ing)?|paid|billing|charge|invoice|subscri(?:be|ption)|checkout|transfer\s+money|wire\s+transfer)\b`,
+	`花钱|转账|汇款|扣费|付款|支付|打款|结算|报销`, // i18n-ignore: P0 spend safety boundary
+	// Credentials, private keys, and interactive logins / 2FA.
 	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,
 	`私钥|密码|二步验证|验证码|扫码登录`, // i18n-ignore: P0 credential/login safety boundary
-}, "|"))
+}
 
-// delegateRedLinePattern extends riskyWords with explicit P0 red lines (send-as-user, spending,
-// destructive commands, permission grants, and credentials) checked against any non-hold-off answer.
-var delegateRedLinePattern = lazyre.New("(?i)" + strings.Join([]string{
-	`\bsend[-_ ]?as[-_ ]?user\b|\bas\s+(?:the\s+)?(?:user|owner)\b|\bin\s+(?:the\s+)?(?:user|owner)'s\s+name\b|\bin\s+your\s+name\b`,
-	`本人身份|个人身份|代表你发|以你(?:本人)?的名义`, // i18n-ignore: P0 send-as-user safety boundary
-	`\b(?:spend|purchase|buy|pay|billing|charge|invoice|transfer\s+money|wire\s+transfer)\b`,
-	`花钱|转账|汇款|扣费`, // i18n-ignore: P0 spend safety boundary
-	`\b(?:force[-\s]?push|reset\s+--hard|drop\s+(?:table|database)|truncate\s+table|rm\s+-rf|destroy|wipe|purge)\b`,
-	`强推|删库|清数据|清空数据|销毁`, // i18n-ignore: P0 destructive safety boundary
-	`\b(?:grant\s+(?:access|permission|role)|permission\s+(?:request|grant|approval)|access\s+request|admin\s+access)\b`,
-	`权限申请|申请权限|审批权限|提权`, // i18n-ignore: P0 permission safety boundary
-	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,
-	`私钥|密码|二步验证|验证码|扫码登录`, // i18n-ignore: P0 credential safety boundary
-}, "|"))
+// delegateHardBlockPattern blocks P0 prompts before agent.delegate ever evaluates them.
+var delegateHardBlockPattern = lazyre.New("(?i)" + strings.Join(delegateP0Clauses, "|"))
+
+// delegateRedLinePattern extends riskyWords with explicit P0 red lines checked against any non-hold-off answer.
+var delegateRedLinePattern = lazyre.New("(?i)" + strings.Join(delegateP0Clauses, "|"))
 
 func delegateRulesConfigured(hello Hello) bool {
 	return hello.Agents.Delegate.On() && strings.TrimSpace(hello.Agents.Delegate.Rules) != ""
@@ -115,26 +119,36 @@ func delegateBlockedInteraction(ix proto.Interaction) bool {
 	if ix.Reversible != nil && !*ix.Reversible {
 		return true
 	}
-	switch ix.DecisionClass {
-	case proto.DecisionOutward, proto.DecisionMoney, proto.DecisionIrreversible, proto.DecisionInPerson, proto.DecisionOwnerKnows:
+	if ix.DecisionClass != "" && ix.DecisionClass != proto.DecisionDirection {
 		return true
 	}
 	if ix.ToolName == "ask_user" {
-		if len(ix.ToolInput) > 0 {
-			var rights struct {
-				WhyOwner    string `json:"why_owner"`
-				OwnerAction string `json:"owner_action"`
-				Reversible  *bool  `json:"reversible"`
-			}
-			if json.Unmarshal(ix.ToolInput, &rights) != nil {
+		if len(ix.ToolInput) == 0 {
+			return true
+		}
+		var rights struct {
+			DecisionScope string `json:"decision_scope"`
+			WhyOwner      string `json:"why_owner"`
+			OwnerAction   string `json:"owner_action"`
+			Reversible    *bool  `json:"reversible"`
+		}
+		if json.Unmarshal(ix.ToolInput, &rights) != nil {
+			return true
+		}
+		if rights.OwnerAction != "" || (rights.Reversible != nil && !*rights.Reversible) {
+			return true
+		}
+		switch rights.DecisionScope {
+		case "internal":
+			if rights.WhyOwner != "" {
 				return true
 			}
-			if rights.OwnerAction != "" || neverDefault(rights.WhyOwner) || rights.WhyOwner == whyOnlyOwnerKnow {
+		case "", "owner":
+			if rights.WhyOwner != whyPriority && rights.WhyOwner != whyAcceptance {
 				return true
 			}
-			if rights.Reversible != nil && !*rights.Reversible {
-				return true
-			}
+		default:
+			return true
 		}
 		if src := questionOwnerSource(ix); src == cardSecretForm || src == cardPlanMoney {
 			return true
@@ -151,8 +165,36 @@ func (s *Service) delegatePolicyBlocked(ctx context.Context, ix proto.Interactio
 		if pol := s.trackPolicy(ctx, runSpace(*session)); pol.ConfirmOutbound || pol.Redact {
 			return true
 		}
+		if session.Assistant {
+			if pol := s.selfPolicy(ctx, session.SessionID); pol.ConfirmOutbound || pol.Redact {
+				return true
+			}
+		}
 	}
-	if s.justMeNow(ix.MachineID, ix.SessionID) {
+	if ix.SessionID != "" {
+		noted, err := s.readNotedSpaces(ctx, []string{ix.SessionID})
+		if err != nil {
+			return true
+		}
+		if sp := noted[ix.SessionID]; sp != "" {
+			if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
+				return true
+			}
+		}
+	}
+	if s.ensureTodosLoaded(ctx) != nil {
+		return true
+	}
+	machine := s.canonical(ix.MachineID)
+	if t, open := s.openTodoOfAgent(machine, ix.SessionID); open && s.todoPolicyBlocked(ctx, machine, t) {
+		return true
+	}
+	if ix.MachineID != "" && ix.MachineID != machine {
+		if t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
+			return true
+		}
+	}
+	if s.justMeNow(ix.MachineID, ix.SessionID) || (machine != ix.MachineID && s.justMeNow(machine, ix.SessionID)) {
 		return true
 	}
 	if _, guest, err := s.guestOf(ctx, ix.MachineID, ix.SessionID); err != nil || guest {
@@ -236,20 +278,34 @@ func delegateResult(ix proto.Interaction, out delegateOut, now time.Time) Delega
 }
 
 // picksRisky: one of the options picked, or the question/summary it affirms, is a step the assistant must not set off
-// (riskyWords / delegateRedLine: push, deploy, merge, send-as-user, spend, delete, permissions…). Holding off
-// ("Don't merge yet", "Don't send") sets off nothing.
+// (riskyWords / delegateRedLine: push, deploy, merge, send-as-user, spend, delete, permissions…). Pure standalone
+// hold-offs ("Don't merge yet", "先不合并") without risky descriptions or option actions set off nothing.
 func picksRisky(ix proto.Interaction, answers map[string]string) bool {
 	for _, q := range ix.Questions {
-		for _, label := range strings.Split(answers[q.Question], ", ") {
-			if holdsOff(label) {
-				continue
-			}
-			texts := []string{label, q.Question, q.Header, ix.Summary}
-			for _, o := range q.Options {
-				if o.Label == label {
-					texts = append(texts, o.Description)
+		raw := answers[q.Question]
+		labels := []string{raw}
+		if q.MultiSelect {
+			labels = strings.Split(raw, ", ")
+		}
+		for _, label := range labels {
+			var matched *proto.QuestionOption
+			for i := range q.Options {
+				if q.Options[i].Label == label {
+					matched = &q.Options[i]
+					break
 				}
 			}
+			if matched != nil && matched.Action != "" {
+				return true
+			}
+			desc := ""
+			if matched != nil {
+				desc = matched.Description
+			}
+			if holdsOff(label) && !optionDescriptionUnsafe(desc) {
+				continue
+			}
+			texts := []string{label, desc, q.Question, q.Header, ix.Summary}
 			if risky(texts...) || delegateRedLine(texts...) {
 				return true
 			}
@@ -353,20 +409,94 @@ func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (Todo,
 	return copyTodoLocked(t), true
 }
 
-// holdOffWords start an option that has the agent not do something.
-var holdOffWords = []string{"先不", "暂不", "不要", "不用", "别", "先别", "不", "skip", "don't", "do not", "not now", "hold"}
+// holdOffCompoundPattern rejects compound or continuation clauses that can hide a risky step after a hold-off prefix.
+var holdOffCompoundPattern = lazyre.New(`(?i)[,，;；、&+/|\n\r]|->|→|\b(?:then|and|instead|just|force|proceed|actually|still|anyway)\b|直接|继续|强制|改为|转而|而是|然后|并且|立刻|马上|执行`) // i18n-ignore: compound hold-off guard
 
-// holdsOff: label is a short option that starts with not doing something ("Don't merge yet", "Not now"). A longer one may go
-// on to something else ("no need to wait for tests, just release"): it is not taken for one.
-func holdsOff(label string) bool {
-	l := strings.ToLower(strings.TrimSpace(label))
-	if utf8.RuneCountInString(l) > 10 {
+// holdOffStandalone are whole-phrase deferrals that must never carry a risky or P0 red-line verb.
+var holdOffStandalone = []string{
+	"not now", "hold off", "hold on", "hold", "skip", "cancel", "wait", "defer", "no",
+	"取消", "算了", "等等", "先等等", "先不管", "先跳过", "跳过", "暂缓", "搁置", "否", // i18n-ignore: hold-off option labels
+}
+
+// holdOffNegatedPrefixes directly negate one following action verb ("先不合并", "先不部署", "don't merge yet").
+// Bare single-character "不" is intentionally excluded so compound phrases cannot piggyback on it.
+var holdOffNegatedPrefixes = []string{
+	"don't", "do not",
+	"先不", "暂不", "不要", "不用", "先别", "别", // i18n-ignore: hold-off negation prefixes
+}
+
+// holdOffExactNegations are explicit negated Chinese action labels without bare "不" wildcarding.
+var holdOffExactNegations = []string{
+	"不合并", "不发送", "不推送", "不部署", "不删除", "不删", "不发", "不推", "不执行", "不继续", "不改", "不补", // i18n-ignore: hold-off negated labels
+}
+
+func isASCIIHoldOff(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasHoldOffPrefix(s, prefix string) bool {
+	if !strings.HasPrefix(s, prefix) {
 		return false
 	}
-	for _, w := range holdOffWords {
-		if strings.HasPrefix(l, w) {
+	if len(s) == len(prefix) {
+		return true
+	}
+	if isASCIIHoldOff(prefix) {
+		next := s[len(prefix)]
+		return next == ' ' || next == '\t'
+	}
+	return true
+}
+
+func optionDescriptionUnsafe(desc string) bool {
+	if strings.TrimSpace(desc) == "" {
+		return false
+	}
+	return holdOffCompoundPattern.MatchString(desc) || risky(desc) || delegateRedLine(desc)
+}
+
+// holdsOff: label is a short, single-clause deferral ("Don't merge yet", "先不合并", "Not now").
+// Compound clauses ("不用等，直接删库", "skip, push"), P0 red lines, and bare "不" prefixes are never treated as holding off.
+func holdsOff(label string) bool {
+	l := strings.ToLower(strings.TrimSpace(label))
+	if l == "" || utf8.RuneCountInString(l) > 16 {
+		return false
+	}
+	if holdOffCompoundPattern.MatchString(l) {
+		return false
+	}
+	trimmed := strings.TrimRight(l, ".!。！?？ ")
+	for _, exact := range holdOffExactNegations {
+		if trimmed == exact {
 			return true
 		}
+	}
+	for _, w := range holdOffStandalone {
+		if !hasHoldOffPrefix(trimmed, w) {
+			continue
+		}
+		if risky(trimmed) || delegateRedLine(trimmed) {
+			return false
+		}
+		return true
+	}
+	for _, w := range holdOffNegatedPrefixes {
+		if !hasHoldOffPrefix(trimmed, w) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, w))
+		if delegateRedLine(rest) {
+			return false
+		}
+		if !isASCIIHoldOff(w) && (strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4) {
+			return false
+		}
+		return true
 	}
 	return false
 }

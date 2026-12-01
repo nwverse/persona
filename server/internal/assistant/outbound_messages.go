@@ -613,20 +613,37 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 			return
 		}
 		declineOnce.Do(func() {
-			s.ownerMessageSendDecided(declineCtx, machine, session, in.Channel, in.Target, a.Scenario, identity, false, a.ID)
+			reset := map[string]bool{}
+			if in.Channel == "larkcli" && validMessageChat(in.Target) {
+				reset[in.Target] = true
+			}
+			for _, opt := range prepOptions {
+				if opt.Connector == "larkcli" && validMessageChat(opt.DispatchTarget) {
+					reset[opt.DispatchTarget] = true
+				}
+			}
+			for target := range reset {
+				// Declining any larkcli group card (even when default identity is "user")
+				// resets any pending bot streak for that chat without ever learning a user rule.
+				s.ownerMessageSendDecided(declineCtx, machine, session, "larkcli", target, a.Scenario, "bot", false, a.ID)
+			}
 		})
 	}
 
 	var suggestion *proto.RuleSuggestion
 	if grant == nil && !needsPrivacyReview && ruleMessageSendEligible(in.Channel, in.Target, a.Scenario, identity) {
-		botDefault := len(prepOptions) == 0
+		botGroupDefault := len(prepOptions) == 0
 		for _, opt := range prepOptions {
-			if opt.Key == defaultSender && !opt.Disabled && opt.Connector == "larkcli" && opt.Identity == connectorwire.OutboundIdentityBot {
-				botDefault = true
+			if opt.Key == defaultSender && !opt.Disabled &&
+				opt.Connector == "larkcli" &&
+				opt.Identity == connectorwire.OutboundIdentityBot &&
+				opt.ChatScope == connectorwire.OutboundChatScopeGroup &&
+				(opt.DispatchTarget == "" || opt.DispatchTarget == in.Target) {
+				botGroupDefault = true
 				break
 			}
 		}
-		if botDefault {
+		if botGroupDefault {
 			suggestion = s.messageSendRuleSuggestion(ctx, in.Channel, in.Target, a.Scenario, identity, lang)
 		}
 	}
@@ -858,7 +875,8 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 			applyMu.Lock()
 			appliedOK = true
 			applyMu.Unlock()
-			if !needsPrivacyReview {
+			if !needsPrivacyReview && !edited && res.EditedText == "" &&
+				(chosen == nil || chosen.ChatScope == connectorwire.OutboundChatScopeGroup) {
 				s.ownerMessageSendDecided(applyCtx, machine, session, actualChannel, actualTarget, a.Scenario, actualIdentity, true, ix.ID)
 			}
 			if edited {

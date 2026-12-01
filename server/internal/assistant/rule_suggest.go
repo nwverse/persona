@@ -297,9 +297,11 @@ type ruleMessageSendRun struct {
 }
 
 // ruleMessageSendRuns counts consecutive owner approvals per verified larkcli bot group target
-// within the window (events oldest first). Any explicit decline resets that target's streak to 0.
+// within the window (events oldest first). Replayed interaction IDs are deduplicated per scope,
+// and any explicit decline resets that target's streak to 0.
 func ruleMessageSendRuns(events []db.WorkEvent) map[string]*ruleMessageSendRun {
 	runs := map[string]*ruleMessageSendRun{}
+	seenInteractions := map[string]bool{}
 	for _, e := range events {
 		if e.Kind != ruleMessageSendEvent {
 			continue
@@ -313,6 +315,13 @@ func ruleMessageSendRuns(events []db.WorkEvent) map[string]*ruleMessageSendRun {
 			continue
 		}
 		k := ruleMessageStandingScope(channel, target, scenario, identity)
+		if ixID, _ := e.Detail["interaction"].(string); ixID != "" {
+			seenKey := k + "\x00" + ixID
+			if seenInteractions[seenKey] {
+				continue
+			}
+			seenInteractions[seenKey] = true
+		}
 		if runs[k] == nil {
 			runs[k] = &ruleMessageSendRun{
 				messages: MessageAuthorization{
