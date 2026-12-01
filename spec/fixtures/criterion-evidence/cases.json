@@ -55,6 +55,19 @@
           "stale": true
         }
       }
+    },
+    {
+      "name": "review",
+      "expected": {
+        "definition": "CriterionReview",
+        "value": {
+          "revision": "example-revision",
+          "actions": [
+            "pass",
+            "return"
+          ]
+        }
+      }
     }
   ]
 }

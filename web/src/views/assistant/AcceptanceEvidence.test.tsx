@@ -30,13 +30,21 @@ describe("criterion evidence", () => {
   it("retains structured PR links with unknown observations and labels both builds", () => {
     const html = renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{ criterion: "Delivery", mark: "stale", artifacts: [
       { kind: "pr", url: "https://github.com/example/demo/pull/12" },
-      { kind: "deploy", build: "build-1", current_build: "build-2", stale: true },
+      { kind: "deploy", build: "build-1", current_build: "build-2", stale: true, observed_at: new Date().toISOString() },
     ] }} />);
     expect(html).toContain('href="https://github.com/example/demo/pull/12"');
     expect(html).toContain("状态未知");
     expect(html).toContain("核对时 build");
     expect(html).toContain("build-1");
     expect(html).toContain("build-2");
+  });
+  it("does not keep old artifact-only PR observations looking current", () => {
+    const artifact = { kind: "pr" as const, url: "https://github.com/example/demo/pull/12", observed_state: "merged", observed_at: "2000-01-01T00:00:00Z" };
+    const old = renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{ criterion: "Delivery", mark: "met", artifacts: [artifact] }} />);
+    expect(old).toContain("状态未知");
+    expect(old).not.toContain("已合入");
+    const fresh = renderToStaticMarkup(<AcceptanceEvidence todo={todo} entry={{ criterion: "Delivery", mark: "met", artifacts: [{ ...artifact, observed_at: new Date().toISOString() }] }} />);
+    expect(fresh).toContain("已合入");
   });
   it("rejects unsafe evidence links", () => {
     expect(evidenceURL("javascript:alert(1)")).toBeUndefined();

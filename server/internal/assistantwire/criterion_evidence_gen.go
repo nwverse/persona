@@ -28,18 +28,50 @@ func (v CriterionArtifactKind) Valid() bool {
 }
 
 type CriterionArtifact struct {
-	Kind         CriterionArtifactKind `json:"kind"`
-	URL          string                `json:"url,omitempty"`
-	Path         string                `json:"path,omitempty"`
-	MachineID    string                `json:"machine_id,omitempty"`
-	Label        string                `json:"label,omitempty"`
-	HeadOid      string                `json:"head_oid,omitempty"`
-	Build        string                `json:"build,omitempty"`
-	CurrentBuild string                `json:"current_build,omitempty"`
-	Stale        bool                  `json:"stale,omitempty"`
+	Kind           CriterionArtifactKind `json:"kind"`
+	URL            string                `json:"url,omitempty"`
+	Path           string                `json:"path,omitempty"`
+	MachineID      string                `json:"machine_id,omitempty"`
+	Label          string                `json:"label,omitempty"`
+	HeadOid        string                `json:"head_oid,omitempty"`
+	Build          string                `json:"build,omitempty"`
+	CurrentBuild   string                `json:"current_build,omitempty"`
+	Stale          bool                  `json:"stale,omitempty"`
+	CurrentHeadOid string                `json:"current_head_oid,omitempty"`
+	ObservedState  string                `json:"observed_state,omitempty"`
+	ObservedAt     string                `json:"observed_at,omitempty"`
+	// When the observer last detected a different head or build; unchanged successful reads retain it.
+	VersionChangedAt string `json:"version_changed_at,omitempty"`
+}
+
+// CriterionAction is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type CriterionAction string
+
+const (
+	CriterionActionPass   CriterionAction = "pass"
+	CriterionActionReturn CriterionAction = "return"
+)
+
+// CriterionActions are the values of CriterionAction, in order.
+var CriterionActions = []CriterionAction{CriterionActionPass, CriterionActionReturn}
+
+// Valid reports whether v is one of CriterionActions.
+func (v CriterionAction) Valid() bool {
+	switch v {
+	case CriterionActionPass, CriterionActionReturn:
+		return true
+	}
+	return false
+}
+
+type CriterionReview struct {
+	Revision string            `json:"revision"`
+	Actions  []CriterionAction `json:"actions"`
 }
 
 // criterionEvidenceDefs makes a value of each definition, for tests that read examples by definition name.
 var criterionEvidenceDefs = map[string]func() any{
 	"CriterionArtifact": func() any { return new(CriterionArtifact) },
+	"CriterionReview":   func() any { return new(CriterionReview) },
 }

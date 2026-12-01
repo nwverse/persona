@@ -15,7 +15,16 @@ import (
 // task verdict from their count. Unmatched checks remain in the review history.
 func (v *Supervision) applyChecks(checks []ReviewCheck, at time.Time, by string) {
 	v.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
+	pending := map[string]bool{}
+	for _, c := range v.Criteria {
+		if c.ReturnPending {
+			pending[c.Criterion] = true
+		}
+	}
 	for _, check := range checks {
+		if len(pending) > 0 && !pending[check.Criterion] {
+			continue
+		}
 		for i, text := range v.DoneWhen {
 			if !sameCriterion(check.Criterion, text) {
 				continue
@@ -24,7 +33,10 @@ func (v *Supervision) applyChecks(checks []ReviewCheck, at time.Time, by string)
 			if check.Met {
 				state = "met"
 			}
-			v.Criteria[i] = db.TodoCriterion{Criterion: text, State: state, Evidence: check.Evidence, Artifacts: slices.Clone(check.Artifacts), At: &at, By: by}
+			v.Criteria[i] = db.TodoCriterion{Criterion: text, State: state, Evidence: check.Evidence, Artifacts: slices.Clone(check.Artifacts), At: &at, By: by, ReturnPending: pending[text], ReturnReason: v.Criteria[i].ReturnReason}
+			if len(check.Artifacts) > 0 {
+				v.Criteria[i].EvidenceAt = &at
+			}
 			break
 		}
 	}
@@ -123,6 +135,13 @@ func (s *Service) recordCriterionReports(ctx context.Context, t Todo, machine, s
 	if len(reports) == 0 {
 		return nil
 	}
+	if t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending }) {
+		for _, r := range reports {
+			if r.Number < 1 || r.Number > len(t.Supervision.Criteria) || !t.Supervision.Criteria[r.Number-1].ReturnPending {
+				return fmt.Errorf("criteria: owner requested rework only on returned entries")
+			}
+		}
+	}
 	for i := range reports {
 		var err error
 		reports[i].Artifacts, err = cleanCriterionArtifacts(t, reports[i].Artifacts)
@@ -139,13 +158,23 @@ func (s *Service) recordCriterionReports(ctx context.Context, t Todo, machine, s
 			return false
 		}
 		v.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
+		if slices.ContainsFunc(v.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending }) {
+			for _, r := range reports {
+				if !v.Criteria[r.Number-1].ReturnPending {
+					return false
+				}
+			}
+		}
 		for _, r := range reports {
 			text := v.DoneWhen[r.Number-1]
 			if old := v.Criteria[r.Number-1]; old.State != r.State || old.Evidence != r.Evidence || !slices.Equal(old.Artifacts, r.Artifacts) {
 				moved = true
 			}
 			v.Criteria[r.Number-1] = db.TodoCriterion{Criterion: text, State: r.State, Evidence: r.Evidence, Artifacts: slices.Clone(r.Artifacts),
-				At: &at, By: "agent:" + machine + "/" + session}
+				At: &at, By: "agent:" + machine + "/" + session, ReturnPending: v.Criteria[r.Number-1].ReturnPending, ReturnReason: v.Criteria[r.Number-1].ReturnReason}
+			if len(r.Artifacts) > 0 {
+				v.Criteria[r.Number-1].EvidenceAt = &at
+			}
 		}
 		return true
 	})

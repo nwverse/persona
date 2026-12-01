@@ -27,6 +27,7 @@ func cleanCriterionArtifacts(t Todo, input []assistantwire.CriterionArtifact) ([
 			return nil, fmt.Errorf("artifacts: field too long")
 		}
 		a.CurrentBuild, a.Stale = "", false
+		a.CurrentHeadOid, a.ObservedState, a.ObservedAt, a.VersionChangedAt = "", "", "", ""
 		if a.URL != "" {
 			u, err := url.Parse(a.URL)
 			if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme != "https" && u.Scheme != "http" {

@@ -10,6 +10,7 @@ import { openMergePRs, triage } from "../../lib/todo-triage";
 import type { Todo, SessionLookup } from "../../lib/todos";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { CriterionReviewActions } from "./CriterionReviewActions";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
 import { ReviewBadge } from "./Supervision";
 import { TaskWaitInfo } from "./TaskWaitInfo";
@@ -17,7 +18,7 @@ import { TaskWaitInfo } from "./TaskWaitInfo";
 const BriefResultExtras = lazy(() => import("./TaskBrief").then((m) => ({ default: m.BriefResultExtras })));
 
 const MARK: Record<CheckMark, { icon: "check" | "x" | "clock" | "minus"; className: string; label: () => string }> = {
-  stale: { icon: "clock", className: "text-orange", label: () => t("todos.acceptance_stale") },
+  stale: { icon: "clock", className: "text-orange", label: () => t("criterion-review.acceptance_stale") },
   met: { icon: "check", className: "text-green", label: () => t("assistant-tasks.review_met") },
   missing: { icon: "x", className: "text-red", label: () => t("assistant-tasks.review_missing") },
   open: { icon: "clock", className: "text-ink-3", label: () => t("assistant-tasks.review_open") },
@@ -98,8 +99,10 @@ export function ReviewChecklist({
                 </span>
                 <div className="flex min-w-0 flex-1 flex-col">
                   <span className="text-ink">{c.criterion}</span>
-                  <span className={cx("text-meta", m.className)}>{t(`todos.acceptance_${c.mark}`)}</span>
+                  <span className={cx("text-meta", m.className)}>{t(`criterion-review.acceptance_${c.mark}`)}</span>
                   <AcceptanceEvidence todo={todo} entry={c} />
+                  {c.return_reason && <p className="mt-2 text-meta text-ink-2">{t("criterion-review.acceptance_return_reason", { reason: c.return_reason })}</p>}
+                  <CriterionReviewActions todo={todo} entry={c} />
                   {(c.at || author) && (
                     <span className="flex flex-wrap gap-x-1.5 text-[11px] text-ink-3">
                       {author && <span data-testid="review-evidence-author">{author}</span>}

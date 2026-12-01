@@ -584,20 +584,5 @@
   "v2_live_filtered_count": "当前显示 {count} 项匹配待办",
   "v2_new_type_auto": "类型：自动",
   "v2_new_direction_none": "方向：无",
-  "acceptance_met": "已满足",
-  "acceptance_missing": "不满足",
-  "acceptance_open": "缺证",
-  "acceptance_unchecked": "未核对",
-  "acceptance_agent": "Agent 自报",
-  "acceptance_supervisor": "主管核过",
-  "acceptance_build": "在服 build",
-  "acceptance_unknown": "状态未知",
-  "acceptance_merged": "已合入",
-  "acceptance_conflicts": "冲突",
-  "acceptance_review": "待评审",
-  "acceptance_closed": "已关闭",
-  "acceptance_observed": "核查于 {time}",
-  "acceptance_progress": "{count} 已满足",
-  "acceptance_stale": "证据已过期，需复核",
-  "acceptance_recorded_build": "核对时 build"
+  "acceptance_progress": "{count} 已满足"
 }

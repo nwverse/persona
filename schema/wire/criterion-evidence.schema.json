@@ -52,6 +52,46 @@
         },
         "stale": {
           "type": "boolean"
+        },
+        "current_head_oid": {
+          "type": "string"
+        },
+        "observed_state": {
+          "type": "string"
+        },
+        "observed_at": {
+          "type": "string"
+        },
+        "version_changed_at": {
+          "type": "string",
+          "description": "When the observer last detected a different head or build; unchanged successful reads retain it."
+        }
+      }
+    },
+    "CriterionAction": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "return"
+      ],
+      "x-enum": "closed"
+    },
+    "CriterionReview": {
+      "type": "object",
+      "required": [
+        "revision",
+        "actions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "type": "string"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CriterionAction"
+          }
         }
       }
     }

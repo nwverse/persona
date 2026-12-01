@@ -493,6 +493,14 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 	if t.PRURL != "" && !excluded[normalizePRKey(t.PRURL)] {
 		out = append(out, t.PRURL)
 	}
+	for _, u := range criterionPRs(t) {
+		if len(out) >= prsPolled+1 {
+			break
+		}
+		if !slices.Contains(out, u) {
+			out = append(out, u)
+		}
+	}
 	known := map[string]TodoPRStatus{}
 	for _, f := range t.OtherPRs {
 		known[f.URL] = f
@@ -562,7 +570,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	var tasks []Todo
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
+		if t.DoneAt == nil && (t.PRURL != "" || len(t.PRs) > 0 || len(criterionPRs(*t)) > 0 || externalParkPRURL(todoParking(*t)) != "") && !isAskTodo(t.ID) {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
@@ -647,6 +655,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 				observedAt = held.At
 			}
 			status.URL, status.CheckedAt = url, observedAt
+			s.observeCriterionPR(ctx, t.ID, status)
 			if err := s.applyPRStatus(ctx, t, status); err != nil {
 				s.logf("task %s: keep PR status: %v", t.ID, err)
 				continue

@@ -57,6 +57,8 @@ type TodoAgent struct {
 }
 
 type Todo struct {
+	criterionObservations []assistantwire.CriterionArtifact
+
 	ID        string     `json:"id"`
 	Title     string     `json:"title"`
 	Notes     string     `json:"notes"`
@@ -492,6 +494,31 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 		}
 	}
 
+	needsObservations := false
+	for _, task := range tmap {
+		if task.Supervision != nil {
+			for _, c := range task.Supervision.Criteria {
+				if len(c.Artifacts) > 0 {
+					needsObservations = true
+					break
+				}
+			}
+		}
+		if needsObservations {
+			break
+		}
+	}
+	if needsObservations {
+		observations, observationErr := s.criterionObservationRows(ctx)
+		if observationErr != nil {
+			return observationErr
+		}
+		for id, rows := range observations {
+			if task := tmap[id]; task != nil {
+				task.criterionObservations = rows
+			}
+		}
+	}
 	b.todos = tmap
 	b.childrenByTodo, b.closedByRelation = nil, nil
 	for _, todo := range tmap {
@@ -853,6 +880,7 @@ func copyTodoLocked(t *Todo) Todo {
 			out.Agents[i].DismissedAt = &da
 		}
 	}
+	out.criterionObservations = slices.Clone(t.criterionObservations)
 	out.Supervision = t.Supervision.clone()
 	if t.Thread != nil {
 		th := *t.Thread
@@ -933,6 +961,8 @@ func formatTodo(t Todo) Todo {
 		out.Supervision = out.Supervision.clone()
 		out.Supervision.State = "" // its old review stays in history; only a fresh review may ask the owner again
 	}
+	out.Supervision = out.Supervision.clone()
+	projectCriterionReviews(&out)
 	return out
 }
 
@@ -1123,6 +1153,7 @@ func hubClosedTask(t *Todo) bool {
 var errTodosUnavailable = errors.New("todos service unavailable")
 
 func (s *Service) todoRoutes() {
+	s.criterionReviewRoutes()
 	s.todoImageRoutes()
 	s.todoRepositoryRoutes()
 	s.workspaceNamingRoutes()

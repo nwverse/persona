@@ -29,4 +29,32 @@ export interface CriterionArtifact {
   build?: string;
   current_build?: string;
   stale?: boolean;
+  current_head_oid?: string;
+  observed_state?: string;
+  observed_at?: string;
+  /** When the observer last detected a different head or build; unchanged successful reads retain it. */
+  version_changed_at?: string;
+}
+
+export type CriterionAction = "pass" | "return";
+export const CRITERION_ACTIONS: readonly CriterionAction[] = ["pass", "return"];
+
+/** A CriterionAction this app does not know, kept as it came. */
+export interface UnknownCriterionAction {
+  unknown: string;
+}
+
+/** A raw CriterionAction: one this app knows, or UnknownCriterionAction with the raw value. */
+export function parseCriterionAction(raw: string): CriterionAction | UnknownCriterionAction {
+  const known = CRITERION_ACTIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCriterionAction = { unknown: raw };
+  return unknown;
+}
+
+export interface CriterionReview {
+  revision: string;
+  actions: CriterionAction[];
 }

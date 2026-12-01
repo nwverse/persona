@@ -181,8 +181,8 @@ func TestCriteriaReportAndReview(t *testing.T) {
 				}
 			}
 			e := &todoEnv{t: t, s: s, f: f}
-			if got := e.get(todo.ID); got == nil || !reflect.DeepEqual(got.Supervision.Criteria, c) {
-				t.Fatalf("todo API lost criteria: %+v", got)
+			if got := e.get(todo.ID); got == nil || !reflect.DeepEqual(db.AlignTodoCriteria(got.Supervision.DoneWhen, got.Supervision.Criteria), c) {
+				t.Fatalf("todo API lost criterion data beneath its additive review projection: %+v", got)
 			}
 			// A final review confirms every current entry without relying on an earlier agent report.
 			_, err = runJSON(t, s, "conv1", "task_review", map[string]any{
