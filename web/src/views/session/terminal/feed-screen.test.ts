@@ -113,6 +113,8 @@ vi.mock("../../../lib/api", async (load) => ({
 }));
 
 const toasts = vi.hoisted(() => [] as string[]);
+/** The panel's ResizeObserver: it reports at once unless a test holds it back (`report` then reports). */
+const sizes = vi.hoisted(() => ({ hold: false, report: [] as (() => void)[] }));
 vi.mock("../../../ui/atoms", async (load) => ({
   ...(await load<typeof import("../../../ui/atoms")>()),
   toast: (text: string) => toasts.push(text),
@@ -162,8 +164,17 @@ describe("a terminal read by screen (#19343)", () => {
     toasts.length = 0;
     vi.mocked(api).mockClear();
     localStorage.clear();
-    globalThis.ResizeObserver ??= class {
-      observe() {}
+    sizes.hold = false;
+    sizes.report = [];
+    globalThis.ResizeObserver = class {
+      cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+      }
+      observe() {
+        if (sizes.hold) sizes.report.push(() => this.cb());
+        else this.cb();
+      }
       unobserve() {}
       disconnect() {}
     } as unknown as typeof ResizeObserver;
@@ -387,6 +398,17 @@ describe("a terminal read by screen (#19343)", () => {
       await vi.advanceTimersByTimeAsync(1_250);
       expect(subscribes()).toHaveLength(1);
       expect(subscribes()[0].fit).toBe(true);
+    });
+
+    it("asks for the fit only once the panel is laid out (one fit per drive: the key bar must be in place)", async () => {
+      sizes.hold = true;
+      feed = await opened();
+      expect(subscribes()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(TICK_MS * 2);
+      expect(subscribes()).toEqual([]);
+      sizes.report.forEach((r) => r()); // laid out, at the size measured
+      await vi.advanceTimersByTimeAsync(TICK_MS);
+      expect(subscribes()[0]).toMatchObject({ control: { cols: 46, rows: 30 }, fit: true });
     });
 
     it("never on a hub that cannot fit, nor for a pane address", async () => {

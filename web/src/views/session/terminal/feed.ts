@@ -190,6 +190,8 @@ export const FONT_SIZES = { min: 9, max: 20, default: 13 };
 const HELD_MAX = 4 << 20;
 /** How long one `POST …/keys` may take before what it carried, and what waits behind it, is given up. */
 const KEYS_TIMEOUT_MS = 15_000;
+/** A browser whose ResizeObserver has not reported by then: the fit is asked at the size measured. */
+const SETTLE_LIMIT_MS = 1_000;
 
 /** Whether keys go in, given the view: into the stream while driving it, or through `/keys` while the screen is read
  *  and the user chose to type (Control), the terminal not asked for, fitted to the panel, or left at the computer's
@@ -241,6 +243,11 @@ export class TerminalFeed {
   /** The grid that fits the panel: what driving asks for. */
   private grid: { cols: number; rows: number } | null = null;
   private gridTimer = 0;
+  /** A new panel size waits for RESIZE_MS before it becomes the grid. */
+  private measuring = false;
+  /** The panel was laid out (its ResizeObserver reported), and when the terminal opened. */
+  private laidOut = false;
+  private mountedAt = 0;
   private polling: AbortController | null = null;
   private lastPoll: string | null = null;
   private wheel = new WheelLines();
@@ -331,8 +338,10 @@ export class TerminalFeed {
       why: "",
       note: "",
       wants,
-      typing: false,
-      screenKeys: false,
+      typing: false, // worked out once the terminal opens (patch): not before the first screen or the hub's answer
+      // read by screen until a stream starts: the switch and the key bar are laid out from the first frame, so the
+      // first grid (what a fit is asked at) already leaves room for them
+      screenKeys: !this.paneAddress,
       phoneFit: false,
       fit: null,
       pinned: false,
@@ -468,7 +477,11 @@ export class TerminalFeed {
     const colors = new MutationObserver(this.recolor);
     colors.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     const appearance = subscribeAppearance(this.recolor);
-    const sizes = new ResizeObserver(() => this.measure());
+    const sizes = new ResizeObserver(() => {
+      this.laidOut = true;
+      this.measure();
+    });
+    this.mountedAt = Date.now();
     sizes.observe(viewport);
     const offs = [onHubEvent("terminal", this.onTerminal), onHubEvent("terminal_control", this.onControl), onHubEvent("hello", this.onHello)];
     const tick = window.setInterval(this.tick, TICK_MS);
@@ -562,6 +575,7 @@ export class TerminalFeed {
     const v = this.view;
     if (v.mode === "poll" && !this.unsupported && this.has("terminal_stream") && this.live()) {
       if (v.wants && this.has("terminal_control") && v.control === "off" && !this.grid) return; // the first layout tells the size
+      if (v.wants && v.control === "off" && this.fitsHere() && !this.settled(now)) return; // a fit is asked once, at the settled size
       this.polling?.abort();
       this.polling = null;
       this.patch({ mode: "stream" });
@@ -618,7 +632,7 @@ export class TerminalFeed {
       }
       return;
     }
-    if (!this.subscribed && now >= this.nextTry) this.fitNow();
+    if (!this.subscribed && now >= this.nextTry && this.settled(now)) this.fitNow();
   }
 
   /** Asks the hub to fit the terminal to the panel again (taking it over when the user said so after busy). */
@@ -899,12 +913,27 @@ export class TerminalFeed {
   /** The panel changed size (dragged, the window): the first grid at once, later ones once they settle. */
   private measure(now = false) {
     clearTimeout(this.gridTimer);
-    const run = () => {
+    this.measuring = false;
+    const read = () => {
       const g = this.fit?.proposeDimensions();
-      if (g && Number.isFinite(g.cols) && Number.isFinite(g.rows)) this.setGrid({ cols: g.cols, rows: g.rows });
+      return g && Number.isFinite(g.cols) && Number.isFinite(g.rows) ? { cols: g.cols, rows: g.rows } : null;
     };
-    if (now || !this.grid) run();
-    else this.gridTimer = window.setTimeout(run, RESIZE_MS);
+    const run = () => {
+      this.measuring = false;
+      const g = read();
+      if (g) this.setGrid(g);
+    };
+    if (now || !this.grid) return run();
+    const g = read();
+    if (g && g.cols === this.grid.cols && g.rows === this.grid.rows) return; // the same grid: nothing to settle
+    this.measuring = true;
+    this.gridTimer = window.setTimeout(run, RESIZE_MS);
+  }
+
+  /** The panel has its settled size (laid out, no change waiting): a fit is made once per drive, so it is asked at that
+   *  size, the key bar in place, not at the size the panel had before it was laid out. */
+  private settled(now: number) {
+    return (this.laidOut || now - this.mountedAt > SETTLE_LIMIT_MS) && !this.measuring;
   }
 
   private setGrid(g: { cols: number; rows: number }) {

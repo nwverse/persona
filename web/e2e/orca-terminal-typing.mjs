@@ -142,6 +142,12 @@ try {
       await until(() => state.screens.some((s) => s.cols === state.fit.cols), "the screen read at the phone's size");
       // driving it so, no history above the screen (as driving a stream): the panel is the size the terminal was fitted to
       assert.equal(await page.getByText("Scroll up to load earlier output").count(), 0, "No history bar while fitted");
+      // fitted at the panel's settled size (the key bar in place): nothing of it hangs below the panel
+      const overflow = await page.evaluate(() => {
+        const viewport = document.querySelector(".xterm")?.parentElement?.parentElement;
+        return viewport ? viewport.scrollHeight - viewport.clientHeight : -1;
+      });
+      assert(overflow >= 0 && overflow <= 1, `The fitted terminal fits the panel (overflow ${overflow}px)`);
     } else {
       assert(subscribes().every((m) => !m.fit), "A desktop browser never asks for the fit");
       assert.equal(await group.getAttribute("data-grid"), null);
