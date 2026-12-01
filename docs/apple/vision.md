@@ -43,6 +43,16 @@ wrapped in a visionOS shell of its own (`apple/Vision/`). The approach follows t
 
 ## Build, run, screenshot
 
+Run `scripts/ci/apple.sh vision` for an isolated build, install and launch smoke check on a fresh Vision Pro simulator.
+It builds the embedded extensions, uses ad hoc signing and synthetic configuration, and needs no Hub or developer account.
+Put the rustup-managed `cargo` on `PATH` (with Homebrew rustup, prepend `$(brew --prefix rustup)/bin`).
+Locally it uses the selected Xcode and requires an installed visionOS 26.0.x runtime by default; for a different installed
+runtime, pass its version explicitly (for example, `PERSONA_VISION_RUNTIME_VERSION=27.2 scripts/ci/apple.sh vision`).
+The lane prints its evidence directory and removes only the simulator it created. The hosted equivalent is the `vision`
+lane in Apple CI (`apple-test.yml`), pinned to Xcode 26.0.1 and visionOS 26.0.x. It is dispatched separately from iOS
+and uploads a screenshot; the smoke checks launch and process survival, not that the screenshot matches a reference.
+Running on a newer local Xcode does not replace the hosted compatibility check.
+
 ```bash
 eval "$(python3 scripts/persona_config.py env)"
 python3 scripts/persona_config.py xcconfig
@@ -57,8 +67,8 @@ xcrun simctl io <udid> screenshot vision.png
 
 - On the simulator, sign ad hoc locally (`CODE_SIGN_IDENTITY=-`): a build with `CODE_SIGNING_ALLOWED=NO` cannot read or write the keychain, so it cannot enter demo mode.
   Why: when the keychain read fails (missing entitlement), the registry counts as "unreadable" (`registryUnreadable`), and demo mode only opens when the registry is known to be empty.
-  In DEBUG visionOS builds, `-openWelcome YES` treats the just-cleared registry as known empty, so demo mode works without signing too (not verified on the simulator).
+  In DEBUG visionOS builds, `-openWelcome YES` treats the just-cleared registry as known empty; the simulator smoke uses ad hoc signing and no developer account.
 - When you change code shared with iOS (`Persona/`, `Shared/`), build both `Persona` and `PersonaVision` (the native Mac target is gone, #7228).
-  `scripts/ci/apple.sh` does not build `PersonaVision`, so this build is the only check: an iOS-only member or import
+  The iOS lane does not build `PersonaVision`. Run the `vision` lane as well: an iOS-only member or import
   (`#if os(iOS)`, a package only the iPhone app links, such as `PersonaCore`) used from shared code breaks it (#10294).
 - On the visionOS simulator, `launch` after `simctl terminate` often shows no window (the process is there, the scene is not created): `simctl shutdown` and then `boot` first.
