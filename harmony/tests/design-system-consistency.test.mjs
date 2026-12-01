@@ -129,6 +129,8 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'components/ConnectorThreadSheet.ets',
     'components/FileInfoSheet.ets',
     'components/SessionComposerModeChip.ets',
+    'components/ComposerTalkCapsule.ets',
+    'components/ConversationTopicsSection.ets',
     'models/KnowledgeListPresentation.ets',
     'widget/pages/PersonaWidgetCard.ets',
     'formability/PersonaFormAbility.ets',
@@ -510,7 +512,9 @@ test('Wave 15: primary slab-phone interactive Buttons meet >=44vp height or decl
     'components/Conversation.ets',
     'components/SettingsPage.ets',
     'components/PhonePairingForm.ets',
-    'components/LiveViewSettingsCard.ets'
+    'components/LiveViewSettingsCard.ets',
+    'components/ComposerTalkCapsule.ets',
+    'components/ConversationTopicsSection.ets'
   ];
   for (const rel of guarded) {
     const lines = readEts(rel).split('\n');
@@ -595,4 +599,40 @@ test('Wave 15 architecture guards: zero JSON.stringify in ForEach keys, cachedCo
   ]) {
     assert.match(readEts(rel), /\.symbolEffect\(/, `${rel} wires native SymbolGlyph.symbolEffect`);
   }
+});
+
+test('Wave 16: TalkCapsule, ConversationTopics, NeedsYouTime, BottomToast, and Smoke selectors remain intact', () => {
+  const talk = readEts('components/ComposerTalkCapsule.ets');
+  assert.match(talk, /id\('composer\.talk\.toggle'\)/);
+  assert.match(talk, /id\('composer\.talk\.capsule'\)/);
+
+  const topics = readEts('components/ConversationTopicsSection.ets');
+  assert.match(topics, /id\('chat\.topics\.badge'\)/);
+  assert.match(topics, /PersonaSheetHeader\(/);
+
+  const toast = readEts('components/FloatingToastOverlay.ets');
+  assert.match(toast, /dockedBottom/);
+  assert.match(toast, /bottomOffset/);
+
+  const conv = readEts('components/Conversation.ets');
+  assert.match(conv, /id\('chat\.turn\.prev'\)/);
+  assert.match(conv, /id\('chat\.turn\.next'\)/);
+  assert.match(conv, /id\('chat\.unread\.separator'\)/);
+  assert.match(conv, /id\('chat\.suggestion\.' \+ String\(index\)\)/);
+
+  // Verify NativeUiSmoke selectors across components
+  const firstRun = readEts('components/PhoneFirstRun.ets');
+  assert.match(firstRun, /\.id\('welcome\.' \+ kind\)/);
+  assert.match(firstRun, /shortcut\('demo'/);
+  assert.match(readEts('pages/Index.ets'), /shell\.quick\.palette/);
+  assert.match(readEts('components/InteractionDecisionForm.ets'), /interaction\.task\.approve/);
+  assert.match(readEts('components/InteractionDecisionForm.ets'), /interaction\.task\.edits/);
+  assert.match(readEts('components/TodoWorkspacePage.ets'), /todo\.wait\.line\./);
+  assert.match(readEts('components/TodoStageBar.ets'), /todo\.stage/);
+  assert.match(readEts('components/TodoDecisionsSection.ets'), /todo\.decisions\.section/);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.kind\./);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.entry\./);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.recording\.minutes/);
+  assert.match(readEts('components/StarredMessagesSheet.ets'), /starred\.card\./);
+  assert.match(readEts('components/TokenUsageSheet.ets'), /token\.usage\.summary/);
 });

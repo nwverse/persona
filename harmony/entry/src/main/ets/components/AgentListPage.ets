@@ -35,9 +35,24 @@ import { MotionTokens } from '../core/MotionTokens';
 import { Haptics } from '../platform/Haptics';
 import { nativeLiveView } from '../platform/NativeLiveView';
 import { toastCenter } from '../models/ToastCenter';
-import { PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersonalAgentSources, shouldShowPersonalAgentsHeading } from '../core/PersonalAgents';
 import { PersonalAgentsSheet } from './PersonalAgentsSheet';
+import {
+  NeedsYouTimeModel,
+  NeedsYouTimePart,
+  NeedsYouTimeStrings,
+  NeedsYouTimeTone,
+  formatNeedsYouTimeLine,
+  interactionNeedsYouTime,
+  sessionNeedsYouTime
+} from '../core/NeedsYouTime';
+import {
+  CloseSpaceTarget,
+  SpaceCloseAgent,
+  SpaceClosePreview,
+  buildCloseSpacePreviewRequest
+} from '../core/CloseSpace';
 
 const QUICK_FILTERS: string[] = ['all', 'needsYou', 'unread', 'working', 'backgroundWaiting', 'feishu', 'terminal'];
 const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_done', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
@@ -59,6 +74,7 @@ class AgentRowPresentation {
   @Trace sessionId: string = '';
   @Trace spaceName: string = '';
   @Trace herdrTabName: string = '';
+  @Trace waitTimeModel: NeedsYouTimeModel | undefined = undefined;
   @Trace recentContent: string = '';
   @Trace provider: string = '';
   @Trace brand: string = '';
@@ -181,6 +197,15 @@ export struct AgentListPage {
   @Local filterInset: number = 0;
   @Local personalAgentCount: number = 0;
   @Local personalAgentsSheetOpen: boolean = false;
+  @Local private needsTimeNow: number = Date.now();
+  private needsTickTimer: number = -1;
+  @Local private closeSpaceOpen: boolean = false;
+  @Local private closeSpaceTarget: CloseSpaceTarget | null = null;
+  @Local private closeSpacePreview: SpaceClosePreview | null = null;
+  @Local private closeSpaceLoading: boolean = false;
+  @Local private closeSpaceClosing: boolean = false;
+  @Local private closeSpaceError: string = '';
+  private closeSpaceEpoch: number = 0;
   private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
@@ -199,8 +224,16 @@ export struct AgentListPage {
       if (['todo','assistant_feed'].includes(type) && ['todo','direction'].includes(this.workspace.groupingMode)) this.refreshGroupingSupport();
     });
     this.reloadDecisions(); this.syncRowBindings(); if (this.rail) this.syncRailBindings(); if (this.active) this.activateWorkspace();
-    this.refreshPersonalAgents().catch(() => undefined); }
-  aboutToDisappear(): void { if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+    this.refreshPersonalAgents().catch(() => undefined);
+    this.needsTimeNow = Date.now();
+    if (this.needsTickTimer === -1) {
+      this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    }
+  }
+  aboutToDisappear(): void {
+    if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; }
+    if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide();
+  }
 
   @Monitor('active') visibleChanged(): void { if (this.active) { this.reloadDecisions(); this.refreshPersonalAgents().catch(() => undefined); } else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
   @Monitor('model.forgottenEpoch') forgottenChanged(): void { this.retireDecisions(); this.reloadDecisions(); this.workspace.forgetHub(this.model.forgottenProfile); if (this.editingRow?.group === this.model.forgottenProfile) { this.editorOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; } }
@@ -374,6 +407,7 @@ export struct AgentListPage {
       presentation.sessionId = Wire.text(data, 'session_id');
       presentation.spaceName = Wire.text(data, 'space_name');
       presentation.herdrTabName = herdrTabName(data);
+      presentation.waitTimeModel = sessionNeedsYouTime(data);
     }
     if (this.compactRoot && !this.rail || this.workspace?.groupingMode === 'app' || this.workspace?.groupingMode === 'recent') presentation.prepareActivity(row);
     const view = displayView(row);
@@ -478,6 +512,122 @@ export struct AgentListPage {
       } } });
   }
 
+  private needsTimeStrings(): NeedsYouTimeStrings {
+    return {
+      justNow: tr('agent_time_just_now'),
+      minutesAgo: tr('needs_time_minutes_ago'),
+      hoursAgo: tr('needs_time_hours_ago'),
+      askedPrefix: tr('needs_time_asked'),
+      dueAt: tr('needs_time_due'),
+      leftUnderMin: tr('needs_time_left_under_min'),
+      leftSpan: tr('needs_time_left_span'),
+      justOverdue: tr('needs_time_just_overdue'),
+      overdueSpan: tr('needs_time_overdue_span'),
+      stillWaiting: tr('needs_time_still_waiting'),
+      unitMinutes: tr('needs_time_unit_minutes'),
+      unitHours: tr('needs_time_unit_hours'),
+      unitDays: tr('needs_time_unit_days')
+    };
+  }
+
+  private cardWaitLine(card: AgentDecisionCard, presentation: AgentRowPresentation): NeedsYouTimePart {
+    const model = interactionNeedsYouTime(Wire.parse(card.request.raw)) || presentation.waitTimeModel;
+    return formatNeedsYouTimeLine(model, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private rowWaitLine(presentation: AgentRowPresentation): NeedsYouTimePart {
+    if (presentation.tone !== 'needs_you') {
+      const empty: NeedsYouTimePart = { text: '', tone: 'normal' };
+      return empty;
+    }
+    return formatNeedsYouTimeLine(presentation.waitTimeModel, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private waitTint(tone: NeedsYouTimeTone): ResourceColor {
+    if (tone === 'overdue') return Colors.danger;
+    if (tone === 'soon') return Colors.working;
+    return Colors.secondary;
+  }
+
+  private openCloseSpace(row: ResourceRow): void {
+    const target = this.workspace.closeSpaceTargetForRow(row);
+    if (!target) return;
+    this.closeSpaceTarget = target;
+    this.closeSpacePreview = null;
+    this.closeSpaceError = '';
+    this.closeSpaceLoading = true;
+    this.closeSpaceClosing = false;
+    this.closeSpaceOpen = true;
+    void this.loadCloseSpacePreview(target);
+  }
+
+  private async loadCloseSpacePreview(target: CloseSpaceTarget): Promise<void> {
+    const epoch = ++this.closeSpaceEpoch;
+    this.closeSpaceLoading = true;
+    this.closeSpaceError = '';
+    try {
+      const preview = await this.workspace.previewCloseSpace(target);
+      if (epoch !== this.closeSpaceEpoch || !this.closeSpaceOpen) return;
+      this.closeSpacePreview = preview;
+    } catch (error) {
+      if (epoch !== this.closeSpaceEpoch || !this.closeSpaceOpen) return;
+      this.closeSpaceError = error instanceof Error ? error.message : 'failed';
+    } finally {
+      if (epoch === this.closeSpaceEpoch) this.closeSpaceLoading = false;
+    }
+  }
+
+  private async confirmCloseSpaceAction(): Promise<void> {
+    const target = this.closeSpaceTarget;
+    const preview = this.closeSpacePreview;
+    if (!target || !preview || !preview.ready || !preview.token || this.closeSpaceClosing) return;
+    const epoch = ++this.closeSpaceEpoch;
+    this.closeSpaceClosing = true;
+    try {
+      const done = await this.workspace.confirmCloseSpace(target, preview.token);
+      if (epoch !== this.closeSpaceEpoch) return;
+      this.closeSpaceOpen = false;
+      this.closeSpaceTarget = null;
+      this.closeSpacePreview = null;
+      Haptics.success();
+      const message = tr('close_space_done');
+      if (done.undoToken) {
+        const undoTok = done.undoToken;
+        toastCenter.success(message, tr('undo'), () => {
+          void this.undoCloseSpaceAction(target, undoTok);
+        });
+      } else {
+        toastCenter.success(message);
+      }
+    } catch (error) {
+      if (epoch !== this.closeSpaceEpoch) return;
+      Haptics.error();
+      this.closeSpaceError = error instanceof Error ? error.message : 'failed';
+    } finally {
+      if (epoch === this.closeSpaceEpoch) this.closeSpaceClosing = false;
+    }
+  }
+
+  private async undoCloseSpaceAction(target: CloseSpaceTarget, undoToken: string): Promise<void> {
+    try {
+      const undone = await this.workspace.undoCloseSpace(target, undoToken);
+      if (undone.failed.length > 0) {
+        toastCenter.error(tr('close_space_undone_partly'));
+      } else {
+        toastCenter.success(tr('close_space_undone').replace('{count}', String(undone.restored.length)));
+      }
+    } catch (error) {
+      toastCenter.error(trError(error instanceof Error ? error.message : 'failed'));
+    }
+  }
+
+  private closeSpaceAgentOutcomeLabel(agent: SpaceCloseAgent): string {
+    if (agent.outcome === 'close') return tr('close_space_agent_closes');
+    if (agent.outcome === 'archive') return tr('close_space_agent_archives');
+    if (agent.outcome === 'gone') return tr('close_space_agent_gone');
+    return agent.reason || tr('close_space_agent_stays');
+  }
+
   private async triggerAutoRename(row: ResourceRow): Promise<void> {
     const label = row.title || tr('agent_untitled');
     const err = await this.model.autoRenameAgent(row);
@@ -516,6 +666,8 @@ export struct AgentListPage {
       }
       if (this.workspace.canClose(row)) MenuItem({ content: tr('close') }).enabled(!this.workspace.busy)
         .onClick(() => this.confirmClose(row))
+      if (this.workspace.closeSpaceTargetForRow(row) !== null) MenuItem({ content: tr('close_space_menu') }).enabled(!this.workspace.busy)
+        .onClick(() => this.openCloseSpace(row)).id('agents.menu.close_space')
       if (this.workspace.canDelete(row)) MenuItem({ content: tr('delete') }).enabled(!this.workspace.busy)
         .onClick(() => this.confirmDelete(row))
     }
@@ -798,6 +950,15 @@ export struct AgentListPage {
                     if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
                       .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale))
                       .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                    if (this.cardWaitLine(card, binding.presentation).text) {
+                      Text(this.cardWaitLine(card, binding.presentation).text)
+                        .fontSize(12)
+                        .maxFontScale(Tokens.interfaceScaleFor(12))
+                        .fontColor(this.waitTint(this.cardWaitLine(card, binding.presentation).tone))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .id('agents.needs.time.' + card.request.id)
+                    }
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                   SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontWeight(600).fontColor([Colors.tertiary])
                 }.width('100%')
@@ -985,6 +1146,14 @@ export struct AgentListPage {
             }
             this.rowContext(this.rowPlace(binding.presentation), this.needsStatusLabel(groupId) ? this.rowStatus(binding.presentation) : '',
               this.rowStatusColor(binding.presentation))
+            if (this.rowWaitLine(binding.presentation).text) {
+              Text(this.rowWaitLine(binding.presentation).text)
+                .fontSize(12)
+                .maxFontScale(Tokens.interfaceScaleFor(12))
+                .fontColor(this.waitTint(this.rowWaitLine(binding.presentation).tone))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
             if (this.narrowRow() && this.rowTime(binding.presentation)) {
               Text(this.rowTime(binding.presentation)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
             }
@@ -1367,6 +1536,136 @@ export struct AgentListPage {
       .transition(Motion.fadeScale(this.environment.reduceMotion, 0.96))
   }
 
+  @Builder clearSeenRow() {
+    ListItem() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale))
+            .fontColor([Colors.secondary])
+          Text(tr('agents_clear_seen').replace('{count}', String(this.workspace.keptSeenCount)))
+            .fontSize(15)
+            .maxFontScale(Tokens.interfaceScaleFor(15))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .layoutWeight(1)
+        }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: Tokens.controlBar })
+      }
+      .width('100%')
+      .padding(0)
+      .backgroundColor(Colors.surface)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
+      .onClick(() => {
+        Haptics.tap();
+        this.workspace.clearFilterKept();
+      })
+      .id('agents.unread.clear_seen')
+    }.margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: 4, bottom: 4 })
+  }
+
+  @Builder closeSpaceSheetBuilder() {
+    Column({ space: Tokens.spaceM }) {
+      PersonaSheetHeader({
+        title: tr('close_space_title').replace('{name}', this.closeSpaceTarget?.name || ''),
+        closeIdentity: 'closeSpace.close',
+        onClose: () => { if (!this.closeSpaceClosing) this.closeSpaceOpen = false; }
+      })
+      if (this.closeSpaceLoading) {
+        Row() {
+          LoadingProgress().width(Tokens.controlCompact).height(Tokens.controlCompact).color(Colors.link)
+        }.width('100%').justifyContent(FlexAlign.Center).padding(Tokens.spaceXl)
+      } else if (this.closeSpaceError) {
+        Column({ space: Tokens.spaceM }) {
+          Text(trError(this.closeSpaceError))
+            .fontSize(Tokens.typeSecondary)
+            .fontColor(Colors.danger)
+            .width('100%')
+          Button(tr('retry'), { type: ButtonType.Capsule })
+            .attributeModifier(ButtonStyles.secondary)
+            .onClick(() => { if (this.closeSpaceTarget) void this.loadCloseSpacePreview(this.closeSpaceTarget); })
+        }.width('100%').padding(Tokens.spaceL)
+      } else if (this.closeSpacePreview) {
+        Scroll() {
+          Column({ space: Tokens.spaceM }) {
+            if (this.closeSpacePreview.agents.length > 0) {
+              PersonaSectionLabel({ text: tr('agents') })
+              Column() {
+                ForEach(this.closeSpacePreview.agents, (agent: SpaceCloseAgent, index: number) => {
+                  if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+                  Column({ space: Tokens.spaceXxs }) {
+                    Text(agent.title || tr('agent_untitled'))
+                      .fontSize(Tokens.typeBody)
+                      .fontColor(Colors.ink)
+                      .maxLines(2)
+                    Text(this.closeSpaceAgentOutcomeLabel(agent))
+                      .fontSize(Tokens.typeCaption)
+                      .fontColor(agent.outcome === 'blocked' ? Colors.working : Colors.secondary)
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .padding(Tokens.spaceM)
+                  .id('closeSpace.agent')
+                }, (agent: SpaceCloseAgent) => agent.sessionId + ':' + agent.outcome)
+              }
+              .width('100%')
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+              .clip(true)
+            }
+            if (this.closeSpacePreview.workspace) {
+              PersonaSectionLabel({ text: tr('close_space_workspace') })
+              Column({ space: Tokens.spaceXs }) {
+                Text(
+                  this.closeSpacePreview.workspace.action === 'close'
+                    ? tr('close_space_workspace_closes')
+                    : (this.closeSpacePreview.workspace.reason || tr('close_space_workspace_stays'))
+                )
+                  .fontSize(Tokens.typeSecondary)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                if (this.closeSpacePreview.workspace.action === 'close' && this.closeSpacePreview.workspace.dirty > 0) {
+                  Text(tr('close_space_dirty').replace('{count}', String(this.closeSpacePreview.workspace.dirty)))
+                    .fontSize(Tokens.typeSecondary)
+                    .fontColor(Colors.working)
+                    .width('100%')
+                    .id('closeSpace.dirty')
+                }
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+            }
+            Text(tr(this.closeSpacePreview.ready ? 'close_space_footer' : 'close_space_blocked'))
+              .fontSize(Tokens.typeCaption)
+              .fontColor(Colors.secondary)
+              .width('100%')
+            Button(tr('close_space_confirm'), { type: ButtonType.Capsule })
+              .height(Tokens.controlTouch)
+              .width('100%')
+              .fontColor(this.closeSpacePreview.ready ? Color.White : Colors.secondary)
+              .backgroundColor(this.closeSpacePreview.ready ? Colors.danger : Colors.control)
+              .enabled(this.closeSpacePreview.ready && !this.closeSpaceClosing)
+              .onClick(() => { void this.confirmCloseSpaceAction(); })
+              .id('closeSpace.confirm')
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceXl })
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.sheetBackground)
+  }
+
   @Builder filters() {
     if (!this.rail) Column({ space: this.compactRoot && this.searchVisible() ? 20 : 6 }) {
       if (this.searchVisible()) {
@@ -1544,6 +1843,7 @@ export struct AgentListPage {
         if (this.workspace.loading && !this.workspace.hasRows()) ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) }
         if (!this.externalSearchControls && shouldShowPersonalAgentsHeading(this.workspace.quickFilter, this.workspace.search, this.personalAgentCount)) this.personalAgentsHeadingRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.unreadShownRows.length > 0) this.markAllSeenRow()
+        if (this.workspace.quickFilter === 'unread' && this.workspace.keepSeenUnread && this.workspace.keptSeenCount > 0) this.clearSeenRow()
         ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
             ListItemGroup({ header: () => this.groupHeader(binding) }) {
               ForEach(this.displayRows(binding), (rowBinding: BoundAgentRow) => this.groupRow(rowBinding, binding.value.id,
@@ -1608,5 +1908,8 @@ export struct AgentListPage {
       })
       .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
       .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
+      .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
+        onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
+        onDisappear: () => { this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
   }
 }

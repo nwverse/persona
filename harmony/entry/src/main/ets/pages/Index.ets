@@ -128,6 +128,7 @@ import { OwnerApprovalSheet } from '../components/OwnerApprovalSheet';
 import { StorageUsageSheet } from '../components/StorageUsageSheet';
 import { nativeLiveView } from '../platform/NativeLiveView';
 import { FloatingToastOverlay } from '../components/FloatingToastOverlay';
+import { ConversationTopicsHeaderBadge, ConversationTopicsSection } from '../components/ConversationTopicsSection';
 import { toastCenter } from '../models/ToastCenter';
 import { isHubStateKey } from '../core/StorageOwnership';
 import { sessionDisplayTitle } from '../core/SessionNaming';
@@ -277,6 +278,8 @@ struct Index {
   @Local private ownerApprovalSheetShown: boolean = false;
   @Local private storageUsageSheetShown: boolean = false;
   @Local private storageUsageRow: ResourceRow | undefined = undefined;
+  @Local private topicsSheetShown: boolean = false;
+  @Local private topicsConversationId: string = '';
   @Local private forkSessionTarget: string = '';
   private directionPermissionsTarget:string='';
   private pairingSettingsOwner:string='';
@@ -624,6 +627,7 @@ struct Index {
       this.pushInterceptsSheetShown ||
       this.ownerApprovalSheetShown ||
       this.storageUsageSheetShown ||
+      this.topicsSheetShown ||
       this.tokenUsageOpen ||
       this.chatTitleMenuVisible ||
       this.chatBodyMenuVisible ||
@@ -946,13 +950,36 @@ struct Index {
         } else Blank().layoutWeight(1)
         if (this.compactPaletteOnRight()) {
           Row({ space: 6 }) {
+            if (this.detailModel.selected.kind === 'conversation' && (this.detailModel.selected.session || this.detailModel.selected.id) &&
+              (this.phonePeer() && this.compactPeerIndex() === 0 || this.phoneTop === 'conversation')) {
+              ConversationTopicsHeaderBadge({
+                model: this.detailModel,
+                conversationId: this.detailModel.selected.session || this.detailModel.selected.id,
+                onOpen: () => {
+                  this.topicsConversationId = this.detailModel.selected.session || this.detailModel.selected.id;
+                  this.topicsSheetShown = true;
+                }
+              })
+            }
             if (this.model.profile.id) {
               this.quickPaletteButton(this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar)
             }
             PhoneIconButton({symbol: this.phonePeer() || this.model.section === 0 ? Symbols.edit : Symbols.plus, label: tr(this.model.section === 0 ? 'new_chat' : 'new_agent'), identity:'shell.new', controlDiameter:this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar, action:() => this.startFromPlace()})
           }.alignItems(VerticalAlign.Center)
         } else if (this.compactChatMenu(this.phoneTop) && !this.mainDestination(this.phoneTop,this.phoneParam)) {
-          this.compactSessionMore()
+          Row({ space: 6 }) {
+            if (this.detailModel.selected.kind === 'conversation' && (this.detailModel.selected.session || this.detailModel.selected.id)) {
+              ConversationTopicsHeaderBadge({
+                model: this.detailModel,
+                conversationId: this.detailModel.selected.session || this.detailModel.selected.id,
+                onOpen: () => {
+                  this.topicsConversationId = this.detailModel.selected.session || this.detailModel.selected.id;
+                  this.topicsSheetShown = true;
+                }
+              })
+            }
+            this.compactSessionMore()
+          }.alignItems(VerticalAlign.Center)
         } else if (this.phoneTop === 'resources' && this.phoneParam === 'todo') {
           PhoneIconButton({symbol:Symbols.plus, label:tr('phone_todo_new'), tint:Colors.link, identity:'todos.add',
             action:() => { if (this.activeChild===this.childKey('resources','todo')) this.todoCreateRevision++; }})
@@ -1258,6 +1285,7 @@ struct Index {
       this.pushInterceptsSheetShown ||
       this.ownerApprovalSheetShown ||
       this.storageUsageSheetShown ||
+      this.topicsSheetShown ||
       this.tokenUsageOpen ||
       !!this.messageLift.current;
   }
@@ -1698,6 +1726,39 @@ struct Index {
       }
     }
   }
+  @Builder topicsSheetContent() {
+    WithTheme({ theme: nativeLookTheme(this.look, this.model.style, this.environment.dark), colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT }) {
+      ThemeScope({ systemControls: this.look.accentId === 'style' && usesSystemStyleColors(this.model.style),
+        styleID: phoneInterfaceStyleID(this.model.style),
+        interfaceAccent: deviceLookInterfaceTint(this.look.accentId,this.model.style,this.environment.dark,
+          this.environment.dark ? this.look.palette(this.model.style).dark : this.look.palette(this.model.style).light),
+        surfaces: deviceLookSurface(this.model.style, this.look.accentId, this.environment.dark, this.look.palette(this.model.style)),
+        selectedAccentInk: deviceLookSelectedFilterInk(this.look.palette(this.model.style), this.environment.dark) }) {
+        ConversationTopicsSection({
+          model: this.detailModel,
+          conversationId: this.topicsConversationId || this.detailModel.selected.session || this.detailModel.selected.id,
+          onJumpMessage: (itemId: string) => {
+            this.topicsSheetShown = false;
+            if (itemId) this.openPickedChat(this.detailModel.selected, itemId);
+          },
+          onOpenTodo: (row: ResourceRow) => {
+            this.topicsSheetShown = false;
+            this.openLinkedResource(row);
+          },
+          onClose: () => { this.topicsSheetShown = false; }
+        })
+      }
+    }
+  }
+  private toastBottomOffset(): number {
+    const ui = this.getUIContext();
+    const bottomInset = this.environment.safeBottomPx > 0 ? ui.px2vp(this.environment.safeBottomPx) : 0;
+    const keyboardVp = this.environment.keyboardHeightPx > 0 ? ui.px2vp(this.environment.keyboardHeightPx) : 0;
+    if (keyboardVp > 0) {
+      return keyboardVp + 68;
+    }
+    return Math.max(16, bottomInset) + 74;
+  }
   private dismissTopOverlay(): boolean {
     if (this.directionPermissionsVisible) { this.directionPermissionsVisible = false; return true; }
     if (this.messageLift.dismiss() || this.closeForwardNavigation()) return true;
@@ -1723,6 +1784,7 @@ struct Index {
     if (this.pushInterceptsSheetShown) { this.pushInterceptsSheetShown = false; return true; }
     if (this.ownerApprovalSheetShown) { this.ownerApprovalSheetShown = false; return true; }
     if (this.storageUsageSheetShown) { this.storageUsageSheetShown = false; return true; }
+    if (this.topicsSheetShown) { this.topicsSheetShown = false; return true; }
     if (this.tokenUsageOpen) { this.tokenUsageOpen = false; return true; }
     if (this.activityVisible) { this.activityVisible = false; this.activityRow = undefined; return true; }
     if (this.readerShown) { this.readerShown = false; return true; }
@@ -2516,6 +2578,16 @@ struct Index {
   }
   @Builder destinationMenus(name: string, param: Object) {
     if (!this.mainDestination(name, param)) Row({ space: Tokens.spaceS }) {
+      if (name === 'conversation' && this.detailModel.selected.kind === 'conversation' && (this.detailModel.selected.session || this.detailModel.selected.id)) {
+        ConversationTopicsHeaderBadge({
+          model: this.detailModel,
+          conversationId: this.detailModel.selected.session || this.detailModel.selected.id,
+          onOpen: () => {
+            this.topicsConversationId = this.detailModel.selected.session || this.detailModel.selected.id;
+            this.topicsSheetShown = true;
+          }
+        })
+      }
       if (name==='knowledge' && this.routeRow(param).path==='recordings') {
         Button({type:ButtonType.Circle}) {
           SymbolGlyph($r('sys.symbol.label')).fontSize(Tokens.symbolFont).fontColor([Colors.link])
@@ -3117,6 +3189,20 @@ struct Index {
     if (canEdit && sessionModeAvailable(owner.selected, 'effort')) sheets.push({ title: tr('effort'), group:'controls', symbol:$r('sys.symbol.slider_horizontal_2'), action: () => { if (valid()) this.openSettings('session_effort', true); } });
     if (canEdit && sessionModeAvailable(owner.selected, 'model')) sheets.push({ title: tr('model'), group:'controls', symbol:$r('sys.symbol.square_stack_3d'), action: () => { if (valid()) this.openSettings('session_model', true); } });
     if ((canEdit || owner.demo) && sessionModeAvailable(owner.selected, 'service_tier')) sheets.push({ title: tr('session_speed'), identity: 'chat.actions.speed', group:'controls', symbol:$r('sys.symbol.bolt'), action: () => { if (valid()) this.openSettings('session_speed', true); } });
+    if (owner.selected.kind === 'conversation' && (owner.selected.session || owner.selected.id)) {
+      sheets.push({
+        title: tr('topics_title'),
+        identity: 'chat.actions.topics',
+        group: 'chat',
+        symbol: $r('sys.symbol.list_bullet'),
+        action: () => {
+          if (valid()) {
+            this.topicsConversationId = owner.selected.session || owner.selected.id;
+            this.topicsSheetShown = true;
+          }
+        }
+      });
+    }
     if (owner.isChat() && owner.messages.length > 0) {
       sheets.push({ title: tr('export_chat'), identity: 'chat.actions.export', group:'chat', symbol:$r('sys.symbol.share'), action: () => { if (valid()) this.openChatExport(); } });
     }
@@ -5014,6 +5100,15 @@ struct Index {
       backgroundColor: Colors.sheetBackground,
       onDisappear: () => { this.storageUsageSheetShown = false; }
     })
+    Column().width(0).height(0).bindSheet($$this.topicsSheetShown, this.topicsSheetContent(), {
+      height: SheetSize.LARGE,
+      preferType: this.wide() ? SheetType.CENTER : SheetType.BOTTOM,
+      dragBar: true,
+      keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+      showClose: false,
+      backgroundColor: Colors.sheetBackground,
+      onDisappear: () => { this.topicsSheetShown = false; }
+    })
     Column().width(0).height(0).bindSheet(!this.model.profile.id && this.phoneSettingsShown, this.phoneSettings(), {
       height: this.wide() ? SheetSize.LARGE : this.compactFormHeight(),
       preferType: this.wide() ? SheetType.CENTER : SheetType.BOTTOM,
@@ -5043,9 +5138,11 @@ struct Index {
     Column() {
       FloatingToastOverlay({
         reconnecting: !!this.model.profile.id && !this.model.demo && !this.model.connected,
-        topOffset: this.wide() ? 14 : Math.max(58, this.compactNavigationInset() + 56)
+        topOffset: this.wide() ? 14 : Math.max(58, this.compactNavigationInset() + 56),
+        dockedBottom: !this.wide(),
+        bottomOffset: this.toastBottomOffset()
       })
-    }.width('100%').height('100%').alignItems(HorizontalAlign.Center).justifyContent(FlexAlign.Start).hitTestBehavior(HitTestMode.Transparent)
+    }.width('100%').height('100%').alignItems(HorizontalAlign.Center).justifyContent(this.wide() ? FlexAlign.Start : FlexAlign.End).hitTestBehavior(HitTestMode.Transparent)
     }.width('100%').height('100%').backgroundColor(Colors.canvas)
       .background(this.compactInsetSurface(), { ignoresLayoutSafeAreaEdges: this.compactInsetEdges() })
       .onKeyEvent((event: KeyEvent) => this.handleFoldKeyEvent(event))

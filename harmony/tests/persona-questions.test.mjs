@@ -74,6 +74,8 @@ registerHooks({
         export function decodeContinuationState(){return undefined;}
         export async function clearWidgetSnapshot(){}
         export function scheduleWidgetSnapshotSync(){}
+        export const conversationTopicsStore = { forgetHub(){}, invalidate(){} };
+        export function parseReplyTokenUsage(){ return undefined; }
       `
     };
     if (url.endsWith('.ets')) return {

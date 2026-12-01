@@ -65,6 +65,8 @@ registerHooks({
       export function decodeContinuationState(){return undefined;}
       export async function clearWidgetSnapshot(){}
       export function scheduleWidgetSnapshotSync(){}
+      export const conversationTopicsStore = { forgetHub(){}, invalidate(){} };
+      export function parseReplyTokenUsage(){ return undefined; }
     `};
     if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
     return next(url, context);

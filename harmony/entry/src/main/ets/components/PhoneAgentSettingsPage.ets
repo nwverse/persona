@@ -157,6 +157,21 @@ export struct PhoneAgentSettingsPage {
             if(index<this.options.length-1) this.separator()
           },(row:Record<string,Object>) => Wire.text(row,'key') + ':' + Wire.text(row,'title') + ':' + Wire.text(row,'type') + ':' + String(row['value']))
         }.width('100%').backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+        if (this.page==='phone_agent_followup' && this.model.keepSeenUnreadSupported) Row({space:8}) {
+          Column({space:2}) {
+            Text(tr('agents_keep_seen_unread')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink)
+            Text(tr('agents_keep_seen_unread_hint')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Toggle({type:ToggleType.Switch,isOn:this.model.keepSeenUnread})
+            .enabled(!this.model.agentsDisplaySaving && (this.model.connected || this.model.demo))
+            .selectedColor(Colors.action)
+            .onChange((v:boolean) => {
+              if (v !== this.model.keepSeenUnread) {
+                this.model.setKeepSeenUnread(v).catch(() => undefined);
+              }
+            }).id('settings.agent.option.keep_seen_unread')
+        }.width('100%').constraintSize({minHeight:48}).padding({left:15,right:12,top:8,bottom:8})
+          .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
         if (this.canEdit() && !this.options.length && !this.follow.length && this.page!=='phone_agent_folders')
           Text(tr('empty')).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.secondary).width('100%')
       }.width('100%').alignItems(HorizontalAlign.Start).padding(PhoneStyle.page)

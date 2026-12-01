@@ -1599,6 +1599,34 @@ export struct SettingsPage {
                 .id('appearance.use-herdr-tab-name')
             }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
           }
+          if (this.model.keepSeenUnreadSupported) {
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+            Row({ space: Tokens.inset }) {
+              Column({ space: Tokens.fine }) {
+                Text(tr('agents_keep_seen_unread'))
+                  .fontSize(Tokens.body)
+                  .maxFontScale(Tokens.interfaceFontMaxScale)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Text(tr('agents_keep_seen_unread_hint'))
+                  .fontSize(Tokens.caption)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.model.keepSeenUnread })
+                .selectedColor(Colors.action)
+                .enabled(!this.model.agentsDisplaySaving && (this.model.connected || this.model.demo))
+                .onChange((value: boolean) => {
+                  if (value !== this.model.keepSeenUnread) {
+                    Haptics.selection();
+                    this.model.setKeepSeenUnread(value).catch(() => undefined);
+                  }
+                })
+                .accessibilityText(tr('agents_keep_seen_unread'))
+                .id('appearance.keep-seen-unread')
+            }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+          }
         }
         .width('100%')
         .clip(true)
