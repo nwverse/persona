@@ -52,8 +52,10 @@ internal fun SettingsHomePage(
     val digitalAssistantSubtitle = digitalAssistantChoice?.takeUnless { it.isDefault }?.fullLabel
         ?.takeIf(String::isNotBlank)
         ?.let { stringResource(R.string.settings_digital_assistant_model_summary, it) }
+    val safePauseStatus = services.safePause?.status?.collectAsState()?.value
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         defaultDigitalAssistant = DigitalAssistantSettings.isDefaultAssistant(context)
+        services.safePause?.refresh()
     }
     fun entry(page: SettingsPage, title: Int, icon: PhIcon, subtitle: Int? = null, aliases: Int? = null, value: String? = null) =
         HomeEntry(SettingsPageRoute(page), title, icon, subtitle, aliases, value)
@@ -78,6 +80,23 @@ internal fun SettingsHomePage(
         entry(SettingsPage.Language, R.string.settings_language_title, PersonaIcons.servedPage),
         entry(SettingsPage.NotificationBackground, R.string.settings_notification_background_title, PersonaIcons.notifications,
             R.string.settings_home_notifications_detail, R.string.settings_search_notifications_aliases),
+        services.safePause?.let {
+            val status = safePauseStatus ?: SafePauseStatus()
+            val valueRes = when {
+                status.anyAccessibilityEnabled -> R.string.settings_safe_pause_status_active
+                status.paused -> R.string.settings_safe_pause_status_paused
+                else -> R.string.settings_safe_pause_status_off
+            }
+            HomeEntry(
+                key = SettingsPageRoute(SettingsPage.SafePause),
+                title = R.string.settings_safe_pause_title,
+                icon = PersonaIcons.privacy,
+                subtitle = R.string.settings_safe_pause_subtitle,
+                aliases = R.string.settings_search_safe_pause_aliases,
+                value = stringResource(valueRes),
+                itemKey = "device-safe-pause",
+            )
+        },
         HomeEntry(
             key = SettingsPageRoute(SettingsPage.DigitalAssistant),
             title = R.string.settings_digital_assistant_title,

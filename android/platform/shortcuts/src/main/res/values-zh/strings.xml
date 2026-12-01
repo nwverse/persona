@@ -77,4 +77,16 @@
     <string name="shortcuts_widget_configure_no_matches_hint">换个关键词试试，或清空搜索框。</string>
     <string name="shortcuts_widget_binding_missing_hint">该对话已归档或移除，点击重新选择。</string>
     <string name="shortcuts_widget_binding_missing_short">已失效 · 点击重选</string>
+    <string name="shortcuts_safe_pause_tile_label">安全暂停</string>
+    <string name="shortcuts_safe_pause_subtitle_tap_to_pause">点击暂停无障碍</string>
+    <string name="shortcuts_safe_pause_subtitle_paused">无障碍已关 · 点此恢复</string>
+    <string name="shortcuts_safe_pause_subtitle_off">无障碍已关 · 点此去开启</string>
+    <string name="shortcuts_safe_pause_description">安全暂停：%1$s</string>
+
+    <string name="shortcuts_safe_pause_widget_label">安全暂停</string>
+    <string name="shortcuts_safe_pause_widget_description">银行安全暂停桌面小组件：一键关闭 Persona 无障碍、隐藏悬浮窗并按需关闭无线调试。</string>
+    <string name="shortcuts_safe_pause_widget_subtitle_normal">点击安全暂停</string>
+    <string name="shortcuts_safe_pause_widget_paused_title">已安全暂停</string>
+    <string name="shortcuts_safe_pause_widget_paused_subtitle">点此恢复</string>
+    <string name="shortcuts_safe_pause_widget_off_subtitle">点此恢复</string>
 </resources>

@@ -168,9 +168,36 @@ internal object ExtensionViewText {
         return parts[0] to parts[2]
     }
 
-    /** Which `open_url` a button may bring back: https, this page's own settings, and the reserved pages' links. */
+    /**
+     * Exact whitelist for the local "This phone" settings deep link (`persona://settings/connectors/phone`).
+     * Rejects other schemes, query parameters, fragments, user info, and any other path.
+     */
+    fun isPhoneConnectorSettings(url: String?): Boolean {
+        val uri = runCatching { java.net.URI(url ?: return false) }.getOrNull() ?: return false
+        if (uri.scheme?.lowercase() != "persona" || uri.userInfo != null || uri.rawAuthority != "settings") return false
+        if (uri.rawQuery != null || uri.rawFragment != null) return false
+        return uri.rawPath == "/connectors/phone"
+    }
+
+    /** Parses `persona://open/settings?tab=models&item=extension.<id>` so an extension UI page can jump straight to its own Hub model purpose. */
+    fun modelPurpose(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("persona", ignoreCase = true)) return null
+        if (!uri.host.equals("open", ignoreCase = true) || uri.rawPath != "/settings") return null
+        val params = uri.rawQuery.orEmpty().split('&').mapNotNull { part ->
+            val idx = part.indexOf('=')
+            if (idx <= 0) null else (decodeQuery(part.substring(0, idx)) ?: "") to (decodeQuery(part.substring(idx + 1)) ?: "")
+        }.toMap()
+        if (params["tab"] != "models") return null
+        val item = params["item"]?.trim().orEmpty()
+        return item.takeIf { it.startsWith("extension.") && it.length > "extension.".length }
+    }
+
+    /** Which `open_url` a button may bring back: https, this page's own settings, this phone's local settings link, its own model purpose link, and the reserved pages' links. */
     fun opens(extension: String, url: String?): Boolean =
-        isHttps(url) || settings(extension, url) != null || askFrom(extension, url) != null || composeFrom(extension, url) != null ||
+        isHttps(url) || settings(extension, url) != null || isPhoneConnectorSettings(url) || modelPurpose(url) != null ||
+            askFrom(extension, url) != null || composeFrom(extension, url) != null ||
             extension == "space-conversations" && spaceConversation(url) != null
 
     /** A query component, with `+` kept (the pages percent-encode; they do not use form encoding). */

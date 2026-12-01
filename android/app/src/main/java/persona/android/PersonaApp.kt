@@ -36,6 +36,7 @@ class PersonaApp : Application() {
     @Inject lateinit var pairingService: WiredPairingService
     @Inject lateinit var platform: persona.android.platform.PlatformRuntime
     @Inject lateinit var capsule: persona.android.capsule.CapsuleRuntime
+    @Inject lateinit var safePause: persona.core.contracts.api.SafePauseController
     /** The widget, the Quick Settings tile and the launcher shortcuts (platform/shortcuts). */
     @Inject lateinit var surfaces: persona.platform.shortcuts.SurfacesRuntime
     val pairingReady = MutableStateFlow(false)
@@ -93,6 +94,10 @@ class PersonaApp : Application() {
         developingPersona.start()
         // The core modules' words (errors, the data repositories' state) in the shown language (docs/protocol/i18n.md).
         persona.core.contracts.CoreText.words = { it.resolve(this) }
+        persona.platform.phonetools.control.PrivacySafePauseStore.initialize(this)
+        safePause.refresh()
+        persona.platform.shortcuts.SafePauseTileService.refresh(this)
+        persona.platform.shortcuts.SafePauseWidget.refreshAsync(this)
         pairings = PairingStore(this)
         Notify.install(this, connection.events)
         runtime.start()
@@ -140,6 +145,7 @@ class PersonaApp : Application() {
                         previousStyleAccent = styleAccent
                         persona.platform.shortcuts.PersonaWidget.refreshAppearance(this@PersonaApp)
                         persona.platform.shortcuts.AskPersonaWidget.refreshAppearance(this@PersonaApp)
+                        persona.platform.shortcuts.SafePauseWidget.refreshAppearance(this@PersonaApp)
                     }
                     persona.platform.shortcuts.MainChatWidget.refreshAppearance(this@PersonaApp)
                 }

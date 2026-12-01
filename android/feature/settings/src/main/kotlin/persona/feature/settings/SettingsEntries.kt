@@ -80,6 +80,8 @@ data class SettingsServices(
     val capsule: FloatingCapsuleSettings? = null,
     /** Local model choice for Android's Default Digital Assistant floating overlay; null where unavailable. */
     val digitalAssistantModel: DigitalAssistantModelSettings? = null,
+    /** Compliant one-tap banking/privacy safe pause for Android accessibility services and overlays. */
+    val safePause: SafePauseController? = null,
     /** The last pairing attempt (recorded by the pairing page, shown in "Connection diagnostics"); null in demo mode. */
     val pairingAttempts: PairingAttempts? = null,
     /** The main conversation's steps on "Checklist" (docs/assistant/onboarding.md 4.5); null or unavailable: the phone's items only. */

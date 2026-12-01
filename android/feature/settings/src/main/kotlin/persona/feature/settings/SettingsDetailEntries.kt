@@ -29,7 +29,8 @@ import persona.core.navigation.ExtensionUiRoute
  */
 fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, services: SettingsServices,
     askPersona: ((Navigator, String) -> Unit)? = null,
-    composePersona: ((Navigator, String, String?) -> Unit)? = null) {
+    composePersona: ((Navigator, String, String?) -> Unit)? = null,
+    openPhoneSettings: ((Navigator) -> Unit)? = null) {
     val demo = services.demo
     entry<EngineRoute> { route ->
         EngineSelectionScreen(route.machineId, services.sessions, services.machines.takeUnless { demo }, pairing = false,
@@ -63,7 +64,9 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onUpgrade = { market, id -> navigator.navigate(ExtensionCatalogRoute(market, id, manager = manager)) },
             connectors = services.connectors.takeUnless { demo }, onConnector = { navigator.navigate(ConnectorRoute(it, manager)) },
             onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, extension = route.extensionId)) },
-            trust = services.extensionTrust.takeUnless { demo })
+            trust = services.extensionTrust.takeUnless { demo },
+            models = services.models.takeUnless { demo },
+            onModel = { purposeId, owner -> navigator.navigate(ModelPurposeRoute(purposeId, owner)) })
     }
     entry<ConnectorRoute> { route ->
         val subscriptionsTitle = stringResource(R.string.settings_subscriptions_title)
@@ -80,7 +83,13 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
             onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
-            onConversation = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) })
+            onConversation = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) },
+            onPhoneSettings = {
+                openPhoneSettings?.invoke(navigator) ?: navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.PhoneData))
+            },
+            onModelPurpose = { purposeId ->
+                navigator.navigate(ModelPurposeRoute(purposeId, route.manager))
+            })
     }
     // The market of the current assistant's Extensions (docs/assistant/managers.md "Clients"): what it installs is that one's.
     entry<ExtensionMarketRoute> {

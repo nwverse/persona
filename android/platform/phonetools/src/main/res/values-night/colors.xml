@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="phonetools_overlay_bg">#F50F172A</color>
+    <color name="phonetools_overlay_screen_bg">#FF020617</color>
+    <color name="phonetools_overlay_badge_bg">#B30F172A</color>
+    <color name="phonetools_overlay_stroke">#6694A3B8</color>
+    <color name="phonetools_overlay_text">#FFF8FAFC</color>
+    <color name="phonetools_overlay_text_secondary">#FFCBD5E1</color>
+    <color name="phonetools_overlay_dot_running">#FF22C55E</color>
+    <color name="phonetools_overlay_dot_warning">#FFF59E0B</color>
+    <color name="phonetools_overlay_dot_done">#FF38BDF8</color>
+    <color name="phonetools_overlay_dot_error">#FFEF4444</color>
+    <color name="phonetools_overlay_dot_idle">#FF94A3B8</color>
+    <color name="phonetools_overlay_btn_neutral">#FF334155</color>
+    <color name="phonetools_overlay_btn_primary">#FF2563EB</color>
+    <color name="phonetools_overlay_btn_stop">#FFEF4444</color>
+    <color name="phonetools_overlay_scrim">#80000000</color>
+    <color name="phonetools_overlay_stroke_attention">#FFFBBF24</color>
+    <color name="phonetools_overlay_pill_attention_bg">#F51C1406</color>
+    <color name="phonetools_overlay_btn_success">#FF22C55E</color>
+</resources>

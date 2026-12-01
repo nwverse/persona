@@ -81,4 +81,16 @@
     <string name="shortcuts_widget_configure_no_matches_hint">Try another keyword or clear your search.</string>
     <string name="shortcuts_widget_binding_missing_hint">This conversation was archived or removed. Tap to choose another.</string>
     <string name="shortcuts_widget_binding_missing_short">Unavailable · Tap to reselect</string>
+    <string name="shortcuts_safe_pause_tile_label">Safe Pause</string>
+    <string name="shortcuts_safe_pause_subtitle_tap_to_pause">Tap to pause for banking</string>
+    <string name="shortcuts_safe_pause_subtitle_paused">Accessibility off · Tap to restore</string>
+    <string name="shortcuts_safe_pause_subtitle_off">Accessibility off · Tap to enable</string>
+    <string name="shortcuts_safe_pause_description">Safe Pause: %1$s</string>
+
+    <string name="shortcuts_safe_pause_widget_label">Safe Pause</string>
+    <string name="shortcuts_safe_pause_widget_description">One-tap Banking Safe Pause widget: disables Persona accessibility, hides overlays, and optionally turns off wireless debugging.</string>
+    <string name="shortcuts_safe_pause_widget_subtitle_normal">Tap to pause</string>
+    <string name="shortcuts_safe_pause_widget_paused_title">Safe Paused</string>
+    <string name="shortcuts_safe_pause_widget_paused_subtitle">Tap to restore</string>
+    <string name="shortcuts_safe_pause_widget_off_subtitle">Tap to restore</string>
 </resources>

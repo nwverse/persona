@@ -406,6 +406,7 @@ internal interface SurfacesDependencies {
     fun interactions(): InteractionCenter
     fun pairing(): PairingService
     fun surfaces(): SurfacesRuntime
+    fun safePause(): persona.core.contracts.api.SafePauseController
 
     companion object {
         fun of(context: Context): SurfacesDependencies =

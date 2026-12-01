@@ -82,7 +82,7 @@
             android:name=".assist.AssistActivity"
             android:exported="true"
             android:excludeFromRecents="true"
-            android:noHistory="true"
+            android:launchMode="singleTop"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:windowSoftInputMode="adjustNothing|stateHidden">
             <intent-filter>

@@ -18,4 +18,28 @@
     <string name="settings_agent_icon_backdrop_circle">圆形底托</string>
     <string name="settings_agent_engine_badge">托管引擎角标</string>
     <string name="settings_agent_engine_badge_hint">在 Agent 图标右下角显示所属运行环境角标（如 Orca、herdr、Paseo、T3 Code）。</string>
+    <string name="settings_safe_pause_title">银行安全暂停</string>
+    <string name="settings_safe_pause_subtitle">一键关闭无障碍与悬浮窗</string>
+    <string name="settings_search_safe_pause_aliases">银行 隐私 无障碍 悬浮窗 安全暂停</string>
+    <string name="settings_safe_pause_status_active">无障碍开启</string>
+    <string name="settings_safe_pause_status_paused">已暂停</string>
+    <string name="settings_safe_pause_status_off">无障碍已关</string>
+    <string name="settings_safe_pause_intro">使用银行 App 前可一键通过 Android 官方 disableSelf() 接口停用 Persona 自身无障碍服务、隐藏悬浮窗，并暂停自动恢复；用完后可一键跳转系统无障碍设置手动恢复。</string>
+    <string name="settings_safe_pause_paused_banner">Persona 的两项无障碍服务均已关闭，悬浮胶囊与自动恢复已暂停，直至你在系统无障碍设置中手动重新开启。</string>
+    <string name="settings_safe_pause_services_header">无障碍服务状态</string>
+    <string name="settings_safe_pause_service_phone_control">手机远控无障碍服务</string>
+    <string name="settings_safe_pause_service_phone_control_subtitle">用于远控界面读取与手势操作</string>
+    <string name="settings_safe_pause_service_capsule_keeper">悬浮胶囊保活服务</string>
+    <string name="settings_safe_pause_service_capsule_keeper_subtitle">用于后台保持悬浮胶囊常驻</string>
+    <string name="settings_safe_pause_service_on">已开启</string>
+    <string name="settings_safe_pause_service_off">已关闭</string>
+    <string name="settings_safe_pause_action_pause">立即安全暂停（关闭无障碍与悬浮窗）</string>
+    <string name="settings_safe_pause_action_restore">前往系统无障碍设置恢复</string>
+    <string name="settings_safe_pause_tile_tip">提示：你也可以在下拉快捷设置中添加「安全暂停」磁贴，随时一键暂停或恢复。</string>
+
+    <string name="settings_safe_pause_adb_toggle_title">暂停时同时关闭无线调试</string>
+    <string name="settings_safe_pause_adb_toggle_subtitle">触发银行安全暂停时一并关闭系统无线调试，恢复时绝不自动重开。</string>
+    <string name="settings_safe_pause_adb_hint_disabled">无线调试已由本次安全暂停关闭，用完银行 App 后可前往开发者选项按需手动重开。</string>
+    <string name="settings_safe_pause_adb_hint_manual">无线调试未自动关闭，请前往开发者选项手动关闭。</string>
+    <string name="settings_safe_pause_action_dev_options">开发者选项</string>
 </resources>

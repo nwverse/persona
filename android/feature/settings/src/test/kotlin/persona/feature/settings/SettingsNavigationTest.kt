@@ -51,6 +51,7 @@ class SettingsNavigationTest {
             SettingsPage.KnowledgeSelection to "knowledge-selection",
             SettingsPage.StandingAuthorizations to "standing-authorizations",
             SettingsPage.DigitalAssistant to "digital-assistant",
+            SettingsPage.SafePause to "safe-pause",
         )
         assertEquals(SettingsPage.entries.toSet(), pages.keys)
         assertEquals(pages.size, pages.values.toSet().size)

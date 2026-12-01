@@ -310,19 +310,26 @@ private fun SettingsContent(
                 )
             }
         }
+        val visibleHubConnectors = connectorRows.filterIsInstance<ConnectorRow.Hub>().map { it.connector }
         connectorRows.filterIsInstance<ConnectorRow.Hub>().forEach { row ->
             val c = row.connector
             item {
                 JGroupItem(connectorPosition(row)) {
                     JRow(
-                        title = connectorTitle(c, hubConnectors, LocalManagerRoster.current),
+                        title = connectorTitle(c, visibleHubConnectors, LocalManagerRoster.current),
                         leadingIcon = PhIcons.PlugsConnected,
                         subtitle = listOfNotNull(c.account, c.via).joinToString(" · ").ifEmpty { ConnectorText.state(c) },
                         value = ConnectorText.summary(c),
                         onClick = {
-                            onNavigate?.invoke(persona.core.navigation.ConnectorRoute(c.id, c.manager)) ?: run {
-                                connectorManager = c.manager
-                                page = "connector/${c.id}"
+                            onNavigate?.invoke(connectorDestination(c)) ?: run {
+                                if (ConnectorText.isExtensionManagedOnly(c)) {
+                                    extension = c.extensionId!!.trim()
+                                    extensionManager = c.manager
+                                    page = "plugins"
+                                } else {
+                                    connectorManager = c.manager
+                                    page = "connector/${c.id}"
+                                }
                             }
                         },
                     )
@@ -496,6 +503,7 @@ private fun SettingsPageContent(
             mainReadiness = services.readiness.takeUnless { services.demo }, skipWelcome = true)
         "capsule" -> CapsuleSettingsPage(services.capsule, back)
         "digital-assistant" -> DigitalAssistantSettingsPage(services.digitalAssistantModel, connection, services.demo, back)
+        "safe-pause" -> SafePauseSettingsPage(services.safePause, back)
         "knowledge-selection" -> KnowledgeSelectionPage(knowledgeSelection, connectorsService, back)
         // The current assistant's computers alone: their Claude Code / Codex / Antigravity settings.
         "claude" -> ClaudeSettingsPage(services.sessions, services.machines.takeUnless { services.demo }, back, owns = { assistant.ownsOn(it.id, it.manager) })
@@ -527,7 +535,9 @@ private fun SettingsPageContent(
                 machines = services.sessions.machines,
                 launchers = services.providers.takeUnless { services.demo }?.let { p -> { p.launchers() } },
                 onUpgrade = onNavigate?.let { navigate -> { market, ext -> navigate(persona.core.navigation.ExtensionCatalogRoute(market, ext, manager = extensionManager)) } },
-                trust = services.extensionTrust.takeUnless { services.demo }) }
+                trust = services.extensionTrust.takeUnless { services.demo },
+                models = services.models.takeUnless { services.demo },
+                onModel = { purposeId, owner -> onNavigate?.invoke(persona.core.navigation.ModelPurposeRoute(purposeId, owner)) ?: run { purposeManager = owner; purpose = purposeId; page = "models" } }) }
             ?: ExtensionsPage(mine.extensions.takeUnless { services.demo }, back,
                 onExtension = { id, manager -> onNavigate?.invoke(persona.core.navigation.ExtensionRoute(id, manager = manager)) ?: run { extension = id; extensionManager = manager } },
                 onMarket = onNavigate?.let { navigate -> { navigate(persona.core.navigation.ExtensionMarketRoute) } },

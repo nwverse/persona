@@ -18,4 +18,28 @@
     <string name="settings_agent_icon_backdrop_circle">円形背景</string>
     <string name="settings_agent_engine_badge">ホストエンジンのバッジ</string>
     <string name="settings_agent_engine_badge_hint">エージェントアイコンの右下にホスト環境（Orca・herdr・Paseo・T3 Code）のバッジを表示します。</string>
+    <string name="settings_safe_pause_title">バンキング安全一時停止</string>
+    <string name="settings_safe_pause_subtitle">ユーザー補助とオーバーレイをワンタップで停止</string>
+    <string name="settings_search_safe_pause_aliases">銀行 プライバシー ユーザー補助 オーバーレイ 安全一時停止</string>
+    <string name="settings_safe_pause_status_active">ユーザー補助オン</string>
+    <string name="settings_safe_pause_status_paused">一時停止中</string>
+    <string name="settings_safe_pause_status_off">ユーザー補助オフ</string>
+    <string name="settings_safe_pause_intro">銀行アプリを使用する前に、Android公式の disableSelf() API で Persona のユーザー補助サービスを停止し、フローティングオーバーレイと自動復元を一時停止します。利用後はシステム設定から手動で復元できます。</string>
+    <string name="settings_safe_pause_paused_banner">Persona の2つのユーザー補助サービスはオフです。システム設定で再度有効にするまで、オーバーレイと自動復元は一時停止されます。</string>
+    <string name="settings_safe_pause_services_header">ユーザー補助サービスの状態</string>
+    <string name="settings_safe_pause_service_phone_control">スマホ遠隔操作ユーザー補助</string>
+    <string name="settings_safe_pause_service_phone_control_subtitle">画面読み取りとジェスチャー操作に使用</string>
+    <string name="settings_safe_pause_service_capsule_keeper">フローティングカプセル常駐</string>
+    <string name="settings_safe_pause_service_capsule_keeper_subtitle">バックグラウンドでのカプセル維持に使用</string>
+    <string name="settings_safe_pause_service_on">オン</string>
+    <string name="settings_safe_pause_service_off">オフ</string>
+    <string name="settings_safe_pause_action_pause">今すぐ安全一時停止（ユーザー補助とオーバーレイをオフ）</string>
+    <string name="settings_safe_pause_action_restore">システムのユーザー補助設定を開いて復元</string>
+    <string name="settings_safe_pause_tile_tip">ヒント：クイック設定パネルに「安全一時停止」タイルを追加すると、どこからでもワンタップで操作できます。</string>
+
+    <string name="settings_safe_pause_adb_toggle_title">一時停止時にワイヤレスデバッグもオフにする</string>
+    <string name="settings_safe_pause_adb_toggle_subtitle">安全一時停止時にワイヤレスデバッグをオフにします。復元時に自動で再有効化されることはありません。</string>
+    <string name="settings_safe_pause_adb_hint_disabled">今回の安全一時停止でワイヤレスデバッグをオフにしました。銀行アプリ利用後、必要に応じて開発者向けオプションから手動で再度オンにしてください。</string>
+    <string name="settings_safe_pause_adb_hint_manual">ワイヤレスデバッグを自動でオフにできませんでした。開発者向けオプションから手動でオフにしてください。</string>
+    <string name="settings_safe_pause_action_dev_options">開発者向けオプション</string>
 </resources>
