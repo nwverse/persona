@@ -151,6 +151,33 @@ struct ConversationTopicsTests {
         #expect(object["resolution"] == nil)
     }
 
+    @Test func limitErrorDoesNotTriggerConflictReload() async {
+        let store = ConversationTopicsStore()
+        let hub = FakeHub()
+        hub.on("GET", basePath, json: sampleReadyJSON)
+        await store.load(key: key, features: features, api: hub.client)
+        let cell = store.cell(for: key)
+        hub.on("PATCH", basePath + "/items/t-needs") { _ in
+            throw APIError(
+                status: 409,
+                message: "Topic limit reached",
+                fields: ["code": "conversation_topics_limit"]
+            )
+        }
+        let beforeReads = hub.sent("GET", basePath).count
+        let needsTopic = cell.grouped.needsAction[0]
+
+        await store.resolveTopic(key: key, topic: needsTopic, resolution: "Done", features: features, api: hub.client)
+        for _ in 0..<10 { await Task.yield() }
+
+        #expect(hub.sent("GET", basePath).count == beforeReads)
+        guard case .ready(_, _, _, _, let actionError) = cell.state else {
+            Issue.record("Expected ready state after limit refusal, got \(cell.state)")
+            return
+        }
+        #expect(actionError == "Topic limit reached")
+    }
+
     @Test func mutationsRefreshAndConflictReloadWork() async {
         let store = ConversationTopicsStore()
         let hub = FakeHub()

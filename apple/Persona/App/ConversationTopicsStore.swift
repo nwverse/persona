@@ -316,7 +316,7 @@ final class ConversationTopicsStore {
             cell.setState(.hidden)
             return
         }
-        let isConflict = apiError?.status == 409 || apiError?.code == "conversation_topics_conflict"
+        let isConflict = apiError?.code == "conversation_topics_conflict"
         let message: String
         if isConflict, let serverMessage = apiError?.message, !serverMessage.isEmpty {
             message = serverMessage
