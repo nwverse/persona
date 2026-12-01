@@ -3133,10 +3133,14 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 `in_doubt`; reconciliation continues from the activated state. The existing history loop and session-list changes wake
 queued items after a restart.
 
-The handoff summary never holds a switch up: `summarizeLogicalHandoff` makes one call to the knowledge-processing model
-within `logicalSummaryTimeout` (20 seconds). When that model is paused, not set up, fails, returns nothing or does not
-answer in time, the switch goes on at once with the recent turns, the earlier summary if any, and the handoff marked
-partial, so the new session is told some history is missing. Waiting out a paused model used to keep switches
+The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
+(including `agy` transcript `CHECKPOINT.content`, capped at 12,000 UTF-8 bytes) before falling back to
+`summarizeLogicalHandoff`, which makes one call to the knowledge-processing model within `logicalSummaryTimeout`
+(60 seconds). When that model is paused, not set up, fails, returns nothing or does not answer in time, the switch goes
+on at once with the recent turns, the earlier summary if any, and the handoff marked partial, so the new session is told
+some history is missing. Handoff batch items expose optional `summary_source` (`runtime`, `persisted`, `model`,
+`previous`, or `none`) and `summary_fallback` (non-empty when fallback degradation occurred) once handoff preparation
+completes. Waiting out a paused model used to keep switches
 `preparing` for hours while their conversations refused every message. The summary prompt names open or in-flight work,
 unresolved decisions or waits, tool evidence and key file references. Before the handoff is persisted, its summary is
 capped at 12,000 UTF-8 bytes; truncation is valid UTF-8, keeps the trailing ellipsis and marks the handoff partial.
@@ -3195,13 +3199,12 @@ creating two logical roots for the same physical chat.
 
 ## Idle cache keepalive (#12786)
 
-Settings > Assistant > Keep idle chats ready is on by default. Only the main
+Idle cache keepalive is managed automatically and has no Web settings controls. Only the main
 conversation and ids registered in `assistant.leaders` may refresh a provider
 cache. Background supervision, ordinary conversations, workers and subagents are
 excluded. Native Claude-family launchers are supported; Codex and other runtimes
 are not supported yet. The default interval is 55 minutes (1–55), with at most 24
-consecutive requests (1–144). Genuine input resets the count. Turning the switch
-off stops refreshes without breaking an already proxied conversation.
+consecutive requests (1–144). Genuine input resets the count.
 
 The node resolves the launcher's original endpoint using its existing configuration
 resolution, then places a loopback `ANTHROPIC_BASE_URL` in that process's environment
