@@ -2422,7 +2422,7 @@ form cards are 6; a connector's write left to the owner (mail, a chat message, a
 owner cards (such as `persona_settings`, `ask_user`, external connector writes, cloud host actions, `extension.ui`,
 native OS elicitations and owner-only terminal dialogs) stamp `proto.DecisionClass` at their producer (stripped on
 incoming runtime and node cards so untrusted callers cannot spoof it); owner-subscribed alerts and reminders (`todo_remind`,
-`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`) are kind 7; everything else —
+`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`, `weekly_review`) are kind 7; everything else —
 untagged pushes, untagged `persona_settings`, unclassified `ask_user`, internal Agent approvals, plans and questions, and
 `confirmOutbound` included — stays 0, and every push of kind 0 is a bug. A test holds every source constant to having a
 kind. Counts are
@@ -3080,8 +3080,10 @@ the next sweep continues a long import. A periodic source probe also detects rew
 Notifications are only hints: replaying an old notification cannot restore an abandoned generation. Covered ranges,
 the known source end and item completeness are distinct; a page answering a cursor past the source's end records
 that end, never the cursor. Missing older ranges fall back to the runtime; a cached
-offline page says `partial` when coverage or freshness is uncertain. Source failures never manufacture complete
-empty history. The disposable text-search index can be rebuilt without deleting durable messages.
+offline page says `partial` when coverage or freshness is uncertain. Durable fallback pages served while the machine
+is offline or after a source read fails also carry `fallback`, which the web client uses to show **Not live**. A fresh
+page can carry `partial` alone because of truncated content, lazy images, or missing older ranges. Source failures
+never manufacture complete empty history. The disposable text-search index can be rebuilt without deleting durable messages.
 Legacy conversations on current nodes are imported lazily using the same source IDs. A node/runtime that omits
 the protocol's history-generation token keeps the runtime read path; the manager does not invent durable coverage
 that could mix a rewritten transcript with an older one. It can be indexed once its normalized source contract is

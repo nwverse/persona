@@ -67,10 +67,14 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
           const from = sourceNames(a);
           const title = [w ? fullName : "", from.length ? tr("usage.sources_title", { sources: from.join(" · ") }) : "", a.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
           return (
-            <span key={item.key} data-usage-window={w ? item.key : undefined} className={cx("flex items-center gap-1.5", a.stale && "opacity-60")} title={title || undefined}>
-              <span className={ROW_NAME}>{name}</span>
-              {w && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{w.label}</span>}
-              <StripMeter remaining={remaining} barClass={TONE_BG[tone]} label={tr("usage.remaining_label", { name: fullName, percent: shown(remaining) })} />
+            // one line: the name, the bar and what is left, each in its own column, so every row's bar starts and its
+            // number ends at the same edge
+            <span key={item.key} data-usage-window={w ? item.key : undefined} className={cx("flex items-center gap-2", a.stale && "opacity-60")} title={title || undefined}>
+              <span className="flex w-20 shrink-0 items-baseline gap-1">
+                <span className={ROW_NAME}>{name}</span>
+                {w && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{w.label}</span>}
+              </span>
+              <span className="min-w-0 flex-1"><StripMeter remaining={remaining} barClass={TONE_BG[tone]} label={tr("usage.remaining_label", { name: fullName, percent: shown(remaining) })} /></span>
               <span className={cx(ROW_VALUE, "font-medium", a.stale ? "text-ink-2" : TONE_TEXT[tone])}>{tr("usage.left_short", { percent: shown(remaining) })}</span>
             </span>
           );
