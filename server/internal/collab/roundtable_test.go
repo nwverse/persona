@@ -325,3 +325,73 @@ func TestRoundtableMaxRoundsAndNoNewEvidenceGuardrails(t *testing.T) {
 		}
 	})
 }
+
+func TestRoundtableDraftAgendaReconcilesMentionWithoutOrphanRun(t *testing.T) {
+	ctx := context.Background()
+	store := collab.NewMemoryStore()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, store, clock, collabwire.RunPolicy{
+		Mode:    collabwire.RunPolicyModeRoundtable,
+		ChairID: "p_chair",
+	})
+	if _, err := eng.AddMember(ctx, collabwire.AddMemberRequest{
+		GroupID:       g.ID,
+		ParticipantID: "p_chair",
+		DisplayName:   "Chair",
+		Kind:          collabwire.ParticipantKindLeaderAgent,
+		Role:          collabwire.GroupMemberRoleChair,
+	}); err != nil {
+		t.Fatalf("AddMember(p_chair): %v", err)
+	}
+
+	rt, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{
+		GroupID:       g.ID,
+		Topic:         "Cache invalidation strategy",
+		Agenda:        []string{"Compare lease vs versioned keys"},
+		AutoConfirm:   false,
+		InitiatedByID: "p_owner",
+	})
+	if err != nil || rt.Status != collabwire.GroupRunStatusQueued || rt.RoundtablePhase != collabwire.RoundtablePhaseDraftAgenda {
+		t.Fatalf("StartRoundtable draft_agenda: %+v (%v)", rt, err)
+	}
+
+	// Posting an @mention during draft_agenda must NOT spawn a parallel linear run or issue any TurnPermit.
+	post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder add latency numbers to the agenda",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage during draft_agenda: %v", err)
+	}
+	if post.Run == nil || post.Run.ID != rt.ID || post.Run.Status != collabwire.GroupRunStatusQueued || post.Run.ActiveTurn != nil {
+		t.Fatalf("expected draft_agenda roundtable %s preserved with nil ActiveTurn, got %+v", rt.ID, post.Run)
+	}
+	grpNow, _ := eng.GetGroup(ctx, g.ID)
+	if grpNow.ActiveRunID != rt.ID {
+		t.Fatalf("expected group.ActiveRunID=%s unchanged, got %s", rt.ID, grpNow.ActiveRunID)
+	}
+	runs, err := store.ListRunsByGroup(ctx, g.ID)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected exactly 1 run in group, got %d (%v)", len(runs), err)
+	}
+
+	// Attempting to start a second roundtable while one is active must also be rejected.
+	if _, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{
+		GroupID:     g.ID,
+		Topic:       "Competing roundtable",
+		AutoConfirm: true,
+	}); !errors.Is(err, collab.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition when starting a competing roundtable, got %v", err)
+	}
+
+	// Confirming the agenda still proceeds cleanly, and Takeover stops it.
+	confirmed, err := eng.ConfirmRoundtableAgenda(ctx, g.ID, rt.ID, "p_chair", nil)
+	if err != nil || confirmed.ActiveTurn == nil || confirmed.RoundtablePhase != collabwire.RoundtablePhaseStatements {
+		t.Fatalf("ConfirmRoundtableAgenda: %+v (%v)", confirmed, err)
+	}
+	_, paused, err := eng.Takeover(ctx, g.ID, "p_owner", "cancelling roundtable")
+	if err != nil || paused == nil || paused.ID != rt.ID || paused.ActiveTurn != nil {
+		t.Fatalf("Takeover on confirmed roundtable: %+v (%v)", paused, err)
+	}
+}

@@ -532,3 +532,156 @@ func TestFileStorePersistenceAndConcurrentRaceSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestLinearActiveRunReconcilesNewMentionsWithoutParallelRun(t *testing.T) {
+	t.Run("queues_mention_onto_active_run_and_preserves_causal_budget", func(t *testing.T) {
+		ctx := context.Background()
+		clock := newFakeClock()
+		store := collab.NewMemoryStore()
+		eng, g, _ := setupStandardGroup(t, store, clock, collabwire.RunPolicy{
+			Mode:               collabwire.RunPolicyModeLinear,
+			MaxAutoHandoffs:    2,
+			MaxPingPongPerPair: 10,
+		})
+
+		first, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_coder start investigating",
+		})
+		if err != nil || first.Run == nil || first.Run.ActiveTurn == nil {
+			t.Fatalf("initial PostMessage: %+v (%v)", first, err)
+		}
+		run1ID := first.Run.ID
+		permit1 := *first.Run.ActiveTurn
+
+		// Second @mention while linear run is active must reconcile into run1 without issuing a second permit.
+		clock.Advance(time.Second)
+		second, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_reviewer please also review once coder finishes",
+		})
+		if err != nil {
+			t.Fatalf("second PostMessage: %v", err)
+		}
+		if second.Run == nil || second.Run.ID != run1ID {
+			t.Fatalf("expected second mention to reconcile into %s, got %+v", run1ID, second.Run)
+		}
+		if second.Run.ActiveTurn == nil || second.Run.ActiveTurn.TurnID != permit1.TurnID || second.Run.ActiveTurn.SpeakerID != "p_coder" {
+			t.Fatalf("expected single active permit unchanged (%+v), got %+v", permit1, second.Run.ActiveTurn)
+		}
+		if len(second.Run.PendingQueue) != 1 || second.Run.PendingQueue[0] != "p_reviewer" {
+			t.Fatalf("expected p_reviewer queued on existing run, got %v", second.Run.PendingQueue)
+		}
+		runs, err := store.ListRunsByGroup(ctx, g.ID)
+		if err != nil || len(runs) != 1 {
+			t.Fatalf("expected exactly 1 run in group (no orphan run), got %d (%v)", len(runs), err)
+		}
+		grpNow, _ := eng.GetGroup(ctx, g.ID)
+		if grpNow.ActiveRunID != run1ID {
+			t.Fatalf("expected group.ActiveRunID=%s preserved, got %s", run1ID, grpNow.ActiveRunID)
+		}
+
+		// Handoff 1 (CausalHops=1): coder -> reviewer
+		h1, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: permit1, Text: "@p_reviewer handoff 1"})
+		if err != nil {
+			t.Fatalf("handoff 1: %v", err)
+		}
+		// Handoff 2 (CausalHops=2): reviewer -> coder
+		h2, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: *h1.Run.ActiveTurn, Text: "@p_coder handoff 2"})
+		if err != nil {
+			t.Fatalf("handoff 2: %v", err)
+		}
+		// Mid-run human @mention must NOT reset CausalHops.
+		mid, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_reviewer check note",
+		})
+		if err != nil || mid.Run == nil || mid.Run.ID != run1ID || mid.Run.CausalHops != 2 {
+			t.Fatalf("expected CausalHops=2 preserved on %s, got %+v (%v)", run1ID, mid.Run, err)
+		}
+		// Handoff 3 (CausalHops=3 > MaxAutoHandoffs=2) MUST still trip causal_budget_exhausted.
+		h3, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: *h2.Run.ActiveTurn, Text: "@p_reviewer handoff 3"})
+		if err != nil {
+			t.Fatalf("handoff 3: %v", err)
+		}
+		if h3.Run.Status != collabwire.GroupRunStatusStopped || h3.Run.StopReason != collabwire.RunStopReasonCausalBudgetExhausted {
+			t.Fatalf("expected causal_budget_exhausted stop, got status=%s reason=%s", h3.Run.Status, h3.Run.StopReason)
+		}
+	})
+
+	t.Run("mid_run_mention_preserves_ping_pong_guardrail_and_takeover", func(t *testing.T) {
+		ctx := context.Background()
+		clock := newFakeClock()
+		store := collab.NewMemoryStore()
+		eng, g, _ := setupStandardGroup(t, store, clock, collabwire.RunPolicy{
+			Mode:               collabwire.RunPolicyModeLinear,
+			MaxAutoHandoffs:    10,
+			MaxPingPongPerPair: 2,
+		})
+
+		start, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_coder check",
+		})
+		if err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		r1, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: *start.Run.ActiveTurn, Text: "@p_reviewer ping 1"})
+		if err != nil {
+			t.Fatalf("r1: %v", err)
+		}
+		r2, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: *r1.Run.ActiveTurn, Text: "@p_coder pong 1"})
+		if err != nil {
+			t.Fatalf("r2: %v", err)
+		}
+		// Interleaved owner @mention must not break ping-pong detection.
+		if _, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_coder quick follow-up",
+		}); err != nil {
+			t.Fatalf("interleaved mention: %v", err)
+		}
+		r3, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: *r2.Run.ActiveTurn, Text: "@p_reviewer ping 2"})
+		if err != nil {
+			t.Fatalf("r3: %v", err)
+		}
+		r4, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: *r3.Run.ActiveTurn, Text: "@p_coder pong 2"})
+		if err != nil {
+			t.Fatalf("r4: %v", err)
+		}
+		if r4.Run.Status != collabwire.GroupRunStatusStopped || r4.Run.StopReason != collabwire.RunStopReasonPingPongGuardrail {
+			t.Fatalf("expected ping_pong_guardrail stop, got status=%s reason=%s", r4.Run.Status, r4.Run.StopReason)
+		}
+
+		// Start a new run, enqueue via second @mention, then Takeover must halt the single active run and quarantine its permit.
+		next, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_coder investigate",
+		})
+		if err != nil {
+			t.Fatalf("next run: %v", err)
+		}
+		activePermit := *next.Run.ActiveTurn
+		if _, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     "@p_reviewer standby",
+		}); err != nil {
+			t.Fatalf("enqueue standby: %v", err)
+		}
+		_, pausedRun, err := eng.Takeover(ctx, g.ID, "p_owner", "stop everything")
+		if err != nil || pausedRun == nil || pausedRun.ID != next.Run.ID || pausedRun.ActiveTurn != nil || len(pausedRun.PendingQueue) != 0 {
+			t.Fatalf("expected Takeover to stop single run %s, got %+v (%v)", next.Run.ID, pausedRun, err)
+		}
+		late, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: activePermit, Text: "late after takeover"})
+		if err != nil || !late.Quarantined || late.Run.ActiveTurn != nil {
+			t.Fatalf("expected late turn quarantined with no advance, got %+v (%v)", late, err)
+		}
+	})
+}

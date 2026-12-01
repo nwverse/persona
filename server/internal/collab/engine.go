@@ -61,7 +61,7 @@ type Engine struct {
 	messagingSinks []MessagingChangedSink
 }
 
-// NewEngine constructs an Engine backed by store.
+// NewEngine constructs an Engine backed by store, seeding its ID sequence from any persisted state in store.
 func NewEngine(store Store, opts ...EngineOption) *Engine {
 	if store == nil {
 		store = NewMemoryStore()
@@ -70,6 +70,9 @@ func NewEngine(store Store, opts ...EngineOption) *Engine {
 		store:    store,
 		clock:    func() time.Time { return time.Now().UTC() },
 		policies: defaultPolicyRegistry(),
+	}
+	if seed := seedStoreSeq(store); seed > 0 {
+		e.seq.Store(seed)
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -390,14 +393,22 @@ func (e *Engine) PostMessage(ctx context.Context, req collabwire.PostMessageRequ
 		At:        now,
 	})
 
-	// Visibility alone never wakes agents: without mentions (or when an active roundtable owns scheduling), return.
+	// Visibility alone never wakes agents: without mentions, return immediately.
 	if len(mentions) == 0 {
 		return collabwire.PostMessageResult{Message: stored}, nil
 	}
 	if g.ActiveRunID != "" {
-		if existingRun, found, err := e.store.GetRun(ctx, g.ActiveRunID); err == nil && found &&
-			existingRun.Status == collabwire.GroupRunStatusRunning &&
-			existingRun.Policy.Mode == collabwire.RunPolicyModeRoundtable {
+		existingRun, found, err := e.store.GetRun(ctx, g.ActiveRunID)
+		if err != nil {
+			return collabwire.PostMessageResult{}, err
+		}
+		// Reconcile against any in-flight run (running linear, running roundtable, or draft_agenda/queued roundtable)
+		// without spawning a parallel run or overwriting g.ActiveRunID. waiting_decision remains replaceable below.
+		if found && (existingRun.Status == collabwire.GroupRunStatusRunning || existingRun.Status == collabwire.GroupRunStatusQueued) {
+			if existingRun.Status == collabwire.GroupRunStatusRunning &&
+				existingRun.Policy.Mode == collabwire.RunPolicyModeLinear {
+				return e.reconcileLinearMentionLocked(ctx, &g, &existingRun, stored, mentions, members, now)
+			}
 			return collabwire.PostMessageResult{Message: stored, Run: &existingRun}, nil
 		}
 	}
@@ -471,6 +482,104 @@ func (e *Engine) PostMessage(ctx context.Context, req collabwire.PostMessageRequ
 	return collabwire.PostMessageResult{
 		Message:     stored,
 		Run:         &run,
+		RelayDrafts: relayDrafts,
+	}, nil
+}
+
+// reconcileLinearMentionLocked merges a new @-mention message into an already-running linear run without spawning a
+// parallel run, overwriting g.ActiveRunID, resetting CausalHops/ping-pong/wall-clock guardrails, or issuing a second
+// concurrent TurnPermit.
+func (e *Engine) reconcileLinearMentionLocked(
+	ctx context.Context,
+	g *collabwire.Group,
+	run *collabwire.GroupRun,
+	stored collabwire.GroupMessage,
+	mentions []collabwire.ParticipantID,
+	members []collabwire.GroupMember,
+	now time.Time,
+) (collabwire.PostMessageResult, error) {
+	if !run.DeadlineAt.IsZero() && now.After(run.DeadlineAt) {
+		if err := e.stopRunWithReasonLocked(ctx, g, run, collabwire.RunStopReasonTimeoutGuardrail, now); err != nil {
+			return collabwire.PostMessageResult{}, err
+		}
+		return collabwire.PostMessageResult{Message: stored, Run: run}, nil
+	}
+
+	stored.RunID = run.ID
+	if err := e.store.UpdateMessage(ctx, stored); err != nil {
+		return collabwire.PostMessageResult{}, err
+	}
+
+	autonomousTargets, relayDrafts, err := e.partitionMentionTargetsLocked(ctx, *g, stored.ID, mentions, members, now)
+	if err != nil {
+		return collabwire.PostMessageResult{}, err
+	}
+	if len(autonomousTargets) == 0 {
+		return collabwire.PostMessageResult{
+			Message:     stored,
+			Run:         run,
+			RelayDrafts: relayDrafts,
+		}, nil
+	}
+
+	if stored.SenderKind != collabwire.ParticipantKindHuman {
+		run.CausalHops++
+		if run.Policy.MaxAutoHandoffs > 0 && run.CausalHops > run.Policy.MaxAutoHandoffs {
+			if err := e.stopRunWithReasonLocked(ctx, g, run, collabwire.RunStopReasonCausalBudgetExhausted, now); err != nil {
+				return collabwire.PostMessageResult{}, err
+			}
+			return collabwire.PostMessageResult{Message: stored, Run: run, RelayDrafts: relayDrafts}, nil
+		}
+		runMessages, err := e.listRunMessagesLocked(ctx, g.ID, run.ID)
+		if err != nil {
+			return collabwire.PostMessageResult{}, err
+		}
+		for _, target := range autonomousTargets {
+			if run.Policy.MaxPingPongPerPair > 0 &&
+				countConsecutivePairPingPongs(runMessages, target) >= run.Policy.MaxPingPongPerPair {
+				if err := e.stopRunWithReasonLocked(ctx, g, run, collabwire.RunStopReasonPingPongGuardrail, now); err != nil {
+					return collabwire.PostMessageResult{}, err
+				}
+				return collabwire.PostMessageResult{Message: stored, Run: run, RelayDrafts: relayDrafts}, nil
+			}
+		}
+	}
+
+	changed := false
+	for _, target := range autonomousTargets {
+		if run.ActiveTurn != nil && run.ActiveTurn.SpeakerID == target {
+			continue
+		}
+		if !slices.Contains(run.PendingQueue, target) {
+			run.PendingQueue = append(run.PendingQueue, target)
+			changed = true
+		}
+	}
+	if run.ActiveTurn == nil && len(run.PendingQueue) > 0 {
+		nextSpeaker := run.PendingQueue[0]
+		run.PendingQueue = slices.Clone(run.PendingQueue[1:])
+		permit := e.issuePermitLocked(g.ID, run.ID, run.Epoch, nextSpeaker, run.CurrentRound, now, run.DeadlineAt)
+		run.ActiveTurn = &permit
+		changed = true
+		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindTurnIssued,
+			GroupID: g.ID,
+			RunID:   run.ID,
+			TurnID:  permit.TurnID,
+			Epoch:   permit.Epoch,
+			Detail:  "issued linear turn to " + string(nextSpeaker),
+			At:      now,
+		})
+	}
+	if changed {
+		run.UpdatedAt = now
+		if err := e.store.PutRun(ctx, *run); err != nil {
+			return collabwire.PostMessageResult{}, err
+		}
+	}
+	return collabwire.PostMessageResult{
+		Message:     stored,
+		Run:         run,
 		RelayDrafts: relayDrafts,
 	}, nil
 }
@@ -839,6 +948,16 @@ func (e *Engine) StartRoundtable(ctx context.Context, req collabwire.StartRoundt
 	}
 	if !ok {
 		return collabwire.GroupRun{}, fmt.Errorf("%w: group %s", ErrNotFound, req.GroupID)
+	}
+	if g.ActiveRunID != "" {
+		existingRun, found, err := e.store.GetRun(ctx, g.ActiveRunID)
+		if err != nil {
+			return collabwire.GroupRun{}, err
+		}
+		if found && (existingRun.Status == collabwire.GroupRunStatusRunning || existingRun.Status == collabwire.GroupRunStatusQueued) {
+			return collabwire.GroupRun{}, fmt.Errorf("%w: group %s already has active run %s (%s)",
+				ErrInvalidTransition, g.ID, existingRun.ID, existingRun.Status)
+		}
 	}
 	members, err := e.store.ListMembers(ctx, g.ID)
 	if err != nil {

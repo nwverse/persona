@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -392,5 +394,228 @@ func TestPhase1E2ELinearRoundtableGuardrailsOrgAndMessagingHTTP(t *testing.T) {
 	})
 	if !hasChairSummary {
 		t.Fatal("expected Chair summary decoration preserved across restart")
+	}
+}
+
+func seqSuffix(t *testing.T, id string) uint64 {
+	t.Helper()
+	idx := strings.LastIndexByte(id, '_')
+	if idx < 0 || idx+1 >= len(id) {
+		t.Fatalf("expected numeric suffix in ID %q", id)
+	}
+	n, err := strconv.ParseUint(id[idx+1:], 10, 64)
+	if err != nil {
+		t.Fatalf("parse numeric suffix in ID %q: %v", id, err)
+	}
+	return n
+}
+
+func TestFileStoreRestartSeedsSequenceAndRejectsDuplicateMessageID(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	snapPath := filepath.Join(t.TempDir(), "seq_restart.json")
+
+	store1, err := collab.NewFileStore(snapPath)
+	if err != nil {
+		t.Fatalf("NewFileStore(1): %v", err)
+	}
+	eng1 := collab.NewEngine(store1, collab.WithClock(clock.Now))
+
+	// Create entities using auto-generated IDs across groups, messages, runs, turns, org nodes, edges, objectives, KRs, and todo links.
+	g, err := eng1.CreateGroup(ctx, collabwire.CreateGroupRequest{
+		Name:          "Restart Durability",
+		Visibility:    collabwire.GroupVisibilityPrivate,
+		DefaultPolicy: collabwire.RunPolicy{Mode: collabwire.RunPolicyModeLinear},
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	for _, m := range []collabwire.AddMemberRequest{
+		{GroupID: g.ID, ParticipantID: "p_owner", DisplayName: "Owner", Kind: collabwire.ParticipantKindHuman, Role: collabwire.GroupMemberRoleOwner},
+		{GroupID: g.ID, ParticipantID: "p_coder", DisplayName: "Coder", Kind: collabwire.ParticipantKindCodingAgent, Role: collabwire.GroupMemberRoleMember},
+	} {
+		if _, err := eng1.AddMember(ctx, m); err != nil {
+			t.Fatalf("AddMember(%s): %v", m.ParticipantID, err)
+		}
+	}
+
+	post1, err := eng1.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder first run before restart",
+	})
+	if err != nil || post1.Run == nil || post1.Run.ActiveTurn == nil {
+		t.Fatalf("post1: %+v (%v)", post1, err)
+	}
+	turn1, err := eng1.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: *post1.Run.ActiveTurn,
+		Text:   "done before restart",
+	})
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+
+	orgRoot, err := eng1.CreateOrgNode(ctx, collabwire.CreateOrgNodeRequest{Name: "Root Org", Kind: collabwire.OrgNodeKindOrganization})
+	if err != nil {
+		t.Fatalf("CreateOrgNode(root): %v", err)
+	}
+	orgTeam, err := eng1.CreateOrgNode(ctx, collabwire.CreateOrgNodeRequest{Name: "Team A", Kind: collabwire.OrgNodeKindTeam})
+	if err != nil {
+		t.Fatalf("CreateOrgNode(team): %v", err)
+	}
+	edge1, err := eng1.AddReportingEdge(ctx, collabwire.AddReportingEdgeRequest{
+		ChildNodeID: orgTeam.ID, ParentNodeID: orgRoot.ID, Kind: collabwire.OrgEdgeKindReporting, CycleID: "2026-Q4",
+	})
+	if err != nil {
+		t.Fatalf("AddReportingEdge(1): %v", err)
+	}
+	obj1, err := eng1.CreateObjective(ctx, collabwire.CreateObjectiveRequest{
+		OrgNodeID: orgTeam.ID, CycleID: "2026-Q4", Title: "Ship Phase 1",
+	})
+	if err != nil {
+		t.Fatalf("CreateObjective(1): %v", err)
+	}
+	kr1, err := eng1.UpsertKeyResult(ctx, collabwire.UpsertKeyResultRequest{
+		ObjectiveID: obj1.ID, Title: "Zero duplicate IDs", Unit: "count",
+	})
+	if err != nil {
+		t.Fatalf("UpsertKeyResult(1): %v", err)
+	}
+	wlink1, _, err := eng1.LinkTodo(ctx, collabwire.LinkTodoRequest{
+		TodoID: "todo_restart_1", GroupID: g.ID, OrgNodeID: orgTeam.ID, KeyResultID: kr1.ID,
+	})
+	if err != nil {
+		t.Fatalf("LinkTodo(1): %v", err)
+	}
+
+	beforeIDs := []string{
+		string(g.ID), string(post1.Message.ID), string(post1.Run.ID), string(post1.Run.ActiveTurn.TurnID),
+		string(turn1.Message.ID), string(orgRoot.ID), string(orgTeam.ID), string(edge1.ID),
+		string(obj1.ID), string(kr1.ID), string(wlink1.ID),
+	}
+	var maxBefore uint64
+	for _, id := range beforeIDs {
+		if n := seqSuffix(t, id); n > maxBefore {
+			maxBefore = n
+		}
+	}
+
+	// First restart: directly reload persisted snapshot (carrying seq_high_water).
+	store2, err := collab.NewFileStore(snapPath)
+	if err != nil {
+		t.Fatalf("NewFileStore(2): %v", err)
+	}
+	if store2.SeqHighWater() < maxBefore {
+		t.Fatalf("expected SeqHighWater >= %d, got %d", maxBefore, store2.SeqHighWater())
+	}
+	eng2 := collab.NewEngine(store2, collab.WithClock(clock.Now))
+
+	clock.Advance(time.Second)
+	post2, err := eng2.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "@p_coder second run after restart",
+	})
+	if err != nil || post2.Run == nil || post2.Run.ActiveTurn == nil {
+		t.Fatalf("post2: %+v (%v)", post2, err)
+	}
+	orgTeam2, err := eng2.CreateOrgNode(ctx, collabwire.CreateOrgNodeRequest{Name: "Team B", Kind: collabwire.OrgNodeKindTeam})
+	if err != nil {
+		t.Fatalf("CreateOrgNode(team2): %v", err)
+	}
+	edge2, err := eng2.AddReportingEdge(ctx, collabwire.AddReportingEdgeRequest{
+		ChildNodeID: orgTeam2.ID, ParentNodeID: orgRoot.ID, Kind: collabwire.OrgEdgeKindReporting, CycleID: "2026-Q4",
+	})
+	if err != nil {
+		t.Fatalf("AddReportingEdge(2): %v", err)
+	}
+
+	// Verify every newly generated ID is strictly greater than maxBefore and nothing was overwritten.
+	afterIDs := []string{
+		string(post2.Message.ID), string(post2.Run.ID), string(post2.Run.ActiveTurn.TurnID),
+		string(orgTeam2.ID), string(edge2.ID),
+	}
+	var maxAfter uint64
+	for _, id := range afterIDs {
+		n := seqSuffix(t, id)
+		if n <= maxBefore {
+			t.Fatalf("post-restart ID %q (seq=%d) collided with or fell below pre-restart high water %d", id, n, maxBefore)
+		}
+		if n > maxAfter {
+			maxAfter = n
+		}
+	}
+	if oldRun, err := eng2.GetRun(ctx, post1.Run.ID); err != nil || oldRun.Status != collabwire.GroupRunStatusConverged {
+		t.Fatalf("expected pre-restart run %s preserved, got %+v (%v)", post1.Run.ID, oldRun, err)
+	}
+	if nodes, err := eng2.ListOrgNodes(ctx); err != nil || len(nodes) != 3 {
+		t.Fatalf("expected all 3 org nodes preserved without overwrite, got %d (%v)", len(nodes), err)
+	}
+	if edges, err := eng2.ListReportingHistory(ctx, "2026-Q4", false); err != nil || len(edges) != 2 {
+		t.Fatalf("expected both reporting edges preserved, got %d (%v)", len(edges), err)
+	}
+	msgs, _, _, err := eng2.ListGroupMessages(ctx, g.ID, 0, 0, 50)
+	if err != nil || len(msgs) != 3 {
+		t.Fatalf("expected 3 messages preserved, got %d (%v)", len(msgs), err)
+	}
+	seenMsgIDs := map[collabwire.GroupMessageID]bool{}
+	for _, m := range msgs {
+		if seenMsgIDs[m.ID] {
+			t.Fatalf("duplicate message ID %s found in group log", m.ID)
+		}
+		seenMsgIDs[m.ID] = true
+	}
+
+	// Second restart: strip seq_high_water from JSON on disk to verify fallback scanning of existing entity IDs.
+	rawSnap, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	var snapObj map[string]any
+	if err := json.Unmarshal(rawSnap, &snapObj); err != nil {
+		t.Fatalf("decode raw snapshot: %v", err)
+	}
+	delete(snapObj, "seq_high_water")
+	stripped, err := json.Marshal(snapObj)
+	if err != nil {
+		t.Fatalf("marshal stripped snapshot: %v", err)
+	}
+	if err := os.WriteFile(snapPath, stripped, 0o600); err != nil {
+		t.Fatalf("write stripped snapshot: %v", err)
+	}
+
+	store3, err := collab.NewFileStore(snapPath)
+	if err != nil {
+		t.Fatalf("NewFileStore(3): %v", err)
+	}
+	if store3.SeqHighWater() < maxAfter {
+		t.Fatalf("expected legacy snapshot scan to seed SeqHighWater >= %d, got %d", maxAfter, store3.SeqHighWater())
+	}
+	eng3 := collab.NewEngine(store3, collab.WithClock(clock.Now))
+	clock.Advance(time.Second)
+	post3, err := eng3.PostMessage(ctx, collabwire.PostMessageRequest{
+		GroupID:  g.ID,
+		SenderID: "p_owner",
+		Text:     "plain note after legacy-format reload",
+	})
+	if err != nil {
+		t.Fatalf("post3: %v", err)
+	}
+	if n := seqSuffix(t, string(post3.Message.ID)); n <= maxAfter {
+		t.Fatalf("expected post3 message ID %q > %d", post3.Message.ID, maxAfter)
+	}
+
+	// AppendMessage must reject duplicate message IDs explicitly.
+	if _, _, err := store3.AppendMessage(ctx, collabwire.GroupMessage{
+		ID:         post1.Message.ID,
+		GroupID:    g.ID,
+		SenderID:   "p_owner",
+		SenderName: "Owner",
+		SenderKind: collabwire.ParticipantKindHuman,
+		Kind:       collabwire.GroupMessageKindStatement,
+		Text:       "forged duplicate message id",
+		CreatedAt:  clock.Now(),
+	}); !errors.Is(err, collab.ErrDuplicateEntity) {
+		t.Fatalf("expected ErrDuplicateEntity for duplicate message ID %s, got %v", post1.Message.ID, err)
 	}
 }

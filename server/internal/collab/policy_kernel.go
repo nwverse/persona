@@ -103,7 +103,10 @@ func buildScopedTurnContext(group collabwire.Group, run collabwire.GroupRun, per
 func countConsecutivePairPingPongs(runMessages []collabwire.GroupMessage, nextTarget collabwire.ParticipantID) int {
 	var chain []collabwire.ParticipantID
 	for _, m := range runMessages {
-		if m.ReturnedAfterTakeover || m.Kind == collabwire.GroupMessageKindSystem || m.Kind == collabwire.GroupMessageKindRelayDraft {
+		if m.ReturnedAfterTakeover ||
+			m.SenderKind == collabwire.ParticipantKindHuman ||
+			m.Kind == collabwire.GroupMessageKindSystem ||
+			m.Kind == collabwire.GroupMessageKindRelayDraft {
 			continue
 		}
 		chain = append(chain, m.SenderID)

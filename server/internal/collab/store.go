@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/collabwire"
@@ -65,6 +67,7 @@ type Store interface {
 }
 
 type persistedSnapshot struct {
+	SeqHighWater  uint64                                                                     `json:"seq_high_water,omitempty"`
 	Groups        map[collabwire.GroupID]collabwire.Group                                    `json:"groups"`
 	Members       map[collabwire.GroupID]map[collabwire.ParticipantID]collabwire.GroupMember `json:"members"`
 	Runs          map[collabwire.GroupRunID]collabwire.GroupRun                              `json:"runs"`
@@ -112,8 +115,154 @@ func NewFileStore(path string) (*MemoryStore, error) {
 			return nil, fmt.Errorf("collab: decode store snapshot %s: %w", path, err)
 		}
 		ensureSnapshotMaps(&s.state)
+		s.state.SeqHighWater = scanSnapshotMaxSeq(s.state)
 	}
 	return s, nil
+}
+
+// SeqHighWater returns the highest numeric ID sequence watermark observed in this store.
+func (s *MemoryStore) SeqHighWater() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.SeqHighWater
+}
+
+func (s *MemoryStore) observeIDLocked(ids ...string) {
+	for _, id := range ids {
+		if v := parseTrailingSeq(id); v > s.state.SeqHighWater {
+			s.state.SeqHighWater = v
+		}
+	}
+}
+
+func parseTrailingSeq(id string) uint64 {
+	idx := strings.LastIndexByte(id, '_')
+	if idx < 0 || idx+1 >= len(id) {
+		return 0
+	}
+	n, err := strconv.ParseUint(id[idx+1:], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func scanSnapshotMaxSeq(snap persistedSnapshot) uint64 {
+	high := snap.SeqHighWater
+	consider := func(id string) {
+		if v := parseTrailingSeq(id); v > high {
+			high = v
+		}
+	}
+	for id, g := range snap.Groups {
+		consider(string(id))
+		consider(string(g.ActiveRunID))
+	}
+	for id, r := range snap.Runs {
+		consider(string(id))
+		if r.ActiveTurn != nil {
+			consider(string(r.ActiveTurn.TurnID))
+		}
+	}
+	for _, log := range snap.Messages {
+		for _, m := range log {
+			consider(string(m.ID))
+			consider(string(m.RunID))
+			consider(string(m.TurnID))
+			for _, ann := range m.Annotations {
+				consider(string(ann.ID))
+			}
+		}
+	}
+	for _, res := range snap.TurnOutcomes {
+		consider(string(res.Message.ID))
+		consider(string(res.Run.ID))
+		if res.Run.ActiveTurn != nil {
+			consider(string(res.Run.ActiveTurn.TurnID))
+		}
+		for _, d := range res.RelayDrafts {
+			consider(string(d.ID))
+		}
+	}
+	for id := range snap.OrgNodes {
+		consider(string(id))
+	}
+	for id := range snap.Edges {
+		consider(string(id))
+	}
+	for id := range snap.Objectives {
+		consider(string(id))
+	}
+	for id := range snap.KeyResults {
+		consider(string(id))
+	}
+	for _, link := range snap.TodoLinks {
+		consider(string(link.ID))
+	}
+	return high
+}
+
+func seedStoreSeq(store Store) uint64 {
+	if ss, ok := store.(interface{ SeqHighWater() uint64 }); ok {
+		return ss.SeqHighWater()
+	}
+	ctx := context.Background()
+	var high uint64
+	consider := func(id string) {
+		if v := parseTrailingSeq(id); v > high {
+			high = v
+		}
+	}
+	if groups, err := store.ListGroups(ctx); err == nil {
+		for _, g := range groups {
+			consider(string(g.ID))
+			consider(string(g.ActiveRunID))
+			if runs, err := store.ListRunsByGroup(ctx, g.ID); err == nil {
+				for _, r := range runs {
+					consider(string(r.ID))
+					if r.ActiveTurn != nil {
+						consider(string(r.ActiveTurn.TurnID))
+					}
+				}
+			}
+			if msgs, _, _, err := store.ListMessages(ctx, g.ID, 0, 0, 100_000); err == nil {
+				for _, m := range msgs {
+					consider(string(m.ID))
+					consider(string(m.RunID))
+					consider(string(m.TurnID))
+					for _, ann := range m.Annotations {
+						consider(string(ann.ID))
+					}
+				}
+			}
+		}
+	}
+	if nodes, err := store.ListOrgNodes(ctx); err == nil {
+		for _, n := range nodes {
+			consider(string(n.ID))
+		}
+	}
+	if edges, err := store.ListReportingEdges(ctx, "", false); err == nil {
+		for _, e := range edges {
+			consider(string(e.ID))
+		}
+	}
+	if objs, err := store.ListObjectives(ctx, "", ""); err == nil {
+		for _, o := range objs {
+			consider(string(o.ID))
+		}
+	}
+	if krs, err := store.ListKeyResults(ctx, ""); err == nil {
+		for _, kr := range krs {
+			consider(string(kr.ID))
+		}
+	}
+	if links, err := store.ListTodoLinks(ctx, collabwire.TodoLinkFilter{}); err == nil {
+		for _, l := range links {
+			consider(string(l.ID))
+		}
+	}
+	return high
 }
 
 func emptySnapshot() persistedSnapshot {
@@ -195,6 +344,7 @@ func (s *MemoryStore) PutGroup(_ context.Context, g collabwire.Group) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Groups[g.ID] = cloneViaJSON(g)
+	s.observeIDLocked(string(g.ID), string(g.ActiveRunID))
 	return s.flushLocked()
 }
 
@@ -277,6 +427,10 @@ func (s *MemoryStore) PutRun(_ context.Context, r collabwire.GroupRun) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Runs[r.ID] = cloneViaJSON(r)
+	s.observeIDLocked(string(r.ID))
+	if r.ActiveTurn != nil {
+		s.observeIDLocked(string(r.ActiveTurn.TurnID))
+	}
 	return s.flushLocked()
 }
 
@@ -312,7 +466,7 @@ func (s *MemoryStore) ListRunsByGroup(_ context.Context, groupID collabwire.Grou
 }
 
 // AppendMessage appends m with a monotonically increasing per-group position, deduplicating by (group_id, client_id)
-// when ClientID is non-empty (returning dedupeHit=true and the existing stored message).
+// when ClientID is non-empty (returning dedupeHit=true and the existing stored message) and rejecting duplicate message IDs.
 func (s *MemoryStore) AppendMessage(_ context.Context, m collabwire.GroupMessage) (collabwire.GroupMessage, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -321,6 +475,15 @@ func (s *MemoryStore) AppendMessage(_ context.Context, m collabwire.GroupMessage
 		for _, existing := range log {
 			if existing.ClientID == m.ClientID {
 				return cloneViaJSON(existing), true, nil
+			}
+		}
+	}
+	if m.ID != "" {
+		for _, groupLog := range s.state.Messages {
+			for _, existing := range groupLog {
+				if existing.ID == m.ID {
+					return collabwire.GroupMessage{}, false, fmt.Errorf("%w: message %s", ErrDuplicateEntity, m.ID)
+				}
 			}
 		}
 	}
@@ -334,6 +497,10 @@ func (s *MemoryStore) AppendMessage(_ context.Context, m collabwire.GroupMessage
 	}
 	stored := cloneViaJSON(m)
 	s.state.Messages[m.GroupID] = append(log, stored)
+	s.observeIDLocked(string(stored.ID), string(stored.RunID), string(stored.TurnID))
+	for _, ann := range stored.Annotations {
+		s.observeIDLocked(string(ann.ID))
+	}
 	if g, ok := s.state.Groups[m.GroupID]; ok {
 		if m.CreatedAt.After(g.UpdatedAt) {
 			g.UpdatedAt = m.CreatedAt
@@ -355,6 +522,10 @@ func (s *MemoryStore) UpdateMessage(_ context.Context, m collabwire.GroupMessage
 			m.Position = log[i].Position
 			log[i] = cloneViaJSON(m)
 			s.state.Messages[m.GroupID] = log
+			s.observeIDLocked(string(m.ID), string(m.RunID), string(m.TurnID))
+			for _, ann := range m.Annotations {
+				s.observeIDLocked(string(ann.ID))
+			}
 			return s.flushLocked()
 		}
 	}
@@ -433,6 +604,13 @@ func (s *MemoryStore) RecordTurnOutcome(_ context.Context, permit collabwire.Tur
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.TurnOutcomes[turnReceiptKey(permit.RunID, permit.Epoch, permit.TurnID)] = cloneViaJSON(res)
+	s.observeIDLocked(string(permit.RunID), string(permit.TurnID), string(res.Message.ID), string(res.Run.ID))
+	if res.Run.ActiveTurn != nil {
+		s.observeIDLocked(string(res.Run.ActiveTurn.TurnID))
+	}
+	for _, d := range res.RelayDrafts {
+		s.observeIDLocked(string(d.ID))
+	}
 	return s.flushLocked()
 }
 
@@ -466,6 +644,7 @@ func (s *MemoryStore) PutOrgNode(_ context.Context, n collabwire.OrgNode) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.OrgNodes[n.ID] = cloneViaJSON(n)
+	s.observeIDLocked(string(n.ID))
 	return s.flushLocked()
 }
 
@@ -496,6 +675,7 @@ func (s *MemoryStore) PutReportingEdge(_ context.Context, e collabwire.Reporting
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Edges[e.ID] = cloneViaJSON(e)
+	s.observeIDLocked(string(e.ID))
 	return s.flushLocked()
 }
 
@@ -525,6 +705,7 @@ func (s *MemoryStore) PutObjective(_ context.Context, obj collabwire.Objective) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Objectives[obj.ID] = cloneViaJSON(obj)
+	s.observeIDLocked(string(obj.ID))
 	return s.flushLocked()
 }
 
@@ -561,6 +742,7 @@ func (s *MemoryStore) PutKeyResult(_ context.Context, kr collabwire.KeyResult) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.KeyResults[kr.ID] = cloneViaJSON(kr)
+	s.observeIDLocked(string(kr.ID))
 	return s.flushLocked()
 }
 
@@ -655,6 +837,7 @@ func (s *MemoryStore) PutTodoLink(_ context.Context, link collabwire.CollabTodoL
 	}
 	stored := cloneViaJSON(link)
 	s.state.TodoLinks = append(s.state.TodoLinks, stored)
+	s.observeIDLocked(string(stored.ID))
 	if err := s.flushLocked(); err != nil {
 		return collabwire.CollabTodoLink{}, false, err
 	}
