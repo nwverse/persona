@@ -529,7 +529,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			seen[s.SessionID] = true
 		}
 	}
-	for _, s := range n.claudeSessions(n.liveClaudes(), seen, livePanes) { // claudes outside Persona's panes (claudebg.go)
+	for _, s := range n.claudeSessions(n.liveClaudesIn(pass), seen, livePanes) { // claudes outside Persona's panes (claudebg.go)
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -622,7 +622,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	parents, origins := n.offlineDesktop()
 	linkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
 	linkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
-	linkHerdrChildren(out, agents)             // herdr's sub-agent terminals under the session of the terminal that started them
+	linkHostChildren(out, agents)              // herdr's sub-agent terminals and Orca's workers under the pane that started them
 	linkOrcaBotRuns(out, n.orcaBotHomes())     // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
 	placeClaudeDesktop(out, origins, n.home)   // and in their projects (#8521)
 	n.joinFolderSpaces(out)                    // one folder, one space, whichever app placed a session there (folderspace.go)
@@ -697,8 +697,12 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
 	}
-	s.BypassAvailable, _ = n.canBypassKnown(nil, s.SessionID) // modes.go claudeCanBypass
-	n.modeRestartRow(s)                                       // mode_restart.go
+	if (s.Agent == "" || s.Agent == "claude") && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
+		s.BypassAvailable, _ = n.canBypassKnownIn(nil, s.SessionID, pass) // modes.go claudeCanBypass
+	} else {
+		s.BypassAvailable = n.hooks.canBypass(s.SessionID)
+	}
+	n.modeRestartRow(s) // mode_restart.go
 	n.ultracodeRow(s, pass)
 	n.wakeEffortChange(s)
 	n.assistantRewindCaps(s, st, pass)

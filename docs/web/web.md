@@ -264,7 +264,7 @@ The browser check opens Overview, permission/plan cards, green/orange/AI workflo
   `--shots` takes the screenshots below in English, wide and phone width, light and dark; without `--channel` it drives Playwright's own Chromium (a Linux machine), and `--inter` points at the Inter font files a machine without Inter needs for the shots to look like the app.
   Engine host sets (#2576: the machine page's checklist, Make default, none enabled, Revert, Save sending `{hosts, default}`, New Agent's "Open in",
   "Also open in …"): start the mock hub with `MOCK_ENGINE_SETS=1`, then run
-  `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>]` (wide / narrow × light / dark).
+  `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>] [--part new-agent]` (wide / narrow × light / dark; `--part new-agent` checks New Agent's Open in alone: Paseo's own launchers for `?host=paseo`, the note when a pick goes back to its default, the pick back with Orca, #19313; `--channel chromium` drives Playwright's own browser).
   New agent's recent setups (#2134: two starts remembered, the cards with an offline and a Full access one, a tap filling every field without starting, the ⋯ removing one and clearing them): start the mock hub with `MOCK_MANAGERS=1` (else the MacBook is another manager's) and `npx vite`, then run
   `node web/e2e/recent-setups.mjs <web URL> --hub <mock hub URL> [--shots <dir>] [--channel msedge]` (wide / phone width × light / dark).
   A to-do's due date, reminder and priority (#1683: the Tasks list's line, the detail's editor, changes reaching the hub): start the mock hub and `npx vite`, then run
@@ -669,6 +669,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     - **Links.** A link to a side (`/s/<machine>/<side>`, its card in Needs you or the Inbox, a notification) opens the parent's page with the panel on that side, at any width (`App.tsx` `sideTarget`, `askSide`); a link to a row of a side's own opens the same, the side's chat at that row's card. A ⌘K search hit in a folded side comes back as its parent's row, the side named in that row's `search_hits[<id>].hit_session_id` (`lib/runtime-search.ts`, read through `searchHitSide`), and opens the same way. The panel can land the side's conversation at a message (`at`, ChatView `landAt`); an Agent's search hit carries none on the web yet, so it opens at the side's latest message.
     - **Without the feature** none of this shows: sides are rows, nested as above, and their cards their own.
     - **Fixture.** `MOCK_SIDE_SESSIONS=1` (the PR review with three side sessions: a /btw question waiting on a question card, a side chat, and a stopped side of that side chat; `MOCK_SIDE_FOLD=0` for the older hub); `scripts/test/web_side_sessions_e2e.py` checks the list, the header control, the panel, the request's one home and a deep link at 1280 and 390 px, light and dark, and takes the screenshots in `docs/web/screenshots/side-panel/` ([wide, light](screenshots/side-panel/wide-light-panel.png), [phone, dark](screenshots/side-panel/narrow-dark-panel.png)).
+    - **Orca workers** (#4575). The node names an Orca worker's coordinator as its `parent_agent_id` (`docs/integrations/orca.md` "Mapping"), so the workers are this panel's sides with no web code of their own. `MOCK_ORCA_WORKERS=1` (`scripts/mock/orca_workers_mock.py`: a coordinator with two workers in worktrees of their own, one of which dispatched a third; `MOCK_ORCA_WORKERS=before` lists them as peers, as a node before #4575 did); `node web/e2e/orca-workers.mjs <web URL> <artifact directory> [--before]` checks that no worker is a row, the coordinator's Side sessions count and panel, at 1280 and 390 px, light and dark.
   - **Line-based rendering** (#433, `chatLines()` / `buildBlocks()` following iOS `ChatLines` and `ChatBlock.build`, `views/chat/Lines.tsx`): messages inserted while working join the current turn; a finished turn with several messages is also drawn message by message as back-and-forth (#2512); **Interrupted** is its own centered line; messages from other sessions are "From X" cards, and `/loop` wake-ups are a small strip.
     Task notifications, scheduled tasks and wake-ups the hub sends to the model (`docs/protocol/protocol.md` "Messages Persona injects", `lib/injected.ts`) are not user bubbles: a centered line "Task "x" finished" that opens the task; the scheduled-task line opens the task's request; they are not matched against pending messages.
     An expanded tool step shows its reported token count, duration and optional time to first token as one line of metadata. The token count's tooltip gives its breakdown.
@@ -3400,6 +3401,14 @@ and Android follow in #5117.
   box says "{launcher} can't run on {computer}, so its default is used" (Cindy: a choice the target can't run falls back
   to its default). Following Model settings stays following; a choice the sheet merely restored gives way to the next
   computer's own (its default and latest setup, #2134); a recent setup card brings its own.
+- **Another engine** (#19313, `lib/new-agent-host.ts`): on a computer with several engines, picking another one in **Open
+  in**, or a workspace of another engine, reads that host's launchers (`machineLaunchers(mid, { host })`,
+  `GET /api/v1/machines/{mid}/launchers?host=`; the default's without `host`), once per computer and host while the sheet
+  is open. Until they are in, the pill keeps the current choice with its spinner, off, and Start waits (no other list
+  flashes in); a failed read is the line under the box with **Retry**, which reads that host's list again. A launcher picked
+  that the new list has stays; one it lacks gives way to that host's default with the same line under the box, "{launcher}
+  can't run in {engine}, so its default is used", and comes back with its model and effort on a host that has it, until
+  something else is picked. Effort and permission mode are checked against the launcher that runs as for any change.
 - **What a start sends** is unchanged: `POST /api/v1/sessions` with `launcher`, `model` and `effort` as `startPicks`
   decides them; with untouched settings none of them.
 - **Deviations from Cindy**: a Persona launcher is a provider and an engine at once, so another engine is another

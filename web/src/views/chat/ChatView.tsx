@@ -79,7 +79,7 @@ import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { switchRefused } from "../../lib/session-models";
 import { mediaMatches, NARROW, NO_HOVER, PHONE, SHORT, useFinePointer, useMedia } from "../../lib/viewport";
-import { UserBubble } from "./SegmentView";
+import { Answer, UserBubble } from "./SegmentView";
 import { LatestMessageTime } from "./latest-message-time";
 import { scrollsAFold } from "./fold-scroll";
 import type { CommentMarks as CommentMarksComponent } from "./CommentMarks";
@@ -158,6 +158,7 @@ import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/dec
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
+import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
 import { askChoice } from "../../lib/node-ask";
 import type { RewindEditIntent, RewindEditSnapshot } from "./RewindEditController";
 
@@ -2040,9 +2041,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
-  // the last exchange while the chat is at work, even while a message of yours on its way draws it finished (live needs
-  // !outgoing above): its words get no reply bar until the work is over (#5314, SegmentView `busy`)
-  const busySegment = useMemo(() => (lastLive ? lines.findLast((line) => line.kind === "segment")?.id : undefined), [lastLive, lines]);
+  // A pending send belongs to the next exchange. Keep the completed reply and its translation usable
+  // until that prompt reaches the transcript, matching chatLines' outgoing guard above.
+  const busySegment = useMemo(() => (lastLive && !outgoing ? lines.findLast((line) => line.kind === "segment")?.id : undefined), [lastLive, outgoing, lines]);
   // the last two exchanges are always drawn (the one going on, the one just done); those before them skip drawing while
   // off screen (SegmentView `offscreen`). Not on a touch-only screen: a script moving the view (keeping it still as one
   // is drawn) can stop a fling there.
@@ -2461,6 +2462,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const current = beginNavigation();
     landTarget(anchor.item, true, () => current() && active(), { anchor, flash });
   }, [beginNavigation, landTarget]);
+  const jumpToTopicItem = useCallback((itemId: string) => {
+    landTarget(itemId, true, beginNavigation());
+  }, [beginNavigation, landTarget]);
   // a message to open the chat at: a search hit's (`?at=`, #6283) or a forward card's original (#3899, lib/forward.ts
   // jumpWhenOpen). Brought into view once the transcript is in and holds it; one further up is paged back for, as "Load
   // earlier and keep searching" does (at most SEARCH_PAGES pages, the reader scrolling away or another landing stops
@@ -2484,7 +2488,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   ));
   // After the end marker the last reply can still be waiting for its item. Its text stays visible
   // without keeping the exchange working, even if the host already reported completion.
-  const wordsFor = (line: ChatLine) => !detached && (line.kind === "segment" || line.kind === "supervision") &&
+  // Before the prompt's echo arrives, its reply follows the local bubble instead of replacing the last saved answer.
+  const pendingReply = !detached && !viewingHistory && outgoing > 0 && Boolean(replyPreview) && (streaming || (streamEnded && canShowPreview));
+  const wordsFor = (line: ChatLine) => !detached && !outgoing && (line.kind === "segment" || line.kind === "supervision") &&
     ((line.live && streaming) || (line === lastLine && streamEnded && canShowPreview)) ? replyPreview || undefined : undefined;
   // "Retry" on the error banner and the failure note: sends "continue" alone, not what is in the box. Whether it went:
   // deliver can refuse without leaving a bubble (the setup gate, a row that cannot send, a refused launcher switch)
@@ -2952,6 +2958,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       />}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
+      {isAssistant && !embedded && !notFound && (
+        <ConversationTopicsSlot
+          key={`${mid}/${sid}`}
+          sid={sid}
+          mid={mid}
+          manager={session?.manager ?? assistantManager}
+          persistentFallback={isMain || directionName !== undefined}
+          onJumpToItem={jumpToTopicItem}
+          onOpenTodo={openTask}
+        />
+      )}
       {!embedded && banner}
       {backPage && (cameFrom ? <Suspense fallback={null}><HandoffBack onDismiss={() => setCameFrom(null)} /></Suspense> : cameFrom === undefined ? <Suspense fallback={null}><InboxBack key={`${mid}/${sid}`} mid={mid} sid={sid} session={session} /></Suspense> : null)}
       {/* a known session keeps its chat: a failed background read is retried quietly (runtime-session.ts) */}
@@ -3142,7 +3159,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               ) }))]
               .sort((a, b) => a.at - b.at)
               .map((x) => x.el)}
-            {!detached && !viewingHistory && !loadingChat && (hasFeedback || processing) && (
+            {pendingReply && <Answer streaming={replyPreview} mid={mid} sid={sid} />}
+            {!detached && !viewingHistory && !loadingChat && !pendingReply && (hasFeedback || processing) && (
               <div className="flex items-center gap-2.5" data-message-feedback={sendFeedback || (feedbackProcessing ? "processing" : "sending")}>
                 {sendFeedback === "unknown" ? <span role="status" className="text-ink-3">{t("lib-outbox.delivery_unknown")}</span> : <Loading label={waitingPending ? t("ultracode.send_waits") : feedbackProcessing ? t("chat-segmentview.processing") : starting ? t("chat-chatview.preparing") : online ? t("chat-segmentview.sending") : t("chat-chatview.waiting_for_hub")} />}
               </div>
