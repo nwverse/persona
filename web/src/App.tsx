@@ -46,7 +46,7 @@ import { ChatView } from "./views/chat/ChatView";
 import { preloadCloseout } from "./views/chat/closeout-chunks";
 import { PersonaAssistant } from "./views/PersonaAssistant";
 import { NewWorktreeHost } from "./views/NewWorktreeHost";
-import { CloseAgentHost } from "./views/CloseAgentHost";
+import { CloseAgentLauncher } from "./views/CloseAgentLauncher";
 import { CloseSpaceHost } from "./views/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
@@ -820,7 +820,7 @@ function Shell() {
         </OverlayBoundary>
       )}
       <NewWorktreeHost />
-      <CloseAgentHost />
+      <CloseAgentLauncher />
       <CloseSpaceHost />
       <ForwardHost />
       <WorktreeActionsHost onOpenWorkspace={openWorkspaceInTree} />

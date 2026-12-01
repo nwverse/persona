@@ -1,60 +1,336 @@
-import { abilityDelegatorRegistry, Component, Driver, MatchPattern, ON } from '@kit.TestKit';
+import { abilityDelegatorRegistry, Component, Driver, MatchPattern, ON, On } from '@kit.TestKit';
 import { describe, expect, it } from '@ohos/hypium';
 
-async function dismissSystemDialogs(driver: Driver): Promise<void> {
-  const labels = ['允许', '始终允许', 'Allow', '同意', 'Agree', '确定', 'OK', '知道了'];
+const PERMISSION_DIALOG_IDS: readonly string[] = [
+  'permission_dialog_allow_button',
+  'Paf.Permission.button_confirm'
+];
+
+const SYSTEM_DIALOG_BUNDLES: readonly string[] = [
+  'com.ohos.permissionmanager',
+  'com.huawei.hmos.permissioncontroller',
+  'com.huawei.hmos.inputmethod'
+];
+
+const SYSTEM_DIALOG_LABELS: readonly string[] = [
+  '允许',
+  '始终允许',
+  '仅使用期间允许',
+  'Allow',
+  'While using the app',
+  '同意',
+  'Agree',
+  '下一步',
+  'Next',
+  '完成',
+  'Done',
+  '确定',
+  'OK',
+  '开始使用',
+  'Get started',
+  '知道了'
+];
+
+function logSmoke(message: string): void {
+  console.error('[NativeUiSmoke] ' + message);
+}
+
+function assertPresent<T>(found: T | undefined | null, step: string, target: string): T {
+  if (found !== undefined && found !== null) {
+    return found;
+  }
+  const detail = 'missing:' + step + ':' + target;
+  console.error('[NativeUiSmoke] ' + detail);
+  expect(detail).assertEqual('found');
+  throw new Error(detail);
+}
+
+async function dismissPermissionDialogIds(driver: Driver): Promise<boolean> {
+  let dismissedAny = false;
   for (let round = 0; round < 3; round++) {
     let dismissed = false;
-    for (const label of labels) {
+    for (const id of PERMISSION_DIALOG_IDS) {
       try {
-        const button = await driver.findComponent(ON.text(label));
+        const button = await driver.findComponent(ON.id(id));
         if (button) {
+          logSmoke('dismissing permission dialog by id=' + id);
           await button.click();
           await driver.delayMs(350);
           dismissed = true;
+          dismissedAny = true;
           break;
         }
       } catch (_) {}
     }
     if (!dismissed) break;
   }
+  return dismissedAny;
 }
 
-async function waitForId(driver: Driver, id: string, timeoutMs: number = 8000): Promise<Component> {
-  const found = await driver.waitForComponent(ON.id(id), timeoutMs);
-  expect(found !== undefined && found !== null).assertTrue();
-  return found;
+async function clickSystemWindowLabel(driver: Driver, windowBundle: string, label: string): Promise<boolean> {
+  const matchers: readonly On[] = [
+    ON.inWindow(windowBundle).type('Button').text(label),
+    ON.inWindow(windowBundle).text(label)
+  ];
+  for (const matcher of matchers) {
+    try {
+      const button = await driver.findComponent(matcher);
+      if (button) {
+        logSmoke('dismissing system dialog bundle=' + windowBundle + ' text=' + label);
+        await button.click();
+        await driver.delayMs(350);
+        return true;
+      }
+    } catch (_) {}
+  }
+  return false;
 }
 
-async function waitOrScrollForId(driver: Driver, id: string, timeoutMs: number = 5000): Promise<Component> {
+async function dismissSystemDialogs(driver: Driver, appBundleName: string): Promise<void> {
+  for (let round = 0; round < 5; round++) {
+    if (await dismissPermissionDialogIds(driver)) continue;
+    const candidateBundles: string[] = SYSTEM_DIALOG_BUNDLES.slice();
+    try {
+      const focusedWindow = await driver.findWindow({ focused: true });
+      const focusedBundle = focusedWindow ? await focusedWindow.getBundleName() : '';
+      if (focusedBundle && focusedBundle !== appBundleName && !candidateBundles.includes(focusedBundle)) {
+        candidateBundles.unshift(focusedBundle);
+      }
+    } catch (_) {}
+    let dismissed = false;
+    for (const sysBundle of candidateBundles) {
+      for (const label of SYSTEM_DIALOG_LABELS) {
+        if (await clickSystemWindowLabel(driver, sysBundle, label)) {
+          dismissed = true;
+          break;
+        }
+      }
+      if (dismissed) break;
+    }
+    if (!dismissed) break;
+  }
+}
+
+async function waitForId(
+  driver: Driver,
+  id: string,
+  timeoutMs: number = 8000,
+  step: string = 'waitForId'
+): Promise<Component> {
+  let found: Component | undefined = undefined;
   try {
-    const direct = await driver.waitForComponent(ON.id(id), timeoutMs);
-    if (direct) return direct;
-  } catch (_) {}
+    found = await driver.waitForComponent(ON.id(id), timeoutMs);
+  } catch (err) {
+    logSmoke('waitForComponent error step=' + step + ' id=' + id + ' err=' + String(err));
+  }
+  return assertPresent(found, step, id);
+}
+
+async function waitForGone(
+  driver: Driver,
+  id: string,
+  timeoutMs: number = 4000,
+  step: string = 'waitForGone'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const existing = await driver.findComponent(ON.id(id));
+      if (!existing) {
+        logSmoke('waitForGone cleared step=' + step + ' id=' + id);
+        await driver.delayMs(500);
+        return;
+      }
+    } catch (_) {
+      logSmoke('waitForGone cleared(err) step=' + step + ' id=' + id);
+      await driver.delayMs(500);
+      return;
+    }
+    await driver.delayMs(120);
+  }
+  logSmoke('waitForGone timed out step=' + step + ' id=' + id);
+}
+
+async function scrollSearchContainers(
+  driver: Driver,
+  containerType: string,
+  target: On,
+  step: string
+): Promise<Component | undefined> {
   try {
-    const scrollers = await driver.findComponents(ON.type('Scroll'));
-    if (Array.isArray(scrollers)) {
-      for (const scroller of scrollers) {
-        try {
-          const hit = await scroller.scrollSearch(ON.id(id));
-          if (hit) return hit;
-        } catch (_) {}
+    const scrollers = await driver.findComponents(ON.type(containerType));
+    if (!Array.isArray(scrollers)) return undefined;
+    for (let i = 0; i < scrollers.length; i++) {
+      const scroller = scrollers[i];
+      try {
+        const bounds = await scroller.getBounds();
+        const width = bounds.right - bounds.left;
+        const height = bounds.bottom - bounds.top;
+        if (height < 200 || width < 100) continue;
+        const offset = Math.min(320, Math.max(80, Math.floor(height * 0.25)));
+        const hit = await scroller.scrollSearch(target, true, offset);
+        if (hit) return hit;
+      } catch (err) {
+        logSmoke(step + ' ' + containerType + '[' + i + '] scrollSearch err=' + String(err));
       }
     }
   } catch (_) {}
-  const fallback = await driver.waitForComponent(ON.id(id), 2000);
-  expect(fallback !== undefined && fallback !== null).assertTrue();
-  return fallback;
+  return undefined;
 }
 
-async function openQuickPaletteWithQuery(driver: Driver, query: string): Promise<void> {
-  const trigger = await waitForId(driver, 'shell.quick.palette', 8000);
+async function waitForPrefix(
+  driver: Driver,
+  prefix: string,
+  timeoutMs: number = 5000,
+  step: string = 'waitForPrefix'
+): Promise<Component> {
+  const matcher = ON.id(prefix, MatchPattern.STARTS_WITH);
+  let found: Component | undefined = undefined;
+  try {
+    found = await driver.waitForComponent(matcher, timeoutMs);
+  } catch (err) {
+    logSmoke('waitForPrefix error step=' + step + ' prefix=' + prefix + ' err=' + String(err));
+  }
+  if (!found) {
+    found = await scrollSearchContainers(driver, 'Scroll', matcher, step) ??
+      await scrollSearchContainers(driver, 'List', matcher, step);
+  }
+  return assertPresent(found, step, prefix + '*');
+}
+
+async function waitOrScrollForId(
+  driver: Driver,
+  id: string,
+  timeoutMs: number = 5000,
+  step: string = 'waitOrScrollForId'
+): Promise<Component> {
+  const matcher = ON.id(id);
+  try {
+    const direct = await driver.waitForComponent(matcher, Math.min(timeoutMs, 1500));
+    if (direct) return direct;
+  } catch (_) {}
+  const listHit = await scrollSearchContainers(driver, 'List', matcher, step);
+  if (listHit) return listHit;
+  try {
+    const displaySize = await driver.getDisplaySize();
+    const x = Math.floor(displaySize.x / 2);
+    const yStart = Math.floor(displaySize.y * 0.65);
+    const yEnd = Math.floor(displaySize.y * 0.28);
+    for (let swipeIdx = 0; swipeIdx < 4; swipeIdx++) {
+      await driver.swipe(x, yStart, x, yEnd, 1400);
+      await driver.delayMs(250);
+      const hit = await driver.findComponent(matcher);
+      if (hit) return hit;
+    }
+  } catch (err) {
+    logSmoke(step + ' swipe err=' + String(err));
+  }
+  const scrollHit = await scrollSearchContainers(driver, 'Scroll', matcher, step);
+  if (scrollHit) return scrollHit;
+  let fallback: Component | undefined = undefined;
+  try {
+    fallback = await driver.waitForComponent(matcher, Math.min(timeoutMs, 2000));
+  } catch (_) {}
+  return assertPresent(fallback, step, id);
+}
+
+async function launchEntryAbilityAndEnterDemo(
+  driver: Driver,
+  delegator: abilityDelegatorRegistry.AbilityDelegator,
+  bundleName: string
+): Promise<void> {
+  const startEntry = async (): Promise<void> => {
+    try {
+      await delegator.startAbility({
+        bundleName: bundleName,
+        moduleName: 'entry',
+        abilityName: 'EntryAbility'
+      });
+    } catch (err) {
+      const msg = 'startAbility_failed:' + bundleName + ':' + String(err);
+      console.error('[NativeUiSmoke] ' + msg);
+      expect(msg).assertEqual('started');
+      throw new Error(msg);
+    }
+  };
+
+  await startEntry();
+  await driver.delayMs(1200);
+  await dismissSystemDialogs(driver, bundleName);
+
+  let demoBtn: Component | undefined = undefined;
+  let shellBtn: Component | undefined = undefined;
+  try {
+    demoBtn = await driver.waitForComponent(ON.id('welcome.demo'), 5000);
+  } catch (_) {}
+
+  if (!demoBtn) {
+    try {
+      shellBtn = await driver.waitForComponent(ON.id('shell.quick.palette'), 1500);
+    } catch (_) {}
+  }
+
+  if (!demoBtn && !shellBtn) {
+    let topInfo = 'unknown';
+    try {
+      const top = await delegator.getCurrentTopAbility();
+      topInfo = String(top?.context?.abilityInfo?.bundleName || '') + '/' + String(top?.context?.abilityInfo?.name || '');
+    } catch (err) {
+      topInfo = 'topAbilityError:' + String(err);
+    }
+    logSmoke('welcome.demo and shell.quick.palette not found after 5s; topAbility=' + topInfo + '; retrying dialogs + startAbility');
+    await dismissSystemDialogs(driver, bundleName);
+    await startEntry();
+    await driver.delayMs(1500);
+    await dismissSystemDialogs(driver, bundleName);
+    try {
+      demoBtn = await driver.waitForComponent(ON.id('welcome.demo'), 5000);
+    } catch (_) {}
+  }
+
+  if (demoBtn) {
+    logSmoke('clicking welcome.demo');
+    await demoBtn.click();
+    await driver.delayMs(1000);
+    await dismissSystemDialogs(driver, bundleName);
+  }
+
+  await waitForId(driver, 'shell.quick.palette', 10000, 'launch_demo_shell');
+}
+
+async function openQuickPaletteWithQuery(driver: Driver, query: string, step: string): Promise<void> {
+  logSmoke('openQuickPalette start step=' + step + ' query="' + query + '"');
+  await waitForGone(driver, 'quick.palette.sheet', 3000, step + ':pre_sheet_gone');
+  const trigger = await waitForId(driver, 'shell.quick.palette', 8000, step + ':open_trigger');
+  try {
+    const bounds = await trigger.getBounds();
+    logSmoke(step + ' trigger bounds=' + JSON.stringify(bounds));
+  } catch (_) {}
   await trigger.click();
-  await waitForId(driver, 'quick.palette.sheet', 6000);
-  const search = await waitForId(driver, 'quick.palette.search', 4000);
+  let sheet: Component | undefined = undefined;
+  try {
+    sheet = await driver.waitForComponent(ON.id('quick.palette.sheet'), 3000);
+  } catch (_) {}
+  if (!sheet) {
+    logSmoke(step + ' quick.palette.sheet did not appear on first tap; retrying shell.quick.palette click');
+    await dismissPermissionDialogIds(driver);
+    const retryTrigger = await waitForId(driver, 'shell.quick.palette', 4000, step + ':retry_trigger');
+    await retryTrigger.click();
+  }
+  await waitForId(driver, 'quick.palette.sheet', 6000, step + ':sheet');
+  logSmoke(step + ' quick.palette.sheet visible');
+  const search = await waitForId(driver, 'quick.palette.search', 4000, step + ':search');
   if (query.length > 0) {
-    await search.inputText(query);
-    await driver.delayMs(250);
+    try {
+      await search.inputText(query, { paste: true, addition: false });
+    } catch (_) {
+      await search.inputText(query);
+    }
+    await driver.delayMs(350);
+    try {
+      const actualText = await search.getText();
+      logSmoke(step + ' query="' + query + '" actualSearchText="' + actualText + '"');
+    } catch (_) {}
   }
 }
 
@@ -64,87 +340,72 @@ export default function nativeUiSmokeTests(): void {
       const driver = Driver.create();
       const delegator = abilityDelegatorRegistry.getAbilityDelegator();
       const args = abilityDelegatorRegistry.getArguments();
-
-      await delegator.startAbility({
-        bundleName: args.bundleName,
-        moduleName: 'entry',
-        abilityName: 'EntryAbility'
-      });
-      await driver.delayMs(1200);
-      await dismissSystemDialogs(driver);
+      const bundleName = args.bundleName || 'com.example.persona.harmony';
 
       // 1. Enter Demo mode if on welcome screen; otherwise verify shell is already active.
-      let demoBtn: Component | undefined = undefined;
-      try {
-        demoBtn = await driver.waitForComponent(ON.id('welcome.demo'), 5000);
-      } catch (_) {}
-      if (demoBtn) {
-        await demoBtn.click();
-        await driver.delayMs(1000);
-        await dismissSystemDialogs(driver);
-      }
-      await waitForId(driver, 'shell.quick.palette', 10000);
+      await launchEntryAbilityAndEnterDemo(driver, delegator, bundleName);
 
-      // 2. Next-Message Suggestions on Main Demo conversation
-      const suggestion0 = await waitOrScrollForId(driver, 'chat.suggestion.0', 8000);
+      // 2. Next-Message Suggestions on Main Demo conversation (exercises chat.suggestion.0 -> chat.input)
+      const suggestion0 = await waitOrScrollForId(driver, 'chat.suggestion.0', 8000, 'main_chat:suggestion_0');
       await suggestion0.click();
-      await driver.delayMs(300);
+      await driver.delayMs(350);
 
       // 3. Quick Command Palette open + search + close
-      await openQuickPaletteWithQuery(driver, '');
-      const closePalette = await waitForId(driver, 'quick.palette.close', 4000);
+      await openQuickPaletteWithQuery(driver, '', 'palette_open_close');
+      const closePalette = await waitForId(driver, 'quick.palette.close', 4000, 'palette_open_close:close');
       await closePalette.click();
-      await driver.delayMs(350);
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'palette_open_close:gone');
 
       // 4. Token Usage via Quick Command Palette
-      await openQuickPaletteWithQuery(driver, 'Token');
-      const usageItem = await waitForId(driver, 'quick.palette.item.action:open_token_usage', 5000);
+      await openQuickPaletteWithQuery(driver, 'Token', 'token_usage');
+      const usageItem = await waitOrScrollForId(driver, 'quick.palette.item.action:open_token_usage', 5000, 'token_usage:item');
       await usageItem.click();
-      await waitForId(driver, 'token.usage.sheet', 6000);
-      await waitForId(driver, 'token.usage.summary', 8000);
-      const closeUsage = await waitForId(driver, 'token.usage.close', 4000);
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'token_usage:palette_gone');
+      await waitForId(driver, 'token.usage.sheet', 6000, 'token_usage:sheet');
+      await waitForId(driver, 'token.usage.summary', 8000, 'token_usage:summary');
+      const closeUsage = await waitForId(driver, 'token.usage.close', 4000, 'token_usage:close');
       await closeUsage.click();
-      await driver.delayMs(350);
+      await waitForGone(driver, 'token.usage.sheet', 4000, 'token_usage:gone');
 
       // 5. Starred Messages via Quick Command Palette
-      await openQuickPaletteWithQuery(driver, 'Starred');
-      const starredItem = await waitForId(driver, 'quick.palette.item.action:open_starred', 5000);
+      await openQuickPaletteWithQuery(driver, 'Starred', 'starred');
+      const starredItem = await waitOrScrollForId(driver, 'quick.palette.item.action:open_starred', 5000, 'starred:item');
       await starredItem.click();
-      await waitForId(driver, 'starred.sheet', 6000);
-      await waitOrScrollForId(driver, 'starred.card.demo-star-1', 8000);
-      const closeStarred = await waitForId(driver, 'starred.close', 4000);
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'starred:palette_gone');
+      await waitForId(driver, 'starred.sheet', 6000, 'starred:sheet');
+      await waitOrScrollForId(driver, 'starred.card.demo-star-1', 8000, 'starred:card');
+      const closeStarred = await waitForId(driver, 'starred.close', 4000, 'starred:close');
       await closeStarred.click();
-      await driver.delayMs(350);
+      await waitForGone(driver, 'starred.sheet', 4000, 'starred:gone');
 
       // 6. Plan Card controls in demo-agent-review ("Review release checks")
-      await openQuickPaletteWithQuery(driver, 'Review release checks');
-      const reviewAgent = await driver.waitForComponent(
-        ON.id('quick.palette.item.agent:', MatchPattern.STARTS_WITH),
-        5000
-      );
-      expect(reviewAgent !== undefined && reviewAgent !== null).assertTrue();
+      await openQuickPaletteWithQuery(driver, 'Review release checks', 'plan_card');
+      const reviewAgent = await waitForPrefix(driver, 'quick.palette.item.agent:', 5000, 'plan_card:agent_item');
       await reviewAgent.click();
-      await waitForId(driver, 'interaction.task.approve', 8000);
-      await waitForId(driver, 'interaction.task.edits', 4000);
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'plan_card:palette_gone');
+      await waitForId(driver, 'interaction.task.approve', 8000, 'plan_card:approve');
+      await waitForId(driver, 'interaction.task.edits', 4000, 'plan_card:edits');
 
       // 7. Todos -> demo-todo-docs detail -> Stage bar & Decisions section
-      await openQuickPaletteWithQuery(driver, 'Todos');
-      const todosItem = await waitForId(driver, 'quick.palette.item.workspace:todos', 5000);
+      await openQuickPaletteWithQuery(driver, 'Todos', 'todos');
+      const todosItem = await waitOrScrollForId(driver, 'quick.palette.item.workspace:todos', 5000, 'todos:item');
       await todosItem.click();
-      const waitLine = await waitOrScrollForId(driver, 'todo.wait.line.demo-todo-docs', 8000);
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'todos:palette_gone');
+      const waitLine = await waitOrScrollForId(driver, 'todo.wait.line.demo-todo-docs', 8000, 'todos:wait_line');
       await waitLine.click();
-      await waitForId(driver, 'todo.stage', 8000);
-      await waitOrScrollForId(driver, 'todo.decisions.section', 8000);
+      await waitForId(driver, 'todo.stage', 8000, 'todos:stage');
+      await waitOrScrollForId(driver, 'todo.decisions.section', 8000, 'todos:decisions');
 
       // 8. Knowledge Recordings -> demo-recording-notes -> Minutes
-      await openQuickPaletteWithQuery(driver, 'Knowledge');
-      const kbItem = await waitForId(driver, 'quick.palette.item.workspace:knowledge', 5000);
+      await openQuickPaletteWithQuery(driver, 'Knowledge', 'knowledge');
+      const kbItem = await waitOrScrollForId(driver, 'quick.palette.item.workspace:knowledge', 5000, 'knowledge:item');
       await kbItem.click();
-      const recordingsTab = await waitForId(driver, 'knowledge.kind.recordings', 8000);
+      await waitForGone(driver, 'quick.palette.sheet', 4000, 'knowledge:palette_gone');
+      const recordingsTab = await waitForId(driver, 'knowledge.kind.recordings', 8000, 'knowledge:recordings_tab');
       await recordingsTab.click();
-      const recordingEntry = await waitOrScrollForId(driver, 'knowledge.entry.recordings.demo-recording-notes', 8000);
+      const recordingEntry = await waitOrScrollForId(driver, 'knowledge.entry.recordings.demo-recording-notes', 8000, 'knowledge:recording_entry');
       await recordingEntry.click();
-      await waitOrScrollForId(driver, 'knowledge.recording.minutes', 8000);
+      await waitOrScrollForId(driver, 'knowledge.recording.minutes', 8000, 'knowledge:recording_minutes');
     });
   });
 }
