@@ -158,10 +158,10 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 
 // rankNativePins numbers the catalog's natively pinned workspaces 1, 2, … (PinOrder) in the order the Agents workspace
 // tree shows them, so that every client reads one order instead of working it out (docs/protocol/protocol.md
-// "workspaces.list"): the pins of the computer's default engine (first) come first, then each other source's, in the
-// order the catalog lists the sources; within a source, a pin with a time (Paseo's pinned_at) newest first, then the
-// pins with none (Orca's: untimed, by place in rows) in the order the host lists them (Orca: worktree.ps). Pins are
-// only read here: nothing changes either app's.
+// "Workspace catalog lineage (#1399)"): the pins of the computer's default engine (first) come first, then each other
+// source's, in the order the catalog lists the sources; within a source, a pin with a time (Paseo's pinned_at) newest
+// first, then the pins with none (Orca's: untimed, by place in rows) in the order the host lists them (worktree.ps).
+// Pins are only read here: nothing changes either app's.
 func rankNativePins(rows []proto.Workspace, untimed map[int]bool, first string) {
 	type pin struct {
 		row, source int
