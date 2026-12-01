@@ -503,19 +503,12 @@ func TestExtensionResolveOfOwnerOnlyCards(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the decline did not reach the waiter")
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			for {
+			// The history keeps the decline as ended by the extension.
+			waitUntil(t, func() bool {
 				ft.st.fmu.Lock()
-				by := ft.st.endedBy[ix.ID]
-				ft.st.fmu.Unlock()
-				if by == db.EndedByExtension {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("the history keeps the decline as ended by %q, want %q", by, db.EndedByExtension)
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+				defer ft.st.fmu.Unlock()
+				return ft.st.endedBy[ix.ID] == db.EndedByExtension
+			})
 		})
 	}
 }
