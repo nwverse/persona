@@ -17,7 +17,13 @@ where new sessions started from the phone go. A retired session resumes in its p
 an explicit host selection overrides it. Other offline sessions use the default host. Each single choice above is a special case of a set: herdr is `{herdr}`, and
 "herdr + Herdr App" is `{herdr, herdr-core}` with herdr the default. API and storage: `docs/protocol/protocol.md` "Engines" ("Host sets").
 The web is wired: the machine page's Engine section is a checklist with "Make default", New Agent has "Open in", and a session live in
-two hosts shows "Also open in …" above the composer. iOS and Android still pick one engine, and the single engine picked keeps working;
+two hosts shows "Also open in …" above the composer. New Agent's launchers are the chosen host's (#19313): picking another engine in
+Open in, or a workspace of another engine (the web and Android), reads `GET /api/v1/machines/{mid}/launchers?host=<host>` once per
+computer and host while the form is open, with the current choice shown but waiting meanwhile. A terminal host answers the computer's
+own list (the login shell's launchers and every runtime's), an exclusive engine runtime such as Paseo its own providers and what starts
+elsewhere (`docs/integrations/paseo.md` "A launcher Paseo does not have"). A launcher picked that the new list lacks gives way to that
+host's default, said under the first message (over Start on Android), and comes back on a host that has it; the start's own fit
+(`agents.start_params`) goes by the same host. iOS and Android still pick one engine, and the single engine picked keeps working;
 iOS and Android also offer "No Terminal Engine", the empty set, last in Choose Engine when the hub reports `engine_hosts` (#3302).
 A phone's pick never shrinks a set it can't show (#17052): on a computer with several engines set up on the web, picking one already in the
 set only makes it the default (the hub keeps the others even for an older app's `{"engine"}`, `docs/protocol/protocol.md` "Engines").

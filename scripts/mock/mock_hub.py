@@ -25082,7 +25082,19 @@ def legacy_engine(hosts, default):
     return default or "herdr"
 
 
+# A start in Paseo (#19313): GET /api/v1/machines/{mid}/launchers?host=paseo answers Paseo's providers alone, as the hub's
+# host_runtime list does, after MOCK_HOST_LAUNCHERS_SECONDS (New Agent's list waits meanwhile); any other host the computer's own.
+PASEO_HOST_LAUNCHERS = [
+    {"name": "claude-sub", "display_name": "Claude Sub", "model": "opus", "source": "paseo"},
+    {"name": "codex-cpa", "display_name": "Codex CPA", "model": "gpt-5.5", "source": "paseo", "agent": "codex", "prompt_optional": True},
+    {"name": "grok", "display_name": "Grok", "model": "Grok 4", "source": "paseo", "agent": "paseo", "agent_type": "paseo",
+     "permission_modes": ["default", "bypassPermissions"]},
+]
+
 if ENGINE_SETS:
+    LAUNCHER_MODELS.setdefault("claude-sub", LAUNCHER_MODELS["claude"])
+    LAUNCHER_MODELS.setdefault("codex-cpa", LAUNCHER_MODELS["codex"])
+    LAUNCHER_MODELS.setdefault("grok", {"agent": "paseo", "models": [{"id": "grok-4", "name": "Grok 4", "default": True, "efforts": ["low", "high"]}]})
     for _m in MACHINES:
         _m["engine_hosts"], _m["engine_default"] = {"macbook": (["herdr", "herdr-core"], "herdr"),
                                                      "studio": (["herdr", "orca"], "herdr")}.get(_m["id"], (["herdr"], "herdr"))
@@ -28361,6 +28373,9 @@ class H(BaseHTTPRequestHandler):
         if text_lookup_mock.route(self, "GET", p, q, b"", broadcast): return
         if p.startswith("/api/v1/machines/") and p.endswith("/launchers"):
             mid = p.split("/")[4]
+            if ENGINE_SETS and q.get("host", [""])[0] == "paseo":  # #19313: what a start in Paseo runs
+                time.sleep(float(os.environ.get("MOCK_HOST_LAUNCHERS_SECONDS", "1")))
+                return self.send_json({"launchers": launcher_health_list([dict(l) for l in PASEO_HOST_LAUNCHERS])})
             return self.send_json(with_own_service_unavailable({"launchers": machine_launchers(mid)}, mid, self.headers.get("Accept-Language")))
         if p.startswith("/api/v1/machines/") and p.endswith("/claude-settings"):
             return self.send_json({"settings": CLAUDE_SETTINGS.setdefault(p.split("/")[4], _claude_settings())})
