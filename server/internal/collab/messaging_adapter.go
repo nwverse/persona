@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -667,6 +669,20 @@ func (a *MessagingAdapter) projectMessage(
 	}
 }
 
+type mentionCandidate struct {
+	token string
+	id    collabwire.ParticipantID
+	label string
+}
+
+func isMentionWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func isMentionPrefixBlocked(r rune) bool {
+	return isMentionWordRune(r) || r == '-' || r == '.'
+}
+
 func buildMessageParts(m collabwire.GroupMessage, memberNames map[collabwire.ParticipantID]string) []wire.MessagingPart {
 	if m.Text == "" {
 		return []wire.MessagingPart{}
@@ -677,22 +693,124 @@ func buildMessageParts(m collabwire.GroupMessage, memberNames map[collabwire.Par
 	if len(m.Mentions) == 0 {
 		return []wire.MessagingPart{{Kind: "text", Text: m.Text}}
 	}
-	parts := make([]wire.MessagingPart, 0, len(m.Mentions)+1)
+
+	candidates := make([]mentionCandidate, 0, len(m.Mentions)*2)
+	labelFor := make(map[collabwire.ParticipantID]string, len(m.Mentions))
 	for _, id := range m.Mentions {
-		label := memberNames[id]
+		label := strings.TrimSpace(memberNames[id])
 		if label == "" {
 			label = string(id)
 		}
+		labelFor[id] = label
+		candidates = append(candidates, mentionCandidate{
+			token: "@" + string(id),
+			id:    id,
+			label: label,
+		})
+		if !strings.EqualFold(label, string(id)) {
+			candidates = append(candidates, mentionCandidate{
+				token: "@" + label,
+				id:    id,
+				label: label,
+			})
+		}
+	}
+	// Longest token wins so "@Coder Pro" matches ahead of "@Coder".
+	slices.SortStableFunc(candidates, func(a, b mentionCandidate) int {
+		return cmp.Compare(len(b.token), len(a.token))
+	})
+
+	matched := make(map[collabwire.ParticipantID]bool, len(m.Mentions))
+	bodyParts := make([]wire.MessagingPart, 0, len(m.Mentions)*2+1)
+	textStart := 0
+	for i := 0; i < len(m.Text); {
+		if m.Text[i] == '@' {
+			prefixOK := true
+			if i > 0 {
+				prevRune, _ := utf8.DecodeLastRuneInString(m.Text[:i])
+				if isMentionPrefixBlocked(prevRune) {
+					prefixOK = false
+				}
+			}
+			if prefixOK {
+				var hit *mentionCandidate
+				for idx := range candidates {
+					cand := &candidates[idx]
+					end := i + len(cand.token)
+					if end > len(m.Text) || !strings.EqualFold(m.Text[i:end], cand.token) {
+						continue
+					}
+					if end < len(m.Text) {
+						nextRune, _ := utf8.DecodeRuneInString(m.Text[end:])
+						if isMentionWordRune(nextRune) {
+							continue
+						}
+					}
+					hit = cand
+					break
+				}
+				if hit != nil {
+					if i > textStart {
+						bodyParts = append(bodyParts, wire.MessagingPart{
+							Kind: "text",
+							Text: m.Text[textStart:i],
+						})
+					}
+					bodyParts = append(bodyParts, wire.MessagingPart{
+						Kind:   "mention",
+						Text:   "@" + hit.label,
+						UserID: string(hit.id),
+					})
+					matched[hit.id] = true
+					i += len(hit.token)
+					textStart = i
+					continue
+				}
+			}
+		}
+		_, w := utf8.DecodeRuneInString(m.Text[i:])
+		i += w
+	}
+	if textStart < len(m.Text) {
+		bodyParts = append(bodyParts, wire.MessagingPart{
+			Kind: "text",
+			Text: m.Text[textStart:],
+		})
+	}
+
+	var unmatched []collabwire.ParticipantID
+	for _, id := range m.Mentions {
+		if !matched[id] {
+			unmatched = append(unmatched, id)
+		}
+	}
+	if len(unmatched) == 0 {
+		return bodyParts
+	}
+
+	// Only prepend mentions that did not appear inline in m.Text.
+	parts := make([]wire.MessagingPart, 0, len(unmatched)*2+len(bodyParts))
+	for idx, id := range unmatched {
+		if idx > 0 {
+			parts = append(parts, wire.MessagingPart{Kind: "text", Text: " "})
+		}
 		parts = append(parts, wire.MessagingPart{
 			Kind:   "mention",
-			Text:   "@" + label,
+			Text:   "@" + labelFor[id],
 			UserID: string(id),
 		})
 	}
-	parts = append(parts, wire.MessagingPart{
-		Kind: "text",
-		Text: m.Text,
-	})
+	if len(bodyParts) > 0 {
+		if bodyParts[0].Kind == "text" {
+			firstRune, _ := utf8.DecodeRuneInString(bodyParts[0].Text)
+			if !unicode.IsSpace(firstRune) {
+				bodyParts[0].Text = " " + bodyParts[0].Text
+			}
+		} else {
+			parts = append(parts, wire.MessagingPart{Kind: "text", Text: " "})
+		}
+		parts = append(parts, bodyParts...)
+	}
 	return parts
 }
 

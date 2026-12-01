@@ -308,3 +308,45 @@ func TestManyToManyLinksReportingIsolationAndOKRInvariants(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated blocker link on org_vp, got %+v (%v)", byOrgVP, err)
 	}
 }
+
+func TestCreateObjectiveRejectsDuplicateID(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	store := collab.NewMemoryStore()
+	eng := collab.NewEngine(store, collab.WithClock(clock.Now))
+
+	if _, err := eng.CreateOrgNode(ctx, collabwire.CreateOrgNodeRequest{
+		ID:   "org_team",
+		Name: "Core Team",
+		Kind: collabwire.OrgNodeKindTeam,
+	}); err != nil {
+		t.Fatalf("CreateOrgNode: %v", err)
+	}
+
+	first, err := eng.CreateObjective(ctx, collabwire.CreateObjectiveRequest{
+		ID:        "obj_unique_1",
+		OrgNodeID: "org_team",
+		CycleID:   "2026-Q4",
+		Title:     "Original objective title",
+	})
+	if err != nil {
+		t.Fatalf("CreateObjective(first): %v", err)
+	}
+
+	if _, err := eng.CreateObjective(ctx, collabwire.CreateObjectiveRequest{
+		ID:        "obj_unique_1",
+		OrgNodeID: "org_team",
+		CycleID:   "2026-Q4",
+		Title:     "Conflicting overwrite title",
+	}); !errors.Is(err, collab.ErrDuplicateEntity) {
+		t.Fatalf("expected ErrDuplicateEntity for duplicate objective ID, got %v", err)
+	}
+
+	stored, ok, err := store.GetObjective(ctx, first.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetObjective(%s): ok=%v err=%v", first.ID, ok, err)
+	}
+	if stored.Title != "Original objective title" {
+		t.Fatalf("duplicate CreateObjective overwrote existing objective: got %q", stored.Title)
+	}
+}

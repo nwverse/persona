@@ -389,6 +389,11 @@ func (e *Engine) CreateObjective(ctx context.Context, req collabwire.CreateObjec
 	if id == "" {
 		id = collabwire.ObjectiveID(e.nextID("obj"))
 	}
+	if _, exists, err := e.store.GetObjective(ctx, id); err != nil {
+		return collabwire.Objective{}, err
+	} else if exists {
+		return collabwire.Objective{}, fmt.Errorf("%w: objective %s", ErrDuplicateEntity, id)
+	}
 	obj := collabwire.Objective{
 		ID:                id,
 		OrgNodeID:         req.OrgNodeID,

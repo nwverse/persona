@@ -235,3 +235,104 @@ func TestMessagingCollabAdapterSchemaConformanceAndPushNotifications(t *testing.
 		t.Fatal("expected messaging.changed notifications emitted during collab lifecycle")
 	}
 }
+
+func joinPartTexts(parts []wire.MessagingPart) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+func TestMessagingCollabAdapterInlineMentionPartsNoDuplication(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{Mode: collabwire.RunPolicyModeLinear})
+
+	adapter := collab.NewMessagingAdapter(eng, collab.WithOwnerParticipant("p_owner", "Owner"))
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/messaging/collab/", adapter.Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cases := []struct {
+		name           string
+		text           string
+		mentions       []collabwire.ParticipantID
+		wantJoined     string
+		wantPartKinds  []string
+		wantMentionIDs []string
+	}{
+		{
+			name:           "leading_display_name_mention_not_duplicated",
+			text:           "@Coder please benchmark this change",
+			mentions:       []collabwire.ParticipantID{"p_coder"},
+			wantJoined:     "@Coder please benchmark this change",
+			wantPartKinds:  []string{"mention", "text"},
+			wantMentionIDs: []string{"p_coder"},
+		},
+		{
+			name:           "inline_id_and_name_mentions_skip_email_like_token",
+			text:           "Contact foo@Coder.invalid, ask @p_coder, and cc @Reviewer!",
+			mentions:       []collabwire.ParticipantID{"p_coder", "p_reviewer"},
+			wantJoined:     "Contact foo@Coder.invalid, ask @Coder, and cc @Reviewer!",
+			wantPartKinds:  []string{"text", "mention", "text", "mention", "text"},
+			wantMentionIDs: []string{"p_coder", "p_reviewer"},
+		},
+		{
+			name:           "explicit_mention_absent_from_body_is_prefixed_once",
+			text:           "Please review this patch",
+			mentions:       []collabwire.ParticipantID{"p_coder"},
+			wantJoined:     "@Coder Please review this patch",
+			wantPartKinds:  []string{"mention", "text"},
+			wantMentionIDs: []string{"p_coder"},
+		},
+		{
+			name:           "mention_only_body_emits_single_mention_part",
+			text:           "@p_coder",
+			mentions:       []collabwire.ParticipantID{"p_coder"},
+			wantJoined:     "@Coder",
+			wantPartKinds:  []string{"mention"},
+			wantMentionIDs: []string{"p_coder"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock.Advance(time.Second)
+			res, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+				GroupID:  g.ID,
+				SenderID: "p_owner",
+				Text:     tc.text,
+				Mentions: tc.mentions,
+			})
+			if err != nil {
+				t.Fatalf("PostMessage: %v", err)
+			}
+			// Clean up any started run so each subtest posts cleanly.
+			if res.Run != nil {
+				_, _, _ = eng.Takeover(ctx, g.ID, "p_owner", "reset for next subtest")
+			}
+
+			var ans wire.MessagingMessageAnswer
+			doValidatedMessagingRequest(t, srv, http.MethodGet, "/api/v1/messaging/collab/messages/"+string(res.Message.ID), nil, "MessagingMessageAnswer", &ans)
+
+			if got := joinPartTexts(ans.Message.Parts); got != tc.wantJoined {
+				t.Fatalf("joined parts mismatch\nwant: %q\ngot:  %q\nparts: %+v", tc.wantJoined, got, ans.Message.Parts)
+			}
+			var gotKinds, gotMentionIDs []string
+			for _, p := range ans.Message.Parts {
+				gotKinds = append(gotKinds, p.Kind)
+				if p.Kind == "mention" {
+					gotMentionIDs = append(gotMentionIDs, p.UserID)
+				}
+			}
+			if strings.Join(gotKinds, ",") != strings.Join(tc.wantPartKinds, ",") {
+				t.Fatalf("part kinds mismatch: want %v, got %v (%+v)", tc.wantPartKinds, gotKinds, ans.Message.Parts)
+			}
+			if strings.Join(gotMentionIDs, ",") != strings.Join(tc.wantMentionIDs, ",") {
+				t.Fatalf("mention user_ids mismatch: want %v, got %v", tc.wantMentionIDs, gotMentionIDs)
+			}
+		})
+	}
+}
