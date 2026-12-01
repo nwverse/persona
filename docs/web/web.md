@@ -264,7 +264,7 @@ The browser check opens Overview, permission/plan cards, green/orange/AI workflo
   `--shots` takes the screenshots below in English, wide and phone width, light and dark; without `--channel` it drives Playwright's own Chromium (a Linux machine), and `--inter` points at the Inter font files a machine without Inter needs for the shots to look like the app.
   Engine host sets (#2576: the machine page's checklist, Make default, none enabled, Revert, Save sending `{hosts, default}`, New Agent's "Open in",
   "Also open in …"): start the mock hub with `MOCK_ENGINE_SETS=1`, then run
-  `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>]` (wide / narrow × light / dark).
+  `python3 scripts/test/web_engine_hosts_e2e.py <web URL> --hub <mock hub URL> [--shots <dir>] [--part new-agent]` (wide / narrow × light / dark; `--part new-agent` checks New Agent's Open in alone: Paseo's own launchers for `?host=paseo`, the note when a pick goes back to its default, the pick back with Orca, #19313; `--channel chromium` drives Playwright's own browser).
   New agent's recent setups (#2134: two starts remembered, the cards with an offline and a Full access one, a tap filling every field without starting, the ⋯ removing one and clearing them): start the mock hub with `MOCK_MANAGERS=1` (else the MacBook is another manager's) and `npx vite`, then run
   `node web/e2e/recent-setups.mjs <web URL> --hub <mock hub URL> [--shots <dir>] [--channel msedge]` (wide / phone width × light / dark).
   A to-do's due date, reminder and priority (#1683: the Tasks list's line, the detail's editor, changes reaching the hub): start the mock hub and `npx vite`, then run
