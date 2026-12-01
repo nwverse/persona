@@ -1131,6 +1131,18 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID),
 			}
 		}
+		// A finished, view-only Codex history row has no process control to invoke. Its
+		// explicit final/idle status can settle a timed-out predecessor, but absence
+		// of capabilities alone must never release live or unknown work.
+		if todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut && listed &&
+			liveRow.SourceKind == "codex_history" && !liveRow.Assistant && !liveRow.IsSubagent &&
+			(liveRow.Status == proto.StatusDone || liveRow.Status == proto.StatusIdle) &&
+			!runtimeSessionBusy(liveRow) && liveRow.PendingInteractions == 0 && liveRow.Loop == nil &&
+			liveRow.PaneID == "" && liveRow.Capabilities != nil && liveRow.Capabilities.Read &&
+			!liveRow.Capabilities.Send && !liveRow.Capabilities.Terminal && !liveRow.Capabilities.Interrupt &&
+			(liveRow.Capabilities.Close == nil || !*liveRow.Capabilities.Close) {
+			isStopped = true
+		}
 		// A list row that is live (listed and not stopped) contradicting the stop answer stays hard.
 		// "listed but stopped" only reaches stop for the companion-uuid verification call and may be
 		// reconciled by an authoritative not_found from the node.

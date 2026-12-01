@@ -449,6 +449,13 @@ func (s *Service) checkStaleInvestigationCancelWorkers(ctx context.Context, t To
 	return s.investigationWorkerGone(ctx, t)
 }
 
+// Cancellation ends the investigation without claiming its findings were resolved.
+// Findings received from another investigation remain protected by the caller.
+func currentInvestigationCancelAllowed(t Todo) bool {
+	return t.DoneAt == nil && t.Supervision != nil && t.Supervision.Investigation != nil &&
+		t.Supervision.Investigation.current(t, t.Supervision)
+}
+
 func staleInvestigationCancelAllowed(cur Todo, checked []TodoAgent, workersGone bool) bool {
 	return cur.hasStaleInvestigationReport() ||
 		(workersGone && cur.Supervision != nil && cur.Supervision.Investigation != nil &&

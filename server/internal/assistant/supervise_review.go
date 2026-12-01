@@ -505,7 +505,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					ownerResultChanged = true
 					return false
 				}
-				if !(verdict == reviewCancelled && staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone)) {
+				if !(verdict == reviewCancelled && (currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone))) {
 					findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
 				}
 				if findingErr == nil && verdict != reviewParked {
@@ -1142,7 +1142,7 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 func (s *Service) reviewInvestigationCloseError(ctx context.Context, t Todo, allowStaleCancellation bool) error {
 	if allowStaleCancellation {
 		checked, gone := s.checkStaleInvestigationCancelWorkers(ctx, t)
-		if staleInvestigationCancelAllowed(t, checked, gone) {
+		if currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, checked, gone) {
 			return s.receivedFindingsCloseError(t, nil)
 		}
 	}

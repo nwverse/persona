@@ -229,6 +229,13 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		fmt.Fprintf(&b, "unconfirmed_owner_instructions: %d\n", n)
 	}
 	if t.Supervision != nil {
+		if report := t.Supervision.Investigation; report != nil {
+			body, err := json.Marshal(report)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "investigation_findings: %s\n", body)
+		}
 		b.WriteString("done_when (current reports, not a task acceptance):\n")
 		for i, c := range t.Supervision.Criteria {
 			fmt.Fprintf(&b, "%d. [%s] %s", i+1, c.State, c.Criterion)
