@@ -117,7 +117,7 @@ describe('agy acp process lifecycle', () => {
     const config = mkdtempSync(join(tmpdir(), 'agy-config-'))
     t.after(() => rmSync(config, { recursive: true, force: true }))
     writeFileSync(join(config, 'antigravity-oauth-token'), '{}')
-    const { client, fileStores } = fakeClient(t, 'echo', { env: { ANTIGRAVITY_CLI_CONFIG_DIR: config } })
+    const { client, fileStores } = fakeClient(t, 'echo', { env: { ANTIGRAVITY_CLI_CONFIG_DIR: config }, unsetEnv: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] })
     await client.ensureStarted()
     assert.deepEqual(fileStores(), ['1'])
   })
@@ -125,7 +125,7 @@ describe('agy acp process lifecycle', () => {
   it('leaves the sign-in store to agy when there is no token file', TIMEOUT, async (t) => {
     const config = mkdtempSync(join(tmpdir(), 'agy-config-'))
     t.after(() => rmSync(config, { recursive: true, force: true }))
-    const { client, fileStores } = fakeClient(t, 'echo', { env: { ANTIGRAVITY_CLI_CONFIG_DIR: config } })
+    const { client, fileStores } = fakeClient(t, 'echo', { env: { ANTIGRAVITY_CLI_CONFIG_DIR: config }, unsetEnv: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] })
     await client.ensureStarted()
     assert.deepEqual(fileStores(), [''])
   })

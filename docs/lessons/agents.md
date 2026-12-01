@@ -1588,13 +1588,14 @@ replace, rate-limit that, and remember that terminal `agy` sessions on the old a
 
 agy keeps its sign-in in the OS keyring, or in `antigravity-oauth-token` in its data directory where it can't use the
 keyring: an SSH session, a background session without keychain access, or `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`. After an
-agy saves a token to the keyring (a sign-in, or the refresh about once an hour), it deletes that file as a leftover copy.
-On a Mac whose node runs in the login session, every refresh by the node's agy signed out the agy sessions the user
-started over SSH; long-running ones wrote the file back at their own refresh, so it came and went every hour. The node's
-agy (the companion's `acp` and `models`, model.run workers, usage sampling) sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
-while the data directory it uses holds the file, leaves the choice to agy otherwise, and never overrides a value the
-environment sets. The file is shared, too: each agy writes the account it holds in memory back at its refresh, so
-sessions signed in to different accounts keep overwriting each other.
+agy saves a token to the keyring (a sign-in, or the refresh about once an hour), it deletes that file as a leftover
+copy. On a Mac whose node runs in the login session, every refresh by the node's agy signed out the agy sessions the
+user started over SSH; long-running ones wrote the file back at their own refresh, so it came and went every hour. Every
+agy the node starts itself (the companion's `acp` and `models`, launcher model lists, warm and cold model.run, usage
+sampling) sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` while the data directory it uses holds the file and leaves the
+choice to agy otherwise; a value from the environment or, for shell launches, the shell's startup files wins. The file
+is shared, too: each agy writes the account it holds in memory back at its refresh, so sessions signed in to different
+accounts keep overwriting each other.
 
 ## Codex speed has separate native metadata (#3865)
 

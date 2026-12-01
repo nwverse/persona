@@ -47,6 +47,15 @@ func agyKeepsFileSignIn(env []string, dataDir string) bool {
 	return err == nil
 }
 
+// agyFileSignInAssignment is the shell assignment that keeps an agy a script starts on dataDir's token file, or ""
+// without the file. A value the environment or the shell's startup files set wins.
+func agyFileSignInAssignment(dataDir string) string {
+	if !agyKeepsFileSignIn(nil, dataDir) {
+		return ""
+	}
+	return agyFileSignInEnv + `="${` + agyFileSignInEnv + `-1}"`
+}
+
 // withAgyFileSignIn is env with agyFileSignInEnv set when agyKeepsFileSignIn says so.
 func withAgyFileSignIn(env []string, dataDir string) []string {
 	if !agyKeepsFileSignIn(env, dataDir) {
