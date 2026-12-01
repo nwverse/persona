@@ -70,6 +70,10 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.agent_engine_badge"), hint: t("ui-look.agent_engine_badge_hint"), anchor: "agent-engine-badge" },
   { tab: "appearance", group: t("ui-look.sidebar_icons"), hint: words(t("ui-look.sidebar_icons_monochrome"), t("ui-look.sidebar_icons_colored")), anchor: "sidebar-icons" },
   { tab: "appearance", group: t("ui-look.phone_nav"), hint: words(t("ui-look.phone_nav_switch"), t("ui-look.phone_nav_tabs")), anchor: "phone-nav" },
+  { tab: "appearance", group: t("ui-look.turn_loading"), anchor: "turn-loading" },
+  { tab: "appearance", group: t("ui-look.turn_loading_icon"), hint: words(t("ui-look.turn_loading_icon_auto"), t("ui-look.turn_loading_icon_persona"), t("ui-look.turn_loading_icon_arc"), t("ui-look.turn_loading_icon_ring"), t("ui-look.turn_loading_icon_grid"), t("ui-look.turn_loading_icon_pulse")), anchor: "turn-loading-icon" },
+  { tab: "appearance", group: t("ui-look.turn_loading_surface"), hint: words(t("ui-look.turn_loading_surface_plain"), t("ui-look.turn_loading_surface_capsule"), t("ui-look.turn_loading_surface_glow")), anchor: "turn-loading-surface" },
+  { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
   // General › Translation (its language and what it translates show once it is on)
   { tab: "general", group: t("settings-nav.tab_translate"), anchor: "settings-translation" },
   { tab: "general", group: t("settings-translationsettings.auto"), anchor: "translate-auto" },
@@ -224,6 +228,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "agents", group: t("settings.show_botmux"), hint: t("settings.show_botmux_hint"), anchor: "botmux-display" },
   { tab: "agents", group: t("settings.sort_by_activity"), hint: t("settings.sort_by_activity_hint"), anchor: "agents-sort-by-activity" },
   { tab: "agents", group: t("settings.use_herdr_tab_name"), hint: t("settings.use_herdr_tab_name_hint"), anchor: "herdr-tab-session-name" },
+  { tab: "agents", group: t("settings.keep_seen_unread"), hint: t("settings.keep_seen_unread_hint"), anchor: "agents-keep-seen-unread" },
   { tab: "agents", group: t("herdr-sessions.title"), hint: t("herdr-sessions.footer"), anchor: "settings-herdr-sessions" },
   { tab: "hub", group: t("workspace-board.setting_label"), anchor: "workflow-board" },
   { tab: "hub", group: t("settings-hubsettings.mirrors"), hint: words(t("settings-hubsettings.registry_mirror"), t("settings-hubsettings.catalog_mirror")), anchor: "mirrors" },

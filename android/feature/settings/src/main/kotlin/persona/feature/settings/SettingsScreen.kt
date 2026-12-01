@@ -632,6 +632,7 @@ private fun SettingsPageContent(
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             item { deviceFeedback() }
         }
+        "sidebar-pages" -> SidebarPagesSettingsPage(services.sidebarNavigation, services.sidebarOrganizerPages, onBack = back)
         "language" -> LanguagePage(onBack = back, footer = deviceFeedback)
         "persona" -> JListPage(title = stringResource(R.string.settings_avatar_title), onBack = back) {
             item { PersonaSettings(demo = services.demo) }

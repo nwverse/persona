@@ -188,6 +188,68 @@ func TestMeetingPick(t *testing.T) {
 	}
 }
 
+func TestMeetingEqualQuietHoursAndOlderSlotPick(t *testing.T) {
+	ctx := context.Background()
+	s, port, loc := meetingWeek(t)
+	want := []string{"2026-12-05T10:00:00+08:00", "2026-12-06T10:00:00+08:00", "2026-12-07T10:00:00+08:00"}
+
+	port.quietOn = true
+	for _, q := range [][2]int{{0, 0}, {10 * 60, 10 * 60}, {0, 24 * 60}} {
+		port.quiet = q
+		if got := read(t, s, "2026-W49").Meeting.Slots; !slices.Equal(got, want) {
+			t.Errorf("quiet %v slots = %v, want %v", q, got, want)
+		}
+	}
+	port.quietOn = false
+
+	w48, _, err := s.records().review(ctx, "2026-W48")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w48.Meeting = &assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateSkipped, Minutes: 30}
+	if err := s.records().put(ctx, w48); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{
+		Choice: assistantwire.WeeklyReviewMeetingChoiceSlot,
+		At:     "2026-12-05T10:00:00+08:00",
+	}); err != errMeetingNotReady {
+		t.Errorf("older skipped review slot pick: err = %v, want %v", err, errMeetingNotReady)
+	}
+	if port.bookings != 0 {
+		t.Errorf("older skipped review made %d bookings, want 0", port.bookings)
+	}
+
+	todoID, err := port.BookMeeting(ctx, "", "Weekly review meeting · week 48", "", time.Date(2026, 11, 28, 10, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeBookings := port.bookings
+	w48.Meeting = &assistantwire.WeeklyReviewMeeting{
+		State:   assistantwire.WeeklyReviewMeetingStateBooked,
+		At:      "2026-11-28T10:00:00+08:00",
+		TodoID:  todoID,
+		Minutes: 30,
+	}
+	if err := s.records().put(ctx, w48); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{
+		Choice: assistantwire.WeeklyReviewMeetingChoiceSlot,
+		At:     "2026-12-06T10:00:00+08:00",
+	}); err != errMeetingNotReady {
+		t.Errorf("older booked review slot move: err = %v, want %v", err, errMeetingNotReady)
+	}
+	if port.bookings != beforeBookings {
+		t.Errorf("older booked review made extra booking: %d -> %d", beforeBookings, port.bookings)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{
+		Choice: assistantwire.WeeklyReviewMeetingChoiceSkip,
+	}); err != nil {
+		t.Errorf("older booked review cancel via skip: %v", err)
+	}
+}
+
 func TestMeetingRoute(t *testing.T) {
 	s, _, _ := meetingWeek(t)
 	do := func(id, body, role string) *httptest.ResponseRecorder {
@@ -220,5 +282,40 @@ func TestMeetingRoute(t *testing.T) {
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Meeting == nil ||
 		got.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked {
 		t.Fatalf("booked %d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestReadyPush: the week's scheduled review, once ready, pushes the owner once with the page it opens; preparing it
+// again does not push again, and a review the owner prepared by hand is not pushed (#19126).
+func TestReadyPush(t *testing.T) {
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2026, 12, 4, 17, 0, 30, 0, loc)
+	s, port := serviceAt(t, now)
+	_, _, f := weekFacts(loc)
+	port.todos, port.messages = f.todos, f.messages
+	port.setting = json.RawMessage(`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":false,"agents":false,"chats":false,"knowledge":false}}`)
+
+	s.schedule(ctx)
+	s.prepareWaiting(ctx)
+	if want := []string{"Week 49 review is ready|Pick a time to go through it with Persona, or read it yourself.|/reviews/2026-W49"}; !slices.Equal(port.pushes, want) {
+		t.Fatalf("pushes %q", port.pushes)
+	}
+	if _, err := s.begin(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	s.prepareWaiting(ctx)
+	if len(port.pushes) != 1 {
+		t.Fatalf("pushed again: %q", port.pushes)
+	}
+
+	byHand, port2 := serviceAt(t, now)
+	port2.todos = f.todos
+	if _, err := byHand.begin(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	byHand.prepareWaiting(ctx)
+	if len(port2.pushes) != 0 {
+		t.Fatalf("a review prepared by hand pushed %q", port2.pushes)
 	}
 }

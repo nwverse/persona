@@ -145,9 +145,12 @@ import (
 // Antigravity Inbox origin attestation (`session.attest_origin`, `caps.inbox_policy`), isolated `--settings`/`--gemini-dir` policy generation (`antigravity/lib/inbox-policy.js`, concrete CoversPath deny rules), step-by-step symlink & hostile-glob secret-path deny, pre-MCP attestation guards, mandatory command gating, and elicitation cancellation add 8,244 B (338,460 B -> 346,704 B).
 // Returning acceptance from runtime-sdk append() without postponing earlier session pushes and advancing Antigravity companion lastPushedSeq/lastPushedHistory/dirtyLiveSeqs only after append acceptance (#19272) add 104 B (346,704 B -> 346,808 B).
 // Dropping the phantom /compact line agy appends to a request that already quotes /compact or was truncated (#14686) adds 163 B (346,808 B -> 346,971 B).
+// Immediately recycling stalled Antigravity ACP processes on promptInactive and making usageWindowsTtlMs configurable (15m default) brings the total to 347,842 B.
+// Backfilling missing Antigravity Desktop cwd (workspace context, subagent parent inheritance, home fallback) and untitled stand-in titles from transcript prompts adds 865 B (347,842 B -> 348,707 B).
+// Built-in Antigravity Desktop supervision support (--parent-stdin, --instance, ANTIGRAVITY_APP_DATA_DIR, and active store lease registration in desktop.mjs and lib/desktop.js; #19757) adds 137 B (348,707 B -> 348,844 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 346_971
+	const budget = 348_844
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

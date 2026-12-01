@@ -315,6 +315,7 @@ fun AssistantScreen(
         copyAssistantDiagnostics(session, resources, copy)
     }
     val active = activeSession?.let { SessionKey(activeMachine.orEmpty(), it) }
+    val topicsController = assistantTopicsController(active, demo, pageManagement)
     // The health space (docs/assistant/health.md, #4329): its chats as last read, and every chat known to be one, so New
     // on a health chat opens the health space's new-chat page.
     val healthChatsState = remember(managerChoice.hubId) { mutableStateOf<List<Session>?>(null) }
@@ -900,6 +901,7 @@ fun AssistantScreen(
                             val inSpace = frontSpace.takeUnless { health }
                             val chatSpace = onSpaceChat
                             if (chatSpace != null && active != null && spacesApi != null && !demo) ConversationCategoriesChip(active, spacesApi)
+                            AssistantTopicsTopBarAction(topicsController) { info = AssistantInfo.Session }
                             if (spacePage && spacesApi != null && spaces?.track(homeSpace.orEmpty())?.builtin == false) Box {
                                 JIconButton(PersonaIcons.more, stringResource(R.string.assistant_spaces_actions), { spaceMenu = true })
                                 JMenu(spaceMenu, { spaceMenu = false }, listOf(
@@ -1252,9 +1254,8 @@ fun AssistantScreen(
         readinessMachine = readiness?.machine?.name,
         onReadinessDismiss = { readinessHelp = null },
         onReadinessAction = ::runReadinessAction,
-        info = info,
-        demo = demo,
-        onInfoDismiss = { info = null },
+        info = info, demo = demo, topicsController = topicsController,
+        onOpenTodo = { id -> navigator.navigate(TodoDetailRoute(id)) }, onInfoDismiss = { info = null },
     )
     // Domain spaces (#13500): New space, a space's SPACE.md editor, and archiving one.
     if (newSpaceOpen && spacesApi != null) NewSpaceSheet(spacesApi, taken = spaces?.tracks.orEmpty().map { it.slug },
@@ -1321,6 +1322,8 @@ private fun AssistantPageDialogs(
     onReadinessAction: (ReadinessActionId) -> Unit,
     info: AssistantInfo?,
     demo: Boolean,
+    topicsController: persona.feature.chat.ConversationTopicsController? = null,
+    onOpenTodo: ((String) -> Unit)? = null,
     onInfoDismiss: () -> Unit,
 ) {
     if (mainConversation.newMainOpen) {
@@ -1382,7 +1385,7 @@ private fun AssistantPageDialogs(
     }
     // An open conversation's "Session info" also lists what it was always allowed (#890); the rest explain in a dialog.
     val infoSession = active?.takeIf { info == AssistantInfo.Session && !demo }
-    if (infoSession != null && pageManagement != null) AssistantSessionInfoSheet(infoSession, pageManagement, onDismiss = onInfoDismiss)
+    if (infoSession != null && pageManagement != null) AssistantSessionInfoSheet(infoSession, pageManagement, topicsController, onOpenTodo, onDismiss = onInfoDismiss)
     else info?.let { topic ->
         JDialog(onDismiss = onInfoDismiss, title = stringResource(topic.title),
             text = when (topic) {
@@ -1616,6 +1619,8 @@ internal fun AssistantDrawer(
     onNewSpace: (() -> Unit)? = null,
     /** The space in front ([AssistantSidebarHost.spaceInFront]), shading its row where there is no [shadedPlace]. */
     frontSpace: String? = null,
+    /** Synced sidebar page order, visibility (More) and groups (`/api/v1/navigation`). */
+    sidebarPrefs: persona.core.contracts.api.SidebarPrefs = persona.core.contracts.api.SidebarPrefs.Empty,
 ) {
     // iOS UnifiedSidebar.atRoot (UnifiedSidebar.swift:39–41): a place root shades its row, not a conversation.
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
@@ -1641,6 +1646,7 @@ internal fun AssistantDrawer(
     var pagesFolded by remember { mutableStateOf(foldStore.pagesFolded) }
     var chatsFolded by remember { mutableStateOf(foldStore.chatsFolded) }
     var spacesFolded by remember { mutableStateOf(foldStore.spacesFolded) }
+    var morePagesExpanded by rememberSaveable { mutableStateOf(false) }
     val resources = androidx.compose.ui.platform.LocalResources.current
     val haptics = rememberHaptics()
     val arrangeState = arranger?.ui?.collectAsStateWithLifecycle()
@@ -1712,42 +1718,22 @@ internal fun AssistantDrawer(
                 said = mainHit?.let(::markedSnippet))
         }
         if (merged != null) mainRow()
+        val sidebarPageEntries = buildSidebarPageEntries(
+            onInbox = onInbox, inboxCount = inboxCount, showTodos = showTodos, onTodos = onTodos, todoCount = todoCount,
+            showSchedule = showSchedule, showKnowledge = merged?.showKnowledge != false, onHealth = onHealth,
+            onInfo = onInfo, pages = pages, onPage = onPage, shadedPlace = shadedPlace,
+        )
+        val extraSidebarEntries = buildExtraSidebarPageEntries(extraPages = !drawer && merged == null, onInfo = onInfo)
         val pageRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            if (!drawer && merged == null) item { JSectionHeader(stringResource(R.string.assistant_more)) }
-            // The compact drawer keeps only iPhone destinations; extra actions remain in the selected Assistant menu.
-            val showKnowledge = merged?.showKnowledge != false
-            val extraPages = !drawer && merged == null
-            val totalMore = listOf(showSchedule, showKnowledge, extraPages, extraPages,
-                showTodos && onTodos != null, onInbox != null, onHealth != null).count { it } + pages.size
-            // Each row's place in the group is taken while the list is built: counted inside an item's own content, it
-            // was counted again whenever only some rows recomposed, and the group's corners landed on the wrong rows.
-            var moreIndex = 0
-            fun more(content: @Composable () -> Unit) {
-                val position = GroupPosition.of(moreIndex++, totalMore)
-                item { JGroupItem(position) { content() } }
-            }
-            if (onInbox != null) more { DrawerItem(stringResource(R.string.assistant_origin_inbox), PhIcons.Tray, badge = inboxCount, onClick = onInbox, selected = shadedPlace == AssistantSidebarShade.Inbox) }
-            if (showTodos && onTodos != null) more { DrawerItem(stringResource(R.string.assistant_todos), PhIcons.ListChecks, badge = todoCount, onClick = onTodos, selected = shadedPlace == AssistantSidebarShade.Todos) }
-            if (showSchedule) more {
-                DrawerItem(stringResource(AssistantInfo.Schedule.title), PhIcons.Clock, onClick = { onInfo(AssistantInfo.Schedule) },
-                    selected = shadedPlace == AssistantSidebarShade.Schedule)
-            }
-            if (showKnowledge) more { DrawerItem(stringResource(AssistantInfo.Knowledge.title), PhIcons.BookOpen, onClick = { onInfo(AssistantInfo.Knowledge) }, selected = shadedPlace == AssistantSidebarShade.Knowledge) }
-            if (onHealth != null) more {
-                DrawerItem(stringResource(R.string.assistant_health), PhIcons.Heart, onHealth, selected = shadedPlace == AssistantSidebarShade.Health)
-            }
-            if (extraPages) {
-                more { DrawerItem(stringResource(AssistantInfo.Session.title), PhIcons.Info, onClick = { onInfo(AssistantInfo.Session) }) }
-                more { DrawerItem(stringResource(AssistantInfo.Launcher.title), PhIcons.RocketLaunch, onClick = { onInfo(AssistantInfo.Launcher) }) }
-            }
-            pages.forEach { page -> more {
-                JRow(page.label, onClick = { onPage(page.key) }, leading = { JIcon(page.icon, null) },
-                    chevron = true, selected = shadedPlace == page.key,
-                    trailing = {
-                        if (page.badge > 0) JBadge(page.badge)
-                        else if (page.dot) JStatusDot(Status.NeedsYou, breathes = false)
-                    })
-            } }
+            sidebarPageSections(
+                entries = sidebarPageEntries,
+                extraEntries = extraSidebarEntries,
+                prefs = sidebarPrefs,
+                drawer = drawer,
+                merged = merged != null,
+                moreExpanded = morePagesExpanded,
+                onToggleMore = { morePagesExpanded = !morePagesExpanded },
+            )
         }
         val chatRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             // Regular window: the field lives in the full-window search; compact keeps the inline field (and any stale

@@ -43,6 +43,8 @@ type fakePort struct {
 	quiet    [2]int
 	quietOn  bool
 	bookings int
+	// pushes are the pushes sent: "title|body|link".
+	pushes []string
 }
 
 // asked is one call of the model.
@@ -245,4 +247,11 @@ func (p *fakePort) Summarize(_ context.Context, system, user string, _ int) (str
 		return "", p.answerErr
 	}
 	return p.answers[kind], nil
+}
+
+func (p *fakePort) Push(_ context.Context, title, body, link string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pushes = append(p.pushes, title+"|"+body+"|"+link)
+	return nil
 }
