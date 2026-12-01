@@ -75,6 +75,15 @@ internal fun SettingsHomePage(
     ) + moduleEntries(persona.core.moduleapi.LocalModuleSettingsPages.current.takeIf { onNavigate != null }.orEmpty())
     val deviceEntries = listOfNotNull(
         entry(SettingsPage.Appearance, R.string.settings_style_title, PersonaIcons.options, aliases = R.string.settings_search_appearance_aliases, value = PersonaTheme.style.label),
+        services.sidebarNavigation?.let {
+            entry(
+                SettingsPage.SidebarPages,
+                R.string.settings_sidebar_pages_title,
+                PersonaIcons.sidebar,
+                R.string.settings_sidebar_pages_detail,
+                R.string.settings_sidebar_pages_search_aliases,
+            )
+        },
         entry(SettingsPage.Language, R.string.settings_language_title, PersonaIcons.servedPage),
         entry(SettingsPage.NotificationBackground, R.string.settings_notification_background_title, PersonaIcons.notifications,
             R.string.settings_home_notifications_detail, R.string.settings_search_notifications_aliases),

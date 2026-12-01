@@ -313,6 +313,7 @@ export struct StorageUsageSheet {
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .align(Alignment.Start)
     .width('100%')
   }
 
@@ -392,7 +393,9 @@ export struct StorageUsageSheet {
       } else if (this.report) {
         Scroll() {
           Column({ space: Tokens.spaceM }) {
-            this.breadcrumbBar()
+            if (this.breadcrumbs().length > 1) {
+              this.breadcrumbBar()
+            }
 
             if (this.scanning) {
               Row({ space: Tokens.spaceS }) {
@@ -489,23 +492,35 @@ export struct StorageUsageSheet {
                       Column({ space: Tokens.spaceXs }) {
                         Row({ space: Tokens.spaceS }) {
                           Circle().width(8).height(8).fill(this.categoryColor(bar.node.category)).flexShrink(0)
-                          Text(bar.displayName)
-                            .fontSize(Tokens.typeBody)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(Colors.ink)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .layoutWeight(1)
+                          Column({ space: Tokens.spaceXxs }) {
+                            Text(bar.displayName)
+                              .fontSize(Tokens.typeBody)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(Colors.ink)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            Text(tr(storageCategoryLabelKey(bar.node.category)))
+                              .fontSize(Tokens.typeLabel)
+                              .fontColor(Colors.secondary)
+                              .maxLines(1)
+                          }
+                          .layoutWeight(1)
+                          .alignItems(HorizontalAlign.Start)
                           Text(bar.sizeText)
                             .fontSize(Tokens.typeSecondary)
                             .fontFeature('tnum 1')
                             .fontWeight(FontWeight.Medium)
                             .fontColor(Colors.ink)
-                          if (bar.zoomable) {
-                            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                          Stack({ alignContent: Alignment.Center }) {
+                            if (bar.zoomable) {
+                              SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                            }
                           }
+                          .width(14)
+                          .flexShrink(0)
                         }
                         .width('100%')
+                        .alignItems(VerticalAlign.Center)
 
                         Row({ space: Tokens.spaceS }) {
                           Progress({
@@ -518,9 +533,13 @@ export struct StorageUsageSheet {
                             .style({ strokeWidth: 6 })
                             .color(this.categoryColor(bar.node.category))
                             .backgroundColor(Colors.control)
-                          Text(tr(storageCategoryLabelKey(bar.node.category)) + ' · ' + bar.percentText)
+                          Text(bar.percentText)
+                            .width(44)
+                            .textAlign(TextAlign.End)
                             .fontSize(Tokens.typeCaption)
+                            .fontFeature('tnum 1')
                             .fontColor(Colors.secondary)
+                            .flexShrink(0)
                         }
                         .width('100%')
                         .alignItems(VerticalAlign.Center)
