@@ -42,5 +42,9 @@
   "source_failed": "这次没能读到",
   "source_unsummarized": "读到了，但没能整理成摘要。请检查是否设好了模型。",
   "problem_window": "读不出这份回顾的时间范围。请重新生成。",
-  "problem_unreadable": "回顾的来源一个都没读到。请稍后再试。"
+  "problem_unreadable": "回顾的来源一个都没读到。请稍后再试。",
+  "meeting_todo_title": "周回顾会议 · 第 {week} 周",
+  "meeting_todo_notes": "Persona 带你过一遍这周（{from} 到 {to}）。拖动这条待办可以改时间，删掉就是取消。",
+  "meeting_not_ready": "这份回顾还没准备好，暂时约不了会议。",
+  "meeting_slot_gone": "这个时间已经不空了，换一个吧。"
 }

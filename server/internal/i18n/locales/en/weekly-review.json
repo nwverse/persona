@@ -51,5 +51,9 @@
   "source_failed": "Could not be read this time",
   "source_unsummarized": "Read, but the summary could not be written. Check that a model is set up.",
   "problem_window": "This review's dates could not be read. Prepare it again.",
-  "problem_unreadable": "None of the review's sources could be read. Try again later."
+  "problem_unreadable": "None of the review's sources could be read. Try again later.",
+  "meeting_todo_title": "Weekly review meeting · week {week}",
+  "meeting_todo_notes": "Persona walks you through your week ({from} to {to}). Move this to-do to change the time; delete it to cancel.",
+  "meeting_not_ready": "This review is not ready for a meeting yet.",
+  "meeting_slot_gone": "That time is no longer free. Pick another."
 }

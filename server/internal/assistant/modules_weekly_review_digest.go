@@ -178,12 +178,12 @@ func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, 
 
 // Meetings reads the knowledge base's recorded meetings that started in the window and have minutes; a recording kept
 // in a track (a space's, Health's among them) is never in the knowledge base's list.
-func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewMeeting, error) {
+func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewMeetingDigest, error) {
 	e, err := p.s.kbGet(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
-	var out []modapi.WeeklyReviewMeeting
+	var out []modapi.WeeklyReviewMeetingDigest
 	health := weeklyReviewKBHealth{st: e.Store}
 	for _, r := range e.Store.Recordings() {
 		if !r.IsMeeting() || r.StartedAt.Before(from) || !r.StartedAt.Before(to) || health.tagged(r.Tagging) ||
@@ -194,7 +194,7 @@ func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limi
 		if err != nil || m == nil {
 			continue
 		}
-		meeting := modapi.WeeklyReviewMeeting{Title: m.Title, At: r.StartedAt}
+		meeting := modapi.WeeklyReviewMeetingDigest{Title: m.Title, At: r.StartedAt}
 		for _, pt := range m.Points {
 			meeting.Points = append(meeting.Points, pt.Text)
 		}
@@ -206,7 +206,7 @@ func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limi
 		}
 		out = append(out, meeting)
 	}
-	slices.SortFunc(out, func(a, b modapi.WeeklyReviewMeeting) int { return a.At.Compare(b.At) })
+	slices.SortFunc(out, func(a, b modapi.WeeklyReviewMeetingDigest) int { return a.At.Compare(b.At) })
 	if len(out) > limit {
 		out = out[len(out)-limit:]
 	}

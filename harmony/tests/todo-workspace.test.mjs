@@ -489,6 +489,24 @@ test('projects server lifecycle fields into the six native states with SOP prior
   assert.equal(todoWorkspaceStatus(mixed, [session('s1', 'working'), session('s2', 'unread')]), 'checking');
 });
 
+test('a deferred turn error falls through to the stopped session state in the workspace and phone list', () => {
+  const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/triage/triage.json', import.meta.url), 'utf8'));
+  const { input, expected } = cases.find(({ name }) => name === 'deferred_work_card_after_turn_error');
+  const item = new TodoWorkspaceItem(input.todo, 'work');
+  const [stopped] = input.sessions;
+  const now = Date.parse(input.now);
+  const project = (fields = {}) => {
+    const rows = [ResourceRow.from({ ...stopped, manager: item.manager, ...fields }, 'session')];
+    return [todoWorkspaceStatus(item, rows), new TodoPhoneSections(rows, now).place(item).section];
+  };
+
+  assert.deepEqual(project(), ['followup', expected.section]);
+  assert.deepEqual(project({ work: { ...stopped.work, phase: 'done', on: 'external' } }), ['followup', expected.section]);
+  assert.deepEqual(project({ state: 'unread' }), ['checking', 'just_done']);
+  assert.deepEqual(project({ work: { ...stopped.work, deferred: false } }), ['needs_you', 'needs_you']);
+  assert.deepEqual(project({ state: 'unread', turn_error_kind: 'usage_limit' }), ['checking', expected.section]);
+});
+
 test('failed starts remain owner-actionable while related rows follow the server done_at boundary', () => {
   const failed = new TodoWorkspaceItem(todo('failed', { done_at: '2026-11-11T09:00:00Z', start_error: 'launch failed', plan_id: 'plan-a' }), 'work');
   const related = new TodoWorkspaceItem(todo('related', { plan_id: 'plan-a' }), 'work');

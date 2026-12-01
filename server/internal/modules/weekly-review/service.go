@@ -60,7 +60,7 @@ func (s *service) begin(ctx context.Context, end time.Time) (assistantwire.Weekl
 	r := assistantwire.WeeklyReview{
 		ID: id, State: assistantwire.WeeklyReviewStatePreparing, From: stamp(from, loc), To: stamp(to, loc),
 		Version: old.Version + 1, Title: i18n.T(s.lang(ctx), "weekly-review.title", i18n.Args{"week": week}),
-		UpdatedAt: stamp(s.now(), loc),
+		UpdatedAt: stamp(s.now(), loc), Meeting: old.Meeting, // a meeting booked stays booked
 	}
 	if err := s.records().put(ctx, r); err != nil {
 		return r, err

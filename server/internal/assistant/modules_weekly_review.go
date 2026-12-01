@@ -96,12 +96,16 @@ func (p weeklyReviewPort) Todos(ctx context.Context) ([]modapi.WeeklyReviewTodo,
 	if err := p.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	todos := p.s.todosOf(ctx, "*")
+	// Every to-do: those a conversation opened ("*") and those made by hand ("": no origin), the meeting's among them.
+	todos := append(p.s.todosOf(ctx, "*"), p.s.todosOf(ctx, "")...)
 	out := make([]modapi.WeeklyReviewTodo, 0, len(todos))
 	for _, t := range todos {
 		row := modapi.WeeklyReviewTodo{
 			ID: wireids.TodoID(t.ID), Title: t.Title, Project: t.Project, State: modapi.WeeklyReviewTodoOpen,
 			Created: t.CreatedAt, Updated: t.UpdatedAt,
+		}
+		if t.DueAt != nil {
+			row.Due = *t.DueAt
 		}
 		if t.DoneAt != nil {
 			row.Closed = *t.DoneAt
