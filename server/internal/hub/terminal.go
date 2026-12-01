@@ -229,11 +229,20 @@ func termControlMessage(machineID, sessionID, state string, ctl *termCtl, why st
 	return msg
 }
 
-// termPlainMessage tells an app that a terminal sends no frames, so it reads the screen instead (as for a node or host
-// that cannot stream): the terminal is fitted to the app that drives it.
-func termPlainMessage(machineID, sessionID string) map[string]any {
-	return map[string]any{"type": "terminal", "machine_id": machineID, "session_id": sessionID,
-		"error": "unsupported: the terminal is read by screen while an app drives it at its size", "unsupported": true}
+// termPlain is the terminal message that tells an app a terminal sends no frames, so it reads the screen instead (as
+// for a node or host that cannot stream). Typed like termPush, fields in sorted key order.
+type termPlain struct {
+	Error       string `json:"error"`
+	MachineID   string `json:"machine_id"`
+	SessionID   string `json:"session_id"`
+	Type        string `json:"type"` // "terminal"
+	Unsupported bool   `json:"unsupported"`
+}
+
+// termPlainMessage is the plain view's message while the terminal is fitted to the app that drives it.
+func termPlainMessage(machineID, sessionID string) termPlain {
+	return termPlain{Type: "terminal", MachineID: machineID, SessionID: sessionID,
+		Error: "unsupported: the terminal is read by screen while an app drives it at its size", Unsupported: true}
 }
 
 // terminalSync makes the node stream the relay as it now wants: driven at the controller's size, or watched at the
