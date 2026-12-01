@@ -395,7 +395,7 @@ export struct OwnerApprovalSheet {
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .fontSize(Tokens.typeBody)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.onAction)
+                .fontColor(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError() ? Colors.onAction : Colors.secondary)
                 .backgroundColor(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError() ? Colors.action : Colors.control)
                 .enabled(!this.saving && this.isPhrasesChanged() && !this.phrasesValidationError())
                 .onClick(() => { void this.savePhrases(); })

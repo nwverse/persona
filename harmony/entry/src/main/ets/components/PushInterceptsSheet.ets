@@ -261,20 +261,17 @@ export struct PushInterceptsSheet {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Column({ space: Tokens.spaceXs }) {
-          Text(formatInterceptTime(item.timestampMs))
-            .fontSize(Tokens.typeCaption)
-            .fontFeature('tnum 1')
-            .fontColor(Colors.secondary)
-          if (this.destinationFor(item)) {
-            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
-          }
+        Text(formatInterceptTime(item.timestampMs))
+          .fontSize(Tokens.typeCaption)
+          .fontFeature('tnum 1')
+          .fontColor(Colors.secondary)
+        if (this.destinationFor(item)) {
+          SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).flexShrink(0)
         }
-        .alignItems(HorizontalAlign.End)
       }
       .width('100%')
       .constraintSize({ minHeight: Tokens.controlBar })
-      .alignItems(VerticalAlign.Top)
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding(Tokens.spaceL)
@@ -297,7 +294,7 @@ export struct PushInterceptsSheet {
     Column({ space: 0 }) {
       PersonaSheetHeader({
         title: tr('push_intercepts_title'),
-        subtitle: this.groups.total > 0 ? String(this.groups.total) : '',
+        subtitle: this.groups.total > 0 ? tr('push_intercepts_count_held').replace('{count}', String(this.groups.total)) : '',
         closeIdentity: 'push.intercepts.close',
         trailingLabel: this.supported ? tr('refresh') : '',
         trailingIdentity: 'push.intercepts.refresh',
