@@ -182,15 +182,15 @@ final class FirstMessageFailedTests: XCTestCase {
         app.buttons["shell-composer-send"].tap()
         XCTAssertTrue(failedMark.waitForExistence(timeout: 15), "Persona's page keeps it:\n\(app.debugDescription)")
         // Persona's page says why once: over its composer, or a refusal on its readiness card alone (onboarding 5.2; a
-        // space's refusal was said on both, #19633). Any element: the BeautifulUI style's line is one combined element,
-        // whose words are no static text of their own.
-        let why = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "可能已经发出去了")) // i18n-ignore
-        XCTAssertTrue(why.firstMatch.waitForExistence(timeout: 5), "why:\n\(app.debugDescription)")
+        // space's refusal was said on both, #19633).
+        let why = "可能已经发出去了" // i18n-ignore
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", why)).firstMatch
+            .waitForExistence(timeout: 5), "why:\n\(app.debugDescription)")
         if refusal != nil {
             XCTAssertTrue(app.descendants(matching: .any)["readiness-card"].firstMatch.waitForExistence(timeout: 5),
                           "a refusal's readiness card:\n\(app.debugDescription)")
         }
-        XCTAssertEqual(why.count, 1, "said once on Persona's page:\n\(app.debugDescription)")
+        XCTAssertEqual(places(saying: why), 1, "said once on Persona's page:\n\(app.debugDescription)")
         shot("\(shots)-persona")
         app.terminate()
 
@@ -211,6 +211,15 @@ final class FirstMessageFailedTests: XCTestCase {
         XCTAssertTrue(pageFailed.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["shell-composer-send"].waitForExistence(timeout: 5), "the composer sends again, its draft kept")
         shot("\(shots)-deleted")
+    }
+
+    /// The places the app draws `text`: the elements whose label holds it with none inside them that does. A combined
+    /// element is listed with its parts still under it, its text with the same label (BeautifulUI's line over the
+    /// composer, `ShellErrorNote`), so every match would count that line twice.
+    @MainActor private func places(saying text: String) -> Int {
+        let saying = NSPredicate(format: "label CONTAINS %@", text)
+        return app.descendants(matching: .any).matching(saying).allElementsBoundByIndex
+            .filter { $0.descendants(matching: .any).matching(saying).count == 0 }.count
     }
 
     /// Opens a space's page from the sidebar, as a person does. A launch argument would open the page again each time
