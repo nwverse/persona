@@ -475,12 +475,13 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         } : undefined} />
   ) : null;
 
+  const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: mainWaiting.count, onMenu: onMainMenu };
   return (
     <InSidebarRoot.Provider value>
     <aside data-sidebar-root className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
-        {/* the head: the assistant (its menu holds the pages used now and then: Scheduled tasks, Knowledge, Machines,
-            Settings), then search (⌘K) and the main chat as icons beside it, then the fold to the rail */}
+        {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
+            Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
         <div className={cx("flex items-center gap-0.5", hideCollapse ? "mb-1" : "mb-2")}>
           <div className="min-w-0 flex-1"><AssistantSwitcher phase={phase} online={online} total={total} route={route} /></div>
           {!hideCollapse && (
@@ -488,7 +489,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               <Icon name="search" size={16} stroke={1.8} />
             </button>
           )}
-          <PersonaRow active={activeKey === "persona"} go={go} main={assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation} chord={bindings.persona} waiting={mainWaiting.count} onMenu={onMainMenu} />
+          {(narrow || !chats) && <PersonaRow {...mainChat} />}
           {/* folds the column to the rail of icons (a wide screen; macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
           {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
         </div>
@@ -530,6 +531,8 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             title={<span className={SECTION_TITLE}>{t("sidebar.persona_chats")}</span>}
             folded={personaFolded}
             onToggle={togglePersona}
+            // the main chat, first and pinned: never folded away with the other chats
+            pinned={!narrow && <div className="mb-1"><PersonaRow {...mainChat} row /></div>}
             // New chat lives with the chats it makes (#3231, after #2303 moved it above the main chat): the compose icon at
             // the end of the section's title, as on the phone's sidebar, folded or not
             right={

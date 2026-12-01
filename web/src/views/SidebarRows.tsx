@@ -17,6 +17,7 @@ import { usageLimitLabel } from "../lib/usage-limit";
 import { useLeftDraft } from "../lib/drafts";
 import { planInRow, planLabel, planLine } from "../lib/plan";
 import { answeredSession, answerPending, lastAnsweredAt } from "./assistant/answered-lookup";
+import { PersonaAvatar } from "./assistant/Persona";
 import type { AgentState, Session } from "../lib/types";
 import { cx, EASE, Menu, sidebarFoldMotion, useMenu, useNow, type MenuItem } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
@@ -66,7 +67,7 @@ import { deliverySummary } from "../lib/undelivered";
 // its waiting count a badge on it, its state a mark when nothing waits. The shortcut is in its tooltip, not on the row.
 // Its menu (Copy session ID, End…: iOS's long press on the main row) opens on a right click or the menu key.
 // Memoized like SessionRow: a push that leaves the main conversation as it was does not render it again.
-export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, waiting, onMenu: menuOf }: { active: boolean; go: GoFn; main?: Session; /** The "Open Persona" shortcut as bound now ("": none). */ chord?: string; /** The main conversation's exact direct-user waiting count. */ waiting?: number; /** The conversation rows' menu, opened on `main`: none without it. */ onMenu?: RowMenuFn }) {
+export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, waiting, onMenu: menuOf, row = false }: { active: boolean; go: GoFn; main?: Session; /** The "Open Persona" shortcut as bound now ("": none). */ chord?: string; /** The main conversation's exact direct-user waiting count. */ waiting?: number; /** The conversation rows' menu, opened on `main`: none without it. */ onMenu?: RowMenuFn; /** The first row of Persona chats, pinned (the owner, 2026-12-01), not the head's icon (a phone's drawer keeps that). */ row?: boolean }) {
   const to: Route = { name: "persona" };
   const st = main ? activityOf(main) : undefined;
   const pending = waiting ?? main?.pending_interactions ?? 0;
@@ -79,6 +80,29 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
     if (e.defaultPrevented && main && pending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id);
   };
   const label = t("sidebar.main_chat");
+  const mark = pending > 0 ? (
+    <span aria-hidden className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-label font-semibold text-attention tabular-nums">{pending}</span>
+  ) : st === "working" || st === "needs_you" || st === "unread" ? <span aria-hidden className="flex shrink-0"><StatusMark state={st} /></span> : null;
+  if (row) return (
+    <a
+      href={href(to)}
+      onClick={open}
+      data-main-chat-row
+      {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
+      {...(main && sidebarRowHover(() => ({ title: sessionTitle(main), session: main, draft })))}
+      aria-current={active ? "page" : undefined}
+      aria-keyshortcuts={chord ? ariaKeyshortcuts(chord) : undefined}
+      aria-label={pending > 0 ? `${label} ${pending}` : label}
+      aria-description={t("sidebar.persona_main")}
+      title={chord ? `${label} ${formatChord(chord)}` : label}
+      data-main-waiting={pending > 0 ? pending : undefined}
+      className={cx("relative z-10 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11", active ? CURRENT_ROW : "hover:bg-hover")}
+    >
+      <PersonaAvatar size={18} className="shrink-0" />
+      <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{label}</span>
+      {mark}
+    </a>
+  );
   return (
     <a
       href={href(to)}

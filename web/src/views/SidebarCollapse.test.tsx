@@ -446,7 +446,7 @@ describe("the Agents fold-all button (#3027, #6447)", () => {
   });
 });
 
-describe("the main conversation: Main chat's home symbol in the sidebar's head (#10544)", () => {
+describe("the main conversation: Persona chats' first row, pinned (the owner, 2026-12-01; was the head's home icon, #10544)", () => {
   const conv = (id: string, title: string): Session => ({ machine_id: "hub", session_id: id, title, cwd: "/", status: "idle", state: "idle", assistant: true, pending_interactions: id === "main" ? 2 : 0 });
   const assistant: AssistantInfo = { machine_id: "hub", main: "main", leaders: ["c1"], conversations: [conv("main", "Persona"), conv("c1", "整理周报")] };
   const block = (title: string) => button(title)!.closest(".mt-1, .mt-3") as HTMLElement;
@@ -478,8 +478,9 @@ describe("the main conversation: Main chat's home symbol in the sidebar's head (
     const chatRows = [...block("Persona 对话").querySelectorAll("a")];
     expect(chatRows.some((a) => a.textContent?.includes("整理周报"))).toBe(true);
     const all = [...host.querySelectorAll("a")];
-    expect(all.indexOf(icon)).toBeGreaterThan(all.indexOf(mainRow()));
-    // not in the head beside the main chat
+    // the title's New chat, then the main chat as the section's first row
+    expect(all.indexOf(mainRow())).toBeGreaterThan(all.indexOf(icon));
+    // not inside the main chat's row
     expect(mainRow().parentElement!.contains(icon)).toBe(false);
     act(() => button("Persona 对话")!.click());
     await flush();
@@ -496,32 +497,26 @@ describe("the main conversation: Main chat's home symbol in the sidebar's head (
     expect(newChats()[0].getAttribute("aria-current")).toBe("page");
   });
 
-  it("is the head's home icon, after search and before the pages, with its pending count, and nowhere else", async () => {
+  it("is Persona chats' first row, pinned under its title, with its pending count, and not in the head", async () => {
     await load();
-    // in the head beside the assistant's menu, not a row of the scrolled list
-    expect(mainRow().closest("[data-sidebar-rows]")).toBeNull();
-    const head = mainRow().parentElement!;
-    expect(head.querySelector("[data-assistant-switcher]")).not.toBeNull();
+    // not in the head beside the assistant's menu and search any more
     const search = button("搜索会话")!;
-    expect(head.contains(search)).toBe(true);
-    expect(search.compareDocumentPosition(mainRow()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(mainRow().compareDocumentPosition(button("收起侧边栏")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // the pages come after it
-    expect(mainRow().compareDocumentPosition(host.querySelector('a[href="/overview"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // the home symbol alone: no assistant face, no title line
-    expect(mainRow().querySelector('path[d^="M3 10.5 12 3"]')).not.toBeNull();
-    expect(mainRow().querySelector("canvas,img")).toBeNull();
-    expect(mainRow().querySelector("[data-row-line]")).toBeNull();
-    // its pending count: a badge, and in its name
-    expect(mainRow().textContent).toBe("2");
+    expect(search.parentElement!.contains(mainRow())).toBe(false);
+    // Persona chats' first row, before the other conversations
+    const section = block("Persona 对话");
+    expect(section.contains(mainRow())).toBe(true);
+    const rows = [...section.querySelectorAll<HTMLAnchorElement>("a")].filter((a) => a.getAttribute("href") !== "/persona/new");
+    expect(rows[0]).toBe(mainRow());
+    expect(rows.slice(1).some((a) => a.textContent?.includes("整理周报"))).toBe(true);
+    // the pages come before it
+    expect(host.querySelector('a[href="/overview"]')!.compareDocumentPosition(mainRow()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // a row: its name, then its pending count, in its name too
+    expect(mainRow().textContent).toBe("主对话2");
     expect(mainRow().getAttribute("data-main-waiting")).toBe("2");
     expect(mainRow().getAttribute("aria-label")).toBe("主对话 2");
     expect(mainRow().title).toContain("主对话");
     expect(host.querySelectorAll('a[aria-description="Persona 主对话"]')).toHaveLength(1);
     expect(host.querySelector('a[href="/persona/main"]')).toBeNull();
-    // "Persona chats"starts with the other conversations, the main one not in it
-    expect(block("Persona 对话").querySelector('a[aria-description="Persona 主对话"]')).toBeNull();
-    expect(block("Persona 对话").textContent).toContain("整理周报");
     // the menu key (Shift+F10) opens the conversation's menu on it
     act(() => void mainRow().dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })));
     await act(() => vi.dynamicImportSettled());
