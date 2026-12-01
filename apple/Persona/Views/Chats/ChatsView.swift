@@ -972,6 +972,8 @@ private struct AgentsList: View {
     @State private var startingWorktree: HostWorkspace?
     @State private var startingProject: AgentProjectFolder?
     @State private var renamingWorktree: HostWorkspace?
+    /// The Orca worktree whose Delete Worktree… sheet is open (#17056).
+    @State private var deletingWorktree: WorktreeDeletionTarget?
     /// iPhone Duo's bars down the side: the shell's bar is the side rail, and the list needs no room for it at its top.
     @Environment(\.shellRailEdge) private var railEdge
     static let emptyMessage = String(localized: "Start an agent on any of your computers, then follow it live and take over from your phone.")
@@ -1741,6 +1743,7 @@ private struct AgentsList: View {
                 await model.refresh()
             }
         }
+        .modifier(DeleteWorktreePrompt(target: $deletingWorktree, catalog: workspaceCatalog))
         .confirmClose($closingSession)
         .confirmDeleteSession($deletingSession)
         .nodeActionPrompts()
@@ -2353,8 +2356,8 @@ private struct AgentsList: View {
     @ViewBuilder private func slotRowDrawn(_ s: Session, time: AgentTime?, context: Bool, inStateSection: Bool, cardLast: Bool?, showHost: Bool = false,
                                            pane: TabPanes.Role? = nil, open: Bool = false, highlightReason: String? = nil,
                                            highlightPinned: Bool = false, hideTodoTag: Bool = false, forHighlights: Bool = false) -> some View {
-        // herdr is where most agents run: only the others name their host
-        let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : $0 } : nil
+        // herdr is where most agents run: only the others name their host, by its name ("Orca", never `orca`, #17056)
+        let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : MachineEngine.displayName($0) } : nil
         let sideUnread = unreadSideSummary(for: s)
         let preferTab = model.prefersHerdrTabName(for: s)
         let pendingTitle = model.pendingAgentTitle(s.key)
@@ -3059,7 +3062,7 @@ private struct AgentsList: View {
         AgentRowMenu(key: s.key, pinned: model.isPinned(s.key), muted: model.isMuted(s), looping: s.loop != nil,
                      live: s.state.isLive, terminal: s.canTerminal, renamable: s.canRename, closable: s.canClose,
                      attachable: s.canAttach, deletable: s.canDelete,
-                     paneActions: NodeMenu.offersPaneActions(s), actions: rowActions)
+                     paneActions: NodeMenu.paneItems(s), actions: rowActions)
     }
     #endif
 
@@ -3071,15 +3074,17 @@ private struct AgentsList: View {
             let open: (HostWorkspace) -> Void = { target in
                 if target.key == worktree.workspace?.key { openWorktree(worktree) } else { openWorktree(target) }
             }
+            let hasChildren = workspaceCatalog.workspaces.contains { $0.parentKey == target.key }
             #if os(iOS)
-            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, handlers: rowActions,
+            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, hasChildren: hasChildren,
+                                handlers: rowActions,
                                 open: open, newSession: { startingWorktree = $0 }, newChild: { creatingChild = $0 },
-                                rename: { renamingWorktree = $0 }).equatable()
+                                rename: { renamingWorktree = $0 }, delete: { deletingWorktree = WorktreeDeletionTarget($0) }).equatable()
             #else
-            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent,
+            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, hasChildren: hasChildren,
                                 menus: direct.map(workspaceAgentMenu),
                                 open: open, newSession: { startingWorktree = $0 }, newChild: { creatingChild = $0 },
-                                rename: { renamingWorktree = $0 }).equatable()
+                                rename: { renamingWorktree = $0 }, delete: { deletingWorktree = WorktreeDeletionTarget($0) }).equatable()
             #endif
         }
     }
@@ -3254,7 +3259,7 @@ private struct AgentsList: View {
         .accessibilityIdentifier("agents.clearSeen")
     }
 
-    /// One section per todo, its agents ordered; agents opened by hand in the terminal go into "Started Manually", the other
+    /// One section per todo, its agents ordered; agents opened by hand (terminal or Orca) go into "Started Manually", the other
     /// unassigned ones into "Unassigned": each folded by default, open while one of them needs you or nothing is above it
     /// (`TodoAgentGroup.folded`), and listed while empty when nothing narrows the list, to say what it would hold (#6458).
     @ViewBuilder private func todoSections(_ live: [Session]) -> some View {
@@ -4961,15 +4966,24 @@ struct TimeBesideOrUnder<Words: View, Time: View>: View {
     }
 }
 
-/// Where an agent was opened (#2526): Lark Group (botmux; a tap opens its Feishu topic) or Terminal (herdr), each on its own
-/// tint. A small chip under the row's time, so the title keeps its whole line (#3043).
+/// Where an agent was opened (#2526): Lark Group (botmux; a tap opens its Feishu topic) or In a Tab (a terminal engine's
+/// pane), each on its own tint, or Desktop App (an Orca chat, #17056) as a neutral chip. A small chip under the row's
+/// time, so the title keeps its whole line (#3043).
 struct SourceLabel: View {
     var source: SessionSource
     var link: URL?
     @Environment(\.openURL) private var openURL
 
+    private var look: Chip.Look {
+        switch source {
+        case .feishu: .tint(Theme.sourceFeishu)
+        case .terminal: .tint(Theme.sourceTerminal)
+        case .desktop: .neutral
+        }
+    }
+
     var body: some View {
-        let chip = Chip(text: source.label, look: .tint(source == .feishu ? Theme.sourceFeishu : Theme.sourceTerminal), compact: true)
+        let chip = Chip(text: source.label, look: look, compact: true)
         if source == .feishu, let link {
             Button { openURL(link) } label: { chip }
                 .buttonStyle(.plain)
@@ -5761,7 +5775,7 @@ private struct RenameSpaceAlert: ViewModifier {
                     if let g = group { Task { await model.renameSpace(g, to: name) } }
                 }
             } message: {
-                Text(SpaceRenameForm.note(group))
+                if let note = SpaceRenameForm.note(group) { Text(note) }
             }
             .onChange(of: group?.id) { _, _ in name = group?.name ?? "" }
     }
@@ -5797,7 +5811,7 @@ private struct RenameSessionAlert: ViewModifier {
             } message: {
                 if let session {
                     if unified {
-                        Text(SessionRenameForm.unifiedNote)
+                        Text(SessionRenameForm.unifiedNote(session))
                     } else if SessionRenameForm.showsTab(session) {
                         Text(SessionRenameForm.tabNote(session))
                     }
