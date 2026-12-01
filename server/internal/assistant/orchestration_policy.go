@@ -164,6 +164,30 @@ func (s *Service) clearBacklogHintForTask(self, todoID string) {
 	s.backlogHints.mu.Unlock()
 }
 
+func pruneBacklogHintMap(m map[string]backlogHintStamp, incomingKey string, now time.Time, cooldown time.Duration) {
+	if _, exists := m[incomingKey]; exists || len(m) < backlogHintMaxEntries {
+		return
+	}
+	for k, v := range m {
+		if now.Sub(v.at) >= cooldown {
+			delete(m, k)
+		}
+	}
+	for len(m) >= backlogHintMaxEntries {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, v := range m {
+			if oldestKey == "" || v.at.Before(oldestAt) || (v.at.Equal(oldestAt) && k < oldestKey) {
+				oldestKey, oldestAt = k, v.at
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
 func (s *Service) allowWaitBacklogHint(self, todoID, verdict, digest string, active int) bool {
 	now := s.backlogHintTime()
 	taskKey := self + "|" + todoID
@@ -188,20 +212,8 @@ func (s *Service) allowWaitBacklogHint(self, todoID, verdict, digest string, act
 	if s.backlogHints.byDir == nil {
 		s.backlogHints.byDir = map[string]backlogHintStamp{}
 	}
-	if len(s.backlogHints.byTask) >= backlogHintMaxEntries {
-		for k, v := range s.backlogHints.byTask {
-			if now.Sub(v.at) >= backlogHintTaskCooldown {
-				delete(s.backlogHints.byTask, k)
-			}
-		}
-	}
-	if len(s.backlogHints.byDir) >= backlogHintMaxEntries {
-		for k, v := range s.backlogHints.byDir {
-			if now.Sub(v.at) >= backlogHintDirCooldown {
-				delete(s.backlogHints.byDir, k)
-			}
-		}
-	}
+	pruneBacklogHintMap(s.backlogHints.byTask, taskKey, now, backlogHintTaskCooldown)
+	pruneBacklogHintMap(s.backlogHints.byDir, self, now, backlogHintDirCooldown)
 	stamp := backlogHintStamp{verdict: verdict, digest: digest, active: active, at: now}
 	s.backlogHints.byTask[taskKey] = stamp
 	s.backlogHints.byDir[self] = stamp

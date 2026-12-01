@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -134,7 +135,8 @@ func criteriaSetDiffers(before, after []string) bool {
 	return false
 }
 
-// jsonHasKey reports whether top-level JSON object raw contains key.
+// jsonHasKey reports whether top-level JSON object raw contains key, using case-insensitive
+// matching to stay consistent with Go's encoding/json struct-field decoding.
 func jsonHasKey(raw json.RawMessage, key string) bool {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
@@ -154,7 +156,7 @@ func jsonHasKey(raw json.RawMessage, key string) bool {
 		if !ok {
 			return false
 		}
-		if k == key {
+		if strings.EqualFold(k, key) {
 			return true
 		}
 		if err := skipJSONValue(dec); err != nil {

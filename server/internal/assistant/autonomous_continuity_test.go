@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -175,6 +176,39 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 					"why":          "Align done_when",
 					"done_when":    []string{"Audit report delivered", p0Finding.Next},
 					"estimate_due": time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339),
+				},
+				want: "estimate_due",
+			},
+			{
+				name: "piggyback_case_variant_expect_minutes_zero",
+				args: map[string]any{
+					"todo_id":        todo.ID,
+					"change":         "Add P0 remediation criterion with mixed-case expect_minutes",
+					"why":            "Align done_when",
+					"done_when":      []string{"Audit report delivered", p0Finding.Next},
+					"Expect_Minutes": 0,
+				},
+				want: "estimate_due",
+			},
+			{
+				name: "piggyback_case_variant_expect_minutes_null",
+				args: map[string]any{
+					"todo_id":        todo.ID,
+					"change":         "Add P0 remediation criterion with uppercase null expect_minutes",
+					"why":            "Align done_when",
+					"done_when":      []string{"Audit report delivered", p0Finding.Next},
+					"EXPECT_MINUTES": nil,
+				},
+				want: "estimate_due",
+			},
+			{
+				name: "piggyback_case_variant_estimate_due_field",
+				args: map[string]any{
+					"todo_id":      todo.ID,
+					"change":       "Add P0 remediation criterion with mixed-case estimate_due",
+					"why":          "Align done_when",
+					"done_when":    []string{"Audit report delivered", p0Finding.Next},
+					"Estimate_Due": time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339),
 				},
 				want: "estimate_due",
 			},
@@ -514,6 +548,95 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("closure after full multi-finding disposition failed: %v", err)
 		}
 	})
+
+	t.Run("legacy_nil_pending_since_cannot_bypass_12648_in_two_steps", func(t *testing.T) {
+		s, _, todo, _ := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
+		briefBefore, ok := s.briefOfTodo(todo.ID)
+		if !ok || briefBefore.EstimateDueAt.IsZero() {
+			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
+		}
+		// Simulate a legacy pending_review ledger whose PendingSince is nil and whose settle clock
+		// falls back to an aged UpdatedAt past decisionSettle (>10m).
+		aged := time.Now().Add(-(decisionSettle + 2*time.Minute)).UTC().Truncate(time.Second)
+		s.todos.mu.Lock()
+		s.todos.todos[todo.ID].Supervision.PendingSince = nil
+		s.todos.todos[todo.ID].Supervision.UpdatedAt = aged
+		s.todos.mu.Unlock()
+
+		// Step 1: done_when-only refresh via findingsExempt succeeds and anchors PendingSince to aged UpdatedAt.
+		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
+			"todo_id":   todo.ID,
+			"change":    "Add P0 secret remediation criterion",
+			"why":       "Break stale investigation deadlock",
+			"done_when": []string{"Audit report delivered", p0Finding.Next},
+		}); err != nil {
+			t.Fatalf("step 1 done_when refresh on legacy nil PendingSince failed: %v", err)
+		}
+		afterStep1 := todoNow(s, todo.ID).Supervision
+		if afterStep1.PendingSince == nil || !afterStep1.PendingSince.Equal(aged) {
+			t.Fatalf("PendingSince was not anchored to prior aged UpdatedAt: got=%v want=%v", afterStep1.PendingSince, aged)
+		}
+		briefAfterStep1, _ := s.briefOfTodo(todo.ID)
+		if briefAfterStep1.ExpectNow != briefBefore.ExpectNow || !briefAfterStep1.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
+			t.Fatalf("step 1 mutated estimate: before=(%d,%v) after=(%d,%v)",
+				briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefAfterStep1.ExpectNow, briefAfterStep1.EstimateDueAt)
+		}
+		logAfterStep1 := briefLogLen(s, todo.ID)
+
+		// Step 2 (immediate): pushing expect_minutes=600 MUST still be hard-refused by #12648.
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+		}{
+			{
+				name: "estimate_only_push",
+				args: map[string]any{
+					"todo_id":        todo.ID,
+					"change":         "Extend estimate right after done_when refresh",
+					"why":            "Attempt two-step #12648 bypass",
+					"expect_minutes": 600,
+				},
+			},
+			{
+				name: "done_when_plus_estimate_push",
+				args: map[string]any{
+					"todo_id":        todo.ID,
+					"change":         "Modify done_when and extend estimate",
+					"why":            "Attempt two-step #12648 bypass",
+					"done_when":      []string{"Audit report delivered", p0Finding.Next, "Extra check"},
+					"expect_minutes": 600,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if res, err := runJSON(t, s, "conv1", "task_scope", tc.args); err == nil || !strings.Contains(err.Error(), "estimate_due") {
+					t.Fatalf("step 2 bypassed #12648: res=%q err=%v", res, err)
+				}
+				if got := briefLogLen(s, todo.ID); got != logAfterStep1 {
+					t.Fatalf("step 2 mutated brief despite refusal: %d -> %d", logAfterStep1, got)
+				}
+				briefNow, _ := s.briefOfTodo(todo.ID)
+				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
+					t.Fatalf("step 2 mutated estimate despite refusal: before=(%d,%v) after=(%d,%v)",
+						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
+				}
+			})
+		}
+	})
+
+	t.Run("stale_multi_finding_rejects_multiple_wait_targets_without_clearing_stale", func(t *testing.T) {
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{secondaryFinding, p0Finding})
+		if _, err := confirmTestFindings(s, todo.ID, report.Version,
+			findingDisposition{ID: secondaryFinding.ID, WaitTarget: "Upstream release sign-off"},
+			findingDisposition{ID: p0Finding.ID, WaitTarget: "Security team secret rotation"},
+		); err == nil || !strings.Contains(err.Error(), "at most one investigation finding may use wait_target") {
+			t.Fatalf("expected multi-wait_target refusal, got: %v", err)
+		}
+		got := todoNow(s, todo.ID).Supervision.Investigation
+		if !got.Stale || got.Confirmed != 0 {
+			t.Fatalf("multi-wait_target refusal mutated investigation state: %+v", got)
+		}
+	})
 }
 
 func seedModelLedBacklog(s *Service, origin, blockedByID string) {
@@ -832,6 +955,153 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 			t.Fatalf("guided needs_user emitted backlog hint:\n%s", resNeeds)
 		}
 	})
+
+	t.Run("cap_one_excludes_just_waiting_task_own_working_agent", func(t *testing.T) {
+		for _, verdict := range []string{reviewParked, reviewNeedsUser} {
+			t.Run(verdict, func(t *testing.T) {
+				s, _, todo := newSupervisedService(t)
+				capOne := 1
+				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+				s.admission.mu.Lock()
+				s.admission.cached = &AdmissionSettings{DirectionCap: &capOne}
+				s.admission.at = time.Now()
+				s.admission.mu.Unlock()
+				seedModelLedBacklog(s, "conv1", todo.ID)
+
+				// Mark the task's own agent as working: true so directionInFlight starts at 1 == capLimit.
+				admissionFleet(s, "box", fleetRow{id: todo.Agents[0].SessionID, working: true})
+				if got := s.directionInFlight(ctx, "conv1"); got != 1 {
+					t.Fatalf("expected active=1 before %s, got %d", verdict, got)
+				}
+
+				args := waitingPark()
+				if verdict == reviewNeedsUser {
+					args = validNeedsUserReviewArgs(todo.ID, "Confirm deployment choice", false)
+				}
+				res, err := reviewErr(s, todo.ID, args)
+				if err != nil {
+					t.Fatalf("%s failed: %v", verdict, err)
+				}
+				// directionIdle must already exclude the newly parked / needs_user task before supervisorBacklogHintOnWait runs.
+				if got := s.directionInFlight(ctx, "conv1"); got != 0 {
+					t.Fatalf("expected active=0 after %s, got %d", verdict, got)
+				}
+				for _, want := range []string{
+					"Open unstarted backlog in this direction (2 ready, active agents 0/1):",
+					"This task is now waiting (" + verdict + ")",
+					"todo_ready_high",
+				} {
+					if !strings.Contains(res, want) {
+						t.Fatalf("%s with own agent working missing %q:\n%s", verdict, want, res)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("agent_send_handoff_triggers_wait_backlog_hint", func(t *testing.T) {
+		s, _, origin, _, receiving := handoffTestTodos(t, nil)
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		seedModelLedBacklog(s, "conv1", origin.ID)
+
+		args, _ := json.Marshal(map[string]any{
+			"machine":    "box",
+			"session_id": "receiver",
+			"text":       "Please run the release check.",
+			"handoff": map[string]string{
+				"todo_id":           origin.ID,
+				"receiving_todo_id": receiving.ID,
+				"head":              strings.Repeat("b", 40),
+				"check":             handoffCheck,
+				"until":             "2h",
+			},
+		})
+		res, err := s.runTool(ctx, "server", "conv1", "agent_send", args)
+		if err != nil {
+			t.Fatalf("agent_send handoff failed: %v", err)
+		}
+		for _, want := range []string{
+			"confirmed for " + origin.ID,
+			"Open unstarted backlog in this direction (2 ready, active agents 0/8):",
+			"todo_ready_high",
+			"This task is now waiting (parked)",
+		} {
+			if !strings.Contains(res, want) {
+				t.Fatalf("agent_send handoff reply missing %q:\n%s", want, res)
+			}
+		}
+	})
+
+	t.Run("rework_cap_escalation_to_needs_user_triggers_wait_backlog_hint", func(t *testing.T) {
+		s, _, todo := newSupervisedService(t)
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		seedModelLedBacklog(s, "conv1", todo.ID)
+
+		s.todos.mu.Lock()
+		s.todos.todos[todo.ID].Supervision.Round = maxTotalReworkRounds
+		s.todos.mu.Unlock()
+
+		args := validNeedsUserReviewArgs(todo.ID, "Hit rework ceiling; choose how to continue", false)
+		args["verdict"] = reviewRework
+		args["note"] = "Needs owner decision after hitting rework cap"
+		res, err := reviewErr(s, todo.ID, args)
+		if err != nil {
+			t.Fatalf("rework cap escalation to needs_user failed: %v", err)
+		}
+		if got := todoNow(s, todo.ID).Supervision.State; got != reviewNeedsUser {
+			t.Fatalf("expected escalated state %q, got %q", reviewNeedsUser, got)
+		}
+		for _, want := range []string{
+			"overall rework safety cap 10",
+			"Open unstarted backlog in this direction (2 ready, active agents 0/8):",
+			"todo_ready_high",
+			"This task is now waiting (needs_user)",
+		} {
+			if !strings.Contains(res, want) {
+				t.Fatalf("rework-cap escalation reply missing %q:\n%s", want, res)
+			}
+		}
+	})
+
+	t.Run("backlog_hint_book_enforces_hard_cap_during_bursts", func(t *testing.T) {
+		s, _, _ := newSupervisedService(t)
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		s.backlogHintNow = func() time.Time { return now }
+
+		// Keep the entire burst strictly inside both backlogHintDirCooldown (2m) and
+		// backlogHintTaskCooldown (10m) so eviction exercises the hard cap rather than TTL expiry.
+		const extra = 25
+		total := backlogHintMaxEntries + extra
+		for i := range total {
+			dir := fmt.Sprintf("dir-%03d", i)
+			todoID := fmt.Sprintf("todo-%03d", i)
+			if !s.allowWaitBacklogHint(dir, todoID, reviewParked, "digest", 0) {
+				t.Fatalf("fresh entry %d unexpectedly suppressed", i)
+			}
+			now = now.Add(100 * time.Millisecond)
+		}
+
+		s.backlogHints.mu.Lock()
+		taskCount := len(s.backlogHints.byTask)
+		dirCount := len(s.backlogHints.byDir)
+		_, oldestTaskPresent := s.backlogHints.byTask["dir-000|todo-000"]
+		_, oldestDirPresent := s.backlogHints.byDir["dir-000"]
+		lastKey := fmt.Sprintf("dir-%03d|todo-%03d", total-1, total-1)
+		_, newestTaskPresent := s.backlogHints.byTask[lastKey]
+		_, newestDirPresent := s.backlogHints.byDir[fmt.Sprintf("dir-%03d", total-1)]
+		s.backlogHints.mu.Unlock()
+
+		if taskCount != backlogHintMaxEntries || dirCount != backlogHintMaxEntries {
+			t.Fatalf("backlogHintBook size after unexpired burst: byTask=%d byDir=%d want=%d",
+				taskCount, dirCount, backlogHintMaxEntries)
+		}
+		if oldestTaskPresent || oldestDirPresent {
+			t.Fatalf("oldest entries were not evicted during burst: task=%v dir=%v", oldestTaskPresent, oldestDirPresent)
+		}
+		if !newestTaskPresent || !newestDirPresent {
+			t.Fatalf("newest entries missing after burst eviction: task=%v dir=%v", newestTaskPresent, newestDirPresent)
+		}
+	})
 }
 
 func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
@@ -849,13 +1119,23 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 			t.Fatalf("default view: status=%d max_rework_rounds=%d want %d", w.Code, view.MaxReworkRounds, maxReworkRounds)
 		}
 
-		// Invalid values are rejected with 400 and leave saved settings untouched.
+		// Invalid values (including case-variant keys) are rejected with 400 and leave saved settings untouched.
 		before, _ := s.savedSettings(ctx)
 		for _, bad := range []string{`0`, `-1`, `11`, `999`, `null`, `"4"`, `2.5`, `true`, `{}`} {
 			w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full",
 				`{"max_rework_rounds":`+bad+`,"notes":"must not save"}`)
 			if got, _ := s.savedSettings(ctx); w.Code != http.StatusBadRequest || !reflect.DeepEqual(got, before) {
 				t.Fatalf("invalid max_rework_rounds=%s: status=%d saved=%+v", bad, w.Code, got)
+			}
+		}
+		for _, rawBody := range []string{
+			`{"Max_Rework_Rounds":null,"notes":"must not save"}`,
+			`{"MAX_REWORK_ROUNDS":null,"notes":"must not save"}`,
+			`{"Max_Rework_Rounds":0,"notes":"must not save"}`,
+		} {
+			w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full", rawBody)
+			if got, _ := s.savedSettings(ctx); w.Code != http.StatusBadRequest || !reflect.DeepEqual(got, before) {
+				t.Fatalf("case-variant invalid body %s: status=%d saved=%+v", rawBody, w.Code, got)
 			}
 		}
 
@@ -1083,6 +1363,73 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		if v.State != reviewRework || v.Round != 3 || v.StalledReworkRounds != 3 || len(sentToAgent(f)) != 1 {
 			t.Fatalf("autoreview did not use configured MaxReworkRounds=4: state=%q round=%d stalled=%d sent=%d",
 				v.State, v.Round, v.StalledReworkRounds, len(sentToAgent(f)))
+		}
+	})
+
+	t.Run("lowered_cap_error_displays_actual_sent_back_count", func(t *testing.T) {
+		s, f, todo := newSupervisedService(t)
+		four := 4
+		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &four })
+
+		for i := 1; i <= 3; i++ {
+			waitsForReview(t, s, f, todo.ID, "attempt")
+			reviewTask(t, s, todo.ID, map[string]any{
+				"verdict":     reviewRework,
+				"rework_kind": reworkRepeatedError,
+				"note":        "still short",
+			})
+		}
+		// Lower max_rework_rounds below the already-recorded stalled rework count (3 -> cap 2).
+		two := 2
+		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &two })
+		waitsForReview(t, s, f, todo.ID, "attempt 4")
+		_, err := reviewErr(s, todo.ID, map[string]any{
+			"verdict":     reviewRework,
+			"rework_kind": reworkRepeatedError,
+			"note":        "try after lowering cap",
+		})
+		if err == nil {
+			t.Fatal("expected refusal after lowering max_rework_rounds below prior stalled count")
+		}
+		want := "sent back 3 times already (stalled/low-ROI cap 2): another stalled/low-ROI rework"
+		if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "a third") {
+			t.Fatalf("unexpected lowered-cap refusal error: %v", err)
+		}
+	})
+
+	t.Run("leader_rework_model_led_past_rework_cap_shows_hard_safety_max", func(t *testing.T) {
+		s, f := newQuietService(t)
+		two := 2
+		setSettings(t, s, func(v *Settings) {
+			v.OrchestrationPolicy = orchestrationModelLed
+			v.MaxReworkRounds = &two
+		})
+		startTaskLeader(t, s, f)
+		w := planWorker(t, s, f, nil)
+
+		reviewWorker := func(note string) proto.ToolResult {
+			t.Helper()
+			raw, _ := json.Marshal(map[string]any{
+				"todo_id": w.ID,
+				"verdict": reviewRework,
+				"note":    note,
+			})
+			return s.mcpCall(ctx, "box", "s1", "task_review", raw, false)
+		}
+		for i := 1; i <= 2; i++ {
+			res := reviewWorker("iterate worker fix")
+			if res.IsError {
+				t.Fatalf("leader rework round %d failed: %+v", i, res)
+			}
+		}
+		// Round 3 exceeds reworkCap (2) under model_led: must display maxTotalReworkRounds (10), never "3 of 2".
+		res3 := reviewWorker("iterate worker fix round 3")
+		if res3.IsError {
+			t.Fatalf("leader model_led rework round 3 failed: %+v", res3)
+		}
+		text := res3.Content[0].Text
+		if !strings.Contains(text, "Rework round 3 of 10") || strings.Contains(text, "of 2") {
+			t.Fatalf("unexpected leader model_led round 3 message: %q", text)
 		}
 	})
 }

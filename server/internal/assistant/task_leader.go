@@ -977,6 +977,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the worker failed: %v", v.Round, err)
 	}
 	stalled := v.stalledReworkRounds()
+	if modelLed && v.Round > reworkCap {
+		return fmt.Sprintf("Rework round %d of %d: %s. Its next stop comes back to you as a supervision message.", v.Round, maxTotalReworkRounds, sent), nil
+	}
 	if isStalledReworkKind(a.ReworkKind) && v.Round == stalled {
 		return fmt.Sprintf("Rework round %d of %d: %s. Its next stop comes back to you as a supervision message.", v.Round, reworkCap, sent), nil
 	}

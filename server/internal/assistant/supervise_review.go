@@ -1450,14 +1450,15 @@ func reworkCapError(id string, safetyCap bool, count, stalledCap int) error {
 			"is (accepted), or end it (cancelled)", id, count, maxTotalReworkRounds)
 	}
 	limit := effectiveMaxReworkRounds(stalledCap)
+	sentCount := cmp.Or(count, limit)
 	nextRound := "another"
-	if limit == maxReworkRounds {
+	if limit == maxReworkRounds && sentCount == maxReworkRounds {
 		nextRound = "a third"
 	}
 	return fmt.Errorf("task %s was sent back %d times already (stalled/low-ROI cap %d): %s stalled/low-ROI rework goes to the user, and only as a decision they can "+
 		"answer. Review it needs_user with why_owner, reason (what is to be decided: how it should go on), recommend, options "+
 		"(2 to 4, each {label, leads_to}: one more round, taking it as it is, dropping it) and cost_of_waiting; or accept it as it "+
-		"is (accepted; prefer accepted with a brief note over low-ROI edge cases), or end it (cancelled)", id, limit, limit, nextRound)
+		"is (accepted; prefer accepted with a brief note over low-ROI edge cases), or end it (cancelled)", id, sentCount, limit, nextRound)
 }
 
 // restated checks a needs_user against what the owner answered the task's decision before (decision.go): after "You

@@ -126,12 +126,13 @@ func (s *Service) ownerStepRoute(ctx context.Context, by string) string {
 // scopeChange changes the fields it supplies. Approval is the owner's message that started the turn making the change.
 type scopeChange struct {
 	taskContract
-	By, Change, Why string
-	DoneWhen        []string
-	Expect          int
-	Approval        *BriefRequest
-	eventID         string // in-memory identity of an aborted continuation's own event
-	afterCommit     func() // test synchronization after the brief commit and before ledger propagation; nil in production
+	By, Change, Why       string
+	DoneWhen              []string
+	Expect                int
+	Approval              *BriefRequest
+	preservePendingAnchor bool   // anchor legacy pending_review tasks with PendingSince==nil to their prior UpdatedAt (#12648)
+	eventID               string // in-memory identity of an aborted continuation's own event
+	afterCommit           func() // test synchronization after the brief commit and before ledger propagation; nil in production
 }
 
 // errScopeNothing: the change changes nothing (the same criteria and time, no words).
@@ -256,6 +257,12 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			continue
 		}
 		if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+			if c.preservePendingAnchor && v.State == reviewPending && v.PendingSince == nil && !v.UpdatedAt.IsZero() {
+				// Anchor legacy pending_review ledgers before updateSupervision refreshes UpdatedAt so
+				// a done_when-only exemption cannot reset the 10-minute #12648 settle clock.
+				prior := v.UpdatedAt
+				v.PendingSince = &prior
+			}
 			v.DoneWhen, v.ExpectMinutes = slices.Clone(brief.Criteria), brief.ExpectNow
 			if criteriaChanged {
 				v.recordAssignments(o.Agents, ev.At)
@@ -384,7 +391,14 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if err := s.planExistingTaskInbox(ctx, machine, self, &source, t); err != nil {
 		return "", err
 	}
-	c := scopeChange{taskContract: contract, By: self, Change: a.Change, Why: a.Why, Expect: a.ExpectMinutes}
+	c := scopeChange{
+		taskContract:          contract,
+		By:                    self,
+		Change:                a.Change,
+		Why:                   a.Why,
+		Expect:                a.ExpectMinutes,
+		preservePendingAnchor: findingsExempt,
+	}
 	if a.DoneWhen != nil {
 		c.DoneWhen = nextDoneWhen
 		if len(c.DoneWhen) == 0 {
@@ -412,6 +426,9 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 			return "", fmt.Errorf("scope updated on task %s, but its Inbox link was not saved: %w", t.ID, err)
 		}
 	}
+	// On the findingsExempt path Expect is strictly 0, so applyScope leaves EstimateClockAt,
+	// EstimateDueAt, EstimateDueToldAt, and ExpectNow untouched; skipping clearOverdue also
+	// preserves any pending estimate_due/overdue signals instead of snoozing them.
 	if !findingsExempt {
 		s.clearOverdue(t.ID)
 	}

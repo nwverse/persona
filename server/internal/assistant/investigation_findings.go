@@ -242,6 +242,16 @@ func (r *investigationFindings) review(t Todo, v *Supervision, in findingReview,
 		}
 		r.Items[i].Disposition = d
 	}
+	var waitIDs []string
+	for _, f := range r.Items {
+		if f.Disposition.WaitTarget != "" {
+			waitIDs = append(waitIDs, f.ID)
+		}
+	}
+	if len(waitIDs) > 1 {
+		return fmt.Errorf("at most one investigation finding may use wait_target at a time (got %s); give follow_up_todo_id, done_evidence, owner_drop_decision_id, or needs_user_todo_id for the others",
+			strings.Join(waitIDs, ", "))
+	}
 	if wasStale {
 		if len(r.Items) > 0 {
 			var missing []string
