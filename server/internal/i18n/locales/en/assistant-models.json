@@ -173,5 +173,12 @@
   "err_lark_agent_launcher": "Lark /agent requires a headless-compatible launcher (such as Claude Code, Codex, or an assistant-capable runtime) or a Messages API connection.",
   "status_circuit_open": "High failure rate ({failures}/{calls}): temporarily paused until {until}",
   "status_circuit_open_fallback": "High failure rate ({failures}/{calls}): routing to {fallback} until {until}",
-  "status_circuit_half_open": "Probing recovery after {failures}/{calls} recent failures"
+  "status_circuit_half_open": "Probing recovery after {failures}/{calls} recent failures",
+  "perm_source_explicit": "Set specifically for {purpose}",
+  "perm_source_parent": "Inherited from {parent}",
+  "perm_source_safety_boundary": "Safety boundary (never inherits Full access)",
+  "perm_source_global_default": "Global default permission",
+  "perm_source_implicit_bypass": "Implicit fallback (no Global default set)",
+  "perm_source_launcher_default": "Launcher default",
+  "err_permission_mode_meeting_room": "In-meeting conversations run as a restricted guest and do not use permission mode"
 }

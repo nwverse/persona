@@ -258,8 +258,9 @@ type Service struct {
 	kernel  *seam.Registry
 	routing *seam.Kernel
 
-	standingJudgeModel jsonModel  // nil: the configured agent.delegate model; tests can supply a deterministic model.
-	standingMu         sync.Mutex // standing_authorizations.go: revocation and automatic answers serialize
+	standingJudgeModel jsonModel            // nil: the configured agent.delegate model; tests can supply a deterministic model.
+	standingMu         sync.Mutex           // standing_authorizations.go: revocation and automatic answers serialize
+	oneShot            compositeOneShotBook // approval_one_shot.go: composite one-shot bot group send approvals
 
 	// rules: the answers to suggested rules, and the last count of what earns one (rule_suggest.go).
 	rules ruleSuggestState
@@ -1362,7 +1363,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	if s.suggestDrop(r.MachineID, r.SessionID) { // a message went in: its suggestion is spent (suggest_next.go)
+	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID)

@@ -936,7 +936,7 @@
         },
         "launcher": {
           "type": "string",
-          "description": "listed launcher (agy, Claude Code, pi, cursor); unknown refused with choices; empty: default (agy, claude, codex), answer says which"
+          "description": "listed launcher (Claude Code, agy, pi, cursor); unknown refused with choices; omit for Coding default, answer says which"
         },
         "secret_env": {
           "type": "object",
@@ -2374,7 +2374,7 @@
   },
   {
     "name": "repositories_list",
-    "description": "Search this assistant's saved names, aliases, full paths and purposes to resolve repository identity; use repository_get for useful details. The user's explicit repository URL or path takes precedence. References are not authorization or an allowlist; never infer a machine or local checkout path. Returns saved metadata and verified_at only: no remote, source, clone or permission checks. Non-repository tasks need no lookup; this is not a mandatory dispatch preflight.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Search this assistant's saved names, aliases, paths and purposes to resolve repository identity. Use repository_get for details. The user's explicit URL or path takes precedence. Results include verification_status and any agent_check_url. An Agent's check is separate from provider verification. References grant no access and identify no machine or checkout. Non-repository tasks need no lookup.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -2402,7 +2402,7 @@
   },
   {
     "name": "repository_get",
-    "description": "Read this assistant's saved reference by id from repositories_list: provider, instance, full path, canonical URL, optional name/aliases/purpose, verified_at. Retrieve details only when useful; the user's explicit repository URL or path takes precedence. A reference is not authorization or an allowlist; never infer a machine or local checkout path. Saved metadata only: no remote check, source read, clone, credentials or permission grant.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Read this assistant's saved reference by id from repositories_list. Returns the canonical URL, saved details, verification_status and any verified_at or agent_check_url. An Agent's check is separate from provider verification. The user's explicit URL or path takes precedence. A reference is not authorization, so never infer a machine or checkout. This reads saved metadata only.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -2423,7 +2423,7 @@
   },
   {
     "name": "repository_add",
-    "description": "On the user's request, add a reference for this assistant using Settings \u003e Repositories URLs/metadata and existence checks through its provider. Refuse duplicates, concurrent changes and URL credentials. A permission card shows normalized details; only the user's own approval saves. Returns the saved binding with id and verified_at. Reference only, not authorization or an allowlist: no clone, source fetch, permission grant, machine or local checkout. If saving is uncertain or its response lost, inspect repositories_list/repository_get before retrying. Undo in Settings \u003e Repositories.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Save a repository for this assistant with owner approval. The card shows its canonical URL, name and any Agent check. Returns repo_id, verification_status and evidence. Only provider success sets verified_at. If uncertain, read repositories_list before retrying. Undo in Settings \u003e Repositories.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -2435,7 +2435,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 2048,
-          "description": "Repository URL, repository page, or git SSH remote without credentials."
+          "description": "Credential-free repository root or provider page."
         },
         "provider": {
           "type": "string",
@@ -2443,7 +2443,19 @@
             "github",
             "gitlab"
           ],
-          "description": "Required for a self-hosted GitHub/GitLab; other providers are detected from the host."
+          "description": "Choose for a checked save on a self-hosted instance."
+        },
+        "save_mode": {
+          "type": "string",
+          "enum": [
+            "reference"
+          ],
+          "description": "Use for a requested offline HTTPS or Git SSH root. Omit to check with the provider."
+        },
+        "agent_check_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Credential-free HTTP(S) link to the Agent's own check."
         },
         "name": {
           "type": "string",
@@ -3021,7 +3033,7 @@
               },
               "launcher": {
                 "type": "string",
-                "description": "listed launcher; empty: default (agy, claude, codex)"
+                "description": "listed launcher; omit for Coding default"
               },
               "host": {
                 "type": "string",
@@ -3448,6 +3460,36 @@
                 "type": "string",
                 "maxLength": 80,
                 "description": "delta-only effect (\u003c=80 chars; no repeated boilerplate)"
+              },
+              "follow_up_message": {
+                "type": "object",
+                "required": [
+                  "channel",
+                  "identity",
+                  "target",
+                  "text"
+                ],
+                "properties": {
+                  "channel": {
+                    "type": "string",
+                    "enum": [
+                      "larkcli"
+                    ]
+                  },
+                  "identity": {
+                    "type": "string",
+                    "enum": [
+                      "bot"
+                    ]
+                  },
+                  "target": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "description": "optional 1-shot bot oc_ group send pre-approved on owner pick"
               }
             }
           },
@@ -4695,6 +4737,168 @@
         },
         "scope": {
           "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "todo_split",
+    "description": "Split an open to-do atomically (todos_v2). Children inherit direction_id and project and record split_from. Use only for an explicit split.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "id",
+        "children"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Open source to-do ID."
+        },
+        "children": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": [
+              "title"
+            ],
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "Short child title."
+              },
+              "notes": {
+                "type": "string",
+                "description": "Optional details."
+              },
+              "priority": {
+                "type": "string",
+                "enum": [
+                  "high",
+                  "normal",
+                  "low"
+                ],
+                "description": "normal when omitted."
+              },
+              "after_indices": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Zero-based indices of prerequisite children in this batch. No cycles."
+              },
+              "after": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "IDs of existing prerequisite siblings."
+              },
+              "move_blocker_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Move these active blockers from the source."
+              },
+              "copy_repo_links": {
+                "type": "boolean",
+                "description": "Copy source repository links as references."
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "todo_merge",
+    "description": "Explicitly merge two open to-dos atomically (todos_v2). The target gains repository, PR and issue links, active blockers and decisions. Children move without cycles and prerequisites follow the target. The source closes with merged_into.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "target_id",
+        "source_id"
+      ],
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Surviving to-do ID."
+        },
+        "source_id": {
+          "type": "string",
+          "description": "To-do ID to merge and close."
+        },
+        "force_with_active_agent": {
+          "type": "boolean",
+          "description": "Set true to merge a source with an active Agent."
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "todo_external_run",
+    "description": "Track a to-do's work in another workflow system (todos_v2). Running or waiting counts as working. Done requests supervisor review. Failed or cancelled requests follow-up. Repeating an update is safe. Use a fresh run_id after a terminal status. Unlink keeps the to-do.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "id",
+        "action"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "To-do id from todo_list."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "link",
+            "update",
+            "unlink"
+          ],
+          "description": "Link a new run, update it or remove its binding."
+        },
+        "source": {
+          "type": "string",
+          "description": "Stable lowercase adapter slug. Required for link and update."
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Opaque runner ID. Required for link and update."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "waiting",
+            "done",
+            "failed",
+            "cancelled"
+          ],
+          "description": "Required for link and update."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One-line runner context."
+        },
+        "url": {
+          "type": "string",
+          "description": "HTTP(S) run link."
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "Runner state time (RFC 3339). Required for link and update."
         }
       },
       "additionalProperties": false
