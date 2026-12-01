@@ -71,6 +71,10 @@ export interface ResolvedPermission {
   broken_parent_id?: string;
   broken_parent_name?: string;
   implicit_bypass?: boolean;
+  fallback_mode?: string;
+  fallback_source_kind?: ResolvedPermission["source_kind"];
+  fallback_source_label?: string;
+  fallback_implicit_bypass?: boolean;
 }
 
 export interface ModelPurpose {

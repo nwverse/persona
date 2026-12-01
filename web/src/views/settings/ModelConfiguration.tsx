@@ -72,6 +72,7 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   const [query, setQuery] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
+  const resettingRef = useRef(false);
   const [activeProfileName, setActiveProfileName] = useState<string | undefined>(undefined);
   // Each load's number: only the latest one's answer is shown, so an older GET still on its way (the first one, a
   // Refresh) cannot put back what a save's reload has just replaced.
@@ -120,12 +121,17 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
     return { info, label, title };
   };
   const resetPinnedPurpose = async (purpose: ModelPurpose) => {
-    if (resettingId) return;
+    if (resettingRef.current) return;
+    resettingRef.current = true;
     setResettingId(purpose.id);
     const previousOverride = { ...purpose.override };
     const { info } = followMeta(purpose);
+    let undone = false;
     try {
       await clearPurposeOverride(purpose, manager);
+      await load(true);
+      resettingRef.current = false;
+      setResettingId(null);
       toast(
         info
           ? t("settings-modelconfiguration.pinned_reset_done_target", { name: purpose.name, target: info.targetName })
@@ -134,16 +140,27 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
         {
           label: t("settings-modelconfiguration.undo"),
           run: () => {
+            if (undone || resettingRef.current) return;
+            undone = true;
+            resettingRef.current = true;
+            setResettingId(purpose.id);
             void restorePurposeOverride(purpose, previousOverride, manager)
               .then(() => load(true))
-              .catch((e) => toast(errorText(e), "error"));
+              .catch((e) => {
+                undone = false;
+                toast(errorText(e), "error");
+              })
+              .finally(() => {
+                resettingRef.current = false;
+                setResettingId(null);
+              });
           },
         },
       );
-      await load(true);
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
+      resettingRef.current = false;
       setResettingId(null);
     }
   };

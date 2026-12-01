@@ -898,10 +898,15 @@ func TestAgyUnavailableAutoModeDegradesAndHidesOption(t *testing.T) {
 
 func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
 	s, f, _ := modelService(t)
+	noAuto := proto.PermissionModeSetOf("default", "acceptEdits", "plan", "bypassPermissions")
+	restrictedAgy := proto.PermissionModeSetOf("default", "bypassPermissions")
 	f.mu.Lock()
 	f.zshrc = map[string][]proto.Launcher{
 		"server": {
 			{Name: "codex", Agent: "codex", Source: "zshrc"},
+			{Name: "omp", Agent: "omp", Source: "zshrc"},
+			{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, InboxPolicy: true, PermissionModes: noAuto},
+			{Name: "agy-strict", Agent: "agy", Source: "agy", Assistant: true, InboxPolicy: true, PermissionModes: restrictedAgy},
 		},
 	}
 	f.mu.Unlock()
@@ -926,7 +931,7 @@ func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
 		return m
 	}
 
-	// 1. No Global default: assistant/main show implicit bypassPermissions fallback; agent.new shows launcher default; inbox shows safety boundary.
+	// 1. No Global default: assistant/main show implicit bypassPermissions fallback; agent.new shows launcher default (empty Mode); inbox shows safety boundary.
 	byID := catalogPerm("")
 	if ep := byID["assistant"].EffectivePermission; ep == nil || ep.Mode != proto.ModeBypass || ep.SourceKind != "implicit_fallback" || !ep.ImplicitBypass {
 		t.Fatalf("assistant effective_permission = %+v", ep)
@@ -934,7 +939,7 @@ func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
 	if ep := byID[purposeMain].EffectivePermission; ep == nil || ep.Mode != proto.ModeBypass || ep.SourceKind != "implicit_fallback" || !ep.ImplicitBypass {
 		t.Fatalf("assistant.main effective_permission = %+v", ep)
 	}
-	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != proto.ModeDefault || ep.SourceKind != "launcher_default" {
+	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
 		t.Fatalf("agent.new effective_permission = %+v", ep)
 	}
 
@@ -943,18 +948,30 @@ func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
 		t.Fatalf("inbox.agent with bypass parent = %+v", ep)
 	}
 
-	// 2. Global default set: unset assistant/agent.new resolve to global_default.
+	// 2. Global default set: unset assistant and lark.agent resolve to global_default, while unpinned agent.new still uses launcher default.
 	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude"})
 	byID = catalogPerm("acceptEdits")
 	if ep := byID["assistant"].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" || ep.ImplicitBypass {
 		t.Fatalf("assistant with global default = %+v", ep)
 	}
-	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" {
-		t.Fatalf("agent.new with global default = %+v", ep)
+	if ep := byID[purposeLarkAgent].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" {
+		t.Fatalf("lark.agent with global default = %+v", ep)
+	}
+	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("agent.new with global default = %+v, want empty Mode / launcher_default", ep)
 	}
 
-	// 3. Parent explicit permission inherited on same provider, broken when child overrides provider.
+	// 3. Explicit override surfaces fallback metadata even before clearing the override.
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeDefault})
+	if ep := purposeOf(t, s, "assistant").EffectivePermission; ep == nil || ep.SourceKind != "explicit" || ep.Mode != proto.ModeDefault ||
+		ep.FallbackMode != proto.ModeBypass || ep.FallbackSourceKind != "implicit_fallback" || !ep.FallbackImplicitBypass {
+		t.Fatalf("assistant explicit fallback = %+v", ep)
+	}
+
+	// 4. Parent explicit permission inherited on same provider, broken when child overrides provider (even with child's own override).
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModePlan})
 	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.Mode != proto.ModePlan || ep.SourceKind != "parent" || ep.SourcePurposeID != "assistant" || ep.ParentBroken {
 		t.Fatalf("assistant.main inheriting parent = %+v", ep)
@@ -962,5 +979,28 @@ func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
 	setModel(t, s, purposeMain, ModelBinding{Provider: "launcher.codex"})
 	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" || !ep.ParentBroken || ep.BrokenParentID != "assistant" {
 		t.Fatalf("assistant.main cross-provider parent_broken = %+v", ep)
+	}
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "" })
+	setModel(t, s, purposeMain, ModelBinding{Provider: "launcher.codex", PermissionMode: proto.ModeDefault})
+	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.SourceKind != "explicit" || ep.Mode != proto.ModeDefault ||
+		!ep.ParentBroken || ep.BrokenParentID != "assistant" ||
+		ep.FallbackMode != proto.ModeBypass || ep.FallbackSourceKind != "implicit_fallback" || !ep.FallbackImplicitBypass {
+		t.Fatalf("assistant.main cross-provider explicit fallback = %+v", ep)
+	}
+
+	// 5. Unsupported modes degrade to safety boundary (inbox.agent) or launcher_default.
+	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.agy-strict", PermissionMode: "acceptEdits"})
+	if ep := purposeOf(t, s, purposeAgent).EffectivePermission; ep == nil || ep.Mode != proto.ModeDefault || ep.SourceKind != "safety_boundary" {
+		t.Fatalf("inbox.agent unsupported saved mode = %+v", ep)
+	}
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "auto" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy"})
+	if ep := purposeOf(t, s, "assistant").EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("assistant unsupported global auto on restricted agy = %+v", ep)
+	}
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.omp", PermissionMode: "acceptEdits"})
+	if ep := purposeOf(t, s, "assistant").EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("assistant legacy mode on omp = %+v", ep)
 	}
 }

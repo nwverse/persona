@@ -69,16 +69,19 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
   };
   useEffect(() => { void load(true); }, [manager]);
   const saveGlobalDefault = async (mode: string) => {
-    if (globalBusy || !mode) return;
+    if (globalBusy || !mode || !manager) return;
     setGlobalBusy(true);
     setError("");
     try {
-      await api("/assistant", {
+      const r = await api<{ manager?: string; default_permission_mode?: string }>("/assistant", {
         method: "PUT",
         json: { default_permission_mode: mode },
-        headers: manager ? { [MANAGER_HEADER]: manager } : undefined,
+        headers: { [MANAGER_HEADER]: manager },
       });
       if (!current()) return;
+      if (r.manager !== manager || r.default_permission_mode !== mode) {
+        throw new Error(t("settings-assistantsettings.default_permissions_unconfirmed"));
+      }
       toast(t("settings-modelconfiguration.global_default_saved"), "ok");
       await load(true);
     } catch (e) {
@@ -146,7 +149,7 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
                 aria-label={t("settings-modelconfiguration.global_default_title")}
                 className="min-w-0 max-w-full rounded-control bg-field px-3 py-1.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
                 value={globalMode}
-                disabled={globalBusy}
+                disabled={globalBusy || !manager}
                 onChange={(event) => void saveGlobalDefault(event.target.value)}
               >
                 <option value="" disabled>{t("settings-modelconfiguration.global_default_unset")}</option>
@@ -165,16 +168,18 @@ function SafetyApprovalsForContext({ manager, owner, context }: { manager?: stri
           const currentMode = ep ? ep.mode : permissionModeInEffect(p);
           const displayText = currentMode ? modeTitle(currentMode) : (ep?.source_label || t("settings-modelconfiguration.follow_default"));
           const label = p.id === "agent.new"
-            ? t("newagent.title")
+            ? t("settings-modelconfiguration.overview_coding")
             : p.id === "assistant"
               ? t("settings-modelconfiguration.overview_assistant_default")
               : p.name;
-          const hint = ep ? (
+          const showSource = ep && (Boolean(currentMode) || ep.implicit_bypass || displayText !== ep.source_label);
+          const showParentBroken = ep && ep.source_kind !== "explicit" && ep.parent_broken && ep.broken_parent_name;
+          const hint = (showSource || showParentBroken) ? (
             <>
-              <span data-safety-source className={ep.implicit_bypass ? "text-red" : undefined}>{ep.source_label}</span>
-              {ep.parent_broken && ep.broken_parent_name && (
+              {showSource && <span data-safety-source className={ep.implicit_bypass ? "text-red" : undefined}>{ep.source_label}</span>}
+              {showParentBroken && (
                 <span data-safety-parent-broken className="mt-0.5 block text-orange">
-                  {t("settings-modelconfiguration.safety_parent_broken", { parent: ep.broken_parent_name })}
+                  {t("settings-modelconfiguration.safety_parent_broken", { parent: ep.broken_parent_name! })}
                 </span>
               )}
             </>
@@ -235,20 +240,26 @@ function SafetyPurposeEditor({ manager, purpose: p, purposes, providers, default
     : !p.override?.provider || p.override.provider === parent?.effective?.provider
       ? parent?.effective?.permission_mode
       : undefined;
+  const hasFallback = Boolean(ep?.fallback_source_kind);
   const unpinnedResolvedMode = p.id === "inbox.agent"
     ? "default"
-    : (!p.override?.permission_mode && ep)
-      ? ep.mode
+    : ep
+      ? (hasFallback ? ep.fallback_mode : ep.mode)
       : (inherited || defaultPermissionMode || undefined);
-  const unpinnedSourceLabel = (!p.override?.permission_mode && ep)
-    ? ep.source_label
+  const unpinnedSourceLabel = ep
+    ? (hasFallback ? ep.fallback_source_label : ep.source_label)
     : (defaultPermissionMode && !inherited ? t("settings-modelconfiguration.global_default_title") : undefined);
+  const unpinnedImplicitBypass = ep
+    ? (hasFallback ? Boolean(ep.fallback_implicit_bypass) : Boolean(ep.implicit_bypass))
+    : false;
   const defaultOptionLabel = unpinnedResolvedMode && unpinnedSourceLabel && p.id !== "inbox.agent"
     ? t("settings-modelconfiguration.safety_follow_resolved", { mode: modeTitle(unpinnedResolvedMode), source: unpinnedSourceLabel })
     : unpinnedResolvedMode
       ? t("settings-modelconfiguration.permission_mode_inherit", { mode: modeTitle(unpinnedResolvedMode) })
-      : t("settings-modelconfiguration.follow_default");
-  const effectiveIsBypass = draft === BYPASS_MODE || (draft === "" && unpinnedResolvedMode === BYPASS_MODE);
+      : unpinnedSourceLabel && p.id !== "inbox.agent"
+        ? t("settings-modelconfiguration.permission_mode_inherit", { mode: unpinnedSourceLabel })
+        : t("settings-modelconfiguration.follow_default");
+  const effectiveIsBypass = draft === BYPASS_MODE || (draft === "" && (unpinnedResolvedMode === BYPASS_MODE || unpinnedImplicitBypass));
   const canSave = modes.length > 0 || Boolean(p.override?.permission_mode);
 
   const save = async () => {

@@ -37,14 +37,18 @@ type ResolvedBinding struct {
 // ResolvedPermission describes what permission mode a launcher-backed purpose actually resolves to and why,
 // making Global default fallback, parent inheritance breaks, and Safety boundaries visible in Settings › Safety & approvals.
 type ResolvedPermission struct {
-	Mode             string `json:"mode,omitempty"`
-	SourceKind       string `json:"source_kind"` // "explicit" | "parent" | "safety_boundary" | "global_default" | "implicit_fallback" | "launcher_default"
-	SourceLabel      string `json:"source_label"`
-	SourcePurposeID  string `json:"source_purpose_id,omitempty"`
-	ParentBroken     bool   `json:"parent_broken,omitempty"`
-	BrokenParentID   string `json:"broken_parent_id,omitempty"`
-	BrokenParentName string `json:"broken_parent_name,omitempty"`
-	ImplicitBypass   bool   `json:"implicit_bypass,omitempty"`
+	Mode                   string `json:"mode,omitempty"`
+	SourceKind             string `json:"source_kind"` // "explicit" | "parent" | "safety_boundary" | "global_default" | "implicit_fallback" | "launcher_default"
+	SourceLabel            string `json:"source_label"`
+	SourcePurposeID        string `json:"source_purpose_id,omitempty"`
+	ParentBroken           bool   `json:"parent_broken,omitempty"`
+	BrokenParentID         string `json:"broken_parent_id,omitempty"`
+	BrokenParentName       string `json:"broken_parent_name,omitempty"`
+	ImplicitBypass         bool   `json:"implicit_bypass,omitempty"`
+	FallbackMode           string `json:"fallback_mode,omitempty"`
+	FallbackSourceKind     string `json:"fallback_source_kind,omitempty"`
+	FallbackSourceLabel    string `json:"fallback_source_label,omitempty"`
+	FallbackImplicitBypass bool   `json:"fallback_implicit_bypass,omitempty"`
 }
 
 const (
@@ -730,64 +734,79 @@ func (s *Service) resolvePurposePermission(ctx context.Context, l i18n.Lang, p M
 		}
 	}
 	purposeDisplay := cmp.Or(p.Name, purposeName(l, p.ID), p.ID)
-	if p.ID == purposeAgent {
-		if p.Override.PermissionMode != "" && p.Override.PermissionMode != proto.ModePlan {
-			return &ResolvedPermission{
-				Mode:        p.Override.PermissionMode,
-				SourceKind:  "explicit",
-				SourceLabel: mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
-			}
-		}
-		return &ResolvedPermission{
-			Mode:        proto.ModeDefault,
-			SourceKind:  "safety_boundary",
-			SourceLabel: mc(l, "perm_source_safety_boundary"),
-		}
-	}
-	if p.Override.PermissionMode != "" {
-		return &ResolvedPermission{
-			Mode:        p.Override.PermissionMode,
-			SourceKind:  "explicit",
-			SourceLabel: mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
-		}
-	}
-	if p.Effective.PermissionMode != "" && p.Parent != "" {
-		parentName := cmp.Or(purposeName(l, p.Parent), p.Parent)
-		return &ResolvedPermission{
-			Mode:            p.Effective.PermissionMode,
-			SourceKind:      "parent",
-			SourceLabel:     mc(l, "perm_source_parent", i18n.Args{"parent": parentName}),
-			SourcePurposeID: p.Parent,
-		}
-	}
-	parentBroken := p.Parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
+	parentBroken := p.ID != purposeAgent && p.Parent != "" && base.PermissionMode != "" && p.Override.Provider != "" && p.Override.Provider != base.Provider
 	var brokenParentID, brokenParentName string
 	if parentBroken {
 		brokenParentID = p.Parent
 		brokenParentName = cmp.Or(purposeName(l, p.Parent), p.Parent)
 	}
-	supportedModes := permissionModesForAgent(agent, listed)
-	if len(supportedModes) == 0 {
-		return &ResolvedPermission{
-			SourceKind:       "launcher_default",
-			SourceLabel:      mc(l, "perm_source_launcher_default"),
-			ParentBroken:     parentBroken,
-			BrokenParentID:   brokenParentID,
-			BrokenParentName: brokenParentName,
+	resolveUnpinned := func() ResolvedPermission {
+		if p.ID == purposeAgent {
+			return ResolvedPermission{
+				Mode:        proto.ModeDefault,
+				SourceKind:  "safety_boundary",
+				SourceLabel: mc(l, "perm_source_safety_boundary"),
+			}
 		}
-	}
-	if globalMode := s.settings(ctx).DefaultPermissionMode; globalMode != "" {
-		if permissionModeSupportedForPurpose(p.ID, agent, listed, globalMode) {
-			return &ResolvedPermission{
-				Mode:             globalMode,
-				SourceKind:       "global_default",
-				SourceLabel:      mc(l, "perm_source_global_default"),
+		// Human New Agent starts (agents_start.go) do not read Settings.DefaultPermissionMode; when agent.new has no
+		// explicit mode override, the chosen launcher/CLI default governs.
+		if p.ID == "agent.new" {
+			return ResolvedPermission{
+				SourceKind:  "launcher_default",
+				SourceLabel: mc(l, "perm_source_launcher_default"),
+			}
+		}
+		if p.Parent != "" && base.PermissionMode != "" && (p.Override.Provider == "" || p.Override.Provider == base.Provider) {
+			if permissionModeSupportedForPurpose(p.ID, agent, listed, base.PermissionMode) {
+				parentName := cmp.Or(purposeName(l, p.Parent), p.Parent)
+				return ResolvedPermission{
+					Mode:            base.PermissionMode,
+					SourceKind:      "parent",
+					SourceLabel:     mc(l, "perm_source_parent", i18n.Args{"parent": parentName}),
+					SourcePurposeID: p.Parent,
+				}
+			}
+		}
+		if len(permissionModesForAgent(agent, listed)) == 0 {
+			return ResolvedPermission{
+				SourceKind:       "launcher_default",
+				SourceLabel:      mc(l, "perm_source_launcher_default"),
 				ParentBroken:     parentBroken,
 				BrokenParentID:   brokenParentID,
 				BrokenParentName: brokenParentName,
 			}
 		}
-		return &ResolvedPermission{
+		if globalMode := s.settings(ctx).DefaultPermissionMode; globalMode != "" {
+			if permissionModeSupportedForPurpose(p.ID, agent, listed, globalMode) {
+				return ResolvedPermission{
+					Mode:             globalMode,
+					SourceKind:       "global_default",
+					SourceLabel:      mc(l, "perm_source_global_default"),
+					ParentBroken:     parentBroken,
+					BrokenParentID:   brokenParentID,
+					BrokenParentName: brokenParentName,
+				}
+			}
+			return ResolvedPermission{
+				SourceKind:       "launcher_default",
+				SourceLabel:      mc(l, "perm_source_launcher_default"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+			}
+		}
+		if permissionModeSupportedForPurpose(p.ID, agent, listed, proto.ModeBypass) {
+			return ResolvedPermission{
+				Mode:             proto.ModeBypass,
+				SourceKind:       "implicit_fallback",
+				SourceLabel:      mc(l, "perm_source_implicit_bypass"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+				ImplicitBypass:   true,
+			}
+		}
+		return ResolvedPermission{
 			SourceKind:       "launcher_default",
 			SourceLabel:      mc(l, "perm_source_launcher_default"),
 			ParentBroken:     parentBroken,
@@ -795,31 +814,50 @@ func (s *Service) resolvePurposePermission(ctx context.Context, l i18n.Lang, p M
 			BrokenParentName: brokenParentName,
 		}
 	}
-	if p.ID == "agent.new" {
+
+	unpinned := resolveUnpinned()
+	if p.Override.PermissionMode != "" {
+		if p.ID == purposeAgent {
+			if permissionModeSupportedForPurpose(purposeAgent, agent, listed, p.Override.PermissionMode) {
+				return &ResolvedPermission{
+					Mode:                   p.Override.PermissionMode,
+					SourceKind:             "explicit",
+					SourceLabel:            mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
+					FallbackMode:           unpinned.Mode,
+					FallbackSourceKind:     unpinned.SourceKind,
+					FallbackSourceLabel:    unpinned.SourceLabel,
+					FallbackImplicitBypass: unpinned.ImplicitBypass,
+				}
+			}
+			return &unpinned
+		}
+		if !permissionModeSupportedForPurpose(p.ID, agent, listed, p.Override.PermissionMode) {
+			return &ResolvedPermission{
+				SourceKind:             "launcher_default",
+				SourceLabel:            mc(l, "perm_source_launcher_default"),
+				ParentBroken:           parentBroken,
+				BrokenParentID:         brokenParentID,
+				BrokenParentName:       brokenParentName,
+				FallbackMode:           unpinned.Mode,
+				FallbackSourceKind:     unpinned.SourceKind,
+				FallbackSourceLabel:    unpinned.SourceLabel,
+				FallbackImplicitBypass: unpinned.ImplicitBypass,
+			}
+		}
 		return &ResolvedPermission{
-			Mode:        proto.ModeDefault,
-			SourceKind:  "launcher_default",
-			SourceLabel: mc(l, "perm_source_launcher_default"),
+			Mode:                   p.Override.PermissionMode,
+			SourceKind:             "explicit",
+			SourceLabel:            mc(l, "perm_source_explicit", i18n.Args{"purpose": purposeDisplay}),
+			ParentBroken:           parentBroken,
+			BrokenParentID:         brokenParentID,
+			BrokenParentName:       brokenParentName,
+			FallbackMode:           unpinned.Mode,
+			FallbackSourceKind:     unpinned.SourceKind,
+			FallbackSourceLabel:    unpinned.SourceLabel,
+			FallbackImplicitBypass: unpinned.ImplicitBypass,
 		}
 	}
-	if permissionModeSupportedForPurpose(p.ID, agent, listed, proto.ModeBypass) {
-		return &ResolvedPermission{
-			Mode:             proto.ModeBypass,
-			SourceKind:       "implicit_fallback",
-			SourceLabel:      mc(l, "perm_source_implicit_bypass"),
-			ParentBroken:     parentBroken,
-			BrokenParentID:   brokenParentID,
-			BrokenParentName: brokenParentName,
-			ImplicitBypass:   true,
-		}
-	}
-	return &ResolvedPermission{
-		SourceKind:       "launcher_default",
-		SourceLabel:      mc(l, "perm_source_launcher_default"),
-		ParentBroken:     parentBroken,
-		BrokenParentID:   brokenParentID,
-		BrokenParentName: brokenParentName,
-	}
+	return &unpinned
 }
 
 func (s *Service) resolveProfilePurposeBinding(
