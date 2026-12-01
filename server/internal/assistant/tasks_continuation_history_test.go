@@ -85,3 +85,74 @@ func TestContinuationViewOnlyHistoryKeepsUncertainWork(t *testing.T) {
 		})
 	}
 }
+
+// Snapshot absence alone is not proof: pair it with both timeout ledgers.
+func TestContinuationTimedOutAbsentHistory(t *testing.T) {
+	e := newThreadEnv(t, nil)
+	e.sessions("box")
+	putTodo(e.s, Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &Supervision{Supervisor: "m1", State: reviewTimedOut, UpdatedAt: time.Now()}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01", Agent: "codex"}}})
+	e.f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
+		return map[string]any{"session_id": "agent01", "stop_cause": proto.StopTimeout}, nil
+	})
+	fail := func(string, json.RawMessage) (any, error) {
+		return nil, &rpc.Error{Code: "codex_read_only", Message: "no terminal or launcher control"}
+	}
+	e.f.answerNode(deviceSessionStop, fail)
+	e.f.answerNode("session.close", fail)
+	if _, err := runContinues(t, e, "todo_timeout", ""); err != nil {
+		t.Fatal(err)
+	}
+	if old := newAgentOn(t, e, "todo_timeout"); old.ReleasedAt == nil || old.DismissedAt != nil {
+		t.Fatalf("lost old history: %+v", old)
+	}
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	for _, call := range e.f.calls {
+		if call.Method == deviceSessionStop || call.Method == "session.close" {
+			t.Fatalf("unsupported control called: %s", call.Method)
+		}
+	}
+}
+
+func TestContinuationAbsentHistoryNeedsCurrentTimeoutProof(t *testing.T) {
+	for _, name := range []string{"unknown cause", "user stop", "wrong session", "info failure", "not timed out", "list failure"} {
+		t.Run(name, func(t *testing.T) {
+			e := newThreadEnv(t, nil)
+			e.sessions("box")
+			state := reviewTimedOut
+			cause := proto.StopTimeout
+			id := "agent01"
+			switch name {
+			case "unknown cause":
+				cause = proto.StopUnknown
+			case "user stop":
+				cause = proto.StopUser
+			case "wrong session":
+				id = "other"
+			case "not timed out":
+				state = ""
+			}
+			todo := Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &Supervision{Supervisor: "m1", State: state, UpdatedAt: time.Now()}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01", Agent: "codex"}}}
+			putTodo(e.s, todo)
+			e.f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
+				if name == "info failure" {
+					return nil, &rpc.Error{Code: "unavailable", Message: "offline"}
+				}
+				return map[string]any{"session_id": id, "stop_cause": cause}, nil
+			})
+			if name == "list failure" {
+				e.f.mu.Lock()
+				e.f.sessionsFail["box"] = 20
+				e.f.mu.Unlock()
+			}
+			fail := func(string, json.RawMessage) (any, error) {
+				return nil, &rpc.Error{Code: "codex_read_only", Message: "no terminal or launcher control"}
+			}
+			e.f.answerNode(deviceSessionStop, fail)
+			e.f.answerNode("session.close", fail)
+			if _, err := e.s.stopContinuedTaskAgents(context.Background(), todo); err == nil {
+				t.Fatal("released absent history without current timeout proof")
+			}
+		})
+	}
+}
