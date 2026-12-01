@@ -1748,3 +1748,9 @@ A stream and its end marker can both arrive before the new prompt's transcript e
 its pending bubble, never in the previous persisted answer's slot, and retain it until the echo takes ownership.
 Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
 misses this ordering and can pass while the deployed page still replaces the previous translation.
+
+## Async chat creation checks the conversation, not the URL (#19455)
+
+A query, fragment or session-to-tab normalization can change the address while the same chat stays open.
+After creating a continuation, compare the source conversation identity before navigating; preserve a deliberate
+move elsewhere and offer an explicit Open new chat action so the created conversation stays reachable.

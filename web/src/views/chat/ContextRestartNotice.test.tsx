@@ -68,6 +68,7 @@ describe("post-compaction context usage notice", () => {
   });
 
   it.each([true, false])("carries a side chat or Agent in one click (assistant=%s)", async (assistant) => {
+    history.replaceState(null, "", assistant ? "/persona/source" : "/s/hub/source");
     const side = { ...main, session_id: "source", assistant };
     const next = { ...side, session_id: "fresh" };
     vi.mocked(apiOp).mockResolvedValueOnce({ state: "pending" }).mockResolvedValueOnce({ session: next });
@@ -88,6 +89,47 @@ describe("post-compaction context usage notice", () => {
     } else {
       expect(archiveSession).toHaveBeenCalledWith(side);
     }
+  });
+
+  it.each([
+    [true, "/persona/source?at=message#latest"],
+    [false, "/s/hub/source?view=chat#latest"],
+    [false, "/t/hub/project/slot/source?view=chat"],
+  ])("opens after the same conversation address changes (assistant=%s, %s)", async (assistant, address) => {
+    history.replaceState(null, "", assistant ? "/persona/source" : "/s/hub/source");
+    vi.mocked(apiOp).mockImplementationOnce(async () => {
+      history.replaceState(null, "", address);
+      return { session: { ...main, session_id: "fresh" } };
+    });
+    await show({ ...main, session_id: "source", assistant }, assistant, false);
+    await act(async () => action(t("chat-contextrestart.continue")).click());
+    expect(navigate).toHaveBeenCalledWith(assistant
+      ? { name: "persona", sid: "fresh" } : { name: "session", mid: "hub", sid: "fresh" });
+    expect(getState().sessions.hub?.some((s) => s.session_id === "fresh")).toBe(true);
+  });
+
+  it.each([
+    [true, "/persona/other"],
+    [true, "/persona/source?machine=elsewhere"],
+    [true, "/persona/source?manager=other"],
+    [false, "/s/elsewhere/source"],
+    [false, "/s/hub/other"],
+    [false, "/settings"],
+  ])("preserves navigation away and offers the created chat (assistant=%s, %s)", async (assistant, address) => {
+    history.replaceState(null, "", assistant ? "/persona/source" : "/s/hub/source");
+    vi.mocked(apiOp).mockImplementationOnce(async () => {
+      history.replaceState(null, "", address);
+      return { session: { ...main, session_id: "fresh" } };
+    });
+    await show({ ...main, session_id: "source", assistant }, assistant, false);
+    await act(async () => action(t("chat-contextrestart.continue")).click());
+    expect(navigate).not.toHaveBeenCalled();
+    const open = vi.mocked(toast).mock.calls[0]?.[2];
+    expect(open?.label).toBe(t("chat-contextrestart.open"));
+    await act(async () => open?.run());
+    expect(navigate).toHaveBeenCalledWith(assistant
+      ? { name: "persona", sid: "fresh" } : { name: "session", mid: "hub", sid: "fresh" });
+    expect(archiveSession).not.toHaveBeenCalled();
   });
 
   it("leaves the source open and never offers archive when the new chat failed to start", async () => {
