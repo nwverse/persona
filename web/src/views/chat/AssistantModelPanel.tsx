@@ -1,19 +1,14 @@
 // The model panel of a Persona chat (#5033, docs/web/web.md "Model pill and model panel"), loaded on its pill's first tap
-// (ModelPill.tsx AssistantModelPill): the shared panel (ui/model-panel, scope "assistant") fed with the assistant
-// computer's providers (lib/assistant-panel.ts), a strip on top saying whether the chat follows the default or has its
-// own pick, with the way back. On a hub that keeps picks a pick is PUT for the conversation (it holds from the next
-// message, on every device), drawn at once and put back with the hub's words if it says no; following the default again
-// is a DELETE. An older hub: the pick lasts for this page and goes with each message, as before. The new-conversation
-// page: the pick goes with the conversation's start. On a hub that declares the four dimensions (GET /execution/catalog
-// with recommended combinations for the computer) the panel opens on the model and the effort only
-// (views/execution/SimpleModelSheet.tsx); "All models and providers" opens the launcher panel below.
+// (ModelPill.tsx AssistantModelPill): a single anchored ModelPanel with dual views — Model-First (recommended models +
+// thinking effort in one click, matching best runnable engine & channel) and Engine & Channel (full 3-column routes with
+// 4D combination validation and alternatives). Never swaps to a centered modal.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import { assistantModelHost, assistantPickKey, assistantSetup, ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher, type AssistantChat, type AssistantSetup } from "../../lib/assistant-models";
 import { assistantPanel, assistantPickOf } from "../../lib/assistant-panel";
-import { pickEffort, pickLauncher, pickModel, pickServiceTier } from "../../lib/assistant-chat";
-import { conversationModelPath, dropConversationPick } from "../../lib/assistant-pick";
+import { pickExecutionRoute, pickEffort, pickLauncher, pickModel, pickServiceTier } from "../../lib/assistant-chat";
+import { conversationModelBody, conversationModelPath, dropConversationPick } from "../../lib/assistant-pick";
 import { useChosenManager } from "../../lib/manager-choice";
 import type { PanelConfig, PanelOverride } from "../../lib/model-panel";
 import { usePanelQuotas } from "../../lib/panel-quotas";
@@ -29,9 +24,21 @@ import { Button, Dialog, toast } from "../../ui/atoms";
 import { ModelPanel, type ModelPanelProps } from "../../ui/model-panel/ModelPanel";
 import { ASSISTANT_SEGMENTS_FEATURE, assistantSwitchNeeded, conversationSwitchState, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
 import { setServiceTier } from "./SessionDialogs";
-import { recommendedPicks, type ExecutionCatalog, type SpecPick } from "../../lib/execution";
-import { useExecutionCatalog } from "../execution/hooks";
-import { SimpleModelSheet } from "../execution/SimpleModelSheet";
+import {
+  pickOfSpec,
+  passthroughModelProviders,
+  refreshExecutionChannelModels,
+  cleanSpec,
+  conversationLastGood,
+  recommendedPicks,
+  restoreConversationLastGood,
+  sameSpec,
+  type ExecutionCatalog,
+  type ExecutionSpec,
+  type LastGoodSpec,
+} from "../../lib/execution";
+import { useExecutionCatalog, useVerdict } from "../execution/hooks";
+import { specText, VerdictNote } from "../execution/VerdictNote";
 
 export type AssistantModelNoticeTone = "info" | "ok" | "error";
 export type AssistantModelNotice = (text: string, tone?: AssistantModelNoticeTone) => void;
@@ -43,7 +50,7 @@ async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotic
   const before = s.model_pick;
   upsertSession({ ...s, model_pick: pick });
   try {
-    await api(conversationModelPath(s), { method: "PUT", json: { ...pick, machine_id: s.machine_id } });
+    await api(conversationModelPath(s), { method: "PUT", json: conversationModelBody(s, pick) });
     return true;
   } catch (e) {
     upsertSession({ ...(getSession(s.machine_id, s.session_id) ?? s), model_pick: before });
@@ -254,12 +261,14 @@ function AssistantModelPanelView({
   launchersInfo,
 }: ResolvedCatalogProps) {
   // the four dimensions' catalog: read with the panel unless the caller controls the launcher catalog (or gives one)
-  const exec = useExecutionCatalog(mid, launchersInfo === undefined, execution);
-  const [full, setFull] = useState(false);
+  const exec = useExecutionCatalog(mid, launchersInfo === undefined, execution, "assistant");
   const [switchPick, setSwitchPick] = useState<ModelPick | null>(null);
   const [switchError, setSwitchError] = useState("");
   const [switching, setSwitching] = useState(false);
   const [switchUncertain, setSwitchUncertain] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [lastGood, setLastGood] = useState<LastGoodSpec | null>(null);
+  const [inspected, setInspected] = useState<{ config: PanelConfig | null; view: "models" | "routes" }>({ config: null, view: "models" });
   const switchFlight = useRef(false);
   const switchRequest = useRef<ConversationSwitchRequest | null>(null);
   const setup = controlledSetup ?? assistantSetup(chat, info);
@@ -289,9 +298,19 @@ function AssistantModelPanelView({
   const switchingMode = Boolean(canSwitch && chat.kept && chat.session);
   const startingMode = !chat.session && startServiceTier;
   const { providers, state } = useMemo(
-    () => assistantPanel(setup, info, listOf, { typed, engine, running, switching: switchingMode, supervision: supervisionRequired, starting: startingMode, speeds: speedOptions({ service_tiers: tiers }) }),
+    () => {
+      const projection = assistantPanel(setup, info, listOf, { typed, engine, running, switching: switchingMode, supervision: supervisionRequired, starting: startingMode, speeds: speedOptions({ service_tiers: tiers }) });
+      const routeProviders = passthroughModelProviders(exec.catalog, mid);
+      projection.providers = projection.providers.filter((p) => !routeProviders.some((route) => route.id === p.id));
+      projection.providers.push(...routeProviders.map((p) => ({
+        ...p,
+        ...(supervisionRequired ? { unavailable: t("chat-modelpanel.supervision_unavailable") }
+          : running && !switchingMode && p.engine !== engine ? { unavailable: t("chat-modelpanel.other_engine", { from: engine, to: p.engine }) } : {}),
+      })));
+      return projection;
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `catalogVersion` stands for what was read from the default cache
-    [setup.provider, setup.model, setup.effort, setup.speed, info, listOf, typed, engine, running, tiers, switchingMode, startingMode, supervisionRequired, catalogVersion],
+    [setup.provider, setup.model, setup.effort, setup.speed, info, listOf, typed, engine, running, tiers, switchingMode, startingMode, supervisionRequired, catalogVersion, exec.catalog, mid],
   );
   const latest = () => (getLatestSession ? getLatestSession() : chat.session ? (getSession(chat.session.machine_id, chat.session.session_id) ?? chat.session) : undefined);
   const key = assistantPickKey(chat);
@@ -307,6 +326,7 @@ function AssistantModelPanelView({
       return;
     }
     pickLauncher(key, pick.launcher);
+    pickExecutionRoute(key, pick);
     pickModel(key, pick.model);
     if (!chat.session) pickEffort(key, pick.effort);
   };
@@ -314,6 +334,10 @@ function AssistantModelPanelView({
   const apply = async (pick: ModelPick): Promise<boolean> => {
     const s = latest();
     const provider = providers.find((p) => p.id === pick.launcher);
+    if (provider?.unavailable) {
+      notify(provider.unavailable, "error");
+      return false;
+    }
     const target = findAssistantLauncher(info, pick.launcher);
     if (s && chat.kept && canSwitch && provider && target && assistantSwitchNeeded(s, target, provider.engine)) {
       setSwitchPick(pick);
@@ -331,7 +355,9 @@ function AssistantModelPanelView({
   const onPick = async (config: PanelConfig) => {
     const list = listOf(config.provider).list;
     // On a new draft, state.current is the displayed setup rather than a saved pick: picking it still pins every option.
-    const pick = assistantPickOf(config, list, chat.session ? state.current : null);
+    const pick = config.runtime || config.channel
+      ? pickOfSpec({ runtime: config.runtime, channel: config.channel, model: config.model === "default" ? undefined : config.model, effort: config.effort })
+      : assistantPickOf(config, list, chat.session ? state.current : null);
     if (pick) {
       if (!(await apply(pick))) return false;
     } else if (!chat.session || config.provider !== state.current?.provider || config.model !== state.current.model) {
@@ -390,7 +416,7 @@ function AssistantModelPanelView({
       setDraftServiceTier(undefined);
     }
   };
-  const onReload = controlledReload ?? ((provider: string) => {
+  const reloadLegacy = controlledReload ?? ((provider: string) => {
     const host = assistantModelHost(chat.session, provider);
     void readModels(mid, provider, {
       purpose: "assistant",
@@ -399,6 +425,11 @@ function AssistantModelPanelView({
       ...(host ? { host } : {}),
     });
   });
+  const onReload = (provider: string) => {
+    const route = providers.find((p) => p.id === provider);
+    if (route?.channel) void refreshExecutionChannelModels(route.channel).then(exec.reload).catch((e) => notify(errorText(e), "error"));
+    else reloadLegacy(provider);
+  };
   const onForget = controlledForget ?? ((provider: string, model: string) => {
     const host = assistantModelHost(chat.session, provider);
     void (host ? forgetModel(mid, provider, model, "assistant", host) : forgetModel(mid, provider, model, "assistant"))
@@ -437,6 +468,116 @@ function AssistantModelPanelView({
   };
   const cancelSwitch = () => { if (!switchFlight.current) { setSwitchPick(null); switchRequest.current = null; } };
 
+  const keptSession = chat.kept && chat.session ? chat.session : undefined;
+  const skipUncontrolledFetch = launchersInfo !== undefined && execution === undefined;
+  useEffect(() => {
+    if (!keptSession || skipUncontrolledFetch) {
+      setLastGood(null);
+      return;
+    }
+    let live = true;
+    conversationLastGood(keptSession)
+      .then((g) => live && setLastGood(g))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [keptSession, skipUncontrolledFetch]);
+
+  const restoreLastGood = async () => {
+    if (!keptSession || restoring) return;
+    setRestoring(true);
+    try {
+      const r = await restoreConversationLastGood(keptSession);
+      if (!r) {
+        setLastGood(null);
+        notify(t("execution.restore_none"), "info");
+        return;
+      }
+      if (r.model_pick) {
+        const s = latest();
+        if (s) upsertSession({ ...s, model_pick: r.model_pick });
+      }
+      notify(t("execution.restored"), "ok");
+      onClose();
+    } catch (e) {
+      notify(t("execution.restore_failed", { error: errorText(e) }), "error");
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const activeLauncher = launcher?.name ?? setup.provider;
+  const activeModel = state.current?.model ?? setup.model;
+  const activeEffort = state.current?.effort ?? setup.effort;
+  const activeRoute = chat.session?.model_pick;
+  const matchesLastGood = Boolean(
+    lastGood &&
+    (!activeRoute?.runtime || lastGood.spec.runtime === activeRoute.runtime) &&
+    (!activeRoute?.channel || lastGood.spec.channel === activeRoute.channel) &&
+    (lastGood.spec.model || "") === (activeModel || "") &&
+    (lastGood.spec.effort || "") === (activeEffort || ""),
+  );
+  const lastGoodText = useMemo(
+    () => (lastGood ? specText(exec.catalog, { model: lastGood.spec.model, effort: lastGood.spec.effort }) : ""),
+    [lastGood, exec.catalog],
+  );
+  const lastGoodBanner = keptSession && lastGood && (Boolean(keptSession.turn_error_code) || !matchesLastGood) ? (
+    <div data-testid="panel-last-good" className="flex items-center gap-2 border-b border-line bg-inset/70 px-3.5 py-2 text-label leading-[1.4] text-ink-2">
+      <span className="min-w-0 flex-1 truncate">{t("execution.last_good", { setup: lastGoodText || t("execution.model_default") })}</span>
+      <button
+        type="button"
+        data-testid="panel-restore"
+        disabled={restoring}
+        onClick={() => void restoreLastGood()}
+        className="shrink-0 font-medium whitespace-nowrap text-accent-ink hover:underline disabled:opacity-50"
+      >
+        {t("execution.restore")}
+      </button>
+    </div>
+  ) : undefined;
+
+  const picks = useMemo(
+    () => recommendedPicks(exec.catalog),
+    [exec.catalog],
+  );
+  const handleInspect = useCallback((config: PanelConfig | null, view: "models" | "routes") => {
+    setInspected({ config, view });
+  }, []);
+  const inspectedProvider = inspected.config?.provider ?? "";
+  const inspectedSpec = useMemo(() => {
+    const config = inspected.config;
+    if (!config) return null;
+    const provider = providers.find((p) => p.id === config.provider);
+    const saved = config.provider === activeLauncher ? chat.session?.model_pick : undefined;
+    const runtime = config.runtime ?? saved?.runtime ?? provider?.engine;
+    const channel = config.channel ?? saved?.channel;
+    if (!runtime && !channel) return null;
+    return cleanSpec({ runtime, channel, model: config.model === "default" ? undefined : config.model, effort: config.effort });
+  }, [inspected.config, providers, activeLauncher, chat.session?.model_pick]);
+  const catalogVerdict = useMemo(() => {
+    if (!exec.catalog?.verdicts || !inspectedSpec) return null;
+    return exec.catalog.verdicts.find((c) => sameSpec(c.spec, inspectedSpec)) ?? null;
+  }, [exec.catalog, inspectedSpec]);
+  const shouldValidateLive = Boolean(exec.catalog && inspectedSpec && !catalogVerdict && inspected.view === "routes");
+  const { verdict: liveVerdict } = useVerdict(shouldValidateLive ? inspectedSpec : null, mid, catalogVerdict, "assistant");
+  const activeVerdict = catalogVerdict ?? liveVerdict;
+  const inspectedSideProvider = providers.find((p) => p.id === inspectedProvider);
+  const showVerdictNote = Boolean(
+    activeVerdict &&
+    activeVerdict.level !== "allowed" &&
+    (!inspectedSideProvider?.unavailable || (activeVerdict.alternatives?.length ?? 0) > 0),
+  );
+  const handleAlternative = (alt: ExecutionSpec) => {
+    const nextPick = pickOfSpec(alt);
+    void apply(nextPick).then((ok) => {
+      if (ok) onClose();
+    });
+  };
+  const routeNote = showVerdictNote && activeVerdict ? (
+    <VerdictNote verdict={activeVerdict} catalog={exec.catalog} busy={switching || restoring} onReplace={handleAlternative} />
+  ) : undefined;
+
   const panelProps: ModelPanelProps = {
     anchor,
     held: Boolean(switchPick),
@@ -444,37 +585,21 @@ function AssistantModelPanelView({
     providers,
     state,
     scope: "assistant",
+    initialView: "models",
+    recommended: picks,
     onPick,
     onApplyCurrent,
     onReload,
     onForget,
     onConfigure,
+    onInspect: handleInspect,
     header: <PickStrip chat={chat} setup={setup} named={named} onBack={back} />,
-  };
-
-  const picks = full ? [] : recommendedPicks(exec.catalog);
-  const simple = exec.catalog && picks.length > 0 && !switchPick ? exec.catalog : null;
-  const restored = (pick: SpecPick) => {
-    const s = latest();
-    if (s) upsertSession({ ...s, model_pick: pick });
+    banner: lastGoodBanner,
+    routeNote,
   };
 
   return ( <>
-    {simple ? (
-      <SimpleModelSheet
-        catalog={simple}
-        picks={picks}
-        machine={mid}
-        current={{ launcher: launcher?.name ?? setup.provider, model: state.current?.model ?? setup.model, effort: state.current?.effort ?? setup.effort }}
-        kept={chat.kept && chat.session ? chat.session : undefined}
-        header={<PickStrip chat={chat} setup={setup} named={named} onBack={() => { back(); onClose(); }} />}
-        onApply={apply}
-        onRestored={restored}
-        onNotice={notify}
-        onMore={() => setFull(true)}
-        onClose={onClose}
-      />
-    ) : controlledQuotas !== undefined ? (
+    {controlledQuotas !== undefined ? (
       <ModelPanel {...panelProps} quotas={controlledQuotas} />
     ) : (
       <DefaultQuotasModelPanel {...panelProps} mid={mid} launchers={info?.launchers} />

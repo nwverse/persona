@@ -31,9 +31,20 @@ vi.mock("../lib/sessions", async (importOriginal) => {
 
 // the extensions' overview cards are not this test's
 // Overview draws its cards through OverviewBody, a row where the hub has cards (#10905): none unless a test gives some
-const slots = vi.hoisted(() => ({ cards: [] as { extension: string; id: string; title: string; placement: string }[] }));
-vi.mock("../lib/extension-slots", async (importOriginal) => ({ ...(await importOriginal<typeof import("../lib/extension-slots")>()), useExtensionSlot: (slot: string) => (slot === "overview_card" ? slots.cards : []) }));
-vi.mock("./extensions/ExtensionSlots", () => ({ OverviewCards: () => <section data-overview-cards="" />, OverviewArrangeButton: () => null, OverviewArranging: () => null }));
+const slots = vi.hoisted(() => ({
+  cards: [] as { extension: string; id: string; title: string; placement: string }[],
+  byManager: null as Record<string, { extension: string; id: string; title: string; placement: string }[]> | null,
+}));
+vi.mock("../lib/extension-slots", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/extension-slots")>()),
+  useExtensionSlot: (slot: string, manager?: string) =>
+    slot === "overview_card" ? (slots.byManager ? (slots.byManager[manager ?? "home"] ?? []) : slots.cards) : [],
+}));
+vi.mock("./extensions/ExtensionSlots", () => ({
+  OverviewCards: ({ manager }: { manager?: string }) => <section data-overview-cards={manager ?? ""} />,
+  OverviewArrangeButton: () => null,
+  OverviewArranging: () => null,
+}));
 // a card's answer stays on its way until the test lets it end
 const op = vi.hoisted(() => ({ finish: (_: unknown) => {} }));
 vi.mock("../lib/ops", async (importOriginal) => ({ ...(await importOriginal<typeof import("../lib/ops")>()), apiOp: () => new Promise((done) => { op.finish = done; }) }));
@@ -225,7 +236,7 @@ describe("the overview", () => {
     localStorage.setItem(OVERVIEW_MACHINE_VIEW_KEY, "rows");
     try {
       const html = render([], [], { machines: [mac] });
-      expect(html).toMatch(/role="radio" aria-checked="true" data-selected="true"[^>]*>行<\/button>/);
+      expect(html).toMatch(/role="radio"[^>]*aria-checked="true" data-selected="true"[^>]*>行<\/button>/);
       expect(html).toMatch(row);
     } finally {
       localStorage.removeItem(OVERVIEW_MACHINE_VIEW_KEY);
@@ -236,8 +247,8 @@ describe("the overview", () => {
     await loadPages();
     const html = render([], [], { machines: [mac] });
     expect(html).toContain('role="radiogroup" aria-label="显示方式"');
-    expect(html).toMatch(/role="radio" aria-checked="true" data-selected="true"[^>]*>卡片<\/button>/);
-    expect(html).toMatch(/role="radio" aria-checked="false" data-selected="false"[^>]*>行<\/button>/);
+    expect(html).toMatch(/role="radio"[^>]*aria-checked="true" data-selected="true"[^>]*>卡片<\/button>/);
+    expect(html).toMatch(/role="radio"[^>]*aria-checked="false" data-selected="false"[^>]*>行<\/button>/);
   });
 
   it("never builds an empty sentence: with only a card whose agent is not counted, it says how many requests wait (audit item 30)", () => {
@@ -320,6 +331,27 @@ describe("the overview", () => {
     expect(early.indexOf("加载中")).toBeLessThan(cards(early));
     render([], [], { loaded: true });
     slots.cards = [];
+  });
+
+  it("scopes Overview extension cards to the currently selected assistant (#18655)", async () => {
+    const { chooseManager, resetManagerChoice, setRosterDefault } = await import("../lib/manager-choice");
+    resetManagerChoice();
+    setRosterDefault("home");
+    slots.byManager = {
+      home: [{ extension: "example-home", id: "card", title: "Home", placement: "overview_card" }],
+      work: [{ extension: "example-work", id: "card", title: "Work", placement: "overview_card" }],
+      empty: [],
+    };
+    try {
+      expect(render([])).toContain('data-overview-cards="home"');
+      chooseManager("work");
+      expect(render([])).toContain('data-overview-cards="work"');
+      chooseManager("empty");
+      expect(render([])).not.toContain("data-overview-cards");
+    } finally {
+      slots.byManager = null;
+      resetManagerChoice();
+    }
   });
 
   it("does not say nothing needs you above a waiting card", () => {
@@ -477,6 +509,24 @@ describe("an offline computer's line on the overview (#4038)", () => {
 // Tasks in progress (#6450): every open task with its stage, PR and held delivery, above the working agents; none, no section.
 describe("tasks in progress", () => {
   const todo = (id: string, o: Partial<Todo> = {}): Todo => ({ id, title: `task ${id}`, created_at: "2026-11-01T00:00:00Z", updated_at: "2026-11-01T00:00:00Z", ...o });
+  const parentAgent = { machine_id: "mac", session_id: "parent-agent", linked_at: "x" };
+  const childAgent = { machine_id: "mac", session_id: "child-agent", linked_at: "x" };
+  const summary = { done: 0, total: 1, working: 1, open: 1, needs_you: 0 };
+  const workingView: Todo["view"] = { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 0, total: 1 } };
+
+  function renderTask(tasks: Todo[], sessions: Session[]): string {
+    fake.todos = tasks;
+    try {
+      const html = render(sessions);
+      const start = html.indexOf(`data-task="${tasks[0]!.id}"`);
+      expect(start).toBeGreaterThan(-1);
+      const next = html.indexOf('data-task="', start + 1);
+      return html.slice(start, next < 0 ? undefined : next);
+    } finally {
+      fake.todos = [];
+    }
+  }
+
   it("lists open tasks with their stage, PR and delivery", () => {
     fake.todos = [
       todo("a", { stage: "review", pr_url: "https://example.com/o/r/pull/42", agents: [{ machine_id: "mac", session_id: "w", linked_at: "x" }] }),
@@ -497,6 +547,52 @@ describe("tasks in progress", () => {
     expect(html).not.toContain("查看全部");
     expect(html).toContain("已合入，未上线");
   });
+
+  it.each<[string, Partial<Todo>, Todo[]]>([
+    ["the v2 child summary", { child_summary: summary }, []],
+    ["the rolled-up view without v2", { view: workingView }, []],
+    ["linked children on an older hub", {}, [todo("child", { part_of: "parent", agents: [childAgent] })]],
+  ])("shows child work and its completion count from %s while the parent's Agent is idle", (_source, projection, children) => {
+    const parent = todo("parent", { ...projection, agents: [parentAgent] });
+    const html = renderTask([parent, ...children], [agent(1, 0, "idle", parentAgent), agent(2, 0, "working", childAgent)]);
+    expect(html).toMatch(/class="[^"]*text-orange" data-testid="task-status">子任务进行中</);
+    expect(html).toContain("子任务 · 0/1");
+    expect(html).not.toContain("待跟进");
+  });
+
+  it("shows partial completion without counting a working child as done", () => {
+    // A parent with no direct Agents rolls up active subtasks directly to Working (#19166),
+    // matching Server, To-dos, Android, and HarmonyOS, while keeping its done/total subtask count.
+    const parent = todo("parent", { child_summary: { ...summary, done: 1, total: 3, open: 2 } });
+    const html = renderTask([parent], []);
+    expect(html).toMatch(/class="[^"]*text-orange" data-testid="task-status">工作中</);
+    expect(html).toContain("子任务 · 1/3");
+  });
+
+  it("returns a parent with a stopped Agent to follow-up when the last child completes", () => {
+    const parent = todo("parent", { child_summary: summary, agents: [parentAgent] });
+    const sessions = [agent(1, 0, "idle", parentAgent)];
+    expect(renderTask([parent], sessions)).toContain('data-testid="task-status">子任务进行中<');
+    const html = renderTask([{ ...parent, child_summary: { ...summary, done: 1, working: 0, open: 0 } }], sessions);
+    expect(html).toContain('data-testid="task-status">待跟进<');
+    expect(html).toContain("子任务 · 1/1");
+    expect(html).not.toContain("子任务进行中");
+  });
+
+  it.each<[string, Session["state"], Partial<Todo>, string]>([
+    ["an Agent that needs you", "needs_you", {}, "需要你"],
+    ["its own working Agent", "working", {}, "工作中"],
+    ["an owner decision", "idle", { ask: { verdict: "Choose an option", outcome: "decide", asked_at: "2026-11-02T00:00:00Z" } }, t("work-entry.pending")],
+    ["pending review", "idle", { supervision: { state: "pending_review", supervisor: "lead" } }, t("assistant-tasks.review_pending")],
+    ["owner verification", "idle", { supervision: { state: "user_check", supervisor: "lead" } }, "待你验收"],
+    ["a PR hold", "idle", { wait: { kind: "pr_merge" } }, t("todos.status_pr_waiting_merge")],
+  ])("keeps the parent's status for %s while its child works", (_reason, state, facts, label) => {
+    const parent = todo("parent", { ...facts, child_summary: summary, agents: [parentAgent] });
+    const html = renderTask([parent], [agent(1, 0, state, parentAgent)]);
+    expect(html).toContain(`data-testid="task-status">${label}<`);
+    expect(html).not.toContain("子任务进行中");
+  });
+
   it("labels a concern beside its existing status, without labelling an ordinary task", () => {
     fake.todos = [todo("concern", { kind: "concern" }), todo("ordinary")];
     const html = render([]);

@@ -638,6 +638,22 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "integrations/antigravity/test/catalog-defer.test.js": {
+      "reason": "Exact regression fixture for absent daemon candidates and isolated model state.",
+      "tokens": [
+        "jarvisdBin"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/antigravity/test/step-desync.test.js": {
+      "reason": "Exact regression fixture for absent daemon candidates and isolated model state.",
+      "tokens": [
+        "jarvisdBin"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "integrations/antigravity/test/stale-models.test.js": {
       "reason": "Exact regression fixture for absent daemon candidates and isolated model state.",
       "tokens": [
@@ -1586,6 +1602,15 @@
       "reason": "Exact persisted started-by compatibility field used by the task-grouping reader.",
       "tokens": [
         "started_by_jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "android/core/domain/src/test/kotlin/persona/core/domain/QueuedOutboxDedupeTest.kt": {
+      "reason": "Exact legacy file/context tag fixtures prove outbox dedupe and transcript transition strip both protocol generations.",
+      "tokens": [
+        "jarvis-context",
+        "jarvis-file"
       ],
       "path_tokens": [],
       "external_refs": []

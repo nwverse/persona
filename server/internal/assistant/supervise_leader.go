@@ -86,10 +86,6 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 		supervisor, _ = s.defaultPlanSupervisor(ctx, conversation, "")
 		if task.Supervisor != "" && s.isLeader(ctx, task.Supervisor) {
 			supervisor = task.Supervisor
-		} else if conversation != cfg.Main {
-			if c, ok := s.session(ctx, cfg.MachineID, conversation); ok && c.Assistant && runtimeSessionSupportsSupervisionPolicy(c) && !s.isBackground(ctx, conversation) {
-				supervisor = conversation
-			}
 		}
 	}
 	if supervisor == "" {
@@ -268,6 +264,9 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 // keep their special target; unmarked legacy tasks retain their compatibility policy. Task
 // leaders' Agent-supervised workers are handled by leaderRoute before this function.
 func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+		return cfg.Main
+	}
 	// Explicit escalations keep their destination; needs_user alone is not an escalation.
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() &&
 		g.Kind != sigAsk && g.Kind != sigEscalated &&
@@ -333,8 +332,18 @@ func (s *Service) runtimeSupervisorFallback(ctx context.Context, cfg Settings) s
 // digestConversation resolves the notification recipient for immediate delivery and queue drains.
 // Outside directions have no conversation. Main receives their signals without taking ownership of the task.
 func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superviseSignal, to string) string {
+	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+		return cfg.Main
+	}
 	if to == "" || to == cfg.BackgroundSupervisor {
 		return to
+	}
+	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && !t.Supervision.assigned() &&
+		s.sideDigestWaits(ctx, cfg, t.Supervision.Supervisor) {
+		return "" // an unmarked legacy side ledger hands over before any of its signals wake main
+	}
+	if s.sideDigestWaits(ctx, cfg, to) {
+		return ""
 	}
 	if to != cfg.Main {
 		d, _, loaded := s.directionSnapshot(ctx, to)

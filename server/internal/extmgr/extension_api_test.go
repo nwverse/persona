@@ -64,7 +64,7 @@ func serveAPIExtensionForTest() {
 			}()
 			return nil, nil
 		},
-		Namespaces: map[string]pserve.Handler{"assistant": func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		Namespaces: map[string]pserve.Handler{"assistant": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 			switch method {
 			case "credentials":
 				return map[string]any{"env": map[string]string{"FEED_BASE": "http://127.0.0.1:9", "FEED_TOKEN": "feed-secret", "PERSONA_HUB_TOKEN": "stolen"}}, nil
@@ -74,6 +74,37 @@ func serveAPIExtensionForTest() {
 				}
 				_ = json.Unmarshal(params, &p)
 				return map[string]any{"summary": strings.ReplaceAll(p.Summary, "c42", "示例频道")}, nil
+			case "gate_rules":
+				if calls := os.Getenv("PERSONA_TEST_GATE_RULES_CALLS"); calls != "" {
+					f, err := os.OpenFile(calls, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+					if err != nil {
+						return nil, err
+					}
+					_, err = fmt.Fprintln(f, pserve.Contribution(params))
+					_ = f.Close()
+					if err != nil {
+						return nil, err
+					}
+				}
+				name := os.Getenv("PERSONA_TEST_GATE_RULES_FILE")
+				if name == "" {
+					return nil, pserve.UnknownMethod("assistant.gate_rules")
+				}
+				raw, err := os.ReadFile(name)
+				if err != nil {
+					return nil, err
+				}
+				switch string(raw) {
+				case "unknown":
+					return nil, pserve.UnknownMethod("assistant.gate_rules")
+				case "error":
+					return nil, fmt.Errorf("dynamic rules unavailable")
+				case "wait":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				default:
+					return json.RawMessage(raw), nil
+				}
 			}
 			return nil, fmt.Errorf("unknown %s", method)
 		}}})
@@ -196,6 +227,18 @@ func TestExtensionAPI(t *testing.T) {
 	}
 	if code, out := call(t, mux, "POST", "/api/v1/examplefeed/rooms/r1/send", master, `{"client_id": "c-1", "text": "hi"}`); code != 200 || out["n"] != float64(1) {
 		t.Fatalf("send: %d %v", code, out)
+	}
+	// The old Lark API's writes (a reply, a reaction, a comment…) are the user's own device's only
+	// (messaging_write_gate.go): the hub's token, even on loopback, is refused before the plugin sees them; its reads
+	// stay open to it, and another prefix's writes are not this gate's.
+	phone := deviceToken("phone-lark", roleFull)
+	for _, path := range []string{"/api/v1/lark/messages/m1/replies", "/api/v1/lark/conversations/c1/messages", "/api/v1/lark//messages/m1/reactions"} {
+		if code, out := call(t, mux, "POST", path, master, `{"text": "hi"}`); code != http.StatusForbidden || out["code"] != codeMessagingWriteNeedsDevice {
+			t.Fatalf("the hub's token wrote %s: %d %v", path, code, out)
+		}
+	}
+	if code, out := call(t, mux, "POST", "/api/v1/lark/messages/m1/replies", phone, `{"text": "hi"}`); code != 200 || out["path"] != "/api/v1/lark/messages/m1/replies" || out["device"] != "phone-lark" {
+		t.Fatalf("the user's own device replies through the old Lark API: %d %v", code, out)
 	}
 	// The hub's own API under a prefix (GET /api/v1/machines, any path under it) never reaches the manager: the hub
 	// gives the extension only prefixes it does not own (hub/extensions_link.go extensionAPIs). The routes the manager

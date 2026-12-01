@@ -34,7 +34,7 @@ func TestTaskRepositoryOwnershipDeploymentReportCannotClaimOthersPRs(t *testing.
 		t.Run(entry, func(t *testing.T) {
 			st := repositorystore.New(todoTestDB(t))
 			s, f := newQuietServiceOn(t, st)
-			todo := agentTask(t, s, f)
+			todo := artifactTask(t, s, f)
 			urls := []string{}
 			for _, number := range []int{17, 18, 19, 20, 21, 22} {
 				urls = append(urls, fmt.Sprintf("https://github.com/example/project/pull/%d", number))
@@ -67,15 +67,8 @@ func TestTaskRepositoryOwnershipDeploymentReportCannotClaimOthersPRs(t *testing.
 			s.linkInboxTaskURLs(t.Context())
 			set, saved := savedArtifactURLs(t, st, todo.ID)
 			current := todoNow(s, todo.ID)
-			if entry == "model artifacts" && (set.Revision != 0 || len(saved) != 0) {
-				t.Fatalf("unowned model artifacts polluted repository links: links=%v", saved)
-			}
-			for _, row := range set.Repositories {
-				for _, link := range row.Links {
-					if link.Role != repository.LinkRoleReference {
-						t.Fatalf("referenced PRs claimed delivery role: %+v", row.Links)
-					}
-				}
+			if set.Revision != 0 || len(saved) != 0 {
+				t.Fatalf("unowned PRs changed repository links: %v", saved)
 			}
 			if current.PRURL != "" || len(current.PRs) != 0 || it.Agent != nil && it.Agent.TodoID == todo.ID {
 				t.Fatalf("referenced PRs polluted delivery or Inbox routing: links=%v, task=%+v, inbox=%+v", saved, current, it.Agent)
@@ -84,12 +77,38 @@ func TestTaskRepositoryOwnershipDeploymentReportCannotClaimOthersPRs(t *testing.
 	}
 }
 
+func TestTaskRepositoryOwnershipPreservesExplicitReference(t *testing.T) {
+	ctx := t.Context()
+	st := repositorystore.New(todoTestDB(t))
+	s, f := newQuietServiceOn(t, st)
+	todo := agentTask(t, s, f)
+	const explicitPR = "https://github.com/example/project/pull/9"
+	if _, _, err := st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{
+		{URL: artifactPR, Role: repository.LinkRoleReference},
+		{URL: explicitPR, Role: repository.LinkRoleDelivery},
+	}, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+	reply := artifactReportProof(f, todo, "<closeout status=\"done\">\nartifact: pr "+artifactPR+"\n</closeout>", artifactPR)
+	a := todo.Agents[0]
+	s.advanceTaskReplyAt(ctx, todo, a.MachineID, a.SessionID, reply.Text, reply.TS)
+	if role := linkRoles(t, s, todo.ID)[artifactPR]; role != repository.LinkRoleReference {
+		t.Errorf("verified report replaced saved reference role with %q", role)
+	}
+	if current := todoNow(s, todo.ID); current.PRURL != "" || len(current.PRs) != 0 {
+		t.Errorf("verified report reused a saved reference as delivery: %q, %v", current.PRURL, current.PRs)
+	}
+	if pr, err := s.reportedRuntimeDeliveryPR(ctx, todo, a.MachineID, a.SessionID, explicitPR); err != nil || pr != explicitPR {
+		t.Errorf("explicit delivery binding was not accepted: PR=%q err=%v", pr, err)
+	}
+}
+
 func TestTaskRepositoryOwnershipRequiresIndependentPublishedHead(t *testing.T) {
 	for _, name := range []string{"owned", "own push", "wrong push branch", "other author", "other branch", "unpushed commit", "other PR", "old node", "unavailable"} {
 		t.Run(name, func(t *testing.T) {
 			st := repositorystore.New(todoTestDB(t))
 			s, f := newQuietServiceOn(t, st)
-			todo := agentTask(t, s, f)
+			todo := artifactTask(t, s, f)
 			url, author, branch, oid := artifactPR, "contributor", "fix/parser", "abc"
 			switch name {
 			case "own push", "wrong push branch", "other author":
@@ -153,7 +172,7 @@ func TestTaskRepositoryOwnershipNativeCreateMustSucceedAfterTaskLink(t *testing.
 		t.Run(name, func(t *testing.T) {
 			st := repositorystore.New(todoTestDB(t))
 			s, f := newQuietServiceOn(t, st)
-			todo := agentTask(t, s, f)
+			todo := artifactTask(t, s, f)
 			artifactCreationProof(f, todo, artifactPR)
 			f.mu.Lock()
 			it := &f.items[0]
@@ -184,7 +203,7 @@ func TestTaskRepositoryOwnershipNativeCreateMustSucceedAfterTaskLink(t *testing.
 func TestTaskRepositoryOwnershipAlreadyLinkedElsewhereDoesNotPolluteLegacyPR(t *testing.T) {
 	st := repositorystore.New(todoTestDB(t))
 	s, f := newQuietServiceOn(t, st)
-	todo := agentTask(t, s, f)
+	todo := artifactTask(t, s, f)
 	owner, err := s.createPlainTodo(t.Context(), "Existing owner", "", db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +227,7 @@ func TestTaskRepositoryOwnershipAlreadyLinkedElsewhereDoesNotPolluteLegacyPR(t *
 func TestTaskRepositoryOwnershipConflictingSavedLinkIsNotAnAcceptedClaim(t *testing.T) {
 	st := repositorystore.New(todoTestDB(t))
 	s, f := newQuietServiceOn(t, st)
-	todo := agentTask(t, s, f)
+	todo := artifactTask(t, s, f)
 	owner, err := s.createPlainTodo(t.Context(), "Existing owner", "", db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +260,7 @@ func TestTaskRepositoryOwnershipUsesNativeCLIResultsNotReportedCommands(t *testi
 		t.Run(name, func(t *testing.T) {
 			st := repositorystore.New(todoTestDB(t))
 			s, f := newQuietServiceOn(t, st)
-			todo := agentTask(t, s, f)
+			todo := artifactTask(t, s, f)
 			args := map[string]string{"cmd": "gh pr create --title Fix --body-file /tmp/body.md", "workdir": "/code/feature"}
 			tool, output := "functions.exec_command", artifactPR
 			switch name {
@@ -347,7 +366,7 @@ func TestTaskRepositoryOwnershipUsesNativeCLIResultsNotReportedCommands(t *testi
 func TestTaskRepositoryOwnershipDeliveryRecoveryCannotClaimReferencePR(t *testing.T) {
 	st := repositorystore.New(todoTestDB(t))
 	s, f := newQuietServiceOn(t, st)
-	todo := agentTask(t, s, f)
+	todo := artifactTask(t, s, f)
 	s.deploy.forge = &fakeForge{}
 	artifactNodeProof(f, artifactPR, "contributor", "contributor", "local/integration", "fix/parser", "abc", "abc")
 	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: todo.Notes},
@@ -364,7 +383,7 @@ func TestTaskRepositoryOwnershipDeliveryRecoveryCannotClaimReferencePR(t *testin
 func TestTaskRepositoryOwnershipRechecksAgentAfterNodeRead(t *testing.T) {
 	st := repositorystore.New(todoTestDB(t))
 	s, f := newQuietServiceOn(t, st)
-	todo := agentTask(t, s, f)
+	todo := artifactTask(t, s, f)
 	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
 		now := time.Now()
 		s.todos.mu.Lock()

@@ -111,6 +111,8 @@ internal data class AssistHubSnapshot(
     val activeModelPick: ModelPick? = mainModelPick,
     val activeWorking: Boolean = mainWorking,
     val conversations: List<AssistConversationOption> = emptyList(),
+    val conversationsLoaded: Boolean = false,
+    val availableConversationKeys: Set<SessionKey>? = null,
     val chatSnapshot: ChatSnapshot? = null,
     val outbox: List<OutboxMessage> = emptyList(),
 )
@@ -150,6 +152,7 @@ internal data class SentOverlayTurn(
     val clientMessageId: String,
     val displayText: String,
     val hasScreenAttachment: Boolean,
+    val ackedByServer: Boolean = false,
 )
 
 /**
@@ -188,6 +191,7 @@ internal class AssistOverlayController(
     },
     private val onPersistDefaultModel: () -> Unit = {},
     private val onPersistModelChoice: (DigitalAssistantModelChoice) -> Unit = {},
+    private val onPersistSelection: (AssistOverlaySelection) -> Unit = {},
     private val publishDraftForFullApp: (String, ComposerAttachment?, ChatLinkContext?, String, SessionKey?) -> Unit,
     private val onWakeHub: () -> Unit,
     private val onLaunchFullApp: (SessionKey?) -> Unit,
@@ -196,6 +200,7 @@ internal class AssistOverlayController(
     private val defaultSendError: () -> String,
     private val defaultModelStartError: () -> String = defaultSendError,
     private val initialModelChoice: DigitalAssistantModelChoice = DigitalAssistantModelChoice(),
+    private val initialSelection: AssistOverlaySelection = AssistOverlaySelection(),
     private val screenshotWaitTimeoutMillis: Long = SCREENSHOT_WAIT_TIMEOUT_MILLIS,
     private val noFlagScreenshotGraceMillis: Long = NO_FLAG_SCREENSHOT_GRACE_MILLIS,
     private val nextId: () -> String = { UUID.randomUUID().toString() },
@@ -218,7 +223,10 @@ internal class AssistOverlayController(
     private var baselineItemIds: Set<String> = emptySet()
     private var baselineCaptured = false
     private val sentTurns = mutableListOf<SentOverlayTurn>()
+    private val confirmedClientIds = mutableSetOf<String>()
     private var persistedModelChoice: DigitalAssistantModelChoice = initialModelChoice
+    private var persistedSelection: AssistOverlaySelection = initialSelection
+    private var justCreatedTargetKey: SessionKey? = null
     private var clearMainModelOnNextSend = false
     private var userModifiedTargetModel = false
     private var clearTargetModelOnNextSend = false
@@ -268,9 +276,12 @@ internal class AssistOverlayController(
         baselineItemIds = emptySet()
         baselineCaptured = false
         sentTurns.clear()
+        justCreatedTargetKey = null
+        confirmedClientIds.clear()
         userModifiedTargetModel = false
         clearTargetModelOnNextSend = false
-        onSelectObservedSession(null)
+        val restored = resolveInitialSelectionForSession()
+        onSelectObservedSession((restored.target as? AssistTargetConversation.Existing)?.key)
         val initialCaptureStatus = when {
             !allowCapture -> AssistCaptureStatus.NotSupported
             screenshotDisabledBySettings -> AssistCaptureStatus.DisabledBySettings
@@ -290,9 +301,14 @@ internal class AssistOverlayController(
             captureStatus = initialCaptureStatus,
             hubStatus = hubSnapshot.status,
             mainSession = hubSnapshot.mainSession,
-            targetConversation = AssistTargetConversation.Main,
-            availableConversations = hubSnapshot.conversations,
-            modelChoice = persistedModelChoice,
+            targetConversation = restored.target,
+            availableConversations = mergeAvailableConversations(
+                remote = hubSnapshot.conversations,
+                target = restored.target,
+                activeSession = hubSnapshot.activeSession,
+                activeWorking = hubSnapshot.activeWorking,
+            ),
+            modelChoice = restored.modelChoice,
             modelCatalog = cachedCatalog ?: DigitalAssistantModelCatalog(),
         )
         val effectiveWaitMillis = if (expectScreenshotFromFlags) {
@@ -345,6 +361,11 @@ internal class AssistOverlayController(
         }
     }
 
+    /** Keeps the overlay's persisted target/model selection synced when Hub scope changes. */
+    fun onSelectionUpdated(selection: AssistOverlaySelection) {
+        persistedSelection = selection
+    }
+
     /** Updates live Hub connection, conversation list, target metadata, and streaming transcript snapshot. */
     fun onHubUpdate(snapshot: AssistHubSnapshot) {
         hubSnapshot = snapshot
@@ -352,22 +373,54 @@ internal class AssistOverlayController(
             resolvedMainSession = snapshot.mainSession
         }
         val currentState = mutableState.value
+        var fellBackToMain = false
         val updatedTarget = when (val target = currentState.targetConversation) {
             AssistTargetConversation.Main -> target
             AssistTargetConversation.NewChat -> target
             is AssistTargetConversation.Existing -> {
                 val matchingOption = snapshot.conversations.firstOrNull { it.key == target.key }
-                val updatedTitle = matchingOption?.title?.takeIf(String::isNotBlank)
-                    ?: snapshot.activeTitle?.takeIf { snapshot.activeSession == target.key && it.isNotBlank() }
-                    ?: target.title
-                val updatedPick = when {
-                    snapshot.activeSession == target.key &&
-                        (snapshot.activeModelPick != null || matchingOption != null || snapshot.activeTitle != null) ->
-                        snapshot.activeModelPick
-                    matchingOption != null -> matchingOption.modelPick
-                    else -> target.modelPick
+                val hasActiveConfirmation = snapshot.activeSession == target.key &&
+                    (snapshot.activeTitle != null || snapshot.activeModelPick != null || snapshot.chatSnapshot != null)
+                val isConfirmedUnavailable = isExistingTargetConfirmedUnavailable(
+                    targetKey = target.key,
+                    snapshot = snapshot,
+                    matchingOption = matchingOption,
+                    hasActiveConfirmation = hasActiveConfirmation,
+                )
+                if (isConfirmedUnavailable) {
+                    fellBackToMain = true
+                    resetProjectionForConversationSwitch()
+                    justCreatedTargetKey = null
+                    onSelectObservedSession(null)
+                    if ((persistedSelection.target as? AssistTargetConversation.Existing)?.key == target.key) {
+                        persistSelection(AssistOverlaySelection(target = AssistTargetConversation.Main))
+                    }
+                    AssistTargetConversation.Main
+                } else {
+                    if (matchingOption != null ||
+                        snapshot.availableConversationKeys?.contains(target.key) == true
+                    ) {
+                        if (justCreatedTargetKey == target.key) {
+                            justCreatedTargetKey = null
+                        }
+                    }
+                    val updatedTitle = matchingOption?.title?.takeIf(String::isNotBlank)
+                        ?: snapshot.activeTitle?.takeIf { snapshot.activeSession == target.key && it.isNotBlank() }
+                        ?: target.title
+                    val updatedPick = when {
+                        snapshot.activeSession == target.key &&
+                            (snapshot.activeModelPick != null || matchingOption != null || snapshot.activeTitle != null) ->
+                            snapshot.activeModelPick
+                        matchingOption != null -> matchingOption.modelPick
+                        else -> target.modelPick
+                    }
+                    val refreshed = target.copy(title = updatedTitle, modelPick = updatedPick)
+                    val savedTarget = persistedSelection.target as? AssistTargetConversation.Existing
+                    if (savedTarget != null && savedTarget.key == refreshed.key && savedTarget.title != refreshed.title) {
+                        persistSelection(persistedSelection.copy(target = refreshed))
+                    }
+                    refreshed
                 }
-                target.copy(title = updatedTitle, modelPick = updatedPick)
             }
         }
         if (sentTurns.isNotEmpty() && !baselineCaptured && snapshotMatchesTarget(snapshot, updatedTarget)) {
@@ -391,14 +444,17 @@ internal class AssistOverlayController(
             activeWorking = snapshot.activeWorking,
         )
         mutableState.update { current ->
-            val syncedModelChoice = if (
+            val syncedModelChoice = when {
+                fellBackToMain -> validateChoiceWithCatalogIfReady(
+                    choice = persistedModelChoice,
+                    target = AssistTargetConversation.Main,
+                    catalog = cachedCatalog ?: current.modelCatalog,
+                )
                 updatedTarget is AssistTargetConversation.Existing &&
-                !userModifiedTargetModel &&
-                !current.sending
-            ) {
-                resolveModelChoiceForPick(updatedTarget.modelPick, cachedCatalog ?: current.modelCatalog)
-            } else {
-                current.modelChoice
+                    !userModifiedTargetModel &&
+                    !current.sending ->
+                    resolveModelChoiceForPick(updatedTarget.modelPick, cachedCatalog ?: current.modelCatalog)
+                else -> current.modelChoice
             }
             current.copy(
                 hubStatus = snapshot.status,
@@ -546,11 +602,16 @@ internal class AssistOverlayController(
         val current = mutableState.value
         if (!invocationOpen || current.deviceLocked || current.sending) return
         if (current.targetConversation is AssistTargetConversation.Main) {
+            if (persistedSelection.target !is AssistTargetConversation.Main) {
+                persistSelection(AssistOverlaySelection(target = AssistTargetConversation.Main))
+            }
             mutableState.update { it.copy(errorMessage = null, modelFallbackAvailable = false) }
             return
         }
         resetProjectionForConversationSwitch()
+        justCreatedTargetKey = null
         onSelectObservedSession(null)
+        persistSelection(AssistOverlaySelection(target = AssistTargetConversation.Main))
         mutableState.update {
             it.copy(
                 targetConversation = AssistTargetConversation.Main,
@@ -570,6 +631,15 @@ internal class AssistOverlayController(
         if (!invocationOpen || current.deviceLocked || current.sending) return
         val existingTarget = current.targetConversation as? AssistTargetConversation.Existing
         if (existingTarget?.key == option.key) {
+            if ((persistedSelection.target as? AssistTargetConversation.Existing)?.key != option.key) {
+                persistSelection(
+                    AssistOverlaySelection(
+                        target = existingTarget,
+                        targetModelChoice = current.modelChoice.takeIf { !it.isDefault },
+                        explicitDefaultModel = current.modelChoice.isDefault && clearTargetModelOnNextSend,
+                    ),
+                )
+            }
             mutableState.update { it.copy(errorMessage = null, modelFallbackAvailable = false) }
             return
         }
@@ -579,7 +649,9 @@ internal class AssistOverlayController(
             modelPick = option.modelPick,
         )
         resetProjectionForConversationSwitch()
+        justCreatedTargetKey = null
         onSelectObservedSession(option.key)
+        persistSelection(AssistOverlaySelection(target = nextTarget))
         val targetModel = resolveModelChoiceForPick(option.modelPick, cachedCatalog ?: current.modelCatalog)
         mutableState.update {
             it.copy(
@@ -603,7 +675,9 @@ internal class AssistOverlayController(
             return
         }
         resetProjectionForConversationSwitch()
+        justCreatedTargetKey = null
         onSelectObservedSession(null)
+        persistSelection(AssistOverlaySelection(target = AssistTargetConversation.NewChat))
         mutableState.update {
             it.copy(
                 targetConversation = AssistTargetConversation.NewChat,
@@ -623,6 +697,7 @@ internal class AssistOverlayController(
             persistedModelChoice = DigitalAssistantModelChoice()
             clearMainModelOnNextSend = true
             onPersistDefaultModel()
+            persistSelection(AssistOverlaySelection(target = AssistTargetConversation.Main))
             mutableState.update {
                 it.copy(
                     modelChoice = persistedModelChoice,
@@ -635,6 +710,13 @@ internal class AssistOverlayController(
         }
         userModifiedTargetModel = true
         clearTargetModelOnNextSend = true
+        persistSelection(
+            AssistOverlaySelection(
+                target = persistedTargetFor(target),
+                targetModelChoice = null,
+                explicitDefaultModel = true,
+            ),
+        )
         mutableState.update {
             it.copy(
                 modelChoice = DigitalAssistantModelChoice(),
@@ -655,6 +737,7 @@ internal class AssistOverlayController(
             persistedModelChoice = choice
             clearMainModelOnNextSend = false
             onPersistModelChoice(choice)
+            persistSelection(AssistOverlaySelection(target = AssistTargetConversation.Main))
             mutableState.update {
                 it.copy(
                     modelChoice = choice,
@@ -667,6 +750,13 @@ internal class AssistOverlayController(
         }
         userModifiedTargetModel = true
         clearTargetModelOnNextSend = false
+        persistSelection(
+            AssistOverlaySelection(
+                target = persistedTargetFor(target),
+                targetModelChoice = choice,
+                explicitDefaultModel = false,
+            ),
+        )
         mutableState.update {
             it.copy(
                 modelChoice = choice,
@@ -803,17 +893,30 @@ internal class AssistOverlayController(
                         baselineItemIds = emptySet()
                         baselineCaptured = true
                         sentTurns.clear()
+                        confirmedClientIds.clear()
                         val boundTarget = AssistTargetConversation.Existing(
                             key = createdKey,
                             title = "",
                             modelPick = selectedPick,
                         )
+                        justCreatedTargetKey = createdKey
                         effectiveTarget = boundTarget
                         onSelectObservedSession(createdKey)
                         val boundModelChoice = if (forceDefaultModel) {
                             DigitalAssistantModelChoice()
                         } else {
                             mutableState.value.modelChoice
+                        }
+                        // Keep the persisted target as NewChat so the next overlay invocation or app
+                        // restart continues to start a fresh conversation instead of sticking to createdKey.
+                        if (forceDefaultModel) {
+                            persistSelection(
+                                AssistOverlaySelection(
+                                    target = AssistTargetConversation.NewChat,
+                                    targetModelChoice = null,
+                                    explicitDefaultModel = true,
+                                ),
+                            )
                         }
                         mutableState.update {
                             it.copy(
@@ -850,6 +953,19 @@ internal class AssistOverlayController(
                             userModifiedTargetModel = false
                             clearTargetModelOnNextSend = false
                             effectiveTarget = targetAtSend.copy(modelPick = selectedPick)
+                        }
+                        if (forceDefaultModel) {
+                            userModifiedTargetModel = false
+                            clearTargetModelOnNextSend = false
+                            effectiveTarget = targetAtSend.copy(modelPick = null)
+                            persistSelection(
+                                AssistOverlaySelection(
+                                    target = persistedTargetFor(effectiveTarget),
+                                    targetModelChoice = null,
+                                    explicitDefaultModel = true,
+                                ),
+                            )
+                            mutableState.update { it.copy(modelChoice = DigitalAssistantModelChoice()) }
                         }
                         targetAtSend.key
                     }
@@ -896,6 +1012,7 @@ internal class AssistOverlayController(
                     clientMessageId = clientId,
                     displayText = prompt.ifBlank { screenOnlyDisplayLabel() },
                     hasScreenAttachment = screenshot != null,
+                    ackedByServer = true,
                 )
                 if (screenshot != null) {
                     val _ = runCatching { deleteScreenshot(screenshot) }
@@ -981,6 +1098,8 @@ internal class AssistOverlayController(
         baselineItemIds = emptySet()
         baselineCaptured = false
         sentTurns.clear()
+        justCreatedTargetKey = null
+        confirmedClientIds.clear()
         userModifiedTargetModel = false
         clearTargetModelOnNextSend = false
         onSelectObservedSession(null)
@@ -1036,22 +1155,162 @@ internal class AssistOverlayController(
             cachedCatalog = loaded
             mutableState.update { current ->
                 val target = current.targetConversation
-                val upgradedChoice = if (
+                val upgradedChoice = when {
                     target is AssistTargetConversation.Existing &&
-                    !userModifiedTargetModel &&
-                    target.modelPick != null
-                ) {
-                    resolveModelChoiceForPick(target.modelPick, loaded)
-                } else {
-                    current.modelChoice
+                        !userModifiedTargetModel &&
+                        target.modelPick != null ->
+                        resolveModelChoiceForPick(target.modelPick, loaded)
+                    else -> validateChoiceWithCatalogIfReady(
+                        choice = current.modelChoice,
+                        target = target,
+                        catalog = loaded,
+                    )
                 }
                 current.copy(modelCatalog = loaded, modelChoice = upgradedChoice)
             }
         }
     }
 
+    private data class RestoredSessionSelection(
+        val target: AssistTargetConversation,
+        val modelChoice: DigitalAssistantModelChoice,
+    )
+
+    private fun persistedTargetFor(liveTarget: AssistTargetConversation): AssistTargetConversation =
+        if (persistedSelection.target is AssistTargetConversation.NewChat &&
+            liveTarget is AssistTargetConversation.Existing
+        ) {
+            AssistTargetConversation.NewChat
+        } else {
+            liveTarget
+        }
+
+    private fun persistSelection(selection: AssistOverlaySelection) {
+        persistedSelection = selection
+        onPersistSelection(selection)
+    }
+
+    private fun isExistingTargetConfirmedUnavailable(
+        targetKey: SessionKey,
+        snapshot: AssistHubSnapshot,
+        matchingOption: AssistConversationOption?,
+        hasActiveConfirmation: Boolean,
+    ): Boolean {
+        if (snapshot.status != AssistHubStatus.Ready || !snapshot.conversationsLoaded) return false
+        if (targetKey == justCreatedTargetKey) return false
+        if (matchingOption != null || hasActiveConfirmation) return false
+        val liveKeys = snapshot.availableConversationKeys
+            ?: snapshot.conversations.mapTo(HashSet()) { it.key }
+        return targetKey !in liveKeys
+    }
+
+    private fun validateChoiceWithCatalogIfReady(
+        choice: DigitalAssistantModelChoice,
+        target: AssistTargetConversation,
+        catalog: DigitalAssistantModelCatalog,
+    ): DigitalAssistantModelChoice {
+        if (choice.isDefault) return choice
+        if (catalog.loading || catalog.error != null || !catalog.hubAvailable || catalog.groups.isEmpty()) {
+            return choice
+        }
+        val matched = matchModelChoiceInCatalog(choice, catalog)
+        if (matched != null) {
+            if (matched != choice) {
+                if (target is AssistTargetConversation.Main) {
+                    persistedModelChoice = matched
+                    onPersistModelChoice(matched)
+                } else if (persistedSelection.targetModelChoice != null) {
+                    persistSelection(persistedSelection.copy(targetModelChoice = matched))
+                }
+            }
+            return matched
+        }
+        // Confirmed unavailable in loaded catalog -> safely fall back to default model.
+        if (target is AssistTargetConversation.Main) {
+            persistedModelChoice = DigitalAssistantModelChoice()
+            clearMainModelOnNextSend = false
+            onPersistDefaultModel()
+        } else {
+            userModifiedTargetModel = false
+            clearTargetModelOnNextSend = false
+            persistSelection(
+                AssistOverlaySelection(
+                    target = persistedTargetFor(target),
+                    targetModelChoice = null,
+                    explicitDefaultModel = false,
+                ),
+            )
+        }
+        return DigitalAssistantModelChoice()
+    }
+
+    private fun resolveInitialSelectionForSession(): RestoredSessionSelection {
+        val catalog = cachedCatalog ?: DigitalAssistantModelCatalog()
+        return when (val savedTarget = persistedSelection.target) {
+            AssistTargetConversation.Main -> {
+                val validChoice = validateChoiceWithCatalogIfReady(
+                    choice = persistedModelChoice,
+                    target = AssistTargetConversation.Main,
+                    catalog = catalog,
+                )
+                RestoredSessionSelection(AssistTargetConversation.Main, validChoice)
+            }
+
+            AssistTargetConversation.NewChat -> {
+                val rawChoice = persistedSelection.targetModelChoice ?: DigitalAssistantModelChoice()
+                val validChoice = validateChoiceWithCatalogIfReady(
+                    choice = rawChoice,
+                    target = AssistTargetConversation.NewChat,
+                    catalog = catalog,
+                )
+                userModifiedTargetModel = !validChoice.isDefault || persistedSelection.explicitDefaultModel
+                clearTargetModelOnNextSend = validChoice.isDefault && persistedSelection.explicitDefaultModel
+                RestoredSessionSelection(AssistTargetConversation.NewChat, validChoice)
+            }
+
+            is AssistTargetConversation.Existing -> {
+                val matchingOption = hubSnapshot.conversations.firstOrNull { it.key == savedTarget.key }
+                val hasActiveConfirmation = hubSnapshot.activeSession == savedTarget.key &&
+                    (hubSnapshot.activeTitle != null || hubSnapshot.activeModelPick != null || hubSnapshot.chatSnapshot != null)
+                if (isExistingTargetConfirmedUnavailable(savedTarget.key, hubSnapshot, matchingOption, hasActiveConfirmation)) {
+                    persistSelection(AssistOverlaySelection(target = AssistTargetConversation.Main))
+                    val validMainChoice = validateChoiceWithCatalogIfReady(
+                        choice = persistedModelChoice,
+                        target = AssistTargetConversation.Main,
+                        catalog = catalog,
+                    )
+                    return RestoredSessionSelection(AssistTargetConversation.Main, validMainChoice)
+                }
+                val hydratedTarget = savedTarget.copy(
+                    title = matchingOption?.title?.takeIf(String::isNotBlank) ?: savedTarget.title,
+                    modelPick = matchingOption?.modelPick ?: savedTarget.modelPick,
+                )
+                val choice = when {
+                    persistedSelection.targetModelChoice != null -> {
+                        val validChoice = validateChoiceWithCatalogIfReady(
+                            choice = persistedSelection.targetModelChoice!!,
+                            target = hydratedTarget,
+                            catalog = catalog,
+                        )
+                        userModifiedTargetModel = !validChoice.isDefault
+                        clearTargetModelOnNextSend = false
+                        validChoice
+                    }
+                    persistedSelection.explicitDefaultModel -> {
+                        userModifiedTargetModel = true
+                        clearTargetModelOnNextSend = true
+                        DigitalAssistantModelChoice()
+                    }
+                    else -> resolveModelChoiceForPick(hydratedTarget.modelPick, catalog)
+                }
+                RestoredSessionSelection(hydratedTarget, choice)
+            }
+        }
+    }
+
     private fun resetProjectionForConversationSwitch() {
         sentTurns.clear()
+        confirmedClientIds.clear()
         baselineItemIds = emptySet()
         baselineCaptured = false
         userModifiedTargetModel = false
@@ -1082,7 +1341,17 @@ internal class AssistOverlayController(
         } else {
             snapshot.copy(chatSnapshot = null, activeWorking = false, mainWorking = false)
         }
-        return projectOverlayTurns(safeSnapshot, sentTurns, baselineItemIds, baselineCaptured = baselineCaptured)
+        val projection = projectOverlayTurns(
+            hub = safeSnapshot,
+            sentTurns = sentTurns,
+            baselineItemIds = baselineItemIds,
+            baselineCaptured = baselineCaptured,
+            confirmedClientIds = confirmedClientIds,
+        )
+        if (projection.matchedClientIds.isNotEmpty()) {
+            confirmedClientIds += projection.matchedClientIds
+        }
+        return projection
     }
 
     private fun mergeAvailableConversations(
@@ -1162,6 +1431,7 @@ internal class AssistOverlayController(
 internal data class OverlayTurnsProjection(
     val turns: List<AssistOverlayTurn>,
     val awaitingReply: Boolean,
+    val matchedClientIds: Set<String> = emptySet(),
 )
 
 /**
@@ -1198,19 +1468,50 @@ internal fun resolveModelChoiceForPick(
     )
 }
 
+/**
+ * Validates a persisted [choice] against a loaded, non-empty [catalog].
+ * Returns a label-refreshed [DigitalAssistantModelChoice] if the pick is still available (exact
+ * match or compatible launcher+model), or `null` if the model/launcher is no longer available.
+ */
+internal fun matchModelChoiceInCatalog(
+    choice: DigitalAssistantModelChoice,
+    catalog: DigitalAssistantModelCatalog,
+): DigitalAssistantModelChoice? {
+    val pick = choice.pick ?: return choice
+    for (group in catalog.groups) {
+        val exact = group.options.firstOrNull { it.pick == pick }
+        if (exact != null) return exact.toChoice()
+    }
+    for (group in catalog.groups) {
+        val sameModel = group.options.firstOrNull {
+            it.pick.launcher == pick.launcher && it.pick.model == pick.model
+        }
+        if (sameModel != null) {
+            return DigitalAssistantModelChoice(
+                pick = pick,
+                modelLabel = sameModel.modelLabel,
+                launcherLabel = sameModel.launcherLabel,
+            )
+        }
+    }
+    return null
+}
+
 internal fun projectOverlayTurns(
     hub: AssistHubSnapshot,
     sentTurns: List<SentOverlayTurn>,
     baselineItemIds: Set<String>,
     baselineCaptured: Boolean = true,
+    confirmedClientIds: Set<String> = emptySet(),
 ): OverlayTurnsProjection {
     if (sentTurns.isEmpty()) return OverlayTurnsProjection(emptyList(), awaitingReply = false)
     val items = hub.chatSnapshot?.items.orEmpty()
+    val hasOlder = hub.chatSnapshot?.hasOlder == true
     val streamingIds = hub.chatSnapshot?.streamingItemIds.orEmpty()
     val sentById = sentTurns.associateBy { it.clientMessageId }
     val matchedClientIds = mutableSetOf<String>()
 
-    val firstIndex = items.indexOfFirst { item ->
+    val conventionalFirstIndex = items.indexOfFirst { item ->
         item.clientMsgId != null && item.clientMsgId in sentById
     }.takeIf { it >= 0 } ?: if (baselineCaptured) {
         items.indexOfFirst { item ->
@@ -1220,7 +1521,21 @@ internal fun projectOverlayTurns(
         -1
     }
 
+    val firstIndex = conventionalFirstIndex.takeIf { it >= 0 } ?: if (
+        items.isNotEmpty() && (confirmedClientIds.isNotEmpty() || (baselineCaptured && hasOlder))
+    ) {
+        val nonBaselineIndex = items.indexOfFirst { it.id !in baselineItemIds }
+        when {
+            nonBaselineIndex >= 0 -> nonBaselineIndex
+            hasOlder && items.none { it.id in baselineItemIds } -> 0
+            else -> -1
+        }
+    } else {
+        -1
+    }
+
     val projected = mutableListOf<AssistOverlayTurn>()
+    var lastMatchedUserClientId: String? = null
     if (firstIndex >= 0) {
         for (i in firstIndex until items.size) {
             val item = items[i]
@@ -1239,6 +1554,7 @@ internal fun projectOverlayTurns(
                                 eventState = injected.state,
                                 eventDetail = injected.detail,
                             )
+                            lastMatchedUserClientId = null
                         }
                         continue
                     }
@@ -1260,6 +1576,7 @@ internal fun projectOverlayTurns(
                             hasScreenAttachment = stripped.hasAttachedImage || matched?.hasScreenAttachment == true,
                             delivery = AssistTurnDelivery.Sent,
                         )
+                        lastMatchedUserClientId = matched?.clientMessageId
                     }
                 }
 
@@ -1273,6 +1590,7 @@ internal fun projectOverlayTurns(
                             streaming = item.id in streamingIds,
                             delivery = AssistTurnDelivery.Sent,
                         )
+                        lastMatchedUserClientId = null
                     }
                 }
             }
@@ -1283,10 +1601,17 @@ internal fun projectOverlayTurns(
     for (sent in sentTurns) {
         if (sent.clientMessageId in matchedClientIds) continue
         val outbox = outboxById[sent.clientMessageId]
+        val isConfirmed = sent.clientMessageId in confirmedClientIds
+        if (isConfirmed && outbox == null) {
+            // Once confirmed in the transcript and cleared from outbox, never fabricate a
+            // trailing pending/Sending bubble when paged out (hasOlder) or on transient empties.
+            continue
+        }
         val delivery = when (outbox?.state) {
             DeliveryState.Refused, DeliveryState.Rejected -> AssistTurnDelivery.Failed
             DeliveryState.Queued, DeliveryState.WaitingForNetwork -> AssistTurnDelivery.Queued
             DeliveryState.Sent -> AssistTurnDelivery.Sent
+            null -> if (sent.ackedByServer) AssistTurnDelivery.Sent else AssistTurnDelivery.Sending
             else -> AssistTurnDelivery.Sending
         }
         projected += AssistOverlayTurn(
@@ -1299,14 +1624,23 @@ internal fun projectOverlayTurns(
     }
 
     val last = projected.lastOrNull()
+    val lastPendingUnconfirmed = last != null &&
+        last.fromUser &&
+        last.id.startsWith("pending:") &&
+        (last.delivery == AssistTurnDelivery.Sending || last.delivery == AssistTurnDelivery.Sent)
+    val lastTranscriptUserFresh = last != null &&
+        last.fromUser &&
+        !last.id.startsWith("pending:") &&
+        lastMatchedUserClientId != null &&
+        lastMatchedUserClientId !in confirmedClientIds
     val awaitingReply = last != null && (
         (last.fromUser &&
             last.delivery != AssistTurnDelivery.Failed &&
-            (hub.activeWorking || last.delivery == AssistTurnDelivery.Sending || last.delivery == AssistTurnDelivery.Sent)) ||
+            (hub.activeWorking || lastPendingUnconfirmed || lastTranscriptUserFresh)) ||
             (last.isEventStrip && hub.activeWorking)
         )
 
-    return OverlayTurnsProjection(projected, awaitingReply)
+    return OverlayTurnsProjection(projected, awaitingReply, matchedClientIds = matchedClientIds)
 }
 
 internal data class StrippedWireMessage(
@@ -1318,8 +1652,7 @@ private val ATTACHED_IMAGES_REGEX = Regex("<attached_images>[\\s\\S]*?</attached
 
 internal fun stripOverlayWireTags(raw: String): StrippedWireMessage {
     val hasImage = ATTACHED_IMAGES_REGEX.containsMatchIn(raw)
-    val cleaned = raw
-        .replace(ProtocolCompatibility.contextBlock, "")
+    val cleaned = ProtocolCompatibility.stripContextBlocks(raw, "", trimTrailingWhitespace = true)
         .replace(ProtocolCompatibility.fileTag, "\n")
         .replace(ATTACHED_IMAGES_REGEX, "")
         .trim()

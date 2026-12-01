@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -22,10 +23,12 @@ type stateFile struct {
 	// it only after persist returns; neither n.mu nor mu is held across persist. Node recovery/ultracode writers take
 	// their recoveryPersistMu / ultracodeState.persistMu before this lock (releasing n.mu after their own snapshots),
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
-	persistMu sync.Mutex
-	mu        sync.Mutex
-	Sessions  map[string]sessionState `json:"sessions"`
-	persist   func(id string, v sessionState)
+	persistMu    sync.Mutex
+	mu           sync.Mutex
+	Sessions     map[string]sessionState `json:"sessions"`
+	olderStarts  map[string]bool
+	startAliases map[string]string
+	persist      func(id string, v sessionState)
 	// loading: the hub's copy has yet to come (Serve opens it before loadState runs, which closes it). Until then a
 	// session missing from Sessions may still be Persona's. Nil once loaded.
 	loading chan struct{}
@@ -34,7 +37,12 @@ type stateFile struct {
 type sessionState struct {
 	ModelSource modelhttp.Source `json:"model_source,omitzero"`
 
-	SegmentRetired          bool            `json:"segment_retired,omitempty"`
+	SegmentRetired bool `json:"segment_retired,omitempty"`
+	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
+	// last retirement named, and the lowest epoch a restore or send may still name once an activation sealed it.
+	// A manager from before sends no segment_epoch and is never refused by them; neither ever goes down.
+	RetiredAtEpoch          int64           `json:"retired_at_epoch,omitempty"`
+	MinSegmentEpoch         int64           `json:"min_segment_epoch,omitempty"`
 	SegmentOperation        string          `json:"segment_operation,omitempty"`
 	SegmentInputs           []string        `json:"segment_inputs,omitempty"`
 	TaskInstructions        string          `json:"task_instructions,omitempty"`
@@ -62,6 +70,8 @@ type sessionState struct {
 	IsMain                  bool            `json:"is_main,omitempty"`
 	SupervisionInstructions string          `json:"supervision_instructions,omitempty"`
 	StartedAt               time.Time       `json:"started_at"`
+	ExternalResume          bool            `json:"external_resume,omitempty"`
+	LaunchTranscript        string          `json:"launch_transcript,omitempty"`
 	StopCause               proto.StopCause `json:"stop_cause,omitempty"`
 	StopCauseAt             int64           `json:"stop_cause_at,omitempty"`
 
@@ -70,6 +80,9 @@ type sessionState struct {
 	// RanAt: when a node last saw the Agent run (unix seconds, written at most every ranAtEvery). A session whose agent
 	// ran until shortly before this node started and is gone now was stopped by the restart (interrupted.go, #11441).
 	RanAt int64 `json:"ran_at,omitempty"`
+	// SideOf: this session is a side chat opened from that session (fork_side.go, #19005); the list names it as the
+	// row's parent_agent_id while both are listed, so it folds under it.
+	SideOf string `json:"side_of,omitempty"`
 	// AwaitingFirstMessage: an empty start reserved this conversation without sending
 	// a model input. Runtime instructions and the idle state wait for actual delivery.
 	AwaitingFirstMessage bool `json:"awaiting_first_message,omitempty"`
@@ -87,6 +100,8 @@ type sessionState struct {
 	PlanThen        string `json:"plan_then,omitempty"`
 	AppMode         string `json:"app_mode,omitempty"`
 	AppModeExplicit bool   `json:"app_mode_explicit,omitempty"`
+	AppModeAt       int64  `json:"app_mode_at,omitempty"`
+	AutoDegraded    bool   `json:"auto_degraded,omitempty"`
 	AppEffort       string `json:"app_effort,omitempty"`
 	// DesktopPendingModel / DesktopPendingEffort: requested initial Codex App settings still awaiting the owning
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
@@ -135,7 +150,7 @@ type sessionState struct {
 	// PendingHandoff: the handoff of a switch to this session whose first message a dialog held back (engine_switch.go
 	// startEngine): put in front of the next message sent to the session, then cleared (send.go).
 	PendingHandoff *pendingHandoff `json:"pending_handoff,omitempty"`
-	// EngineRuntime: the engine runtime (Paseo, Cindy) whose new start wrote this record (recordEngineStart). The
+	// EngineRuntime: the engine runtime (Paseo, Cindy) whose new start wrote this record (recordRuntimeStart). The
 	// runtime keeps the Agent and none of its resumes writes the record again, so Cwd is where the Agent started; a
 	// terminal start or resume writes a whole new record without it, and a launcher switch carries the switch's. An
 	// extension's resume of a conversation its computer does not list passes on such a record alone, with no transcript
@@ -155,6 +170,11 @@ type sessionState struct {
 	// StartTitle is the clipped first prompt of a Persona-started work agent pane (agytitle.go), shown before the
 	// agent reports its conversation or generates its own title instead of the shell's agent-start-*.sh command.
 	StartTitle string `json:"start_title,omitempty"`
+	// PendingRewindAnchor, PendingRewindCutUUID, and PendingRewindReset persist an assistant conversation
+	// rewind until the next user message opens the replacement branch (assistant_rewind.go, #18238).
+	PendingRewindAnchor  string `json:"pending_rewind_anchor,omitempty"`
+	PendingRewindCutUUID string `json:"pending_rewind_cut_uuid,omitempty"`
+	PendingRewindReset   bool   `json:"pending_rewind_reset,omitempty"`
 }
 
 func newState() *stateFile { return &stateFile{Sessions: map[string]sessionState{}} }
@@ -196,10 +216,25 @@ func (s *stateFile) merge(m map[string]sessionState) {
 				v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 			}
 			s.Sessions[id] = v
-		} else if len(v.SegmentInputs) > 0 {
-			cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
+		} else {
+			cur.keepLaunchMetadata(v)
+			if len(v.SegmentInputs) > 0 {
+				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
+			}
+			if cur.LaunchTranscript == "" {
+				cur.LaunchTranscript = v.LaunchTranscript
+			}
 			s.Sessions[id] = cur
 		}
+		s.indexStartAlias(id, s.Sessions[id].LaunchTranscript)
+	}
+}
+
+func (v *sessionState) keepLaunchMetadata(previous sessionState) {
+	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
+	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
+	if v.StartedAt.IsZero() {
+		v.StartedAt = previous.StartedAt
 	}
 }
 
@@ -322,6 +357,7 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		return
 	}
 	if had {
+		prev.keepLaunchMetadata(v)
 		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = prev.Launcher, prev.Model, prev.ModelFingerprint, prev.ModelEffort
 		v.Cwd, v.StartedAt, v.PlanThen, v.EngineRuntime = prev.Cwd, prev.StartedAt, prev.PlanThen, prev.EngineRuntime
 	} else {
@@ -346,6 +382,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	if cur, ok := s.Sessions[id]; ok {
+		v.keepLaunchMetadata(cur)
 		cur.ModelSource = v.ModelSource
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
@@ -442,6 +479,64 @@ func (s *stateFile) get(id string) (sessionState, bool) {
 	return v, ok
 }
 
+func (s *stateFile) personaStart(id string) (sessionState, bool) {
+	row, ok := s.get(id)
+	if ok && isCodexWaitID(id) && row.Launcher == "" {
+		return sessionState{}, false // a manually discovered waiting row only records its pane
+	}
+	return row, ok
+}
+
+func (s *stateFile) launchOrigin(id string) (owned, known bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.olderStarts[id] {
+		return true, true
+	}
+	if row, ok := s.Sessions[id]; ok && (!isCodexWaitID(id) || row.Launcher != "") {
+		return !row.ExternalResume, true
+	}
+	if alias := s.startAliases[id]; alias != "" {
+		if row, ok := s.Sessions[alias]; ok {
+			return !row.ExternalResume, true
+		}
+	}
+	return false, false
+}
+
+// indexStartAlias is called with mu held.
+func (s *stateFile) indexStartAlias(id, transcript string) {
+	if transcript == "" || transcript == id {
+		return
+	}
+	if s.startAliases == nil {
+		s.startAliases = make(map[string]string)
+	}
+	s.startAliases[transcript] = id
+}
+
+func (s *stateFile) rememberOlderStarts(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A state load that began before a live enable can arrive after its compact provenance.
+	if s.olderStarts == nil {
+		s.olderStarts = make(map[string]bool, len(ids))
+	}
+	for _, id := range ids {
+		if !isCodexWaitID(id) {
+			s.olderStarts[id] = true
+		}
+	}
+}
+
+func (s *stateFile) ownsLaunch(id string) bool {
+	owned, _ := s.launchOrigin(id)
+	return owned
+}
+
 // byStartOp finds the session started with opID, if any (#10674).
 func (s *stateFile) byStartOp(opID string) (string, sessionState, bool) {
 	if s == nil || opID == "" {
@@ -515,7 +610,14 @@ func (s *stateFile) put(id string, v sessionState) bool {
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	if old, ok := s.Sessions[id]; ok {
+		v.keepLaunchMetadata(old)
+		v.ExternalResume = old.ExternalResume
+		if old.LaunchTranscript != "" {
+			v.LaunchTranscript = old.LaunchTranscript
+		}
 		v.SegmentRetired = old.SegmentRetired
+		v.RetiredAtEpoch = max(v.RetiredAtEpoch, old.RetiredAtEpoch)
+		v.MinSegmentEpoch = max(v.MinSegmentEpoch, old.MinSegmentEpoch)
 		if old.SegmentOperation != "" {
 			v.SegmentOperation = old.SegmentOperation
 		}
@@ -550,6 +652,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 	} else if len(v.SegmentInputs) > 0 {
 		v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
 	}
+	s.indexStartAlias(id, v.LaunchTranscript)
 	s.Sessions[id] = v
 	persist := s.persist
 	s.mu.Unlock()

@@ -76,10 +76,10 @@ struct PersonaApp: App {
                     if SentSettingsLink.matches(url) { model.openSentRecords(); return }
                     if let link = ProviderImportLink.text(url) { model.openProviderImport(link); return } // a gateway's or a shared provider import link (#5428)
                     if IPhoneSetupLink.matches(url) { model.openIPhoneSetup(); return }
-                    // The web sign-in page's code, read by the Camera app: only the scanner in Settings › Devices
+                    // The web sign-in page's code, read by the Camera app: only the scanner in Settings › Advanced › Devices & Pairing › Devices
                     // approves a browser (#10293), so a link says where to scan it and does nothing else.
                     if BrowserLoginLink.matches(url) {
-                        model.toast = Toast(String(localized: "To sign in a browser, scan its code in Settings › Devices › Scan Browser Sign-in Code."))
+                        model.toast = Toast(String(localized: "To sign in a browser, scan its code in Settings › Advanced › Devices & Pairing › Devices › Scan Browser Sign-in Code."))
                         return
                     }
                     #if os(iOS)
@@ -455,6 +455,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         LiveActivityController.shared.start()
         // A hub that retired this device's push registration answers its writes 409 (#9612): register again, then retry.
         APIClient.onPushRegistrationRequired = { group in await PushRegistrar.shared.registrationRequired(group: group).value }
+        // Registers only where notifications are already allowed: the system's prompt waits for Persona's own ask
+        // (PushPermissionAsk, HIG-069, #18008), never over the first screen.
         if !automation { PushRegistrar.shared.registerIfPossible() }
         return true
     }
@@ -566,18 +568,32 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let waterOrigin = info.flatMap { WaterReminderActions.reminderID($0) == nil ? nil : WaterReminderOrigin($0) }
         nonisolated(unsafe) let content = notification.request.content.copy() as! UNNotificationContent
         nonisolated(unsafe) let done = completionHandler
+        // Time-sensitive: the hub's level for an approval an agent is blocked on (#18008); the relay's pushes get it
+        // from the notification service extension (PushCrypto.apply).
+        let urgent = content.interruptionLevel == .timeSensitive
+        let words = ForegroundPresentation.words(title: content.title, body: content.body)
+        let opensLatest = info?["interaction_id"] == nil
         Task { @Sendable in
             await ExtensionNotificationActions.register(content: content)
             DispatchQueue.main.async {
-                let (key, visible, quiet) = MainActor.assumeIsolated {
+                let presentation = MainActor.assumeIsolated {
                     if let waterOrigin, let group = waterOrigin.group(AppModel.shared) {
                         Task { await LogWaterRefresh.run(group: group) }
                     }
+                    let model = AppModel.shared
                     let key = ref.flatMap(Self.sessionKey)
                     // A quiet task's agent (#1731) is the main conversation's to tell; a hub that knows sends no push for it.
-                    return (key, AppModel.shared.visibleSession, key.map(AppModel.shared.isQuiet) ?? false)
+                    let shown = ForegroundPresentation.of(key: key, visible: model.visibleSession,
+                                                          quiet: key.map(model.isQuiet) ?? false, urgent: urgent)
+                    // Another chat's, not urgent: a light banner in the app instead of the system's banner and sound.
+                    if shown == .inApp, let ref, !words.isEmpty, ForegroundPresentation.mayReplace(model.toast) {
+                        model.toast = .foreground(words) {
+                            model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: opensLatest)
+                        }
+                    }
+                    return shown
                 }
-                done(key != nil && (key == visible || quiet) ? [] : [.banner, .sound, .list])
+                done(presentation.options)
             }
         }
     }
@@ -639,6 +655,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #if os(iOS)
         let pushedRecording = MeetingTalk.recordingID(info) // a meeting's minutes (#3862 phase 6)
         #endif
+        let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
         let event = ExtensionNotificationEvent(id: response.notification.request.identifier, info: info,
                                               category: response.notification.request.content.categoryIdentifier,
@@ -708,6 +725,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     return
                 }
                 #endif
+                // A push that names its page (#19126): the module that claims it opens it; else, and from a hub that
+                // doesn't name one, the session the push names, as before.
+                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier, Modules.registry.handle(pushedLink) {
+                    done()
+                    return
+                }
                 // No interaction: a turn finished ("Done"), opened at its answer like from the list.
                 if action != UNNotificationDismissActionIdentifier, let ref {
                     let model = AppModel.shared

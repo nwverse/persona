@@ -26,6 +26,11 @@ const (
 	// (docs/protocol/protocol.md "Session hierarchy", #7944). The hub lists the sessions_side_fold feature only while
 	// every manager that carries Agents names it; until then clients keep drawing side sessions as rows.
 	CapabilitySessionsSideFold = "sessions_side_fold"
+	// CapabilitySessionsSpaceOrder: the manager orders the Agents list's spaces on its computers (FleetSessions.Spaces,
+	// docs/protocol/agent-states.md "Space order"), which the hub answers a page's with_space_order=1 with. The hub
+	// lists the sessions_space_order feature only while every manager that carries Agents names it; until then clients
+	// keep ordering spaces themselves.
+	CapabilitySessionsSpaceOrder = "sessions_space_order"
 	// CapabilityAgentSessionArchiveClose: the manager's archive also takes ?close=1, "Archive and close", which closes
 	// the agent on its computer (session.retire) once archived (docs/protocol/protocol.md "Agent session archives").
 	CapabilityAgentSessionArchiveClose = "agent_session_archive_close"
@@ -545,8 +550,9 @@ var Routes = []string{
 // manager's extensions layer hands them to the assistant (extmgr.Options.AssistantSocket). The assistant serves exactly
 // these on its socket handler (assistant.Service.ServeSocket).
 const (
-	A2ARPC  = "POST /api/v1/a2a/{mid}/{sid}/rpc"
-	A2ACard = "GET /api/v1/a2a/{mid}/{sid}/.well-known/agent-card.json"
+	DictationSocket = "GET /api/v1/assistant/dictation"
+	A2ARPC          = "POST /api/v1/a2a/{mid}/{sid}/rpc"
+	A2ACard         = "GET /api/v1/a2a/{mid}/{sid}/.well-known/agent-card.json"
 )
 
-var SocketRoutes = []string{"GET /api/v1/recordings/{id}/audio", A2ARPC, A2ACard}
+var SocketRoutes = []string{"GET /api/v1/recordings/{id}/audio", DictationSocket, A2ARPC, A2ACard}

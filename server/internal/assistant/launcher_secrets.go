@@ -77,6 +77,25 @@ func (s *Service) openLauncherKey(ctx context.Context, sealed, launcher, machine
 	return s.refs.LauncherSecret(ctx, ref, launcher, machine)
 }
 
+// openManagedKey is a sealed key of launcher l as it is used on machine ("" for the manager's own calls). A channel's
+// alias using the channel's own key opens it as the channel's (openChannelKey): no computer, no alias, no provider for
+// a key the channel holds. A computer's own key for it, set explicitly, and every key of a launcher of its own go as
+// before (openLauncherKey).
+func (s *Service) openManagedKey(ctx context.Context, l storedLauncher, sealed, machine string) (string, error) {
+	if l.channelAlias != "" && sealed != "" && sealed == l.KeySealed {
+		return s.openChannelKey(ctx, l.channelAlias, sealed)
+	}
+	return s.openLauncherKey(ctx, sealed, l.Name, machine)
+}
+
+// openChannelKey is the key of channel, sealed: the value the channel keeps, with no computer and no provider asked
+// (execution_channel_credentials.go). A channel that still holds a reference (folded in before its value was read,
+// and never rotated since) is answered once per channel: what is kept of it for the channel itself, whichever alias
+// or computer asks; rotate-key turns it into a value the channel keeps.
+func (s *Service) openChannelKey(ctx context.Context, channel, sealed string) (string, error) {
+	return s.openLauncherKey(ctx, sealed, channel, "")
+}
+
 func noSecretProvider(ref string) error {
 	scheme, _ := extension.ReferenceScheme(ref)
 	return i18n.Err("hub-extension_secrets.no_provider", i18n.Args{"scheme": scheme + "://"})
@@ -144,6 +163,13 @@ func (s *Service) retainLauncherSecrets(ctx context.Context, list []storedLaunch
 		return
 	}
 	s.refs.RetainLauncherSecrets(ctx, func(launcher, machine, ref string) bool {
+		if machine == "" && slices.ContainsFunc(list, func(l storedLauncher) bool {
+			// a channel's own reference, kept for the channel (openChannelKey)
+			got, ok := s.keyReference(l.KeySealed)
+			return l.channelAlias == launcher && ok && got == ref
+		}) {
+			return true
+		}
 		i := slices.IndexFunc(list, func(l storedLauncher) bool { return l.Name == launcher })
 		if i < 0 {
 			return false

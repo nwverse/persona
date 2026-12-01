@@ -6,7 +6,7 @@ import { capabilityText, settingsTarget, type ChannelDetail } from "../../../lib
 import type { ConfigurationField } from "../../../lib/configuration/contract";
 import type { ConfigurationController, FormState } from "../../../lib/configuration/controller";
 import { ago } from "../../../lib/format";
-import { cx, Loading } from "../../../ui/atoms";
+import { Button, cx, Loading } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { ChannelBindingBlock, ChannelTargetControls, ChannelStateInline } from "../Channels";
 import { ConfigurationFormView } from "../configuration/ConfigurationForm";
@@ -48,6 +48,7 @@ function renderRoutingFieldExtra(field: ConfigurationField, ctl: ConfigurationCo
             disabled={!can}
             aria-pressed={active}
             onClick={() => {
+              if (active && fs?.draft === undefined) return;
               ctl.discard(field.id);
               ctl.choose(field.id, preset.hours);
             }}
@@ -70,11 +71,14 @@ function ChannelRoutingForm({ routing }: { routing: NonNullable<ChannelControlle
     <ConfigurationFormView
       ctl={routing.form}
       embedded
+      hideDefaultWhenAtDefault
       fieldExtra={renderRoutingFieldExtra}
       onReload={() => void routing.reload()}
     />
   );
 }
+
+type ChannelEnable = { name: string; on: boolean; disabled: boolean; change: (on: boolean) => void; paused?: boolean };
 
 /**
  * L2-B Chat & Delivery controls: merges default destination ("Send to"), group/topic routing, and channel features
@@ -86,25 +90,58 @@ export function ChannelDeliveryBlock({
   ctl,
   target,
   targetOnly,
-  hideRedundantEnable = false,
+  enable,
   cardTitle,
   onSettings,
 }: {
   ctl: ChannelController;
   target: IntegrationTarget;
   targetOnly?: boolean;
-  /** Suppress the redundant channel enable switch when a single-channel extension's L1 master switch governs it. */
-  hideRedundantEnable?: boolean;
+  /** An owning extension can supply the contribution switch or delegate it to the matching connector control. */
+  enable?: ChannelEnable | null;
   cardTitle?: string;
   onSettings?: (url: string) => void;
 }) {
   const d = ctl.detail;
+  const editable = d && !d.read_only && d.source !== "market";
+  const control: ChannelEnable | null | undefined = enable === undefined && editable ? {
+    name: d.name, on: d.enabled, disabled: !!ctl.busy, change: (on: boolean) => void ctl.change("enabled", { enabled: on }),
+  } : enable;
+  const label = control && t("settings-channels.enable", { name: control.name });
+  const enableRow = control && label ? (
+    <>
+      {control.paused && <SettingsHint caution>{t("settings-integrations.channel_disabled_notice")}</SettingsHint>}
+      <Row label={label}>
+        <Switch on={control.on} onChange={control.change} disabled={control.disabled} label={label} />
+      </Row>
+    </>
+  ) : null;
   const loadError = ctl.error && (
     <Group>
       <SettingsHint alert>{t("settings-integrations.channel_unavailable", { error: ctl.error })}</SettingsHint>
     </Group>
   );
+  const conflictBanner = ctl.conflict ? (
+    <div
+      data-channel-conflict
+      className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-card bg-surface px-4 py-2.5 shadow-card"
+    >
+      <p role="alert" className="min-w-0 flex-1 text-meta leading-snug text-red">{ctl.conflict}</p>
+      <Button
+        size="sm"
+        tone="secondary"
+        icon="retry"
+        busy={ctl.loading}
+        className="whitespace-nowrap"
+        data-channel-conflict-refresh
+        onClick={() => void ctl.load()}
+      >
+        {t("settings-channels.refresh")}
+      </Button>
+    </div>
+  ) : null;
   if (!d) {
+    if (enableRow) return <Group anchor="channel-routing-delivery" title={cardTitle} footer={t("settings-channels.disable_footer")}>{enableRow}</Group>;
     if (loadError) return loadError;
     if (ctl.loading) {
       return (
@@ -120,12 +157,12 @@ export function ChannelDeliveryBlock({
   const selfLink = link && !link.anchor && link.sub === target.id && link.tab === (target.kind === "extension" ? "extensions" : "connectors");
   const openSettings = selfLink ? undefined : onSettings;
   const settingsUrl = d.settings_url;
-  const editable = !d.read_only && d.source !== "market";
 
   if (targetOnly) {
     return (
       <>
         {loadError}
+        {conflictBanner}
         <ChannelTargetControls ctl={ctl} onSettings={openSettings} />
         {d.read_only && settingsUrl && openSettings && (
           <Group footer={t("settings-channels.settings_elsewhere")}>
@@ -137,12 +174,9 @@ export function ChannelDeliveryBlock({
   }
 
   const showRouting = d.source === "plugin" && (d.kind === "im" || d.kind === "mention") && d.installed && !d.read_only;
-  // Reconcile single-channel enable switch with L1 master switch: hide when already on under single-channel extension,
-  // but keep visible when disabled so the user is never trapped unable to re-enable it.
-  const showEnableSwitch = editable && (!hideRedundantEnable || !d.enabled);
   const hasFeatures = editable && (d.features?.length ?? 0) > 0;
   const hasMergedCard = Boolean(
-    showEnableSwitch ||
+    enableRow ||
     (editable && d.target) ||
     (showRouting && ctl.routing) ||
     hasFeatures,
@@ -151,6 +185,7 @@ export function ChannelDeliveryBlock({
   return (
     <>
       {loadError}
+      {conflictBanner}
       {d.state === "error" && d.error && (
         <div role="alert" className="mb-4 flex items-start gap-2 rounded-card bg-red-tint px-3.5 py-2.5 text-meta text-red">
           <Icon name="info" size={14} className="mt-px shrink-0" />
@@ -162,23 +197,9 @@ export function ChannelDeliveryBlock({
         <Group
           anchor="channel-routing-delivery"
           title={cardTitle}
-          footer={showEnableSwitch && d.source === "plugin" ? t("settings-channels.disable_footer") : undefined}
+          footer={enableRow && d.source === "plugin" ? t("settings-channels.disable_footer") : undefined}
         >
-          {showEnableSwitch && (
-            <>
-              {hideRedundantEnable && !d.enabled && (
-                <SettingsHint caution>{t("settings-integrations.channel_disabled_notice")}</SettingsHint>
-              )}
-              <Row label={t("settings-channels.enable", { name: d.name })}>
-                <Switch
-                  on={d.enabled}
-                  onChange={(on) => void ctl.change("enabled", { enabled: on })}
-                  disabled={!!ctl.busy}
-                  label={t("settings-channels.enable", { name: d.name })}
-                />
-              </Row>
-            </>
-          )}
+          {enableRow}
 
           <ChannelTargetControls ctl={ctl} onSettings={openSettings} embedded />
 

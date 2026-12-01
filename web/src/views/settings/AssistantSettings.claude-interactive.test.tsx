@@ -49,12 +49,17 @@ beforeEach(async () => {
     }
     if (url === "/assistant") return json(assistant);
     if (url === "/assistant/tasks") return json({ tasks: [] });
-    if (url === "/assistant/memory") return json({ files: [] });
+    if (url === "/assistant/memory?view=cards") return json({ files: [] });
     throw new Error(`Unexpected path: ${url}`);
   }));
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
-async function render() { await act(async () => root.render(<AssistantSettings />)); await flush(); }
+async function render() {
+  await act(async () => root.render(<AssistantSettings />));
+  await flush();
+  const advanced = host.querySelector<HTMLButtonElement>('[data-settings-group="advanced-automation"] button[aria-expanded="false"]');
+  if (advanced) { await act(async () => advanced.click()); await flush(); }
+}
 const group = () => host.querySelector("#claude-interactive") ?? host.querySelector("[data-anchor='claude-interactive']");
 const toggle = () => [...host.querySelectorAll<HTMLElement>("[role='switch']")].find((s) => s.getAttribute("aria-label") === "Interactive Claude Code");
 

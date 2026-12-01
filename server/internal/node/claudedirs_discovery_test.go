@@ -225,6 +225,120 @@ func TestClaudeDiscoveryOmitsExpiredTemporaryRoots(t *testing.T) {
 	}
 }
 
+// A temporary root first hidden by a fresh scan stays hidden while that fresh snapshot is reused; after the 30-second
+// window, a normal scan sees the process that started in the meantime.
+func TestClaudeDiscoveryRefreshesBeforeHidingTemporaryRoot(t *testing.T) {
+	n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+	root := claudeRoot(t, filepath.Join(tempRoot, "restarted"))
+	n.setKnownClaudeDirsWithExplicit([]string{root}, &[]string{})
+	scans, live := 0, false
+	n.cdirs.scan = nil
+	scan := func() (map[int]procEnv, bool) {
+		scans++
+		if live {
+			return map[int]procEnv{4242: {ConfigDir: root}}, true
+		}
+		return nil, true
+	}
+	n.cdirs.scanChecked = scan
+	n.cdirs.scanCheckedFresh = scan
+	n.cdirs.scanned = time.Time{}
+	listed := func() (bool, int) {
+		for _, dir := range n.listClaudeDirs() {
+			if sameDir(dir.Path, root) {
+				return true, dir.Running
+			}
+		}
+		return false, 0
+	}
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); slices.Contains(got, root) {
+		t.Fatalf("expired temporary root retained: %v", got)
+	}
+	if scans != 2 {
+		t.Fatalf("discovery used the 30-second scan cache: scans %d", scans)
+	}
+	if ok, _ := listed(); ok {
+		t.Fatal("settings list retained a root discovery hid")
+	}
+
+	live = true // it starts after the fresh scan, inside the fresh snapshot's cache window
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); slices.Contains(got, root) {
+		t.Fatalf("the fresh scan was not reused: %v (scans %d)", got, scans)
+	}
+	if scans != 2 {
+		t.Fatalf("a second forced scan ran inside the cache: scans %d", scans)
+	}
+	n.cdirs.mu.Lock()
+	n.cdirs.scanned = time.Now().Add(-claudeScanEvery - time.Second)
+	n.cdirs.mu.Unlock()
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); !slices.Contains(got, root) {
+		t.Fatalf("the post-cache scan did not see the live temporary root: %v (scans %d)", got, scans)
+	}
+	if ok, running := listed(); !ok || running != 1 {
+		t.Fatalf("settings list live root after cache expiry: present %v, running %d (scans %d)", ok, running, scans)
+	}
+}
+
+// Forced expiration must use the fresh scanner even though production installs the normal scanner in scanChecked.
+// The two results differ here: a stale normal scan would hide the root, while the fresh scan sees its live process.
+func TestClaudeDiscoveryForcedExpirationUsesFreshScanner(t *testing.T) {
+	n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+	root := claudeRoot(t, filepath.Join(tempRoot, "fresh"))
+	n.setKnownClaudeDirsWithExplicit([]string{root}, &[]string{})
+	n.cdirs.scan = nil
+	normalCalls, freshCalls := 0, 0
+	n.cdirs.scanChecked = func() (map[int]procEnv, bool) {
+		normalCalls++
+		return nil, true
+	}
+	n.cdirs.scanCheckedFresh = func() (map[int]procEnv, bool) {
+		freshCalls++
+		return map[int]procEnv{4242: {ConfigDir: root}}, true
+	}
+	n.cdirs.scanned = time.Time{}
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); !slices.Contains(got, root) {
+		t.Fatalf("forced scan hid a root the fresh scanner saw: %v", got)
+	}
+	if normalCalls != 1 || freshCalls != 1 {
+		t.Fatalf("normal/fresh scans = %d/%d, want 1/1", normalCalls, freshCalls)
+	}
+}
+
+// A root that remains expired is checked with one fresh scan, not one per discovery/list/project/health read; the
+// next check is due after the normal 30-second TTL.
+func TestClaudeDiscoveryReusesFreshScanWithinWindow(t *testing.T) {
+	n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
+	root := claudeRoot(t, filepath.Join(tempRoot, "persistent"))
+	n.setKnownClaudeDirsWithExplicit([]string{root}, &[]string{})
+	n.cdirs.scan = nil
+	normalCalls, freshCalls := 0, 0
+	n.cdirs.scanChecked = func() (map[int]procEnv, bool) {
+		normalCalls++
+		return nil, true
+	}
+	n.cdirs.scanCheckedFresh = func() (map[int]procEnv, bool) {
+		freshCalls++
+		return nil, true
+	}
+	n.cdirs.scanned = time.Time{}
+	for range 2 {
+		n.discoverClaudeDirs(filepath.EvalSymlinks)
+		n.projectDirs()
+		n.healthProjectDirs()
+		n.listClaudeDirs()
+	}
+	if normalCalls != 1 || freshCalls != 1 {
+		t.Fatalf("fresh snapshot was not reused: normal/fresh = %d/%d", normalCalls, freshCalls)
+	}
+	n.cdirs.mu.Lock()
+	n.cdirs.scanned = time.Now().Add(-claudeScanEvery - time.Second)
+	n.cdirs.mu.Unlock()
+	n.discoverClaudeDirs(filepath.EvalSymlinks)
+	if normalCalls != 2 || freshCalls != 2 {
+		t.Fatalf("fresh snapshot was not renewed after the TTL: normal/fresh = %d/%d", normalCalls, freshCalls)
+	}
+}
+
 // A live claude naming the root through a symlink keeps it, as does an explicit configuration that uses the alias.
 func TestClaudeDiscoveryKeepsLiveAndExplicitTemporaryAliases(t *testing.T) {
 	for _, tc := range []struct {

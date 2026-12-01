@@ -2,7 +2,11 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -79,6 +83,17 @@ func (h *Manager) IntegrationChannels(ctx context.Context) ([]channel.View, erro
 	for _, pc := range h.extensionChannels() {
 		out = append(out, h.extensionChannelView(ctx, pc))
 	}
+	// A paused independent contribution still has settings and can be addressed through its extension.
+	if h.extensions != nil {
+		for _, p := range h.extensions.reg.Snapshots() {
+			for _, item := range p.Full.Channels() {
+				if item.Connector == "" && slices.Contains(p.Record.DisabledContributions, extension.ContributionKey("channel", item.ID)) {
+					out = append(out, channel.View{ID: item.ID, Name: item.Name, Kind: item.Kind, Source: channel.SourcePlugin,
+						Plugin: p.Record.ID, Installed: true, State: channel.StateDisabled, ReadOnly: p.ReadOnly()})
+				}
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -138,22 +153,86 @@ func (h *Manager) IntegrationSubscriptions(ctx context.Context) ([]assistantwire
 // IntegrationServices describes the host registrations and their provider switches, including dormant routes
 // so an existing settings link can report the module state.
 func (h *Manager) IntegrationServices(ctx context.Context) []assistantwire.IntegrationServiceRead {
+	registrations := h.IntegrationServiceRegistrations(ctx)
+	services := make([]assistantwire.IntegrationServiceRead, 0, len(registrations))
+	for _, registration := range registrations {
+		services = append(services, registration.Read(ctx))
+	}
+	return services
+}
+
+// IntegrationServiceRegistrations reads the host's service addresses without contacting their providers.
+func (h *Manager) IntegrationServiceRegistrations(ctx context.Context) []assistantwire.IntegrationServiceRegistration {
 	l := h.contextLang(ctx)
-	botStatus, credentialsReadOnly := h.integrationBotAvailability(ctx)
-	return []assistantwire.IntegrationServiceRead{
-		{ID: "feishu-bot", Name: i18n.T(l, "hub-channels.feishu_name"), ModuleFeature: "module.lark",
-			Channel: channel.Feishu, Connector: "larkcli", Capability: assistantwire.IntegrationFilterCapabilityChannels,
-			Availability: botStatus, CredentialsReadOnly: credentialsReadOnly},
-		{ID: "mail", Name: i18n.T(l, "hub-self_settings.title_mail"), ModuleFeature: "module.mail",
-			Connector: "mail", Capability: assistantwire.IntegrationFilterCapabilityData,
-			Availability: h.integrationMailAvailability(ctx)},
+	bot := assistantwire.IntegrationServiceRegistration{
+		IntegrationServiceRead: assistantwire.IntegrationServiceRead{ID: "feishu-bot", Name: i18n.T(l, "hub-channels.feishu_name"),
+			ModuleFeature: "module.lark", Channel: channel.Feishu, Connector: "larkcli", Capability: assistantwire.IntegrationFilterCapabilityChannels},
+		Probe: h.integrationBotAvailability,
+	}
+	if !botport.Available(h.modules()) {
+		bot.Availability.State, bot.Probe = assistantwire.IntegrationStateModuleOff, nil
+	}
+	mail := assistantwire.IntegrationServiceRegistration{
+		IntegrationServiceRead: assistantwire.IntegrationServiceRead{ID: "mail", Name: i18n.T(l, "hub-self_settings.title_mail"),
+			ModuleFeature: "module.mail", Connector: "mail", Capability: assistantwire.IntegrationFilterCapabilityData, ExternalSources: true},
+		Probe: func(ctx context.Context) (assistantwire.IntegrationAvailability, bool) {
+			return h.integrationMailAvailability(ctx), false
+		},
+	}
+	if mailport.Factory(h.modules()) == nil {
+		mail.Availability.State, mail.Probe = assistantwire.IntegrationStateModuleOff, nil
+	}
+	services := []assistantwire.IntegrationServiceRegistration{bot, mail}
+	if !h.ready(ctx) {
+		return services
+	}
+	if gateway, _ := h.extensions.apiRoute("/api/v1/lark/status"); gateway != nil {
+		services = append(services, assistantwire.IntegrationServiceRegistration{
+			IntegrationServiceRead: assistantwire.IntegrationServiceRead{ID: "lark", Name: i18n.T(l, "hub-self_settings.title_lark"), Connector: "lark",
+				Capability: assistantwire.IntegrationFilterCapabilityData, InboxAndSync: true, ExternalSources: true, LegacyConnectorAlias: true},
+			Probe: func(ctx context.Context) (assistantwire.IntegrationAvailability, bool) {
+				return integrationLarkGatewayAvailability(ctx, gateway), false
+			},
+		})
+	}
+	return services
+}
+
+func integrationLarkGatewayAvailability(ctx context.Context, gateway *hubExtension) assistantwire.IntegrationAvailability {
+	end, err := gateway.proc.BeginHTTP(ctx)
+	if err != nil {
+		return integrationReadFailed()
+	}
+	defer end()
+	// The projection route requires full access. The fixed status probe carries that role without a device credential.
+	ctx = withPrincipal(ctx, principal{Role: roleFull})
+	res, err := larkGatewayRequest(ctx, gateway, "status", nil)
+	if err != nil {
+		return integrationReadFailed()
+	}
+	defer res.Body.Close()
+	var status struct {
+		Configured *bool  `json:"configured"`
+		Connected  *bool  `json:"connected"`
+		Error      string `json:"error"`
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, larkDefaultMost)).Decode(&status) != nil ||
+		status.Configured == nil || status.Connected == nil {
+		return integrationReadFailed()
+	}
+	switch {
+	case status.Error != "":
+		return integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+	case !*status.Configured:
+		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+	case !*status.Connected:
+		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
+	default:
+		return integrationAvailable()
 	}
 }
 
 func (h *Manager) integrationBotAvailability(ctx context.Context) (assistantwire.IntegrationAvailability, bool) {
-	if !botport.Available(h.modules()) {
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}, false
-	}
 	if !h.ready(ctx) {
 		return integrationReadFailed(), false
 	}
@@ -179,9 +258,6 @@ func (h *Manager) integrationBotAvailability(ctx context.Context) (assistantwire
 }
 
 func (h *Manager) integrationMailAvailability(ctx context.Context) assistantwire.IntegrationAvailability {
-	if mailport.Factory(h.modules()) == nil {
-		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff}
-	}
 	if !h.ready(ctx) || h.mail == nil {
 		return integrationReadFailed()
 	}
@@ -233,6 +309,8 @@ func connectorIntegrationState(status string) assistantwire.IntegrationAvailabil
 	switch status {
 	case connector.StateOK:
 		return integrationAvailable()
+	case connector.StateStarting:
+		return integrationUnavailable(assistantwire.IntegrationReasonNotConnected)
 	case connector.StateNotConfigured, connector.StateNotSignedIn, connector.StateNoPermission:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
 	case connector.StateDisabled:

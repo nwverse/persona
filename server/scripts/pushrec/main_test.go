@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +71,38 @@ func TestHubConfig(t *testing.T) {
 	}
 }
 
+func TestRecordRefusesAnExistingRecordingBeforeConnecting(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	t.Setenv("PERSONA_HOME", dir)
+	t.Setenv("PERSONA_LISTEN", strings.TrimPrefix(srv.URL, "http://"))
+	if err := os.WriteFile(filepath.Join(dir, "hub.json"), []byte(`{"token":"secret-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, "capture.jsonl")
+	original := []byte("{\"t\":0,\"msg\":{}}\n")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := record(time.Second, path)
+	got, readErr := os.ReadFile(path)
+	if readErr != nil || !bytes.Equal(got, original) {
+		t.Fatalf("existing recording changed: %q (%v)", got, readErr)
+	}
+	if !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "choose a new output path") {
+		t.Fatalf("expected existing-recording error and recovery hint, got %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("recorder contacted the hub for an existing destination")
+	}
+}
+
 // hub serves a WebSocket that checks the token, sends msgs, then closes if hangUp or else waits for the client.
 func hub(t *testing.T, msgs []string, hangUp bool) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +151,22 @@ func TestCaptureHubGoesAway(t *testing.T) {
 	}
 	if n != 2 || strings.Count(out.String(), "\n") != 2 {
 		t.Fatalf("kept %d messages: %q", n, out.String())
+	}
+}
+
+func TestCaptureKeepsOnlyCompleteRowsBeforeInvalidJSON(t *testing.T) {
+	const good = `{"a":1}`
+	url := hub(t, []string{good, "invalid fixture message", `{"b":2}`}, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	n, size, err := capture(ctx, url, "secret-token", &out)
+	if n != 1 || size != len(good) || strings.Count(out.String(), "\n") != 1 ||
+		!strings.Contains(out.String(), `"msg":{"a":1}`) {
+		t.Fatalf("n=%d size=%d out=%q; want only first complete record", n, size, out.String())
+	}
+	if err == nil || err.Error() != "push message 2 is not valid JSON; recording stopped" {
+		t.Fatalf("invalid message error = %v", err)
 	}
 }
 

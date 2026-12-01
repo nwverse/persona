@@ -92,7 +92,7 @@ func (s *Service) spawnReported(from, to string) {
 	}
 	c.Reported = true
 	b.st.Spawned[from] = c
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 }
 
 // assistantTurnSettled: a turn of machine's session sid ended and stayed still. For an assistant conversation, a
@@ -115,6 +115,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 			cmp.Or(sess.TurnErrorKind, "-"), cmp.Or(sess.TurnErrorCode, turnErrorCode(sess.TurnError), "-"))
 	}
 	s.spawnedTurnSettled(ctx, sess, failed)
+	s.recoverCardWakes(ctx, machine, sess)
 	s.recoverMissingReply(ctx, machine, sess)
 	if !failed {
 		s.inboxPostEvery(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)
@@ -143,7 +144,7 @@ func (s *Service) spawnedTurnSettled(ctx context.Context, sess proto.Session, fa
 	}
 	c.Noticed = true // one notice, whatever comes of it
 	b.st.Spawned[sid] = c
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 	b.mu.Unlock()
 	hop, answer := 0, false
 	name, err := s.relayFrom(ctx, sid)

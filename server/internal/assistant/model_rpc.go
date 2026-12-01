@@ -199,11 +199,7 @@ func (s *Service) runModelCall(ctx context.Context, purpose, who, what string, c
 	if chain := s.modelCandidates(ctx, purpose, c.p.Models); chain != nil {
 		return s.runCandidates(ctx, purpose, who, c, chain)
 	}
-	b, err := s.resolveModel(ctx, purpose)
-	if err != nil {
-		return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: i18n.Localize(err, s.lang(ctx))}
-	}
-	config, err := s.apiConfig(ctx, b)
+	client, config, err := s.resolvePurposeClient(ctx, purpose, "")
 	if err != nil {
 		return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: i18n.Localize(err, s.lang(ctx))}
 	}
@@ -212,7 +208,7 @@ func (s *Service) runModelCall(ctx context.Context, purpose, who, what string, c
 	}
 	var usage assistantwire.ModelUsage
 	started := time.Now()
-	out, outcome, err := s.attemptModel(ctx, s.countedClient(purpose, "", b.Provider, config), c, c.timeout, &usage)
+	out, outcome, err := s.attemptModel(ctx, client, c, c.timeout, &usage)
 	s.logf("assistant: %s model call%s on %s: %s in %s, %d request(s), %d input + %d output tokens (cache read %d, written %d)",
 		who, labelPart(c.p.Label), config.Model, outcome, time.Since(started).Round(time.Millisecond), usage.Requests,
 		usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
@@ -226,6 +222,7 @@ func (s *Service) attemptModel(ctx context.Context, client *ai.Client, c checked
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	turns := c.turns
+	maxTokens := p.MaxTokens
 	add := func(u ai.Usage) {
 		usage.InputTokens += u.InputTokens
 		usage.OutputTokens += u.OutputTokens
@@ -237,7 +234,7 @@ func (s *Service) attemptModel(ctx context.Context, client *ai.Client, c checked
 	var value any
 	var err error
 	for attempt := 0; ; attempt++ {
-		reply, err = client.Chat(cctx, ai.Request{System: c.system, Messages: turns, MaxTokens: p.MaxTokens})
+		reply, err = client.Chat(cctx, ai.Request{System: c.system, Messages: turns, MaxTokens: maxTokens})
 		if err != nil {
 			var refusal *ai.RefusalError
 			if errors.As(err, &refusal) { // the declined call still spent tokens: its usage goes back with the code
@@ -269,6 +266,9 @@ func (s *Service) attemptModel(ctx context.Context, client *ai.Client, c checked
 			return assistantwire.ModelCompleteResult{}, "invalid output",
 				&rpc.Error{Code: assistantwire.CodeInvalidOutput, Message: "model.complete: the reply does not match json_schema: " + problem, Data: data}
 		}
+		if reply.Truncated {
+			maxTokens = truncatedRetryMaxTokens(maxTokens)
+		}
 		turns = append(turns, ai.Message{Role: ai.RoleAssistant, Content: cmpOr(reply.Text, "(empty)")},
 			ai.Message{Role: ai.RoleUser, Content: prompts.RenderJSONSchemaRetry(problem)})
 	}
@@ -280,6 +280,12 @@ func (s *Service) attemptModel(ctx context.Context, client *ai.Client, c checked
 		out.JSON, _ = json.Marshal(value)
 	}
 	return out, "done", nil
+}
+
+// truncatedRetryMaxTokens widens the output budget for a json_schema retry after a max_tokens truncation:
+// at least modelCallMaxTokens and double the previous limit, capped at modelCallTokensLimit.
+func truncatedRetryMaxTokens(current int) int {
+	return min(modelCallTokensLimit, max(current*2, modelCallMaxTokens))
 }
 
 func labelPart(label string) string {

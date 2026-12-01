@@ -536,7 +536,7 @@ struct LarkChatView: View {
         .safeAreaInset(edge: .bottom) {
             if isReadOnlySource {
                 HStack(spacing: Theme.Space.s) {
-                    Image(systemName: Theme.Icon.locked)
+                    ThemedIcon(Theme.Icon.locked)
                         .font(Theme.Font.caption)
                         .foregroundStyle(.secondary)
                     Text(String(localized: "messages.chat.readOnlyNotice",

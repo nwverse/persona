@@ -13,7 +13,7 @@ Persona collects usage on each computer without reading or handling agent login 
 | Codex app-server | In a bounded background poll, the node asks the official local Codex app-server for `account/rateLimits/read`. Codex makes the authenticated usage read and can return `accountId` with the same snapshot. Persona sends only a digest of a personal account ID to the usage manager | Preferred |
 | Codex rollout | `token_count` events in `~/.codex/sessions/…/rollout-*.jsonl` carry `rate_limits`: `primary` / `secondary` with `used_percent`, `window_minutes`, `resets_at` (seconds), plus `plan_type`, `limit_id`. The node reads the tail (512 KB) of the most recent few rollouts and takes the last event whose `limit_id` is `codex` (or unset). This sample identifies its reporting source only | Fallback |
 | Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`readAssistant`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing | Yes, for the conversations Persona runs: no setup, no extra process or request |
-| Claude Code CLI (`get_usage` / `/usage`, #12412) | In a bounded background poll (`usagewindows_claude.go`), the node invokes each local Claude Code config directory through the computer's built-in `claude` launcher in the login shell (matching shell functions, aliases, and PATH wrappers), reading subscription windows via the stream-json `get_usage` control request (falling back to `claude -p /usage --output-format json --verbose` when `get_usage` is unsupported or returns no windows). No login credentials are read and no model request is started; after the first poll, each directory is re-read only after Claude Code activity or a window reset (at most once every 5 minutes). Complements the stream source for computers without active Persona conversations and also supplies plan names and per-model windows | Preferred (complements stream) |
+| Claude Code CLI (`get_usage` / `/usage`, #12412) | In a bounded background poll (`usagewindows_claude.go`), the node invokes each local Claude Code config directory through the computer's built-in `claude` launcher in the login shell (matching shell functions, aliases, and PATH wrappers), reading subscription windows via the stream-json `get_usage` control request (falling back to `claude -p /usage --output-format json --verbose` when `get_usage` is unsupported or returns no windows). No login credentials are read and no model request is started; the probe ends its claude by closing its input, so Claude Code removes its own `sessions/<pid>.json`, and kills it only when it has not exited within 5 seconds (an immediate kill left one behind per probe, #19447). After the first poll, each directory is re-read only after Claude Code activity since the last probe finished (the probe's own writes are not activity) or a window reset (at most once every 5 minutes). Complements the stream source for computers without active Persona conversations and also supplies plan names and per-model windows | Preferred (complements stream) |
 | Claude Code status line | Claude Code puts `rate_limits` (`five_hour` / `seven_day`, each with `used_percentage`, `resets_at`) in the **JSON input of the status line command** (see its changelog), and writes it to neither the transcript nor any other file. A wrapper dropping it into `~/.persona/usage/claude*.json` still works and wins over the CLI probe when fresh (within 15 minutes) | Optional override |
 | Antigravity native quota summary | The agy companion asks a local ACP worker for `RetrieveUserQuotaSummary` with `forceRefresh: false`, so agy's own cache controls upstream reads. It can start a worker on demand for a running or recently updated native conversation, including in a terminal. See "Antigravity terminal activity" below. Valid buckets and groups become usage windows using `remainingFraction`, `window`, `resetTime` and the optional model. `window` is read as a duration (`18000s`), a span (`5h`, `7d`) or a name (`daily`, `weekly`); a bucket whose `window` is none of these falls back to its bucket id (`…-5h`, `…-weekly`). agy 1.5.14 sends names (`5h`, `weekly`), checked against a real agy on Linux on 2026-11-22 (#12910). On the same live worker it also makes a best-effort read-only `GetUserStatus` (`{"metadata":{}}`) call to populate the signed-in account name (`userStatus.email`, falling back to `userStatus.name` and then `"Antigravity"`) and subscription plan (`userStatus.userTier.name`, falling back to `planInfo.planName` or `userTier.id`), checked against a real agy 1.5.18 on Linux on 2026-11-26 (#16277); failures degrade to `"Antigravity"` without blocking quota publication. No conversation or model request is started, and no OAuth token or credential file is read | Yes |
 | Codex account usage API (ChatGPT's `wham/usage`) | Needs the login token in `~/.codex/auth.json` | **No**. Moshi uses it; Persona does not read `auth.json` |
@@ -25,6 +25,8 @@ The app-server starts no conversation or model request. The account ID applies o
 ### Antigravity terminal activity
 
 The companion checks its session list on hub connect and during regular inventory updates. A running native conversation or an update in the past 20 minutes can trigger a quota read if the last sample is at least five minutes old or missing (#16118). The read reuses a live ACP worker or starts one on demand, backs off for five minutes on failure, and leaves the worker's idle timer alone. Without recent activity or a live worker, quota collection leaves the computer idle (#15253).
+
+Discovered Antigravity wrapper launchers on `PATH` or in the login shell can each report usage from a different signed-in account (#18891). The node starts a short-lived ACP worker for each wrapper, reads its quota and account status, and rechecks at most every five minutes per wrapper. An empty or failed quota read backs off for 30 minutes. A computer with only the plain `agy` launcher uses the companion's activity-based reporting. When a wrapper and the companion report the same account, or two wrappers share a sign-in, the node reports only the newest reading for that account. The usage switch also stops wrapper polling and cancels any probes in flight.
 
 ### Wiring in Claude Code's usage (optional)
 
@@ -48,6 +50,42 @@ The gateway's `rate_limits.spend_limit` (an amount of money) is not a window and
 
 > Not verified: the status line field format comes from Claude Code's changelog ("5-hour and 7-day windows with `used_percentage` and `resets_at`"),
 > and the unit tests use samples written from it; the unit of `resets_at` has not been checked against real status line input from a Claude session.
+
+### Account details
+
+A local collector that knows which account its numbers belong to (one that reads several subscriptions, each into its own
+`claude-<name>.json`) can say so in a top-level `persona_account` object next to `rate_limits`:
+
+```json
+{"rate_limits": {"five_hour": {"used_percentage": 12, "resets_at": 1767225600}},
+ "persona_account": {"email": "me@example.com", "plan": "max"}}
+```
+
+Both fields are optional strings (an email of at most 254 bytes, a plan of at most 64); an empty object is ignored. The node
+passes them to the manager on the node RPC only (`UsageNodeAccount.persona_account`), never into an answer the apps share:
+
+- **Merging**: samples of one provider with the same email (compared without case) are one account on every computer, also
+  after their windows rolled over; samples with two different emails are never one, even with a reset second in common
+  (Claude's windows often reset on the hour), and never fold into one usage extension row together. A sample with no
+  email (a CLI probe, a stream reading, another drop) joins a named account by its reset seconds only when none of its
+  seconds is shared by two named accounts; otherwise it groups only with other such samples. A sample whose
+  `persona_account` has a plan but no email keeps a row of its own. On the node, a newer CLI reading of the same account
+  (its resets within a few seconds) takes the place of an older named drop and carries its name, so the account keeps
+  one row; when a fresh drop or one at least as new replaces that reading, the named drop keeps its place and its name,
+  and joins the newer drop as above, on a reset second they share exactly. A reading that matches the drops of two
+  named accounts takes neither's place nor name.
+- **Row ID**: built from the windows as for any account, so nothing in it comes from the email. When two named seats
+  share one (their longest windows reset together), the numbers (`-2`) follow their emails, not how full they are. The
+  dialog draws such an account whole from the details answer (its numbers with its email), only while the accounts' IDs
+  are the ones it read them for, and asks again when an account's numbers change.
+- **Usage extensions**: one named seat that matches an extension's row folds into it and keeps its details there; a
+  named seat and an unnamed row the merging kept apart never fold into one extension row together.
+- **What the apps see**: `GET /api/v1/usage/windows` keeps the account's usual name ("Claude", "Claude 2") and adds only
+  `has_account_details: true`. The web's usage dialog then asks `GET /api/v1/usage/windows/details`, the same answer with
+  each such account named by its email and plan, `Cache-Control: private, no-store`. The hub answers it only for one of
+  the user's own signed-in devices (not the hub's token, a pairing code, an extension's token or a read-only device).
+  A name the user gave the account in the dialog still wins over the email.
+- Keep the collector's files private to the node's user: they name the account.
 
 ## Collection and merging
 
@@ -161,6 +199,12 @@ The admin UI (`/admin/usage`, `docs/operations/admin.md`) adds, edits, deletes, 
   when the answer carries `next_after_id` / `next_after_priority`, the next page is read with `after_id` / `after_priority`, up to 2000 accounts; older gateways that ignore `view` / `limit` and return the whole list or a bare array are accepted too, taking only these fields),
   then `POST /api/admin/accounts/usage {"ids": […], "refresh": false}` for accounts that are not disabled (at most 100 per call, 500 accounts in total). One read round yields both the sidebar samples and the "gateway's account list" below; the list is not read separately. `refresh` is hard-coded to `false`: the gateway only reads its database and never asks upstream
   (`refresh=true` would make the gateway probe upstream from its single egress address, using up the whole pool's probe quota). No other route is called, let alone any write route.
+- **`relay` with a key that may only read the list**: some gateways count `POST /accounts/usage` as a write (with `refresh: true` it would probe upstream), so a read-only key gets `403` there while it can still read the account list.
+  A `403` (`forbidden`) from the usage endpoint therefore does not fail the round: the accounts of the refused call and of every call after it (all of them when the first call is refused) are drawn from their `quota_summary` in the list instead (`kind`, `scoped_model`, `used_ratio`, `resets_at`, mapped by the table below), and the gateway's account list below uses the same summaries (marked `stale: true`, as for a disabled account).
+  A `403` on the list itself, and any other error from the usage endpoint (`401`, `404`, a timeout…), still fails the round. Limits of this fallback:
+  - **No plan**: the summary has no `plan_display_name` / `plan`, so no plan is written next to the account name.
+  - **No check time**: the summary has no `checked_at`, so the sample time is when this round read the list, the newest moment the gateway vouched for the numbers. How fresh they really are depends on how the gateway updates its stored windows and how long it caches the list, which the sample time cannot show; the sample turns out of date only if the gateway stops answering.
+  - A summary `kind` with words beside its length and no `scoped_model` (`weekly_fable`) is taken as that model's window, as the usage endpoint's `scope: "model"` would say; a word that is only the account's provider (`codex_weekly`) keeps it the account's own window.
 - `relay_key`: `GET /me/usage` with the API key, and nothing else: no query parameters (the relay refuses ones it does not know; its optional time zone only shapes the key's own request counts, which are not read), no write route. A trailing `/v1` on the address is dropped, so the base URL a launcher uses can be given as it is; a path prefix in front of it is kept.
   The answer lists the accounts that key can use (`account_id`, `provider`, `plan`, `plan_raw`, `state`, `windows`, `checked_at`), with the same window fields as the usage call above; the relay answers from its stored snapshot (it caches the document for about 30 seconds per key) and never asks upstream for it. The document carries **no account names, emails or credentials**; the key's own requests, tokens and costs in it are not read, nor are the seats behind another relay (`upstream`).
   `account_quota_shared: false` means the relay shares no account quota with this key (its accounts are then an empty list): that is a successful read with nothing to draw, and **Test connection** says so instead of "0 accounts". A missing field means shared (an older relay). An answer without an `accounts` list is `bad_response`; a relay without the route gives `not_found` ("This address has no usage document for API keys…").
@@ -280,8 +324,13 @@ User decision: the hub is only a communication center, and computers belong to t
 
 - **Bottom of the sidebar**: one thin bar each for the two accounts with the least headroom (`h = r − R`, below), each filled to what is left and labelled "N% left" in its `remainingTone` colour; out-of-date ones fade; the hover tooltip shows the source. **With no data the whole block is not drawn**, and the sidebar looks as before. Users can optionally pin one or more live accounts or individual usage windows (such as a specific per-model `7d` window) from the popover to stay visible in the collapsed strip in pinned order (browser-local `localStorage` under `persona.usage.pinnedAccounts`, display-only, with session-stable in-memory fallback when storage is unavailable, one-click **Reset to automatic**, and automatic fallback when all pinned items are unavailable; #12418, #13870).
   Accounts tied at the displayed whole headroom are ordered by what is left, then provider ID, then row ID.
+  When the block shows is a browser-local choice (Settings › General › Basics & navigation, `lib/sidebar-usage.ts`): by default
+  only while something needs attention (an account or pinned window below the alert level, a pin, an empty or unreadable
+  balance, a problem or notice); **Always** whenever there is a reading; **Off** never. The **alert level**
+  (`persona.sidebar-usage-alert`, 10 to 90 in steps of 5, 20 by default) is the headroom `h` (below) under which a quota
+  turns orange (red under 5 as before) and, in the default choice, the block appears; the strip and the popover alike.
 - **Opened**: one row per window per account: window length (5h / 7d), percent left, a bar, the reset countdown, a pace hint; the sample time ("12 seconds ago") sits right of the account title.
-  The line under the account title gives the plan and sources ("MacBook · Relay"); per-model windows show the model name next to the length; when the gateway cannot read, a one-line explanation (see "Account-pool gateways"). Esc or clicking elsewhere closes it.
+  The line under the account title gives the plan and sources ("MacBook · Relay"); per-model windows show the model name next to the length; when the gateway cannot read, a one-line explanation (see "Account-pool gateways"). Esc or clicking elsewhere closes it, whether the strip or Settings › General › Subscription limits opened it; Escape closes only the topmost overlay.
 - **Reset countdown**: under 1 hour reads `Resets in 45m`; within today, the time `Resets at 13:05`; longer, `Resets in 2d 3h`, or `Resets in 5d` when no hours are left over (never `5d 0h`). Each language writes its own units: Chinese and Japanese spell out minutes, hours and days as words rather than the letters m / h / d.
 - **Pace** (`pace` in `lib/usage-pace.ts`) uses the window length from the label (`5h`, `7d`, falling back to `window_minutes`). Expected progress is elapsed time divided by the window length.
   More than 5 percentage points above expected is "Ahead of pace", more than 5 below is "Behind pace", nothing in between; a tick on the bar marks the expected position.
@@ -290,11 +339,28 @@ User decision: the hub is only a communication center, and computers belong to t
 - **Providers without data**: an active launcher with no account gets a row that says why in plain words, with **Set up with assistant** handing a prompt to the main chat. Claude Code's and the other built-in subscriptions (Codex, Antigravity) "haven't been read yet"; any other launcher, a provider run through Claude Code included, is one Persona "can't read by itself" unless its relay reports usage. Engineering terms (status line, gateway source) stay in the prompt, not the row (#12411).
 - Refreshes once a minute; no requests while the page is not in the foreground. A failed refresh keeps the last answer (iOS / Mac and Android do the same), which turns out of date at its `stale_at`; only a 404 (an older hub) hides the block.
 
+### Refresh now
+
+The dialog's header has **Refresh now** next to the view switch, shown only when the usage answer says `can_refresh: true`
+(a manager from before it says nothing, and the button is not drawn; a hub older than its manager, for the moment of an
+upgrade, answers the press 404, which the dialog shows as a failed refresh). It sends `POST /api/v1/usage/windows/refresh` (the
+hub answers it only for one of the user's own signed-in devices, as the details above). The manager does not answer from
+its kept result: after a poll already in flight, it asks every online computer for `usage.windows.refresh`, for up to 90
+seconds each; a press while another is in flight takes that one's answer, and an ordinary read meanwhile gets the kept
+answer at once. The manager cancels a computer's call when it stops waiting. The node runs one polling round as its schedule does (Codex app-server, rollouts, the status line drops, the
+Claude probe within its own minimum interval) and answers the new snapshot. A node from before this method answers
+"unknown method" and is read as usual. The answer is the ordinary one plus `details`, the same accounts as the details
+route names them; the shared sidebar takes only `accounts`.
+
+It fails with 503 only when no computer answered; the dialog then says the refresh failed and keeps what it showed. A
+refresh reads again what the sources have: a status line file changes only when the agent writes it, and a gateway is
+read on its own schedule.
+
 ## Provider cards and the reset timeline (#13173)
 
 One rule on every client; web first (`web/src/lib/usage-windows.ts`: `remainingTone`, `tightestRemaining`; `web/src/lib/usage-popover.ts`: `groupByProvider`, `sortForCard`, `sortedWindows`; `web/src/lib/usage-timeline.ts`: `unifiedTimeline`; view `web/src/views/UsagePopover.tsx`). It is computed on the client from data already loaded: no new request, and the hub's answer is unchanged. Since #14690 the web draws what is left; iOS and Android still draw the used scale and a timeline per card until they follow.
 
-- **Remaining scale**: a window shows `r = 100 − used`. With a protection line its reserve is `R = 100 − protect_percent` (0 without one) and its headroom `h = r − R`. Colour (`remainingTone(r, R)`): green from `h = 20`, orange from 5, red under 5. At `r ≤ R` the account is paused for scheduling.
+- **Remaining scale**: a window shows `r = 100 − used`. With a protection line its reserve is `R = 100 − protect_percent` (0 without one) and its headroom `h = r − R`. Colour (`remainingTone(r, R)`): green from the alert level (`h = 20` by default, above), orange from 5, red under 5. At `r ≤ R` the account is paused for scheduling.
 - **Cards**: the accounts are grouped by provider (account type) in the order the hub listed them. A card has the provider's name, its account count and the newest sample age. **Every account is listed** (no folding to two in the details view; the collapsed sidebar strip shows the two with the least headroom).
 - **Order inside a card**: by the plan's 7d window reset, soonest first; accounts without a 7d window or reset time last, then by name.
 - **Rows**: per account the 5h window, then 7d, then other plan windows by length, then per-model allowances; each with the bar (filled left to right to `r%`), the remaining percent in the bar's colour, the pace tick at `100 − expected used` (a bar shorter than it is "Ahead of pace") and the reset countdown. Out-of-date accounts stay faded and have no pace.

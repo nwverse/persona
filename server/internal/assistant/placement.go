@@ -15,20 +15,25 @@ import (
 // A placement is one logical start. A transport compatibility retry uses the
 // same decision. A later start (including a dequeue or resume) gets a new one.
 type placement struct {
-	ID             string               `json:"id"`
-	At             time.Time            `json:"at"`
-	PolicyVersion  int                  `json:"policy_version"`
-	Mode           string               `json:"mode"`
-	Requested      string               `json:"requested"`
-	Candidates     []placementCandidate `json:"candidates"`
-	Choice         string               `json:"choice,omitempty"`
-	Recommendation string               `json:"recommendation,omitempty"`
-	ReasonKey      string               `json:"reason_key"`
-	Reason         string               `json:"reason,omitempty"`
-	WaitAt         time.Time            `json:"wait_at,omitzero"`
-	Reroute        *PlanReroute         `json:"reroute,omitempty"`
-	TaskID         string               `json:"task_id,omitempty"`
-	SessionID      string               `json:"session_id,omitempty"`
+	ID                   string               `json:"id"`
+	At                   time.Time            `json:"at"`
+	PolicyVersion        int                  `json:"policy_version"`
+	Mode                 string               `json:"mode"`
+	Requested            string               `json:"requested"`
+	Candidates           []placementCandidate `json:"candidates"`
+	Choice               string               `json:"choice,omitempty"`
+	Recommendation       string               `json:"recommendation,omitempty"`
+	ReasonKey            string               `json:"reason_key"`
+	Reason               string               `json:"reason,omitempty"`
+	WaitAt               time.Time            `json:"wait_at,omitzero"`
+	Reroute              *PlanReroute         `json:"reroute,omitempty"`
+	TaskID               string               `json:"task_id,omitempty"`
+	SessionID            string               `json:"session_id,omitempty"`
+	SchedulerAction      string               `json:"scheduler_action,omitempty"`
+	SchedulerLevel       string               `json:"scheduler_level,omitempty"`
+	SchedulerReason      string               `json:"scheduler_reason,omitempty"`
+	SchedulerForceReason string               `json:"scheduler_force_reason,omitempty"`
+	SchedulerAt          time.Time            `json:"scheduler_at,omitzero"`
 }
 
 type placementCandidate struct {
@@ -224,7 +229,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	cfg := s.admissionSettings(ctx)
 	direction := s.taskDirection(ctx, t)
 	launcher := s.startLauncher(ctx, t.Launcher)
-	lim := s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher)
+	lim := s.withPoolLimit(ctx, s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 	if stage == placementReport {
 		s.admission.mu.Lock()
 		s.placementViolationLocked(placementOf(ctx), t.Machine, direction, lim)
@@ -248,7 +253,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 			}
 			from, _ := s.machineByName(ctx, t.Machine)
 			s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
-			lim = s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher)
+			lim = s.withPoolLimit(ctx, s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 		}
 		if stage == placementPreflight {
 			return nil, nil
@@ -308,6 +313,19 @@ func (s *Service) previewHealthPlacement(ctx context.Context, t *PlanTask) bool 
 // placePlanStart runs after the owner's gate. A quota wait leaves before any
 // claim. The existing admission and workspace queues retain ownership of retries.
 func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own startPick, params map[string]any, retry bool) (Device, error) {
+	// A reachable explicit target must not be replaced by health placement before its scheduler verdict is checked.
+	// Unknown and offline targets keep their existing errors and detours. With no verdict table held no verdict can
+	// apply, so the start skips the machine lookup (#19131 added it to every start).
+	requested, requestedID, lookedUp := t.Machine, "", false
+	if s.placementVerdictsHeld() {
+		lookedUp = true
+		if d, ok := s.machineByName(ctx, requested); ok && d.Reachable {
+			requestedID = d.ID
+			if err := s.enforcePlacementMachineVerdict(ctx, t, d.ID, false); err != nil {
+				return Device{}, err
+			}
+		}
+	}
 	s.healthyPlace(ctx, t)
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok {
@@ -318,13 +336,20 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own startPick
 	if assistantWorkspace(m, t.Cwd) {
 		return Device{}, i18n.Err("rpc-errors.agent_assistant_workspace")
 	}
-	if err := s.leaderOnWorkMachine(t, m); err != nil {
-		placementOf(ctx).hit(m.ID, "leader_work_machine", nil)
-		return Device{}, err
-	}
 	if !m.Reachable {
 		placementOf(ctx).hit(m.ID, "offline", nil)
 		return Device{}, machineOffline(m.Name)
+	}
+	if !lookedUp && s.placementVerdictsHeld() { // a verdict table arrived after the first check
+		if d, ok := s.machineByName(ctx, requested); ok && d.Reachable {
+			requestedID = d.ID
+		}
+	}
+	if requestedID != "" && requestedID != m.ID {
+		t.schedulerForceAudited = false
+	}
+	if err := s.enforcePlacementMachineVerdict(ctx, t, m.ID, false); err != nil {
+		return Device{}, err
 	}
 	if err := s.deferGatewayStart(ctx, t, m, own, params, retry); err != nil {
 		return Device{}, err
@@ -352,12 +377,13 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own startPick
 		if !ok {
 			return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
 		}
-		if err := s.leaderOnWorkMachine(t, m); err != nil {
-			return Device{}, err
-		}
 		if !m.Reachable {
 			return Device{}, machineOffline(m.Name)
 		}
+		t.schedulerForceAudited = false
+	}
+	if err := s.enforcePlacementMachineVerdict(ctx, t, m.ID, false); err != nil {
+		return Device{}, err
 	}
 	return m, nil
 }

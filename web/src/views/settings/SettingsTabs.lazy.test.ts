@@ -10,7 +10,7 @@ const root = new URL("../../", import.meta.url);
 // each module, and the modules allowed to import it statically (admin/ is an entry of its own)
 const pages: Record<string, string[]> = {
   Extensions: ["views/settings/IntegrationDetail.tsx"],
-  Connectors: ["views/settings/IntegrationDetail.tsx"],
+  Connectors: ["views/settings/IntegrationDetail.tsx", "views/settings/integrations/BuiltinDetails.tsx"],
   IntegrationDetail: [],
   Integrations: [],
   ExtensionMarket: ["views/settings/Extensions.tsx", "views/settings/IntegrationDetail.tsx", "admin/pages/Extensions.tsx"],
@@ -21,6 +21,9 @@ const pages: Record<string, string[]> = {
     "views/settings/Extensions.tsx",
     "views/settings/Connectors.tsx",
     "views/settings/FeishuBot.tsx",
+    "views/settings/IntegrationDetail.tsx",
+    "views/settings/integrations/BuiltinDetails.tsx",
+    "views/settings/integrations/FeishuBotSection.tsx",
     "views/settings/integrations/ConnectorSection.tsx",
   ],
   FeishuBot: ["views/settings/Connectors.tsx", "views/settings/integrations/FeishuBotSection.tsx"],
@@ -75,7 +78,7 @@ describe("the Extensions and Connectors pages boundary", () => {
     expect(settings).toMatch(/const LabsSettings = lazyPage\(\(\) => import\("\.\/settings\/Labs"\)/);
     for (const path of ["views/SidebarParts.tsx", "lib/labs-catalog.ts", "lib/labs-seen.ts"]) {
       const source = readFileSync(new URL(path, root), "utf8");
-      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/(?:Labs|ConfigurationForm|labs-seen-write|labs-(?:work-guide|terminal|todos-v2|integrations-v2))["']/m);
+      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/(?:Labs|ConfigurationForm|labs-seen-write|labs-(?:terminal|todos-v2|integrations-v2|timeline-highlights|agents-highlights))["']/m);
     }
   });
 });

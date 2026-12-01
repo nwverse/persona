@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -85,6 +86,10 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("http-status.forbidden"))
 		return
 	}
+	ctx := r.Context()
+	if ownerFindingDropRequest(r) {
+		ctx = withOwnerFindingDrop(ctx)
+	}
 	var in assistantwire.TodoAskAnswer
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxTodoAnswerBody)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
@@ -94,7 +99,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
 		return
 	}
-	ctx, id, askID := r.Context(), r.PathValue("id"), r.PathValue("ask")
+	id, askID := r.PathValue("id"), r.PathValue("ask")
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", errTodosUnavailable)
 		return
@@ -182,6 +187,19 @@ func (s *Service) ownAskOf(row, id string) (ownAsk, error) {
 	return a, nil
 }
 
+// expectedDecisionRound pins a batch item to the current decision while its action lock is held.
+// Older callers leave both expectations empty. If both are supplied, both must match.
+func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedAt string) (string, error) {
+	ask, err := s.askRound(ctx, todo, askedAt)
+	if err != nil {
+		return "", err
+	}
+	if ask == nil || askID != "" && askID != projection.DecisionAskID(ask.AskedAt) {
+		return "", errAskStale
+	}
+	return ask.AskedAt.UTC().Format(timeKeyLayout), nil
+}
+
 // answerDecision answers a decision ask (a decision, or a conclusion that says the work cannot be done) with in,
 // filling out's outcome, delivery and receipt. errAskStale when its round no longer waits.
 func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
@@ -231,7 +249,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 	if !result.taken {
 		return errAskStale
 	}
-	if result.undelivered != nil {
+	if result.undelivered != nil || result.supervisorHandled {
 		out.Delivered = "none"
 	}
 	return nil
@@ -242,7 +260,7 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 // (awaitingAcceptance, so whatever leaves one out of the view leaves it out here too); nil otherwise. errAcceptStore
 // when the asks cannot be read.
 func (s *Service) openOwnAsk(ctx context.Context, id, asked string) (*acceptAsk, error) {
-	if a, err := s.askRound(id, asked); err != nil || a != nil {
+	if a, err := s.askRound(ctx, id, asked); err != nil || a != nil {
 		return a, err
 	}
 	at, err := time.Parse(timeKeyLayout, asked)

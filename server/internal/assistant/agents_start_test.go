@@ -148,6 +148,66 @@ func TestAgentStartParamsExplicitLauncherDefaultEffort(t *testing.T) {
 	}
 }
 
+func TestAgentStartParamsKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
+	const pin = "gpt-6.2-sol"
+	s, _, _ := modelService(t)
+	launcher := storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", Model: pin}}
+	check := func(params map[string]any, model, explicit any) {
+		t.Helper()
+		got, err := s.AgentStartParams(t.Context(), AgentStartParams{MachineID: "server", Params: params})
+		if err != nil || got["launcher"] != "cx" || got["model"] != model || got["explicit_model"] != explicit {
+			t.Fatalf("start params = %v, %v, want launcher cx, model %v and explicit_model %v", got, err, model, explicit)
+		}
+	}
+
+	putLaunchers(t, s, launcher)
+	binding := ModelBinding{Provider: "launcher.cx"}
+	setModel(t, s, "agent.new", binding)
+	check(map[string]any{"launcher": "cx", "model": pin}, pin, pin)
+	binding.Model = pin
+	setModel(t, s, "agent.new", binding)
+	// The model agent.new names is explicit for the start (models_apply.go), so a gateway node keeps it.
+	check(nil, pin, pin)
+	launcher.Model = "gpt-6.2-astra"
+	putLaunchers(t, s, launcher)
+	check(nil, pin, pin)
+
+	binding.Model = ""
+	setModel(t, s, "agent.new", binding)
+	check(map[string]any{"launcher": "cx", "model": ""}, nil, nil)
+	check(map[string]any{"launcher": "cx", "model": pin}, pin, pin)
+}
+
+func TestAgentStartParamsKeepsExplicitPresetModelAndEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, launcher, agent, preset, canonical, model, effort string
+	}{
+		{name: "codex official", launcher: "codex", agent: "codex", preset: "codex-official", canonical: "codex-official", model: "gpt-6.2-sol", effort: "medium"},
+		{name: "deepseek standard", launcher: "deepseek", agent: "claude", preset: "standard", canonical: "dev", model: "deepseek-flash", effort: "max"},
+		{name: "deepseek strong", launcher: "deepseek", agent: "claude", preset: "strong", canonical: "core", model: "deepseek-flash", effort: "max"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.launcherList = []proto.Launcher{{Name: tc.launcher, Agent: tc.agent, Source: "zshrc"}}
+			s := newTestService(t, f)
+			setModel(t, s, "agent.new", ModelBinding{Provider: launcherProvider(tc.launcher), Model: tc.model, Effort: "max"})
+			saveTier(t, s, tc.preset, ModelTier{Launcher: tc.launcher, Model: tc.model, Effort: tc.effort})
+
+			presets, err := s.machinePresets(t.Context(), "server", "")
+			if err != nil || len(presets) != 1 || presets[0].Name != tc.canonical || presets[0].Model != tc.model || presets[0].Effort != tc.effort {
+				t.Fatalf("launcher-list preset = %+v, %v", presets, err)
+			}
+			params, err := s.AgentStartParams(t.Context(), AgentStartParams{
+				MachineID: "server",
+				Params:    map[string]any{"tier": tc.preset, "cwd": "/code"},
+			})
+			if err != nil || params["launcher"] != tc.launcher || params["model"] != tc.model || params["effort"] != tc.effort {
+				t.Fatalf("session start = %+v, %v; want %s/%s/%s", params, err, tc.launcher, tc.model, tc.effort)
+			}
+		})
+	}
+}
+
 func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 	for _, tc := range []struct {
 		name, launcher, listed, agent, want string

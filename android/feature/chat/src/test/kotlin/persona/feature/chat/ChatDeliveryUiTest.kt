@@ -9,7 +9,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -294,5 +296,158 @@ class ChatDeliveryUiTest {
         }
         rule.waitForIdle()
         rule.onAllNodesWithText("处理中").assertCountEquals(0)
+    }
+
+    @Config(qualifiers = "zh-w400dp-h900dp")
+    @Test fun assistantChatNeverDuplicatesSendingIndicatorAcrossStyles() {
+        val session = Session(key.machineId, key.sessionId, title = "主对话", assistant = true, status = "idle")
+        val sessionsRepo = object : SessionsRepository {
+            override val machines = MutableStateFlow(listOf(Machine(key.machineId, "Hub", online = true)))
+            override val sessions = MutableStateFlow(listOf(session))
+            override suspend fun refresh() = Unit
+        }
+        val chats = object : ChatRepository {
+            override fun observe(session: SessionKey) = MutableStateFlow(ChatSnapshot(items = emptyList(), loading = false))
+            override suspend fun loadOlder(session: SessionKey) = Unit
+            override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> = emptyList()
+        }
+        val outboxFlow = MutableStateFlow(listOf(OutboxMessage("m1", key, "正在发的消息", DeliveryState.Sending)))
+        val receiptsFlow = MutableStateFlow<List<MessageSendReceipt>>(emptyList())
+        val sender = object : MessageSender {
+            override val outbox = outboxFlow
+            override val sendReceipts = receiptsFlow
+            override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) = Unit
+        }
+        val interactions = object : InteractionCenter {
+            override val pending = MutableStateFlow(emptyList<Interaction>())
+            override suspend fun refresh() = Unit
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+        }
+        val anchors = object : ChatAnchorStore {
+            override fun read(key: ChatReadingKey) = ChatReadingPosition()
+            override fun write(key: ChatReadingKey, position: ChatReadingPosition) = Unit
+        }
+        var style by mutableStateOf(AppStyle.Glass)
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            PersonaTheme(reduceMotion = true, style = style) {
+                ChatScreen(
+                    key, chats, sender, interactions, sessionsRepo, onBack = {},
+                    renderStyle = ChatRenderStyle.Assistant,
+                    readingKey = ChatReadingKey("test", key.path),
+                    anchorStore = anchors,
+                    embedded = true,
+                    showTopBar = false,
+                )
+            }
+        }
+        fun settle() {
+            Snapshot.sendApplyNotifications()
+            repeat(4) { rule.mainClock.advanceTimeByFrame() }
+        }
+        // 1. Visible Queued or Sending bubble: Brief/Board show PendingBadge once (never duplicated by bottom StatusLine);
+        //    Glass keeps bottom StatusLine as the single immediate "发送中" text, hides the outer clock for 500ms, then
+        //    reveals it if still unaccepted without duplicating text ("连上后自动发送" never appears).
+        for (initialState in listOf(DeliveryState.Queued, DeliveryState.Sending)) {
+            outboxFlow.value = listOf(OutboxMessage("m1", key, "正在发的消息", initialState))
+            for (s in AppStyle.entries) {
+                style = s
+                settle()
+                rule.onAllNodesWithText("发送中").assertCountEquals(1)
+                rule.onAllNodesWithText("连上后自动发送").assertCountEquals(0)
+                if (s == AppStyle.Glass) {
+                    rule.onAllNodesWithContentDescription("发送中").assertCountEquals(0)
+                    rule.mainClock.advanceTimeBy(SEND_MARK_DELAY_MS + 50L)
+                    settle()
+                    rule.onNodeWithContentDescription("发送中").assertExists()
+                    rule.onAllNodesWithText("发送中").assertCountEquals(1)
+                }
+            }
+        }
+        // 2. Unconfirmed receipt stays visible in bottom StatusLine even while a Sending bubble is present.
+        receiptsFlow.value = listOf(MessageSendReceipt(key, "older", "unknown", Instant.now()))
+        for (s in AppStyle.entries) {
+            style = s
+            settle()
+            rule.onNodeWithText("上次操作结果待确认").assertExists()
+            val expectedTextNodes = if (s == AppStyle.Glass) 0 else 1
+            rule.onAllNodesWithText("发送中").assertCountEquals(expectedTextNodes)
+        }
+        // 3. No visible bubble yet: bottom StatusLine keeps the "发送中" fallback in every style.
+        outboxFlow.value = emptyList()
+        receiptsFlow.value = listOf(MessageSendReceipt(key, "m1", "sending", Instant.now()))
+        for (s in AppStyle.entries) {
+            style = s
+            settle()
+            rule.onAllNodesWithText("发送中").assertCountEquals(1)
+        }
+    }
+
+    @Config(qualifiers = "zh-w400dp-h900dp")
+    @Test fun agentChatKeepsReadyLineWhileAssistantFooterOwnsSendProgress() {
+        val assistantKey = SessionKey("desk", "s-assistant")
+        val agentKey = SessionKey("desk", "s-agent")
+        val assistantSession = Session(assistantKey.machineId, assistantKey.sessionId, title = "主对话", assistant = true, status = "idle")
+        val agentSession = Session(agentKey.machineId, agentKey.sessionId, title = "Agent", assistant = false, agent = "claude", status = "idle")
+        val sessionsRepo = object : SessionsRepository {
+            override val machines = MutableStateFlow(listOf(Machine("desk", "Hub", online = true)))
+            override val sessions = MutableStateFlow(listOf(assistantSession, agentSession))
+            override suspend fun refresh() = Unit
+        }
+        val chats = object : ChatRepository {
+            override fun observe(session: SessionKey) = MutableStateFlow(ChatSnapshot(items = emptyList(), loading = false))
+            override suspend fun loadOlder(session: SessionKey) = Unit
+            override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> = emptyList()
+        }
+        val outboxFlow = MutableStateFlow(
+            listOf(
+                OutboxMessage("m-assistant", assistantKey, "助手消息", DeliveryState.Sending),
+                OutboxMessage("m-agent", agentKey, "Agent 消息", DeliveryState.Sending),
+            ),
+        )
+        val receiptsFlow = MutableStateFlow<List<MessageSendReceipt>>(emptyList())
+        val sender = object : MessageSender {
+            override val outbox = outboxFlow
+            override val sendReceipts = receiptsFlow
+            override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) = Unit
+        }
+        val interactions = object : InteractionCenter {
+            override val pending = MutableStateFlow(emptyList<Interaction>())
+            override suspend fun refresh() = Unit
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+        }
+        val anchors = object : ChatAnchorStore {
+            override fun read(key: ChatReadingKey) = ChatReadingPosition()
+            override fun write(key: ChatReadingKey, position: ChatReadingPosition) = Unit
+        }
+        var renderStyle by mutableStateOf(ChatRenderStyle.Assistant)
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            val activeKey = if (renderStyle == ChatRenderStyle.Assistant) assistantKey else agentKey
+            PersonaTheme(reduceMotion = true, style = AppStyle.Glass) {
+                ChatScreen(
+                    activeKey, chats, sender, interactions, sessionsRepo, onBack = {},
+                    renderStyle = renderStyle,
+                    readingKey = ChatReadingKey("test", activeKey.path),
+                    anchorStore = anchors,
+                    embedded = true,
+                    showTopBar = false,
+                )
+            }
+        }
+        fun settle() {
+            Snapshot.sendApplyNotifications()
+            repeat(4) { rule.mainClock.advanceTimeByFrame() }
+        }
+
+        // Assistant owns footer progress -> footer shows "发送中" and suppresses inline "Persona 正在准备…".
+        settle()
+        rule.onAllNodesWithText("发送中").assertCountEquals(1)
+        rule.onAllNodesWithText("Persona 正在准备…").assertCountEquals(0)
+
+        // Agent footer passes sayState = false -> inline "Claude 正在准备…" stays visible.
+        renderStyle = ChatRenderStyle.Agent
+        settle()
+        rule.onNodeWithText("Claude 正在准备…").assertExists()
     }
 }
