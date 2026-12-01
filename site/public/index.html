@@ -269,6 +269,8 @@ h1 .say path{fill:none;stroke:var(--cheek);stroke-width:7;stroke-linecap:round}
 .path h3{margin:0 0 8px;font-size:20px}
 .path p{margin:0 0 18px;font-size:15px;line-height:1.7;color:var(--body)}
 .path .btn{margin-top:auto;padding:13px 18px;font-size:15px}
+.path-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:auto}
+.path-actions .btn{margin-top:0}
 .path.first{background:var(--cheek-tint)}
 .cmd{position:relative;width:100%;margin:0 0 14px;padding:12px 44px 12px 14px;background:var(--ink);color:#E9E8F0;border-radius:14px;font:400 12.5px/1.6 var(--mono)}
 /* One line that scrolls sideways (a narrow screen must not break the address); the copy button stays put outside it. */
@@ -694,8 +696,10 @@ html:not(.js) .sw::after,.ext.in .sw::after{transform:translateX(16px)}
         <li><b>连上你的电脑</b><span>hub 那台机器先装了 Claude Code 的话，它自己就是第一台电脑；要加别的电脑，在网页版里点「添加电脑」，照屏幕上的提示做。</span></li>
         <li><b>接上模型</b><span>用你已经在用的 Claude Code，或者贴一个 API Key。</span></li>
       </ol>
-      <a class="btn btn-paper" href="https://github.com/nwverse/persona/blob/main/docs/operations/getting-started.md" target="_blank" rel="noopener">看完整的安装指南</a>
-      <a class="btn btn-paper" href="/releases/">下载其他版本</a>
+      <div class="path-actions">
+        <a class="btn btn-paper" href="https://github.com/nwverse/persona/blob/main/docs/operations/getting-started.md" target="_blank" rel="noopener">看完整的安装指南</a>
+        <a class="btn btn-paper" href="/releases/">下载其他版本</a>
+      </div>
     </div>
   </div>
 </section>

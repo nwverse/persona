@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync, existsSync } from 'node:fs';
+import { stopClientTimers, testFixture } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -74,6 +75,9 @@ registerHooks({
         export function projectToolTurn(){return {};}
         export class TranscriptReducer { items=[]; restore(){} }
         export const common={};
+        export function decodeContinuationState(){return undefined;}
+        export async function clearWidgetSnapshot(){}
+        export function scheduleWidgetSnapshotSync(){}
       `
     };
     if (url.endsWith('.ets')) return {
@@ -86,6 +90,7 @@ registerHooks({
 
 registerSnapshotTaskpool();
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const createClient = testFixture(ClientModel, stopClientTimers);
 const { Decision, HubProfile, ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 
 function interaction(id, kind, toolName, options = {}) {
@@ -105,7 +110,7 @@ function deferred() {
 }
 
 function fixture(kind = 'conversation') {
-  const model = new ClientModel();
+  const model = createClient();
   model.profile = new HubProfile('synthetic-hub');
   model.profile.manager = 'personal';
   model.selected = new ResourceRow('chat-one', 'Chat', kind);
