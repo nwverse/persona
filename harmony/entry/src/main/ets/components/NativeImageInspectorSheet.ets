@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { visionImageAnalyzer } from '@kit.VisionKit';
@@ -25,12 +26,13 @@ export struct NativeImageInspectorSheet {
   @Event onEdit: () => void = () => {};
   @Event onAskPersona: (text: string) => void = (_text: string) => {};
   @Event onQuote: (text: string) => void = (_text: string) => {};
-  @Event onCreateTodo: (text: string) => void = (_text: string) => {};
+  @Event onCreateTodo: (text: string) => Promise<void> = async (_text: string): Promise<void> => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private analyzerSupported: boolean = false;
   @Local private ocrSupported: boolean = false;
   @Local private ocrBusy: boolean = false;
+  @Local private todoBusy: boolean = false;
   @Local private extractedText: string = '';
   @Local private zoomScale: number = 1;
   @Local private pinchBaseScale: number = 1;
@@ -74,7 +76,7 @@ export struct NativeImageInspectorSheet {
               const text = this.extractSelectionText(selected);
               if (text) {
                 Haptics.tap();
-                this.onCreateTodo(text);
+                void this.triggerCreateTodo(text);
               }
             }
           }
@@ -105,6 +107,19 @@ export struct NativeImageInspectorSheet {
   private extractSelectionText(selected: string | visionImageAnalyzer.Subject[]): string {
     if (typeof selected === 'string') return selected.trim();
     return '';
+  }
+
+  private async triggerCreateTodo(text: string): Promise<void> {
+    const clean = (text || '').trim();
+    if (!clean || this.todoBusy) return;
+    this.todoBusy = true;
+    try {
+      await this.onCreateTodo(clean);
+    } finally {
+      if (this.mounted) {
+        this.todoBusy = false;
+      }
+    }
   }
 
   private async runOcr(): Promise<void> {
@@ -218,11 +233,16 @@ export struct NativeImageInspectorSheet {
                 .width('100%')
                 .id('image.inspector.ocr.text')
 
-              Row({ space: Tokens.spaceS }) {
+              Flex({
+                wrap: FlexWrap.Wrap,
+                alignItems: ItemAlign.Center,
+                space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
+              }) {
                 Button(tr('knowledge_ask_persona'), { type: ButtonType.Capsule })
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                   .fontSize(Tokens.typeCaption)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontColor(Colors.onAction)
                   .backgroundColor(Colors.action)
                   .onClick(() => {
@@ -236,6 +256,7 @@ export struct NativeImageInspectorSheet {
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                   .fontSize(Tokens.typeCaption)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontColor(Colors.ink)
                   .backgroundColor(Colors.control)
                   .onClick(() => {
@@ -249,11 +270,13 @@ export struct NativeImageInspectorSheet {
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                   .fontSize(Tokens.typeCaption)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontColor(Colors.ink)
                   .backgroundColor(Colors.control)
+                  .enabled(!this.todoBusy)
                   .onClick(() => {
                     Haptics.tap();
-                    this.onCreateTodo(this.extractedText);
+                    void this.triggerCreateTodo(this.extractedText);
                   })
                   .id('image.inspector.ocr.todo')
 

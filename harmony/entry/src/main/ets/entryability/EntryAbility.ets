@@ -171,10 +171,11 @@ export default class EntryAbility extends UIAbility {
     stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
   }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
-  onBackground(): void { nativeEnvironment.foreground = false; nativeHandPreference.onBackground(); nativeHarmonyShare.unregisterAll(); NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
+  onBackground(): void { nativeEnvironment.foreground = false; nativeHandPreference.onBackground(); nativeHarmonyShare.suspend(); NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
   onForeground(): void {
     phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
     nativeHandPreference.onForeground();
+    nativeHarmonyShare.resume();
     nativeEnvironment.foreground = true;
     nativeMeetingServices.initialize(this.context).catch(() => {});
     nativeEnvironment.update(this.context.config);

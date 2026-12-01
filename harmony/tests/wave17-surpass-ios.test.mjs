@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import {
   buildReadAloudBody,
   detectSpeechLocale,
@@ -229,5 +230,102 @@ test('Wave 17 NativeUiSmoke selectors all exist literally in ets sources and Tes
     'storage.map.close'
   ]) {
     assert.ok(smoke.includes(id), `NativeUiSmoke exercises ${id}`);
+  }
+});
+
+test('NativeHarmonyShare preserves providers across suspend() -> resume() and clears only on unregisterAll()', async () => {
+  const shareEvents = [];
+  globalThis.__wave17HarmonyShareMock = {
+    on(event, cap, cb) { shareEvents.push({ op: 'on', event, windowId: cap.windowId, cb }); },
+    off(event, cap, cb) { shareEvents.push({ op: 'off', event, windowId: cap.windowId, cb }); },
+    SharableErrorCode: { NO_CONTENT_ERROR: 1 }
+  };
+  const prevCanIUse = globalThis.canIUse;
+  globalThis.canIUse = (cap) => cap === 'SystemCapability.Collaboration.HarmonyShare';
+
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('/NativeHarmonyShare.ets')) {
+        if (specifier === '../core/HarmonySharePayload') {
+          return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+        }
+        return { url: 'harmony-share-test:' + specifier, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (url === 'harmony-share-test:@kit.ShareKit') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            export const harmonyShare = globalThis.__wave17HarmonyShareMock;
+            export const systemShare = { SharedData: class SharedData { constructor(r) { this.record = r; } } };
+          `
+        };
+      }
+      if (url.startsWith('harmony-share-test:')) {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: 'export const uniformTypeDescriptor = { UniformDataType: { PLAIN_TEXT: "general.plain-text" } }; export const UIContext = {}; export const window = {};'
+        };
+      }
+      if (url.endsWith('/NativeHarmonyShare.ets')) {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'))
+        };
+      }
+      return next(url, context);
+    }
+  });
+
+  try {
+    const { nativeHarmonyShare, buildTextSharedData } = await import('../entry/src/main/ets/platform/NativeHarmonyShare.ets');
+    const providerCalls = [];
+    nativeHarmonyShare.register('chat-1', 42, async () => {
+      providerCalls.push('chat-1');
+      return { data: buildTextSharedData('Summary', 'Hello world') };
+    });
+    assert.equal(nativeHarmonyShare.providerCount(), 1);
+    assert.equal(nativeHarmonyShare.listenerCount(), 1);
+    assert.deepEqual(
+      shareEvents.map((e) => `${e.op}:${e.event}:${e.windowId}`),
+      ['on:knockShare:42', 'on:gesturesShare:42']
+    );
+
+    // Backgrounding suspends OS listeners while keeping provider registrations intact
+    nativeHarmonyShare.suspend();
+    assert.equal(nativeHarmonyShare.providerCount(), 1);
+    assert.equal(nativeHarmonyShare.listenerCount(), 0);
+    assert.deepEqual(
+      shareEvents.slice(-2).map((e) => `${e.op}:${e.event}:${e.windowId}`),
+      ['off:knockShare:42', 'off:gesturesShare:42']
+    );
+
+    // Foregrounding re-attaches listeners and invokes the preserved provider
+    nativeHarmonyShare.resume();
+    assert.equal(nativeHarmonyShare.providerCount(), 1);
+    assert.equal(nativeHarmonyShare.listenerCount(), 1);
+    const resumedListener = shareEvents[shareEvents.length - 1].cb;
+    const sharedPayloads = [];
+    await resumedListener({
+      async share(data) { sharedPayloads.push(data); },
+      async clarifyNonShare() {},
+      async reject() {}
+    });
+    assert.deepEqual(providerCalls, ['chat-1']);
+    assert.equal(sharedPayloads.length, 1);
+
+    // Destroy unregisters all providers and detaches OS listeners
+    nativeHarmonyShare.unregisterAll();
+    assert.equal(nativeHarmonyShare.providerCount(), 0);
+    assert.equal(nativeHarmonyShare.listenerCount(), 0);
+  } finally {
+    delete globalThis.__wave17HarmonyShareMock;
+    if (prevCanIUse === undefined) delete globalThis.canIUse;
+    else globalThis.canIUse = prevCanIUse;
   }
 });

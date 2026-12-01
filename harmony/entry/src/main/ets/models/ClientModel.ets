@@ -1973,6 +1973,7 @@ export class ClientModel {
       return false;
     }
   }
+  private todoCreatingKeys: Set<string> = new Set();
   async createTodoFromText(rawText: string, sourceTitle: string = ''): Promise<boolean> {
     const cleaned = (rawText || '').trim();
     if (!cleaned || (!this.connected && !this.demo)) return false;
@@ -1980,6 +1981,9 @@ export class ClientModel {
     const lines = cleaned.split(/\r?\n/).map((line: string): string => line.trim()).filter((line: string): boolean => line.length > 0);
     const firstLine = (lines[0] || cleaned).slice(0, 120).trim();
     if (!firstLine) return false;
+    const dedupKey = scope + '\0' + firstLine;
+    if (this.todoCreatingKeys.has(dedupKey)) return false;
+    this.todoCreatingKeys.add(dedupKey);
     const noteParts: string[] = [];
     if (sourceTitle.trim()) noteParts.push(sourceTitle.trim());
     if (cleaned !== firstLine) noteParts.push(cleaned.slice(0, 4000));
@@ -1994,6 +1998,8 @@ export class ClientModel {
       return true;
     } catch (_) {
       return false;
+    } finally {
+      this.todoCreatingKeys.delete(dedupKey);
     }
   }
   @Trace interruptPendingKey: string = '';

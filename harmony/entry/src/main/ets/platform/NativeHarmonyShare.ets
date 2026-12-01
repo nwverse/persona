@@ -35,6 +35,7 @@ class WindowShareListeners {
 class NativeHarmonyShareController {
   private providers: RegisteredProvider[] = [];
   private listeners: Map<number, WindowShareListeners> = new Map();
+  private suspended: boolean = false;
 
   private isSupported(): boolean {
     try {
@@ -61,7 +62,9 @@ class NativeHarmonyShareController {
     if (!id || windowId <= 0 || !this.isSupported()) return;
     this.providers = this.providers.filter((item: RegisteredProvider) => item.id !== id);
     this.providers.push({ id: id, windowId: windowId, provider: provider });
-    this.ensureWindowListener(windowId);
+    if (!this.suspended) {
+      this.ensureWindowListener(windowId);
+    }
   }
 
   unregister(id: string): void {
@@ -74,12 +77,37 @@ class NativeHarmonyShareController {
     }
   }
 
+  suspend(): void {
+    this.suspended = true;
+    const ids = Array.from(this.listeners.keys());
+    for (let i = 0; i < ids.length; i++) {
+      this.removeWindowListener(ids[i]);
+    }
+  }
+
+  resume(): void {
+    this.suspended = false;
+    if (!this.isSupported()) return;
+    for (let i = 0; i < this.providers.length; i++) {
+      this.ensureWindowListener(this.providers[i].windowId);
+    }
+  }
+
   unregisterAll(): void {
+    this.suspended = false;
     this.providers = [];
     const ids = Array.from(this.listeners.keys());
     for (let i = 0; i < ids.length; i++) {
       this.removeWindowListener(ids[i]);
     }
+  }
+
+  providerCount(): number {
+    return this.providers.length;
+  }
+
+  listenerCount(): number {
+    return this.listeners.size;
   }
 
   private ensureWindowListener(windowId: number): void {

@@ -25,7 +25,7 @@ export struct TranscriptImage {
   @Event onEdit: (image: LoadedMessageImage) => void = (_image: LoadedMessageImage): void => {};
   @Event onAskPersonaText: (text: string) => void = (_text: string): void => {};
   @Event onQuoteText: (text: string) => void = (_text: string): void => {};
-  @Event onCreateTodoText: (text: string) => void = (_text: string): void => {};
+  @Event onCreateTodoText: (text: string) => Promise<void> = async (_text: string): Promise<void> => {};
   private loaded: LoadedMessageImage | undefined;
   @Local pixels: image.PixelMap | undefined;
   @Local busy: boolean = false;
@@ -88,6 +88,7 @@ export struct TranscriptImage {
   }
 
   private resetThumbnail(): void {
+    this.inspectorOpen = false;
     this.pixels?.release(); this.pixels = undefined; this.loaded = undefined;
     this.busy = false; this.failed = false;
   }
@@ -158,6 +159,7 @@ export struct TranscriptImage {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.inspectorOpen = false;
     this.activityVisit++;
     this.sourceVisit++;
     this.revision++;

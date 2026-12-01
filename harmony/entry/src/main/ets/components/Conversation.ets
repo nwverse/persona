@@ -288,6 +288,10 @@ export struct Conversation {
   @Local private handPref: NativeHandPreference = nativeHandPreference;
   @Local private readAloud: NativeReadAloudController = nativeReadAloud;
   @Local private docScannerSheet: boolean = false;
+  private docScannerOwner: ClientModel | undefined = undefined;
+  private docScannerGeneration: number = 0;
+  private docScannerScope: string = '';
+  private docScannerTarget: string = '';
   private harmonyShareProviderId: string = 'conversation:' + util.generateRandomUUID();
   @Local revisions: SessionRevision = new SessionRevision();
   @Local revisionResult: string = '';
@@ -1309,7 +1313,14 @@ export struct Conversation {
   }
   @Monitor('feed.items', 'feed.hasLoaded', 'feed.feedUnavailable') feedChanged(): void { this.syncTimeline(); this.timelinePositionChanged(); }
   @Monitor('active', 'model.selected', 'model.connected') feedContextChanged(): void { if (!this.active) { this.manuallyReading = false; this.readingMotion++; this.saveReading(); } else this.syncReading(); this.syncFeed(); this.syncAttachments(); this.syncRevision(); }
-  @Monitor('active', 'model.selected', 'model.connected') harmonyShareContextChanged(): void { this.syncHarmonyShare(); }
+  @Monitor('active', 'model.selected', 'model.connected') harmonyShareContextChanged(): void {
+    this.syncHarmonyShare();
+    if (this.docScannerSheet && (!this.active || this.model !== this.docScannerOwner ||
+      this.model.connectionGeneration() !== this.docScannerGeneration ||
+      this.model.scope() !== this.docScannerScope || this.model.target() !== this.docScannerTarget)) {
+      this.docScannerSheet = false;
+    }
+  }
   @Monitor('model.decision') decisionChanged(): void { this.measuredDecision = ''; this.refreshFeed(); this.scheduleReading(); }
   @Monitor('active', 'model.selected', 'model.profile', 'model.connected', 'model.personaQuestions')
   questionsContextChanged(): void { if (this.liftOpen && !this.currentLift()) this.closeOwnedLift(); this.questions.sync(this.model, this.active); }
@@ -2015,8 +2026,13 @@ export struct Conversation {
     this.insertTextIntoDraft(quoted);
   }
   private async runComposerOcr(): Promise<void> {
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const target = owner.target();
     const res = await NativeVisionTools.pickImageAndRecognizeText();
-    if (!this.mounted || !this.active || res.cancelled) return;
+    if (!this.mounted || !this.active || this.model !== owner || !owner.owns(generation, scope) ||
+      owner.target() !== target || res.cancelled) return;
     if (!res.supported) {
       toastCenter.show(tr('vision_unavailable'));
       return;
@@ -2034,6 +2050,10 @@ export struct Conversation {
       toastCenter.show(tr('vision_unavailable'));
       return;
     }
+    this.docScannerOwner = this.model;
+    this.docScannerGeneration = this.model.connectionGeneration();
+    this.docScannerScope = this.model.scope();
+    this.docScannerTarget = this.model.target();
     this.docScannerSheet = true;
   }
   @Builder docScannerContent() {
@@ -2046,8 +2066,14 @@ export struct Conversation {
           maxShotCount: 10
         },
         onResult: (code: number, _saveType: SaveOption, uris: string[]) => {
+          const owner = this.docScannerOwner;
+          const generation = this.docScannerGeneration;
+          const scope = this.docScannerScope;
+          const target = this.docScannerTarget;
           this.docScannerSheet = false;
-          if (code === 200 && Array.isArray(uris) && uris.length > 0 && !this.model.demo) {
+          if (!this.mounted || !this.active || !owner || this.model !== owner ||
+            !owner.owns(generation, scope) || owner.target() !== target || owner.demo) return;
+          if (code === 200 && Array.isArray(uris) && uris.length > 0) {
             this.attachments.addDroppedUris(uris).catch(() => {});
           }
         }
@@ -2537,7 +2563,7 @@ export struct Conversation {
           galleryIndex: this.imageIndex(entry.item.message!, 'path', path, index), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
           onAskPersonaText: (text: string) => this.insertTextIntoDraft(text),
           onQuoteText: (text: string) => this.quoteTextFromImage(text),
-          onCreateTodoText: (text: string) => { void this.createTodoFromSelection(text); } })
+          onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
       }, (path: string, index: number) => this.imageKey(entry.item.message!, 'path', path, index))
       ForEach(entry.item.message!.filePaths, (path: string) => { Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL }).height(Tokens.touch).onClick(() => this.onOpenFile(path)) }, (path: string) => path)
       if (entry.item.message!.imageId && entry.item.message!.ownerTarget === this.model.target()) TranscriptImage({ model: this.model, itemId: entry.item.message!.imageId, active: this.active,
@@ -2545,7 +2571,7 @@ export struct Conversation {
         galleryIndex: this.imageIndex(entry.item.message!, 'item', entry.item.message!.imageId), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
         onAskPersonaText: (text: string) => this.insertTextIntoDraft(text),
         onQuoteText: (text: string) => this.quoteTextFromImage(text),
-        onCreateTodoText: (text: string) => { void this.createTodoFromSelection(text); } })
+        onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
       if (this.revisions.editState === 'editing' && !this.viewingHistory && entry.item.message!.role === 'user' &&
         entry.item.message!.itemId && entry.item.message!.itemId === this.revisions.editItemId) {
         this.inlineEditBubble()

@@ -29,7 +29,7 @@ registerHooks({
    export const clearShortcutsOnForget=async()=>{};export const syncShortcutsOnStatus=()=>{};
    export const nativeHandPreference={async attach(){},detach(){},onBackground(){},onForeground(){}};
    export const nativeReadAloud={async shutdown(){s.readAloudShutdowns=(s.readAloudShutdowns||0)+1;}};
-   export const nativeHarmonyShare={unregisterAll(){s.harmonyShareUnregistered=(s.harmonyShareUnregistered||0)+1;}};
+   export const nativeHarmonyShare={suspend(){s.harmonyShareSuspended=(s.harmonyShareSuspended||0)+1;},resume(){s.harmonyShareResumed=(s.harmonyShareResumed||0)+1;},unregisterAll(){s.harmonyShareUnregistered=(s.harmonyShareUnregistered||0)+1;}};
    export const refreshWidgetFromModelNow=async()=>{s.widgetRefreshes=(s.widgetRefreshes||0)+1;};
    export const ShareReceiver={isShareWant(w){return w?.action==='ohos.want.action.sendData';},async parseWant(w){const t=w?.parameters?.text||'';return t?{hasContent:true,title:'',text:t,url:'',draftText:t,route:{dest:'share',profile:'',manager:'',machine:'',session:'',autoStart:false,text:t,title:'',url:''}}:{hasContent:false,title:'',text:'',url:'',draftText:''};}};
    export const nativeMeetingServices={async initialize(){s.meetingRefreshes=(s.meetingRefreshes||0)+1},setRecordingEvent(){},
@@ -51,7 +51,7 @@ registerHooks({
 });
 const {default:EntryAbility}=await import('../entry/src/main/ets/entryability/EntryAbility.ets');
 const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
-function reset(){Object.assign(state,{ready:true,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,forgetHooks:[],statusHooks:[],query:Promise.resolve(),init:Promise.resolve()});}
+function reset(){Object.assign(state,{ready:true,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,harmonyShareSuspended:0,harmonyShareResumed:0,harmonyShareUnregistered:0,forgetHooks:[],statusHooks:[],query:Promise.resolve(),init:Promise.resolve()});}
 test('a foreground permission query cannot reopen a connection after background or destroy',async()=>{
  for(const stop of ['onBackground','onDestroy']){
   reset();let release;state.query=new Promise(resolve=>release=resolve);const ability=new EntryAbility();ability.onForeground();ability[stop]();release();await turn();
@@ -153,4 +153,18 @@ test('EntryAbility registers XiaoYi forget/status hooks onCreate and resets sugg
  assert.deepEqual(state.scheduledSuggestions, [{ ctx, p: 2, w: 1 }]);
  ability.onDestroy();
  assert.equal(state.suggestionsScheduleReset, 1);
+ assert.equal(state.harmonyShareUnregistered, 1);
+});
+
+test('EntryAbility suspends HarmonyShare onBackground, resumes onForeground, and unregisters onDestroy', () => {
+ reset();
+ const ability = new EntryAbility();
+ ability.onCreate({}, {});
+ ability.onBackground();
+ assert.equal(state.harmonyShareSuspended, 1);
+ assert.equal(state.harmonyShareUnregistered, 0);
+ ability.onForeground();
+ assert.equal(state.harmonyShareResumed, 1);
+ ability.onDestroy();
+ assert.equal(state.harmonyShareUnregistered, 1);
 });

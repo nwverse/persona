@@ -40,14 +40,20 @@ export class NativeReadAloudController {
     return side === 'left' ? TextReader.BarAlignment.LEFT : TextReader.BarAlignment.RIGHT;
   }
 
+  private async releaseTextReader(): Promise<void> {
+    if (!this.readerInitialized) return;
+    try { TextReader.off('stop'); } catch (_) {}
+    try { TextReader.off('release'); } catch (_) {}
+    try { TextReader.off('stateChange'); } catch (_) {}
+    try { await TextReader.release(); } catch (_) {}
+    this.readerInitialized = false;
+    this.readerAlignment = '';
+  }
+
   private async ensureTextReader(context: common.Context, side: EffectiveHandSide): Promise<boolean> {
     if (!this.isTextReaderSupported()) return false;
     if (this.readerInitialized && this.readerAlignment !== side) {
-      try {
-        await TextReader.release();
-      } catch (_) {}
-      this.readerInitialized = false;
-      this.readerAlignment = '';
+      await this.releaseTextReader();
     }
     if (this.readerInitialized) return true;
     try {
@@ -264,14 +270,7 @@ export class NativeReadAloudController {
 
   async shutdown(): Promise<void> {
     await this.stopInternal(true);
-    if (this.readerInitialized) {
-      try { TextReader.off('stop'); } catch (_) {}
-      try { TextReader.off('release'); } catch (_) {}
-      try { TextReader.off('stateChange'); } catch (_) {}
-      try { await TextReader.release(); } catch (_) {}
-      this.readerInitialized = false;
-      this.readerAlignment = '';
-    }
+    await this.releaseTextReader();
   }
 }
 
