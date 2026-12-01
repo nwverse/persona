@@ -1284,8 +1284,9 @@ at that size, and xterm keeps it while the panel changes size (the panel scrolls
 driving a stream, a fitted terminal reads no history above its screen. `taken`
 (someone at the computer took it back, Orca's phone app, another device) shows the hub's words with **Take control**,
 which asks for the fit again (with `takeover`); nothing fits it again on its own. `busy` (Orca's phone app has it)
-asks first, as for a herdr terminal, in words about a phone app holding it once the terminal is read by screen (everyday copy names no engine). A fit nobody
-answers within ten seconds is given up at the hub and asked again at the backoff's turn, as a stream's subscription is.
+asks first, as for a herdr terminal, in words about a phone app holding it once the terminal is read by screen (the
+words name no engine). A fit nobody answers within ten seconds is given up at the hub and asked again at the backoff's
+turn, as a stream's subscription is.
 The size goes back on **Watch** (a subscription without `control`), on leaving the panel (`terminal_unsubscribe`), on
 `pagehide` (the page closing or going into the back-forward cache; `pageshow` from it, and a new connection's `hello`,
 ask for the fit again) and when the socket closes. A desktop browser reads the screen at the panel's width and types
