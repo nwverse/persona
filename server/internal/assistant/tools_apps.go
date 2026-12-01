@@ -333,13 +333,20 @@ func prefix(p, s string) string {
 // or terminal dialog is the user's to decide, and an assistant conversation (this one among them) is never answered by
 // the assistant.
 //
-// Admission follows the durable route as well as the live routing classification. A scheduled routine runs in its own
-// Assistant conversation and its card is handed to the main conversation by a durable route (the non-owner route or
-// the task ladder); the live activeInternalCard predicate can flip after routing when the latest turn gains owner
-// input or its provenance changes. For such a route-backed unattended-routine card the call still enters the routed
-// checks below, which re-apply the current unattended proof before an Allow and the owner-only refusal in
-// answerApprovalCard; a denial always executes nothing. Ordinary task agents without an unattended-routine binding
-// keep the generic app path below, whose ladder authority is answerApprovalCard's routedTo check.
+// Admission follows the durable route as well as the live routing classification,
+// for permission cards only. A scheduled routine runs in its own Assistant
+// conversation and its permission card is handed to the main conversation by a
+// durable route (the non-owner route or the task ladder); the live activeInternalCard
+// predicate can flip after routing when the latest turn gains owner input or its
+// provenance changes. For such a route-backed unattended-routine permission card the
+// call still enters the routed checks below, which re-apply the current unattended
+// proof before an Allow and the owner-only refusal in answerApprovalCard; a denial
+// always executes nothing. Screen and question cards are deliberately outside this
+// disjunct: their answer branches apply no current unattended-input proof, so after
+// an owner-current turn they stay on the activeInternalCard boundary and reach the
+// assistant-conversation refusal below. Ordinary task agents without an
+// unattended-routine binding keep the generic app path below, whose ladder authority
+// is answerApprovalCard's routedTo check.
 //
 // Supervisor conversations (main, leaders, background supervisor) never use this route-backed disjunct: a schedule
 // can be bound to one of them (a follow-up created from that conversation keeps it as Task.SessionID unless a fresh
@@ -368,14 +375,19 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		// routing-time classification and can be false at answer time for a scheduled
 		// routine's own Assistant conversation even though the route still names this
 		// conversation (a later owner turn, or a task-ladder route that did not run the
-		// unattended predicate). Admit that route-backed routine card into the same
-		// routed checks; the proof gate and answerApprovalCard re-apply every current
-		// decision rule. Cards of ordinary task agents stay on the generic path below.
+		// unattended predicate). Admit that route-backed routine *permission* card into
+		// the same routed checks; the proof gate and answerApprovalCard re-apply every
+		// current decision rule. This disjunct is permission-only on purpose (#19274):
+		// the current-unattended-input re-proof below exists only on the permission
+		// branch, so a routed terminal screen or ordinary question whose turn the owner
+		// has since joined must not enter here — those cards keep the activeInternalCard
+		// boundary and fall through to the assistant-conversation refusal. Cards of
+		// ordinary task agents stay on the generic path below.
 		// Supervisor sources are excluded: their schedule bindings can match the same
 		// conversation predicate, but #18719 keeps owner-started supervisor cards on the
 		// owner path (activeInternalCard's supervisor branch); admitting them here would
 		// skip the unattended proof and let the routed reviewer allow an owner's card.
-		routeBackedRoutine := routed && s.internalCard(ix) &&
+		routeBackedRoutine := routed && ix.Kind == proto.IxPermission && s.internalCard(ix) &&
 			!cfg.supervisorConversation(ix.SessionID) &&
 			s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID)
 		if s.activeInternalCard(ix) || routeBackedRoutine {

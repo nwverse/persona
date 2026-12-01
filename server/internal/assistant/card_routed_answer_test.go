@@ -346,3 +346,86 @@ func TestScheduleBoundSupervisorOwnerPermissionStillRefused(t *testing.T) {
 	default:
 	}
 }
+
+// TestRoutedRoutineNonPermissionCardOwnerFlipRefused pins the round-2 P2 boundary:
+// the route-backed admission is scoped to the permission cards this PR fixes
+// (#19274). A schedule/origin-bound routine's terminal screen or ordinary question
+// is ladder-routed while its turn is unattended, but the current-unattended-input
+// re-proof exists only on the permission branch; after the owner messages that
+// routine conversation the reviewer must not answer the screen/question through
+// the route-backed disjunct. The card stays on the activeInternalCard boundary and
+// falls through to the assistant-conversation refusal, pending and unresolved.
+func TestRoutedRoutineNonPermissionCardOwnerFlipRefused(t *testing.T) {
+	cases := []struct {
+		name   string
+		ix     func() proto.Interaction
+		answer map[string]any
+	}{
+		{
+			name: "screen",
+			ix: func() proto.Interaction {
+				ix := commandScreen("ix_routine_screen_owner", "scheduled-run")
+				ix.MachineID = "server"
+				return ix
+			},
+			answer: map[string]any{"answers": map[string]any{"Do you want to proceed?": "Yes"}},
+		},
+		{
+			name: "question",
+			ix: func() proto.Interaction {
+				ix := askQuestion("ix_routine_question_owner", "scheduled-run")
+				ix.MachineID = "server"
+				ix.Questions = []proto.Question{{Question: "Which branch should the routine use?",
+					Options: []proto.QuestionOption{{Label: "main"}, {Label: "feature"}}}}
+				return ix
+			},
+			answer: map[string]any{"answers": map[string]any{"Which branch should the routine use?": "main"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := unattendedPermissionEnv(t, OriginTask)
+			if err := e.s.linkTodoAgent(context.Background(), e.todo.ID, "server", "scheduled-run",
+				"Daily report", assistantHome, "claude"); err != nil {
+				t.Fatal(err)
+			}
+			// The env's current turn is the patrol round (unattended) at routing time.
+			ix := tc.ix()
+			done := e.raise(ix)
+			e.noticeWith("lead1", "interaction_id="+ix.ID)
+			if route := routedRoute(t, e, ix.ID); len(route.ladder) == 0 || route.ladder[0] != "lead1" {
+				t.Fatalf("ladder = %v, want lead1 as the first rung", route.ladder)
+			}
+			if e.pushesOf(ix.ID) != 0 {
+				t.Fatal("the routine non-permission card was pushed to the owner at routing")
+			}
+
+			// The owner takes over the routine conversation before the reviewer answers.
+			e.f.mu.Lock()
+			e.f.items = []proto.Item{{ID: "owner-late", Role: "user", Kind: proto.KindText,
+				ClientMsgID: "owner-msg-routine", Text: "I am here now; ask me directly"}}
+			e.f.mu.Unlock()
+
+			args := map[string]any{"machine": "server", "session_id": "scheduled-run",
+				"interaction_id": ix.ID, "reason": "reviewer pick after owner turn"}
+			for k, v := range tc.answer {
+				args[k] = v
+			}
+			_, err := runJSON(t, e.s, "lead1", "interaction_answer", args)
+			if err == nil {
+				t.Fatalf("lead1 answered the routed %s card after the owner's latest turn", tc.name)
+			}
+			if !strings.Contains(err.Error(), "that interaction belongs to an assistant conversation; only the user answers it") {
+				t.Fatalf("%s answer error = %v, want the owner-only assistant-conversation refusal", tc.name, err)
+			}
+			if _, pending := e.s.pendingIx(ix.ID); !pending {
+				t.Fatal("the refused answer resolved the pending card")
+			}
+			select {
+			case got := <-done:
+				t.Fatalf("the refused answer completed the card: %+v", got)
+			default:
+			}
+		})
+	}
+}
