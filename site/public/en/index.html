@@ -302,6 +302,7 @@ html:not(.js) .lockmark .shackle,.lockmark.in .shackle{transform:none}
 .pfacts dd{margin:0;font-size:16px;line-height:1.7;color:var(--body)}
 
 /* ---------- faq ---------- */
+.faq-head{position:sticky;top:40px}
 .faq{display:grid;gap:12px}
 .faq details{background:var(--paper);border:var(--stroke);border-radius:18px;box-shadow:var(--lift)}
 .faq summary{position:relative;list-style:none;cursor:pointer;padding:16px 54px 16px 20px;font-weight:700;font-size:16px;line-height:1.5;border-radius:16px}
@@ -455,6 +456,7 @@ html:not(.js) .sw::after,.ext.in .sw::after{transform:translateX(16px)}
   .two{grid-template-columns:minmax(0,1fr);gap:36px}
   .can,.paths{grid-template-columns:minmax(0,1fr)}
   .pfacts > div{grid-template-columns:minmax(0,1fr);gap:2px}
+  .faq-head{position:static}
 }
 @media (max-width:640px){
   :root{--page:calc(100vw - 32px)}
@@ -729,7 +731,7 @@ html:not(.js) .sw::after,.ext.in .sw::after{transform:translateX(16px)}
 <!-- ============ faq ============ -->
 <section class="block" id="faq" aria-labelledby="faq-title">
   <div class="two">
-    <div>
+    <div class="faq-head">
       <h2 id="faq-title">Frequently asked questions.</h2>
       <p class="sec-lede">If your question isn't covered here, open an issue on GitHub and ask us.</p>
     </div>

@@ -92,6 +92,13 @@ that statement whenever the cookie behavior changes.
   that ends in more than one puts them in a `.path-actions` row, spaced like the hero's `.cta` and wrapping when the
   card is narrow; placed straight under the card they touch, and one's hover shadow covers the next (#19621).
   `site/home-layout.test.mjs` checks both languages.
+- **FAQ** (`#faq`): the questions open on their own, several at once. That is on purpose: closing one answer when
+  another opens moves the question just tapped and stops a reader putting two answers together (#19645 compares the
+  options and what other sites do). With answers open the list is more than twice its closed height beside a
+  heading of a few lines, so where the section is two columns the heading column (`.faq-head`) is sticky and stays in
+  view; the `max-width:860px` rule sets it back to `static`, because in one column it would sit on top of the
+  questions scrolling under it. The page's other two-column sections do not grow and are left as they are.
+  `site/home-layout.test.mjs` checks both languages.
 - **Light only.** The previous page also had a dark variant; this one follows the app icon's paper in both schemes.
 
 ## Legal pages and support
