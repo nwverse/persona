@@ -21,6 +21,8 @@ import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { nativeHealthSync } from '../platform/NativeHealthSync';
+import { HealthKitDailySummary, HealthKitSyncState, healthKitStatusStringKey } from '../core/HealthKitBridge';
 import { compactDraftRoom } from '../core/ComposerSize';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 
@@ -52,6 +54,9 @@ export struct HealthWorkspacePage {
   @Local editingMemory: boolean = false;
   @Local pickerBusy: boolean = false;
   @Local pickerError: string = '';
+  @Local private healthSyncEnabled: boolean = false;
+  @Local private healthSyncState: HealthKitSyncState = 'unavailable';
+  @Local private healthSyncSummary: HealthKitDailySummary | undefined = undefined;
   private active: boolean = false;
   private routedKey: string = '';
   private pickerRevision: number = 0;
@@ -60,6 +65,7 @@ export struct HealthWorkspacePage {
     this.active = true; this.routedKey = ''; this.pickerRevision++;
     this.syncRowBindings();
     this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+    this.refreshHealthKitSyncState().catch(() => {});
   }
   aboutToDisappear(): void {
     this.active = false; this.pickerRevision++; this.pickerBusy = false; this.pickerError = ''; this.workspace.hide();
@@ -70,7 +76,10 @@ export struct HealthWorkspacePage {
   @Monitor('model.profile') profileChanged(): void {
     this.pickerRevision++; this.pickerBusy = false; this.pickerError = '';
     this.syncRowBindings();
-    if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+    if (this.active) {
+      this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+      this.refreshHealthKitSyncState().catch(() => {});
+    }
   }
   @Monitor('model.connected', 'model.features') connectionChanged(): void {
     if (!this.active) return;
@@ -401,6 +410,145 @@ export struct HealthWorkspacePage {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private isDemoSession(): boolean {
+    return this.model.demo || this.model.profile.id === 'demo';
+  }
+
+  private async refreshHealthKitSyncState(): Promise<void> {
+    if (this.isDemoSession()) {
+      this.healthSyncEnabled = false;
+      this.healthSyncSummary = undefined;
+      return;
+    }
+    const host = this.getUIContext().getHostContext();
+    const scope = this.model.scope();
+    this.healthSyncEnabled = await nativeHealthSync.isOptedIn(host, scope);
+    this.healthSyncState = await nativeHealthSync.checkStatus(host);
+  }
+
+  private async toggleHealthKitSync(enabled: boolean): Promise<void> {
+    if (this.isDemoSession()) return;
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const scope = this.model.scope();
+    this.healthSyncEnabled = enabled;
+    await nativeHealthSync.setOptIn(host, scope, enabled);
+    if (enabled) {
+      this.healthSyncState = await nativeHealthSync.requestAuthorization(host);
+      if (this.healthSyncState === 'ready') {
+        await this.triggerHealthKitSyncNow();
+      }
+    } else {
+      this.healthSyncState = await nativeHealthSync.checkStatus(host);
+    }
+  }
+
+  private async triggerHealthKitSyncNow(): Promise<void> {
+    if (this.isDemoSession() || this.healthSyncState === 'syncing') return;
+    Haptics.tap();
+    this.healthSyncState = 'syncing';
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const waterMl = this.workspace.intake.data?.water.today ?? 0;
+    const proteinGrams = this.workspace.intake.data?.protein.today ?? 0;
+    const result = await nativeHealthSync.syncDailySummary(host, waterMl, proteinGrams);
+    if (!this.active) return;
+    this.healthSyncState = result.state;
+    if (result.summary) {
+      this.healthSyncSummary = result.summary;
+    }
+  }
+
+  @Builder healthKitSyncSection() {
+    if (!this.isDemoSession()) {
+      Column({ space: Tokens.gap }) {
+        Row({ space: Tokens.gap }) {
+          SymbolGlyph($r('sys.symbol.heart'))
+            .fontSize(Tokens.interfaceFontVp(17, this.environment.fontScale))
+            .fontColor([Colors.healthRose])
+            .accessibilityLevel('no')
+          Text(tr('health_kit_sync_title'))
+            .fontSize(Tokens.typeHeading)
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+            .layoutWeight(1)
+        }
+        .width('100%')
+
+        Row({ space: Tokens.inset }) {
+          Column({ space: Tokens.spaceXxs }) {
+            Text(tr('health_kit_sync_toggle'))
+              .fontSize(Tokens.typeBody)
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+              .fontColor(Colors.ink)
+              .width('100%')
+            Text(tr('health_kit_sync_desc'))
+              .fontSize(Tokens.typeCaption)
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.healthSyncEnabled })
+            .selectedColor(Colors.healthRose)
+            .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+            .onChange((isOn: boolean) => {
+              if (isOn !== this.healthSyncEnabled) {
+                this.toggleHealthKitSync(isOn).catch(() => {});
+              }
+            })
+            .id('health.kit.sync.toggle')
+        }
+        .width('100%')
+        .constraintSize({ minHeight: Tokens.touch })
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: Tokens.gap }) {
+          Column({ space: Tokens.spaceXxs }) {
+            Text(tr(healthKitStatusStringKey(this.healthSyncState)))
+              .fontSize(Tokens.typeSecondary)
+              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontColor(this.healthSyncState === 'error' ? Colors.danger : Colors.secondary)
+              .id('health.kit.sync.status')
+            if (this.healthSyncSummary) {
+              Text(tr('health_kit_sync_summary')
+                .replace('{steps}', String(this.healthSyncSummary.steps))
+                .replace('{calories}', String(this.healthSyncSummary.calories)))
+                .fontSize(Tokens.typeCaption)
+                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontColor(Colors.secondary)
+                .id('health.kit.sync.summary')
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(tr('health_kit_sync_now'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.NORMAL })
+            .fontSize(Tokens.typeSecondary)
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontColor(Colors.ink)
+            .backgroundColor(Colors.control)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .enabled(this.healthSyncEnabled && this.healthSyncState !== 'syncing')
+            .onClick(() => { this.triggerHealthKitSyncNow().catch(() => {}); })
+            .id('health.kit.sync.now')
+        }
+        .width('100%')
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 20, right: 20, top: 16, bottom: 16 })
+      .backgroundColor(Colors.surface)
+      .borderRadius(Tokens.radiusPanel)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusPanel })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .id('health.kit.sync')
+    }
+  }
+
   @Builder privacy() {
     Column({space:Tokens.gap}) {
       Row({space:Tokens.gap}) {
@@ -430,13 +578,19 @@ export struct HealthWorkspacePage {
               }.width('100%').alignItems(HorizontalAlign.Start)
             }
             GridCol({ span: 1 }) { this.memorySection() }
-            GridCol({ span: 1 }) { this.privacy() }
+            GridCol({ span: 1 }) {
+              Column({ space: 14 }) {
+                this.healthKitSyncSection()
+                this.privacy()
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }
           }.width('100%')
         } else {
           this.suggestions()
           this.reportsSection()
           this.conversationSection()
           this.memorySection()
+          this.healthKitSyncSection()
           this.privacy()
         }
       }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.page,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})

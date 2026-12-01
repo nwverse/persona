@@ -56,6 +56,7 @@ import { extensionIcon } from '../design/ExtensionIcons';
 import type { ExtensionUINavigationEffect } from '../models/ExtensionUI';
 import { ComputerScreenPage } from '../components/ComputerScreenPage';
 import { isPairingAddress } from '../core/WireCompatibility';
+import { decodeContinuationState } from '../core/ContinuationState';
 import { detectBarcode, scanBarcode, scanCore } from '@kit.ScanKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { RemoteDocumentPage } from '../components/RemoteDocumentPage';
@@ -1650,6 +1651,7 @@ struct Index {
     Haptics.selection();
     if (!this.showFoldInspector()) this.setFoldInspectorOpen(true);
     this.foldWorkbenchTab = tab;
+    this.model.continuationWorkbenchTab = tab;
     this.foldWorkbenchTabSignal++;
   }
   private handleFoldKeyEvent(event: KeyEvent): void {
@@ -1859,6 +1861,7 @@ struct Index {
     if (this.meetingServices.pendingOpen && this.model.ready) { this.consumeMeetingReminder(); return; }
     if (this.model.projectsRequested && this.model.ready) { this.consumeProjectLaunch(); return; }
     if (this.model.pendingXiaoYiRoute && this.model.ready) { this.consumeXiaoYiRoute(); return; }
+    if (this.model.pendingContinuation && this.model.ready) { this.consumeContinuation(); return; }
     if (intent !== this.navigationIntent) this.savePath();
     if (this.model.section === 2 && !this.model.inboxPageVisible() || this.model.section === 5 && !this.model.todosPageVisible() || this.model.section === 6 && !this.model.knowledgePageVisible()) {
       this.openSpace('persona');
@@ -1880,6 +1883,37 @@ struct Index {
   }
   @Monitor('model.pairingLink') pairingChanged(): void { this.consumePairingLink(); }
   @Monitor('model.notificationTarget') notificationChanged(): void { this.consumeNotification(); }
+  @Monitor('model.pendingContinuation', 'model.ready', 'model.profile') continuationChanged(): void { this.consumeContinuation(); }
+  private consumeContinuation(): void {
+    if (!this.model.pendingContinuation || !this.model.ready) return;
+    const state = decodeContinuationState(this.model.pendingContinuation);
+    if (!state) { this.model.pendingContinuation = ''; return; }
+    if (state.demoMode && !this.model.demo && !this.model.profile.id) {
+      this.model.useDemo();
+    }
+    if (!this.model.profile.id || this.navigationRestoredScope !== this.model.scope()) return;
+    this.model.pendingContinuation = '';
+    this.spacesShown = false;
+    this.phoneSettingsShown = false;
+    const sectionSpaces: readonly string[] = ['persona', 'agents', 'inbox', 'settings', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications'];
+    if ((state.routeKind === 'session' || state.routeKind === 'conversation') && state.machineId && state.sessionId) {
+      const pool = state.routeKind === 'session' ? this.model.sessions : this.model.conversations;
+      const target = pool.find((item: ResourceRow) => item.machine === state.machineId && (item.session || item.id) === state.sessionId);
+      if (target) {
+        this.openPickedChat(target);
+      } else if (state.section >= 0 && state.section < sectionSpaces.length) {
+        this.openSpace(sectionSpaces[state.section]);
+      }
+    } else if (state.section >= 0 && state.section < sectionSpaces.length) {
+      this.openSpace(sectionSpaces[state.section]);
+    }
+    if (state.workbenchTab > 0 && this.wide() && this.foldLayout.supportsInspector) {
+      this.switchFoldWorkbenchTab(state.workbenchTab);
+    }
+    if (state.draftPreview && !this.model.draft.trim()) {
+      this.model.updateDraft(state.draftPreview);
+    }
+  }
   @Monitor('model.pendingXiaoYiRoute', 'model.ready') xiaoYiRouteChanged(): void { this.consumeXiaoYiRoute(); }
   private consumeXiaoYiRoute(): void {
     if (!this.model.pendingXiaoYiRoute || !this.model.ready) return;
@@ -1891,6 +1925,10 @@ struct Index {
     this.model.pendingXiaoYiRoute = '';
     this.spacesShown = false;
     this.phoneSettingsShown = false;
+    if (dest === 'usage') {
+      this.tokenUsageOpen = true;
+      return;
+    }
     if (dest === 'assistant') {
       this.openSpace('persona');
       return;
