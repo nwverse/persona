@@ -121,3 +121,8 @@ Do not apply new-park lead-time validation again to an accepted runtime deadline
 restart recovery. Preserve its instant and test both the last minute and an already expired deadline.
 A runtime owner wait must also reach the existing cardless supervisor handoff when its stopped-turn judgment
 never arrives; an external approval not observed by the system is not proof that the owner has not approved it.
+
+Before adding a provider observer, check whether its notification already enters the Inbox. Distinguish raw
+collector events, published connector feed, host Inbox rows, matched forwarding receipts and supervisor delivery.
+An exact external-wait object link can reuse the existing Inbox ledger; a notification is evidence to verify,
+not permission to resume a parked worker. Keep provider-specific filtering and identity mapping in its connector.

@@ -98,6 +98,13 @@ delivery can be arranged, the item stays in Needs you. Existing Lark topic links
 
 After exact links, forwarding can also use a recent outbound message from a task's Agent in the same Lark chat.
 This follows the chat reply relay setting, mutes, and owner takeover. The Inbox's existing task judge comes last.
+For an explicit external wait, a notification's title or body can supply the same exact object URL when its
+connector metadata does not. A still-parked task's matching event goes to the supervisor with the original untrusted
+evidence; it does not restart the worker, end parking, or count as approval. Existing freshness, ambiguity,
+visibility, self-message and delivery-receipt guards still apply. Bare numbers without a provider/object identity
+are insufficient. A connector must publish the relevant event into the Inbox before matching can occur; source
+filtering is separate from task routing.
+
 With forwarding enabled, a high-confidence match requires evidence from the task and a quote from the Inbox item.
 A lower-confidence match remains visible as a related task. The judgement belongs to that version of the event.
 

@@ -474,7 +474,17 @@ func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) 
 	} else if ambiguous {
 		return todoForwardMatch{}, false
 	}
-	if m, found, ambiguous := idx.matchCandidates(links, idx.waiting, todoForwardMatchLink); found {
+	// A platform notification may carry the exact awaited object link only in its text. Use those links solely
+	// for explicit waits, never as a general inferred task assignment or as proof that the event succeeded.
+	waitLinks := slices.Clone(links)
+	for _, text := range []string{it.Title, it.Preview, it.Body, it.Context} {
+		for _, raw := range inboxTaskURL.FindAllString(text, -1) {
+			if key := inboxForwardLink(raw); key != "" && !slices.Contains(waitLinks, key) {
+				waitLinks = append(waitLinks, key)
+			}
+		}
+	}
+	if m, found, ambiguous := idx.matchCandidates(waitLinks, idx.waiting, todoForwardMatchLink); found {
 		_, since := inboxForwardWait(m.todo)
 		if !it.UpdatedAt.IsZero() && !it.UpdatedAt.Before(since) {
 			m.wait = true
@@ -1322,6 +1332,11 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 
 	if pending != nil && pending.MachineID != "" && pending.SessionID != "" {
 		return s.retryUncertainInboxForward(ctx, t, canonicalURL, envelope, *pending, clientMsgID)
+	}
+
+	// An event is evidence for the supervisor to verify, not authorization to restart a parked worker.
+	if t.Supervision != nil && t.Supervision.parking() != nil {
+		return s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, reviewParked)
 	}
 
 	resolved := s.resolveLatestBoundAgent(ctx, t)
