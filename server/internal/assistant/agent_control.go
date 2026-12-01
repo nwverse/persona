@@ -1082,7 +1082,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		} else if deployment := reportedDeploymentWait(waiting); deployment != nil {
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: clip(oneLine(waiting), 600)}
-		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) {
+		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) &&
+			!containsAny(strings.ToLower(waiting), []string{"owner decision", "user decision", "owner approval", "user approval", "用户决定", "用户批准", "用户拍板"}) { // i18n-ignore: literal Agent owner-action inputs.
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clip(oneLine(waiting), 600)}
 		}

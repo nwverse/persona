@@ -19,6 +19,9 @@ func reportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.
 	if len(dates) == 1 {
 		at, err := time.Parse(time.RFC3339, dates[0])
 		if len(dates[0]) == len(time.DateOnly) {
+			if reportWaitClock.MatchString(text) {
+				return time.Time{}, false
+			} // Do not discard a separate clock.
 			at, err = time.ParseInLocation(time.DateOnly, dates[0], loc)
 		}
 		return at, err == nil
@@ -32,7 +35,7 @@ func reportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.
 		return time.Time{}, false
 	}
 	clocks := reportWaitClock.FindAllStringSubmatch(text, -1)
-	if len(clocks) != 1 {
+	if len(clocks) != 1 || strings.Contains(text, clocks[0][0]+":") {
 		return time.Time{}, false
 	}
 	local := now.In(loc)

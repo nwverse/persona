@@ -75,6 +75,7 @@ func TestReportedWaitClockIsConservative(t *testing.T) {
 		{"需主对话在 21:50 后读回完整 1 小时窗口", true}, // i18n-ignore: reproduces Agent input.
 		{"Wait until 21:50 for the supervisor to verify", true}, {"Waiting for a reply", false},
 		{"Wait until 20:50", false}, {"Wait between 21:10 and 21:50", false}, {"Wait 21:10,21:50", false}, {"Build finished at 21:50", false}, {"Wait 1 hour", false},
+		{"Wait until 21:50:30", false}, {"Wait until 2026-12-02 21:50", false},
 	} {
 		at, ok := reportedWaitDeadline(tc.text, now, loc)
 		if ok != tc.ok || ok && at.In(loc).Format("15:04") != "21:50" {
@@ -90,6 +91,7 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 		"Wait 1 hour for the supervisor to verify",
 		"Wait between 21:10 and 21:50 for the supervisor to verify",
 		"Wait for upstream merge of https://github.com/example/project/pull/42 after I finish my review",
+		"Wait for user approval of upstream merge of https://github.com/example/project/pull/42",
 	} {
 		t.Run(text, func(t *testing.T) {
 			s, f, task, c, now := runtimeWaitFixture(t)
