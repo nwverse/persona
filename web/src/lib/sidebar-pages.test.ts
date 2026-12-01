@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // The sidebar's pages as arranged in Settings › General › Sidebar pages: the order, the list and More, the defaults for new pages.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { arrangePages, EXTENSION_CAP, getSidebarPrefs, inList, movePage, ordered, parsePrefs, resetSidebarPrefs, setPageGroup, setPageOrder, setPageShown, showTurnedOnPage, type SidebarPrefs } from "./sidebar-pages";
+import { arrangePages, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, inList, movePage, ordered, parsePrefs, resetSidebarPrefs, setPageGroup, setPageOrder, setPageShown, showTurnedOnPage, type SidebarPrefs } from "./sidebar-pages";
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
 const pages = (...ks: string[]) => ks.map((k) => ({ k }));
@@ -149,5 +149,16 @@ describe("a page turned on in Settings (the owner, 2026-12-01)", () => {
     showTurnedOnPage("starred");
     showTurnedOnPage("workspace-board");
     expect(getSidebarPrefs()).toMatchObject({ shown: [], hidden: ["starred"], assign: { "workspace-board": "u:work" } });
+  });
+});
+
+describe("a page taken out of its group", () => {
+  it("goes back where the default puts it, the other moves kept", () => {
+    setPageGroup("settings", "u:work");
+    setPageGroup("kb", "u:work");
+    clearPageGroup("settings");
+    expect(getSidebarPrefs().assign).toEqual({ kb: "u:work" });
+    clearPageGroup("settings");
+    expect(getSidebarPrefs().assign).toEqual({ kb: "u:work" });
   });
 });

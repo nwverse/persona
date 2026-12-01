@@ -2,10 +2,10 @@
 // everyday pages on top (Overview, Inbox, To-dos), the user's own groups and the extensions' under their titles, and
 // every other page under More, folded. A page's right-click (⋯ on touch) moves it to another group, a new one, More or
 // the top; a group's renames or deletes it. The arrangement is the hub's navigation `pages` (lib/sidebar-pages.ts), so
-// every device shows the same; the pages used now and then are the assistant menu's (SidebarParts MENU_PAGES).
+// every device shows the same.
 import { memo, useRef, useState } from "react";
 import { t } from "../i18n";
-import { removePageGroup, setPageGroup, setPageShown, type PageSection, type SidebarPrefs } from "../lib/sidebar-pages";
+import { clearPageGroup, removePageGroup, setPageGroup, setPageShown, type PageSection, type SidebarPrefs } from "../lib/sidebar-pages";
 import { useFolded } from "../lib/use-folded";
 import { cx, Menu, type MenuItem } from "../ui/atoms";
 import { contextMenuProps } from "../ui/context-menu";
@@ -81,7 +81,8 @@ export const SidebarPageList = memo(function SidebarPageList({ list, reg, hover,
     return now.more.some((p) => p.k === k) ? MORE_GROUP : now.groups.find((g) => g.pages.some((p) => p.k === k))?.id ?? "";
   };
   const moveTo = (k: string, id: string) => {
-    if (id === MORE_GROUP) return setPageShown(k, false);
+    // out of its group too: Settings is never hidden, so for it leaving the group is what puts it under More
+    if (id === MORE_GROUP) return void (clearPageGroup(k), setPageShown(k, false));
     setPageShown(k, true);
     setPageGroup(k, id);
   };

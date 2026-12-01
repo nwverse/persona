@@ -18,7 +18,7 @@ import type { AssistantInfo, Session } from "../lib/types";
 import { eventChord, getBindings, matchShortcut } from "../lib/shortcuts";
 import { checkBinding } from "../lib/shortcut-catalog";
 import { useShortcuts } from "../lib/use-shortcuts";
-import { initI18n, t } from "../i18n";
+import { initI18n } from "../i18n";
 import { NavGrid, Sidebar, SidebarRail, useNavPages } from "./Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,14 +30,7 @@ const flush = async () => {
 };
 const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.getAttribute("aria-label") === name || b.textContent?.trim() === name);
 const sectionBody = (title: string) => button(title)!.closest(".mt-1, .mt-3")!.querySelector("[inert], .flex.flex-col") as HTMLElement;
-/** The sidebar's head: the assistant's menu, whose rows hold the pages used now and then (Scheduled tasks, Knowledge,
- *  Machines, Settings); its chunk loads on the first click. */
-const headMenu = async () => {
-  act(() => host.querySelector<HTMLElement>("[data-assistant-switcher]")!.click());
-  await act(() => vi.dynamicImportSettled());
-  await flush();
-  return [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
-};
+/** Closes an open menu (Escape). */
 const closeHeadMenu = async () => {
   act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   await flush();
@@ -92,26 +85,24 @@ describe("folding the whole sidebar", () => {
     expect(localStorage.getItem(COLLAPSED_KEY)).toBe("1");
   });
 
-  it("the rail keeps the daily pages as icons, the others in its head's menu, and its own way back", async () => {
+  it("the rail keeps the daily pages as icons, the others behind its More, and its own way back", async () => {
     act(() => root.render(<SidebarRail route={{ name: "settings" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const links = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
     expect(links).toEqual(expect.arrayContaining(["总览", "收件箱", "待办"]));
-    // the pages used now and then are not repeated as icons: they are the head's menu, as in the open sidebar
+    // the pages used now and then wait under More, folded as in the open sidebar: no icons of their own
     for (const name of ["定时任务", "知识库", "机器", "设置"]) expect(host.querySelector(`a[aria-label="${name}"]`)).toBeNull();
     // the main chat stands above the pages, in the open sidebar's order
     const main = host.querySelector<HTMLAnchorElement>('a[aria-label="主对话"]')!;
     expect(main.closest("nav")).toBeNull();
     expect(main.compareDocumentPosition(host.querySelector("nav")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // the open Settings lights the head, which names it in its tooltip
-    const head = host.querySelector<HTMLElement>("[data-assistant-switcher]")!;
-    expect(head.getAttribute("aria-current")).toBe("page");
-    expect(head.title).toContain("设置");
     expect(host.textContent).toBe(""); // icons only: no labels, no numbers
-    const rows = await headMenu();
-    expect(rows.slice(0, 4).map((r) => r.textContent)).toEqual(["定时任务", "知识库", "机器", "设置"]);
-    // only the open page's row shows its check (the row's last icon; its first is the page's own)
-    expect(rows.slice(0, 4).map((r) => r.querySelector(":scope > svg:last-child")?.getAttribute("class")?.includes("invisible"))).toEqual([true, true, true, false]);
+    // the rail's More lists them
+    const more = host.querySelector<HTMLButtonElement>('nav button[aria-haspopup="menu"]')!;
+    act(() => more.click());
+    await flush();
+    const rows = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].map((r) => r.textContent);
+    expect(rows).toEqual(expect.arrayContaining(["定时任务", "知识库", "机器", "设置"]));
     await closeHeadMenu();
     const open = button("展开侧边栏")!;
     expect(open.getAttribute("aria-expanded")).toBe("false");
@@ -212,36 +203,25 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
     });
   });
 
-  // the pages used now and then are rows of the head's menu, with their full names; the others are the page list's rows,
-  // under their full names too (the short ones are the drawer's grid's)
-  const inMenu = ["/routines", "/kb", "/machines"];
-  it.each(locales)("lists the pages by their full names on the desktop, in the head's menu and on the icon rail in $lang", async ({ lang, full }) => {
+  // every page is a row of the page list under its full name (the short ones are the drawer's grid's), and an icon on the
+  // rail named in full
+  it.each(locales)("lists the pages by their full names on the desktop and on the icon rail in $lang", async ({ lang, full }) => {
     await initI18n(lang);
-    // More open, so the pages waiting under it (Health) are drawn too, in the list and on the rail
+    // More open, so the pages waiting under it (Health, Scheduled tasks, Knowledge, Machines) are drawn too, in the list
+    // and on the rail
     localStorage.setItem("fold:pages:more", "0");
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     paths.forEach((path, i) => {
-      if (inMenu.includes(path)) {
-        expect(host.querySelector(`a[href="${path}"]`)).toBeNull();
-        return;
-      }
       const link = pageLink(path);
       expect(link.closest("[data-page-list]")).not.toBeNull();
       expect(link.textContent).toBe(full[i]);
       expect(link.getAttribute("aria-current")).toBe(i === 0 ? "page" : null);
     });
-    const rows = await headMenu();
-    expect(rows.slice(0, 4).map((r) => r.textContent)).toEqual([...paths.flatMap((path, i) => (inMenu.includes(path) ? [full[i]] : [])), t("sidebar.nav_settings")]);
-    await closeHeadMenu();
 
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     paths.forEach((path, i) => {
-      if (inMenu.includes(path)) {
-        expect(host.querySelector(`a[href="${path}"]`)).toBeNull();
-        return;
-      }
       const link = pageLink(path);
       expect(link.textContent).toBe("");
       expect(link.title).toBe(full[i]);

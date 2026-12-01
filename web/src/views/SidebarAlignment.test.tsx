@@ -82,7 +82,7 @@ afterEach(() => {
 
 describe("sidebar alignment (#14892)", () => {
   it("keeps the drawer's page grid's More free of a visible count while its aria-label says how many it holds, and the list's More too", async () => {
-    // put away two of the grid's pages, and two the head's menu holds (they stay there, not under More)
+    // put away four pages: two of the daily ones and two of those used now and then
     setPageShown("inbox", false);
     setPageShown("todos", false);
     setPageShown("kb", false);
@@ -98,7 +98,7 @@ describe("sidebar alignment (#14892)", () => {
     expect(more).not.toBeNull();
     expect(more.textContent?.trim()).toBe(t("sidebar.more_pages"));
     expect(more.textContent).not.toMatch(/\d/);
-    expect(more.getAttribute("aria-label")).toBe(t("sidebar.more_pages_count", { count: 2 }));
+    expect(more.getAttribute("aria-label")).toBe(t("sidebar.more_pages_count", { count: 4 }));
     expect(more.querySelectorAll("svg").length).toBe(1);
     expect(grid.querySelector('a[href="/inbox"]')).toBeNull();
     expect(grid.querySelector('a[href="/todos"]')).toBeNull();
@@ -106,8 +106,7 @@ describe("sidebar alignment (#14892)", () => {
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const items = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent);
-    expect(items).toEqual(expect.arrayContaining([t("sidebar.nav_inbox"), t("sidebar.nav_todos")]));
-    expect(items).not.toContain(t("sidebar.nav_kb"));
+    expect(items).toEqual(expect.arrayContaining([t("sidebar.nav_inbox"), t("sidebar.nav_todos"), t("sidebar.nav_kb"), t("sidebar.nav_routines")]));
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     await flush();
 
@@ -121,8 +120,8 @@ describe("sidebar alignment (#14892)", () => {
     expect(heading.textContent).not.toMatch(/\d/);
     act(() => heading.click());
     const rows = [...host.querySelectorAll('[data-page-group="more"] a')].map((a) => a.textContent?.trim());
-    expect(rows).toEqual(expect.arrayContaining([t("sidebar.nav_inbox"), t("sidebar.nav_todos")]));
-    expect(rows).not.toContain(t("sidebar.nav_kb"));
+    // with the pages used now and then, which wait there until put in the list
+    expect(rows).toEqual(expect.arrayContaining([t("sidebar.nav_inbox"), t("sidebar.nav_todos"), t("sidebar.nav_kb"), t("sidebar.nav_settings")]));
   });
 
   it("aligns the paged session tally row with group headers and session rows via px-2", async () => {

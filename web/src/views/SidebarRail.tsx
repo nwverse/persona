@@ -11,7 +11,7 @@ import { StatusMark } from "../ui/StatusMark";
 import { Icon } from "../ui/icons";
 import { formatChord, jumpHint, useBindings } from "../lib/shortcuts";
 import { takeFocusHandoff, toggleSidebarColumn } from "../lib/layout";
-import { CURRENT_ROW, DOT_CLASS, morePagesMenu, pageLabel, type NavPage, pageIconStyle, splitMenuPages, useActiveKey, useGo, useNavPages } from "./SidebarParts";
+import { CURRENT_ROW, DOT_CLASS, morePagesMenu, pageLabel, type NavPage, pageIconStyle, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { AssistantSwitcher } from "./AssistantSwitcher";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { useSidebarPrefs } from "../lib/sidebar-pages";
@@ -71,14 +71,11 @@ const RAIL_ITEM = "touch-hit relative flex size-9 shrink-0 items-center justify-
  * conversations are what fold away; ⌘K finds any of them.
  */
 export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean }) {
-  const { phase, online, total, main, pages: allPages, more: allMore, sections } = useNavPages();
-  // the open sidebar's order, standing up: the assistant (its menu holds the pages used now and then), search, the main
-  // chat and a new chat, then the pages in the open sidebar's groups, a line between groups (P-D4); a folded group's
-  // pages and More wait behind the rail's More; the menu's pages are not repeated as icons
-  const { menuPages } = splitMenuPages(allPages, allMore);
+  const { phase, online, total, main, more: allMore, sections } = useNavPages();
+  // the open sidebar's order, standing up: the assistant, search, the main chat and a new chat, then the pages in the
+  // open sidebar's groups, a line between groups (P-D4); a folded group's pages and More wait behind the rail's More
   const prefs = useSidebarPrefs();
-  const { gridPages, gridMore } = splitMenuPages(sections.find((g) => !g.id)?.pages ?? [], allMore);
-  const { runs, tucked: more } = railPageRuns(arrangePageList(sections, gridPages, gridMore, prefs));
+  const { runs, tucked: more } = railPageRuns(arrangePageList(sections, sections.find((g) => !g.id)?.pages ?? [], allMore, prefs));
   const hasAssistant = useStore((s) => Boolean(s.assistant));
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
@@ -115,7 +112,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
         </div>
       )}
       <div className="mt-1 flex flex-col items-center gap-0.5">
-        <AssistantSwitcher compact phase={phase} online={online} total={total} route={route} pages={menuPages} activeKey={activeKey} />
+        <AssistantSwitcher compact phase={phase} online={online} total={total} route={route} />
         {!hideCollapse && (
           <button type="button" onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} (${jumpHint(bindings)})`} className={cx(RAIL_ITEM, "mt-1 text-ink-3 hover:bg-hover hover:text-ink")}>
             <Icon name="search" size={15} stroke={1.8} />

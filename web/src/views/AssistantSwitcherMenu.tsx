@@ -30,7 +30,7 @@ interface SidebarProps extends ListProps {
   mode: "sidebar";
   hasAssistant: boolean;
   otherHubs: MenuItem[];
-  /** The pages used now and then (SidebarParts.tsx MENU_PAGES): rows under the assistants; Settings is one of them. */
+  /** Pages drawn as rows under the assistants (none from the sidebar now: every page is in its list); Settings has its own row unless one of them is Settings. */
   pages?: readonly NavPage[];
   /** The sidebar's open row, so the page open now is checked. */
   activeKey?: string;

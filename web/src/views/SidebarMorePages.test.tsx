@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // The pages put away in Settings › General › Sidebar pages wait under More (docs/web/web.md "The sidebar's pages"): a
-// fold at the end of the page list, folded until opened and kept open while one of its pages is open; the pages used now
-// and then (Scheduled tasks, Knowledge, Machines, Settings) are rows of the head's assistant menu wherever they were
-// arranged. The rail and the settings list follow the same choices; the rail and a phone's grid keep a More menu.
+// fold at the end of the page list, folded until opened and kept open while one of its pages is open. The pages used
+// now and then (Scheduled tasks, Knowledge, Machines, Settings) wait there too until the user puts them in the list (the
+// owner, 2026-12-01). The rail and the settings list follow the same choices; the rail and a phone's grid keep a More menu.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +11,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { setSidebarCollapsed } from "../lib/layout";
-import { getSidebarPrefs, resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
+import { getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
 import { reset } from "../lib/store";
 import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { NavGrid, Sidebar, SidebarRail } from "./Sidebar";
@@ -62,6 +62,8 @@ afterEach(() => {
 
 describe("更多 in the sidebar", () => {
   it("is not there while every page is in the list", async () => {
+    for (const k of ["routines", "kb", "machines"]) setPageShown(k, true);
+    setPageGroup("settings", ""); // Settings is never hidden or shown by choice: put on top by its group
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     expect(moreButton()).toBeUndefined();
@@ -86,10 +88,12 @@ describe("更多 in the sidebar", () => {
     expect(pageLinks()).not.toContain("待办");
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
-    expect(moreRows()).toEqual(["收件箱", "待办"]);
+    expect(moreRows()).toEqual(["定时任务", "机器", "设置", "收件箱", "待办", "知识库"]);
     expect(localStorage.getItem("fold:pages:more")).toBe("0");
-    // a page of the head's menu stays there when put away; Settings is there too
-    expect((await headMenuRows()).slice(0, 4)).toEqual(["定时任务", "知识库", "机器", "设置"]);
+    // the head's assistant menu lists no pages, only its own Settings row
+    const head = await headMenuRows();
+    expect(head).toContain("设置");
+    expect(head).not.toContain("定时任务");
   });
 
   it("is open while one of its pages is open, that page's row current, without keeping the fold open", async () => {
@@ -117,9 +121,7 @@ describe("更多 in the sidebar", () => {
     expect(pageLinks()).not.toContain("收件箱");
     act(() => moreButton()!.click());
     await flush();
-    expect(moreRows()).toContain("收件箱");
-    // Knowledge, put away too, and Settings are the head menu's
-    expect(await headMenuRows()).toEqual(expect.arrayContaining(["知识库", "设置"]));
+    expect(moreRows()).toEqual(expect.arrayContaining(["收件箱", "知识库", "设置"]));
   });
 
   it("is a ⋯ on the rail that lists them", async () => {
@@ -129,7 +131,8 @@ describe("更多 in the sidebar", () => {
     const labels = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
     expect(labels).not.toContain("收件箱");
     const more = host.querySelector<HTMLButtonElement>('nav button[aria-haspopup="menu"]')!;
-    expect(more.getAttribute("aria-label")).toBe("更多（1 个页面）");
+    // Inbox, put away, and the pages used now and then
+    expect(more.getAttribute("aria-label")).toBe("更多（5 个页面）");
     act(() => more.click());
     await flush();
     expect(menuRows()).toContain("收件箱");

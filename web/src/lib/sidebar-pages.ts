@@ -255,6 +255,15 @@ export function removePageGroup(id: string) {
   save({ ...p, groups: (p.groups ?? []).filter((g) => g.id !== id), assign, removed: id.startsWith("u:") ? p.removed : [...(p.removed ?? []).filter((g) => g !== id), id] });
 }
 
+/** Takes page `k` out of the group it was moved to, back where the default puts it. */
+export function clearPageGroup(k: string) {
+  const p = getSidebarPrefs();
+  if (p.assign?.[k] === undefined) return;
+  const assign = { ...p.assign };
+  delete assign[k];
+  save({ ...p, assign });
+}
+
 /** Moves page `k` into group `id` ("" Pages). */
 export function setPageGroup(k: string, id: string) {
   const p = getSidebarPrefs();

@@ -47,26 +47,6 @@ const BUILT_IN: Partial<typeof ALL_PAGES> = HEALTH ? ALL_PAGES : Object.fromEntr
 const MENU_PAGES = { 定时任务: "routines", 知识库: "kb", 机器: "machines", 设置: "settings" } as const;
 const EXTENSIONS = ["Garden", "Notes", "Odd"];
 const hues = () => [...host.querySelectorAll<HTMLElement>("[style]")].map((el) => el.style.color).filter((c) => c.includes("--hue-"));
-const menuRow = (label: string) => [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find((r) => r.textContent?.startsWith(label))!;
-/** A menu row's icon color: the style on its svg or on a box around it inside the row ("" for the neutral ink). */
-const rowHue = (row: HTMLElement) => {
-  for (let el: Element | null = row.querySelector("svg"); el && el !== row; el = el.parentElement) {
-    const color = (el as HTMLElement | SVGElement).style.color;
-    if (color) return color;
-  }
-  return "";
-};
-/** The sidebar head's assistant menu, opened: its chunk loads on the first click. */
-const openHeadMenu = async () => {
-  act(() => host.querySelector<HTMLElement>("[data-assistant-switcher]")!.click());
-  await act(() => vi.dynamicImportSettled());
-  await flush();
-};
-const closeMenu = async () => {
-  act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-  await flush();
-};
-
 function DrawerPages({ active = "home" }: { active?: string }) {
   const { pages, more } = useNavPages();
   return <NavGrid pages={pages} more={more} activeKey={active} go={() => () => {}} />;
@@ -92,7 +72,7 @@ afterEach(() => {
 });
 
 describe("Monochrome (the default)", () => {
-  it("draws the sidebar's page list and head menu as before: the quiet ink, the open one's ink, no style", async () => {
+  it("draws the sidebar's page list as before: the quiet ink, the open one's ink, no style", async () => {
     act(() => root.render(<Sidebar route={{ name: "inbox" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     // the built-in pages' rows and the extensions' alike
@@ -103,9 +83,11 @@ describe("Monochrome (the default)", () => {
       expect(box.hasAttribute("style"), label).toBe(false);
     }
     expect(hues()).toEqual([]);
-    await openHeadMenu();
-    for (const label of Object.keys(MENU_PAGES)) expect(rowHue(menuRow(label)), label).toBe("");
-    await closeMenu();
+    // the pages used now and then, under More (open) with the others
+    for (const label of Object.keys(MENU_PAGES)) {
+      expect(iconBox(label).closest('[data-page-group="more"]'), label).not.toBeNull();
+      expect(iconBox(label).hasAttribute("style"), label).toBe(false);
+    }
     expect(localStorage.getItem("persona.sidebar-icons")).toBeNull();
   });
 
@@ -180,15 +162,13 @@ describe("Colored", () => {
     expect(colors).not.toContain("red");
   });
 
-  it("colors the pages in the head's menu and under More too; the open one keeps its ink", async () => {
+  it("colors the pages under More too; the open one keeps its ink", async () => {
     setPageShown("todos", false);
     setPageShown("inbox", false);
     act(() => root.render(<Sidebar route={{ name: "kb" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
-    // the pages used now and then, in the head's menu: the open one (Knowledge) keeps the open row's ink
-    await openHeadMenu();
-    for (const [label, key] of Object.entries(MENU_PAGES)) expect(rowHue(menuRow(label)), label).toBe(key === "kb" ? "" : `var(--hue-${PAGE_COLORS[key]})`);
-    await closeMenu();
+    // the pages used now and then, under More: the open one (Knowledge) keeps the open row's ink
+    for (const [label, key] of Object.entries(MENU_PAGES)) expect(iconBox(label).style.color, label).toBe(key === "kb" ? "" : `var(--hue-${PAGE_COLORS[key]})`);
     // the daily pages put away under the list's More (open)
     expect(iconBox("收件箱").closest('[data-page-group="more"]')).not.toBeNull();
     expect(iconBox("收件箱").style.color).toBe("var(--hue-orange)");

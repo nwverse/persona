@@ -185,20 +185,6 @@ export function useNavPages() {
   return { phase, online, total, main, pages, sections, more, all, starredKnown };
 }
 
-/** The pages the assistant's menu at the head holds, in its order: set up now and then, not checked every day. */
-export const MENU_PAGES = ["routines", "kb", "machines", "settings"] as const;
-const IN_MENU = new Set<string>(MENU_PAGES);
-
-/** Splits the Pages group (and its More) into the grid's pages and the head menu's (MENU_PAGES, wherever they were arranged). */
-export function splitMenuPages(pages: NavPage[], more: NavPage[]): { gridPages: NavPage[]; gridMore: NavPage[]; menuPages: NavPage[] } {
-  const all = [...pages, ...more];
-  return {
-    gridPages: pages.filter((p) => !IN_MENU.has(p.k)),
-    gridMore: more.filter((p) => !IN_MENU.has(p.k)),
-    menuPages: MENU_PAGES.flatMap((k) => all.filter((p) => p.k === k)),
-  };
-}
-
 /** The pages under "More" as menu rows (the phone's grid, the rail): a choice opens the page, then `onNavigate`
  *  (the phone's drawer closes, as it does for a tap on any other page). */
 export function morePagesMenu(more: NavPage[], activeKey: string, onNavigate?: () => void): MenuItem[] {

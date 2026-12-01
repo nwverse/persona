@@ -54,8 +54,7 @@ export function switchAssistant(m: Manager, route: Route) {
   toast(t("sidebar.switched_to", { name: m.name }), "ok");
 }
 
-/** `pages`: the pages the menu holds as rows (Scheduled tasks, Knowledge, Machines, Settings: SidebarParts.tsx MENU_PAGES),
- *  `activeKey` the open one's key. */
+/** `pages`: pages the menu holds as rows (none now: every page is in the sidebar's list), `activeKey` the open one's key. */
 type SwitcherProps = { phase: ConnPhase; online: number; total: number; route: Route; pages?: NavPage[]; activeKey?: string; /** The folded sidebar's rail: the face alone opens the same menu. */ compact?: boolean };
 const NO_BADGES: Record<string, number> = {};
 const NO_PAGES: NavPage[] = [];
