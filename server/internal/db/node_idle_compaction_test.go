@@ -250,7 +250,7 @@ func TestNodeAgyIdleRetryStateRoundTrip(t *testing.T) {
 		raw  string
 	}{
 		{"older_node", ""},
-		{"latched", `{"last_attempt":"2026-12-01T01:00:00Z","failures":3,"until":"2026-12-03T01:00:00Z","scope":"agy/agy","starts":["2026-12-01T01:00:00Z"]}`},
+		{"latched", `{"last_attempt":"2026-12-01T01:00:00Z","failures":3,"until":"2026-12-03T01:00:00Z","scope":"agy/agy","quota_failures":2,"quota_failed_at":"2026-12-01T01:00:00Z","cooldown_until":"2026-12-01T01:30:00Z","probe_until":"2026-12-01T01:45:00Z","recovered_at":"2026-12-01T01:46:00Z","starts":["2026-12-01T01:00:00Z"]}`},
 		{"zero_updated_at", `{}`},
 		{"cleared", ""},
 		{"null", "null"},

@@ -3,9 +3,12 @@ package node
 import (
 	"encoding/json"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -46,8 +49,8 @@ func TestAgyQuotaCoolingSurvivesMetadataRefreshAndRestart(t *testing.T) {
 	n.state = newState()
 	n.state.merge(restored)
 	n.agyIdleSessions = nil
-	for i := 1; i <= 61; i++ {
-		now := base.Add(time.Duration(i) * time.Hour)
+	for i := 1; i < 15; i++ {
+		now := base.Add(time.Duration(i) * time.Minute)
 		row.UpdatedAt = now.Add(-20 * time.Minute)
 		if _, ready := agyIdleReadyNow(n, owner, row, now); ready {
 			t.Fatalf("compact during reset cooling at %s", now)
@@ -56,11 +59,11 @@ func TestAgyQuotaCoolingSurvivesMetadataRefreshAndRestart(t *testing.T) {
 	// Another session sharing the launcher must wait too.
 	other := row
 	other.SessionID = "agy-22222222-2222-2222-2222-222222222222"
-	if !n.agyIdleQuotaCooling(owner, other, base.Add(61*time.Hour)) {
+	if !n.agyIdleQuotaCooling(owner, other, base.Add(14*time.Minute)) {
 		t.Fatal("shared launcher quota not cooled")
 	}
-	if n.agyIdleQuotaCooling(owner, other, base.Add(62*time.Hour)) {
-		t.Fatal("cooldown outlived reset")
+	if n.agyIdleQuotaCooling(owner, other, base.Add(15*time.Minute)) {
+		t.Fatal("provider reset incorrectly extended cooldown")
 	}
 }
 
@@ -75,17 +78,18 @@ func TestAgyQuotaRecoveryStaggersAndCapsAcrossSessionsAndRestart(t *testing.T) {
 		pushAgyRow(t, n, host, row)
 		owner = n.runtimes.ownerOf(row.SessionID)
 	}
-	n.recordAgyIdleQuotaFailure(owner, row, "429 Resets in 1h.", base.Add(-time.Hour))
+	n.recordAgyIdleQuotaFailure(owner, row, "429 Resets in 62h.", base.Add(-15*time.Minute))
 	if !n.reserveAgyRecoveryCompact(owner, row, base) {
 		t.Fatal("first recovery request blocked")
 	}
+	n.finishAgyRecoveryCompact(owner, row, "", base.Add(time.Second))
 	other := row
 	other.SessionID = "agy-22222222-2222-2222-2222-222222222222"
 	n.state.put(other.SessionID, sessionState{Launcher: "agy"})
 	if n.reserveAgyRecoveryCompact(owner, other, base.Add(time.Minute)) {
 		t.Fatal("recovery burst")
 	}
-	if !n.reserveAgyRecoveryCompact(owner, other, base.Add(10*time.Minute)) {
+	if !n.reserveAgyRecoveryCompact(owner, other, base.Add(10*time.Minute+time.Second)) {
 		t.Fatal("staggered request blocked")
 	}
 	if n.reserveAgyRecoveryCompact(owner, row, base.Add(20*time.Minute)) {
@@ -99,7 +103,7 @@ func TestAgyQuotaRecoveryStaggersAndCapsAcrossSessionsAndRestart(t *testing.T) {
 	if n.reserveAgyRecoveryCompact(owner, row, base.Add(30*time.Minute)) {
 		t.Fatal("restart lost hourly cap")
 	}
-	if !n.reserveAgyRecoveryCompact(owner, row, base.Add(time.Hour)) {
+	if !n.reserveAgyRecoveryCompact(owner, row, base.Add(time.Hour+time.Second)) {
 		t.Fatal("rolling hour did not release capacity")
 	}
 }
@@ -140,7 +144,184 @@ func TestAgyQuotaStructuredStartError(t *testing.T) {
 	pushAgyRow(t, n, host, row)
 	h := n.runtimes.ownerOf(row.SessionID)
 	n.recordAgyIdleStartFailure(h, row, &rpc.Error{Code: "usage_limit", Message: "Unavailable", Data: json.RawMessage(`{"resets_at":"2026-12-03T00:00:00Z"}`)}, now)
-	if r := n.agyIdleRetry(row.SessionID); r == nil || !r.Until.Equal(now.Add(48*time.Hour)) {
+	if r := n.agyIdleRetry(row.SessionID); r == nil || !r.Until.Equal(now.Add(48*time.Hour)) || !r.CooldownUntil.Equal(now.Add(15*time.Minute)) {
 		t.Fatalf("structured limit lost reset: %+v", r)
+	}
+}
+
+func TestAgyQuotaManualResetRecoversAtNextSingleProbe(t *testing.T) {
+	n, host, _ := runtimeCompactFixture(t)
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	n.setAgyIdleCompaction(assistantwire.AgyIdleCompaction{Enabled: true, IdleMinutes: 30, ContextTokens: 200000, AssistantIdleMinutes: 30, AssistantContextTokens: 200000})
+	clock := setAgyIdleClock(n, base)
+	ids := []string{runtimeCompactTestID, "agy-22222222-2222-2222-2222-222222222222"}
+	rows := make([]proto.Session, 0, 2)
+	for _, id := range ids {
+		cwd := filepath.Join(n.home, "proj", id)
+		n.state.put(id, sessionState{Launcher: "agy", Cwd: cwd})
+		rows = append(rows, proto.Session{SessionID: id, Launcher: "agy", Cwd: cwd, Status: proto.StatusDone, ContextTokens: 350000, UpdatedAt: base.Add(-time.Hour)})
+	}
+	pushAgyRow(t, n, host, rows...)
+	waitFor(t, "both initial idle observations", func() bool {
+		n.agyIdleMu.Lock()
+		defer n.agyIdleMu.Unlock()
+		for _, row := range rows {
+			st := n.agyIdleSessions[row.SessionID]
+			if st == nil || !st.lastRowTime.Equal(row.UpdatedAt) {
+				return false
+			}
+		}
+		return true
+	})
+	n.agyIdleMu.Lock()
+	n.agyIdleSessions = nil
+	n.agyIdleMu.Unlock()
+	var manuallyReset atomic.Bool
+	host.mu.Lock()
+	host.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.send" && !manuallyReset.Load() {
+			return nil, &rpc.Error{Code: "usage_limit", Message: "HTTP 429: Individual quota reached. Resets in 62h."}
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	host.mu.Unlock()
+	owner := n.runtimes.ownerOf(ids[0])
+	run := func(id string, at time.Time) {
+		t.Helper()
+		clock.set(at)
+		if !n.tryAcquireAgyIdleSlot() {
+			t.Fatal("no idle slot")
+		}
+		n.runAgyIdleCompaction(t.Context(), owner, id)
+	}
+	run(ids[0], base)
+	if got := len(host.got("session.send")); got != 1 {
+		t.Fatalf("first quota attempt=%d", got)
+	}
+	// Failed automatic compaction advances row metadata; this must not postpone the 15-minute probe
+	// behind the ordinary 30-minute idle threshold.
+	for i := range rows {
+		rows[i].UpdatedAt = base
+		rows[i].Rev = 2
+	}
+	pushAgyRow(t, n, host, rows...)
+	waitFor(t, "failure metadata observed", func() bool {
+		n.agyIdleMu.Lock()
+		defer n.agyIdleMu.Unlock()
+		for _, row := range rows {
+			st := n.agyIdleSessions[row.SessionID]
+			if st == nil || !st.lastRowTime.Equal(base) {
+				return false
+			}
+		}
+		return true
+	})
+	for minute := 1; minute < 15; minute++ {
+		run(ids[1], base.Add(time.Duration(minute)*time.Minute))
+	}
+	if got := len(host.got("session.send")); got != 1 {
+		t.Fatalf("retried while cooling: %d", got)
+	}
+	manuallyReset.Store(true) // Provider now accepts work, but its old 62-hour reset hint remains.
+	run(ids[1], base.Add(15*time.Minute))
+	if got := len(host.got("session.send")); got != 2 {
+		t.Fatalf("manual reset not discovered within cooldown: %d", got)
+	}
+	run(ids[0], base.Add(15*time.Minute))
+	if got := len(host.got("session.send")); got != 2 {
+		t.Fatalf("more than one probe in flight: %d", got)
+	}
+	if err := host.peer.Notify("session.compaction.settled", map[string]any{"session_id": ids[1]}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "successful probe unlocks staggered recovery", func() bool { return !n.agyQuotaWindow(agyIdleQuotaScope(owner, rows[1])).pending() })
+	run(ids[0], base.Add(24*time.Minute))
+	if len(host.got("session.send")) != 2 {
+		t.Fatal("remaining sessions resumed without staggering")
+	}
+	run(ids[0], base.Add(30*time.Minute))
+	if len(host.got("session.send")) != 3 {
+		t.Fatal("remaining session did not resume after successful probe")
+	}
+}
+
+func TestAgyQuotaFailedProbesBackOffToTwoHours(t *testing.T) {
+	n, host, _ := runtimeCompactFixture(t)
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	row := proto.Session{SessionID: runtimeCompactTestID, Launcher: "agy", Status: proto.StatusDone}
+	n.state.put(row.SessionID, sessionState{Launcher: "agy"})
+	pushAgyRow(t, n, host, row)
+	h := n.runtimes.ownerOf(row.SessionID)
+	for i, delay := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour} {
+		n.recordAgyIdleQuotaFailure(h, row, "429 Resets in 1s.", base)
+		retry := n.agyIdleRetry(row.SessionID)
+		if retry.QuotaFailures != i+1 || !retry.CooldownUntil.Equal(base.Add(delay)) {
+			t.Fatalf("failure %d: %+v", i+1, retry)
+		}
+		if n.reserveAgyRecoveryCompact(h, row, base.Add(delay-time.Second)) {
+			t.Fatal("probe before cooldown")
+		}
+		if !n.reserveAgyRecoveryCompact(h, row, base.Add(delay)) {
+			t.Fatal("no probe at cooldown expiry")
+		}
+		if n.reserveAgyRecoveryCompact(h, row, base.Add(delay)) {
+			t.Fatal("second probe admitted")
+		}
+		base = base.Add(delay)
+	}
+}
+
+func TestAgyQuotaLegacyResetIsAdvisoryAndProbeLeaseSurvivesRestart(t *testing.T) {
+	n, host, _ := runtimeCompactFixture(t)
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	row := proto.Session{SessionID: runtimeCompactTestID, Launcher: "agy", Status: proto.StatusDone}
+	n.state.put(row.SessionID, sessionState{Launcher: "agy"})
+	pushAgyRow(t, n, host, row)
+	h := n.runtimes.ownerOf(row.SessionID)
+	n.state.update(row.SessionID, func(st *sessionState) bool {
+		st.AgyIdleRetry = &agyIdleRetryState{Scope: agyIdleQuotaScope(h, row), Until: base.Add(62 * time.Hour), LastAttempt: base.Add(-15 * time.Minute), Failures: 8}
+		return true
+	})
+	if n.agyIdleQuotaCooling(h, row, base) {
+		t.Fatal("legacy provider reset still blocks manual recovery")
+	}
+	if !n.reserveAgyRecoveryCompact(h, row, base) {
+		t.Fatal("legacy reset prevented single probe")
+	}
+	raw, err := json.Marshal(n.state.Sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := map[string]sessionState{}
+	if err = json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	n.state = newState()
+	n.state.merge(restored)
+	if n.reserveAgyRecoveryCompact(h, row, base.Add(time.Minute)) {
+		t.Fatal("restart admitted another probe")
+	}
+}
+
+func TestAgyQuotaConcurrentExpiryOnlyOneProbe(t *testing.T) {
+	n, host, _ := runtimeCompactFixture(t)
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	row := proto.Session{SessionID: runtimeCompactTestID, Launcher: "agy", Status: proto.StatusDone}
+	n.state.put(row.SessionID, sessionState{Launcher: "agy"})
+	pushAgyRow(t, n, host, row)
+	h := n.runtimes.ownerOf(row.SessionID)
+	n.recordAgyIdleQuotaFailure(h, row, "429 Resets in 62h.", base)
+	var admitted atomic.Int32
+	var workers sync.WaitGroup
+	for range 20 {
+		workers.Go(func() {
+			if n.reserveAgyRecoveryCompact(h, row, base.Add(15*time.Minute)) {
+				admitted.Add(1)
+			}
+		})
+	}
+	workers.Wait()
+	if got := admitted.Load(); got != 1 {
+		t.Fatalf("concurrent probes admitted=%d", got)
 	}
 }

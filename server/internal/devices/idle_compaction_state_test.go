@@ -230,7 +230,7 @@ func TestAgyIdleRetryStateSurvivesManagerRestart(t *testing.T) {
 	cfg := MachineConfig{ID: "example-agy-idle-machine"}
 	rowUpdatedAt := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
 	for _, uncompactable := range []map[string]any{
-		{"last_attempt": rowUpdatedAt, "failures": float64(3), "until": rowUpdatedAt, "scope": "agy/agy", "starts": []any{rowUpdatedAt}},
+		{"last_attempt": rowUpdatedAt, "failures": float64(3), "until": rowUpdatedAt, "scope": "agy/agy", "quota_failures": float64(2), "quota_failed_at": rowUpdatedAt, "cooldown_until": rowUpdatedAt, "probe_until": rowUpdatedAt, "recovered_at": rowUpdatedAt, "starts": []any{rowUpdatedAt}},
 		nil,
 	} {
 		state := map[string]any{
