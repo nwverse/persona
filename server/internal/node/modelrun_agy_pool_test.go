@@ -1417,6 +1417,43 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("low effort without model and high-suffixed model without effort both stay warm", func(t *testing.T) {
+		fx := setupFakeAgyWarm(t, nil)
+		got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
+			Launcher: "agy",
+			Effort:   "low",
+			Prompt:   "short-title",
+		})
+		if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):short-title" {
+			t.Fatalf("low effort without model failed: %#v %v", got, err)
+		}
+		got, err = runModelWithNode(t, fx.node, proto.ModelRunParams{
+			Launcher: "agy",
+			Model:    "gemini-4-hydrogen-high",
+			Effort:   "",
+			Prompt:   "suffixed-title",
+		})
+		if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):suffixed-title" {
+			t.Fatalf("high-suffixed model without effort failed: %#v %v", got, err)
+		}
+		sawLowEffort := false
+		sawHighModel := false
+		for _, ev := range readFakeTrace(t, fx.tracePath) {
+			if ev.Mode == "cold" {
+				t.Fatalf("unexpected cold fallback: %+v", ev)
+			}
+			if ev.Method == "session/set_config_option" && ev.Effort == "low" {
+				sawLowEffort = true
+			}
+			if ev.Method == "session/set_model" && ev.Model == "gemini-4-hydrogen-high" {
+				sawHighModel = true
+			}
+		}
+		if !sawLowEffort || !sawHighModel {
+			t.Fatalf("expected warm set_config_option(low)=%v and set_model(high)=%v", sawLowEffort, sawHighModel)
+		}
+	})
 }
 
 // Scenario 7: Key invalidation (oauth token mtime/size + settings.json), short idle TTL auto-eviction,

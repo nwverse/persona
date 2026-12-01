@@ -52,11 +52,7 @@ func (s *Service) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai.R
 			Executor: c.OrchestratorExecutor,
 		}).Normalized()
 	}
-	effortOK := !proto.IsOrchestratorModelID(c.Model) && (slices.Contains(proto.EffortLevels, c.ReasoningEffort) ||
-		(slices.Contains(proto.CodexEffortLevels, c.ReasoningEffort) && s.runLauncherAgent(ctx, c.ViaMachine, c.RunLauncher) == "codex"))
-	if effortOK { // "off" / "none" (and Codex-only levels on non-Codex launchers) defer to the launcher's own default
-		p.Effort = c.ReasoningEffort
-	}
+	p.Effort = s.modelRunEffort(ctx, c, r)
 	_, p.Configured = s.configuredLauncher(ctx, c.ViaMachine, c.RunLauncher)
 	d, _ := ctx.Deadline()
 	p.TimeoutMS = max(time.Until(d).Milliseconds(), 1)
@@ -140,6 +136,65 @@ func (s *Service) runMachineName(ctx context.Context, c ai.Config) string {
 		}
 	}
 	return c.ViaMachine
+}
+
+// modelRunEffort resolves the CLI reasoning effort for one model.run call.
+// For Antigravity (agy), Request.DisableThinking and "off"/"none" map to agy's lowest thinking tier ("low") unless
+// the resolved model ID is an Orchestrator model or encodes a conflicting effort suffix (such as "-medium" or "-high").
+// Non-agy launchers keep their existing effort forwarding unchanged ("off"/"none" and Codex-only levels on non-Codex
+// launchers omit Effort to defer to the launcher's own default).
+func (s *Service) modelRunEffort(ctx context.Context, c ai.Config, r ai.Request) string {
+	effectiveModel := c.Model
+	if effectiveModel == "" {
+		effectiveModel = s.managedLauncherModel(ctx, c.RunLauncher)
+	}
+	if proto.IsOrchestratorModelID(c.Model) || proto.IsOrchestratorModelID(effectiveModel) ||
+		c.OrchestratorPlanner != "" || c.OrchestratorExecutor != "" {
+		return ""
+	}
+	agent := s.runLauncherAgent(ctx, c.ViaMachine, c.RunLauncher)
+	if agent == "agy" && (r.DisableThinking || isThinkingOffEffort(c.ReasoningEffort)) {
+		if me := agyModelEffortSuffix(effectiveModel); me != "" && me != "low" {
+			return ""
+		}
+		return "low"
+	}
+	if slices.Contains(proto.EffortLevels, c.ReasoningEffort) ||
+		(slices.Contains(proto.CodexEffortLevels, c.ReasoningEffort) && agent == "codex") {
+		return c.ReasoningEffort
+	}
+	return ""
+}
+
+func (s *Service) managedLauncherModel(ctx context.Context, name string) string {
+	for _, l := range s.storedLaunchers(ctx) {
+		if l.Name == name {
+			return l.Model
+		}
+	}
+	return ""
+}
+
+func isThinkingOffEffort(effort string) bool {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "off", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+// agyModelEffortSuffix extracts the trailing effort tier from a suffixed agy model ID, or "" if none.
+// Mirrors node.agyModelEffort so model.run never emits a conflicting effort alongside a suffixed model ID.
+func agyModelEffortSuffix(model string) string {
+	trimmed := strings.TrimSpace(proto.TrimModelWindow(model))
+	lower := strings.ToLower(trimmed)
+	for _, level := range proto.EffortLevels {
+		if strings.HasSuffix(lower, "-"+level) && len(trimmed) > len(level)+1 {
+			return level
+		}
+	}
+	return ""
 }
 
 // runLauncherAgent resolves the CLI agent behind launcher name on machine for model.run effort filtering.

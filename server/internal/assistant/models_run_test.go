@@ -638,3 +638,264 @@ func TestAPIPurposeCodexEffortsValidationAndRun(t *testing.T) {
 		}
 	})
 }
+
+func TestModelRunDisableThinkingAndOffEffortForAgy(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	devs := &runDevs{}
+	s.devs = devs
+
+	putLaunchers(t, s,
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "anti", Agent: "agy", API: "responses"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "anti-high", Agent: "agy", API: "responses", Model: "gemini-4-hydrogen-high"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "anti-low", Agent: "agy", API: "responses", Model: "gemini-4-hydrogen-low"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "anti-orch", Agent: "agy", API: "responses", Model: "gemini-pro-orchestrator"}},
+		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", API: "responses"}},
+	)
+	f.answerNode(DeviceLaunchersList, func(device string, _ json.RawMessage) (any, error) {
+		if device != "server" {
+			return map[string]any{"launchers": []proto.Launcher{}}, nil
+		}
+		return map[string]any{"launchers": []proto.Launcher{
+			{Name: "agy", Source: "agy", Agent: "agy", BuiltinCompanion: true},
+			{Name: "custom-agy", Source: "zshrc", Agent: "agy"},
+			{Name: "codex", Source: "zshrc", Agent: "codex"},
+		}}, nil
+	})
+	if err := s.store().PutSetting(ctx, launchersZshrcKey, map[string][]proto.Launcher{
+		"server": {
+			{Name: "agy", Source: "agy", Agent: "agy", BuiltinCompanion: true},
+			{Name: "custom-agy", Source: "zshrc", Agent: "agy"},
+			{Name: "codex", Source: "zshrc", Agent: "codex"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name            string
+		cfg             ai.Config
+		disableThinking bool
+		wantEffort      string
+	}{
+		{
+			name:            "builtin agy DisableThinking with empty effort maps to low",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:            "builtin agy DisableThinking overrides inherited high effort",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy", ReasoningEffort: "high"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:            "managed agy DisableThinking overrides inherited high effort",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "anti", Model: "gemini-4-hydrogen", ReasoningEffort: "high"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:            "custom zshrc agy DisableThinking maps to low",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "custom-agy"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:       "builtin agy effort off maps to low",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", ReasoningEffort: "off"},
+			wantEffort: "low",
+		},
+		{
+			name:       "builtin agy effort OFF case-insensitive maps to low",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", ReasoningEffort: " OFF "},
+			wantEffort: "low",
+		},
+		{
+			name:       "builtin agy effort none maps to low",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", ReasoningEffort: "none"},
+			wantEffort: "low",
+		},
+		{
+			name:       "managed agy effort None case-insensitive maps to low",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "anti", ReasoningEffort: "None"},
+			wantEffort: "low",
+		},
+		{
+			name:       "builtin agy preserves explicit high effort when DisableThinking is false",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen", ReasoningEffort: "high"},
+			wantEffort: "high",
+		},
+		{
+			name:       "builtin agy keeps empty effort when DisableThinking is false and effort is empty",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy"},
+			wantEffort: "",
+		},
+		{
+			name:            "agy model with conflicting -high suffix omits effort on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen-high", ReasoningEffort: "high"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:            "agy model with conflicting -medium suffix omits effort on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen-medium"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:       "agy model with conflicting -xhigh suffix omits effort on off",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen-xhigh", ReasoningEffort: "off"},
+			wantEffort: "",
+		},
+		{
+			name:       "agy model with conflicting -max[1m] suffix omits effort on none",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen-max[1m]", ReasoningEffort: "none"},
+			wantEffort: "",
+		},
+		{
+			name:            "agy model with matching -low suffix maps to low without conflict",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen-low"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:       "agy model with matching -low[1m] suffix maps to low on off",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-4-hydrogen-low[1m]", ReasoningEffort: "off"},
+			wantEffort: "low",
+		},
+		{
+			name:            "managed agy with conflicting default model suffix omits effort when c.Model is empty",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "anti-high"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:       "managed agy with conflicting default model suffix omits effort on off",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "anti-high", ReasoningEffort: "off"},
+			wantEffort: "",
+		},
+		{
+			name:            "managed agy explicit unsuffixed model override allows low on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "anti-high", Model: "gemini-4-hydrogen"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:            "managed agy with matching -low default model maps to low on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "anti-low"},
+			disableThinking: true,
+			wantEffort:      "low",
+		},
+		{
+			name:            "agy orchestrator model omits effort on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy", Model: "gemini-pro-orchestrator"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:            "managed agy orchestrator default model omits effort on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "anti-orch"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:            "agy orchestrator planner/executor with empty model omits effort on DisableThinking",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "agy", OrchestratorPlanner: "gemini-4-neon-xhigh"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:       "claude off stays empty",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "claude", ReasoningEffort: "off"},
+			wantEffort: "",
+		},
+		{
+			name:            "claude DisableThinking with empty effort stays empty",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "claude"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:       "claude explicit high stays high",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "claude", ReasoningEffort: "high"},
+			wantEffort: "high",
+		},
+		{
+			name:       "codex off stays empty",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "codex", ReasoningEffort: "off"},
+			wantEffort: "",
+		},
+		{
+			name:            "codex DisableThinking with empty effort stays empty",
+			cfg:             ai.Config{ViaMachine: "server", RunLauncher: "codex"},
+			disableThinking: true,
+			wantEffort:      "",
+		},
+		{
+			name:       "codex minimal stays minimal",
+			cfg:        ai.Config{ViaMachine: "server", RunLauncher: "cx", ReasoningEffort: "minimal"},
+			wantEffort: "minimal",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(devs.saw)
+			_, err := s.runClient(tc.cfg).Chat(ctx, ai.Request{
+				Messages:        []ai.Message{{Role: ai.RoleUser, Content: "ping"}},
+				DisableThinking: tc.disableThinking,
+			})
+			if err != nil {
+				t.Fatalf("Chat failed: %v", err)
+			}
+			if len(devs.saw) != before+1 {
+				t.Fatalf("expected 1 model.run call, got %d", len(devs.saw)-before)
+			}
+			if got := devs.saw[len(devs.saw)-1].Effort; got != tc.wantEffort {
+				t.Fatalf("model.run Effort = %q, want %q (params=%+v)", got, tc.wantEffort, devs.saw[len(devs.saw)-1])
+			}
+		})
+	}
+
+	// End-to-end purpose resolution: kb set to launcher.agy with effort=high;
+	// kb.compress keeps "high", assistant.title (DisableThinking: true) overrides to "low",
+	// and inbox.triage (default effort="off") maps to "low".
+	t.Run("end-to-end purposes on launcher.agy", func(t *testing.T) {
+		curKB := purposeOf(t, s, "kb")
+		if r := modelRequest(s, http.MethodPatch, "kb", fmt.Sprintf(`{"revision":%d,"provider":"launcher.agy","effort":"high"}`, curKB.Revision)); r.Code != http.StatusOK {
+			t.Fatalf("PATCH kb: %d %s", r.Code, r.Body.String())
+		}
+		before := len(devs.saw)
+		if _, err := s.purposeModel("kb.compress").Complete(ctx, "sys", "compress", 64); err != nil {
+			t.Fatalf("kb.compress: %v", err)
+		}
+		if got := devs.saw[before].Effort; got != "high" {
+			t.Fatalf("kb.compress Effort = %q, want high", got)
+		}
+
+		before = len(devs.saw)
+		if _, err := s.purposeModel("assistant.title").Chat(ctx, ai.Request{
+			Messages:        []ai.Message{{Role: ai.RoleUser, Content: "name this chat"}},
+			DisableThinking: true,
+		}); err != nil {
+			t.Fatalf("assistant.title: %v", err)
+		}
+		if got := devs.saw[before].Effort; got != "low" {
+			t.Fatalf("assistant.title Effort = %q, want low", got)
+		}
+
+		curTriage := purposeOf(t, s, "inbox.triage")
+		if r := modelRequest(s, http.MethodPatch, "inbox.triage", fmt.Sprintf(`{"revision":%d,"provider":"launcher.agy"}`, curTriage.Revision)); r.Code != http.StatusOK {
+			t.Fatalf("PATCH inbox.triage: %d %s", r.Code, r.Body.String())
+		}
+		before = len(devs.saw)
+		if _, err := s.purposeModel("inbox.judge").Complete(ctx, "", "judge", 32); err != nil {
+			t.Fatalf("inbox.judge: %v", err)
+		}
+		if got := devs.saw[before].Effort; got != "low" {
+			t.Fatalf("inbox.judge Effort = %q, want low", got)
+		}
+	})
+}
