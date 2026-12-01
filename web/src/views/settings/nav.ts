@@ -59,6 +59,7 @@ const LEGACY_APPEARANCE_ANCHORS = new Set([
   "turn-loading",
   "turn-loading-icon",
   "turn-loading-surface",
+  "conversation-topics-bar",
 ]);
 
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.

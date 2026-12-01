@@ -37,6 +37,7 @@ import {
   type TurnLoadingSurface,
 } from "../../lib/turn-loading-style";
 import { TurnStatusCapsuleBody as TurnStatusCapsule, TurnStatusLeading } from "../chat/TurnStatusCapsuleBody";
+import { setConversationTopicsBarShown, useConversationTopicsBarShown } from "../../lib/conversation-topics-bar";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
@@ -616,5 +617,20 @@ export function TurnLoadingStyleRows() {
       </Row>
       <TurnLoadingPreview icon={icon} surface={surface} />
     </>
+  );
+}
+
+/** "Top conversation topics bar": browser-local switch (default on) controlling the top ConversationTopicsBar in chats. */
+export function ConversationTopicsBarRow() {
+  const shown = useConversationTopicsBarShown();
+  return (
+    <Row
+      label={t("ui-look.conversation_topics_bar")}
+      hint={t("ui-look.conversation_topics_bar_hint")}
+      wrapHint
+      anchor="conversation-topics-bar"
+    >
+      <Switch on={shown} onChange={setConversationTopicsBarShown} label={t("ui-look.conversation_topics_bar")} />
+    </Row>
   );
 }

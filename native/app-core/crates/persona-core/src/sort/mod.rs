@@ -481,11 +481,11 @@ impl Row {
     /// place it was shown in until its chat is left (#2213).
     fn phase_section(&self) -> usize {
         match self.phase() {
-            Some(AgentPhase::NeedsYou) => 0,
-            Some(AgentPhase::Error) => 1,
-            Some(AgentPhase::Working) => 2,
-            Some(AgentPhase::Done) => 3,
-            _ if self.held => 3,
+            Some(AgentPhase::Error) => 0,
+            Some(AgentPhase::NeedsYou) => 1,
+            Some(AgentPhase::Done) => 2,
+            Some(AgentPhase::Working) => 3,
+            _ if self.held => 2,
             _ => 4,
         }
     }
@@ -494,7 +494,7 @@ impl Row {
     fn order(&self) -> i64 {
         self.view.as_ref().map_or_else(
             || i64::try_from(self.rank()).unwrap_or(i64::MAX),
-            |view| if self.held && self.view_idle() { 30 } else { view.rank },
+            |view| if self.held && self.view_idle() { 20 } else { view.rank },
         )
     }
 
@@ -1126,10 +1126,10 @@ fn background_waits(view: &AgentView) -> bool {
 
 /// The five-phase By Status sections, in phase order (`docs/protocol/agent-states.md`, "Rank").
 const PHASE_SECTIONS: [(&str, &str); 5] = [
-    ("needs", "需要你"),   // i18n-ignore
     ("error", "出错"),     // i18n-ignore
-    ("working", "工作中"), // i18n-ignore
+    ("needs", "需要你"),   // i18n-ignore
     ("done", "已完成"),    // i18n-ignore
+    ("working", "工作中"), // i18n-ignore
     ("idle", "已看"),      // i18n-ignore
 ];
 

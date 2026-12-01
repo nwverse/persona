@@ -115,5 +115,7 @@
   "turn_loading_preview_assistant": "Persona chat",
   "turn_loading_preview_agents": "Agent session",
   "turn_loading_preview_assistant_action": "Coordinating Web appearance Agent",
-  "turn_loading_preview_agent_action": "Editing WorkGroup.tsx"
+  "turn_loading_preview_agent_action": "Editing WorkGroup.tsx",
+  "conversation_topics_bar": "Top conversation topics bar",
+  "conversation_topics_bar_hint": "Show the collapsible conversation topics bar at the top of chats. Saved in this browser only."
 }

@@ -115,5 +115,7 @@
   "turn_loading_preview_assistant": "Persona 会話",
   "turn_loading_preview_agents": "Agent セッション",
   "turn_loading_preview_assistant_action": "Web 外観調整 Agent と連携中",
-  "turn_loading_preview_agent_action": "WorkGroup.tsx を編集中"
+  "turn_loading_preview_agent_action": "WorkGroup.tsx を編集中",
+  "conversation_topics_bar": "会話上部のトピックバー",
+  "conversation_topics_bar_hint": "会話の上部に折りたたみ可能なトピック振り返りバーを表示します。このブラウザにのみ保存されます。"
 }
