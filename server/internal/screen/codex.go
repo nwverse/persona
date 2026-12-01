@@ -545,10 +545,26 @@ func CodexDialogHead(screen string) string {
 // layouts and multiple questions remain on the idle fallback. The final Other
 // row is the native inline answer editor.
 func codexAsyncQuestion(plain []string) *CodexQuestionDialog {
-	last := lastText(plain, 1)
-	if !strings.Contains(last, "enter submit") || !strings.Contains(last, "skip") || !(strings.Contains(last, "⇧→ main prompt") || strings.Contains(last, "shift+→ main prompt")) {
+	// Narrow terminal panes wrap the native footer across several rows. Accept
+	// only the known complete footer, never an editor or arbitrary trailing text.
+	footerStart := -1
+	for i := len(plain) - 1; i >= max(0, len(plain)-4); i-- {
+		if strings.HasPrefix(strings.TrimSpace(plain[i]), "enter submit") {
+			footerStart = i
+			break
+		}
+	}
+	if footerStart < 0 {
 		return nil
 	}
+	footer := strings.Join(strings.Fields(strings.Join(plain[footerStart:], " ")), " ")
+	switch footer {
+	case "enter submit ⌃] skip ⇧→ main prompt", "enter submit ^] skip shift+→ main prompt",
+		"enter submit ⌃] skip shift+→ main prompt", "enter submit ^] skip ⇧→ main prompt":
+	default:
+		return nil
+	}
+
 	top := -1
 	for i := len(plain) - 2; i >= 0; i-- {
 		if strings.TrimSpace(plain[i]) == "• Queued follow-up inputs" {
@@ -567,10 +583,10 @@ func codexAsyncQuestion(plain []string) *CodexQuestionDialog {
 		}
 	}
 	opts, end := codexOptions(plain, k, false)
-	if len(rows) == 0 || len(opts) == 0 {
+	if len(rows) == 0 || len(opts) == 0 || end > footerStart {
 		return nil
 	}
-	for _, row := range plain[end : len(plain)-1] {
+	for _, row := range plain[end:footerStart] {
 		if strings.TrimSpace(row) != "" {
 			return nil
 		}

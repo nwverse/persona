@@ -2008,5 +2008,7 @@ passing once capacity is available.
   never infer keyboard ownership from a running turn or a question footer alone.
 - Codex 0.172 displays `shift+← to answer`, while 0.163 uses `⇧← to answer`. Its final Other option is an inline editor:
   select it, paste, verify the exact visible answer, then submit. Enter on an empty Other row is not a submission.
+- Narrow panes wrap the submit/skip/main-prompt footer. Join only the known footer rows before matching; arbitrary
+  trailing editor text still refuses delivery. A last-row-only match silently forces the idle fallback.
 - Retain first-answer ownership and exact rollout receipts. Only preflight refusals may retry; a write without a
   matching receipt stays uncertain and must never be replayed automatically.

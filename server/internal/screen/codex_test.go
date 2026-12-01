@@ -396,3 +396,21 @@ func TestCodexNativeQueuedQuestion(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexNativeQueuedQuestionWrappedFooter(t *testing.T) {
+	data, err := os.ReadFile("testdata/codex-0.163.0-async-expanded-120.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := string(data)
+	for _, footer := range []string{"enter submit   ^] skip\n  shift+→ main prompt", "enter submit   ^] skip   shift+→\n  main prompt"} {
+		text := strings.ReplaceAll(original, "enter submit   ⌃] skip   ⇧→ main prompt", footer)
+		got := ReadCodex(text)
+		if got.View != CodexAsyncPane || got.Question == nil || got.Question.Question != "Which color should the banner be?" {
+			t.Fatalf("wrapped footer not recognized: %+v", got)
+		}
+		if ReadCodex(text+"\n  unexpected editor").Question != nil {
+			t.Fatal("unknown trailing editor accepted")
+		}
+	}
+}
