@@ -1768,9 +1768,7 @@ func (w *agyWarmWorker) runTurn(
 		alreadyAtEffort := curEffort != "" && strings.EqualFold(curEffort, p.Effort)
 		optionalSkip := false
 		if p.EffortOptional {
-			activeEffortSuffix := agyModelEffort(curModel)
 			optionalSkip = proto.IsOrchestratorModelID(curModel) ||
-				(activeEffortSuffix != "" && !strings.EqualFold(activeEffortSuffix, p.Effort)) ||
 				(configPresent && (!hasThoughtOpt || (len(thoughtValues) > 0 && !agyContainsEffortFold(thoughtValues, p.Effort))))
 		}
 		if !optionalSkip && !alreadyAtEffort && (!suffixedMatch || (curEffort != "" && !strings.EqualFold(curEffort, p.Effort))) {

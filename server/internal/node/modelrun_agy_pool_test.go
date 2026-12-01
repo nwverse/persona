@@ -330,9 +330,9 @@ func runFakeAgyHelper(args []string) int {
 					}},
 				}
 			case "thought_medium_default":
-				sessionModels[sid] = "gemini-4-hydrogen"
+				sessionModels[sid] = "gemini-4-hydrogen-medium"
 				newConfigOpts = []map[string]any{
-					{"id": "model", "category": "model", "currentValue": sessionModels[sid]},
+					{"id": "model", "category": "model", "currentValue": "gemini-4-hydrogen"},
 					{"id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": []map[string]any{
 						{"value": "low", "name": "Low"},
 						{"value": "medium", "name": "Medium"},
