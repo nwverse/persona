@@ -118,6 +118,38 @@ func TestFoldKeepsNotificationContentWhileFoldingOtherWork(t *testing.T) {
 	}
 }
 
+func TestFoldPluginNotificationContent(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool string
+		preserve   bool
+	}{
+		{name: "persona-plugin", tool: "mcp__plugin_persona__notify_user", preserve: true},
+		{name: "legacy-persona-plugin", tool: "mcp__plugin_" + compat.MCPServer + "__notify_user", preserve: true},
+		{name: "unrelated-plugin", tool: "mcp__plugin_example__notify_user", preserve: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []proto.Item{
+				{ID: "thought", Seq: 1, Kind: proto.KindThinking, Text: "Checking the result."},
+				{ID: "notify", Seq: 2, Kind: proto.KindToolUse, ToolUseID: "notify", ToolName: tc.tool, ToolInput: json.RawMessage(`{"title":"Release ready","body":"All checks passed."}`)},
+				{ID: "notify-result", Seq: 3, Kind: proto.KindToolResult, ToolUseID: "notify", Text: "Notification sent."},
+			}
+			folded := FoldWork(items)
+			if !tc.preserve {
+				if len(folded) != 1 || folded[0].Fold == nil || folded[0].Fold.SupervisionUser {
+					t.Fatalf("an unrelated plugin notification must fold without promotion: %+v", folded)
+				}
+				return
+			}
+			if len(folded) != 3 || folded[1].ID != "notify" || string(folded[1].ToolInput) != string(items[1].ToolInput) || folded[2].ID != "notify-result" {
+				t.Fatalf("plugin notification content must survive history folding: %+v", folded)
+			}
+			if !HasUserVisibleAction(folded) {
+				t.Fatalf("preserved plugin notification lost promotion: %+v", folded)
+			}
+		})
+	}
+}
+
 func TestFoldRetainsSilentFinishAlongsideAReply(t *testing.T) {
 	const agyWrappedSilent = "Created At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\nCreated At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\n{\"level\":\"triage\",\"summary\":\"All quiet.\",\"visibility\":\"silent\"}"
 	for _, tc := range []struct {
