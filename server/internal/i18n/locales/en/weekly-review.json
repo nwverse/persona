@@ -55,5 +55,7 @@
   "meeting_todo_title": "Weekly review meeting · week {week}",
   "meeting_todo_notes": "Persona walks you through your week ({from} to {to}). Move this to-do to change the time; delete it to cancel.",
   "meeting_not_ready": "This review is not ready for a meeting yet.",
-  "meeting_slot_gone": "That time is no longer free. Pick another."
+  "meeting_slot_gone": "That time is no longer free. Pick another.",
+  "ready_push_title": "Week {week} review is ready",
+  "ready_push_body": "Pick a time to go through it with Persona, or read it yourself."
 }

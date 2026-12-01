@@ -46,5 +46,7 @@
   "meeting_todo_title": "周回顾会议 · 第 {week} 周",
   "meeting_todo_notes": "Persona 带你过一遍这周（{from} 到 {to}）。拖动这条待办可以改时间，删掉就是取消。",
   "meeting_not_ready": "这份回顾还没准备好，暂时约不了会议。",
-  "meeting_slot_gone": "这个时间已经不空了，换一个吧。"
+  "meeting_slot_gone": "这个时间已经不空了，换一个吧。",
+  "ready_push_title": "第 {week} 周回顾好了",
+  "ready_push_body": "挑个时间和 Persona 一起过一遍，或者自己看。"
 }

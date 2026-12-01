@@ -8,13 +8,14 @@ import SwiftUI
 struct WeeklyReviewModule: PersonaModule {
     typealias Host = PersonaHostApp
 
-    let descriptor = ModuleDescriptor(id: "weekly-review", hubGated: true, slots: [.settings, .launchHooks])
+    let descriptor = ModuleDescriptor(id: "weekly-review", hubGated: true, slots: [.settings, .launchHooks, .deepLinks])
 
     /// Built into every build that compiles the module (apple/modules.yml).
     var isAvailable: Bool { true }
 
     func register(into registrar: inout ModuleRegistrar<PersonaHostApp>) {
         registrar.onLaunch { WeeklyReviewSample.launch() }
+        registrar.handleURLs { WeeklyReviewLinks.shared.open($0) } // a push's review (#19126)
         registrar.settingsEntry(id: WeeklyReviewModule.page,
                                 info: SettingsEntry(id: WeeklyReviewModule.page, title: String(localized: "Weekly Review"),
                                                     symbol: Theme.Icon.slides, group: .assistant,
