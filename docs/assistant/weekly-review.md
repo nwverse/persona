@@ -53,8 +53,11 @@ Each source has its own switch in the settings, all on by default:
 - `knowledge`: the knowledge base's project timeline lines and the minutes of meetings recorded in the window.
 
 Health data is never a source: the Health space, conversations hidden for health and recordings kept in a track are
-left out, and the knowledge base never holds health data ([health](health.md)). The last four are read only through
-the day digests. With the knowledge base switched off, `chats` and `knowledge` read as empty.
+left out. Health information is not meant to be in the knowledge base ([health](health.md)), and what in it is marked
+as health is left out anyway: a chat, project or meeting tagged health, a document in the health category (or marked
+sensitive with no category), and a project or meeting linked to such an item, a doctor's appointment on the calendar
+among them. The last four are read only through the day digests. With the knowledge base switched off, `chats` and
+`knowledge` read as empty.
 
 The module reads them through the core's port (`modapi.WeeklyReviewPort`, `server/internal/modapi/weekly_review.go`),
 implemented in `server/internal/assistant/modules_weekly_review.go`; it reaches the core no other way.
