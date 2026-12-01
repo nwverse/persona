@@ -222,8 +222,12 @@ func (s *service) call(ctx context.Context, r assistantwire.WeeklyReview) (modap
 }
 
 // inQuiet says whether at falls in the quiet hours [start, end) (minutes after local midnight; start after end spans
-// midnight).
+// midnight; equal bounds are no quiet hours, as overlapsQuiet and the hub read them).
 func inQuiet(at time.Time, start, end int) bool {
+	start, end = ((start%1440)+1440)%1440, ((end%1440)+1440)%1440
+	if start == end {
+		return false
+	}
 	m := at.Hour()*60 + at.Minute()
 	if start < end {
 		return m >= start && m < end

@@ -144,6 +144,8 @@ func TestMeetingCallWithoutRinging(t *testing.T) {
 			"In 5 minutes: week 49 review meeting", "Time for your week 49 review meeting", true, 0},
 		{"the to-dos' quiet hours", func(p *fakePort) { p.quiet, p.quietOn = [2]int{9*60 + 58, 11 * 60}, true }, 0,
 			"Persona calls in 5 minutes: week 49 review", "Time for your week 49 review meeting", false, 0},
+		{"quiet hours with equal bounds are none", func(p *fakePort) { p.quiet, p.quietOn = [2]int{10 * 60, 10 * 60}, true }, 0,
+			"Persona calls in 5 minutes: week 49 review", "", false, 1},
 		{"the calls' quiet hours", func(p *fakePort) { p.callQuiet = true }, 0,
 			"Persona calls in 5 minutes: week 49 review", "Time for your week 49 review meeting", false, 1},
 		{"no iPhone took it", func(p *fakePort) { p.callNone = true }, 0,
@@ -211,7 +213,7 @@ func TestCallNowRefused(t *testing.T) {
 		want error
 	}{
 		{func(p *fakePort) { p.callQuiet = true }, errCallQuiet},
-		{func(p *fakePort) { p.quiet, p.quietOn = [2]int{0, 24 * 60}, true }, errCallQuiet},
+		{func(p *fakePort) { p.quiet, p.quietOn = [2]int{17 * 60, 18 * 60}, true }, errCallQuiet},
 		{func(p *fakePort) { p.callNone = true }, errCallNotRinged},
 	} {
 		s, port, _ := bookedWeek(t)
