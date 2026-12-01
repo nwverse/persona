@@ -2951,51 +2951,68 @@ export struct Conversation {
   }
   @Builder suggestionChipsBar() {
     if (this.composerSuggestions.length > 0) {
-      Scroll() {
-        Row({ space: Tokens.spaceS }) {
-          ForEach(this.composerSuggestions, (chip: ComposerSuggestionChip, index: number) => {
-            Button({ type: ButtonType.Capsule }) {
-              Row({ space: Tokens.spaceS }) {
-                SymbolGlyph($r('sys.symbol.wand_and_stars'))
-                  .fontSize('14vp')
-                  .fontColor([Colors.ai])
-                Text(chip.text)
-                  .fontSize(Tokens.typeSecondary)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-                  .fontColor(Colors.ink)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: 220 })
-                Text(tr('suggestion_use'))
-                  .fontSize(Tokens.typeLabel)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Colors.link)
-                  .maxLines(1)
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Row({ space: Tokens.spaceS }) {
+            ForEach(this.composerSuggestions, (chip: ComposerSuggestionChip, index: number) => {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Tokens.spaceS }) {
+                  SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                    .fontSize('14vp')
+                    .fontColor([Colors.ai])
+                  Text(chip.text)
+                    .fontSize(Tokens.typeSecondary)
+                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                    .fontColor(Colors.ink)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: 220 })
+                  Text(tr('suggestion_use'))
+                    .fontSize(Tokens.typeLabel)
+                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.link)
+                    .maxLines(1)
+                }
+                .alignItems(VerticalAlign.Center)
               }
-              .alignItems(VerticalAlign.Center)
-            }
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            .backgroundColor(Colors.aiWash)
-            .border({
-              width: PhoneStyle.surfaceEdgeWidth(0.5),
-              color: PhoneStyle.cardBorder(this.environment.dark),
-              radius: Tokens.radiusCapsule
-            })
-            .accessibilityText(chip.text)
-            .accessibilityDescription(tr(canDirectSendSuggestion(chip) ? 'suggestion_hint_safe' : 'suggestion_hint_risky'))
-            .onClick(() => this.fillSuggestion(chip))
-            .bindContextMenu(this.suggestionChipMenu(chip), ResponseType.LongPress)
-            .id('chat.suggestion.' + String(index))
-          }, (chip: ComposerSuggestionChip, index: number) => String(index) + ':' + chip.text + ':' + String(chip.risky))
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+              .backgroundColor(Colors.aiWash)
+              .border({
+                width: PhoneStyle.surfaceEdgeWidth(0.5),
+                color: PhoneStyle.cardBorder(this.environment.dark),
+                radius: Tokens.radiusCapsule
+              })
+              .accessibilityText(chip.text)
+              .accessibilityDescription(tr(canDirectSendSuggestion(chip) ? 'suggestion_hint_safe' : 'suggestion_hint_risky'))
+              .onClick(() => this.fillSuggestion(chip))
+              .bindContextMenu(this.suggestionChipMenu(chip), ResponseType.LongPress)
+              .id('chat.suggestion.' + String(index))
+            }, (chip: ComposerSuggestionChip, index: number) => String(index) + ':' + chip.text + ':' + String(chip.risky))
+          }
+          .padding({ left: Tokens.spaceXs, right: 20 })
         }
-        .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .id('chat.suggestions')
+
+        Row()
+          .width(24)
+          .height(Tokens.controlBar)
+          .linearGradient({
+            direction: GradientDirection.Right,
+            colors: [
+              [Colors.canvasFogStart, 0],
+              [Colors.canvas, 1]
+            ]
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+          .id('chat.suggestions.edge_fade')
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .width('100%')
-      .id('chat.suggestions')
     }
   }
   private queueSendNowKey(owner: ClientModel = this.model, row: ResourceRow = this.model.selected): string {

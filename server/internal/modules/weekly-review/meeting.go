@@ -158,6 +158,11 @@ func (s *service) slots(ctx context.Context, loc *time.Location, todos []modapi.
 // overlapsQuiet says whether a meeting starting at at overlaps the quiet hours [start, end) (minutes after local
 // midnight; start after end spans midnight).
 func overlapsQuiet(at time.Time, start, end int) bool {
+	start = ((start % 1440) + 1440) % 1440
+	end = ((end % 1440) + 1440) % 1440
+	if start == end {
+		return false
+	}
 	in := func(m int) bool {
 		m = ((m % 1440) + 1440) % 1440
 		if start < end {
@@ -234,6 +239,9 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	l := s.lang(ctx)
 	switch p.Choice {
 	case assistantwire.WeeklyReviewMeetingChoiceSlot:
+		if !newest {
+			return r, errMeetingNotReady
+		}
 		at, err := time.Parse(time.RFC3339, p.At)
 		if err != nil {
 			return r, errPickInvalid

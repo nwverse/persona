@@ -136,7 +136,7 @@ describe("Assistant Needs you / In progress trays", () => {
   it("shows and answers the step behind a direction's rolled-up Needs you row", async () => {
     const ask = {
       outcome: "decide" as const, asked_at: at, verdict: "Release approval needed", question: "Which release should go out?",
-      recommend: "Preview", options: [{ label: "Preview" }, { label: "Stable" }],
+      recommend: "Preview", options: [{ label: "Preview", leads_to: "" }, { label: "Stable", leads_to: "" }],
     };
     const projectedAsk = { id: `todo:decision@${at}`, home: "todo" as const, kind: "decision" as const, round: at };
     const view = { phase: "needs_you" as const, section: "needs_you" as const, reason: "owner_decides" as const, rank: 0 };
@@ -204,7 +204,7 @@ describe("Assistant Needs you / In progress trays", () => {
       id: "release-review", title: "Release review", origin: "dispatch-chat", quiet: true, created_at: at, updated_at: at,
       supervision: { state: "needs_user", supervisor },
       ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "How should the fix be released?",
-        recommend: "Release and verify", options: [{ label: "Release and verify" }, { label: "Release only" }, { label: "Wait" }] },
+        recommend: "Release and verify", options: [{ label: "Release and verify", leads_to: "" }, { label: "Release only", leads_to: "" }, { label: "Wait", leads_to: "" }] },
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
     };
     moreTodos = [release, { ...release, id: "dismissed-review", decision_review: { review_at: at, dismissal_id: "dismissed" } },
@@ -1771,7 +1771,7 @@ describe("Task rows opened by another conversation (#18618)", () => {
   const decision = (id: string, origin: string, supervisor = origin): Todo => ({
     id, title: `Decide ${id}`, origin, quiet: true, created_at: at, updated_at: at,
     supervision: { state: "needs_user", supervisor },
-    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A" }, { label: "B" }] },
+    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A", leads_to: "" }, { label: "B", leads_to: "" }] },
     view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
   });
 
@@ -1861,5 +1861,43 @@ describe("Task rows opened by another conversation (#18618)", () => {
     const row = needsRow("verify-from-main");
     expect(row.closest("[data-needs-supervisor]")).toBeNull();
     expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: t("sidebar.main_chat") }));
+  });
+
+  it.each([true, false])("surfaces a cross-direction card-less review-only needs_user task with its direction name and review reason (folded=%s)", async (folded) => {
+    mainChat = conversation;
+    assistantExtra = { main_background_folded: folded };
+    moreTodos = [{
+      id: "dir-nocard-review",
+      title: "Approve 50% traffic switch",
+      origin: conversation,
+      quiet: true,
+      effective_direction_id: "dir-release",
+      effective_direction_name: "Release Pipeline",
+      created_at: at,
+      updated_at: at,
+      supervision: {
+        supervisor: "dir-release",
+        state: "needs_user",
+        reviews: [{ at, verdict: "needs_user", reason: "Supervisor escalated without a chat card" }],
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    }];
+    await act(async () => refresh());
+    expect(entry("needs").textContent).toBe(`${label.needs}1`);
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const row = needsRow("dir-nocard-review");
+    expect(row).not.toBeNull();
+    expect(row.textContent).toContain("Supervisor escalated without a chat card");
+    if (folded) {
+      const group = row.closest('[data-needs-supervisor="dir-release"]')!;
+      expect(group).not.toBeNull();
+      expect(group.getAttribute("aria-label")).toBe("Release Pipeline");
+      expect(group.querySelector("h3")?.textContent).toBe("Release Pipeline");
+    } else {
+      expect(row.closest("[data-needs-supervisor]")).toBeNull();
+      const pill = row.querySelector('[data-needs-direction="dir-release"]');
+      expect(pill?.textContent).toBe("Release Pip…");
+      expect(pill?.getAttribute("title")).toBe("Release Pipeline");
+    }
   });
 });

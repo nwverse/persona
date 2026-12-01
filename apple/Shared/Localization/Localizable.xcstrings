@@ -252911,19 +252911,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled Tasks"
+            "value": "New Persona chats & schedules"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "定时任务"
+            "value": "新建 Persona 对话与定时任务"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "定期タスク"
+            "value": "新規 Persona チャット・定期タスク"
           }
         }
       }
@@ -252934,19 +252934,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New Agent"
+            "value": "Coding & dispatched Agents"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建 Agent"
+            "value": "派发编程 Agent"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "新規エージェント"
+            "value": "コーディング・依頼先 Agent"
           }
         }
       }
@@ -253039,6 +253039,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "スキームに従う"
+          }
+        }
+      }
+    },
+    "New Persona chats [Model Configuration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Persona chats"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Persona 对话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規 Persona チャット"
+          }
+        }
+      }
+    },
+    "Follow %@ [Model Configuration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改回跟随「%@」"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」に従う"
+          }
+        }
+      }
+    },
+    "Follow %@ (%@) [Model Configuration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow “%1$@” (%2$@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随「%1$@」（%2$@）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」に従う（%2$@）"
           }
         }
       }

@@ -34,6 +34,8 @@ test('sidebar search keeps the actual UTF-16 hits visible and bold across the ph
   assert.deepEqual(phoneSearchExcerpt(unicode,[[4,5],[90,41]],3.2),[{text:unicode,matched:false}]);
   assert.deepEqual(phoneSearchExcerpt('first abcd',[[6,9],[7,10]],1),[{text:'first ',matched:false},{text:'abcd',matched:true}]);
   assert.deepEqual(phoneSearchExcerpt(sentence,[],3.2),[{text:sentence,matched:false}]);
+  assert.equal(phoneSearchExcerpt('Review the open issues', [[16, 22]], 1).map(s => s.text).join(''), '…open issues');
+  assert.equal(phoneSearchExcerpt('working with the open PR', [[17, 21]], 1).map(s => s.text).join(''), '…the open PR');
 });
 const {Tokens}=await import('../entry/src/main/ets/design/Tokens.ets');
 
@@ -633,9 +635,11 @@ test('matches local titles and previews immediately; remote message snippet and 
   assert.equal(merged.length,1);assert.equal(merged[0].subtitle,'This sentence matches');assert.equal(merged[0].hitId,'actual-item');
   assert.deepEqual(merged[0].ranges,[[5,13]]);
 });
-test('full-text requests are debounced, and clearing, switching scope or hiding search discards late hits',async()=>{
+test('full-text requests are debounced, and clearing, switching scope or hiding search discards late hits',async(t)=>{
   const calls=[];const owner=makeOwner(async p=>{const g=gate();calls.push([p,g]);return g.promise});
-  const index=new PhoneSearchIndex();index.schedule(owner,'a',false);index.schedule(owner,'snow & rain',false);
+  const index=new PhoneSearchIndex();
+  t.after(() => index.close());
+  index.schedule(owner,'a',false);index.schedule(owner,'snow & rain',false);
   await new Promise(r=>setTimeout(r,250));assert.equal(calls.length,1);assert.match(calls[0][0],/q=snow%20%26%20rain/);
   index.close();calls[0][1].resolve({results:[{machine_id:'m',session_id:'old',title:'Old'}]});await new Promise(r=>setTimeout(r,5));assert.deepEqual(index.matches,[]);
   index.schedule(owner,'fresh',false);await new Promise(r=>setTimeout(r,230));owner.generation++;
