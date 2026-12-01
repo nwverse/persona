@@ -1080,3 +1080,95 @@ func TestSubmitTurnEnforcesGroupOwnershipAndQuarantineBounds(t *testing.T) {
 		t.Fatalf("expected genuine revoked permit to be quarantined, got %+v (%v)", quarantined, err)
 	}
 }
+
+func TestConcurrentTakeoverAndSubmitTurnRaceSafety(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	eng, g, _ := setupStandardGroup(t, collab.NewMemoryStore(), clock, collabwire.RunPolicy{
+		Mode: collabwire.RunPolicyModeLinear,
+	})
+
+	// Race concurrent Takeover and SubmitTurn calls across multiple epochs.
+	for round := 0; round < 24; round++ {
+		post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     fmt.Sprintf("@p_coder race round %d", round),
+		})
+		if err != nil || post.Run == nil || post.Run.ActiveTurn == nil {
+			t.Fatalf("round %d PostMessage: %+v (%v)", round, post, err)
+		}
+		permit := *post.Run.ActiveTurn
+
+		startGate := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_, _, _ = eng.Takeover(ctx, g.ID, "p_owner", "concurrent takeover")
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_, _ = eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+				Permit: permit,
+				Text:   "concurrent holder reply",
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			forged := permit
+			forged.SpeakerID = "p_reviewer"
+			_, _ = eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+				Permit: forged,
+				Text:   "concurrent non-holder reply",
+			})
+		}()
+		close(startGate)
+		wg.Wait()
+
+		// Ensure the group has no active run before starting the next round.
+		grpNow, err := eng.GetGroup(ctx, g.ID)
+		if err != nil {
+			t.Fatalf("round %d GetGroup: %v", round, err)
+		}
+		if grpNow.ActiveRunID != "" {
+			if _, _, err := eng.Takeover(ctx, g.ID, "p_owner", "clear active run"); err != nil {
+				t.Fatalf("round %d cleanup Takeover: %v", round, err)
+			}
+		}
+	}
+
+	// Exercise bounded eviction past 512 revoked permits and verify newest revoked permit remains enforced.
+	var newestPermit collabwire.TurnPermit
+	for i := 0; i < 530; i++ {
+		post, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{
+			GroupID:  g.ID,
+			SenderID: "p_owner",
+			Text:     fmt.Sprintf("@p_coder bounded eviction %d", i),
+		})
+		if err != nil || post.Run == nil || post.Run.ActiveTurn == nil {
+			t.Fatalf("eviction %d PostMessage: %+v (%v)", i, post, err)
+		}
+		newestPermit = *post.Run.ActiveTurn
+		if _, _, err := eng.Takeover(ctx, g.ID, "p_owner", "evict check"); err != nil {
+			t.Fatalf("eviction %d Takeover: %v", i, err)
+		}
+	}
+	forgedNewest := newestPermit
+	forgedNewest.SpeakerID = "p_reviewer"
+	if _, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: forgedNewest,
+		Text:   "wrong speaker on newest",
+	}); !errors.Is(err, collab.ErrUnauthorizedSpeaker) {
+		t.Fatalf("newest revoked permit wrong speaker: got %v, want ErrUnauthorizedSpeaker", err)
+	}
+	if res, err := eng.SubmitTurn(ctx, collabwire.SubmitTurnRequest{
+		Permit: newestPermit,
+		Text:   "holder reply on newest",
+	}); err != nil || !res.Quarantined {
+		t.Fatalf("newest revoked permit quarantine: %+v (%v)", res, err)
+	}
+}

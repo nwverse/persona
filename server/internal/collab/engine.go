@@ -49,6 +49,51 @@ func WithMessagingChangedSink(fn MessagingChangedSink) EngineOption {
 	}
 }
 
+const maxRevokedPermits = 512
+
+type revokedPermitBook struct {
+	mu      sync.RWMutex
+	entries map[collabwire.GroupRunID]*collabwire.TurnPermit
+	order   []collabwire.GroupRunID
+}
+
+func (b *revokedPermitBook) record(runID collabwire.GroupRunID, permit *collabwire.TurnPermit) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.entries == nil {
+		b.entries = make(map[collabwire.GroupRunID]*collabwire.TurnPermit)
+	}
+	if _, exists := b.entries[runID]; !exists {
+		for len(b.order) >= maxRevokedPermits {
+			evict := b.order[0]
+			delete(b.entries, evict)
+			b.order[0] = ""
+			b.order = b.order[1:]
+		}
+		if cap(b.order) > 2*maxRevokedPermits {
+			b.order = slices.Clone(b.order)
+		}
+		b.order = append(b.order, runID)
+	}
+	if permit == nil {
+		b.entries[runID] = nil
+		return
+	}
+	cp := *permit
+	b.entries[runID] = &cp
+}
+
+func (b *revokedPermitBook) lookup(runID collabwire.GroupRunID) (*collabwire.TurnPermit, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	p, ok := b.entries[runID]
+	if !ok || p == nil {
+		return nil, ok
+	}
+	cp := *p
+	return &cp, true
+}
+
 // Engine coordinates virtual collaboration groups, Run.policy state machines (linear and roundtable), single-turn
 // TurnPermit tokens, owner takeover epochs, and the formal OrgNode / ReportingEdge / OKR graph.
 type Engine struct {
@@ -57,7 +102,7 @@ type Engine struct {
 	clock          func() time.Time
 	seq            atomic.Uint64
 	policies       map[collabwire.RunPolicyMode]PolicyKernel
-	revokedPermits map[collabwire.GroupRunID]*collabwire.TurnPermit
+	revokedPermits revokedPermitBook
 	listeners      []EventListener
 	messagingSinks []MessagingChangedSink
 }
@@ -68,10 +113,9 @@ func NewEngine(store Store, opts ...EngineOption) *Engine {
 		store = NewMemoryStore()
 	}
 	e := &Engine{
-		store:          store,
-		clock:          func() time.Time { return time.Now().UTC() },
-		policies:       defaultPolicyRegistry(),
-		revokedPermits: make(map[collabwire.GroupRunID]*collabwire.TurnPermit),
+		store:    store,
+		clock:    func() time.Time { return time.Now().UTC() },
+		policies: defaultPolicyRegistry(),
 	}
 	if seed := seedStoreSeq(store); seed > 0 {
 		e.seq.Store(seed)
@@ -659,7 +703,7 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 	// Post-takeover / stale-epoch quarantine (#18605 section 2.1): late remote replies land in the collapsed
 	// "returned after takeover" area without advancing the run.
 	if run.StopReason == collabwire.RunStopReasonOwnerTakeover && p.Epoch > 0 && p.Epoch < run.Epoch {
-		if revoked, tracked := e.revokedPermits[run.ID]; tracked {
+		if revoked, tracked := e.revokedPermits.lookup(run.ID); tracked {
 			if revoked == nil {
 				return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
 			}
@@ -1480,12 +1524,7 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 	var pausedRun *collabwire.GroupRun
 	if g.ActiveRunID != "" {
 		if r, found, err := e.store.GetRun(ctx, g.ActiveRunID); err == nil && found {
-			if r.ActiveTurn != nil {
-				revoked := *r.ActiveTurn
-				e.revokedPermits[r.ID] = &revoked
-			} else {
-				e.revokedPermits[r.ID] = nil
-			}
+			e.revokedPermits.record(r.ID, r.ActiveTurn)
 			r.Epoch = g.Epoch
 			r.ActiveTurn = nil
 			r.PendingQueue = nil
