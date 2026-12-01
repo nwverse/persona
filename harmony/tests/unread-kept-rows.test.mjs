@@ -226,4 +226,18 @@ test('opening an Unread or Just finished row holds it in place across freeze reb
   assert.equal(workspace.heldSeenCount, 0);
   assert.deepEqual(workspace.groups[0].rows.map((r) => r.id), ['u2']);
   assert.deepEqual(workspace.groups[0].heldSeenIds, []);
+
+  // Opening a Just finished row holds it as just_finished (rank 22, behind unread rank 20), not Unread.
+  const jf = ResourceRow.from({
+    session_id: 'jf1', machine_id: 'm1', manager: 'work', title: 'Just finished',
+    cwd: '/repo', repo_root: '/repo', pane_id: 'herdr:pane-jf1', worktree: '/repo', branch: 'main',
+    status: 'done', state: 'idle', work: { phase: 'done', just_finished: true }, updated_at: '2026-11-26T05:10:00Z'
+  }, 'session');
+  client.sessions = [jf, u2];
+  workspace.update(client);
+  workspace.selectRow(jf);
+  client.sessions = [sessionRow('jf1', 'idle', '2026-11-26T05:10:00Z'), u2];
+  workspace.update(client);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => r.id), ['u2', 'jf1'], 'opened Just finished stays behind Unread (rank 22 > 20)');
+  assert.deepEqual(workspace.groups[0].heldSeenIds, ['work|m1|jf1']);
 });

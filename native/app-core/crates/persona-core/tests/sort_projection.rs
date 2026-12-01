@@ -1027,6 +1027,11 @@ fn held_seen_works_in_five_phase_agent_view_mode_including_muted_rules() {
                 "view": { "phase": "idle", "reason": { "kind": "seen" }, "rank": 40 }
             },
             {
+                "machine_id": "m1", "session_id": "asks-seen", "title": "Seen asks", "cwd": "/work",
+                "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:45Z",
+                "view": { "phase": "done", "reason": { "kind": "asks", "question": "Proceed?" }, "rank": 21 }
+            },
+            {
                 "machine_id": "m1", "session_id": "muted-unread", "title": "Muted unread", "cwd": "/work",
                 "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:55Z",
                 "view": { "phase": "idle", "reason": { "kind": "seen" }, "rank": 40 }
@@ -1040,6 +1045,7 @@ fn held_seen_works_in_five_phase_agent_view_mode_including_muted_rules() {
             "held_seen": {
                 "m1/read-unread": "unread",
                 "m1/still-unread": "unread",
+                "m1/asks-seen": "unread",
                 "m1/read-jf": "just_finished",
                 "m1/muted-jf": "just_finished",
                 "m1/muted-unread": "unread"
@@ -1048,15 +1054,16 @@ fn held_seen_works_in_five_phase_agent_view_mode_including_muted_rules() {
     }))
     .expect("five-phase held_seen input");
     let actual = serde_json::to_value(persona_core::sort::project(&input)).expect("projection");
-    assert_eq!(actual["counts"]["unread"], 1);
+    assert_eq!(actual["counts"]["unread"], 2);
+    assert_eq!(actual["unread_shown"], serde_json::json!(["m1/still-unread"]));
     assert_eq!(actual["groups"][0]["id"], serde_json::json!("state/done"));
     assert_eq!(
         actual["groups"][0]["rows"],
-        serde_json::json!(["m1/read-unread", "m1/still-unread", "m1/read-jf", "m1/muted-unread"])
+        serde_json::json!(["m1/read-unread", "m1/asks-seen", "m1/still-unread", "m1/read-jf", "m1/muted-unread"])
     );
     assert_eq!(
         actual["groups"][0]["held_seen"],
-        serde_json::json!(["m1/read-unread", "m1/read-jf", "m1/muted-unread"])
+        serde_json::json!(["m1/read-unread", "m1/asks-seen", "m1/read-jf", "m1/muted-unread"])
     );
     assert_eq!(actual["groups"][1]["id"], serde_json::json!("state/idle"));
     assert_eq!(actual["groups"][1]["rows"], serde_json::json!(["m1/muted-jf"]));

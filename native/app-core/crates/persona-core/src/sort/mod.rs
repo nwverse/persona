@@ -499,13 +499,40 @@ impl Row {
         self.held_place == Some(HeldPlace::JustFinished) && !self.muted
     }
 
+    /// Matches iOS `AgentView.isQuiet` (`apple/Shared/AgentViewText.swift`): idle (except `not_running`),
+    /// unknown, or `done` with `just_finished` or seen `asks`.
+    fn view_quiet(&self) -> bool {
+        let Some(view) = &self.view else {
+            return self.state.is_quiet();
+        };
+        match view.phase {
+            AgentPhase::Idle => !matches!(view.reason, Some(AgentReason::NotRunning(_))),
+            AgentPhase::Done => match &view.reason {
+                Some(AgentReason::JustFinished(_)) => true,
+                Some(AgentReason::Asks(asks)) => asks.unseen != Some(true),
+                _ => false,
+            },
+            AgentPhase::NeedsYou | AgentPhase::Working | AgentPhase::Error => false,
+            _ => true,
+        }
+    }
+
+    fn view_needs_seen(&self) -> bool {
+        self.unseen()
+            || matches!(
+                self.view.as_ref().and_then(|v| v.reason.as_ref()),
+                Some(AgentReason::JustFinished(_))
+            )
+            || self.just_finished
+    }
+
     /// A held row that is seen now and still drawn in the place it was held in (`#12514`, `#12583`).
     fn is_held_seen(&self) -> bool {
         let Some(place) = self.held_place else {
             return false;
         };
         let quiet_and_seen = if self.view.is_some() {
-            self.view_idle() && !self.unseen() && !self.just_finished
+            self.view_quiet() && !self.view_needs_seen()
         } else {
             self.state.is_quiet() && !self.just_finished
         };
@@ -536,7 +563,7 @@ impl Row {
         self.view.as_ref().map_or_else(
             || i64::try_from(self.rank()).unwrap_or(i64::MAX),
             |view| {
-                if !self.view_idle() {
+                if !self.view_quiet() {
                     return view.rank;
                 }
                 match self.held_place {

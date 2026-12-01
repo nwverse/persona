@@ -556,7 +556,7 @@ export class AgentWorkspace {
       group.rows.some((item: ResourceRow) => rowKey(item) === rowKey(row)))) return;
     this.externalSelection = row; this.selectedKey = rowKey(row);
     const id = coreRowId(row), place = this.rowUnseenPlace(row);
-    this.heldSession = place ? id : '';
+    this.heldSession = place === 'unread' ? id : '';
     if (place) {
       this.seenThisVisit.set(id, place);
       if (this.quickFilter !== 'all' && !this.filterKept.includes(id)) this.filterKept = this.filterKept.concat([id]);
