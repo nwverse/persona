@@ -505,18 +505,23 @@ func clipMultilineWordSafe(s string, maxRunes int) string {
 	if utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	clipped := clipMultilineRaw(s, maxRunes)
+	budget := maxRunes
+	clipped := clipMultilineRaw(s, budget)
 	closed := closeOpenMarkdown(clipped)
-	for pass := 0; pass < 2; pass++ {
+	for pass := 0; pass < 4; pass++ {
 		extra := utf8.RuneCountInString(closed) - maxRunes
 		if extra <= 0 {
-			break
+			return closed
 		}
-		budget := maxRunes - extra
+		budget = min(budget-extra, utf8.RuneCountInString(clipped)-extra)
 		if budget <= 0 {
 			return clipWordSafe(s, maxRunes)
 		}
-		closed = closeOpenMarkdown(clipMultilineRaw(s, budget))
+		clipped = clipMultilineRaw(s, budget)
+		closed = closeOpenMarkdown(clipped)
+	}
+	if utf8.RuneCountInString(closed) > maxRunes {
+		return clipWordSafe(closed, maxRunes)
 	}
 	return closed
 }
@@ -711,38 +716,52 @@ func decisionFullQuestion(a *acceptAsk) string {
 	}
 	reason := strings.TrimSpace(a.Reason)
 	headline := strings.TrimSpace(a.Headline)
-	base := cmp.Or(reason, headline)
+	var out []string
+	switch {
+	case headline != "" && reason != "" && reason != headline:
+		prefix := strings.TrimSpace(strings.TrimSuffix(headline, "…"))
+		if prefix != "" && strings.Contains(oneLine(reason), prefix) {
+			out = append(out, reason)
+		} else {
+			out = append(out, headline, reason)
+		}
+	default:
+		if base := cmp.Or(reason, headline); base != "" {
+			out = append(out, base)
+		}
+	}
 	detail := strings.TrimSpace(a.EvidenceDetail)
 	if detail == "" {
-		return base
+		return strings.Join(out, "\n\n")
 	}
 	paras := strings.Split(detail, "\n\n")
 	start := 0
-	if headline != "" && (reason == "" || reason == headline) && strings.HasSuffix(headline, "…") && len(paras) > 0 {
+	if len(out) > 0 && headline != "" && out[0] == headline && strings.HasSuffix(headline, "…") && len(paras) > 0 {
 		first := strings.TrimSpace(paras[0])
 		prefix := strings.TrimSpace(strings.TrimSuffix(headline, "…"))
 		if prefix != "" && strings.Contains(first, prefix) && utf8.RuneCountInString(first) >= utf8.RuneCountInString(prefix) {
-			base = first
+			out[0] = first
 			start = 1
 		}
 	}
-	var out []string
-	if base != "" {
-		out = append(out, base)
+	isCovered := func(p string) bool {
+		for _, existing := range out {
+			if p == existing || strings.Contains(existing, p) {
+				return true
+			}
+			if strings.HasSuffix(p, "…") {
+				trimmed := strings.TrimSpace(strings.TrimSuffix(p, "…"))
+				if utf8.RuneCountInString(trimmed) >= 12 && strings.Contains(existing, trimmed) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	for _, raw := range paras[start:] {
 		p := strings.TrimSpace(raw)
-		if p == "" {
+		if p == "" || isCovered(p) {
 			continue
-		}
-		if base != "" && (p == base || strings.Contains(base, p)) {
-			continue
-		}
-		if base != "" && strings.HasSuffix(p, "…") {
-			trimmed := strings.TrimSpace(strings.TrimSuffix(p, "…"))
-			if utf8.RuneCountInString(trimmed) >= 12 && strings.Contains(base, trimmed) {
-				continue
-			}
 		}
 		out = append(out, p)
 	}

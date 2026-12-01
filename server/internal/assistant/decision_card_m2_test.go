@@ -914,6 +914,38 @@ func TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate(t *testing.T) {
 			t.Fatalf("decisionFullQuestion =\n%q\nwant:\n%q", got, want)
 		}
 	})
+
+	t.Run("distinct headline, distinct reason, and evidence_detail all preserved without duplication", func(t *testing.T) {
+		s, f, todo, _, _ := conclusionService(t, false)
+		waitsForReview(t, s, f, todo.ID, "Ready for review.")
+		const (
+			headline = "Should we enable Region-B daily run?"
+			reason   = "Backfill verified 1,516/1,516 rows with zero duplicates on cluster-b."
+			detail   = "Audit checklist: build 1.0.0.29 left zero tmp_* tables."
+		)
+		reviewTask(t, s, todo.ID, map[string]any{
+			"verdict":         "needs_user",
+			"why_owner":       whyPriority,
+			"headline":        headline,
+			"reason":          reason,
+			"evidence_detail": detail,
+			"recommend":       "Enable",
+			"cost_of_waiting": "Delays next run.",
+			"options": []map[string]string{
+				{"label": "Enable", "leads_to": "Starts daily run."},
+				{"label": "Hold", "leads_to": "Stays paused."},
+			},
+		})
+		a := askOf(s, todo.ID)
+		want := headline + "\n\n" + reason + "\n\n" + detail
+		if got := decisionFullQuestion(a); got != want {
+			t.Fatalf("decisionFullQuestion =\n%q\nwant:\n%q", got, want)
+		}
+		ask := listedAsk(t, s, todo.ID)
+		if ask == nil || ask["question"] != want {
+			t.Fatalf("listed ask.question =\n%v\nwant:\n%q", ask["question"], want)
+		}
+	})
 }
 
 // TestDecisionM2PriorDecisionReplyLongSingleSentence verifies MAJOR-3: a >120-rune single-sentence
@@ -1059,6 +1091,21 @@ func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 		}
 		if !strings.Contains(panel[optIdx:], "**Source & context**") || !strings.Contains(panel[optIdx:], "](https://code.example.com/team/service-alpha/-/merge_requests/108)") {
 			t.Errorf("trailing context/link missing after Options:\n%s", panel[optIdx:])
+		}
+	})
+
+	t.Run("clipMultilineWordSafe strictly enforces maxRunes when raw clip stops short before closing fence", func(t *testing.T) {
+		// Construct a fenced block where clipMultilineRaw stops a couple runes short of maxRunes
+		// (because the next line/token does not fit) and closeOpenMarkdown adds "\n```" (+4 runes).
+		input := "Intro summary.\n```json\n{\"cluster\": \"cluster-b\"}\n{\"rows\": 1516}\n{\"status\": \"verified_green\"}\n```"
+		for maxRunes := 35; maxRunes <= 75; maxRunes++ {
+			got := clipMultilineWordSafe(input, maxRunes)
+			if n := utf8.RuneCountInString(got); n > maxRunes {
+				t.Fatalf("maxRunes=%d: clipMultilineWordSafe returned %d runes (> %d):\n%q", maxRunes, n, maxRunes, got)
+			}
+			if countMarkdownFences(got)%2 != 0 {
+				t.Fatalf("maxRunes=%d: unclosed fence after clipMultilineWordSafe:\n%q", maxRunes, got)
+			}
 		}
 	})
 }

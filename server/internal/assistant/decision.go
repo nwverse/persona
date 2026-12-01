@@ -869,7 +869,7 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if _, findingDrop := findingDropID(a.Reason); findingDrop {
 		leadsTo := ""
 		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == decisionText(text) }); option >= 0 {
-			leadsTo = a.Options[option].LeadsTo
+			leadsTo = fullOptionLeadsTo(a, option)
 		}
 		if _, err := s.recordFindingDropDecision(ctx, id, a, decisionText(text), leadsTo); err != nil {
 			return FeedItem{}, acceptResult{}, err
