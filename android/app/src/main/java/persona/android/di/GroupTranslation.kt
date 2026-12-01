@@ -193,6 +193,8 @@ internal fun TerminalTransport.inGroup(names: GroupNames): TerminalTransport {
         override val events = source.events.map(names::event)
         override fun subscribe(key: SessionKey, epoch: String?, after: Int, size: TerminalSize?, takeover: Boolean) =
             source.subscribe(names.raw(key), epoch, after, size, takeover)
+        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean) =
+            source.subscribeFit(names.raw(key), epoch, after, size, takeover)
         override fun unsubscribe(key: SessionKey) = source.unsubscribe(names.raw(key))
         override fun input(key: SessionKey, text: String, size: TerminalSize?, scroll: Int, at: TerminalCellPosition?, click: TerminalCellPosition?) =
             source.input(names.raw(key), text, size, scroll, at, click)

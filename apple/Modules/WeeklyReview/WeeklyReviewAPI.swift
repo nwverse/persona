@@ -17,6 +17,12 @@ extension APIClient {
         try await manager(nil).post("/api/v1/weekly-reviews", as: WeeklyReview.self)
     }
 
+    /// The owner's pick for a review's meeting (#19126); the hub answers the review with its meeting as it is now.
+    func pickWeeklyReviewMeeting(_ id: WeeklyReviewID, _ pick: WeeklyReviewMeetingPick) async throws -> WeeklyReview {
+        let data = try await manager(nil).request("POST", "/api/v1/weekly-reviews/" + Self.pathSegment(id.rawValue) + "/meeting", body: pick)
+        return try JSON.decoder.decode(WeeklyReview.self, from: data)
+    }
+
     func weeklyReviewSettings() async throws -> WeeklyReviewSettings {
         try await manager(nil).get("/api/v1/weekly-review/settings")
     }

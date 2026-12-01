@@ -411,6 +411,30 @@
         }
       }
     },
+    "Change Time": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間を変える"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改时间"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Chats and Mail": {
       "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
       "localizations": {
@@ -1013,6 +1037,30 @@
         }
       }
     },
+    "Go through it with Persona? Pick a time:": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go through it with Persona? Pick a time:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona と一緒に振り返りますか？時間を選んでください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要不要和 Persona 一起过一遍？挑个时间："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "In a topic [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -1082,6 +1130,78 @@
         }
       }
     },
+    "Just the Document": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just the Document"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料だけ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只要文档"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Just the document this week. Changed your mind? Pick a time:": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just the document this week. Changed your mind? Pick a time:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週は資料だけにしました。気が変わったら時間を選んでください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周只看文档。改主意了？挑个时间："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Keep the Time": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep the Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このままにする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不改了"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Loading original transcript [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -1104,6 +1224,30 @@
           }
         }
       }
+    },
+    "Meeting %@, on your to-do calendar.": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting %@, on your to-do calendar."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミーティングは %@。ToDo カレンダーに入れました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会议定在 %@，已放进你的待办日历。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Message truncated [BotMux]": {
       "extractionState": "manual",
@@ -1147,6 +1291,54 @@
           "stringUnit": {
             "state": "translated",
             "value": "下一页"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No free time in the next few days.": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No free time in the next few days."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この数日は空いている時間がありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接下来几天没有空闲时间。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "No meeting this week. Changed your mind? Pick a time:": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No meeting this week. Changed your mind? Pick a time:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週はミーティングなし。気が変わったら時間を選んでください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周不开会。改主意了？挑个时间："
           }
         }
       },
@@ -1693,6 +1885,30 @@
           }
         }
       }
+    },
+    "Skip This Week": {
+      "comment": "Weekly review presenter: the review meeting (#19126).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip This Week"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週はスキップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周跳过"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Space closed. %@": {
       "extractionState": "manual",

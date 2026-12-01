@@ -54,7 +54,7 @@ func (s *Service) probeLauncherHealth(ctx context.Context, machine, launcher str
 	if res.Agent == "" {
 		res.Agent = observed.Agent
 	}
-	return healthResult{ok: res.OK, quotaRefreshed: res.QuotaRefreshed, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
+	return healthResult{ok: res.OK, notLoggedIn: res.NotLoggedIn, quotaRefreshed: res.QuotaRefreshed, agent: res.Agent, model: res.Model, scope: res.QuotaScope, millis: res.Millis, err: res.Error, source: healthSourceCheck, observed: &observed}, true
 }
 
 // healthLaunchers are the launchers to check on machine: those it can start (its ~/.zshrc's, the managed ones) and
@@ -198,6 +198,23 @@ func (s *Service) healthRound(ctx context.Context, wait bool) {
 	s.followRepairs(ctx, cfg)
 }
 
+// installedRuntimesOn returns the runtimes discovered on machine d from non-managed launchers and d.ClaudeVersion.
+func installedRuntimesOn(d Device, list []proto.Launcher) map[string]bool {
+	out := map[string]bool{}
+	if strings.TrimSpace(d.ClaudeVersion) != "" {
+		out["claude"] = true
+	}
+	for _, l := range list {
+		if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
+			continue
+		}
+		if rt := snapshotRuntime(l); rt != "" {
+			out[rt] = true
+		}
+	}
+	return out
+}
+
 // checkMachine checks machine d's launchers that are due (only: one by that name, at once); the records of launchers
 // it no longer has go. It returns the results and the launchers in scope for this check.
 func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, cameOnline bool, only string) ([]LauncherHealth, []string) {
@@ -206,6 +223,7 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 		s.logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil, nil
 	}
+	installed := installedRuntimesOn(d, list)
 	names, whileFailing, runtimes := s.healthLaunchersOf(ctx, d.ID, list, known)
 	// "Test again" of one runtime launcher the machine lists (#14534): a person asked for this check, so it runs
 	// whatever the launcher's record says, though rounds check a runtime's launcher only as whileFailing allows.
@@ -224,9 +242,17 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 	s.healthLoadLocked(ctx)
 	removed := false
 	for key, r := range b.recs {
-		if r.Machine == d.ID && !slices.Contains(listed, r.Launcher) {
+		if r.Machine != d.ID {
+			continue
+		}
+		keep := slices.Contains(listed, r.Launcher)
+		if !keep && len(r.Endpoints) > 0 {
+			keep = slices.ContainsFunc(r.Endpoints, func(ep EndpointHealth) bool { return slices.Contains(listed, ep.Launcher) })
+		}
+		if !keep {
 			delete(b.recs, key)
 			delete(b.recheckAt, key)
+			delete(b.recheckAt, healthKey(d.ID, r.Launcher))
 			removed = true
 		}
 	}
@@ -242,12 +268,18 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 		if only != "" && name != only {
 			continue
 		}
+		// For multi-protocol managed channels, probe only protocols whose runtime is actually installed on this machine.
+		if only == "" && len(installed) > 0 {
+			if target := s.resolveHealthTarget(ctx, d.ID, name); target.multiProto && target.runtime != "" && !installed[target.runtime] {
+				continue
+			}
+		}
 		r, ok := s.launcherHealth(ctx, d.ID, name)
 		recoverQuota := ok && r.Kind == errKindUsageLimit && r.State != healthOK
 		if !cfg.on && cfg.interval > 0 && !recoverQuota {
 			continue // Off still means no general scans; only existing subscription failures are recovered.
 		}
-		if whileFailing[name] && !(ok && r.unusable()) && !recoverQuota && !(asked && name == only) {
+		if whileFailing[name] && !(ok && r.unusableForDispatch()) && !recoverQuota && !(asked && name == only) {
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
 		if only == "" && recoverQuota && r.agyQuota() {
@@ -267,10 +299,14 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 			}
 			// A reset is an estimate, not proof that the account is still exhausted. Recheck known
 			// failures periodically before it; the first round after it is due regardless of interval.
-			if ok && since < interval && !resetDue && !(cameOnline && since >= healthOnlineRecheck) {
+			if ok && r.State == healthNotLoggedIn {
+				if since < healthNotLoggedInRecheck {
+					continue
+				}
+			} else if ok && since < interval && !resetDue && !(cameOnline && since >= healthOnlineRecheck) {
 				continue
 			}
-			if ok && r.Kind == errKindNotInTerminal && r.unusable() {
+			if ok && r.Kind == errKindNotInTerminal && r.failing() {
 				continue // the login shell's check cannot tell (recordHealth): it waits for a start, or goes stale
 			}
 		}
@@ -279,6 +315,69 @@ func (s *Service) checkMachine(ctx context.Context, d Device, cfg healthConfig, 
 		}
 	}
 	return out, names
+}
+
+// checkMachineChannel runs an on-demand health check for one channel (or all channels when channel is "") on machine d,
+// probing only installed runtimes' protocols for multi-protocol managed channels and returning deduplicated channel records.
+func (s *Service) checkMachineChannel(ctx context.Context, d Device, cfg healthConfig, channel string) []LauncherHealth {
+	if channel == "" {
+		records, _ := s.checkMachine(ctx, d, cfg, false, "")
+		return dedupeHealthRecords(records)
+	}
+	list, _, known, err := s.machineLaunchersOn(ctx, d.ID, "")
+	if err != nil {
+		s.logf("launcher health: %s: launchers: %v", d.ID, err)
+		return nil
+	}
+	installed := installedRuntimesOn(d, list)
+	names, _, runtimes := s.healthLaunchersOf(ctx, d.ID, list, known)
+	candidates := slices.Clone(names)
+	for _, rt := range runtimes {
+		if !slices.Contains(candidates, rt) {
+			candidates = append(candidates, rt)
+		}
+	}
+	var matched []string
+	for _, name := range candidates {
+		target := s.resolveHealthTarget(ctx, d.ID, name)
+		if target.channel != channel && name != channel {
+			continue
+		}
+		if target.multiProto && len(installed) > 0 && target.runtime != "" && !installed[target.runtime] {
+			continue
+		}
+		matched = append(matched, name)
+	}
+	var out []LauncherHealth
+	for _, name := range matched {
+		if ctx.Err() != nil {
+			break
+		}
+		if res, ok := s.probeLauncherWithRetry(ctx, d.ID, name); ok {
+			out = append(out, s.recordHealth(ctx, d.ID, name, res))
+		}
+	}
+	return dedupeHealthRecords(out)
+}
+
+func dedupeHealthRecords(in []LauncherHealth) []LauncherHealth {
+	if len(in) <= 1 {
+		return in
+	}
+	byKey := map[string]LauncherHealth{}
+	order := make([]string, 0, len(in))
+	for _, r := range in {
+		k := channelHealthKey(r.Machine, cmp.Or(r.Channel, r.Launcher))
+		if _, seen := byKey[k]; !seen {
+			order = append(order, k)
+		}
+		byKey[k] = r
+	}
+	out := make([]LauncherHealth, 0, len(order))
+	for _, k := range order {
+		out = append(out, byKey[k])
+	}
+	return out
 }
 
 // probeLauncherWithRetry is probeLauncherHealth, asked once more right away when the first check timed out: only a
@@ -428,7 +527,7 @@ func (s *Service) runHealthRecheck(ctx context.Context, machine, launcher string
 		s.health.mu.Unlock()
 	}()
 	rc.res, rc.got = s.probeLauncherHealth(ctx, machine, launcher)
-	if rc.got && (rc.res.ok || recordFailure || classifyLauncherError(rc.res.err) == errKindUsageLimit) {
+	if rc.got && (rc.res.ok || rc.res.notLoggedIn || recordFailure || classifyLauncherError(rc.res.err) == errKindUsageLimit) {
 		s.recordHealth(ctx, machine, launcher, rc.res)
 	}
 }
@@ -484,11 +583,12 @@ func (s *Service) healthDetour(ctx context.Context, m Device, launcher string, s
 	return m, fmt.Sprintf("launcher %s failed its last health check on %s (%s) and no other machine has it healthy; started there anyway%s", launcher, m.ID, why, poolNote), false
 }
 
-// healthLines are agents_list's lines about the launchers that do not work (machine: only there).
+// healthLines are agents_list's lines about the launchers that are actively failing (machine: only there).
+// Neutral not_logged_in native channels are excluded.
 func (s *Service) healthLines(ctx context.Context, machine string) string {
 	var b strings.Builder
 	for _, r := range s.healthRecords(ctx, "", machine) {
-		if !r.unusable() {
+		if !r.failing() {
 			continue
 		}
 		if b.Len() == 0 {
@@ -596,6 +696,8 @@ func unhealthyReasonKey(kind string) string {
 		return "assistant-model_pick.unhealthy_upstream"
 	case errKindOnboarding:
 		return "assistant-model_pick.unhealthy_onboarding"
+	case errKindNotLoggedIn:
+		return "assistant-model_pick.unhealthy_not_logged_in"
 	}
 	return "assistant-model_pick.unhealthy_other"
 }
