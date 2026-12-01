@@ -222,3 +222,38 @@ func TestMeetingRoute(t *testing.T) {
 		t.Fatalf("booked %d %s", rec.Code, rec.Body)
 	}
 }
+
+// TestReadyPush: the week's scheduled review, once ready, pushes the owner once with the page it opens; preparing it
+// again does not push again, and a review the owner prepared by hand is not pushed (#19126).
+func TestReadyPush(t *testing.T) {
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2026, 12, 4, 17, 0, 30, 0, loc)
+	s, port := serviceAt(t, now)
+	_, _, f := weekFacts(loc)
+	port.todos, port.messages = f.todos, f.messages
+	port.setting = json.RawMessage(`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":false,"agents":false,"chats":false,"knowledge":false}}`)
+
+	s.schedule(ctx)
+	s.prepareWaiting(ctx)
+	if want := []string{"Week 49 review is ready|Pick a time to go through it with Persona, or read it yourself.|/reviews/2026-W49"}; !slices.Equal(port.pushes, want) {
+		t.Fatalf("pushes %q", port.pushes)
+	}
+	if _, err := s.begin(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	s.prepareWaiting(ctx)
+	if len(port.pushes) != 1 {
+		t.Fatalf("pushed again: %q", port.pushes)
+	}
+
+	byHand, port2 := serviceAt(t, now)
+	port2.todos = f.todos
+	if _, err := byHand.begin(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	byHand.prepareWaiting(ctx)
+	if len(port2.pushes) != 0 {
+		t.Fatalf("a review prepared by hand pushed %q", port2.pushes)
+	}
+}
