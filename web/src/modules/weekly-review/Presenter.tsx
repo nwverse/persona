@@ -6,6 +6,7 @@ import { formatLocale, t } from "../../i18n";
 import { navigate } from "../../lib/router";
 import { settingsHref } from "../../lib/settings-href";
 import { IconButton } from "../../ui/atoms";
+import { MeetingBar } from "./Meeting";
 import {
   parseWeeklyReviewPageKind, parseWeeklyReviewUnit,
   type WeeklyReview, type WeeklyReviewDay, type WeeklyReviewItem, type WeeklyReviewMeasure, type WeeklyReviewPage,
@@ -14,7 +15,11 @@ import {
 /** How far a swipe must travel, in CSS pixels, to turn the page. */
 const SWIPE = 48;
 
-export function Presenter({ review, onToggleSidebar }: { review: WeeklyReview; onToggleSidebar?: () => void }) {
+export function Presenter({ review, onToggleSidebar, onReview, onStale }: {
+  review: WeeklyReview; onToggleSidebar?: () => void;
+  /** The review as the hub answered a meeting pick, and a read of it again (a time taken meanwhile); without them no meeting is shown. */
+  onReview?: (r: WeeklyReview) => void; onStale?: () => void;
+}) {
   const pages = review.pages ?? [];
   const [index, setIndex] = useState(0);
   const last = Math.max(pages.length - 1, 0);
@@ -79,6 +84,7 @@ export function Presenter({ review, onToggleSidebar }: { review: WeeklyReview; o
       >
         {page ? <Slide page={page} /> : <p className="m-auto text-meta text-ink-2">{t("weekly-review.no_pages")}</p>}
       </main>
+      {!full && onReview && onStale && <MeetingBar review={review} onReview={onReview} onStale={onStale} />}
       {pages.length > 1 && (
         <footer className="flex shrink-0 items-center justify-center gap-3 px-4 pb-4">
           <IconButton icon="chevronLeft" label={t("weekly-review.previous")} onClick={() => go(index - 1)} disabled={index === 0} />
@@ -121,7 +127,8 @@ function Numbers({ measures }: { measures: WeeklyReviewMeasure[] }) {
   return (
     <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
       {measures.map((m, i) => (
-        <div key={i} className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-5 sm:p-6">
+        // On a phone (two to a row) a lone last card takes the whole row, so no row leaves a hole.
+        <div key={i} className={`flex flex-col gap-2 rounded-2xl border border-line bg-surface p-5 sm:p-6 ${measures.length % 2 === 1 && i === measures.length - 1 ? "col-span-2 sm:col-span-1" : ""}`}>
           <dd className="text-4xl font-semibold tabular-nums text-ink sm:text-5xl">{m.value}</dd>
           <dt className="text-base text-ink-2">{m.label}</dt>
         </div>

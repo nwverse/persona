@@ -10,6 +10,9 @@ const (
 	WeeklyReviewRoute = "GET /api/v1/weekly-reviews/{id}"
 	// WeeklyReviewStartRoute prepares the current week's review now and answers it as preparing (WeeklyReview).
 	WeeklyReviewStartRoute = "POST /api/v1/weekly-reviews"
+	// WeeklyReviewMeetingRoute takes the owner's pick for a review's meeting (WeeklyReviewMeetingPick) and answers the
+	// review (WeeklyReview); #19126.
+	WeeklyReviewMeetingRoute = "POST /api/v1/weekly-reviews/{id}/meeting"
 	// WeeklyReviewSettingsRoute and WeeklyReviewSettingsPutRoute read and change the module's settings
 	// (WeeklyReviewSettings).
 	WeeklyReviewSettingsRoute    = "GET /api/v1/weekly-review/settings"
@@ -17,6 +20,6 @@ const (
 )
 
 func init() {
-	Routes = append(Routes, WeeklyReviewsRoute, WeeklyReviewRoute, WeeklyReviewStartRoute, WeeklyReviewSettingsRoute,
-		WeeklyReviewSettingsPutRoute)
+	Routes = append(Routes, WeeklyReviewsRoute, WeeklyReviewRoute, WeeklyReviewStartRoute, WeeklyReviewMeetingRoute,
+		WeeklyReviewSettingsRoute, WeeklyReviewSettingsPutRoute)
 }

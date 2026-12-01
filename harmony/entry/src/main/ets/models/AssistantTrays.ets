@@ -56,10 +56,12 @@ function statusOf(todo:TodoWorkspaceItem, agents:TodoWorkspaceAgent[], lookup:Ma
     const row=lookup.get(pair(a.machineId,a.sessionId));
     if (!row || a.startError) continue;
     const data=row.data(), state=row.state, work=Wire.object(data,'work');
+    const stoppedWithError=(state==='idle' || state==='unread') && !!Wire.text(data,'turn_error');
     if (state==='needs_you') return 'needs_you';
-    if (['unread','idle'].includes(state) && Wire.text(data,'turn_error'))
-      states.add(Wire.text(data,'turn_error_kind')==='usage_limit' ? 'usage_limit' : 'interrupted');
+    if (stoppedWithError && Wire.text(data,'turn_error_kind')==='usage_limit') states.add('usage_limit');
+    else if (stoppedWithError && !Wire.bool(work,'deferred')) states.add('interrupted');
     else if (state==='working' || Wire.bool(data,'starting')) states.add('working');
+    else if (state==='unread') states.add('unread');
     else if (state==='waiting' || Wire.bool(data,'background_working') || Wire.text(work,'phase')==='blocked' &&
       ['agent','external','transient'].includes(Wire.text(work,'on'))) states.add('waiting');
     else states.add(state);

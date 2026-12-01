@@ -138,8 +138,14 @@ func (s *Service) dropConn(id string) {
 	}
 }
 
-// connTries bounds the logins one operation may use: the first try and one reconnect.
+// connTries is the ordinary connection budget: the first try and one reconnect.
 const connTries = 2
+
+// reconnectForFallback lets a read change its request after a decoder failure even if a transport retry was used.
+// It grants at most one extra reconnect within the same operation deadline.
+type reconnectForFallback struct{ error }
+
+func (e *reconnectForFallback) Unwrap() error { return e.error }
 
 // withConn runs fn on the account's cached connection; op names the operation in the log. A connection that turns
 // out to be gone is replaced and fn runs once more (withConnAt).
@@ -153,7 +159,8 @@ func (s *Service) withConn(ctx context.Context, a *MailAccount, op string, fn fu
 //
 // A try that could not connect (a network error, not the server's answer) or whose connection ended under fn (the
 // server hung up, a read or write failed, a reply could not be parsed) is tried once more on a new login, inside the
-// same deadline; fn starts over then, or carries on from what it kept of the first try. Every failed try is logged
+// same deadline. A read can request one additional reconnect when it changes its request after a decoder failure.
+// fn starts over on a retry or carries on from what it kept of the first try. Every failed try is logged
 // with the account, op, the step and the raw error. When the last try could not reach the server either, the caller
 // gets an UnreachableError, which says so in words; the raw error stays in the log and in its chain.
 func (s *Service) withConnAt(ctx context.Context, a *MailAccount, op string, fn func(c *imapclient.Client, deadline time.Time) error) error {
@@ -174,9 +181,14 @@ func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string
 
 	// The operation's own time starts once the account is free, on purpose: a
 	// slow mailbox ahead in the queue must not eat it.
-	deadline := time.Now().Add(networkTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
+	opCtx, cancel := context.WithTimeout(ctx, networkTimeout)
+	defer cancel()
+	deadline, _ := opCtx.Deadline()
+	timeoutError := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrTimedOut
 	}
 	run := func(c *imapclient.Client) error {
 		done := make(chan error, 1)
@@ -184,17 +196,18 @@ func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string
 		select {
 		case err := <-done:
 			return err
-		case <-time.After(time.Until(deadline)):
+		case <-opCtx.Done():
 			s.dropConn(a.ID.String())
-			return ErrTimedOut
-		case <-ctx.Done():
-			s.dropConn(a.ID.String())
-			return ctx.Err()
+			return timeoutError()
 		}
 	}
 
+	maxTries := connTries
 	for try := 1; ; try++ {
-		c, err := s.getConn(ctx, a)
+		c, err := s.getConn(opCtx, a)
+		if opCtx.Err() != nil {
+			return timeoutError()
+		}
 		changed := s.noteLogin(a.ID.String(), err)
 		// lost: the server could not be reached, or the connection ended under fn; retryable: a new login might do
 		// better (as before, any connect failure that is not the server's answer).
@@ -210,15 +223,19 @@ func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string
 			if !errors.Is(err, ErrTimedOut) && ctx.Err() == nil && connEnded(c, err) {
 				why = s.discard(a.ID.String(), c)
 				lost, retryable = true, true
+				var fallback *reconnectForFallback
+				if maxTries == connTries && errors.As(err, &fallback) {
+					maxTries++
+				}
 			}
 		} else {
 			retryable = isConnError(err)
 			lost = retryable && networkError(err)
 		}
-		retry := retryable && try < connTries && ctx.Err() == nil && time.Now().Before(deadline) && (canRetry == nil || canRetry())
+		retry := retryable && try < maxTries && opCtx.Err() == nil && (canRetry == nil || canRetry())
 		// A refused login is logged when it starts or its answer changes, not again on every round.
 		if !errors.Is(err, context.Canceled) && (step != "connect" || changed || !loginRefused(err)) {
-			logTry(a.ID.String(), op, step, try, retry, err, why)
+			logTry(a.ID.String(), op, step, try, maxTries, retry, err, why)
 		}
 		switch {
 		case retry:
@@ -232,7 +249,7 @@ func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string
 
 // logTry writes one line for a failed try: the account, the operation, the step that failed (the stepError in err,
 // or connecting), what happens next, the raw error, and why the connection had ended when it had.
-func logTry(account, op, step string, try int, retry bool, err error, why string) {
+func logTry(account, op, step string, try, maxTries int, retry bool, err error, why string) {
 	cause := err
 	var se *stepError
 	if step == "" && errors.As(err, &se) {
@@ -249,7 +266,7 @@ func logTry(account, op, step string, try int, retry bool, err error, why string
 	if why != "" {
 		why = "; the connection had ended (" + why + ")"
 	}
-	logf("mail: %s: %s failed%s (try %d of %d, %s): %v%s", account, op, at, try, connTries, next, cause, why)
+	logf("mail: %s: %s failed%s (try %d of %d, %s): %v%s", account, op, at, try, maxTries, next, cause, why)
 }
 
 // stepError is an operation's step that failed (select INBOX, search, fetch…), so the log can say which. Its text is

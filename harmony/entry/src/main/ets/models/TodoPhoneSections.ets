@@ -199,12 +199,12 @@ export class TodoPhoneSections {
       const data=row.data(),state=row.state || Wire.text(data,'state');
       last=Math.max(last,time(Wire.text(data,'updated_at')),time(Wire.text(data,'state_since')));
       if (a.startError) continue;
-      const stopped=state==='idle' || state==='unread';
+      const work=Wire.object(data,'work');
+      const stoppedWithError=(state==='idle' || state==='unread') && !!Wire.text(data,'turn_error');
       if (state==='needs_you') asks=true;
-      else if (stopped && Wire.text(data,'turn_error')) {
-        if (Wire.text(data,'turn_error_kind')==='usage_limit') limit=true;
-        else interrupted=true;
-      } else if (state==='unread') unread=true;
+      else if (stoppedWithError && Wire.text(data,'turn_error_kind')==='usage_limit') limit=true;
+      else if (stoppedWithError && !Wire.bool(work,'deferred')) interrupted=true;
+      else if (state==='unread') unread=true;
       else if (state==='working' || Wire.bool(data,'starting')) working=true;
     }
     const current=(when:number):boolean=>this.now-when<86400000 && !(Number.isFinite(seenAt) && seenAt>=when);

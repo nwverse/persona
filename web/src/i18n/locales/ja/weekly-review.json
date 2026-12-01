@@ -46,5 +46,15 @@
   "review_now": "今週を振り返る",
   "none_yet": "まだレビューはありません。",
   "state_preparing": "準備中",
-  "state_failed": "未作成"
+  "state_failed": "未作成",
+  "meeting": "ミーティング",
+  "meeting_offer": "Persona と一緒に振り返りますか？時間を選んでください：",
+  "meeting_none": "この数日は空いている時間がありません。",
+  "meeting_booked": "ミーティングは {time}。ToDo カレンダーに入れました。",
+  "meeting_change": "時間を変える",
+  "meeting_keep": "このままにする",
+  "meeting_document": "資料だけ",
+  "meeting_skip": "今週はスキップ",
+  "meeting_document_lead": "今週は資料だけにしました。気が変わったら時間を選んでください：",
+  "meeting_skipped_lead": "今週はミーティングなし。気が変わったら時間を選んでください："
 }
