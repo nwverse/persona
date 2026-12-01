@@ -103,6 +103,8 @@ export interface PanelProvider {
   locked?: string;
   /** None of its models can be picked here (another engine, out of the computer's scope…): the reason, on each row. */
   unavailable?: string;
+  /** Hub-reported subscription reset; its unavailable launcher stays disabled and explains when it recovers. */
+  unavailableUntil?: string;
   /** It takes a model ID typed by hand: a search that names no listed model offers "Use “…”" in this group. */
   typable?: boolean;
   /** The startup ID under a display name (#5029, lib/provider-names.ts providerIdNote): the group's header shows it small

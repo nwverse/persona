@@ -87,7 +87,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
     return p;
   });
   // what the chat runs on, when the list doesn't have it (yet): plain claude is always there; another one is gone
-  if (info && !providers.some((p) => p.id === setup.provider)) {
+  if (info && !providers.some((p) => p.id === setup.provider) && !info.unavailable.some((u) => u.name === setup.provider)) {
     const claude = setup.provider === "claude";
     const e = listOf(setup.provider);
     const models = e.list ? e.list.models.map((m) => panelModel(m, engine, Boolean(o.starting))) : setup.model ? [{ id: setup.model, name: modelLabel(setup.model), efforts: [] }] : [];
@@ -99,7 +99,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   // what can't run it, a Paseo provider among them: that provider is its engine, never "paseo" (#8142)
   for (const u of info?.unavailable ?? []) {
     if (providers.some((p) => p.id === u.name)) continue;
-    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason });
+    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason, ...(u.resets_at ? { unavailableUntil: u.resets_at } : {}) });
   }
 
   const own = providers.find((p) => p.id === setup.provider);
