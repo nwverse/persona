@@ -122,6 +122,26 @@ func stopCardlessManager(s *Service) {
 	stopSupervisionTimers(s)
 }
 
+// drainMainRelays gives s the idle main conversation as the hub's next session list does (SessionsChanged drains the
+// relay queues of idle conversations, drainRelays) and waits until that queue has gone out. A manager stopped during a
+// direct send keeps the digest in the main conversation's durable relay queue (queueDigest); after a restart the
+// restored claim waits there too, and production sends it with the first session list or when the conversation goes
+// idle. An in-process restart gets no such list, so the test hands it one (#19331).
+func drainMainRelays(t *testing.T, s *Service) {
+	t.Helper()
+	c, ok := s.session(context.Background(), "server", "conv1")
+	if !ok {
+		t.Fatal("the main conversation is not listed")
+	}
+	s.drainRelays("server", []proto.Session{c})
+	waitFor(t, "the main conversation's relay queue to go out", func() bool {
+		b := &s.relays
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.st.Queue["conv1"]) == 0 && !b.draining["conv1"]
+	})
+}
+
 func flushCardlessClaim(s *Service) {
 	s.supervise.mu.Lock()
 	s.supervise.last = time.Time{}
@@ -232,6 +252,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			store.mu.Unlock()
 			again, nextHub := restartCardlessClaim(t, store)
 			flushCardlessClaim(again)
+			drainMainRelays(t, again)
 			if got := cardlessNotices(nextHub); got != 1 {
 				t.Fatalf("restored claim sent %d cardless messages, want 1; ledger=%+v, pending=%+v", got, todoNow(again, todo.ID).Supervision, storedSupervisePending(t, again))
 			}
@@ -243,6 +264,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			}
 			again.superviseWatch(context.Background(), time.Now().Add(48*time.Hour))
 			flushCardlessClaim(again)
+			drainMainRelays(t, again)
 			if got := cardlessNotices(nextHub); got != 1 {
 				t.Fatalf("a delivered round was repeated beyond the dedup window: %d", got)
 			}
@@ -254,6 +276,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			third, thirdHub := restartCardlessClaim(t, store)
 			third.superviseWatch(context.Background(), time.Now().Add(48*time.Hour))
 			flushCardlessClaim(third)
+			drainMainRelays(t, third)
 			if got := cardlessNotices(thirdHub); got != 0 {
 				t.Fatalf("a delivered round was repeated after another restart: %d", got)
 			}
