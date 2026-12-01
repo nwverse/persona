@@ -169,6 +169,13 @@ func ClientModules() []string {
 	return []string{"glasses"}
 }
 
+// OptInModules are the ids of the built-in modules that are off until the owner turns them on: the modules setting
+// loads one only while its enabled list names it (docs/architecture/core-and-modules.md "The switch"). Every other
+// module is on until the setting's disabled list names it. Only the host adds to this list.
+func OptInModules() []string {
+	return []string{"execution-pools"}
+}
+
 // ExtensionModule is a module an approved installed extension may supply (docs/architecture/core-and-modules.md
 // "Modules from extensions"): the extension of the same id, installed from the official market and signed by an
 // official key, announces module.<ID> while it is enabled, every one of Contributions ("<point>/<id>") is on and the

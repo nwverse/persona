@@ -33,6 +33,7 @@ module health
 module knowledge-ui
 module office
 module screen-share
+module execution-pools
 module phone-extra
 module computer-use
 module engines-extra

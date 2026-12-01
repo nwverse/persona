@@ -199,7 +199,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			svc := b.svc
 			b.mu.Unlock()
 			params := map[string]any{"id": id, "host": host, "os": runtime.GOOS, "arch": runtime.GOARCH,
-				"deploy": o.Deploy, "version": o.Version, "capabilities": withPages(withHealth(withRecording(capabilities, svc), svc), id, svc), "project_review_app_inputs": reviewAppInputs}
+				"deploy": o.Deploy, "version": o.Version, "capabilities": withPages(withHealth(withRecording(withPools(capabilities, svc), svc), svc), id, svc), "project_review_app_inputs": reviewAppInputs}
 			if uid := b.machineUID(); uid != "" {
 				params["machine_uid"] = uid
 			}
@@ -776,6 +776,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodAgentStartParams, assistantwire.MethodAgentResumeParams, assistantwire.MethodAgentTabName:
 		return b.agentRequest(ctx, s, method, decode) // agents_bus.go
 	case assistantwire.MethodExecutionPoolResolve:
+		if !s.poolsOn() {
+			return nil, badRequest(errPoolsOff)
+		}
 		var p assistantwire.ExecutionPoolResolveParams
 		if err := decode(&p); err != nil {
 			return nil, err
@@ -786,6 +789,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		}
 		return res, nil
 	case assistantwire.MethodExecutionPoolReserve:
+		if !s.poolsOn() {
+			return nil, badRequest(errPoolsOff)
+		}
 		var p assistantwire.ExecutionPoolResolveParams
 		if err := decode(&p); err != nil {
 			return nil, err
