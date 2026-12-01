@@ -42,8 +42,13 @@ func parse(remote, provider string, reference bool) (Identity, error) {
 		return bad()
 	}
 	if strings.HasPrefix(remote, "git@") && !strings.Contains(remote, "://") {
-		host, path, ok := strings.Cut(strings.TrimPrefix(remote, "git@"), ":")
-		if !ok || strings.ContainsAny(host, "/:@") {
+		address := strings.TrimPrefix(remote, "git@")
+		host, path, ok := strings.Cut(address, ":")
+		if reference && strings.HasPrefix(address, "[") {
+			host, path, ok = strings.Cut(address, "]:")
+			host += "]"
+		}
+		if !ok || strings.ContainsAny(host, "/@") {
 			return bad()
 		}
 		if reference {
@@ -87,6 +92,10 @@ func parse(remote, provider string, reference bool) (Identity, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	} else {
+		// Browsers interpret a numeric final label as an IPv4 address.
+		if reference && numericFinalLabel(host) {
+			return bad()
+		}
 		for _, label := range strings.Split(host, ".") {
 			if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
 				return bad()
@@ -165,7 +174,7 @@ func parse(remote, provider string, reference bool) (Identity, error) {
 	path := strings.TrimSuffix(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	parts := strings.Split(path, "/")
 	if api {
-		if len(parts) < 3 || parts[0] != "repos" {
+		if reference || len(parts) < 3 || parts[0] != "repos" {
 			return bad()
 		}
 		parts = parts[1:]
@@ -191,6 +200,14 @@ func parse(remote, provider string, reference bool) (Identity, error) {
 	}
 	instance := scheme + "://" + authority
 	return Identity{Provider: provider, InstanceURL: instance, Path: path, CanonicalURL: instance + "/" + path}, nil
+}
+
+func numericFinalLabel(host string) bool {
+	label := host[strings.LastIndexByte(host, '.')+1:]
+	if hex, ok := strings.CutPrefix(label, "0x"); ok {
+		return strings.Trim(hex, "0123456789abcdef") == ""
+	}
+	return strings.Trim(label, "0123456789") == ""
 }
 
 func validRemotePort(port string, minimum int) bool {

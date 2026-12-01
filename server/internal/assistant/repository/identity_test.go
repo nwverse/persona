@@ -56,6 +56,9 @@ func TestParseReference(t *testing.T) {
 		{"git@" + "code.example.test:/Team/Sub/Project.git", "https://code.example.test/Team/Sub/Project"},
 		{"ssh://git@code.example.test:22/Team/Sub/Project", "https://code.example.test/Team/Sub/Project"},
 		{"ssh://git@code.example.test:2222/Team/Sub/Project.git", "https://code.example.test/Team/Sub/Project"},
+		{"git@[2001:db8::4]:Team/Project.git", "https://[2001:db8::4]/Team/Project"},
+		{"ssh://git@[2001:db8::4]:2222/Team/Project.git", "https://[2001:db8::4]/Team/Project"},
+		{"https://192.0.2.1/Team/Project", "https://192.0.2.1/Team/Project"},
 		{"https://code.example.test:8443/Team/Sub/Project", "https://code.example.test:8443/Team/Sub/Project"},
 		{"https://code.example.test/Project", "https://code.example.test/Project"},
 		{"ssh://git@" + "ssh.github.com:443/Team/Project.git", "https://github.com/team/project"},
@@ -82,9 +85,11 @@ func TestRejectUnsafeReference(t *testing.T) {
 		"ssh://git@code.example.test/Team/Project?token=secret", "git@" + "code.example.test:Team/Project#readme",
 		"ssh://git@code.example.test:65536/Team/Project", "https://code.example.test:/Team/Project",
 		"https://[code.example.test]/Team/Project", "https://code..example.test/Team/Project",
+		"https://999.999.999.999/Team/Project", "https://0xc0000201/Team/Project",
 		"https://code.example.test/", "https://code.example.test/Team/%2e%2e/Project",
 		"https://code.example.test/Team%2FProject", "https://code.example.test/Team//Project",
 		"https://code.example.test/Team/Project.git.git", "https://github.com/team/project/pull/1",
+		"https://api.github.com/repos/team/project",
 		"https://code.example.test/Team/Project/-/merge_requests/1",
 	} {
 		t.Run(remote, func(t *testing.T) {

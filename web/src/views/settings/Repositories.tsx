@@ -79,7 +79,7 @@ export function Repositories({ manager, owner }: { manager: string; owner: strin
   const sourceUnavailable = !!extensionId && !!providers && source?.state !== "available";
   const sourceProblem = sourceUnavailable || (!!source && !onHost && !identity) || !!previewed?.error;
   const referenceAddress = /^(https:\/\/|ssh:\/\/git@|git@)/i.test(draft?.url ?? "");
-  const unknownHost = invalidAddress && !publicHost && (!!host || /^(https:\/\/|ssh:\/\/git@)\[/i.test(draft?.url ?? ""));
+  const unknownHost = invalidAddress && !publicHost && (!!host || /^(https:\/\/|ssh:\/\/git@|git@)\[/i.test(draft?.url ?? ""));
   const offerReference = supportsReferences && referenceAddress && (
     unknownHost || checkFailed || (sourceUnavailable && !keep) || previewed?.checkFailed || (editingReference && !identity)
   );

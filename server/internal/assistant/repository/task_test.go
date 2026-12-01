@@ -36,6 +36,13 @@ func TestReferenceCloneTransportAndCatalogBinding(t *testing.T) {
 	if _, err := NormalizeLink(id, LinkInput{Kind: "pull_request", Number: "7"}); err == nil {
 		t.Fatal("reference identity supplied a provider link")
 	}
+	public, err := ParseReference("https://github.com/team/project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CloneTransport("https://api.github.com/repos/team/project", public); err == nil {
+		t.Fatal("accepted a GitHub API endpoint as a reference clone")
+	}
 }
 
 func TestTaskRepositoryDefaultsLinksAndIdentitySnapshot(t *testing.T) {

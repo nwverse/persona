@@ -556,18 +556,21 @@ it("folds the optional task follow-up preference by default, saves shared_branch
   expect(document.querySelector('[data-repository="repo_sample"] [data-repository-workflow]')).toBeNull();
 });
 
-it("previews a custom repository and only writes after the owner confirms", async () => {
+it.each([
+  ["ssh://git@code.example.test:2222/Team/App.git", "https://code.example.test"],
+  ["git@[2001:db8::4]:Team/App.git", "https://[2001:db8::4]"],
+])("previews a custom repository at %s and only writes after the owner confirms", async (url, instance_url) => {
+  const expected = { ...reference, instance_url, canonical_url: instance_url + "/" + reference.path };
   await open([], withSources(), true);
   await click("Bind repository");
   expect(button(saveReference)).toBeUndefined();
-  const url = "ssh://git@code.example.test:2222/Team/App.git";
   await input("Repository URL", url);
   const prepare = async () => {
     await click(saveReference);
     const call = pending(PREVIEW, "POST");
     expect(JSON.parse(call.init.body as string)).toMatchObject({ url, save_mode: "reference" });
-    await answer(call, { manager: "assistant", identity: reference, name: "App" });
-    expect(dialogText()).toContain(reference.canonical_url);
+    await answer(call, { manager: "assistant", identity: expected, name: "App" });
+    expect(dialogText()).toContain(expected.canonical_url);
     expect(dialogText()).toContain("App");
   };
   await prepare();
@@ -577,7 +580,7 @@ it("previews a custom repository and only writes after the owner confirms", asyn
   await click(saveReference);
   const save = pending(LIST, "POST");
   expect(JSON.parse(save.init.body as string)).toMatchObject({ url, name: "App", save_mode: "reference" });
-  await answer(save, { manager: "assistant", repository: reference });
+  await answer(save, { manager: "assistant", repository: expected });
   const row = document.querySelector('[data-repository="repo_ref"]')!;
   expect(row.textContent).toContain("Unverified");
   expect(row.textContent).not.toContain("Agent checked");
