@@ -94,6 +94,9 @@ class NativeColors {
   readonly secondaryGlassInk: ResourceColor = $r('app.color.persona_secondary_glass_ink');
   readonly surfaceTransparent: ResourceColor = $r('app.color.persona_surface_transparent');
   readonly groupedTransparent: ResourceColor = $r('app.color.persona_grouped_transparent');
+  readonly sheetBackgroundTransparent: ResourceColor = $r('app.color.persona_sheet_transparent');
+  readonly codeSurfaceTransparent: ResourceColor = $r('app.color.persona_code_surface_transparent');
+  readonly codeCanvasTransparent: ResourceColor = $r('app.color.persona_code_canvas_transparent');
   readonly canvasFogStart: ResourceColor = $r('app.color.persona_canvas_fog_start');
   readonly canvasFogEnd: ResourceColor = $r('app.color.persona_canvas_fog_end');
   readonly pairControlRim: ResourceColor = $r('app.color.persona_pair_control_rim');

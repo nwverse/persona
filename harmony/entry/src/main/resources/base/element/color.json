@@ -499,6 +499,18 @@
     {
       "name": "export_card_dark_border",
       "value": "#28FFFFFF"
+    },
+    {
+      "name": "persona_sheet_transparent",
+      "value": "#00F2F2F7"
+    },
+    {
+      "name": "persona_code_surface_transparent",
+      "value": "#00F4F5F7"
+    },
+    {
+      "name": "persona_code_canvas_transparent",
+      "value": "#00F3F1EC"
     }
   ]
 }

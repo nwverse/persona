@@ -37,11 +37,13 @@ export struct MarkdownText {
   @Param profileReading: boolean = false;
   @Param dockPlan: boolean = false;
   @Param paragraphLineSpacingEm: number = 0.26;
+  @Param forceTheme: 'auto' | 'light' | 'dark' = 'auto';
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
   @Local entries: KeyedMarkdownBlock[] = [];
   private cache: IncrementalMarkdownCache = new IncrementalMarkdownCache();
   @Local private environment: NativeEnvironment = nativeEnvironment;
+  @Local private containerWidth: number = 0;
   @Local private copiedCodeKey: string = '';
   @Local private pressedCodeKey: string = '';
   @Local private wrappedCodeKeys: string[] = [];
@@ -137,9 +139,79 @@ export struct MarkdownText {
     // The smaller display face loses 5 vp of intrinsic first-line ascent at the largest reading size.
     return Math.max(0, this.readingPoints(Tokens.body) - Tokens.body) * 5 / (48 - Tokens.body);
   }
+  private isDarkTheme(): boolean {
+    return this.forceTheme === 'auto' ? this.environment.dark : this.forceTheme === 'dark';
+  }
+  private effectiveInk(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightInk;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkInk;
+    return this.foreground;
+  }
+  private effectiveSecondary(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightSecondary;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkSecondary;
+    return this.secondary;
+  }
+  private effectiveCodeCanvas(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBg;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBg;
+    return Colors.codeCanvas;
+  }
+  private effectiveCodeCanvasFadeStart(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.surfaceTransparent;
+    if (this.forceTheme === 'dark') return Colors.groupedTransparent;
+    return Colors.codeCanvasTransparent;
+  }
+  private effectiveCodeHunk(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightSurface;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkSurface;
+    return Colors.codeHunk;
+  }
+  private effectiveTableSurface(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightSurface;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkSurface;
+    return Colors.surface;
+  }
+  private effectiveTableSurfaceFadeStart(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.surfaceTransparent;
+    if (this.forceTheme === 'dark') return Colors.groupedTransparent;
+    return Colors.surfaceTransparent;
+  }
+  private effectiveTableHeader(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBg;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBg;
+    return Colors.subtle;
+  }
+  private effectiveTableStripe(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBg;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBg;
+    return this.environment.dark ? Colors.pressOverlay : Colors.codeSurface;
+  }
+  private effectiveBorder(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBorder;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBorder;
+    return Colors.styleEdge || (this.environment.dark ? Colors.hairlineGlass : Colors.divider);
+  }
+  private effectiveDivider(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightBorder;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBorder;
+    return this.environment.dark ? Colors.hairlineGlass : Colors.divider;
+  }
+  private effectiveInlineCodeInk(): ResourceColor {
+    if (this.forceTheme === 'light') return Colors.exportCardLightInk;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkInk;
+    return this.recapProse ? Colors.inlineCodeInk : this.chatReply ? Colors.inlineCodeInk : this.secondary;
+  }
+  private effectiveInlineCodeBg(): ResourceColor {
+    if (this.recapProse) return Color.Transparent;
+    if (this.forceTheme === 'light') return Colors.exportCardLightBorder;
+    if (this.forceTheme === 'dark') return Colors.exportCardDarkBorder;
+    return this.chatReply ? Colors.hairlineGlass : this.codeFill;
+  }
+
   private headingSize(level: number): number {
     if (this.chatReply) {
-      if (level === 1) return Math.round(Tokens.body * 1.3);
+      if (level === 1) return Tokens.title;
       return level <= 3 ? Tokens.body : 15;
     }
     if (level <= 1) return Tokens.markdownHeading1;
@@ -189,6 +261,34 @@ export struct MarkdownText {
     return TextAlign.Start;
   }
 
+  private tableColumnCount(table: MarkdownBlock): number {
+    return Math.max(1, table.rows.reduce((max: number, row: MarkdownTableRow) => Math.max(max, row.cells.length), 0));
+  }
+
+  private tableCellWidth(table: MarkdownBlock): number {
+    const cols = this.tableColumnCount(table);
+    if (cols <= 3) {
+      if (this.containerWidth > 0) {
+        return Math.max(88, Math.floor((this.containerWidth - 2) / cols));
+      }
+      return cols === 3 ? 104 : Tokens.markdownTableCell;
+    }
+    return Tokens.markdownTableCell;
+  }
+
+  private tableOverflows(table: MarkdownBlock): boolean {
+    const cols = this.tableColumnCount(table);
+    if (cols >= 4) return true;
+    if (this.containerWidth <= 0) return false;
+    return cols * this.tableCellWidth(table) > this.containerWidth - 2;
+  }
+
+  private showStreamCaret(): boolean {
+    if (!this.streaming) return false;
+    const last = this.entries[this.entries.length - 1]?.block;
+    return !last || (last.kind !== 'code' && last.kind !== 'table');
+  }
+
   @Builder inlineText(nodes: MarkdownInline[], lineSpacingEm: number, size: number = Tokens.body, weight: FontWeight = FontWeight.Normal,
     alignment: TextAlign = TextAlign.Start, breakAll: boolean = false, quiet: boolean = false, readingBody: boolean = false,
     promptBody: boolean = false, italicDefault: boolean = false) {
@@ -198,7 +298,7 @@ export struct MarkdownText {
     }
       .fontSize(promptBody ? String(this.promptBodyVp) + 'vp' :
         readingBody && (this.scaleAgentProse || this.fixedType) ? String(this.agentBodyVp) + 'vp' : this.readingFont(size))
-      .fontColor(quiet ? this.secondary : this.foreground).fontWeight(weight)
+      .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
       .lineHeight(this.inlineLineHeight(size, readingBody, lineSpacingEm, nodes, promptBody))
       .lineSpacing(LengthMetrics.vp(this.inlineSpacing(size, lineSpacingEm, readingBody)), { onlyBetweenLines: true })
       .textAlign(alignment).wordBreak(breakAll ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD)
@@ -221,20 +321,35 @@ export struct MarkdownText {
     } else if (node.kind === 'code') {
       Span(node.text).fontFamily('monospace').fontSize(this.readingFont(this.chatReply ? 15.5 : Tokens.typeCode))
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-        .fontColor(this.recapProse ? Colors.inlineCodeInk : this.chatReply ? Colors.inlineCodeInk : this.secondary)
+        .fontColor(this.effectiveInlineCodeInk())
         .textBackgroundStyle({
-          color: this.recapProse ? Color.Transparent : this.chatReply ? Colors.hairlineGlass : this.codeFill,
+          color: this.effectiveInlineCodeBg(),
           radius: Tokens.radiusBadge - 1
         })
     } else if (readingBody && (this.scaleAgentProse || this.recapProse)) {
       ForEach(markdownProseRuns(node.text), (run: MarkdownProseRun) => {
         Span(run.text).fontSize(this.proseFont(run.han))
-          .fontColor(quiet ? this.secondary : this.foreground).fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+          .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
       }, (run: MarkdownProseRun, index: number) => String(index))
     } else {
-      Span(node.text).fontColor(quiet ? this.secondary : this.foreground).fontWeight(weight)
+      Span(node.text).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
     }
+  }
+
+  @Builder rightEdgeFade(fadeStart: ResourceColor, fadeEnd: ResourceColor) {
+    Row()
+      .width(16)
+      .height('100%')
+      .linearGradient({
+        direction: GradientDirection.Right,
+        colors: [
+          [fadeStart, 0],
+          [fadeEnd, 1]
+        ]
+      })
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no')
   }
 
   @Builder codeBlockCard(block: MarkdownBlock, blockKey: string) {
@@ -334,15 +449,15 @@ export struct MarkdownText {
       }
         .width('100%')
         .padding({ left: Tokens.spaceM, right: 10, top: Tokens.spaceS, bottom: Tokens.spaceS })
-        .backgroundColor(Colors.codeHunk)
+        .backgroundColor(this.effectiveCodeHunk())
         .alignItems(VerticalAlign.Center)
-      Divider().strokeWidth(Tokens.divider).color(this.environment.dark ? Colors.hairlineGlass : Colors.divider)
+      Divider().strokeWidth(Tokens.divider).color(this.effectiveDivider())
       if (this.isCodeWrapped(blockKey)) {
         Text(trimCodeForCopy(block.text))
           .fontFamily('monospace')
           .fontSize(this.chatReply ? 13.5 : Tokens.meta)
           .lineHeight(this.chatReply ? '21fp' : '20fp')
-          .fontColor(Colors.ink)
+          .fontColor(this.effectiveInk())
           .wordBreak(WordBreak.BREAK_WORD)
           .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None)
           .onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
@@ -354,28 +469,29 @@ export struct MarkdownText {
             .fontFamily('monospace')
             .fontSize(this.chatReply ? 13.5 : Tokens.meta)
             .lineHeight(this.chatReply ? '21fp' : '20fp')
-            .fontColor(Colors.ink)
+            .fontColor(this.effectiveInk())
             .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None)
             .onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
-            .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+            .padding({ left: 14, right: 20, top: 12, bottom: 12 })
         }
           .scrollable(ScrollDirection.Horizontal)
           .align(Alignment.TopStart)
           .scrollBar(BarState.Auto)
           .width('100%')
+          .overlay(this.rightEdgeFade(this.effectiveCodeCanvasFadeStart(), this.effectiveCodeCanvas()), { align: Alignment.End })
       }
     }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .backgroundColor(Colors.codeCanvas)
+      .backgroundColor(this.effectiveCodeCanvas())
       .borderRadius(Tokens.radiusCard)
       .clip(true)
       .border({
         width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: PhoneStyle.cardBorder(this.environment.dark),
+        color: this.effectiveBorder(),
         radius: Tokens.radiusCard
       })
-      .shadow(this.chatReply ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
+      .shadow(this.chatReply ? PhoneStyle.cardElevation(this.isDarkTheme()) : { radius: 0, color: Color.Transparent })
   }
 
   @Builder blockView(block: MarkdownBlock, first: boolean = false, blockKey: string = '', quoted: boolean = false) {
@@ -392,11 +508,11 @@ export struct MarkdownText {
     } else if (block.kind === 'code') {
       this.codeBlockCard(block, blockKey || 'code')
     } else if (block.kind === 'raw') {
-      Text(block.text).fontSize(Tokens.body).fontColor(quoted ? this.secondary : this.foreground).wordBreak(WordBreak.BREAK_WORD)
+      Text(block.text).fontSize(Tokens.body).fontColor(quoted ? this.effectiveSecondary() : this.effectiveInk()).wordBreak(WordBreak.BREAK_WORD)
         .fontStyle(quoted ? FontStyle.Italic : FontStyle.Normal)
         .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None).onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start)).width('100%')
     } else if (block.kind === 'rule') {
-      Divider().strokeWidth(0.5).color(Colors.divider).width('100%')
+      Divider().strokeWidth(0.5).color(this.effectiveDivider()).width('100%')
         .margin({ top: Tokens.gap, bottom: Tokens.gap })
     } else if (block.kind === 'quote') {
       Column() {
@@ -414,7 +530,7 @@ export struct MarkdownText {
         .alignItems(HorizontalAlign.Start)
         .backgroundColor(Colors.recapTint)
         .borderRadius(12)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: 12 })
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.effectiveBorder(), radius: 12 })
     } else if (block.kind === 'list') {
       Column({ space: this.dockPlan ? this.readingPoints(Tokens.body)*0.2 : Tokens.gap }) {
         ForEach(block.items, (item: MarkdownBlock, index: number) => this.listItem(item, blockKey + '.l' + String(index), quoted),
@@ -422,27 +538,45 @@ export struct MarkdownText {
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({top:this.dockPlan && !first ? Math.max(0,this.readingPoints(Tokens.body)*0.2-6) : 0})
     } else if (block.kind === 'table') {
-      Scroll() {
+      if (this.tableOverflows(block)) {
+        Scroll() {
+          Column({ space: 0 }) {
+            ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.tableRow(row, block, rowIndex),
+              (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
+          }
+            .backgroundColor(this.effectiveTableSurface())
+            .borderRadius(12)
+            .clip(true)
+            .border({
+              width: PhoneStyle.surfaceEdgeWidth(0.5),
+              color: this.effectiveBorder(),
+              radius: 12
+            })
+        }
+          .scrollable(ScrollDirection.Horizontal).align(Alignment.TopStart).scrollBar(BarState.Auto).width('100%')
+          .padding({ bottom: 1 })
+          .overlay(this.rightEdgeFade(this.effectiveTableSurfaceFadeStart(), this.effectiveTableSurface()), { align: Alignment.End })
+      } else {
         Column({ space: 0 }) {
           ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.tableRow(row, block, rowIndex),
             (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
         }
-          .backgroundColor(Colors.surface)
+          .width('100%')
+          .backgroundColor(this.effectiveTableSurface())
           .borderRadius(12)
           .clip(true)
           .border({
             width: PhoneStyle.surfaceEdgeWidth(0.5),
-            color: PhoneStyle.cardBorder(this.environment.dark),
+            color: this.effectiveBorder(),
             radius: 12
           })
       }
-        .scrollable(ScrollDirection.Horizontal).align(Alignment.TopStart).scrollBar(BarState.Auto).width('100%')
     }
   }
 
   @Builder listItem(item: MarkdownBlock, itemKey: string = '', quoted: boolean = false) {
     Row({ space: this.dockPlan ? 10 : Tokens.inset }) {
-      Text(item.marker).fontSize(this.dockPlan ? this.readingFont(Tokens.body) : Tokens.body).fontColor(this.secondary)
+      Text(item.marker).fontSize(this.dockPlan ? this.readingFont(Tokens.body) : Tokens.body).fontColor(this.effectiveSecondary())
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, index: number) => this.blockView(child, index === 0, itemKey + '.i' + String(index), quoted),
           (_child: MarkdownBlock, index: number) => 'item.' + String(index))
@@ -455,7 +589,7 @@ export struct MarkdownText {
       if (rowIndex > 0) {
         Divider()
           .strokeWidth(rowIndex === 1 ? 0.75 : Tokens.divider)
-          .color(this.environment.dark ? Colors.hairlineGlass : Colors.divider)
+          .color(this.effectiveDivider())
       }
       Row() {
         ForEach(row.cells, (cell: MarkdownInline[], index: number) => this.tableCell(cell, table, index, row.header),
@@ -463,10 +597,10 @@ export struct MarkdownText {
       }
         .alignItems(VerticalAlign.Top)
         .backgroundColor(row.header
-          ? Colors.subtle
+          ? this.effectiveTableHeader()
           : rowIndex % 2 === 0
-            ? (this.environment.dark ? Colors.pressOverlay : Colors.codeSurface)
-            : Colors.surface)
+            ? this.effectiveTableStripe()
+            : this.effectiveTableSurface())
     }
   }
 
@@ -474,10 +608,10 @@ export struct MarkdownText {
     Column() {
       this.inlineText(cell, 0.22, this.chatReply ? 14.5 : Tokens.meta, header ? FontWeight.Bold : FontWeight.Normal, this.tableTextAlign(table, index), true)
     }
-      .width(Tokens.markdownTableCell)
+      .width(this.tableCellWidth(table))
       .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 9, bottom: 9 })
       .alignItems(HorizontalAlign.Start)
-      .border(index > 0 ? { width: { left: Tokens.divider }, color: this.environment.dark ? Colors.hairlineGlass : Colors.divider } : { width: 0 })
+      .border(index > 0 ? { width: { left: Tokens.divider }, color: this.effectiveDivider() } : { width: 0 })
   }
 
   build() {
@@ -497,8 +631,14 @@ export struct MarkdownText {
         }
       },
         (entry: KeyedMarkdownBlock) => entry.key)
-      if (this.streaming) StreamTailCaret()
+      if (this.showStreamCaret()) StreamTailCaret()
     }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
       .padding({ top: this.recapProse ? this.recapTopInset() : 0 })
+      .onAreaChange((_before: Area, area: Area) => {
+        const w = Number(area.width);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.containerWidth) > 0.5) {
+          this.containerWidth = w;
+        }
+      })
   }
 }
