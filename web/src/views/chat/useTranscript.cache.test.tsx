@@ -352,6 +352,47 @@ describe("main conversation first-screen cache", () => {
     expect(shown.history).toBe("v2");
   });
 
+  it("drops every chunk of a split untagged backlog while a replacement is in flight", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    expect(calls).toHaveLength(1); // the replacement's newest page is still on its way
+    // A span-less node's oversized backlog is split at the 512 KiB frame budget. Every chunk keeps
+    // backlog=true, but only the first carries has_more; no chunk names a history. Both describe the
+    // superseded file, so neither may reach the replacement's pending pushes.
+    push({ items: [item("old-opening", 1, "Old opening")], backlog: true, has_more: true });
+    push({ items: [item("old-tail", 2, "Old tail")], backlog: true });
+    expect(ids()).toEqual(["question", "answer"]); // the kept view must not change while replacing
+    await answer({ items: [item("new-history", 1)], history: "v2", has_more: false, to_seq: 1 });
+    expect(ids()).toEqual(["new-history"]); // the continuation chunk must not merge in as a pending push
+    expect(shown.history).toBe("v2");
+  });
+
+  it("accepts split continuation chunks that carry the pending history token", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    // A modern node tags every split chunk with the span: the same backlog flag is safe to accept here.
+    push({ items: [item("replay-head", 1, "Replay head")], history: "v2", backlog: true, has_more: false, from_seq: 0, to_seq: 1 });
+    push({ items: [item("replay-tail", 2, "Replay tail")], history: "v2", backlog: true, from_seq: 1, to_seq: 2 });
+    await answer({ items: [item("new-history", 3, "New history")], history: "v2", has_more: false, to_seq: 3 });
+    expect(ids()).toEqual(["replay-head", "replay-tail", "new-history"]);
+    expect(shown.history).toBe("v2");
+  });
+
+  it("still buffers live pushes without the backlog flag during a replacement", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    // A live push frame carries neither backlog nor has_more: it is a genuine new item, not a replay.
+    push({ items: [item("live-late", 5, "Live late item")], to_seq: 5 });
+    await answer({ items: [item("new-history", 1, "New history")], history: "v2", has_more: false, to_seq: 1 });
+    expect(ids()).toEqual(["new-history", "live-late"]);
+  });
+
   it("keeps the committed view when a history-less empty replay precedes a failed replacement read", async () => {
     writeFeedCache(scope, saved());
     render();
