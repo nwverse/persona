@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -37,7 +38,8 @@ var errOffline = apierr.ErrOffline
 type MachineConfig struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-	// Trust limits access to personal data: empty/personal preserves existing access; work isolates this machine.
+	// Trust is a retired legacy hub.json field ("personal" / "work"); kept so existing configs unmarshal cleanly and are
+	// treated as ordinary personal computers.
 	Trust string `json:"trust,omitempty"`
 	// Kind: local | service (the manager dials the computer's connector, service.go) | link (the computer's
 	// Persona Link dials the hub, which relays it here, link.go) | ssh | tailcat (tailcat only, no ssh).
@@ -55,6 +57,8 @@ type MachineConfig struct {
 	HerdrAutostart   *bool    `json:"herdr_autostart,omitempty"`
 	HerdrAutoinstall bool     `json:"herdr_autoinstall,omitempty"`
 	ClaudeStartDir   string   `json:"claude_start_dir,omitempty"`
+
+	PersonaStartedSessionsOnly bool `json:"persona_started_sessions_only,omitempty"`
 	// InboxDir is the receive folder transfers put files in (hub/config.go, docs/protocol/file-transfer.md).
 	InboxDir string `json:"inbox_dir,omitempty"`
 	// ClaudeGlobalHooks: the node puts report-only hooks into its default claude config directory (hub/config.go).
@@ -97,6 +101,8 @@ type Machine struct {
 	// current connection began.
 	online      bool
 	connectedAt time.Time
+	// launchersReady closes after this peer's initial launcher configuration, before its first session list.
+	launchersReady <-chan struct{}
 	// warmUntil, warmed: shown as before a restart until then, while its node reconnects (warm.go); warmed is closed
 	// when that ends.
 	warmUntil time.Time
@@ -143,7 +149,13 @@ type Machine struct {
 	stateWriterOnce sync.Once
 	stateWriter     *nodeStateWriter
 	stateWriterMu   sync.Mutex // guards stateWriter for state.load, which reads it off the read loop
+	// eventQueueOnce/eventQueue move all non-stream node events off Peer.Serve's read loop onto one
+	// ordered worker goroutine per Machine (machine_event_queue.go, #18578 PR-3).
+	eventQueueOnce  sync.Once
+	eventQueue      *machineEventQueue
+	eventQueueMu    sync.Mutex // guards eventQueue for state.load's flush barrier
 	engineMu        sync.Mutex
+	personaFilterMu sync.Mutex // orders live node.configure updates with full handoffs
 	// eventRetire admits an ordinary event callback or retires its connection; never lets a retired event follow the replacement.
 	eventRetire sync.Mutex
 	link        *mgrLink      // kind link: the link Persona Link keeps open, nil while there is none
@@ -151,6 +163,12 @@ type Machine struct {
 	linkUp      chan struct{} // a link arrived
 	// presence: what its Persona Link last said about the user (presence.go).
 	presence *presence
+	// routeLeases holds soft multi-route write leases and owner pins for this computer (route_leases.go, #12604).
+	routeLeases    routeLeaseState
+	routeNow       func() time.Time  // injectable clock for route lease hold-down tests; nil uses time.Now
+	routeHold      time.Duration     // injectable hold-down for tests; 0 uses defaultRouteSwitchHold
+	sessionAliases map[string]string // session alias -> canonical SessionID from listed rows (#12604); guarded by m.mu
+	lanes          sessionLanes      // per-session message/control/lifecycle write lanes (session_lanes.go, #12604)
 	// herdrAsked: when the node last said whether herdr's server answers (herdr.go, its row).
 	herdrAsked time.Time
 	// herdrInstall: what the node last said of installing herdr (herdr.go).
@@ -176,6 +194,10 @@ type Machine struct {
 	resumes resumeCounts
 	// opened is what the hub has open on the node through the bus connection of the moment (hubopen.go).
 	opened hubOpened
+	// netExposed is the last loopback port list reported by the node for tunnels (net_policy.go), ascending;
+	// netExposedRev guards against a stale initial net.exposed reply overwriting a newer event. Under mu.
+	netExposed    []int
+	netExposedRev uint64
 	// claudeDirsMu serializes the read-modify-writes of the remembered and blocked Claude config dirs (claudedirs.go).
 	claudeDirsMu sync.Mutex
 	// hiddenDirs is the machine's hidden Agent folders, cached (agentdirs.go).
@@ -307,6 +329,10 @@ func (m *Machine) snapshot() proto.Machine {
 	if m.online && version != "" && m.info.Version == version {
 		deployErr = ""
 	}
+	var updateManagedBy proto.UpdateManagedBy
+	if (m.online || warm) && isMacBundleManaged(m.info) {
+		updateManagedBy = cmp.Or(m.info.UpdateManagedBy, proto.UpdateManagedByPersonaLinkApp)
+	}
 	var link *proto.MachineLink
 	if m.link != nil {
 		link = m.link.info()
@@ -323,7 +349,8 @@ func (m *Machine) snapshot() proto.Machine {
 		NodeProtocol: m.info.Protocol, NodeIncompatible: incompatible,
 		Deploying: m.deploying, DeployError: deployErr,
 		DeploySource: source, CanDeploy: &canDeploy, DeployReason: deployReason, DeployNoPackage: onlyPackage, DeployPhase: m.deployPhase,
-		Transport: m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
+		UpdateManagedBy: updateManagedBy,
+		Transport:       m.via, TailcatPath: m.path, Tailcat: m.cfg.TailcatAddr != "",
 		Engine: engine, Engines: engines, EngineHosts: choice.Hosts, EngineDefault: choice.Default,
 		EngineSuggested: suggested, EngineSetsUnsupported: setsUnsupported, Link: link, System: d.metrics.system(m.cfg.ID),
 		Clipboard:      m.clipboardStateLocked(clipboardOn),
@@ -331,6 +358,7 @@ func (m *Machine) snapshot() proto.Machine {
 		OrcaChatStarts: orcaChats,
 		ClaudePlugin:   m.info.ClaudePlugin,
 		NodeInstance:   nodeInstanceOf(m.info, m.online || warm),
+		LegacyRunners:  legacyRunnerCount(m.info, m.online || warm),
 		LinkSwitch:     linkSwitch,
 	}
 }
@@ -566,6 +594,8 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	m.mu.Lock()
 	p := m.peer
 	info := m.info
+	ready := m.sessionsReady
+	launchersReady := m.launchersReady
 	handoff := m.updateHandoff
 	m.mu.Unlock()
 	if handoff && (method == "assistant.send" || method == "assistant.warm") {
@@ -578,9 +608,11 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		default:
 		}
 	}
+	reconnecting := m.expectedReload()
 	if p == nil && ctx.Err() == nil && (m.waitWarm(ctx) || m.waitFirst(ctx)) {
 		m.mu.Lock()
-		p, info = m.peer, m.info
+		p, info, ready = m.peer, m.info, m.sessionsReady
+		launchersReady = m.launchersReady
 		m.mu.Unlock()
 	}
 	if info.Version != "" && info.EngineHosts == nil && devicewire.IsSessionStart(method) && proto.StartHost(params) != "" {
@@ -593,6 +625,16 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 			key = "hub-machine.node_protocol_new"
 		}
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), key)}
+	}
+	if method == "sessions.history" && p != nil && ready != nil {
+		// A warm snapshot is already visible while the node is still receiving its policy.
+		select {
+		case <-ready:
+		case <-p.Done():
+			return rpc.ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if (method == "session.skills" || method == "session.send") && !nodeHas(info, nodeproto.SessionSkills) {
 		var fields struct {
@@ -789,13 +831,28 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		}
 	}
 	if ctx.Err() != nil {
+		if reconnecting && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return reconnectingNotSent(ctx.Err())
+		}
 		return rpc.NotSent(ctx.Err()) // waited for the connection or the resident handover: nothing went out
 	}
 	if p == nil {
+		if m.expectedReload() {
+			return fmt.Errorf("%s: %w", m.name(), apierr.ErrReconnecting)
+		}
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	}
 	if err := secretEnvRefusal(ctx, info, method, params); err != nil { // against the node it has, never one on its way
 		return err
+	}
+	// A peer is reported online for the handshake before it has received its managed launcher catalog.
+	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+		select {
+		case <-launchersReady:
+		case <-p.Done():
+		case <-ctx.Done():
+			return rpc.NotSent(ctx.Err())
+		}
 	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
@@ -839,7 +896,11 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
 	}
-	return p.Call(ctx, method, params, out)
+	err := p.Call(ctx, method, params, out)
+	if err != nil && errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, context.Canceled) && (p.Lost() || m.expectedReload()) {
+		return reconnectingNotSent(err)
+	}
+	return err
 }
 
 // taskExecutionParams selects the protocol before the first send to the connected node.
@@ -955,15 +1016,20 @@ func (m *Machine) forgetSeqLocked(id string) {
 	}
 }
 
-// setSessions keeps the node's session list (the hub gets it as the node sent it, devices.event).
-func (m *Machine) setSessions(list []proto.Session) {
+// setSessions keeps the node's session list and reconciles multi-route write leases.
+// Returns true when route lease reconciliation annotated at least one row in list.
+func (m *Machine) setSessions(list []proto.Session) bool {
 	m.takeRows(list)
 	m.mu.Lock()
+	annotated, fences := m.reconcileRouteLeasesLocked(list)
 	m.sessions = list
 	m.sessionsListed = true
 	m.sessionRevision++
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.lanes.observeSessions(list)
+	m.sendRouteFences(fences)
+	return annotated
 }
 
 // takeRows makes a node's listed rows the manager's, in place, before they are kept: on this machine, and each title
@@ -1032,11 +1098,20 @@ func (m *Machine) decodeSessions(params json.RawMessage) ([]proto.Session, bool)
 
 // onEvent takes what is the manager's of a node's event, and passes every event on to the hub as it came.
 func (m *Machine) onEvent(event string, params json.RawMessage) {
+	if m.onNetStreamEvent(event, params) {
+		return // tunnel stream events (net-*) stay in the manager bridge (net_bridge.go)
+	}
 	if event == "hook.event" && m.spooled.repeat(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
 	}
 	m.noteClosed(event, params)
 	switch event {
+	case nodeproto.MethodNetExposed:
+		var p nodeproto.NetExposed
+		if json.Unmarshal(params, &p) == nil {
+			m.setNetExposed(nil, 0, p.Ports, true)
+		}
+		return
 	case nodeproto.EventUpdateDraining:
 		m.nodeUpdateDraining(params)
 		return
@@ -1050,7 +1125,11 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		m.sessionsEventMu.Lock()
 		defer m.sessionsEventMu.Unlock() // held through OnEvent and forward below
 		if list, ok := m.decodeSessions(params); ok {
-			m.setSessions(list)
+			if m.setSessions(list) {
+				if raw, err := json.Marshal(map[string]any{"sessions": list}); err == nil {
+					params = raw
+				}
+			}
 			m.d.heldWake(m.cfg.ID)      // a message held for a session listed now goes (held.go)
 			m.d.heldStartWake(m.cfg.ID) // held new-Agent starts for this computer go now (held_starts.go)
 		}
@@ -1137,6 +1216,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		return
 	}
+	if strings.HasPrefix(event, "net.") {
+		return // net.* events belong solely to the manager
+	}
 	if f := m.d.opts.OnEvent; f != nil && f(m.cfg.ID, event, params) {
 		return
 	}
@@ -1178,7 +1260,14 @@ func (m *Machine) stopped() bool {
 // onRequest answers what is the manager's of a node's requests and passes the rest on to the hub.
 func (m *Machine) onRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
+	case nodeproto.MethodNetDial:
+		return m.onNetDial(ctx, params)
+	case nodeproto.MethodNetList:
+		return m.onNetList(ctx, params)
+	case nodeproto.MethodNetAudit:
+		return m.onNetAudit(ctx, params)
 	case "state.load":
+		m.awaitQueuedEvents(ctx) // flush prior queued events (including state.put) before awaiting stateWriter (#18578)
 		m.awaitQueuedStates(ctx) // read what the node put before it (machine_state_writer.go, #17974)
 		out := map[string]db.NodeSession{}
 		if s, ok := m.d.opts.Store.(nodeStateStore); ok {
@@ -1187,7 +1276,15 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 				return nil, err
 			}
 		}
-		return map[string]any{"sessions": out}, nil
+		answer := map[string]any{"sessions": out}
+		if m.personaSessionFilter(ctx) {
+			ids, err := m.olderPersonaStarts(ctx)
+			if err != nil {
+				return nil, err
+			}
+			answer["older_persona_starts"] = ids
+		}
+		return answer, nil
 	case "usage.features": // what this manager keeps of the usage a node meters (usage_projects.go)
 		// temp_dirs: a temporary folder by its path, resolved like any directory (#16827), not only as :temp.
 		return map[string]any{"dirs": true, "temp_dirs": true}, nil
@@ -1203,6 +1300,9 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		sctx, cancel := m.storeCtx()
 		defer cancel()
 		return m.d.putUsageBackfill(sctx, m.cfg.ID, params, time.Now())
+	}
+	if strings.HasPrefix(method, "net.") {
+		return nil, &rpc.Error{Code: string(nodeproto.NetCodeBadRequest), Message: fmt.Sprintf("unknown net method %q", method)}
 	}
 	if method == "notify" {
 		if id := spoolID(params); id != "" { // replayed by a resident node (spooldedupe.go)
@@ -1310,4 +1410,18 @@ func startHasSecretTicket(params any) bool {
 		}
 	}
 	return false
+}
+
+// Count conversations, not processes or versions; stale offline inventory is hidden.
+func legacyRunnerCount(info proto.NodeInfo, online bool) int {
+	if !online || info.Version == "" {
+		return 0
+	}
+	sessions := map[string]bool{}
+	for _, r := range info.Runners {
+		if r.Session != "" && r.RunnerVersion != "" && r.RunnerVersion != info.Version {
+			sessions[r.Session] = true
+		}
+	}
+	return len(sessions)
 }

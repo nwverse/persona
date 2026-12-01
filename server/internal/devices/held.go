@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // heldStore keeps the held messages (db.DB); a store without it holds none: a send fails as before.
@@ -346,11 +347,11 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
+	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
 		return true
 	}
 	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == devicewire.CodeMachineOffline
+	return errors.As(err, &re) && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -968,7 +969,7 @@ func heldEchoState(ctx context.Context, m *Machine, session, id string) (proto.S
 		return proto.EchoUnknown, errOffline
 	}
 	var status proto.SessionEchoStatus
-	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: session, ClientMsgID: id}, &status)
+	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: wireids.SessionID(session), ClientMsgID: wireids.ClientMsgID(id)}, &status)
 	if err != nil && !errors.Is(err, errEchoStatusUnsupported) {
 		return proto.EchoUnknown, err
 	}
@@ -1060,8 +1061,8 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx = i18n.With(context.WithValue(cctx, heldDeliveryKey{}, try), l)
 	_, err := d.callNode(cctx, p)
 	switch {
-	case !try.called && ctx.Err() != nil:
-		return heldNotSent, "" // the manager stopping before the node was asked: it waits again
+	case !try.called && (ctx.Err() != nil || errors.Is(err, errLaneNotDispatched)):
+		return heldNotSent, "" // stopped or lane-wait timed out before the node was asked: it waits again
 	case !try.called:
 		return heldRefused, heldReason(l, err)
 	case try.err == nil:

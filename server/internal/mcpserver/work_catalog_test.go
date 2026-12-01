@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,11 +61,57 @@ func TestToolVisibilityFiltersLocalWorkSearch(t *testing.T) {
 		t.Fatal("the local search restriction altered unrelated work tools")
 	}
 	out, rpcErr := handle(t.Context(), "test", request{Method: "tools/call", Params: json.RawMessage(
-		`{"name":"mcp__jarvis__work_tools_search","arguments":{"query":"todo"}}`,
+		`{"name":"` + compat.MCPAllowedToolNames([]string{workSearchName}, true)[1] + `","arguments":{"query":"todo"}}`,
 	)})
 	raw, _ := json.Marshal(out)
 	if rpcErr != nil || forwarded != 1 || !strings.Contains(string(raw), "visibility refused") {
 		t.Fatalf("denied legacy search ran locally: %s, forwarded %d, error %v", raw, forwarded, rpcErr)
+	}
+}
+
+func TestSearchWorkToolsResults(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	t.Setenv("PERSONA_GUEST", "")
+	t.Setenv("PERSONA_TOOL_SET", "")
+	t.Chdir(t.TempDir())
+	for _, dir := range []string{".claude", ".agents"} {
+		if err := assistantskills.Sync(filepath.Join(dir, "skills"), t.TempDir(), assistantskills.Selection{WorkGuide: true}, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeNode(t, func(int) ([]byte, error) {
+		return json.Marshal(assistantwire.MCPToolsReply{Tools: []proto.Tool{
+			{Name: "todo_get", WorkGuideTool: true},
+			{Name: "todo_delete", WorkGuideTool: true, DeferLoading: true},
+			{Name: "ats_api"},
+			{Name: "ATS_reports"},
+			{Name: "inbox_move", DeferLoading: true},
+			{Name: "ats_deferred", DeferLoading: true},
+		}})
+	})
+
+	for _, tc := range []struct{ name, query, want string }{
+		{"loaded guide match", "todo_get", "Already loaded in this conversation: todo_get. Call directly."},
+		{"deferred guide match", "delete", "Matches: todo_delete. Use the runtime's tool search for deferred tools, then call the original tool."},
+		{"mixed loaded and deferred guide matches", "todo", "Already loaded in this conversation: todo_get. Call directly. Deferred matches: todo_delete. Use the runtime's tool search to open them, then call the original tool."},
+		{"work guide priority", "ats todo", "Already loaded in this conversation: todo_get. Call directly. Deferred matches: todo_delete. Use the runtime's tool search to open them, then call the original tool."},
+		{"loaded name fragment", "API", "Already loaded in this conversation: ats_api. Call directly."},
+		{"multiple loaded matches", "api reports", "Already loaded in this conversation: ATS_reports, ats_api. Call directly."},
+		{"deferred non-guide match", "inbox", "Matches: inbox_move. Use the runtime's tool search for deferred tools, then call the original tool."},
+		{"mixed loaded and deferred matches", " aTs\tapi ", "Already loaded in this conversation: ATS_reports, ats_api. Call directly. Deferred matches: ats_deferred. Use the runtime's tool search to open them, then call the original tool."},
+		{"search tool excluded", workSearchName, "No matching work tool in this conversation."},
+		{"no match", "unavailable", "No matching work tool in this conversation."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := searchWorkTools(t.Context(), json.RawMessage(`{"query":`+strconv.Quote(tc.query)+`}`))
+			want := map[string]any{
+				"content": []map[string]any{{"type": "text", "text": tc.want}},
+				"isError": false,
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("search %q = %v, want %v", tc.query, got, want)
+			}
+		})
 	}
 }
 
@@ -164,12 +211,26 @@ func TestWorkGuideCatalogStableAcrossSearchAndReconnect(t *testing.T) {
 	if len(initial) != len(want)+1 || !reflect.DeepEqual(initial[:len(want)], want) || initial[len(want)]["name"] != workSearchName {
 		t.Fatalf("initial catalog should contain the original tools with their original schemas and loading metadata: %v", initial)
 	}
-	for _, query := range []string{"todo_", "todo_get", "todo_get", "todo_list"} {
-		if out := invoke(workSearchName, `{"query":"`+query+`"}`); !strings.Contains(out, "Matches: todo_") || call != nil {
-			t.Fatalf("search %q: %s, call %v", query, out, call)
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"todo_", []string{"Already loaded in this conversation: todo_get", "Deferred matches: todo_list"}},
+		{"todo_get", []string{"Already loaded in this conversation: todo_get. Call directly."}},
+		{"todo_get", []string{"Already loaded in this conversation: todo_get. Call directly."}},
+		{"todo_list", []string{"Matches: todo_list."}},
+	} {
+		out := invoke(workSearchName, `{"query":"`+tc.query+`"}`)
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Fatalf("search %q = %s, want %q", tc.query, out, want)
+			}
+		}
+		if call != nil {
+			t.Fatalf("search %q forwarded a call: %v", tc.query, call)
 		}
 		if got := list(exchange); !reflect.DeepEqual(got, initial) {
-			t.Fatalf("search %q changed catalog: %v", query, got)
+			t.Fatalf("search %q changed catalog: %v", tc.query, got)
 		}
 	}
 	if strings.Contains(output.String(), "notifications/tools/list_changed") {

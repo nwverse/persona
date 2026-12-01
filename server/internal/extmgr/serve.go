@@ -82,7 +82,9 @@ func (h *Manager) Run(ctx context.Context) error {
 	return nil
 }
 
-// stopExtensions stops every program (the manager is going: its children go with it).
+// stopExtensions stops every program (the manager is going: its children go with it). Each stopped run's token is
+// revoked as it stops (startToken.release, #18405); the record's writes are flushed before this returns, so a manager
+// that stops records them as stopped rather than leaving them to its next start (revokeLastRun, manager_restart).
 func (h *Manager) stopExtensions() {
 	ps := h.extensions
 	if ps == nil {
@@ -96,18 +98,10 @@ func (h *Manager) stopExtensions() {
 	ps.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, hp := range procs {
-		if hp.proc == nil {
-			hp.closeIdle()
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			hp.proc.Stop()
-			hp.closeIdle()
-		}()
+		wg.Go(hp.stop)
 	}
 	wg.Wait()
+	h.extTokens.flush()
 }
 
 // Started is closed once Run has started everything.
@@ -561,6 +555,8 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		TZ        string          `json:"tz"`
 		Sender    string          `json:"sender"`
 		Proof     string          `json:"proof"`
+		Extension string          `json:"extension"`
+		ID        string          `json:"id"`
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -571,6 +567,12 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 	case extwire.HubGitHubLogin:
 		login, known := h.githubLogin(ctx)
 		return map[string]any{"login": login, "known": known}, nil
+	case extwire.HubExtensionAuthLoopbackCallback:
+		var cb extwire.LoopbackAuthCallbackParams
+		if err := json.Unmarshal(params, &cb); err != nil {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: err.Error()}
+		}
+		return h.completeLoopbackAuthCallback(ctx, cb)
 	case extwire.HubSettingsList:
 		return map[string]any{"settings": h.settingsList()}, nil
 	case extwire.HubSettingsTool:
@@ -599,6 +601,12 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		}
 		h.audit(ctx, au.Extension, au.Action, actor, au.Detail)
 		return map[string]any{}, nil
+	case extwire.HubWebShellBundle:
+		bundle, ok := h.extensionWebShellBundle(a.Extension, a.ID)
+		if !ok {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "extensions: web shell not found"}
+		}
+		return bundle, nil
 	}
 	return nil, fmt.Errorf("extensions: no hub call %q", method)
 }
@@ -677,6 +685,7 @@ func (h *Manager) report() extwire.Report {
 	if h.extensions != nil {
 		r.ScreenKeepAwake = h.cua().awake()
 		r.Looks = h.extensionLooks()
+		r.WebShells = h.extensionWebShells()
 	}
 	if ps := h.extensions; ps != nil {
 		r.PushGradingDeclared = true
@@ -798,6 +807,10 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 	case h.connectors.Offers(name) && (assistant || h.connectors.ForAgents(name)):
 		if !assistant {
 			ctx = connector.WithoutOwnerCaller(ctx)
+			if cc, ok := connector.CallContextOf(ctx); ok && cc.ConversationID != "" {
+				cc.ConversationID = ""
+				ctx = connector.WithCallContext(ctx, cc)
+			}
 		}
 		return h.callConnector(ctx, asker{machine, session}, name, args), true
 	case assistant && name == larkImageTool:
@@ -913,6 +926,63 @@ func (h *Manager) extensionLooks() []extwire.LookPackage {
 		}
 	})
 	return out
+}
+
+// extensionWebShells are lightweight validated Web/Desktop shell descriptors of enabled extensions, for the hub.
+func (h *Manager) extensionWebShells() []extwire.WebShellRef {
+	var out []extwire.WebShellRef
+	h.extensions.declared(func(p *extension.Extension) {
+		if p.Dir == "" {
+			return
+		}
+		for _, ws := range p.Manifest.WebShells() {
+			files, err := extension.ReadWebShellFiles(ws, p.Dir)
+			if err != nil {
+				h.logf("web_shell %s of %s left out: %v", ws.ID, p.Record.ID, err)
+				continue
+			}
+			out = append(out, extwire.WebShellRef{
+				Extension:     p.Record.ID,
+				ExtensionName: p.Full.Name,
+				Version:       p.Record.Version,
+				Item:          ws,
+				Digest:        extension.WebShellDigest(files),
+			})
+		}
+	})
+	return out
+}
+
+// extensionWebShellBundle reads one enabled extension's validated static Web Shell bundle on demand for the hub.
+func (h *Manager) extensionWebShellBundle(extID, shellID string) (extwire.WebShellBundle, bool) {
+	var found extwire.WebShellBundle
+	var ok bool
+	h.extensions.declared(func(p *extension.Extension) {
+		if ok || p.Dir == "" || p.Record.ID != extID {
+			return
+		}
+		for _, ws := range p.Manifest.WebShells() {
+			if string(ws.ID) != shellID {
+				continue
+			}
+			files, err := extension.ReadWebShellFiles(ws, p.Dir)
+			if err != nil {
+				h.logf("web_shell %s of %s left out: %v", ws.ID, p.Record.ID, err)
+				return
+			}
+			found = extwire.WebShellBundle{
+				Extension:     p.Record.ID,
+				ExtensionName: p.Full.Name,
+				Version:       p.Record.Version,
+				Item:          ws,
+				Digest:        extension.WebShellDigest(files),
+				Files:         files,
+			}
+			ok = true
+			return
+		}
+	})
+	return found, ok
 }
 
 // secretProviderID is the current id of installed extension id (an old alias's too) when it contributes a secret

@@ -267,6 +267,7 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 		{ID: "topic_cot", On: f.TopicCot}, {ID: "dm_cot", On: f.DMCot}, {ID: "cot_answer", On: f.CotAnswer},
 		{ID: "workbench", On: f.Workbench},
 		{ID: "read_group", On: f.ReadGroup}, {ID: "read_group_direct", On: f.ReadGroupDirect},
+		{ID: "agent_done", On: f.AgentDone},
 	}
 	for i := range out.Features {
 		id := out.Features[i].ID
@@ -354,7 +355,7 @@ func (h *Manager) extensionChannelView(ctx context.Context, pc extensionChannel)
 		out.State = channel.StateDisabled
 	case st.State == connector.StateOK || st.State == string(channel.StateConnected):
 		out.State = channel.StateConnected
-	case st.State == connector.StateNotSignedIn || st.State == string(channel.StateNotConnected) || st.State == "":
+	case st.State == connector.StateStarting || st.State == connector.StateNotSignedIn || st.State == string(channel.StateNotConnected) || st.State == "":
 		out.State, out.Error = channel.StateNotConnected, st.Error
 	default:
 		out.State, out.Error = channel.StateError, st.Error
@@ -510,7 +511,7 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 			switch id {
 			case "main", "cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
 				"only_conclusions", "report_steps", "answer_new_card", "topic_cot", "dm_cot", "cot_answer",
-				"read_group", "read_group_direct":
+				"read_group", "read_group_direct", "agent_done":
 				patch[id] = on
 			default:
 				return errors.New(i18n.T(h.botLang(ctx), "hub-channels.no_feature", i18n.Args{"feature": id}))

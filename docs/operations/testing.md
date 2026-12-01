@@ -801,6 +801,31 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   module's entry, address or chunk is there, and stored recordings stay readable. `--modules` is optional (every module
   by default). It has no `on`/`off`/`back-on` and no mock phases; the full gate above covers those.
 
+## Tunnels between computers e2e check
+
+`scripts/ci/net-e2e.py` exercises phase 1 of tunnels between computers (`docs/operations/net.md`, #18406) end to end on
+a disposable `postgres:18-alpine` container, an isolated hub and built-in manager, and separate isolated node homes
+without systemd:
+
+```bash
+python3 scripts/ci/net-e2e.py [--checkout <dir>] [--work <dir>] [--keep] [--timeout 900]
+```
+
+- **Isolation**: builds `personad`, `persona-hub`, `persona-manager`, `persona-node` and `persona-link` with
+  `server/build-tags.txt`, picks unused loopback ports (`ss -ltn`), and runs every process in its own temporary `HOME` /
+  `PERSONA_HOME` with a clean environment. Nothing of the host's own hub, node, Persona Link or `~/.persona` is read or
+  touched, and every started process is stopped by its own PID on exit, `SIGINT` or timeout.
+- **Coverage**: pairs `alpha`, `beta` and `gamma` (`trust: "work"` applied at run time via the manager's machine list
+  and a live `devices.config` handover), starts an unprivileged `sshd`, HTTP file server and unexposed listener on
+  `beta`'s loopback, then checks `net expose` / `net ls`, `net ssh-proxy` (`ssh` and `scp`), `net forward`, `net socks`
+  (`curl --socks5-hostname`), refusals (`net_not_exposed`, local SOCKS5 IPv4/IPv6/non-`.persona` refusals with zero
+  manager audit rows, `net_pending` both ways via a fourth unconfirmed node `delta`, and `net_offline`), the work
+  computer `gamma` connecting both ways (trust is not a tunnel gate, #18462), `beta` becoming `trust: "work"` at run
+  time with no tunnel ended as `net_work` and `beta` reachable right after, a live tunnel cut with its time measured
+  on `beta` link credential revocation (`net_credential_revoked`), and audit rows via `GET /api/v1/net/audit` and
+  `persona-node net audit`. Before switching each computer's herdr autostart off it waits until the manager knows
+  the computer (#18461).
+
 ## End-to-end (verified 2026-10-24)
 
 | Scenario | Method | Result |
@@ -946,6 +971,10 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   UI suite `PushInterceptsUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`; it switches push grading itself and puts it back) taps the entry, checks P1's rows with P2 folded, checks the tray opens above the action bar's row at the bar's width with Needs You and In Progress on the entry's row (`midY` within 0.5 pt) and that Needs You's tray takes its place, one at a time (#8223), opens P2, follows the linked row to its to-do, and checks there is no entry with push grading off, light and dark; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `held-pushes-<light|dark>-<entry|tray|p2-folded|p2-open|source|ln-off>.png` (`p2-folded` when the folded P2 header is below the tray's fold).
 - Main-chat model choice screenshots (#6542, #7857): start the mock with `MOCK_MODEL_PICK=1` so `features` carries `assistant_model_pick` and the main conversation's launchers (`?purpose=assistant`) list Claude Code (Opus on the Main Chat default, with Fable, Sonnet 5.5 and Haiku 5.5 among its models), a launcher that fixes its own model, a direct API and Codex, plus unavailable entries; `PUT`/`DELETE /api/v1/assistant/conversations/<id>/model` keep or drop the conversation's own pick; `GET /mock/model_pick` lists every PUT and DELETE since the mock started, and `?reset=1` also drops every conversation's pick (the list is kept). UI suite `AssistantModelPickerUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`, `TEST_RUNNER_PERSONA_SHOTS=<dir>`) opens the main conversation, opens the composer menu's Change Model… sheet, picks Haiku and checks the button renames and the hub records the PUT, light and dark; it keeps `model-picker-<1-entry|2-menu|3-sheet|4-picked>-<light|dark>.png`. Without `MOCK_MODEL_PICK` (or `PERSONA_MOCK_HUB`) it skips rather than fails.
 - Main-chat Codex Speed (#10244): with the same `MOCK_MODEL_PICK=1`, `GET /mock/model_pick?reset=1&speed=idle|working|no-tier|ack|pending|refusal|timeout` makes the main conversation a Codex chat with its own model pick. Every case except `no-tier` advertises Standard and Fast and starts acknowledged at Standard. `ack` answers a speed POST without changing the session until `GET /mock/model_pick?speed_ack=1`; `pending` holds the POST itself for up to 15 seconds so the menu can show why its actions are disabled, and the same acknowledgment releases it. `refusal` returns 409 and `timeout` an immediate 504 with `code: "timeout"`, neither changing the acknowledged tier. `speed_requests` in the same response records each fixture `/modes` call as `{method, path, body}`, including an effort change; a reset without `speed` restores the ordinary Claude model-picker fixture and clears that log. Summary rows omit both speed fields as the hub's do, exercising detail preservation. `AssistantModelPickerUITests` covers Standard → Fast → Standard, working/effort independence, no tiers, pending and delayed acknowledgment and both failures; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `model-picker-speed-<idle|working>-<light|dark>.png` and, at the largest accessibility text size, `model-picker-speed-<idle|working>-largest-<light|dark>.png`.
+- Expired prompt cache line (#18249): `MOCK_PROMPT_CACHE=1` makes MacBook's PR review Agent
+  (`macbook/a1f3c2d4-0000-4000-8000-000000000006`) idle on Opus 5.5 with a 320k context whose hour's cache expired
+  twenty minutes ago, so its chat shows the line with the extra cost; `=noprice` puts it on a model the catalog has no
+  price for (tokens only), `=five` and `=unreported` change the lifetime (`scripts/mock/prompt_cache_mock.py`).
 - Dark: `xcrun simctl ui $SIM appearance dark`.
 - A background task that reports back after a newer answer (#9140): `MOCK_WAKE_AFTER_ANSWER=1` makes Persona's main conversation one where three background checks were started, another question was asked and answered in full, and each check's notification then woke the assistant (three `wake` notices with no message of the user's). The answer to the second question stays on screen and each woken turn follows under its notice, with its own work line.
 - `MOCK_TOPBAR=1|3|long`: sub-Agents of the weather-widget session for the chat header's status line (`docs/archive/apple/plan-chat-topbar.md`): `1` one running and one ended (`-openAgent tb1` reads it, with a conversation); `3` three running (`tb3` newest); `long` a sub-Agent title of about 40 characters and a very long tab name (truncation). Add `-holdChromeOpen YES` so the header does not fold before the screenshot.
@@ -1135,7 +1164,9 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - Images seen this turn (web #1540): `MOCK_TURN_IMAGES_WEB=1`: final collapsed-work turn of Review PR #42 has 9 (Read/screenshots/web/MCP/Codex view_image); release-notes turn 1 card; working widget turn 2.
 - A connector tool's pictures (#8484): `MOCK_TOOL_IMAGES=1` adds the assistant conversation "这个早餐视频讲了什么" (`-openAssistant server/b2e4d6f8-0000-4000-8000-0000000000c7`, web `/persona/<that id>`): a connector tool answered with three made-up video frames, each with its `[image N of 3]` line in the result, as the hub gives them to the model; `-openAllWork YES -showToolDetails YES` opens the call.
 - A picture that did not load (#182): `MOCK_IMAGES_FAIL=1` (or `GET /mock/images`) makes lazy chat pictures answer 503 until `GET /mock/images?ok=1`; with the variable set, pages also leave the pictures' bytes out (as the hub does for `lazy_images`), so a tool step's picture says "Image didn't load. Tap to retry" too; with `MOCK_TURN_IMAGES=many` and `-openImagesFresh YES` (drops the pictures kept on disk), `ImageViewerTests/testAPictureThatDidNotLoadSaysSoWithRetry` walks fail, tap, Retry and Close in light and dark.
+- The image viewer's zoom (#18225): `MOCK_VIEWER_SHAPES=1` adds a last turn to the blog conversation that reads three large made-up pictures (a 1000 × 4800 long page, a 4800 × 1000 banner, a 1932 × 1932 square with a diagram on top and white below), each with a dark top band and a colored mark in every corner; `-openViewedImage 3` opens the square one with the zoom transition. `ImageViewerZoomTests` (with `-showViewerPagingProbe`, the runtime CLI's `viewerZoom`) double taps, pinches, drags to every edge, hides and shows the bars and closes with them hidden, checking each edge against the bars and the status bar; `testZoomScreenshots` writes `zoom-*.png` to `PERSONA_SHOTS`, light and dark. Uninstall the app before running `ImageViewerTests` on the same simulator: its `open()` keeps chats, and the blog conversation then opens on these pictures.
 - A tile that did not load (#559): `GET /mock/images?asked=1` reads how many lazy pictures were asked for, changing nothing. With `MOCK_TURN_IMAGES=many`, `ImageViewerTests/testATileThatDidNotLoadRetriesWithoutOpeningTheViewer` checks that a tap on a wide and a narrow viewed-image tile asks the hub again and brings the picture without opening the viewer; run `testASentPhotoThatDidNotLoadRetriesWithoutOpeningTheViewer` alone with `MOCK_CHAT_IMAGES=many MOCK_IMAGES_FAIL=1` added (it skips otherwise; that mock has a second strip of viewed images).
+- A sent photo takes taps only on its square (#18234): `MOCK_SENT_SHAPES=1` ends the blog conversation with three photos sent one after another, a tall (1000 × 4800), a wide (4800 × 1000) and a square (1932 × 1932) made-up picture, each a different color at its middle. `SentPhotoHitAreaTests` checks each photo's button is its 140 pt square, taps the middle and corners of every square (the viewer must open on that photo, told by the color at the middle of the screen) and beside them (nothing opens), and shoots the chat and the square photo opened, light and dark.
 - The chat's newest end (#1108, #2016): with `MOCK_TURN_IMAGES=many MOCK_QUEUE=1`, `ChatBottomGapTests` checks that at the end of a conversation the newest message sits `ChatView.newestGap` (48 pt: a row gap and the list's room at its end) above the footer's first row, with the keyboard up, with queued messages and with an upload's bar, light and dark, and that the jump-to-latest arrow stays over the list; it writes `gap-*.png` to `PERSONA_SHOTS`. Run it on an SE too.
 - Queued messages (#6088, #4475): `MOCK_QUEUE=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py` runs `PersonaUITests/QueueSteerUITests` for an Agent's Move Down and Send Now. `MOCK_PERSONA_QUEUE=1` runs `PersonaUITests/PersonaQueueUITests`: Persona wording, read-only relayed rows, take-back restoring words and photos without the photo-only stand-in, Move/Delete request bodies, Send Now leaving only relayed messages, and a photo sent from this device getting its mark. Each test starts with `GET /mock/reset`, which restores the two own plus one relayed messages and clears the queue-edit log. The overflow case uses `GET /mock/reset?photos=4` with one photo already in the composer, then checks a refused five-photo send leaves all five in place. Set `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port>` and use `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOTS_APPEARANCE=light|dark` for the screenshots; run both appearances.
 - The review page (#151): with `MOCK_REVIEW=1 MOCK_ECHO_SENT=1`, `ReviewPageTests` opens ⋯ › Review Changes on the widget chat, picks a range of lines, starts a review with a comment, sends it and finds the sent message's `Code comment 1` block (`/mock/sent`) and its card in the chat, light and dark; it also checks the clean and not-a-repository states (`/mock/review?mode=`), and draws the page, a comment and the finish sheet at the largest accessibility text size. `ReviewLogicTests` covers the rows, the picked range, the order, the message and the `Diff:` labels.
@@ -1170,6 +1201,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   work shows "Tool 5". Use timeout-bounded waits, not success-only `until grep`.
 - Hand-off write-back card (#5932): `MOCK_TASKS=1 MOCK_HANDOFF_CARD=1` puts an item handed to the main conversation, with that conversation's reply suggestion, into the Inbox and its write-back card into the main conversation's feed, so the chat draws the card and "Wrap up: 示例客户" over the composer; confirming the card files the item as replied. `MOCK_HANDOFF_CARD=sent` starts with the reply sent.
 - Hand to AI per source (#2121): `MOCK_INBOX_EVENTS=1 MOCK_EVENT_MUTES=1` gives three events their mute options. The two mail notifications ("构建失败：主分支" and "会议室变更通知") share one sender, so handing one off preselects that target, marked Last time, on the other (`InboxHandOffBarTests`). With `MOCK_INBOX_EVENTS=legacy MOCK_EVENT_MUTES=1` the same two open as plain item pages, and `InboxHandOffSheetTests` checks the Hand to AI sheet the same way.
+- Try again on failed handling (#19152): with `MOCK_INBOX_EVENTS=1`, `POST /api/v1/inbox/{id}/retry` puts the failed event `lark:oc_demo6:600` back to looking with "请 AI 分身再试一次" in its chain, and answers 409 `inbox_retry_stale` with the item for anything not failed; `GET /mock/inbox_retry` lists the requests. `MOCK_INBOX_RETRY=old` answers 404, as a hub from before the route; the apps then send "请再试一次。" as an instruction at `version: 0`, which the mock's `/suggestion` takes on an event with no suggestion, as the hub does. UI suite `InboxDetailTimelineUITests/testTryAgainAsksTheHubToRetryTheHandling` taps Try again and checks one retry request and no instruction in `/mock/sent`.
 - GitHub thread page (#1055): `MOCK_GITHUB_INBOX=1`, `-tab mail -openInboxItem github:review12` opens fictional example-org/example-repo#12:
   header (status/branches/three labels), Markdown description, request-changes/approve reviews, inline comment/reply, three checks (failed test logs), events.
   Comments are in `/mock/sent` and appended to timeline. `github:ci7` (CI failure) isn't a PR, opens hub-collected text. Data: `gh_thread_page` in `scripts/mock/github_mock.py`.
@@ -1629,6 +1661,25 @@ Idle-space ordering (`QuietSpaceOrderTests`, #2443): `MOCK_QUIET=order PORT=<por
 Fixture tab order 41 / 52 / 1 minutes ago must expand as 1 / 41 / 52; cards, compact list, collapse/reopen covered.
 `TEST_RUNNER_PERSONA_UI_STYLE=glass|beautiful` plus actual light/dark covers ordinary cards/capsules; `TEST_RUNNER_PERSONA_SHOTS=<directory>`, `TEST_RUNNER_PERSONA_STYLE` filename-only.
 
+The hub's space order (#19276, `scripts/mock/space_order_mock.py`): `MOCK_SESSIONS_LIST=1 MOCK_SPACE_ORDER=1 PORT=<port>`
+gives one computer a space that needs you, one finished and unseen, one working, two idle and a pinned Agent that needs
+you in one of the idle ones, and the hub's `sessions_space_order` (a pin's PUT sends the `sessions_list` hint with
+`space_order`); `=old` is the same fixture from an older hub, `=reverse` sends the order backwards so a shot shows the
+app drawing the hub's order, and `GET /mock/space_order` says how many pages asked for it. Pair with `-pairURL`, then
+`-tab dev -dev.grouping space`. Unit tests: `AgentSpaceOrderTests`.
+
+Idle spaces' long press and Agents outside any terminal (`IdleSpaceMenuUITests`, #19119): `MOCK_LOOSE=1 PORT=<port>` puts on
+Mac Studio an idle herdr space "course", an Agent with no space in its folder and two in folders of their own;
+`TEST_RUNNER_PERSONA_IDLE_SPACES_HUB=<mock URL>`, `-only-testing:PersonaUITests/IdleSpaceMenuUITests`. By Project lists one
+"course" with 2 Agents and a group each for notes and drafts; the long press on an idle row, a folder group and a space
+header opens the space's menu (on an iPad only the idle row's: the sidebar's foot covers the last rows).
+`TEST_RUNNER_PERSONA_SHOTS=<directory>` keeps the screens, `TEST_RUNNER_PERSONA_SHOT_TAG` names them.
+
+Close Space… and Archived Agents (`CloseSpaceUITests`, #19202): `MOCK_LOOSE=1 MOCK_AGENT_ARCHIVES=1 MOCK_SPACE_DIRTY=2 PORT=<port>`,
+`TEST_RUNNER_PERSONA_CLOSE_SPACE_HUB=<mock URL>`, `-only-testing:PersonaUITests/CloseSpaceUITests`: the "course" space's long press,
+the sheet from the mock's preview (two Agents, two uncommitted files), the close, its Undo, a second close, and one Agent restored from
+Agents › ⋯ › Archived Agents. Same `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOT_TAG`.
+
 Quick filters (All / Needs you / Unread / Working, counts follow machine filter), compact list (≥2.5× card rows, persisted across restart), space-title collapse (state counts remain,
 persisted; collapse/expand all; collapsed-space ⋯ Open Space), space ⋯ Mark All as Seen (N), browsing Unread keeps seen entries until reselecting filter,
 confirmed Mark All as Seen empties filter, phone filter bar scrolls as first row (`testFilterBarHugsTheTop`: search collapsed initially, pull opens, no fixed duplicate after scrolling;
@@ -2009,11 +2060,38 @@ profile and loopback port, and drives Persona's own Orca host and client against
   open a second tab and close it whole, and rename the worktree.
 - **Worktree**: make a worktree through Orca (New worktree…), then remove it as an Agent's worktree is removed
   (`worktree.rm`, the branch kept).
+- **Phone's size** (#19324): fit a shell's terminal to 60 × 20 through the node (the window size of its tty follows,
+  the fit is on disk), let go (the computer's size and no record back), fit again and take it back with Orca's own
+  restore (`terminal.restoreFit`): noticed as taken back, with nothing of Persona's left to give back.
+- **Folder project's worktree** (#13363): a Git repository Orca holds as a folder project gets its task worktree from
+  Git, listed under the folder project's workspace and with no directory-level workspace made; a terminal opens in it
+  by its id, and removing it as an Agent's worktree removes the checkout with git and has Orca forget its project
+  (`repo.rm`), the branch and the source folder kept.
+- **Antigravity CLI (#16531)**: start the installed `agy` in a terminal, fresh in the temporary HOME (signed out, so it
+  stops at its sign-in screen: nothing signs in, no model is called, its self-update is off), holding a conversation's
+  `presence/<conversation>.lock` as an agy with that conversation open does. Check that the process scan finds the
+  agy binary in front, the node reads the conversation from the lock (`/proc/<pid>/fd`, `/proc/locks`), the
+  companion's `agy-<conversation>` row merges into the pane's, a message for it goes to the pane (refused there as
+  `dialog_open` while Orca reads the sign-in as waiting on the user, nothing typed) instead of `agy_in_terminal`, and
+  closing the terminal frees the lock for the companion. A signed-out agy takes no message, so a stand-in Persona sees
+  as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
+  send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
+  `flock`.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
+- **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
+  `PERSONA_ORCA_ISO_CLAUDE=<Claude Code binary>`: Claude Code runs in a terminal of the isolated runtime against a
+  stand-in Messages API on loopback with a placeholder key (no model, no account, nothing of your `~/.claude`), answers
+  two turns so its grey suggestion shows, and the box probe must read the suggestion as one, leave a typed draft (one
+  line, ending in spaces, two lines) exactly as it was, submit nothing, and let `/effort` in after it. The send check
+  (#19340, `TestOrcaIsolatedClaudeSend`) goes through the node's check and the host's paste: a message goes in over the
+  suggestion, a typed draft refuses it (`input_draft`, `clearable` for one row) and is left exactly as it was, Clear and
+  Send clears it and the model gets the message alone, and drafts of several rows (pasted lines, a long line wrapped)
+  are neither offered for clearing nor cleared; it logs the check's time (`latency:`) with an empty box and with the
+  suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
 
 ```sh
 PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m

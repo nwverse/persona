@@ -132,7 +132,8 @@ beforeEach(async () => {
       return json({ agent: launcher?.agent_type || launcher?.agent || "claude", ...catalog,
         supports_start_model: host === "herdr" || host === "orca" ? catalog.supports_start_model : undefined });
     }
-    if (url.endsWith("/launchers")) return json({ launchers: launcherRows, tiers: launcherTiers });
+    // any engine host's list (?host=, #19313) is the computer's own here
+    if (new URL(url, "http://localhost").pathname.endsWith("/launchers")) return json({ launchers: launcherRows, tiers: launcherTiers });
     if (url.includes("/dirs?")) return json({ path: "/projects", entries: [] });
     if (url.endsWith("/worktree/status")) return json({ path: call.body!.cwd, dirty: 0, unmerged: 0 });
     if (url.endsWith("/worktree/add")) return new Promise<Response>((resolve, reject) => {
@@ -654,12 +655,12 @@ describe("New Agent with an omp launcher (#11964)", () => {
   });
 
   it.each([
-    ["older node with an empty catalog", 200, { models: [] }],
-    ["unadvertised catalog entry", 200, { models: [{ id: model, name: "Listed" }] }],
-    ["locked launcher", 200, { models: [{ id: model, name: "Listed" }], supports_start_model: true, locked: "Fixed by launcher" }],
-    ["missing endpoint", 404, { models: [] }],
-    ["failed catalog read", 503, { models: [] }],
-  ] as const)("on %s offers its default and omits a preset's unsupported model", async (_node, status, catalog) => {
+    ["older node with an empty catalog", 200, { models: [] }, false],
+    ["unadvertised catalog entry", 200, { models: [{ id: model, name: "Listed" }] }, false],
+    ["locked launcher", 200, { models: [{ id: model, name: "Listed" }], supports_start_model: true, locked: "Fixed by launcher" }, false],
+    ["missing endpoint", 404, { models: [] }, true],
+    ["failed catalog read", 503, { models: [] }, true],
+  ] as const)("on %s with HTTP %s, a preset model falls back only when supported", async (_node, status, catalog, failClosed) => {
     await click("Close externally");
     launcherRows = [{ name: launcher, agent: "omp" }];
     launcherTiers = [{ name: "Research", launcher, model }];
@@ -676,9 +677,16 @@ describe("New Agent with an omp launcher (#11964)", () => {
     await input(search, "");
     await act(async () => row("preset:Research")!.click());
     expect(pill().title).not.toContain(model);
-    await click(t("newagent.start")); await tick();
-    expect(starts()[0].body).toMatchObject({ launcher });
-    expect(starts()[0].body).not.toHaveProperty("model");
+    if (failClosed) {
+      expect(document.body.querySelector('[data-testid="new-agent-preset-models-failed"]')).not.toBeNull();
+      expect(button(t("newagent.start")).disabled).toBe(true);
+      await click(t("newagent.start")); await tick();
+      expect(starts()).toHaveLength(0);
+    } else {
+      await click(t("newagent.start")); await tick();
+      expect(starts()[0].body).toMatchObject({ launcher });
+      expect(starts()[0].body).not.toHaveProperty("model");
+    }
   });
 
   it("retires previously advertised omp support after a failed refresh", async () => {

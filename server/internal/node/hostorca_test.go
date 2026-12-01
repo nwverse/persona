@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,6 +33,12 @@ import (
 // runtime socket (orcarttest) and a fake process table. No test here talks to a real Orca.
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "runner" {
+		if err := noderunner.Command(context.Background(), os.Args[2:], "fixture"); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	// The tests make, commit to and add worktrees to repositories of their own: none of that may reach the repository
 	// this run was started from (`git bisect run` exports GIT_DIR; #13610).
 	testhome.ClearGit()
@@ -330,13 +337,13 @@ func orcaSessionWithPID(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakePr
 	return n, o, procs
 }
 
-// A send reads the plain screen once (only a dialog refuses it: no colors to tell a draft from the placeholder),
-// checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks again and submits with a
-// separate carriage return; nothing after.
+// A send reads the plain screen once (a dialog refuses it; text in Claude's box would be probed first:
+// hostorca_sendbox_test.go), checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks
+// again and submits with a separate carriage return; nothing after.
 func TestOrcaSendChecksForADialogThenPrompts(t *testing.T) {
 	withSubmitGrace(t, 50*time.Millisecond)
 	n, o, _ := orcaSession(t)
-	o.SetScreen("term_1", screenFixture(t, "claude-2.1.312-typed-162.txt"))
+	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"}); err != nil {
 		t.Fatal(err)
 	}

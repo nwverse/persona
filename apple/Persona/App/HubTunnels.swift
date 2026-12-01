@@ -74,6 +74,144 @@ struct HubTunnel: Hashable {
 /// Only recovery picks: a newer pick closes its predecessor's SSH attempt before it can join that attempt.
 @MainActor private var tunnelRecoveries: [String: HubTunnelRecovery] = [:]
 
+/// Shared in-flight background route picks (e.g. concurrent CarPlay starts while the phone app is suspended), keyed
+/// per `AppModel` instance and group so tests with separate models stay isolated.
+private nonisolated struct BackgroundRouteKey: Hashable, Sendable {
+    let model: ObjectIdentifier
+    let group: String
+}
+@MainActor private var backgroundRoutes: [BackgroundRouteKey: BackgroundRoute] = [:]
+
+/// Awaits `operation` with a wall-clock timeout and immediate caller cancellation, without blocking on a child task
+/// that ignores cancellation (such as a tunnel dial).
+@MainActor private final class RouteRace<T: Sendable> {
+    private var continuation: CheckedContinuation<T, Error>?
+    private var workTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var settled = false
+
+    func run(timeout: Duration, operation: @escaping @MainActor () async throws -> T) async throws -> T {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { cont in
+                guard !self.settled, !Task.isCancelled else {
+                    self.settled = true
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = cont
+                self.workTask = Task { @MainActor [weak self] in
+                    do {
+                        let value = try await operation()
+                        self?.finish(.success(value))
+                    } catch {
+                        self?.finish(.failure(error))
+                    }
+                }
+                self.timeoutTask = Task { @MainActor [weak self] in
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    self?.finish(.failure(URLError(.timedOut)))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.finish(.failure(CancellationError()))
+            }
+        }
+    }
+
+    private func finish(_ result: Result<T, Error>) {
+        guard !settled else { return }
+        settled = true
+        let cont = continuation
+        continuation = nil
+        workTask?.cancel()
+        workTask = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        cont?.resume(with: result)
+    }
+}
+
+/// Cancelling one waiter stops its own wait without cancelling the shared task; `BackgroundRoute` cancels the
+/// underlying task only when the last waiter leaves.
+@MainActor private final class RouteWait<T: Sendable> {
+    private var continuation: CheckedContinuation<T, Error>?
+    private var settled = false
+
+    func value(of task: Task<T, Never>) async throws -> T {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { cont in
+                guard !self.settled, !Task.isCancelled else {
+                    self.settled = true
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = cont
+                Task { @MainActor [weak self] in
+                    let result = await task.value
+                    self?.finish(.success(result))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.finish(.failure(CancellationError()))
+            }
+        }
+    }
+
+    private func finish(_ result: Result<T, Error>) {
+        guard !settled else { return }
+        settled = true
+        let cont = continuation
+        continuation = nil
+        cont?.resume(with: result)
+    }
+}
+
+/// Shares one in-flight background route pick across concurrent callers on the same group, cancelling the underlying
+/// tunnel recovery only if the last waiter cancels or times out before completion.
+@MainActor private final class BackgroundRoute {
+    private var task: Task<ServerConfig?, Never>?
+    private var waiters = 0
+    private var done = false
+    private let onRemove: @MainActor (BackgroundRoute) -> Void
+
+    init(onRemove: @escaping @MainActor (BackgroundRoute) -> Void) {
+        self.onRemove = onRemove
+    }
+
+    func start(operation: @escaping @MainActor () async -> ServerConfig?) {
+        guard task == nil else { return }
+        task = Task { @MainActor [weak self] in
+            let result = await operation()
+            guard let self else { return result }
+            self.done = true
+            self.onRemove(self)
+            return result
+        }
+    }
+
+    func wait() async throws -> ServerConfig? {
+        try Task.checkCancellation()
+        guard let task else { return nil }
+        waiters += 1
+        defer {
+            waiters -= 1
+            if waiters == 0, !done {
+                task.cancel()
+                onRemove(self)
+            }
+        }
+        return try await RouteWait<ServerConfig?>().value(of: task)
+    }
+}
+
 /// Restores a previously used SSH route without waiting for a direct address that no longer answers. Both waits
 /// must honor cancellation; the SSH owner closes only the attempt this pick created, fencing late completions.
 @MainActor final class HubTunnelRecovery {
@@ -356,9 +494,126 @@ extension AppModel {
         return try await work(through)
     }
 
+    /// Keeps `group`'s tunnels open across `work` even if the phone app is suspended or enters the background
+    /// meanwhile. When the last holder finishes and the app's own link is still suspended with no live call keeping
+    /// the tunnels (`callKeepsTunnels`), closes them while keeping `recent` so the next recovery starts warm.
+    func keepingTunnels<T>(for group: String, _ work: @MainActor () async throws -> T) async throws -> T {
+        outsideRuns[group, default: 0] += 1
+        defer {
+            let remaining = (outsideRuns[group] ?? 1) - 1
+            if remaining > 0 {
+                outsideRuns[group] = remaining
+            } else {
+                outsideRuns[group] = nil
+                if link(group)?.live.suspended != false, !callKeepsTunnels(group) {
+                    for h in registry.members(group) { closeTunnels(h.id, forget: false) }
+                }
+            }
+        }
+        return try await work()
+    }
+
+    /// Whether `group` uses route selection (configured tunnels, multiple hub addresses/members, or a custom route picker).
+    func needsRoute(_ group: String) -> Bool {
+        guard let link = link(group), !link.isDemo else { return false }
+        return link.live.route != nil || !hubTunnels(group).isEmpty || HubRoute.candidates(registry, group: group).count > 1
+    }
+
+    /// The in-memory host of `group`'s hub for connection error messages, avoiding extra keychain reads.
+    func hubHost(for group: String) -> String? {
+        link(group)?.config.url.host() ?? registry.primary(group)?.config.url.host() ?? hub?.config.url.host()
+    }
+
+    /// Ensures `group`'s hub route (including SSH tunnels, local proxies, in-app tunnels, and fallback addresses) is
+    /// ready and returns its `APIClient`, or `nil` when `group` is not paired.
+    ///
+    /// Reuses an already-connected link or joins an in-flight foreground route pick without replacing it. When the
+    /// app's own link is suspended (CarPlay cold start or phone app in the background), runs `AppModel`'s route picker
+    /// and adopts the chosen hub on the idle link so subsequent REST calls and `VoiceDeps.live` WebSockets go through
+    /// the tunnel. Honors task cancellation and `timeout`.
+    func ensureRoute(for group: String, timeout: Duration = AppModel.outsideWayLimit) async throws -> APIClient? {
+        try Task.checkCancellation()
+        #if DEBUG
+        if let apiForTests { return apiForTests }
+        #endif
+        guard let initialLink = link(group) else { return nil }
+        guard needsRoute(group) else { return api(group) }
+        if initialLink.live.state == .connected, initialLink.live.currentConfig != nil {
+            return api(group)
+        }
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var attempts = 0
+        while true {
+            try Task.checkCancellation()
+            guard let link = self.link(group) else { return nil }
+            guard needsRoute(group) else { return api(group) }
+            if link.live.state == .connected, link.live.currentConfig != nil {
+                return api(group)
+            }
+            let remaining = deadline - ContinuousClock.now
+            guard remaining > .zero else { throw URLError(.timedOut) }
+            attempts += 1
+            guard attempts <= 4 else { throw URLError(.timedOut) }
+
+            let live = link.live
+            if !live.suspended {
+                if live.route == nil { live.route = routePicker(group) }
+                if live.currentConfig == nil {
+                    live.connect(link.fallback)
+                } else if live.state != .connecting {
+                    live.reconnectNow()
+                }
+                do {
+                    _ = try await RouteRace<ServerConfig?>().run(timeout: remaining) {
+                        try await live.waitForRoute()
+                    }
+                    try Task.checkCancellation()
+                    return api(group)
+                } catch is CancellationError {
+                    // Propagate caller cancellation; if the foreground attempt was superseded or suspended while the
+                    // caller is still active, loop to join the replacement or switch to background tunnel recovery.
+                    try Task.checkCancellation()
+                    continue
+                }
+            } else {
+                let key = BackgroundRouteKey(model: ObjectIdentifier(self), group: group)
+                let shared: BackgroundRoute
+                if let existing = backgroundRoutes[key] {
+                    shared = existing
+                } else {
+                    let route = BackgroundRoute { finished in
+                        if backgroundRoutes[key] === finished {
+                            backgroundRoutes[key] = nil
+                        }
+                    }
+                    backgroundRoutes[key] = route
+                    let picker = live.route
+                    route.start { [weak self] in
+                        guard let self else { return nil }
+                        if let picker { return await picker() }
+                        return await self.tunnelRoute(group)
+                    }
+                    shared = route
+                }
+                let picked = try await RouteRace<ServerConfig?>().run(timeout: remaining) {
+                    try await shared.wait()
+                }
+                try Task.checkCancellation()
+                if let picked {
+                    live.adoptRoute(picked)
+                    return api(group)
+                }
+                // `tunnelRoute` returns nil when another route attempt supersedes recovery (e.g. foreground resumed).
+                if !live.suspended { continue }
+                throw CancellationError()
+            }
+        }
+    }
+
     /// The app went to the background: every tunnel closes (iOS would cut them anyway), but those of a group whose
     /// button is still on its way (`outside`), which closes them itself when it is done, and those of a call to Persona's
-    /// group (#9290): the call goes on in the background, and its voice's socket may go through one.
+    /// group (#9290) or a live CarPlay voice session (#18572): the call goes on in the background, and its voice's
+    /// socket may go through one.
     func closeTunnelsForBackground() {
         var keep = Set(outsideRuns.keys)
         if let group = callTunnelGroup { keep.insert(group) }
@@ -366,9 +621,9 @@ extension AppModel {
         for h in registry.hubs where !keep.contains(h.group) { closeTunnels(h.id, forget: false) }
     }
 
-    /// The group a system call is on (#9290), or the phone's voice chat on iOS (#9887 one button: it goes on in the
-    /// background too): its voice's socket may go through one of the group's tunnels, so none of them closes for the
-    /// background while it is on.
+    /// The group a system call is on (#9290), a CarPlay voice chat (#18572), or the phone's voice chat on iOS (#9887
+    /// one button: it goes on in the background too): its voice's socket may go through one of the group's tunnels, so
+    /// none of them closes for the background while it is on.
     var callTunnelGroup: String? {
         #if DEBUG
         let calls = voiceCallsForTests ?? .shared
@@ -376,7 +631,8 @@ extension AppModel {
         let calls = VoiceCalls.shared
         #endif
         guard let call = calls.current, !call.phase.isEnded,
-              call.surface == .call || (call.surface == .phone && VoiceCalls.keepsChatAway && call.meeting == nil) else { return nil }
+              call.surface == .call || call.surface == .carPlay
+                  || (call.surface == .phone && VoiceCalls.keepsChatAway && call.meeting == nil) else { return nil }
         return call.key.group
     }
 

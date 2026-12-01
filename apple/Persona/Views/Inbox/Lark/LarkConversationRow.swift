@@ -29,7 +29,7 @@ struct LarkConversationRow: View {
                     Text(display.summary(conversation.preview)).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                     if conversation.badge > 0 { CountBadge(count: conversation.badge) }
-                    if conversation.muted { Image(systemName: Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
+                    if conversation.muted { ThemedIcon(Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
                 }
             }
         }
@@ -142,7 +142,7 @@ struct LarkCodingAgentRow: View {
                         .font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                     if session.pendingInteractions > 0 { CountBadge(count: session.pendingInteractions) }
-                    if muted { Image(systemName: Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
+                    if muted { ThemedIcon(Theme.Icon.muted).font(Theme.Font.caption).foregroundStyle(.secondary) }
                 }
             }
         }

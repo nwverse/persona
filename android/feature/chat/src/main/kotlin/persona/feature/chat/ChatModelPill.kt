@@ -38,7 +38,9 @@ import persona.core.contracts.api.AssistantLaunchers
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.ChatAction
 import persona.core.contracts.api.ConversationSwitchRequest
+import persona.core.contracts.api.ExecutionConfig
 import persona.core.contracts.api.LauncherModels
+import persona.core.domain.models.ExecutionRules
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.isTraeCliId
 import persona.core.contracts.unknownAgentName
@@ -276,11 +278,13 @@ internal fun panelWords(res: Resources, names: Map<String, String> = emptyMap())
 
 /**
  * The pill's content and spoken words for a setup ([pending]: the next message's, while a switch waits); [names] as in
- * [panelWords].
+ * [panelWords]. [runtime]: name the launcher the setup runs on (a Persona chat, where one model runs on several
+ * runtimes) in the pill and in its spoken words.
  */
 internal fun pillContent(view: PillView, pending: PillSetup?, ultracode: Boolean, res: Resources,
-    names: Map<String, String> = emptyMap()): Pair<ModelPillContent, String> {
+    names: Map<String, String> = emptyMap(), runtime: Boolean = false): Pair<ModelPillContent, String> {
     val shown = pending ?: view.setup
+    val runtimeName = shown.provider.takeIf { runtime && it.isNotBlank() }
     val model = shown.model
     val mark = engineMark(shown.engine, names[shown.engine])
     val handoff = pending != null && pending.engine != view.setup.engine
@@ -289,22 +293,26 @@ internal fun pillContent(view: PillView, pending: PillSetup?, ultracode: Boolean
     val content = ModelPillContent(provider, model, mark, shown.effort?.let { pillEffort(it, res) },
         ultracode = ultracode && pending == null, pending = pending != null, pendingEngine = handoff,
         loading = res.getString(R.string.chat_modelpill_loading).takeIf { view.loading && pending == null },
-        failed = view.failed && pending == null, speed = activeSpeed)
+        failed = view.failed && pending == null, speed = activeSpeed, runtime = runtimeName)
     val effort = shown.effort?.let { SessionModes.effortLabel(it, res) ?: it }
+    val spokenModel = if (runtimeName != null && model != null) "$runtimeName · $model" else model
     val loading = content.loading
     val baseSpoken = when {
         loading != null -> loading
         content.failed -> res.getString(R.string.chat_modelpill_failed)
         pending != null -> if (effort != null) res.getString(R.string.chat_modelpill_spoken_pending_effort, provider, model.orEmpty(), effort)
             else res.getString(R.string.chat_modelpill_spoken_pending, provider, model.orEmpty())
-        effort != null -> res.getString(R.string.chat_modelpill_spoken_effort, model ?: shown.provider, effort)
-        else -> res.getString(R.string.chat_modelpill_spoken, model ?: shown.provider)
+        effort != null -> res.getString(R.string.chat_modelpill_spoken_effort, spokenModel ?: shown.provider, effort)
+        else -> res.getString(R.string.chat_modelpill_spoken, spokenModel ?: shown.provider)
     }
     val spoken = if (activeSpeed != null && loading == null && !content.failed) {
         "$baseSpoken · ${speedLabel(SpeedOption(activeSpeed), res)}"
     } else baseSpoken
     return content to spoken
 }
+
+/** How long a requested runtime switch is drawn on a Persona chat's pill at most while the hub carries it out. */
+internal const val SWITCH_DRAWN_MILLIS = 120_000L
 
 /** Immediate local feedback until a fresh authority observes the switch, independent of transcript size. */
 internal data class DrawnSwitch(val switch: PendingSwitch?, val observation: Long)
@@ -552,12 +560,15 @@ fun PersonaModelPill(
     leaderConversations: Set<String> = emptySet(),
     /** Called after a confirmed cross-engine conversation switch so the page can refresh authoritative state. */
     onSwitched: () -> Unit = {},
+    /** Four-dimension execution catalog & validation API; null or 404 falls back directly to JModelPanel. */
+    execution: ExecutionConfig? = null,
 ) {
     val res = LocalResources.current
     val features = LocalHubFeatures.current
     val scope = rememberCoroutineScope()
     val lists = remember(management) { ModelLists(scope) { operationFeedback(it).text.resolve(res) } }
     var open by remember { mutableStateOf(false) }
+    var forceClassicPanel by remember { mutableStateOf(false) }
     var prefs by rememberPanelPrefs(PanelScope.Assistant)
     var config by remember(management) { mutableStateOf<persona.core.contracts.api.AssistantConfig?>(null) }
     var configLoaded by remember(management) { mutableStateOf(false) }
@@ -569,7 +580,9 @@ fun PersonaModelPill(
     var switchError by remember(session?.key) { mutableStateOf<String?>(null) }
     var switching by remember(session?.key) { mutableStateOf(false) }
     var switchUncertain by remember(session?.key) { mutableStateOf(false) }
-    LaunchedEffect(open) { onOverlay(open) }
+    // A runtime switch this page asked for, drawn on the pill at once until the conversation runs on it (or a while passed).
+    var requestedSwitch by remember(session?.key) { mutableStateOf<ModelPick?>(null) }
+    LaunchedEffect(open) { onOverlay(open); if (!open) forceClassicPanel = false }
     LaunchedEffect(openRequested) {
         if (openRequested) { open = true; onOpenHandled() }
     }
@@ -640,7 +653,16 @@ fun PersonaModelPill(
         if (open) info?.launchers.orEmpty().forEach { readModels(it.name, again = true) }
     }
     val view = PersonaModelPanel.pill(chat, setup, info, lists.list(machineId, setup.provider))
-    val (content, spoken) = pillContent(view, null, false, res)
+    val waitingSwitch = requestedSwitch?.takeUnless { PersonaModelPanel.switchSettled(session, it.launcher) }
+    LaunchedEffect(requestedSwitch, session?.launcher) {
+        val target = requestedSwitch ?: return@LaunchedEffect
+        if (PersonaModelPanel.switchSettled(session, target.launcher)) { requestedSwitch = null; return@LaunchedEffect }
+        // A switch the hub expired or refused never lands: stop drawing it, the row says what runs.
+        kotlinx.coroutines.delay(SWITCH_DRAWN_MILLIS)
+        requestedSwitch = null
+    }
+    val pendingSetup = waitingSwitch?.let { PersonaModelPanel.pendingPill(chat, it, info, lists.list(machineId, it.launcher)) }
+    val (content, spoken) = pillContent(view, pendingSetup, false, res, runtime = true)
     JModelPill(content, spoken, if (management != null) ({ open = true }) else null, modifier.testTag("model-pill"), width = width, open = open,
         enabled = enabled)
     fun keep(pick: ModelPick?, after: () -> Unit = {}) {
@@ -659,6 +681,8 @@ fun PersonaModelPill(
     LaunchedEffect(clearRequested) {
         if (clearRequested) { keep(null); onClearHandled() }
     }
+    val executionCatalog = rememberExecutionCatalog(execution, machineId, enabled = open && execution != null)
+    val recommended = remember(executionCatalog) { ExecutionRules.recommendedPicks(executionCatalog) }
     if (!open) return
     val running = session?.agent?.isNotBlank() == true
     val panel = PersonaModelPanel.panel(
@@ -706,6 +730,7 @@ fun PersonaModelPill(
                 }.also { switchRequest = it }
                 submitted = true
                 api.submitConversationSwitch(s.key, request)
+                requestedSwitch = pick
                 switchConfig?.let { prefs = prefs.pushRecent(it) }
                 switchPick = null
                 switchConfig = null
@@ -734,6 +759,77 @@ fun PersonaModelPill(
                 switching = false
             }
         }
+    }
+    if (executionCatalog != null && recommended.isNotEmpty() && !forceClassicPanel && switchPick == null) {
+        SimpleModelSheet(
+            catalog = executionCatalog,
+            picks = recommended,
+            machine = machineId,
+            current = shownSession?.modelPick ?: ModelPick(
+                launcher = setup.provider,
+                model = panel.state.current?.model ?: setup.model,
+                effort = panel.state.current?.effort ?: setup.effort ?: shownSession?.effort,
+            ),
+            keptSession = if (kept) session else null,
+            management = management,
+            execution = execution,
+            header = {
+                PickStrip(chat, setup, named) {
+                    keep(null) { open = false }
+                }
+            },
+            onApply = { pick ->
+                if (needsExplicitSwitch(pick)) {
+                    switchPick = pick
+                    switchConfig = PanelConfig(pick.launcher, pick.model.orEmpty(), pick.effort)
+                    switchRequest = null
+                    switchError = null
+                    switchUncertain = false
+                    forceClassicPanel = true
+                    false
+                } else {
+                    val recent = if (pick.launcher.isNotBlank() && !pick.model.isNullOrBlank()) {
+                        PanelConfig(pick.launcher, pick.model.orEmpty(), pick.effort)
+                    } else null
+                    val s = session
+                    if (s == null || !kept) {
+                        recent?.let { prefs = prefs.pushRecent(it) }
+                        onPagePick(pick)
+                        if (pick.effort != null && pick.effort != session?.effort) onEffort?.invoke(pick.effort!!)
+                        true
+                    } else {
+                        val before = drawn
+                        drawn = DrawnPick(pick, s.rev)
+                        try {
+                            management?.setModelPick(s.key, pick)
+                            recent?.let { prefs = prefs.pushRecent(it) }
+                            onSwitched()
+                            true
+                        } catch (cancelled: CancellationException) {
+                            drawn = before
+                            throw cancelled
+                        } catch (error: Exception) {
+                            drawn = before
+                            onNotice(operationFeedback(error).text.resolve(res))
+                            false
+                        }
+                    }
+                }
+            },
+            onRestored = { restored ->
+                val s = session
+                if (s != null && kept) {
+                    drawn = DrawnPick(restored, s.rev)
+                    onSwitched()
+                } else {
+                    onPagePick(restored)
+                }
+            },
+            onNotice = onNotice,
+            onMore = { forceClassicPanel = true },
+            onDismiss = { open = false },
+        )
+        return
     }
     JModelPanel(panel.providers, panel.state, prefs, { prefs = it }, remember(res) { panelWords(res) },
         onPick = { picked ->

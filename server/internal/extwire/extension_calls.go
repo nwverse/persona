@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -21,6 +22,7 @@ const (
 	MethodOffloadCancel     = "offload.cancel"
 	MethodMemoryEntries     = "memory.entries"
 	MethodAuthStatus        = "auth.status"
+	MethodAuthStep          = "auth.step"
 	MethodAuthLogout        = "auth.logout"
 
 	MethodUIPageDispose        = "ui.page.dispose"
@@ -28,10 +30,18 @@ const (
 	MethodUIPageSupported      = "ui.page.supported"
 	MethodAssistantCredentials = "assistant.credentials"
 	MethodAssistantSummary     = "assistant.summary"
+	MethodAssistantGateRules   = "assistant.gate_rules"
 
-	MethodProviderModels = "provider.models"
-	MethodUpgradePrepare = "upgrade.prepare"
-	MethodUpgradeHealth  = "upgrade.health"
+	MethodProviderModels       = "provider.models"
+	MethodModelChannelDescribe = "model_channel.describe"
+	EventModelChannelChanged   = "model_channel.changed"
+	MethodUpgradePrepare       = "upgrade.prepare"
+	MethodUpgradeHealth        = "upgrade.health"
+
+	// ModelChannelDescribeTimeout bounds one model_channel.describe RPC call.
+	ModelChannelDescribeTimeout = 10 * time.Second
+	// ModelChannelDescribeMaxBytes caps one model_channel.describe response payload (512 KiB).
+	ModelChannelDescribeMaxBytes = 512 << 10
 )
 
 var (
@@ -47,6 +57,7 @@ var (
 	MemoryEntriesMethod = buswire.Method[wire.MemoryEntriesParams, json.RawMessage]{Name: MethodMemoryEntries}
 
 	AuthStatusMethod = buswire.Method[buswire.None, wire.AuthStatus]{Name: MethodAuthStatus}
+	AuthStepMethod   = buswire.Method[wire.AuthStepParams, wire.AuthPrompt]{Name: MethodAuthStep}
 	AuthLogoutMethod = buswire.Method[buswire.None, wire.AuthStatus]{Name: MethodAuthLogout}
 
 	UIPageDisposeMethod   = buswire.Method[UIPageSessionParams, buswire.None]{Name: MethodUIPageDispose}
@@ -55,10 +66,15 @@ var (
 
 	AssistantCredentialsMethod = buswire.Method[AssistantCredentialsParams, AssistantCredentialsResult]{Name: MethodAssistantCredentials}
 	AssistantSummaryMethod     = buswire.Method[AssistantSummaryParams, AssistantSummaryResult]{Name: MethodAssistantSummary}
+	AssistantGateRulesMethod   = buswire.Method[wire.AssistantGateRulesParams, wire.AssistantGateRulesResult]{Name: MethodAssistantGateRules}
 
 	ProviderModelsMethod = buswire.Method[ProviderModelsParams, ProviderModelsResult]{Name: MethodProviderModels}
-	UpgradePrepareMethod = buswire.Method[UpgradePrepareParams, UpgradeCheckResult]{Name: MethodUpgradePrepare}
-	UpgradeHealthMethod  = buswire.Method[buswire.None, UpgradeCheckResult]{Name: MethodUpgradeHealth}
+	// ModelChannelDescribeMethod calls an extension's model_channel.describe handler.
+	ModelChannelDescribeMethod = buswire.Method[wire.ModelChannelDescribeParams, wire.ModelChannelSpec]{Name: MethodModelChannelDescribe}
+	// ModelChannelDescribeRawMethod lets the caller enforce ModelChannelDescribeMaxBytes and strict decoding before accepting a spec.
+	ModelChannelDescribeRawMethod = buswire.Method[wire.ModelChannelDescribeParams, json.RawMessage]{Name: MethodModelChannelDescribe}
+	UpgradePrepareMethod          = buswire.Method[UpgradePrepareParams, UpgradeCheckResult]{Name: MethodUpgradePrepare}
+	UpgradeHealthMethod           = buswire.Method[buswire.None, UpgradeCheckResult]{Name: MethodUpgradeHealth}
 )
 
 // UIPageSessionParams identifies the mounted page to suspend or dispose.

@@ -1,16 +1,17 @@
 // Connector connection and inbox/sync sections shared by built-in connectors and extensions in IntegrationDetail (#14847).
 import { t } from "../../../i18n";
 import {
-  connectorState, connectorTone, githubOptions, isEnabled, isSignedIn, larkcliOptions,
+  connectorState, connectorTone, githubOptions, isCalmConnectorNotice, isEnabled, isSignedIn, larkcliOptions,
   signInFooter, signsInHere, undescribed,
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
 import { ago } from "../../../lib/format";
-import { currentAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
+import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { Button, cx } from "../../../ui/atoms";
 import {
-  DataGroup, FeedsGroup, GitHubInbox, GitHubSections, IMessageSections,
-  LarkCLIDocuments, LarkCLITriage, SignInSteps, SwitchGroup, useActions,
+  connectorViaLabel, DataGroup, FeedsGroup, GitHubInbox, GitHubSections,
+  LarkCLIDocuments, LarkCLITriage, showConnectorHubSideNote, SignInSteps, SwitchGroup, useActions,
+  type ConnectorPresentationContext,
 } from "../HubConnector";
 import { Group, Row, SettingsHint } from "../SettingsParts";
 import { useScopedAssistant } from "./useScopedAssistant";
@@ -23,8 +24,12 @@ const DOT: Record<ConnectorTone, string> = {
 };
 
 /** Whether to show the hub-side `manager.json` credential hint for a connector block. */
-export function showHubSideNote(c: HubConnector, authManagedByHost = false): boolean {
-  return !authManagedByHost && c.id !== "imessage" && !signsInHere(c) && !undescribed(c);
+export function showHubSideNote(c: HubConnector, hostContext: boolean | ConnectorPresentationContext = false): boolean {
+  return showConnectorHubSideNote(c, hostContext);
+}
+
+export function hasConnectorEnableSwitch(c: HubConnector) {
+  return signsInHere(c) || (c.id !== "github" && undescribed(c));
 }
 
 /** Connection status, sign-in, fix guide, and sign-out/delete-data for one hub connector. */
@@ -36,13 +41,15 @@ export function ConnectorConnectionBlock({
   showStatusCard = true,
   hideStatusHeader = false,
   authManagedByHost = false,
+  hostHasAuth,
+  hostExtensionSource,
+  hostReadOnly,
   hideDanger = false,
-  hideEnableSwitch = false,
   hideSignIn = false,
   readOnly = false,
 }: {
   connector: HubConnector;
-  manager?: string;
+  manager: string;
   reload: () => Promise<void>;
   loading?: boolean;
   showStatusCard?: boolean;
@@ -54,16 +61,27 @@ export function ConnectorConnectionBlock({
    * `manager.json` credential hint is suppressed.
    */
   authManagedByHost?: boolean;
+  /** True when the owning extension declares `auth` in its manifest (fallback for older hubs omitting `auth_mode`). */
+  hostHasAuth?: boolean;
+  /** Owning extension's source (`"installed" | "builtin" | "hub.json"`), fallback for older hubs omitting `config_source`. */
+  hostExtensionSource?: string;
+  /** True when the owning extension is read-only (configured in `manager.json`). */
+  hostReadOnly?: boolean;
   /** Omit inline sign-out / delete-data cards when the host moves destructive actions into L4 DangerZone. */
   hideDanger?: boolean;
-  /** Omit the redundant connector enable switch when governed by the extension's L1 master switch. */
-  hideEnableSwitch?: boolean;
   /** Suppress duplicate connector SignInSteps when the Hero already shows the host sign-in CTA. */
   hideSignIn?: boolean;
 }) {
-  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", c.id);
+  const { client } = useScopedAssistant(ownedAssistant(manager), "connector", c.id);
   const a = useActions(c.id, reload, client);
-  const rateLimited = c.status === "rate_limited";
+  const calmNotice = isCalmConnectorNotice(c);
+  const startingState = c.status === "starting";
+  const presentationCtx: ConnectorPresentationContext = {
+    authManagedByHost,
+    hostHasAuth,
+    hostExtensionSource,
+    hostReadOnly,
+  };
 
   return (
     <>
@@ -75,43 +93,47 @@ export function ConnectorConnectionBlock({
               <span>{connectorState(c)}</span>
             </span>
           </Row>
-          {c.via && <Row label={t("settings-hubconnector.signed_in_via")}>{c.via}</Row>}
+          {c.via && <Row label={connectorViaLabel(c, presentationCtx)}>{c.via}</Row>}
           {c.last_sync && <Row label={t("settings-hubconnector.last_sync")}>{ago(c.last_sync)}</Row>}
-          {c.error && <SettingsHint alert={!rateLimited}>{c.error}</SettingsHint>}
+          {c.error && <SettingsHint alert={!calmNotice}>{c.error}</SettingsHint>}
         </Group>
       )}
 
       {!showStatusCard && c.error && (
         <Group>
-          <SettingsHint alert={!rateLimited}>{c.error}</SettingsHint>
+          <SettingsHint alert={!calmNotice}>{c.error}</SettingsHint>
         </Group>
       )}
 
-      {!readOnly && showHubSideNote(c, authManagedByHost) && (
+      {!readOnly && showHubSideNote(c, presentationCtx) && (
         <p className="-mt-3 mb-5 px-1 text-submeta leading-relaxed text-ink-3">
           {t("settings-hubconnector.hub_side_note")}
         </p>
       )}
 
-      {!readOnly && c.id === "imessage" && <IMessageSections client={client} hideDelete={hideDanger} />}
+      {!readOnly && c.id === "github" && !startingState && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds client={client} />}
 
-      {!readOnly && c.id === "github" && signsInHere(c) && <GitHubSections c={c} reload={reload} hideFeeds client={client} />}
-
-      {!readOnly && c.id !== "github" && (signsInHere(c) || undescribed(c)) && (
+      {!readOnly && c.id !== "github" && hasConnectorEnableSwitch(c) && (
         <>
-          {!(hideEnableSwitch && isEnabled(c)) && <SwitchGroup c={c} a={a} />}
-          {isEnabled(c) && !isSignedIn(c) && (signsInHere(c) ? (
+          <SwitchGroup c={c} a={a} />
+          {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+            !c.error && (
+              <Group>
+                <p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p>
+              </Group>
+            )
+          ) : signsInHere(c) ? (
             !hideSignIn && <SignInSteps c={c} reload={reload} footer={signInFooter(c)} client={client} />
           ) : (
             <Group>
               <p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p>
             </Group>
           ))}
-          {!hideDanger && <DataGroup c={c} a={a} logout={!authManagedByHost} />}
+          {!hideDanger && c.id !== "imessage" && <DataGroup c={c} a={a} logout={!authManagedByHost} />}
         </>
       )}
 
-      {c.status !== "ok" && !!c.guide?.length && (
+      {c.status !== "ok" && !startingState && !!c.guide?.length && (
         <Group title={t("settings-hubconnector.fix_title")}>
           {c.guide.map((step, i) => (
             <div key={i} className="flex items-baseline gap-3 px-4 py-2.5">
@@ -147,19 +169,19 @@ export function ConnectorInboxBlock({
   hideDelete = false,
 }: {
   connector: HubConnector;
-  manager?: string;
+  manager: string;
   reload: () => Promise<void>;
   onSaved: (next: HubConnector) => void;
   hideDelete?: boolean;
 }) {
-  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", c.id);
+  const { client } = useScopedAssistant(ownedAssistant(manager), "connector", c.id);
   const a = useActions(c.id, reload, client);
   const gh = c.id === "github" ? githubOptions(c.options) : null;
   const lc = c.id === "larkcli" ? larkcliOptions(c.options) : null;
 
   return (
     <>
-      <FeedsGroup c={c} a={a} hideDelete={hideDelete} />
+      <FeedsGroup c={c} a={a} hideDelete={hideDelete || c.id === "imessage"} />
       {gh && <GitHubInbox key={JSON.stringify(c.options)} options={gh} onSaved={onSaved} client={client} />}
       {lc && <LarkCLITriage key={`t:${JSON.stringify(c.options)}`} options={lc} onSaved={onSaved} client={client} />}
       {lc && <LarkCLIDocuments key={JSON.stringify(c.options)} options={lc} onSaved={onSaved} client={client} />}

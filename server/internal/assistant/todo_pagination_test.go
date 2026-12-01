@@ -217,6 +217,91 @@ func TestTodosCompleteAnswerKeepsMoreThanFiftyClosedRowsAndTheCompleteBoard(t *t
 	}
 }
 
+func TestTodosV2FoldedMetadataIncludesClosedHistoryOutsideTheWindow(t *testing.T) {
+	const closed = 55
+	const closedParent = "todo_bench000000"
+	s := manyTodos(closed + 1)
+	at := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+	s.todos.mu.Lock()
+	for id, child := range s.todos.todos {
+		if id != closedParent {
+			child.PartOf = "todo_goal"
+		}
+	}
+	s.todos.todos[closedParent].Title = "Earlier goal"
+	for _, row := range []Todo{
+		{ID: "todo_goal", Title: "Current goal"},
+		{ID: "todo_child", Title: "Open child", PartOf: "todo_goal"},
+		{ID: "todo_followup", Title: "Follow-up", PartOf: closedParent},
+		{ID: "todo_missing_parent", Title: "Unlinked follow-up", PartOf: "todo_missing"},
+	} {
+		row.CreatedAt, row.UpdatedAt = at, at
+		s.todos.todos[row.ID] = &row
+	}
+	s.todos.mu.Unlock()
+
+	setTodosV2ForTest(t, s, true, false)
+	read := func() todosList {
+		t.Helper()
+		_, body := todoPageGet(t, s, "?closed_limit=50")
+		var out todosList
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	list := read()
+	if list.Board == nil || len(list.Todos) != 54 {
+		t.Fatalf("expected a board, 50 closed rows and four open rows: board present = %v, %d rows", list.Board != nil, len(list.Todos))
+	}
+	rows := map[string]listedTodo{}
+	for _, row := range list.Todos {
+		rows[row.ID] = row
+	}
+	if _, present := rows[closedParent]; present {
+		t.Fatal("the closed parent should be outside the 50-row window")
+	}
+	entries, sidebar := map[string]assistantwire.TodoBoardEntry{}, map[string]assistantwire.TodoBoardSidebarNode{}
+	for _, group := range list.Board.StatusGroups {
+		for _, entry := range group.Entries {
+			entries[string(entry.TodoID)] = entry
+		}
+	}
+	for _, node := range list.Board.SidebarTree {
+		sidebar[string(node.TodoID)] = node
+	}
+	want := assistantwire.TodoChildSummary{Total: closed + 1, Done: closed, Open: 1}
+	for _, tc := range []struct {
+		source            string
+		summary           *assistantwire.TodoChildSummary
+		resolved, missing string
+	}{
+		{"list row", rows["todo_goal"].ChildSummary, rows["todo_followup"].ParentTitle, rows["todo_missing_parent"].ParentTitle},
+		{"board entry", entries["todo_goal"].ChildSummary, entries["todo_followup"].ParentTitle, entries["todo_missing_parent"].ParentTitle},
+		{"sidebar node", sidebar["todo_goal"].ChildSummary, sidebar["todo_followup"].ParentTitle, sidebar["todo_missing_parent"].ParentTitle},
+	} {
+		if tc.summary == nil || *tc.summary != want {
+			t.Errorf("%s goal summary = %+v, want %+v", tc.source, tc.summary, want)
+		}
+		if tc.resolved != "Earlier goal" {
+			t.Errorf("%s parent title = %q, want the title from the older closed history", tc.source, tc.resolved)
+		}
+		if tc.missing != "" {
+			t.Errorf("%s unresolved parent title = %q, want it omitted", tc.source, tc.missing)
+		}
+	}
+	if got := rows["todo_child"].ParentTitle; got != "Current goal" {
+		t.Errorf("folded child parent title = %q, want Current goal", got)
+	}
+	setTodosV2ForTest(t, s, false, true)
+	list = read()
+	if list.Board != nil || slices.ContainsFunc(list.Todos, func(row listedTodo) bool {
+		return row.ChildSummary != nil || row.ParentTitle != ""
+	}) {
+		t.Fatal("v2 metadata survived rolling back the flag")
+	}
+}
+
 func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.T) {
 	const closedLimit = 50
 	s := manyTodos(closedLimit + 3)
@@ -266,10 +351,10 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 		}
 	}
 	var closedNext struct {
-		Todos      []listedTodo         `json:"todos"`
-		NextCursor string               `json:"closed_next_cursor"`
-		HasMore    bool                 `json:"closed_has_more"`
-		Board      *todoBoardProjection `json:"board"`
+		Todos      []listedTodo                       `json:"todos"`
+		NextCursor string                             `json:"closed_next_cursor"`
+		HasMore    bool                               `json:"closed_has_more"`
+		Board      *assistantwire.TodoBoardProjection `json:"board"`
 	}
 	if err := json.Unmarshal(boundedBody, &closedNext); err != nil {
 		t.Fatal(err)
@@ -298,27 +383,27 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 	boardIDs := map[string]bool{}
 	for _, group := range closedNext.Board.StatusGroups {
 		for _, entry := range group.Entries {
-			boardIDs[entry.TodoID] = true
-			for _, id := range entry.FoldedChildIDs {
-				boardIDs[id] = true
+			boardIDs[string(entry.TodoID)] = true
+			for _, id := range entry.FoldedChildIds {
+				boardIDs[string(id)] = true
 			}
-			for _, id := range entry.SurfacedChildIDs {
-				boardIDs[id] = true
+			for _, id := range entry.SurfacedChildIds {
+				boardIDs[string(id)] = true
 			}
 		}
 	}
 	for _, group := range closedNext.Board.DirectionGroups {
-		for _, id := range group.TodoIDs {
-			boardIDs[id] = true
+		for _, id := range group.TodoIds {
+			boardIDs[string(id)] = true
 		}
 	}
 	for _, node := range closedNext.Board.SidebarTree {
-		boardIDs[node.TodoID] = true
-		for _, id := range node.ChildIDs {
-			boardIDs[id] = true
+		boardIDs[string(node.TodoID)] = true
+		for _, id := range node.ChildIds {
+			boardIDs[string(id)] = true
 		}
-		for _, id := range node.SurfacedChildIDs {
-			boardIDs[id] = true
+		for _, id := range node.SurfacedChildIds {
+			boardIDs[string(id)] = true
 		}
 	}
 	for _, id := range []string{"todo_bench000000", "todo_bench000001", "todo_bench000002"} {

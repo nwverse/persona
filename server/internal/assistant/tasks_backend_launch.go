@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -286,15 +287,11 @@ func (s *Service) resolveContainerTask(ctx context.Context, t *PlanTask) error {
 }
 
 func (s *Service) createTaskTodoWithRepositories(ctx context.Context, id, title, notes, origin, planID, project, inboxItem string, repoIDs []string) (Todo, error) {
-	return s.createTaskTodoWithRepositoriesAndAudience(ctx, id, title, notes, origin, planID, project, inboxItem, "", "", repoIDs)
+	row := s.newTaskTodoRow(ctx, id, title, notes, origin, planID, project, inboxItem, "", "")
+	return s.insertTaskTodoWithRepositories(ctx, row, repoIDs, todoBlockerBindings{})
 }
 
-func (s *Service) createTaskTodoWithRepositoriesAndAudience(ctx context.Context, id, title, notes, origin, planID, project, inboxItem, audience, directionID string, repoIDs []string) (Todo, error) {
-	now := time.Now().UTC()
-	row := db.TodoRow{
-		ID: id, Title: title, Notes: notes, CreatedAt: now, UpdatedAt: now,
-		Origin: origin, PlanID: planID, Quiet: s.quietTask(ctx, origin), Project: project, InboxItem: inboxItem, Audience: audience, DirectionID: strings.TrimSpace(directionID),
-	}
+func (s *Service) insertTaskTodoWithRepositories(ctx context.Context, row db.TodoRow, repoIDs []string, blockers todoBlockerBindings) (Todo, error) {
 	inputs, _ := containerMergeInputs(nil, repoIDs)
 	var lastErr error
 	for range 3 {
@@ -304,7 +301,7 @@ func (s *Service) createTaskTodoWithRepositoriesAndAudience(ctx context.Context,
 		}
 		rev := doc.Revision
 		bindings := &repository.CreateBindings{CatalogRevision: &rev, Repositories: inputs}
-		todo, err := s.insertTodo(ctx, row, bindings)
+		todo, err := s.insertTaskTodo(ctx, row, bindings, blockers)
 		if err == nil {
 			return todo, nil
 		}
@@ -563,7 +560,13 @@ func (s *Service) releaseStoppedBackendUses(ctx context.Context, r *taskworkspac
 			return taskworkspace.Failure("worktree_in_use", "release", r.OperationID, "", r.Plan.RootPath)
 		}
 		if _, err = s.ReleaseBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID, use); err != nil {
-			return err
+			session := use
+			if obs.Launch != nil && obs.Launch.SessionID != "" {
+				session = obs.Launch.SessionID
+			}
+			return fmt.Errorf("%w: %s", err, i18n.T(s.lang(ctx), "assistant-tasks_workspace.launch_owner", i18n.Args{
+				"owner": r.Plan.Source.MachineID + "/" + session, "operation": r.OperationID, "path": r.Plan.RootPath,
+			}))
 		}
 	}
 	return nil

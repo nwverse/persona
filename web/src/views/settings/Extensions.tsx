@@ -6,7 +6,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { currentListViewKey, listViewCache, useListViewKey } from "../../lib/list-view-cache";
 import { errorText, isAbort } from "../../lib/api";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { defaultManager, otherManager, useChosenManager } from "../../lib/manager-choice";
+import { defaultManager, otherManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent, useStore } from "../../lib/store";
@@ -25,6 +25,7 @@ import {
 import { loadLaunchers } from "../../lib/launcher-list";
 import { hubHasExt } from "../../lib/extension-api";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
+import { assistantAdminUrl, currentAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { SEARCHABLE_SELECT_THRESHOLD, SearchableSelect } from "../../ui/SearchableSelect";
 import { TriageRuleField } from "../../ui/TriageRuleField";
@@ -35,6 +36,7 @@ import { ChannelLink } from "./Channels";
 import { ConnectorExternalSourceSettings } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import { MarketCatalog, MarketItem, Markets, PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
 import { ExtensionSettingsPage } from "./ExtensionSettingsPage";
+import { ExtensionSetupGuideDialog, hasSetupGuideSteps, SetupGuideButton } from "./ExtensionSetupGuideDialog";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { ExtensionUI } from "./ExtensionView";
 import { ExtensionConnectorInbox } from "./HubConnector";
@@ -75,10 +77,12 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
   prefill?: JsonObject;
 }) {
   const r = extensionsRoute(open);
-  const go = (to: Parameters<typeof routeSub>[0]) => onOpen(routeSub(to));
+  const current = useShownManager();
+  const owner = ("manager" in r ? r.manager : undefined) ?? scope;
+  const routeOwner = owner === current ? undefined : owner;
+  const go = (to: Parameters<typeof routeSub>[0]) => onOpen(routeSub("id" in to ? { ...to, manager: routeOwner } : to));
   // what is installed from a market goes to the current assistant (none: the default, named by no header)
-  const picked = useChosenManager();
-  const installTo = scope ?? otherManager(picked ?? undefined);
+  const installTo = scope ?? otherManager(current);
   switch (r.kind) {
     case "extension":
       return (
@@ -90,8 +94,8 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
               manager={manager}
               onBack={onBack ?? (() => onOpen(null))}
               headerBack={headerBack}
-              onPage={(ui) => go({ kind: "page", id: r.id, ui, manager })}
-              onUpgrade={(market, id) => go({ kind: "item", market, id, manager })}
+              onPage={(ui) => go({ kind: "page", id: r.id, ui })}
+              onUpgrade={(market, id) => go({ kind: "item", market, id })}
               onChannel={onChannel}
               onConnector={onConnector}
               prefill={prefill}
@@ -102,7 +106,7 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
     case "page":
       return (
         <OwnedExtension id={r.id} manager={r.manager ?? scope}>
-          {(manager) => <ExtensionPage key={`${open}@${manager ?? ""}`} id={r.id} ui={r.ui} manager={manager} onBack={headerBack ? undefined : onBack ?? (() => go({ kind: "extension", id: r.id, manager }))} onWide={onPageWide} />}
+          {(manager) => <ExtensionPage key={`${open}@${manager ?? ""}`} id={r.id} ui={r.ui} manager={manager} onBack={headerBack ? undefined : onBack ?? (() => go({ kind: "extension", id: r.id }))} onWide={onPageWide} />}
         </OwnedExtension>
       );
     case "catalog":
@@ -115,8 +119,8 @@ export function Extensions({ open, onOpen, onBack, onChannel, onConnector, heade
           market={r.market}
           id={r.id}
           manager={r.manager ?? installTo}
-          onBack={headerBack ? undefined : onBack ?? (() => go(r.manager ? { kind: "extension", id: r.id, manager: r.manager } : { kind: "catalog" }))}
-          onInstalled={(id) => go({ kind: "extension", id, manager: r.manager })}
+          onBack={headerBack ? undefined : onBack ?? (() => go(r.manager ? { kind: "extension", id: r.id } : { kind: "catalog" }))}
+          onInstalled={(id) => go({ kind: "extension", id })}
         />
       );
     case "markets":
@@ -139,7 +143,7 @@ function OwnedExtension({ id: _id, manager, children }: { id: string; manager?: 
 /** A page an extension draws (placement plugin_page), under the extension's name. `onBack`: none where the page's top
  *  bar has the way back (a phone), or while that page has pushed one of its own: its Back returns to the page below. */
 function ExtensionPage({ id, ui, manager, onBack, onWide }: { id: string; ui: string; manager?: string; onBack?: () => void; onWide?: (wide: boolean) => void }) {
-  const { client } = useExtensionBinding(id, manager);
+  const { client } = useExtensionBinding(id, manager === undefined ? currentAssistant : ownedAssistant(manager));
   const [d, setD] = useState<HubExtensionDetail | null>(null);
   const [n, setN] = useState(0);
   const [depth, setDepth] = useState(1);
@@ -197,8 +201,9 @@ function ExtensionList(props: ExtensionListProps) {
  *  puts its state under its name (with a warning, when it has one, in place of the description), so the narrow column
  *  shows the name whole. */
 function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside, manager }: ExtensionListProps & { viewKey: string }) {
-  const chosen = useChosenManager();
-  const picked = manager ?? chosen;
+  const currentManager = useShownManager();
+  const picked = manager ?? currentManager;
+  const routeOwner = manager === currentManager ? undefined : manager;
   const [view, setView] = useState(() => manager ? undefined : extensionViews.read(viewKey));
   const extensions = view?.extensions;
   const markets = view?.markets;
@@ -335,7 +340,7 @@ function ScopedExtensionList({ viewKey, onOpen, onMarket, onMarkets, openBeside,
           const warning = p.error || [kept ? t("settings-extensions.unsaved") : "", needs].filter(Boolean).join(" · ");
           const compact = openBeside !== undefined;
           const note = warning || (compact ? "" : p.description);
-          const sub = routeSub({ kind: "extension", id: p.id, manager: p.manager && p.manager !== defaultManager() ? p.manager : undefined }) ?? p.id;
+          const sub = routeOwner ? `${p.id}@${routeOwner}` : p.id;
           // a route without @manager opens the current assistant's copy (OwnedExtension)
           const current = isOpenBeside(openBeside, p.id, p.manager, picked);
           const state = (
@@ -404,7 +409,7 @@ type ExtensionDetailProps = {
 };
 
 function ExtensionDetail(props: ExtensionDetailProps) {
-  const binding = useExtensionBinding(props.id, props.manager);
+  const binding = useExtensionBinding(props.id, props.manager === undefined ? currentAssistant : ownedAssistant(props.manager));
   return <ExtensionResourceDetail key={binding.client.key} {...props} binding={binding} />;
 }
 
@@ -417,6 +422,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
   } = useExtensionConfiguration(id, binding, prefill, back);
   const [removing, setRemoving] = useState(false);
   const [secret, setSecret] = useState<ExtensionSecret | null>(null);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   // Switching a pack off takes its members along (#1830).
   const [packOff, setPackOff] = useState(false);
@@ -463,6 +469,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
   const launchers = useFormLaunchers(hasLauncherField(detail?.form?.fields), detail?.id);
 
   const p = detail;
+  const setupGuide = hasSetupGuideSteps(p?.setup_guide) ? p.setup_guide : null;
   // A pack's members by their installed names (#4122); one not installed keeps its id.
   const memberNames = useInstalledNames(!!detail?.extension_pack?.length);
 
@@ -493,10 +500,15 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           </div>
           {loading && !p && <Spinner />}
         </div>
-        {(p?.description || (p && runNote(p)) || p?.needs_setup?.length || p?.error || error) && (
+        {(p?.description || (p && runNote(p)) || p?.needs_setup?.length || p?.error || error || setupGuide) && (
           <div className="flex flex-col gap-1.5 border-t border-line px-4 py-3">
             {p?.description && <p className="text-[12.5px] leading-relaxed text-ink-2">{p.description}</p>}
             {p && runNote(p) && <p className="text-[11.5px] text-ink-3">{runNote(p)}</p>}
+            {setupGuide && (
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <SetupGuideButton onClick={() => setSetupGuideOpen(true)} />
+              </div>
+            )}
             {!!p?.needs_setup?.length && (setupTarget ? (
               // What is missing is a secret to set here: the line opens it (#8853).
               <button type="button" onClick={() => setSecret(setupTarget)} className="flex items-center gap-1 text-left text-label text-orange hover:underline" data-extension-needs-setup>
@@ -676,6 +688,7 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
 
 
       {secret && <SecretDialog extension={id} secret={secret.list && secret.entry_title ? { ...secret, title: `${secret.entry_title} · ${secret.title}` } : secret} onClose={() => setSecret(null)} mutate={mutate} />}
+      {setupGuide && <ExtensionSetupGuideDialog open={setupGuideOpen} guide={setupGuide} onClose={() => setSetupGuideOpen(false)} />}
     </div>
   );
 }
@@ -755,8 +768,8 @@ export function Permissions({ permissions }: { permissions: ExtensionPermission[
 
 /** Where the admin page shows an extension's network and isolation (its row opened at that block, #5696). */
 export function adminNetworkURL(id: string, assistantId?: string): string {
-  const target = assistantId === undefined ? "" : `&assistant=${encodeURIComponent(assistantId)}`;
-  return `/admin/extensions?extension=${encodeURIComponent(id)}${target}#network`;
+  const path = `extensions?extension=${encodeURIComponent(id)}#network`;
+  return assistantId === undefined ? `/admin/${path}` : assistantAdminUrl(assistantId, path);
 }
 
 // ── the form ────────────────────────────────────────────

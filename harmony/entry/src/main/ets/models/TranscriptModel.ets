@@ -4,6 +4,8 @@ import type { TranscriptItem, TranscriptBatch, TranscriptAction, TranscriptSnaps
 import { TranscriptReducer, TranscriptSync, currentTurnStartedAt, transcriptExchanges } from '../core/Domain';
 import { ConversationPlanReplay, samePlanSummary } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
+import type { TailBranchSummary } from '../core/RewindEdit';
+import { parseTailBranches } from '../core/RewindEdit';
 import { HubRepository, segment } from './HubRepository';
 import { ResourceRow, Wire } from './Wire';
 import { LocalStore } from '../platform/LocalStore';
@@ -51,8 +53,11 @@ interface OlderPage {
 // A visible conversation owns its subscription, paging and continuity state.
 export class TranscriptModel {
   decisionSource(toolUseId: string): string { return decisionSourceItem(this.reducer.items, toolUseId); }
+  history(): string { return this.reducer.history || ''; }
+  tailBranches(): readonly TailBranchSummary[] { return this.latestTailBranches; }
   private reducer: TranscriptReducer = new TranscriptReducer();
   private sync: TranscriptSync = new TranscriptSync(this.reducer);
+  private latestTailBranches: TailBranchSummary[] = [];
   private active: boolean = true;
   private historyReady: boolean = false;
   private fillRunning: boolean = false;
@@ -191,10 +196,20 @@ export class TranscriptModel {
     this.publishedVersion = -1; this.cachedStamp = ''; this.publishedItems = []; this.bufferedOlder = undefined; this.warmedBefore = -1;
     // Cursors, in-flight fills and open folds belong to one version of the file.
     this.sync = new TranscriptSync(this.reducer);
+    this.latestTailBranches = [];
     this.fillRunning = false;
     this.fillRequested = false;
     this.historyReady = false;
     return true;
+  }
+  private observeTailBranches(data: Record<string, Object>, authoritative: boolean): void {
+    if (Wire.has(data, 'tail_branches')) {
+      const branches = parseTailBranches(data['tail_branches']);
+      if (branches.length !== this.latestTailBranches.length ||
+        (branches.length > 0 && JSON.stringify(branches) !== JSON.stringify(this.latestTailBranches))) {
+        this.latestTailBranches = branches;
+      }
+    } else if (authoritative && this.latestTailBranches.length > 0) this.latestTailBranches = [];
   }
   private currentRead(owner: TranscriptSync): boolean { return this.active && owner === this.sync; }
   private cursorWasReplaced(batch: TranscriptBatch): boolean {
@@ -249,6 +264,7 @@ export class TranscriptModel {
       if (owner !== this.sync && Wire.text(data, 'history') !== this.reducer.history) { this.refreshAgain = true; return; }
       const batch = this.batch(data);
       this.observeHistory(batch.history);
+      this.observeTailBranches(data, true);
       owner = this.sync;
       await this.drive(owner.settle(this.reducer.latest(batch)));
       if (this.currentRead(owner)) { this.lastVerifiedHistory = Date.now(); this.historyReady = Wire.has(data, 'has_more'); this.emit(); }
@@ -289,6 +305,7 @@ export class TranscriptModel {
     const batch = this.batch(data), previouslyCovered = this.reducer.covered;
     const rewritten = this.observeHistory(batch.history);
     if (rewritten) this.historyReady = batch.fromSeq === 0 || (batch.backlog === true && batch.hasMore !== undefined);
+    this.observeTailBranches(data, Wire.text(data, 'type') === 'items_replace');
     if (Wire.text(data, 'type') === 'items_replace') {
       this.bufferedOlder = undefined; this.warmedBefore = -1;
       this.sync.reload(batch.items, batch.history || null, batch.toSeq || null, batch.hasMore === true);

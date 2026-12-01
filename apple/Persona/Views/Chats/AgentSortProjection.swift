@@ -229,7 +229,7 @@ nonisolated struct AgentSortComparable: Equatable, Sendable {
         switch settings.grouping {
         case "state":
             for (index, key) in AgentListOrder.stateKeys.enumerated() {
-                let members = live.filter { order.rank($0) == index }
+                let members = live.filter { order.section($0) == index }
                 guard !members.isEmpty else { continue }
                 let id = "state/\(key)"
                 let folded = isFolded(id, input: input, presentation: presentation)
@@ -440,6 +440,11 @@ nonisolated final class AgentSortShadow: @unchecked Sendable {
         // The core holds one Unread row (`held`); several seen during a visit (#12514) are iOS's alone for now.
         guard AgentSortCoreInput.coreHeld(input, settings: settings) != nil else {
             report(.init(rule: "held-set-scope", input: input, presentation: presentation))
+            return
+        }
+        // By Project in a hub's space order (#19150): the core orders spaces by the app's own rule only.
+        guard settings.grouping != "space" || settings.spaceOrders.isEmpty else {
+            report(.init(rule: "space-order-scope", input: input, presentation: presentation))
             return
         }
         lock.lock()

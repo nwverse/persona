@@ -63,6 +63,7 @@ const (
 	cardHealthWater        = "health_water"         // health_water.go: the water reminders the owner switched on
 	cardPageAlert          = "page_alert"           // pages_alert.go: a watch page's alert rule newly tripped
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
+	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
 	cardBriefFallback      = "brief_fallback"       // briefing_fallback.go: the briefing itself, when its run failed
 	cardAgentDone          = "agent_done"           // fleet_push.go: a turn finished (the devices' "done" pushes setting)
@@ -92,6 +93,7 @@ const (
 	cardScheduleFailed     = "schedule_failed"      // schedule.go: a scheduled run failed
 	cardScheduleSkipped    = "schedule_skipped"     // schedule.go tellWaitingSkip
 	cardScheduleStreak     = "schedule_streak"      // schedule_streak.go
+	cardScheduleRecovered  = "schedule_recovered"   // schedule_failure_notices.go
 	cardScheduleLimitRetry = "schedule_limit_retry" // schedule_limit_retry.go
 	cardMemoryMerge        = "memory_merge"         // memory_merge.go
 	cardCaptureSorted      = "capture_sorted"       // capture_sort.go
@@ -107,30 +109,54 @@ const (
 	cardAskEscalatedOwnerKnows   = "ask_escalated_owner_knows"  // ask_route.go: ask_escalate with why_owner only_owner_knows
 	cardAskEscalatedOutward      = "ask_escalated_outward"      // ask_route.go: ask_escalate with why_owner visible_to_others
 	cardAskEscalatedIrreversible = "ask_escalated_irreversible" // ask_route.go: ask_escalate with why_owner irreversible
+
+	// Producer-stamped decision-class sources (untagged legacy sources above stay category 0).
+	cardHealthTellFailed     = "health_tell_failed"    // health_tell.go: isolated Health track unconfirmed failure; owner must inspect in person
+	cardSettingsDirection    = "settings_direction"    // persona_settings: goals, direction, delivery bar or autonomy rules
+	cardSettingsOwnerKnows   = "settings_owner_knows"  // persona_settings: personal facts, triage rules, notification or privacy preferences
+	cardSettingsOutward      = "settings_outward"      // persona_settings: outward identity or reply-relay settings
+	cardSettingsMoney        = "settings_money"        // persona_settings: launcher, model or subscription tier selection
+	cardSettingsIrreversible = "settings_irreversible" // persona_settings: data retention, module disable or mail account removal
+	cardSettingsInPerson     = "settings_in_person"    // persona_settings: password or secret form typed by the owner on the phone
+	cardOwnerDirection       = "owner_direction"       // trusted server-produced owner decision card: goals and direction
+	cardOwnerKnows           = "owner_knows"           // trusted server-produced owner decision card: only the owner knows
+	cardOwnerMoney           = "owner_money"           // trusted server-produced owner decision card: money
+	cardOwnerIrreversible    = "owner_irreversible"    // trusted server-produced owner decision card: irreversible, never said
+	cardOwnerInPerson        = "owner_in_person"       // trusted server-produced owner decision card: only the owner in person
 )
 
 // cardCategories is each source's kind: 1-6 for owner decisions, 7 for owner-subscribed alerts/reminders,
 // or 0 for none of the six. A source missing here is 0 too.
 var cardCategories = map[string]int{
 	// 6, only the owner in person: a password, fields or a form are typed by them.
-	cardSecretForm:      cardCatInPerson,
-	cardAgentSecretForm: cardCatInPerson,
+	cardSecretForm:       cardCatInPerson,
+	cardAgentSecretForm:  cardCatInPerson,
+	cardHealthTellFailed: cardCatInPerson,
+	cardSettingsInPerson: cardCatInPerson,
+	cardOwnerInPerson:    cardCatInPerson,
 
 	// 2, what only the owner knows.
 	cardDecisionOwnerKnows:     cardCatOwnerKnows,
 	cardAskEscalatedOwnerKnows: cardCatOwnerKnows,
+	cardSettingsOwnerKnows:     cardCatOwnerKnows,
+	cardOwnerKnows:             cardCatOwnerKnows,
 
 	// 3, outward as the owner: a connector's write (mail, a chat message, a comment) goes out under their name.
 	cardOutboundWrite:       cardCatOutward,
 	cardPlanOutward:         cardCatOutward, // a planned task says it speaks outward as the owner
 	cardDecisionOutward:     cardCatOutward,
 	cardAskEscalatedOutward: cardCatOutward,
+	cardSettingsOutward:     cardCatOutward,
 
 	// 4, money; 5, irreversible and never said.
 	cardPlanMoney:                cardCatMoney,
+	cardSettingsMoney:            cardCatMoney,
+	cardOwnerMoney:               cardCatMoney,
 	cardPlanIrreversible:         cardCatIrreversible,
 	cardDecisionIrreversible:     cardCatIrreversible,
 	cardAskEscalatedIrreversible: cardCatIrreversible,
+	cardSettingsIrreversible:     cardCatIrreversible,
+	cardOwnerIrreversible:        cardCatIrreversible,
 
 	// 1, goals and direction: goal, priority and acceptance decisions, plus legacy history sources.
 	cardLeaderNeedsUser:       cardCatDirection,
@@ -138,12 +164,15 @@ var cardCategories = map[string]int{
 	cardDecisionDirection:     cardCatDirection,
 	cardAskEscalated:          cardCatDirection,
 	cardAskEscalatedDirection: cardCatDirection,
+	cardSettingsDirection:     cardCatDirection,
+	cardOwnerDirection:        cardCatDirection,
 
 	// 7, owner-subscribed alerts and reminders: neither one of the six decisions nor a platform defect.
 	cardTodoRemind:    cardCatSubscribed, // a reminder the owner set
 	cardHealthWater:   cardCatSubscribed, // a reminder the owner switched on
 	cardPageAlert:     cardCatSubscribed, // a watch page alert the owner switched on
 	cardMinutesReady:  cardCatSubscribed, // the minutes of a recording the owner made
+	cardWeeklyReview:  cardCatSubscribed, // the weekly review the owner scheduled
 	cardDayRecap:      cardCatSubscribed, // the recap the owner subscribed to
 	cardBriefFallback: cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
 	cardAgentDone:     cardCatSubscribed, // the owner's own "done" pushes setting
@@ -172,6 +201,7 @@ var cardCategories = map[string]int{
 	cardScheduleFailed:     cardCatNone, // a scheduled run failed: the main conversation's to fix
 	cardScheduleSkipped:    cardCatNone, // a scheduled run skipped: the main conversation's
 	cardScheduleStreak:     cardCatNone, // scheduled runs failing in a row: the main conversation's
+	cardScheduleRecovered:  cardCatNone, // a scheduled task completed after an alerted failure sequence
 	cardScheduleLimitRetry: cardCatNone, // a run waiting out a usage limit: the main conversation's
 	cardMemoryMerge:        cardCatNone, // the memory merged: housekeeping
 	cardCaptureSorted:      cardCatNone, // a capture filed: housekeeping, the briefing says it
@@ -229,13 +259,62 @@ func cardSourceOf(ctx context.Context) string {
 	return s
 }
 
+// settingsDecisionCardSource maps a trusted DecisionClass stamped on a persona_settings card to its fixed ledger source.
+func settingsDecisionCardSource(class proto.DecisionClass) string {
+	switch class {
+	case proto.DecisionDirection:
+		return cardSettingsDirection
+	case proto.DecisionOwnerKnows:
+		return cardSettingsOwnerKnows
+	case proto.DecisionOutward:
+		return cardSettingsOutward
+	case proto.DecisionMoney:
+		return cardSettingsMoney
+	case proto.DecisionIrreversible:
+		return cardSettingsIrreversible
+	case proto.DecisionInPerson:
+		return cardSettingsInPerson
+	default:
+		return ""
+	}
+}
+
+// decisionClassCardSource maps a trusted server-produced DecisionClass to its fixed ledger source.
+func decisionClassCardSource(class proto.DecisionClass) string {
+	switch class {
+	case proto.DecisionDirection:
+		return cardOwnerDirection
+	case proto.DecisionOwnerKnows:
+		return cardOwnerKnows
+	case proto.DecisionOutward:
+		return cardOutboundWrite
+	case proto.DecisionMoney:
+		return cardOwnerMoney
+	case proto.DecisionIrreversible:
+		return cardOwnerIrreversible
+	case proto.DecisionInPerson:
+		return cardOwnerInPerson
+	default:
+		return ""
+	}
+}
+
 // ownCardSource is the source of a card the manager asks itself (ask) when its caller named none.
 func ownCardSource(ix proto.Interaction) string {
+	if ix.ToolName == "persona_settings" {
+		if src := settingsDecisionCardSource(ix.DecisionClass); src != "" {
+			return src
+		}
+		return cardSettingsChange
+	}
 	switch {
 	case secretOrForm(ix):
 		return cardSecretForm
 	case ix.ToolName == "ask_user":
 		if src := questionOwnerSource(ix); src != "" {
+			return src
+		}
+		if src := decisionClassCardSource(ix.DecisionClass); src != "" {
 			return src
 		}
 		return cardAskUser
@@ -259,9 +338,18 @@ var outboundVerbs = []string{"send", "reply", "forward", "comment", "publish", "
 // hubCardSource is the source of a permission card one of the manager's own tools or extensions made outside ask
 // (askHub, waitPreparedCard: SessionTitle "Persona"), by its tool; "" for a card that is not one.
 func hubCardSource(ix proto.Interaction) string {
-	switch ix.ToolName {
-	case "persona_settings":
+	if ix.ToolName == "persona_settings" {
+		if src := settingsDecisionCardSource(ix.DecisionClass); src != "" {
+			return src
+		}
 		return cardSettingsChange
+	}
+	if !secretOrForm(ix) {
+		if src := decisionClassCardSource(ix.DecisionClass); src != "" {
+			return src
+		}
+	}
+	switch ix.ToolName {
 	case "repository_add":
 		return cardRepositoryAdd
 	case "subscription_save":
@@ -294,6 +382,9 @@ func (s *Service) inputCardSourceWithWhy(ix proto.Interaction, escalated bool, w
 	}
 	if ix.ToolName == "ask_user" { // ask_user with wait false (ask_later.go) does not go through ask
 		if src := questionOwnerSource(ix); src != "" {
+			return src
+		}
+		if src := decisionClassCardSource(ix.DecisionClass); src != "" {
 			return src
 		}
 		return cardAskUser
@@ -516,13 +607,19 @@ func (s *Service) cardStore() Store {
 
 // cardsOn is a copy of the counts of day (2006-01-02).
 func (s *Service) cardsOn(ctx context.Context, day string) []cardCount {
+	rows, _ := s.cardsOnChecked(ctx, day)
+	return rows
+}
+
+// cardsOnChecked is cardsOn paired with whether the card ledger store loaded cleanly.
+func (s *Service) cardsOnChecked(ctx context.Context, day string) ([]cardCount, bool) {
 	b := &s.cards
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.cardsLoadedLocked(ctx) {
-		return nil
+		return nil, false
 	}
-	return slices.Clone(b.days[day])
+	return slices.Clone(b.days[day]), true
 }
 
 // cardTally is one day's count: pushed to the phone in all, of each kind (1-6 decisions, 7 owner-subscribed alerts
@@ -672,6 +769,9 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	text := cardLedgerReport(day, rows)
 	if u := unattendedReport(s.unattendedHandedOut()); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
+	}
+	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
 		if main == "" {

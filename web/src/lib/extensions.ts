@@ -9,6 +9,7 @@ import { refreshExtensionPlaces } from "./extension-slots";
 import { EXTENSIONS_CHANGED } from "./extension-prompts";
 import type { Contribution, DependencyState, PackMember } from "./extension-model";
 import type { ExtensionAuth, ExtensionTool } from "./extension-auth";
+import type { SetupGuideSpec, SetupGuideStep } from "./extension-wire";
 import { clock } from "./format";
 import type { SecretReference } from "./secret-reference";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
@@ -229,6 +230,8 @@ export interface ExtensionSecret {
   name: string;
   title: string;
   description?: string;
+  /** Optional settings section, aligned with configuration fields (`""` is equivalent to omission). */
+  section?: "" | ExtensionConfigSection;
   required?: boolean;
   set: boolean;
   /** Its last four characters, when it is set and the extension asked for them (secrets[].hint "last4"); never more. */
@@ -241,6 +244,7 @@ export interface ExtensionSecret {
 }
 
 export type { SecretReference } from "./secret-reference";
+export type { SetupGuideSpec, SetupGuideStep };
 
 /** A setting that holds one of a provider's references: another extension's secret, or a model provider's key. */
 export interface SecretUser {
@@ -287,6 +291,8 @@ export interface HubExtensionDetail extends HubExtension {
   /** Opaque revision of the saved configuration returned by the manager. */
   revision?: string;
   secrets?: ExtensionSecret[];
+  /** Optional declarative plain-text setup instructions declared in the manifest. */
+  setup_guide?: SetupGuideSpec;
   permissions?: ExtensionPermission[];
   /** The pages it draws in its settings (placement plugin_page, docs/extensions/extensions.md "Declarative UI"). */
   ui?: UIPlace[];
@@ -317,8 +323,8 @@ type ListAnswer = { extensions?: HubExtension[]; plugins?: HubExtension[]; can_i
 
 export const listExtensions = () => api<ListAnswer>(extRoot()).then((r) => listOf(r));
 /** The list with what this hub allows: installing at all (a database), and markets (docs/extensions/extensions.md "Extension marketplace"). */
-export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean) =>
-  api<ListAnswer>(extRoot(), { isAuthContextCurrent }).then((r) => ({
+export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean, client?: ScopedAssistantClient) =>
+  (client ? client.request<ListAnswer>(extRoot()) : api<ListAnswer>(extRoot(), { isAuthContextCurrent })).then((r) => ({
     extensions: listOf(r),
     canInstall: !!r.can_install,
     markets: !!r.markets,
@@ -382,7 +388,7 @@ export function extensionConfigConflictCurrent(error: unknown): { config: JsonOb
 /** A 400 invalid_config: the field the hub refused (its dotted path, "" when it names none) and why. */
 export function configError(e: unknown): { field: string; message: string } | null {
   if (!(e instanceof ApiError) || e.code !== "invalid_config") return null;
-  const field = typeof e.body.field === "string" ? e.body.field : "";
+  const field = typeof e.body.field === "string" ? fieldErrorPath(e.body.field) : "";
   const message = typeof e.body.message === "string" && e.body.message ? e.body.message : e.message;
   return { field, message };
 }
@@ -783,6 +789,11 @@ export function listItems(draft: JsonObject, path: string[], f: ExtensionField):
 /** Dotted field path with entry indexes in the hub's validation-error form: accounts[0].address. */
 export function fieldPath(path: string[]): string {
   return path.reduce((out, part) => (/^(0|[1-9]\d*)$/.test(part) ? `${out}[${part}]` : out ? `${out}.${part}` : part), "");
+}
+
+/** Some peers spell entry indexes as dotted path segments. Share the hub's bracket form in the editor. */
+export function fieldErrorPath(path: string): string {
+  return path.replace(/\.(0|[1-9]\d*)(?=\.|\[|$)/g, "[$1]");
 }
 
 export function isEntryList(f: ExtensionField): boolean {
