@@ -202,7 +202,7 @@ func (g *agentDigest) flushDigest(s core, windowOpened time.Time, messageID stri
 
 	ctx, cancel := context.WithTimeout(s.sendAs(baseCtx, "agent_done", "", ""), pushTimeout)
 	defer cancel()
-	if f, ready := s.feishuFeatures(ctx); !ready || !f.Pushes {
+	if f, ready := s.feishuFeatures(ctx); !ready || !f.Pushes || !f.AgentDone {
 		return
 	}
 	card, fallback := agentDigestCard(s.botLang(ctx), s, ctx, entries, total)

@@ -318,7 +318,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// The own conversation of a scheduled task that pushes only what its runs send, finished normally (#2396): its
 	// news, if any, went out with notify_user. Decided after settle, not as a push: a turn held for its background
 	// work stays followed, and the wake that ends it is judged on its own (an error there is pushed).
-	if s.quietTaskFinish(sess) || s.quietScheduledInput(context.Background(), machine, sess) {
+	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
 		return
 	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was
@@ -681,21 +681,17 @@ func (s *Service) supervisedTurn(machine, session string, start time.Time) bool 
 // chatBridgeFinish: sess runs in a Lark chat bridge (sessionorigin.ChatBridge: its own pane, the Agents rows' "Lark
 // group", or a pane of the herdr session it runs its agents in, #8845), which answers in the topic the turn was asked
 // in, and its turn ended normally (assistantwire.NormalFinish, the host reporting no failure of its own). Only on
-// Claude Code, Codex and TRAE CLI, which tell a failed turn on the session (TRAE CLI's conversation is a Codex rollout, read
-// as Codex's: task_complete's error is TurnError); another agent's is pushed as ever.
+// agents whose runtime capabilities report turn failures on the session (assistantwire.SupportsChatBridgeFinish);
+// another agent's is pushed as ever.
 func chatBridgeFinish(sess proto.Session) bool {
 	if !sessionorigin.ChatBridge(sess) || strings.TrimSpace(sess.FailureReason) != "" {
 		return false
 	}
-	switch sess.Agent {
-	case "", "claude", "codex", "traex":
-		return assistantwire.NormalFinish(sess)
-	}
-	return false
+	return assistantwire.SupportsChatBridgeFinish(sess.Agent) && assistantwire.NormalFinish(sess)
 }
 
 // quietTaskFinish: sess's finished turn is not pushed: a quiet task's own conversation (quietTaskConversation) that
-// may go unpushed now (assistantwire.QuietTaskFinish: Claude Code, not the main conversation, a normal finish).
+// may go unpushed now (assistantwire.QuietTaskFinish: an agent reporting turn errors, not the main conversation, a normal finish).
 func (s *Service) quietTaskFinish(sess proto.Session) bool {
 	r := &s.fleet.rep
 	r.mu.RLock()

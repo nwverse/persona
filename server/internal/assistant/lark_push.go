@@ -109,6 +109,11 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 	if !(main && f.Sync || task != "" && (f.Pushes || hasThreadDelivery)) || f.Pushes && !hasThreadDelivery && s.pushedLately(channel.Feishu, machine, session) {
 		return
 	}
+	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so normal
+	// finishes of quiet routines stay in conversation history and are never mirrored to Feishu.
+	if s.quietTaskTurn(ctx, machine, session) {
+		return
+	}
 	sess, ok := s.session(ctx, machine, session)
 	if !ok || sess.WokeByTask && !main || s.trackPolicy(ctx, spaceOf(sess)).Redact || s.transientRetryTurn(ctx, sess) {
 		return
@@ -147,6 +152,9 @@ func (s *Service) larkMirror(machine, session, label string, main bool, answer, 
 		Main:       main,
 		Label:      label,
 		StillDue: func(ctx context.Context, pushes bool) bool {
+			if s.quietTaskTurn(ctx, machine, session) {
+				return false
+			}
 			if pushes && !isFeishuThreadDelivery(delivery) && s.pushedLately(channel.Feishu, machine, session) {
 				return false
 			}

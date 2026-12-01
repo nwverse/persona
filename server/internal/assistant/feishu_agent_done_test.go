@@ -11,11 +11,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// answerAgentDoneBot pairs the bot (pushes on or off) with a web address for the open button, and records posts.
+// answerAgentDoneBot pairs the bot (pushes and routine agent_done on or off) with a web address for the open button, and records posts.
 func answerAgentDoneBot(ft *fleetTest, pushes bool) {
+	answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: pushes, AgentDone: pushes})
+}
+
+func answerAgentDoneBotFeatures(ft *fleetTest, features FeishuFeatures) {
 	ft.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0), PublicURL: "https://hub.example",
-			Features: FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: pushes}}, nil
+			Features: features}, nil
 	})
 	ft.f.answerApp(AppFeishu, FeishuPost, func(p json.RawMessage) (any, error) {
 		var m map[string]any
@@ -235,5 +239,53 @@ func TestFeishuAgentDoneLooks(t *testing.T) {
 	if !strings.Contains(card, `"tag":"collapsible_panel"`) || !strings.Contains(card, "第二段细节") || strings.Count(card, `"tag":"button"`) != 1 ||
 		!strings.Contains(card, `"type":"primary"`) {
 		t.Fatalf("card %s", card)
+	}
+}
+
+// With pushes on and agent_done off (the default), ordinary background-agent completions stay off
+// the Feishu bot DM, while failures, cut-offs, blocked runs, and needs-reply turns still deliver.
+func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
+	needsLarkLayer(t)
+	t.Run("ordinary completion stays off Feishu DM by default", func(t *testing.T) {
+		ft := newFleetTest(t)
+		answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: true})
+		sess := agentSession()
+		sess.Agent = "agy"
+		head, text := doneAlertIn(i18n.ZhHans, sess, false)
+		ft.s.feishuAgentDone("mac", sess, head, text, "Mac", false)
+		if got := ft.f.appParams(AppFeishu, FeishuStatusGet); len(got) == 0 {
+			t.Fatal("feishuAgentDone did not check bot features")
+		}
+		if got := ft.f.appParams(AppFeishu, FeishuPost); len(got) != 0 {
+			t.Fatalf("ordinary completion posted %d cards with agent_done=false, want 0: %+v", len(got), got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		edit      func(*proto.Session)
+		wantColor string
+	}{
+		{"failed", func(s *proto.Session) { s.Agent, s.TurnError = "agy", "exit status 1" }, "red"},
+		{"cut off", func(s *proto.Session) { s.LastText = "API Error: 529 overloaded" }, "red"},
+		{"blocked", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "等待审批"} }, "orange"},
+		{"awaits reply", func(s *proto.Session) { s.Agent, s.AwaitsReply, s.LastText = "agy", true, "继续合入吗？" }, "orange"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft := newFleetTest(t)
+			fastDone(ft)
+			answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: true})
+			sess := agentSession()
+			tc.edit(&sess)
+			driveAgentDone(ft, sess)
+			posts := waitAgentDonePosts(ft, 1)
+			if len(posts) != 1 {
+				t.Fatalf("%s posted %d cards with agent_done=false, want 1", tc.name, len(posts))
+			}
+			card, _ := posts[0]["card"].(string)
+			if !strings.Contains(card, `"template":"`+tc.wantColor+`"`) {
+				t.Fatalf("%s card missing template %s:\n%s", tc.name, tc.wantColor, card)
+			}
+		})
 	}
 }

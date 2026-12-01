@@ -998,6 +998,9 @@ func (s *Service) extensionMirror(ctx context.Context, machine, session string) 
 	if !main && task == "" {
 		return
 	}
+	if s.quietTaskTurn(ctx, machine, session) {
+		return
+	}
 	sess, ok := s.session(ctx, machine, session)
 	if !ok || sess.WokeByTask && !main || s.trackPolicy(ctx, spaceOf(sess)).Redact {
 		return // the runs of a space that redacts stay off the channels (health.go)

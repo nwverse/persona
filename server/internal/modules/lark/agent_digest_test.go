@@ -20,7 +20,7 @@ func digestTestService(t *testing.T, now *time.Time) (*Service, *fakeHub) {
 	f := newFakeHub()
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0),
-			PublicURL: "https://hub.example", Features: FeishuFeatures{Main: true, Cards: true, Pushes: true}}, nil
+			PublicURL: "https://hub.example", Features: FeishuFeatures{Main: true, Cards: true, Pushes: true, AgentDone: true}}, nil
 	})
 	n := 0
 	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {

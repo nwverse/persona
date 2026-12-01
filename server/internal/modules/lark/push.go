@@ -337,8 +337,9 @@ func (s core) retryMirror(m mirrorSend, attempt int) {
 	})
 }
 
-// AgentDone posts the one Feishu card for a background Agent's finished turn. It asks for the content
-// only with pushes on, so Core can reuse its notification and privacy decisions.
+// AgentDone posts the one Feishu card for a background Agent's finished turn. High-priority endings
+// (failed, blocked, or awaiting a reply) go out whenever pushes are on; ordinary completions stay
+// off the bot DM unless agent_done is explicitly enabled too.
 func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context) (assistantwire.LarkAgentDone, bool)) {
 	s := l.chat()
 	ctx, cancel := context.WithTimeout(s.sendAs(context.Background(), "agent_done", to.MachineID, to.SessionID), pushTimeout)
@@ -351,9 +352,13 @@ func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context
 	if !ok {
 		return
 	}
-	// A normal completion joins the window's digest: the first one keeps its own card and the reply
-	// that continues that agent; later ones update that card instead of posting another.
+	// A normal completion (not failed, blocked, or asking the owner) stays off the bot DM by default
+	// so routine background completions do not drown out interruptions; when opted in via agent_done
+	// it joins the window's digest card.
 	if _, color, _ := agentDoneState(v.Head, v.AwaitsReply); color == botcard.Green {
+		if !f.AgentDone {
+			return
+		}
 		l.digestAgentDone(ctx, s, to, v)
 		return
 	}
