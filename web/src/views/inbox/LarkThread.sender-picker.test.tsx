@@ -5,7 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LarkMessage } from "../../lib/inbox";
+import type { InboxItem, LarkMessage } from "../../lib/inbox";
 import type { SenderOption } from "../../lib/types";
 
 const hub = vi.hoisted(() => ({ features: ["lark", "lark_attachments", "lark_attachment_reply"] as string[] }));
@@ -21,7 +21,7 @@ vi.mock("../../ui/atoms", async (orig) => ({
 }));
 
 import { t } from "../../i18n";
-import { LarkThread, type LarkChatRef } from "./LarkThread";
+import { chatOfItem, LarkThread, type LarkChatRef } from "./LarkThread";
 import { resetMessagingSendersCacheForTests } from "./outbound-senders";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -97,7 +97,7 @@ const typeInto = async (el: HTMLTextAreaElement, value: string) => {
 const mainBox = () => host.querySelector<HTMLTextAreaElement>("textarea")!;
 const sendButtons = () => [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent?.trim() === t("inbox-larkthread.send"));
 const senderChip = (scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
-const radioByKey = (key: string, scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>(`[role="radio"][data-sender-key="${key}"]`)!;
+const radioByKey = (key: string) => document.body.querySelector<HTMLButtonElement>(`[role="radio"][data-sender-key="${key}"]`)!;
 
 const pickFile = async (f: File) => {
   const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
@@ -399,9 +399,9 @@ describe("Surface 4a: LarkThread & LarkComposer outbound sender picker", () => {
     // Open thread composer chip and inspect disabled cross-channel bot -> Send & Enter blocked
     await act(async () => senderChip(threadPanel).click());
     await flush();
-    await act(async () => radioByKey(botSender.key, threadPanel).click());
+    await act(async () => radioByKey(botSender.key).click());
     await flush();
-    expect(threadPanel.querySelector("[data-sender-unavailable-reason]")?.textContent).toBe("Thread replies cannot switch across channels.");
+    expect(document.body.querySelector("[data-outbound-sender-popover] [data-sender-unavailable-reason]")?.textContent).toBe("Thread replies cannot switch across channels.");
     expect(threadSendBtn().disabled).toBe(true);
     await act(async () => {
       threadBox.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
@@ -409,7 +409,7 @@ describe("Surface 4a: LarkThread & LarkComposer outbound sender picker", () => {
     expect(calls.some((c) => c.method === "POST" && c.path === "/messaging/lark/conversations/7001/outbound")).toBe(false);
 
     // Pick enabled secondary account -> sends POST .../outbound with reply_to=m1 and thread=true
-    await act(async () => radioByKey(secondaryAcct1.key, threadPanel).click());
+    await act(async () => radioByKey(secondaryAcct1.key).click());
     await flush();
     expect(threadSendBtn().disabled).toBe(false);
     await act(async () => threadSendBtn().click());
@@ -489,5 +489,154 @@ describe("Surface 4a: LarkThread & LarkComposer outbound sender picker", () => {
     expect(cid2).toBe(cid1);
     expect(cid3).not.toBe(cid1);
     expect(mainBox().value).toBe("");
+  });
+
+  it("propagates senderAccount for multi-account hub default accounts without adding ol_account to /lark routes", async () => {
+    const defaultAcctItem = {
+      id: "lark:7001",
+      source: "lark",
+      kind: "group",
+      account: "1",
+      account_name: "Alice (Personal)",
+      title: "Example Team",
+      preview: "hi",
+      count: 1,
+      lark: { feed_id: "7001", is_group: true, account_id: 1, ol_account: undefined },
+    } satisfies InboxItem;
+    const chatFromDefault = chatOfItem(defaultAcctItem);
+    expect(chatFromDefault.account).toBeUndefined();
+    expect(chatFromDefault.senderAccount).toBe(1);
+
+    const fallbackItem = {
+      ...defaultAcctItem,
+      lark: { feed_id: "7001", is_group: true, ol_account: 2 },
+    } satisfies InboxItem;
+    expect(chatOfItem(fallbackItem)).toMatchObject({ account: 2, senderAccount: 2 });
+
+    route = (path, method) => {
+      if (method === "GET" && path.startsWith("/lark/conversations/7001/messages")) {
+        return { body: { messages: [sampleMsg("m1", { thread_reply_count: 1 })] } };
+      }
+      if (method === "GET" && path.startsWith("/lark/messages/m1/thread")) {
+        return { body: { messages: [sampleMsg("m_r1", { text: "Thread reply" })] } };
+      }
+      if (method === "GET" && path.startsWith("/messaging/lark/conversations/7001/senders")) {
+        const hasAccount1 = path.includes("account=1");
+        return {
+          body: {
+            options: [secondaryAcct1, nativeAcct2, botSender],
+            // Mirrors server chooseMessagingDefaultSender: returns "" when account is omitted on multi-account hub.
+            default_sender: hasAccount1 ? secondaryAcct1.key : "",
+          },
+        };
+      }
+      if (method === "POST" && (path.startsWith("/lark/conversations/7001/messages") || path.startsWith("/lark/conversations/7001/files"))) {
+        return { body: { message_id: "m_native_acct1" } };
+      }
+      return undefined;
+    };
+
+    await renderChat(chatFromDefault);
+
+    // /lark routes stay on hub default (no ol_account), while /senders passes ?account=1
+    expect(calls.some((c) => c.method === "GET" && c.path.startsWith("/lark/conversations/7001/messages") && !c.path.includes("ol_account="))).toBe(true);
+    expect(calls.some((c) => c.method === "GET" && c.path === "/messaging/lark/conversations/7001/senders?account=1")).toBe(true);
+
+    // Default sender resolves cleanly -> native attachments remain enabled and Send stays unlocked
+    expect(senderChip().textContent).toContain(secondaryAcct1.label);
+    const attachBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("inbox-larkcomposer.add")}"]`)!;
+    expect(attachBtn.disabled).toBe(false);
+    await pickFile(new File(["doc"], "brief.pdf", { type: "application/pdf" }));
+    await typeInto(mainBox(), "Default account native send");
+    expect(host.querySelector("[data-sender-attachments-blocked]")).toBeNull();
+    expect(sendButtons()[0].disabled).toBe(false);
+
+    await act(async () => sendButtons()[0].click());
+    await settle();
+    expect(calls.some((c) => c.method === "POST" && c.path.startsWith("/lark/conversations/7001/messages") && !c.path.includes("ol_account="))).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.path.startsWith("/lark/conversations/7001/files") && !c.path.includes("ol_account="))).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.path.includes("/outbound"))).toBe(false);
+
+    // Opening ThreadPanel propagates account=1 to thread /senders as well
+    const threadToggle = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("1"))!;
+    await act(async () => threadToggle.click());
+    await flush();
+    expect(calls.some((c) => c.method === "GET" && c.path === "/messaging/lark/conversations/7001/senders?account=1&reply_to=m1&thread=1")).toBe(true);
+  });
+
+  it("keeps a newer reply quote when an earlier outbound send settles and skips thread refetch after ThreadPanel unmounts", async () => {
+    const mainOutbound = deferred<Reply>();
+    const threadOutbound = deferred<Reply>();
+    route = (path, method, body) => {
+      if (method === "GET" && path.startsWith("/lark/conversations/7001/messages")) {
+        return {
+          body: {
+            messages: [
+              sampleMsg("m1", { text: "First message", thread_reply_count: 1 }),
+              sampleMsg("m2", { text: "Second message" }),
+            ],
+          },
+        };
+      }
+      if (method === "GET" && path.startsWith("/lark/messages/m1/thread")) {
+        return { body: { messages: [sampleMsg("m_r1", { text: "Existing reply" })] } };
+      }
+      if (method === "GET" && path.startsWith("/messaging/lark/conversations/7001/senders")) {
+        return { body: { options: [nativeAcct2, secondaryAcct1, botSender], default_sender: nativeAcct2.key } };
+      }
+      if (method === "POST" && path === "/messaging/lark/conversations/7001/outbound") {
+        const req = body as { thread?: boolean };
+        return req.thread ? threadOutbound.promise : mainOutbound.promise;
+      }
+      return undefined;
+    };
+
+    await renderChat();
+    // Quote m1, switch to bot, and start sending
+    const replyBtns = () => [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.title === t("inbox-larkthread.reply"));
+    await act(async () => replyBtns()[0].click());
+    await flush();
+    await act(async () => senderChip().click());
+    await flush();
+    await act(async () => radioByKey(botSender.key).click());
+    await flush();
+    await typeInto(mainBox(), "Reply to m1");
+    await act(async () => sendButtons()[0].click());
+
+    // While mainOutbound is still in flight, user switches quote to m2
+    await act(async () => replyBtns()[1].click());
+    await flush();
+    expect(host.textContent).toContain("Second message");
+
+    // Resolve mainOutbound -> MUST NOT clear the newly picked m2 quote
+    mainOutbound.resolve({ body: { outcome: "sent", message_ref: "om_m1", connector: "larkcli" } });
+    await flush();
+    expect(host.querySelector(`button[title="${t("inbox-larkthread.cancel_quote")}"]`)).not.toBeNull();
+    expect(host.textContent).toContain("Second message");
+
+    // Open ThreadPanel on m1, switch to secondaryAcct1, start sending, then close ThreadPanel before POST resolves
+    const threadToggleBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("1"))!;
+    await act(async () => threadToggleBtn.click());
+    await flush();
+    const threadBox = host.querySelectorAll<HTMLTextAreaElement>("textarea")[0];
+    const threadPanel = threadBox.closest(".border-l-2")!;
+    const threadSend = [...threadPanel.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("inbox-larkthread.send"))!;
+    await act(async () => senderChip(threadPanel).click());
+    await flush();
+    await act(async () => radioByKey(secondaryAcct1.key).click());
+    await flush();
+    await typeInto(threadBox, "Closing thread mid-send");
+    await act(async () => threadSend.click());
+
+    const threadGetsBeforeClose = calls.filter((c) => c.method === "GET" && c.path.startsWith("/lark/messages/m1/thread")).length;
+    // Close ThreadPanel (unmount it) before threadOutbound resolves
+    await act(async () => threadToggleBtn.click());
+    await flush();
+    expect(host.querySelector(".border-l-2")).toBeNull();
+
+    threadOutbound.resolve({ body: { outcome: "sent", message_ref: "70088", connector: "lark" } });
+    await flush();
+    const threadGetsAfterResolve = calls.filter((c) => c.method === "GET" && c.path.startsWith("/lark/messages/m1/thread")).length;
+    expect(threadGetsAfterResolve).toBe(threadGetsBeforeClose);
   });
 });

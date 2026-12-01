@@ -104,6 +104,9 @@ export interface LarkChatRef {
   mention?: string;
   /** The Feishu account the chat is in (`ol_account`, docs/extensions/feishu.md "Multiple accounts"); undefined: the hub's own. */
   account?: number;
+  /** The concrete gateway account ID for /messaging/lark/.../senders & /outbound (including the hub's default account,
+   *  where `account` / `ol_account` is intentionally undefined). */
+  senderAccount?: number;
   /** A group: its box can @ people, my messages show how many read them. */
   group?: boolean;
 }
@@ -114,12 +117,16 @@ export function chatOfItem(item: InboxItem): LarkChatRef {
   const open = !isDone(item);
   const start = open ? item.lark?.start_position : undefined;
   const mention = open ? item.lark?.mention_position : undefined;
+  const account = olAccount(item.lark?.ol_account);
+  const senderAccount = olAccount(item.lark?.account_id) ?? account;
   return { feed: item.lark!.feed_id, title: item.title, topic: item.lark?.is_topic, focus: mention ?? start, unreadFrom: start, mention,
-    account: olAccount(item.lark?.ol_account), group: item.lark?.is_group, manager: item.manager };
+    account, senderAccount, group: item.lark?.is_group, manager: item.manager };
 }
 
 /** The account of the chat a message is drawn in: its thread is read as that account. */
 const ChatAccount = createContext<number | undefined>(undefined);
+/** The concrete gateway account ID for outbound sender selection/dispatch (including the hub's default account). */
+const ChatSenderAccount = createContext<number | undefined>(undefined);
 /** …and its feed, where a thread's pictures and files are sent. */
 const ChatFeed = createContext("");
 
@@ -178,10 +185,13 @@ export function LarkThread(props: LarkThreadProps) {
   // A different manager or account can return the same feed and person IDs. Drop the old profile and member list
   // before the new owner starts drawing images or fetching that person's details.
   const owner = JSON.stringify([manager ?? defaultManager(), props.chat.account]);
+  const senderAccount = olAccount(props.chat.senderAccount) ?? olAccount(props.chat.account);
   return (
     <ItemManager.Provider value={manager}>
       <ChatAccount.Provider value={props.chat.account}>
-        <ChatFeed.Provider value={props.chat.feed}><LarkThreadBody key={owner} {...props} /></ChatFeed.Provider>
+        <ChatSenderAccount.Provider value={senderAccount}>
+          <ChatFeed.Provider value={props.chat.feed}><LarkThreadBody key={owner} {...props} /></ChatFeed.Provider>
+        </ChatSenderAccount.Provider>
       </ChatAccount.Provider>
     </ItemManager.Provider>
   );
@@ -251,7 +261,11 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   const topicReplies = useTopicReplies(feed, ol);
   const [openTopic, setOpenTopic] = useState<LarkMessage | null>(null);
   useLarkDisplayState(ol);
-  const accountParam = ol !== undefined ? String(ol) : undefined;
+  const senderAccount = useContext(ChatSenderAccount);
+  const accountParam = senderAccount !== undefined ? String(senderAccount) : undefined;
+  const chatKey = `${manager ?? ""}\0${feed}\0${ol ?? ""}`;
+  const chatKeyRef = useRef(chatKey);
+  chatKeyRef.current = chatKey;
   const sendersEnabled = !readOnly && Boolean(feed);
   const senders = useMessagingSenders({
     source: "lark",
@@ -695,7 +709,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
       ? outboundAttemptRef.current.clientId
       : newClientID();
     outboundAttemptRef.current = { fingerprint: fp, clientId };
-    const sendGen = windowGen.current;
+    const sendChatKey = chatKey;
     try {
       await sendMessagingOutbound("lark", feed, {
         selected_sender: selectedSender,
@@ -705,13 +719,14 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
         reply_to: replyTarget?.id,
         mentions: outMentions,
       }, manager);
-      if (sendGen !== windowGen.current) return true;
+      if (chatKeyRef.current !== sendChatKey) return true;
       outboundAttemptRef.current = null;
-      setReplyTo(null);
+      setReplyTo((cur) => (cur?.id === replyTarget?.id ? null : cur));
       if (!pageRef.current?.has_newer) {
+        const refreshGen = windowGen.current;
         void api<LarkPage>(larkPath(`${base}?limit=${PAGE}`, ol, manager))
           .then((r) => {
-            if (sendGen !== windowGen.current) return;
+            if (chatKeyRef.current !== sendChatKey || refreshGen !== windowGen.current) return;
             setPage((cur) => {
               if (!cur) return cur;
               const messages = keepSameMessages(cur.messages, mergeMessages(cur.messages, r.messages ?? []));
@@ -723,13 +738,13 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
           .catch(() => {});
       }
       setTimeout(() => {
-        if (sendGen !== windowGen.current) return;
+        if (chatKeyRef.current !== sendChatKey) return;
         const el = scroller.current;
         if (el) el.scrollTop = el.scrollHeight;
       }, 10);
       return true;
     } catch (e) {
-      if (sendGen === windowGen.current && isConfirmedUndeliveredError(e)) {
+      if (chatKeyRef.current === sendChatKey && isConfirmedUndeliveredError(e)) {
         outboundAttemptRef.current = null;
       }
       if (shouldInvalidateMessagingSenders(e)) {
@@ -738,7 +753,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
       toast(errorText(e), "error");
       return false;
     }
-  }, [accountParam, base, feed, manager, ol, outbox]);
+  }, [accountParam, base, chatKey, feed, manager, ol, outbox]);
 
   // My reaction on or off: shown at once, put back when the hub says no.
   const toggleReaction = useCallback(async (m: LarkMessage, key: string) => {
@@ -911,7 +926,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
       {direct && (
         <Dialog open onClose={() => setDirect(null)} title={direct.name} width={680}>
           <div className="-mx-4 -mb-4 h-[min(70vh,640px)] max-sm:h-[70vh]">
-            <LarkThread chat={{ feed: direct.feed, title: direct.name, account: ol }} />
+            <LarkThread chat={{ feed: direct.feed, title: direct.name, account: ol, senderAccount }} />
           </div>
         </Dialog>
       )}
@@ -1524,11 +1539,19 @@ function ThreadPanel({ root, thread, setThread, translateTo, attachments, readOn
   readOnly?: boolean;
 }) {
   const ol = useContext(ChatAccount);
+  const senderAccount = useContext(ChatSenderAccount);
   const manager = useItemManager();
   const feed = useContext(ChatFeed);
   const threadRef = useRef(thread);
   threadRef.current = thread;
-  const accountParam = ol !== undefined ? String(ol) : undefined;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const accountParam = senderAccount !== undefined ? String(senderAccount) : undefined;
   const sendersEnabled = !readOnly && Boolean(feed);
   const senders = useMessagingSenders({
     source: "lark",
@@ -1553,7 +1576,7 @@ function ThreadPanel({ root, thread, setThread, translateTo, attachments, readOn
   const outboundAttemptRef = useRef<{ fingerprint: string; clientId: string } | null>(null);
   useEffect(() => {
     outboundAttemptRef.current = null;
-  }, [feed, root.id, ol, manager]);
+  }, [feed, root.id, ol, senderAccount, manager]);
   const outbox = useLarkOutbox(
     feed, ol,
     (fn) => setThread((cur) => fn(cur ?? [])),
@@ -1609,17 +1632,17 @@ function ThreadPanel({ root, thread, setThread, translateTo, attachments, readOn
               reply_to: sentRoot,
               thread: true,
             }, manager);
-            if (rootIdRef.current !== sentRoot) return true;
+            if (!mountedRef.current || rootIdRef.current !== sentRoot) return true;
             outboundAttemptRef.current = null;
             void api<LarkPage>(larkPath(`/lark/messages/${enc(sentRoot)}/thread?limit=50`, ol, manager))
               .then((r) => {
-                if (rootIdRef.current !== sentRoot) return;
+                if (!mountedRef.current || rootIdRef.current !== sentRoot) return;
                 setThread((cur) => (cur ? mergeMessages(cur, r.messages ?? []) : cur));
               })
               .catch(() => {});
             return true;
           } catch (e) {
-            if (rootIdRef.current === sentRoot && isConfirmedUndeliveredError(e)) {
+            if (mountedRef.current && rootIdRef.current === sentRoot && isConfirmedUndeliveredError(e)) {
               outboundAttemptRef.current = null;
             }
             if (shouldInvalidateMessagingSenders(e)) {

@@ -92,7 +92,7 @@ const typeInto = async (el: HTMLTextAreaElement, value: string) => {
 const box = () => host.querySelector<HTMLTextAreaElement>("textarea")!;
 const sendBtn = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("messages.send"))!;
 const chip = () => host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
-const radioByKey = (key: string) => host.querySelector<HTMLButtonElement>(`[role="radio"][data-sender-key="${key}"]`)!;
+const radioByKey = (key: string) => document.body.querySelector<HTMLButtonElement>(`[role="radio"][data-sender-key="${key}"]`)!;
 
 beforeEach(() => {
   resetMessagingSendersCacheForTests();

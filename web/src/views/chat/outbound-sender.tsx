@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import type { SenderOption } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { placeMenu, type MenuPlace } from "../../ui/overlay";
 
 export interface OutboundSenderSelectionParams {
   /** Stable identity for this card/dialog scope so changing items/versions resets explicit picks. */
@@ -182,6 +184,10 @@ export function useOutboundSenderSelection({
   };
 }
 
+const CHIP_POPOVER_WIDTH = 288;
+const CHIP_POPOVER_MAX_HEIGHT = 288;
+const CHIP_POPOVER_GAP = 6;
+
 function isFocusableOutsideTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement
     && Boolean(target.closest('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"]),[contenteditable="true"]'));
@@ -203,9 +209,11 @@ export function OutboundSenderPicker({
   const labelId = useId();
   const popoverId = useId();
   const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<MenuPlace | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const didFocusOpenRef = useRef(false);
 
   const {
     options: list,
@@ -244,27 +252,82 @@ export function OutboundSenderPicker({
     }
   }, []);
 
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setPlace(null);
+      return;
+    }
+    const measure = () => {
+      const anchor = triggerRef.current;
+      const box = popoverRef.current;
+      if (!anchor || !box) return;
+      const rect = anchor.getBoundingClientRect();
+      const screenW = document.documentElement.clientWidth || window.innerWidth;
+      const screenH = window.innerHeight;
+      const naturalH = Math.min(CHIP_POPOVER_MAX_HEIGHT, box.scrollHeight || box.offsetHeight || 200);
+      const roomAbove = rect.top - CHIP_POPOVER_GAP - 8;
+      const roomBelow = screenH - 8 - rect.bottom - CHIP_POPOVER_GAP;
+      const side: "top" | "bottom" = roomAbove >= naturalH || roomAbove >= roomBelow ? "top" : "bottom";
+      const sideRoom = side === "top" ? roomAbove : roomBelow;
+      const fittedH = sideRoom >= 120 ? Math.min(naturalH, sideRoom) : Math.min(naturalH, Math.max(0, screenH - 16));
+      const at = placeMenu(rect, fittedH, {
+        width: CHIP_POPOVER_WIDTH,
+        align: "left",
+        side,
+        screenW,
+        screenH,
+        gap: CHIP_POPOVER_GAP,
+        beside: true,
+      });
+      const maxHeight = Math.max(
+        80,
+        Math.min(
+          CHIP_POPOVER_MAX_HEIGHT,
+          at.maxHeight ?? (sideRoom >= 120 ? sideRoom : Math.max(80, screenH - 16)),
+        ),
+      );
+      const next: MenuPlace = { left: at.left, top: at.top, width: at.width, maxHeight };
+      setPlace((prev) => (
+        prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.maxHeight === next.maxHeight
+          ? prev
+          : next
+      ));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure, { capture: true });
+    };
+  }, [isOpen, list.length, selectedKey, hintText, unavailableReason]);
+
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      didFocusOpenRef.current = false;
+      return;
+    }
+    if (!place || didFocusOpenRef.current) return;
+    didFocusOpenRef.current = true;
     popoverRef.current?.querySelector<HTMLElement>(`[data-sender-option="${focusIndexRef.current}"]`)?.focus();
-  }, [isOpen]);
+  }, [isOpen, place]);
 
   useEffect(() => {
     if (!isOpen) return;
+    const containsTarget = (target: EventTarget | null) =>
+      target instanceof Node && Boolean(containerRef.current?.contains(target) || popoverRef.current?.contains(target));
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopPropagation();
       closePopover(true);
     };
     const onOutside = (e: Event) => {
-      const target = e.target;
-      if (containerRef.current && target instanceof Node && containerRef.current.contains(target)) return;
-      closePopover(!isFocusableOutsideTarget(target));
+      if (containsTarget(e.target)) return;
+      closePopover(!isFocusableOutsideTarget(e.target));
     };
     const onFocusIn = (e: FocusEvent) => {
-      const target = e.target;
-      if (containerRef.current && target instanceof Node && containerRef.current.contains(target)) return;
+      if (containsTarget(e.target)) return;
       closePopover(false);
     };
     document.addEventListener("keydown", onKeyDown, true);
@@ -547,18 +610,21 @@ export function OutboundSenderPicker({
             {hintText}
           </span>
         )}
-        {isOpen && (
+        {isOpen && typeof document !== "undefined" && createPortal(
           <div
             ref={popoverRef}
             id={popoverId}
             role="dialog"
             aria-labelledby={labelId}
             data-outbound-sender-popover=""
-            className="absolute bottom-full left-0 z-30 mb-1.5 max-h-72 w-72 max-w-full overflow-y-auto rounded-card border border-line bg-surface p-2 shadow-raised"
-            style={{ maxWidth: "min(20rem, calc(100vw - 2rem))" }}
+            className="fixed z-50 overflow-y-auto rounded-card border border-line bg-surface p-2 shadow-raised"
+            style={place
+              ? { left: place.left, top: place.top, width: place.width, maxHeight: place.maxHeight } satisfies CSSProperties
+              : { left: 0, top: 0, width: CHIP_POPOVER_WIDTH, maxHeight: CHIP_POPOVER_MAX_HEIGHT, visibility: "hidden" } satisfies CSSProperties}
           >
             {radioCards()}
-          </div>
+          </div>,
+          document.body,
         )}
       </div>
     );

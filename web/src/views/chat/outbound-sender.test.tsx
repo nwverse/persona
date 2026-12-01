@@ -89,8 +89,9 @@ afterEach(() => {
 const flush = async () => {
   for (let i = 0; i < 4; i++) await act(async () => { await Promise.resolve(); });
 };
-const radios = () => [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
-const radioByKey = (key: string) => host.querySelector<HTMLButtonElement>(`[role="radio"][data-sender-key="${key}"]`)!;
+const popover = () => document.body.querySelector<HTMLDivElement>("[data-outbound-sender-popover]");
+const radios = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
+const radioByKey = (key: string) => document.body.querySelector<HTMLButtonElement>(`[role="radio"][data-sender-key="${key}"]`)!;
 const keydown = (el: Element, key: string, init: KeyboardEventInit = {}) => act(() => {
   el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }));
 });
@@ -348,20 +349,26 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     const trigger = () => host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
     expect(trigger().querySelector('[data-sender-scope="bot_dm"]')?.textContent).toBe(t("chat-interactions.outbound_scope_bot_dm"));
-    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(popover()).toBeNull();
 
-    // Open via click -> popover opens and focuses active radio
+    // Open via click -> popover portals to document.body and focuses active radio
     act(() => trigger().click());
     await flush();
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
-    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+    expect(popover()).not.toBeNull();
+    expect(popover()?.parentElement).toBe(document.body);
+    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
     expect(document.activeElement).toBe(radios()[0]);
 
-    // Clicking disabled option keeps popover open with unavailable_reason visible
-    act(() => radioByKey(dmBot.key).click());
+    // Pointerdown / focusin / click on disabled option inside portaled popover keeps it open with unavailable_reason visible
+    act(() => {
+      radioByKey(dmBot.key).dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      radioByKey(dmBot.key).dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      radioByKey(dmBot.key).click();
+    });
     await flush();
-    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
-    expect(host.querySelector("[data-sender-unavailable-reason]")?.textContent).toBe(dmBot.unavailable_reason);
+    expect(popover()).not.toBeNull();
+    expect(popover()?.querySelector("[data-sender-unavailable-reason]")?.textContent).toBe(dmBot.unavailable_reason);
     expect(latest.canSend).toBe(false);
 
     // ArrowDown moves selection & focus inside radiogroup without closing popover
@@ -369,8 +376,19 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     await flush();
     expect(latest.selectedKey).toBe(dmOwner.key);
     expect(document.activeElement).toBe(radios()[1]);
-    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
-    expect(host.querySelector("[data-sender-hint]")?.textContent).toBe("Direct chat as you.");
+    expect(popover()).not.toBeNull();
+    expect(popover()?.querySelector("[data-sender-hint]")?.textContent).toBe("Direct chat as you.");
+
+    // Escape during IME composition or when already defaultPrevented does NOT close popover
+    act(() => {
+      const comp = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing: true });
+      radios()[1].dispatchEvent(comp);
+      const prev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      prev.preventDefault();
+      radios()[1].dispatchEvent(prev);
+    });
+    await flush();
+    expect(popover()).not.toBeNull();
 
     // Escape closes popover (stopping propagation to enclosing dialogs) and restores focus to trigger
     let leakedEscape = false;
@@ -379,7 +397,7 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     keydown(radios()[1], "Escape");
     await flush();
     window.removeEventListener("keydown", parentEsc);
-    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(popover()).toBeNull();
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(trigger());
     expect(leakedEscape).toBe(false);
@@ -387,14 +405,14 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     // ArrowDown on closed trigger opens popover again
     keydown(trigger(), "ArrowDown");
     await flush();
-    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+    expect(popover()).not.toBeNull();
 
     // Outside click on non-focusable body closes popover and restores focus to trigger
     act(() => {
       document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
     await flush();
-    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(popover()).toBeNull();
     expect(document.activeElement).toBe(trigger());
 
     // Re-open and click an enabled option -> selects, closes popover, and restores focus to trigger
@@ -402,10 +420,54 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     await flush();
     act(() => radioByKey(dmOwner.key).click());
     await flush();
-    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(popover()).toBeNull();
     expect(document.activeElement).toBe(trigger());
     expect(latest.selectedKey).toBe(dmOwner.key);
     expect(latest.canSend).toBe(true);
+  });
+
+  it("variant='chip' portals with fixed positioning, flips below near viewport top, and clamps horizontally on narrow screens", async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    const origClientW = Object.getOwnPropertyDescriptor(document.documentElement, "clientWidth");
+    const setViewport = (w: number, h: number) => {
+      Object.defineProperty(window, "innerWidth", { value: w, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: h, configurable: true });
+      Object.defineProperty(document.documentElement, "clientWidth", { value: w, configurable: true });
+    };
+    try {
+      setViewport(1024, 600);
+      act(() => root.render(<Harness variant="chip" options={[botOption, userOption]} defaultSender={botOption.key} />));
+      const trigger = host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
+
+      // Near top of viewport -> flips below trigger instead of clipping above y=0
+      trigger.getBoundingClientRect = () => ({ left: 40, right: 180, top: 16, bottom: 44, width: 140, height: 28, x: 40, y: 16, toJSON: () => ({}) });
+      act(() => trigger.click());
+      await flush();
+      const popTop = popover()!;
+      expect(popTop).not.toBeNull();
+      expect(popTop.className).toContain("fixed");
+      expect(parseFloat(popTop.style.top)).toBeGreaterThanOrEqual(44);
+      expect(parseFloat(popTop.style.left)).toBe(40);
+
+      // Near bottom on narrow 320px viewport -> opens above trigger and clamps horizontally inside [8, 312]
+      setViewport(320, 600);
+      trigger.getBoundingClientRect = () => ({ left: 180, right: 310, top: 540, bottom: 568, width: 130, height: 28, x: 180, y: 540, toJSON: () => ({}) });
+      act(() => { window.dispatchEvent(new Event("resize")); });
+      await flush();
+      const left = parseFloat(popTop.style.left);
+      const width = parseFloat(popTop.style.width);
+      const top = parseFloat(popTop.style.top);
+      expect(top).toBeLessThan(540);
+      expect(top).toBeGreaterThanOrEqual(8);
+      expect(left).toBeGreaterThanOrEqual(8);
+      expect(left + width).toBeLessThanOrEqual(312);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: origW, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: origH, configurable: true });
+      if (origClientW) Object.defineProperty(document.documentElement, "clientWidth", origClientW);
+      else delete (document.documentElement as unknown as { clientWidth?: number }).clientWidth;
+    }
   });
 
   it("variant='chip' locks trigger and closes popover when loading, busy, or disabled", async () => {
@@ -414,11 +476,11 @@ describe("OutboundSenderPicker and useOutboundSenderSelection", () => {
     const trigger = () => host.querySelector<HTMLButtonElement>('[data-outbound-sender="chip"]')!;
     act(() => trigger().click());
     await flush();
-    expect(host.querySelector("[data-outbound-sender-popover]")).not.toBeNull();
+    expect(popover()).not.toBeNull();
 
     // Flip loading=true -> popover closes and trigger disables
     act(() => root.render(<Harness variant="chip" options={opts} defaultSender={botOption.key} loading />));
-    expect(host.querySelector("[data-outbound-sender-popover]")).toBeNull();
+    expect(popover()).toBeNull();
     expect(trigger().disabled).toBe(true);
     expect(latest.canSend).toBe(false);
 
