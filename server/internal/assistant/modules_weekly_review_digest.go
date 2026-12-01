@@ -190,7 +190,7 @@ func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limi
 			health.linked(r.Items) || health.meeting(r.Meeting) || health.meeting(r.ImportedMeeting) {
 			continue
 		}
-		m, err := e.Store.ReadMinutes(r.ID)
+		m, err := e.Store.ReadMinutes(string(r.ID))
 		if err != nil || m == nil {
 			continue
 		}
@@ -260,7 +260,7 @@ func (h weeklyReviewKBHealth) linked(refs []string) bool {
 }
 
 func (h weeklyReviewKBHealth) meeting(m *recordingwire.MeetingRef) bool {
-	return m != nil && h.item(m.Kind, m.ID)
+	return m != nil && h.item(string(m.Kind), string(m.ID))
 }
 
 // weeklyReviewDates are the local dates (YYYY-MM-DD) [from, to) touches, in order (a month at most).
