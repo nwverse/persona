@@ -181,8 +181,13 @@ internal fun Session.repoWorkspaceKey(): Triple<String, String, String>? =
         (workspaceId?.takeIf(String::isNotBlank) ?: spaceId?.takeIf(String::isNotBlank))?.let { Triple(machineId, "herdr", it) }
     } else {
         paseoWorkspaceKey()?.let { (machine, id) -> Triple(machine, "paseo", id) }
-            ?: spaceId?.takeIf { spaceKind == "orca" && it.isNotBlank() }?.let { Triple(machineId, "orca", it) }
+            ?: orcaWorktree?.let { Triple(machineId, "orca", it) }
     }
+
+/** The Orca worktree an Orca session runs in: a terminal's `workspace_id`, a chat's `space_id` (#17054). */
+private val Session.orcaWorktree: String?
+    get() = (workspaceId?.takeIf(String::isNotBlank) ?: spaceId?.takeIf(String::isNotBlank))
+        ?.takeIf { hostKind.ifEmpty { spaceKind.orEmpty() } == "orca" }
 
 /** Each computer's repositories, native pins first, then names in natural order. Source IDs override path inference. */
 fun agentRepos(
@@ -291,16 +296,16 @@ internal fun Session.paseoWorkspaceKey(): Pair<String, String>? = workspaceId?.t
 
 /**
  * The repositories [rows] are in by their paths. A worktree pinned in Orca ([orcaPins], #19323) lends its pin to the tree
- * its Orca sessions name (their `space_id`), else to the tree at its path; one no session is in is listed by itself, at
+ * its Orca sessions run in (their Orca worktree), else to the tree at its path; one no session is in is listed by itself, at
  * its path in its repository (Orca's main worktree's), as a pinned Paseo workspace stays listed while empty.
  */
 private fun inferredAgentRepos(rows: List<AgentSession>, homes: Map<String, String?>,
                                orcaPins: List<AgentWorkspace> = emptyList()): List<AgentRepo> {
-    val pinBySpace = orcaPins.associateBy { it.machineId to it.sourceId }
+    val pinByWorktree = orcaPins.associateBy { it.machineId to it.sourceId }
     val pinByPath = orcaPins.associateBy { it.machineId to it.cwd.trimEnd('/') }
     val lent = mutableSetOf<AgentWorkspace>()
     fun pinOf(machine: String, path: String, inTree: List<AgentSession>): NativePin? =
-        (inTree.firstNotNullOfOrNull { m -> m.session.spaceId?.takeIf { m.session.spaceKind == "orca" }?.let { pinBySpace[machine to it] } }
+        (inTree.firstNotNullOfOrNull { m -> m.session.orcaWorktree?.let { pinByWorktree[machine to it] } }
             ?: pinByPath[machine to path])?.also { lent += it }?.nativePin
     val repos = rows.groupBy { it.session.machineId to it.place.repo }.map { (key, members) ->
         val (machine, repo) = key

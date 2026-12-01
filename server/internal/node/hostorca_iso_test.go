@@ -10,11 +10,11 @@ package node
 // runtimes/node-*/bin/node (Orca 1.4.277 checked). Each test starts its own headless Orca server with a temporary HOME,
 // profile and loopback port, and drives Persona's own Orca host and client against it: a terminal opened for a start,
 // a program started in it, text typed and keys pressed, the terminal closed; a pane split and the new one closed, a tab
-// renamed, a tab closed whole, the worktree renamed; a worktree made and removed. Nothing reaches the user's Orca: the
-// client is pinned to the temporary runtime's metadata, nothing is written unless that metadata, the runtime that
-// answers and the process it names are the temporary ones, the process scan keeps only processes with the temporary
-// HOME, and at the end only processes with that HOME are stopped, each by PID after checking its environment, never by
-// name. docs/operations/testing.md, "Isolated Orca runtime (#17058)".
+// renamed, a tab closed whole, the worktree renamed; a worktree made and removed; a worktree pinned and unpinned.
+// Nothing reaches the user's Orca: the client is pinned to the temporary runtime's metadata, nothing is written unless
+// that metadata, the runtime that answers and the process it names are the temporary ones, the process scan keeps only
+// processes with the temporary HOME, and at the end only processes with that HOME are stopped, each by PID after
+// checking its environment, never by name. docs/operations/testing.md, "Isolated Orca runtime (#17058)".
 
 import (
 	"bytes"
@@ -461,6 +461,33 @@ func TestOrcaIsolatedWorktreeCreateRemove(t *testing.T) {
 	}
 	if out := o.git(t, o.repo, "branch", "--list", "iso-wt"); !strings.Contains(out, "iso-wt") {
 		t.Fatalf("the branch was not kept: %q", out)
+	}
+}
+
+// #19323: a worktree pinned with Orca's own Pin (worktree.set {isPinned}, which the test sends as Orca's sidebar would)
+// is a pinned space of the catalog, and unpinned again after Orca's Unpin; reading it writes nothing.
+func TestOrcaIsolatedPinnedWorktree(t *testing.T) {
+	o := startOrcaIso(t)
+	pinned := func() bool {
+		t.Helper()
+		spaces, err := o.h.Spaces(isoCtx(t))
+		if err != nil {
+			t.Fatalf("catalog: %v", err)
+		}
+		i := slices.IndexFunc(spaces, func(s host.Space) bool { return s.ID == o.space })
+		if i < 0 {
+			t.Fatalf("the worktree %s is not in the catalog: %+v", o.space, spaces)
+		}
+		return spaces[i].Pinned
+	}
+	if pinned() {
+		t.Fatal("a new worktree reads pinned")
+	}
+	for _, pin := range []bool{true, false} {
+		if err := o.c.Call(isoCtx(t), orcart.CallTimeout, "worktree.set", map[string]any{"worktree": "id:" + o.space, "isPinned": pin}, nil); err != nil {
+			t.Fatalf("Orca's Pin %v: %v", pin, err)
+		}
+		waitWithin(t, 20*time.Second, fmt.Sprintf("the catalog reads pinned %v", pin), func() bool { return pinned() == pin })
 	}
 }
 
