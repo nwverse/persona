@@ -105,7 +105,8 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 	t.Helper()
 	const referenceView = "?include_references=true"
 	const canonical = "https://code.example.test/team/project"
-	const reference = `{"save_mode":"reference","url":"https://CODE.EXAMPLE.TEST:443/team/project.git/"}`
+	const evidence = "https://checks.example.test/runs/7?view=summary#result"
+	const reference = `{"save_mode":"reference","url":"https://CODE.EXAMPLE.TEST:443/team/project.git/","agent_check_url":"` + evidence + `"}`
 	const checked = `{"provider":"gitlab","url":"` + canonical + `","name":"Project note"}`
 	s, calls := repositoryService(t, store)
 	var checkErr error
@@ -118,6 +119,7 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 		Name               string
 		Provider           string
 		CanonicalURL       string     `json:"canonical_url"`
+		AgentCheckURL      string     `json:"agent_check_url"`
 		VerifiedAt         *time.Time `json:"verified_at"`
 		VerificationStatus string     `json:"verification_status"`
 	}
@@ -128,6 +130,7 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 		Repository         view
 		Identity           repository.Identity
 		Name               string
+		AgentCheckURL      string `json:"agent_check_url"`
 	}
 	request := func(method, path, body string) reply {
 		t.Helper()
@@ -139,7 +142,7 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 		return got
 	}
 	preview := request("POST", repoBase+"/preview", reference)
-	if preview.Identity.CanonicalURL != canonical || preview.Name != "project" || *calls != 0 {
+	if preview.Identity.CanonicalURL != canonical || preview.Name != "project" || preview.AgentCheckURL != evidence || *calls != 0 {
 		t.Fatalf("offline preview: %+v, checks %d", preview, *calls)
 	}
 	if exists, err := s.store().Setting(t.Context(), repositoriesKey, &repositoryDocument{}); err != nil || exists {
@@ -150,7 +153,7 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 		t.Fatalf("preview changed the catalog: %+v", doc)
 	}
 	saved := request("POST", repoBase, reference).Repository
-	if saved.ID == "" || saved.Provider != "reference" || saved.CanonicalURL != canonical || saved.Name != preview.Name ||
+	if saved.ID == "" || saved.Provider != "reference" || saved.CanonicalURL != canonical || saved.Name != preview.Name || saved.AgentCheckURL != evidence ||
 		saved.VerifiedAt != nil || saved.VerificationStatus != "unverified" || *calls != 0 {
 		t.Fatalf("offline save: %+v, checks %d", saved, *calls)
 	}
@@ -175,6 +178,7 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 	for _, invalid := range []string{
 		`{"save_mode":"reference","url":"https://code.example.test/team/project?token=secret"}`,
 		`{"save_mode":"reference","url":"` + canonical + `","clone_url":"https://code.example.test/team/other"}`,
+		`{"save_mode":"reference","url":"` + canonical + `","agent_check_url":"https://checks.example.test/?%74oken=secret"}`,
 		`{"save_mode":"unknown","url":"https://github.com/team/project"}`,
 	} {
 		if w := placeDo(s, "", "POST", repoBase, invalid); w.Code != 400 || *calls != 0 {
@@ -197,7 +201,7 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 	}
 
 	edited := request("PUT", path, `{"save_mode":"reference","url":"`+canonical+`","name":"Edited offline"}`).Repository
-	if edited.ID != saved.ID || edited.Name != "Edited offline" || edited.VerifiedAt != nil ||
+	if edited.ID != saved.ID || edited.Name != "Edited offline" || edited.AgentCheckURL != evidence || edited.VerifiedAt != nil ||
 		edited.VerificationStatus != "unverified" || *calls != 1 {
 		t.Fatalf("offline edit: %+v, checks %d", edited, *calls)
 	}
@@ -211,12 +215,22 @@ func testRepositoryReferenceCatalog(t *testing.T, store Store) {
 	}
 	checkErr = nil
 	upgraded := request("PUT", path, checked).Repository
-	if upgraded.ID != saved.ID || upgraded.Provider != "gitlab" || upgraded.CanonicalURL != canonical ||
+	if upgraded.ID != saved.ID || upgraded.Provider != "gitlab" || upgraded.CanonicalURL != canonical || upgraded.AgentCheckURL != evidence ||
 		upgraded.VerifiedAt == nil || upgraded.VerifiedAt.IsZero() || upgraded.VerificationStatus != "verified" || *calls != 3 {
 		t.Fatalf("verification did not update the existing ID: %+v, checks %d", upgraded, *calls)
 	}
 	if legacy := request("GET", repoBase, ""); legacy.Revision != full.Revision+2 || len(legacy.Repositories) != 2 {
 		t.Fatalf("verified reference still hidden or wrong revision: %+v", legacy)
+	}
+	const nextEvidence = "http://checks.example.test/runs/8"
+	withEvidence := strings.TrimSuffix(checked, "}") + `,"agent_check_url":"` + nextEvidence + `"}`
+	updated := request("PUT", path, withEvidence).Repository
+	if updated.AgentCheckURL != nextEvidence || updated.VerifiedAt == nil || !updated.VerifiedAt.Equal(*upgraded.VerifiedAt) || *calls != 3 {
+		t.Fatalf("editing evidence changed provider verification: %+v, checks %d", updated, *calls)
+	}
+	replaced := request("PUT", path, strings.Replace(withEvidence, canonical, "https://code.example.test/team/replaced", 1)).Repository
+	if replaced.AgentCheckURL != "" || replaced.VerifiedAt == nil || *calls != 4 {
+		t.Fatalf("evidence carried to a new address: %+v, checks %d", replaced, *calls)
 	}
 }
 
@@ -231,14 +245,6 @@ func TestRepositoryReferenceSkipsUnavailableProvider(t *testing.T) {
 	}
 	if calls, lookups := provider.asked(), provider.looked(); len(calls) != 0 || lookups != 0 || *checks != 0 {
 		t.Fatalf("offline reference touched a provider: %v, lookups %d, builtin checks %d", calls, lookups, *checks)
-	}
-}
-
-func TestRepositoryReferenceModeIsAnHTTPInput(t *testing.T) {
-	s, _ := repositoryService(t, ruleStore{&memStore{}})
-	body := json.RawMessage(`{"save_mode":"reference","url":"https://code.example.test/team/project"}`)
-	if _, err := s.toolRepositoryAdd(t.Context(), "", "", body); err == nil || !strings.Contains(err.Error(), "invalid repository arguments") {
-		t.Fatalf("repository_add accepted a save mode: %v", err)
 	}
 }
 

@@ -34,8 +34,10 @@ type RepositoryBinding struct {
 	// ProviderName is an extension provider's name when the reference was saved (absent for GitHub and GitLab).
 	ProviderName string `json:"provider_name,omitempty"`
 	// TaskWorkflow is an optional per-repository default task-collaboration cadence ("isolated" or "shared_branch").
-	TaskWorkflow string    `json:"task_workflow,omitempty"`
-	VerifiedAt   time.Time `json:"verified_at,omitzero"`
+	TaskWorkflow string `json:"task_workflow,omitempty"`
+	// AgentCheckURL points to evidence supplied by an Agent. Verification comes only from a provider.
+	AgentCheckURL string    `json:"agent_check_url,omitempty"`
+	VerifiedAt    time.Time `json:"verified_at,omitzero"`
 }
 
 type repositoryVerificationStatus struct{ verified bool }
@@ -81,13 +83,14 @@ func (doc repositoryDocument) taskCatalog() repository.Catalog {
 }
 
 type repositoryInput struct {
-	URL          string   `json:"url"`
-	Provider     string   `json:"provider"`
-	Name         string   `json:"name"`
-	Aliases      []string `json:"aliases"`
-	Purpose      string   `json:"purpose"`
-	CloneURL     *string  `json:"clone_url,omitempty"`
-	TaskWorkflow string   `json:"task_workflow,omitempty"`
+	URL           string   `json:"url"`
+	Provider      string   `json:"provider"`
+	Name          string   `json:"name"`
+	Aliases       []string `json:"aliases"`
+	Purpose       string   `json:"purpose"`
+	CloneURL      *string  `json:"clone_url,omitempty"`
+	TaskWorkflow  string   `json:"task_workflow,omitempty"`
+	AgentCheckURL string   `json:"agent_check_url,omitempty"`
 }
 
 const repositorySaveReference = "reference"
@@ -131,17 +134,23 @@ func (in repositoryInput) referenceBinding() (RepositoryBinding, error) {
 	}
 	out := RepositoryBinding{Identity: id}
 	if in.CloneURL != nil {
-		clone, err := repository.ParseReference(*in.CloneURL)
-		if err != nil || clone != id {
+		clone, err := repository.CloneTransport(*in.CloneURL, id)
+		if err != nil {
 			return out, repositoryProblem("remote")
 		}
-		out.CloneURL = *in.CloneURL
+		out.CloneURL = clone
+	} else if in.URL != id.CanonicalURL {
+		out.CloneURL = in.URL
 	}
 	if strings.TrimSpace(in.Name) == "" {
-		name := id.Path[strings.LastIndex(id.Path, "/")+1:]
-		in.Name = name[:min(len(name), repositoryNameMax)]
+		in.Name = repositoryPathName(id.Path)
 	}
 	return in.details(out)
+}
+
+func repositoryPathName(path string) string {
+	name := path[strings.LastIndex(path, "/")+1:]
+	return name[:min(len(name), repositoryNameMax)]
 }
 
 // details are in's name, purpose and aliases on out, checked.
@@ -164,6 +173,10 @@ func (in repositoryInput) details(out RepositoryBinding) (RepositoryBinding, err
 		return out, repositoryProblem("metadata")
 	}
 	out.TaskWorkflow = wf
+	if in.AgentCheckURL != "" && !repository.ValidAgentCheckURL(in.AgentCheckURL) {
+		return out, repositoryProblem("agent_check_url")
+	}
+	out.AgentCheckURL = in.AgentCheckURL
 	return out, nil
 }
 
@@ -248,10 +261,18 @@ func (s *Service) saveRepository(ctx context.Context, id string, binding Reposit
 			return repositoryProblem("full")
 		}
 		binding.ID, binding.VerifiedAt = id, time.Time{}
-		if index >= 0 && doc.Repositories[index].Identity == binding.Identity {
-			binding.VerifiedAt = doc.Repositories[index].VerifiedAt
-			if binding.CloneURL == "" {
-				binding.CloneURL = doc.Repositories[index].CloneURL
+		if index >= 0 {
+			previous := doc.Repositories[index]
+			if previous.Identity == binding.Identity {
+				binding.VerifiedAt = previous.VerifiedAt
+				if binding.CloneURL == "" {
+					binding.CloneURL = previous.CloneURL
+				}
+			}
+			if previous.CanonicalURL != binding.CanonicalURL {
+				binding.AgentCheckURL = ""
+			} else if binding.AgentCheckURL == "" {
+				binding.AgentCheckURL = previous.AgentCheckURL
 			}
 		}
 		if binding.Provider != repository.ReferenceProvider && binding.VerifiedAt.IsZero() {
@@ -334,7 +355,7 @@ func repositoryError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &problem):
 		code = string(problem)
-		status = map[string]int{"store": 503, "remote": 400, "metadata": 400, "duplicate": 409, "conflict": 409, "not_found": 404, "full": 409, "readonly": 403}[code]
+		status = map[string]int{"store": 503, "remote": 400, "metadata": 400, "agent_check_url": 400, "duplicate": 409, "conflict": 409, "not_found": 404, "full": 409, "readonly": 403}[code]
 	case errors.As(err, &check):
 		code, status = check.Code, http.StatusUnprocessableEntity
 	case errors.As(err, &provider):
@@ -428,6 +449,9 @@ func (s *Service) repositoryRoutes() {
 		}
 		if in.SaveMode == repositorySaveReference {
 			out["name"] = binding.Name
+		}
+		if binding.AgentCheckURL != "" {
+			out["agent_check_url"] = binding.AgentCheckURL
 		}
 		apierr.WriteJSON(w, out)
 	})

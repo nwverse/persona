@@ -95,6 +95,24 @@ func TestRejectUnsafeReference(t *testing.T) {
 	}
 }
 
+func TestValidAgentCheckURL(t *testing.T) {
+	for _, raw := range []string{"https://checks.example.test/runs/7?view=summary#result", "http://checks.example.test:8080/check"} {
+		if !ValidAgentCheckURL(raw) {
+			t.Errorf("rejected %q", raw)
+		}
+	}
+	for _, raw := range []string{
+		"", "javascript:alert(1)", "//checks.example.test", "https:///check", "https://checks.example.test:65536/check", "https://[example.test]/check",
+		"https://user:password@checks.example.test/runs/7", "https://checks.example.test?%74oken=secret",
+		"https://checks.example.test?X-Amz-Signature=secret", "https://checks.example.test#access_token=secret",
+		"https://checks.example.test/one two", "https://checks.example.test/one\\two",
+	} {
+		if ValidAgentCheckURL(raw) {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+}
+
 // Both parsers consume this contract so local preview cannot drift from save.
 // Prefix + URL keeps Git transport users separate from email-like fixture text.
 func TestSharedRemoteFixtures(t *testing.T) {
