@@ -7,9 +7,9 @@
 //
 //   MOCK_ORCA_WORKERS=1 MOCK_MANAGERS=0 PORT=18796 python3 scripts/mock/mock_hub.py &      (MOCK_ORCA_WORKERS=before: --before)
 //   (cd web && PERSONA_HUB_URL=http://127.0.0.1:18796 npx vite --port 5196 --strictPort &)
-//   node web/e2e/orca-workers.mjs http://127.0.0.1:5196 <artifact directory> [--before] [--channel chrome]
+//   node web/e2e/orca-workers.mjs http://127.0.0.1:5196 <artifact directory> [--before] [--channel chrome | --executable <chromium>]
 //
-// Without --channel it drives Playwright's own Chromium. Prints one line per check and a verdict; exits 1 on a failed
+// Without --channel or --executable it drives Playwright's own Chromium. Prints one line per check and a verdict; exits 1 on a failed
 // check and 2 on its three-minute timeout.
 import { mkdirSync } from "node:fs";
 import { chromium } from "playwright-core";
@@ -23,8 +23,9 @@ const base = (args[0] ?? "").replace(/\/$/, "");
 const out = args[1];
 const before = args.includes("--before");
 const channel = flag("--channel", undefined);
+const executablePath = flag("--executable", undefined);
 if (!base || !out || out.startsWith("--")) {
-  console.error("usage: node web/e2e/orca-workers.mjs <web URL> <artifact directory> [--before] [--channel chrome]");
+  console.error("usage: node web/e2e/orca-workers.mjs <web URL> <artifact directory> [--before] [--channel chrome | --executable <chromium>]");
   process.exit(2);
 }
 mkdirSync(out, { recursive: true });
@@ -54,7 +55,7 @@ if (before) {
   check(c.sides === 3 && c.sides_needs_you === 1 && c.sides_working === 1, "the coordinator's rollup counts them", JSON.stringify(c));
 }
 
-const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}) });
+const browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}), ...(executablePath ? { executablePath } : {}) });
 try {
   for (const { name, theme, viewport, touch } of [
     { name: "wide-light", theme: "light", viewport: { width: 1280, height: 860 } },
@@ -98,6 +99,7 @@ try {
       const panel = page.locator('aside[aria-label="Side sessions"]');
       await panel.waitFor({ timeout: 10_000 });
       const pills = panel.getByRole("tab");
+      await pills.nth(2).waitFor({ timeout: 10_000 }).catch(() => {});
       const titles = await pills.allTextContents();
       check(titles.length === 3 && ["Checkout form validation", "Payment retries", "Document the retry rules"].every((t) => titles.some((x) => x.includes(t))),
         `${name}: the panel lists the three workers`, titles.join(" | "));
