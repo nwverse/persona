@@ -160,6 +160,17 @@ test("/dl/*.gz serves a range so a cut download resumes", async () => {
   r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { range: "bytes=-3" } }), env);
   assert.equal(await r.text(), "789");
   assert.equal(r.headers.get("content-range"), "bytes 7-9/10");
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { range: "bytes=5-99" } }), env);
+  assert.equal(r.status, 206);
+  assert.equal(await r.text(), "56789");
+  assert.equal(r.headers.get("content-range"), "bytes 5-9/10");
+  assert.equal(r.headers.get("content-length"), "5");
+  for (const header of ["bytes=10-", "bytes=20-30", "bytes=-0"]) {
+    r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { range: header } }), env);
+    assert.equal(r.status, 416, header);
+    assert.equal(r.headers.get("content-range"), "bytes */10", header);
+    assert.equal(await r.text(), "", header);
+  }
 });
 
 test("/dl/*.gz answers 304 when the client has it", async () => {
