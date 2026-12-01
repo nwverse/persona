@@ -264,3 +264,85 @@ func TestUnroutedAssistantConversationAnswerStillRefused(t *testing.T) {
 	}
 	answerOf(t, done)
 }
+
+// TestScheduleBoundSupervisorOwnerPermissionStillRefused pins the #18719 boundary
+// against the route-backed admission. A schedule created from a supervising
+// conversation keeps that conversation as Task.SessionID unless the run asks
+// for a fresh conversation (schedule.go: the one-shot follow-up binding), so
+// unattendedAssistantConversation matches a supervisor source too. A permission
+// raised in that supervisor's background round is durably routed to main (an
+// internal reviewer never sends a supervisor's own card downwards); when the
+// owner messages the supervisor conversation before main answers, the latest
+// turn is owner-started and the card is the owner's under #18719. Main's
+// Allow must then fall through to the assistant-conversation refusal, never be
+// admitted by the schedule-binding disjunct with the supervisor unattended
+// proof skipped.
+func TestScheduleBoundSupervisorOwnerPermissionStillRefused(t *testing.T) {
+	e := newRouteEnv(t, nil, true) // conv1 = main; the default env also has the short-id lead1
+	// Use a real-shape leader conversation id (the answer path resolves session ids
+	// through findAgent, which requires the id's first characters).
+	const leadSID = "lead-supervisor-01"
+	lead := proto.Session{SessionID: leadSID, MachineID: "server", Cwd: assistantHome,
+		Assistant: true, Status: proto.StatusIdle}
+	convs := []proto.Session{
+		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		lead,
+	}
+	e.f.known[leadSID] = true
+	e.sessions("server", convs...)
+	e.f.setSessions("server", convs...)
+	setSettings(t, e.s, func(v *Settings) { v.Leaders = []string{leadSID} })
+
+	// The schedule is bound to the leader conversation itself (the
+	// Task.SessionID binding a follow-up created from that conversation keeps).
+	sc := e.s.loadSchedule(context.Background())
+	sc.mu.Lock()
+	sc.tasks = append(sc.tasks, Task{
+		ID: "task_lead_followup", Title: "Leader follow-up", Prompt: "continue the review",
+		Repeat: repeatInterval, EveryMinutes: 30, Enabled: true,
+		MachineID: "server", SessionID: leadSID,
+	})
+	sc.mu.Unlock()
+
+	// The raising turn is a background supervision round: at routing time the
+	// card is not owner-started, so the #18719 owner shortcut does not fire and
+	// the card is handed to main with a durable route.
+	e.f.mu.Lock()
+	e.f.items = []proto.Item{supervisionInput()}
+	e.f.mu.Unlock()
+
+	ix := selfPermission("ix_lead_schedule_owner", leadSID)
+	done := e.raise(ix)
+	e.noticeWith("conv1", "interaction_id="+ix.ID)
+	if route := routedRoute(t, e, ix.ID); len(route.ladder) != 1 || route.ladder[0] != "conv1" {
+		t.Fatalf("route ladder = %v, want [conv1]: a leader's own card goes to main", route.ladder)
+	}
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("the background-round supervisor card was pushed to the owner at routing")
+	}
+
+	// The owner messages the leader conversation before the reviewer answers.
+	e.f.mu.Lock()
+	e.f.items = []proto.Item{ownerInput()}
+	e.f.mu.Unlock()
+
+	_, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{
+		"machine": "server", "session_id": leadSID, "interaction_id": ix.ID,
+		"allow": true, "reason": "Reviewed by main",
+	})
+	if err == nil {
+		t.Fatal("main allowed an owner-started supervisor permission that #18719 reserves for the owner")
+	}
+	if !strings.Contains(err.Error(), "that interaction belongs to an assistant conversation; only the user answers it") {
+		t.Fatalf("main's allow error = %v, want the owner-only assistant-conversation refusal", err)
+	}
+	if _, pending := e.s.pendingIx(ix.ID); !pending {
+		t.Fatal("the refused answer resolved the pending card")
+	}
+	select {
+	case got := <-done:
+		t.Fatalf("the refused answer completed the card: %+v", got)
+	default:
+	}
+}
