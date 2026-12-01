@@ -53,4 +53,13 @@
     <string name="settings_use_herdr_tab_name_hint">Shows the name of the tab the agent runs in. Syncs across your devices.</string>
     <string name="settings_herdr_tab_name_saving">Saving session naming preference…</string>
     <string name="settings_herdr_tab_name_retry">Retry</string>
+    <string name="settings_home_prompts">Saved Prompts</string>
+    <string name="settings_home_prompts_detail">Your own / prompts for every chat</string>
+    <string name="settings_search_prompts_aliases">saved prompts slash / template shortcut command</string>
+    <string name="settings_home_general">General</string>
+    <string name="settings_home_general_detail">Language, sidebar, translation and about</string>
+    <string name="settings_search_general_aliases">general language sidebar navigation translation about update version</string>
+    <string name="settings_home_advanced">Advanced</string>
+    <string name="settings_home_advanced_detail">Assistants, devices and inbox preferences</string>
+    <string name="settings_search_advanced_aliases">advanced assistants managers devices pairing native chats inbox</string>
 </resources>

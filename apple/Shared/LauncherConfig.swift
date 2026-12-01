@@ -203,13 +203,6 @@ nonisolated struct LauncherDetail: Codable, Hashable, Sendable {
         default: "Claude Code"
         }
     }
-
-    /// 786432 → "786K", 1000000 → "1M".
-    static func tokens(_ n: Int) -> String {
-        if n >= 1_000_000, n % 100_000 == 0 { return String(format: n % 1_000_000 == 0 ? "%.0fM" : "%.1fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return "\(n / 1_000)K" }
-        return "\(n)"
-    }
 }
 
 /// One Test Availability run on a machine: a real one-word request through the launcher.
@@ -228,7 +221,7 @@ extension LauncherCheck {
     /// "The request didn't finish" only when nothing answered (a client timeout, no network) or it was cancelled.
     nonisolated static func failed(_ error: any Error) -> LauncherCheck {
         let reason: String?
-        if let api = error as? APIError { reason = api.message.isEmpty ? nil : api.localizedDescription }
+        if let api = error as? APIError { reason = (api.userMessage == nil && api.message.isEmpty) ? nil : api.localizedDescription }
         else { reason = error.shown }
         return LauncherCheck(ok: false, millis: 0, error: reason ?? String(localized: "The request didn't finish"))
     }

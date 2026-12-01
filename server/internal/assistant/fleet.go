@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -78,6 +79,9 @@ type fleetBook struct {
 	// handoffBy: hand-off card id -> the approval that claimed it, with the device the hub vouched for (secret_handoff.go:
 	// only such an approval counts).
 	handoffBy map[string]handoffClaim
+	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
+	// can say whether the user's devices could have been alerted.
+	handoffPush map[string]handoffPushOutcome
 	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
 	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
 	// never reads what this one writes (#4554).
@@ -112,6 +116,8 @@ type fleetBook struct {
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
 	// (fleet_views.go), under sentMu.
 	views, archViews fleetcountadapt.Views
+	// spaces: the arrays the order of each list's spaces is worked out in (toldList), under sentMu.
+	spaces spaceorderadapt.Orders
 	// shown: the rows awaiting a reply of the list last told the hub for each machine, decorated (the reminders of
 	// agents awaiting a reply read them instead of decorating every list each minute, agents_reply.go).
 	shownMu sync.Mutex
@@ -488,13 +494,18 @@ func turnError(sess proto.Session) (text, kind string) {
 	return latestTurnError(sess)
 }
 
-// latestTurnError is turnError whatever sess's state now: the node's word, else its last words when they are the error.
+// latestTurnError is turnError whatever sess's state now: the node's word (including a structured kind even without
+// error prose), else its last words when they are the error.
 func latestTurnError(sess proto.Session) (text, kind string) {
+	kind = strings.TrimSpace(sess.TurnErrorKind)
 	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, sess.TurnErrorKind
+		return text, kind
 	}
 	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, ""
+		return text, kind
+	}
+	if kind != "" {
+		return "", kind
 	}
 	return "", ""
 }

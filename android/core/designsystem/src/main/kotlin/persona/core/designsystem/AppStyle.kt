@@ -53,7 +53,19 @@ enum class SidebarLayout(val key: String) {
     Merged("merged");
 
     companion object {
-        fun fromKey(key: String?): SidebarLayout = entries.firstOrNull { it.key == key } ?: Separate
+        /** Parses an explicitly saved layout choice, or null when unset/unknown. */
+        fun fromKeyOrNull(key: String?): SidebarLayout? = entries.firstOrNull { it.key == key }
+
+        /**
+         * Resolves the layout in effect for a window width class (matching iOS `NavigationLayout.effective`):
+         * an explicit user choice wins; otherwise regular windows (tablets / unfolded foldables) default to
+         * [Merged] and compact screens default to [Separate].
+         */
+        fun effective(picked: SidebarLayout?, regular: Boolean): SidebarLayout =
+            picked ?: if (regular) Merged else Separate
+
+        /** Backward-compatible compact fallback when window size class is unavailable. */
+        fun fromKey(key: String?): SidebarLayout = fromKeyOrNull(key) ?: Separate
     }
 }
 
@@ -121,12 +133,26 @@ class AppStyleStore(context: Context) {
         false
     }
 
-    private val currentSidebar = MutableStateFlow(SidebarLayout.fromKey(preferences.getString(KEY_SIDEBAR, null)))
+    private val currentSidebarChoice = MutableStateFlow(SidebarLayout.fromKeyOrNull(preferences.getString(KEY_SIDEBAR, null)))
+    /** Explicit device-local layout choice, or null when automatic (Merged on regular windows, Separate on compact). */
+    val sidebarChoice: StateFlow<SidebarLayout?> = currentSidebarChoice.asStateFlow()
+
+    /** Resolves the effective layout for a window with [regular] width class. */
+    fun effectiveSidebar(regular: Boolean): SidebarLayout = SidebarLayout.effective(currentSidebarChoice.value, regular)
+
+    private val currentSidebar = MutableStateFlow(SidebarLayout.effective(currentSidebarChoice.value, regular = false))
     val sidebar: StateFlow<SidebarLayout> = currentSidebar.asStateFlow()
 
     fun setSidebar(layout: SidebarLayout) {
         preferences.edit().putString(KEY_SIDEBAR, layout.key).apply()
+        currentSidebarChoice.value = layout
         currentSidebar.value = layout
+    }
+
+    fun clearSidebarChoice() {
+        preferences.edit().remove(KEY_SIDEBAR).apply()
+        currentSidebarChoice.value = null
+        currentSidebar.value = SidebarLayout.Separate
     }
 
     private val currentTheme = MutableStateFlow(preferences.getString(KEY_THEME, null))

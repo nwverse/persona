@@ -244,6 +244,8 @@ type PlanTask struct {
 	// defaulted: Launcher was filled in from a default by an earlier try of this start (startTaskAgent), not named by
 	// whoever planned the task, so a retry may still swap it for one its computer has (launcher_fit.go).
 	defaulted bool
+	// autoRetrying: this try is the hub's automatic retry of a passing failure (start_auto_retry.go).
+	autoRetrying bool
 	// inPane: the kept tab this try starts in (task_retry), "" for a new one.
 	inPane    string
 	planID    string
@@ -344,7 +346,7 @@ const (
 	feedTask     = "task"     // ref: the todo id; body: taskCardBody, a wake for a task that did not start its Agent (taskCard)
 	feedAnswered = "answered" // ref: the todo id; body: answeredBody (answered.go)
 	feedReceipt  = "receipt"  // ref: the todo id; body: title, state, summary, pr, machine
-	feedRouted   = "routed"   // ref: the todo id; body: text, interrupted (agent_interrupt stopped its turn first), from
+	feedRouted   = "routed"   // ref: the todo id; body: text, interrupted (agent_interrupt stopped its turn first), from, relay, answer
 	feedReport   = "report"   // ref: the todo id; body: reportBody (a supervised task's agent reported, agent_control.go)
 	feedMessage  = "message"  // ref: the inbox item id; body: MessageCard (a message about a task, with its draft reply)
 )
@@ -363,6 +365,7 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 }
 
 type tasksState struct {
+	agentSendWaits agentSendWaitTracker
 	mu             sync.Mutex
 	closedTurnLogs []closedTurnLog // least recently seen first, protected by mu
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
@@ -772,6 +775,7 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 	}
 	s.settleCards(ctx, items)
 	s.fileCards(ctx, items)
+	items = s.filterArchivedFeed(ctx, conversation, items)
 	return s.resolveInterruptions(ctx, conversation, items), nil
 }
 
@@ -1417,7 +1421,8 @@ func (s *Service) taskRoutes() {
 		// view_blocks, and main pending plans) that page 1 already delivered. Honored only with cursor so
 		// first-page reads and legacy clients without snapshot=0 stay unchanged.
 		skipSnapshot := query.Has("cursor") && query.Get("snapshot") == "0"
-		ext := r.Header.Get(RoleHeader) == roleExtension
+		role := r.Header.Get(RoleHeader)
+		ext := role == roleExtension || role == "readonly"
 		if ext && s.feedHiddenFromExtension(r.Context(), r.PathValue("id")) { // feed_scope.go
 			apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 			return

@@ -34,6 +34,10 @@ import (
 
 const uiTimeout = 20 * time.Second
 
+// UIConfirmTool is the tool name of an extension page's own confirmation card (`confirm` on an action): a card with no
+// computer or directory, which only the owner answers (assistant/owner_only_cards.go, #19438).
+const UIConfirmTool = "extension.ui"
+
 const (
 	settingsPrefillMost    = 2 << 10
 	settingsPrefillURLMost = 32 << 10
@@ -785,7 +789,7 @@ func (ps *extensions) emit(topic string, payload map[string]any) {
 	if ps == nil {
 		return
 	}
-	for _, id := range ps.reg.EventSubscribers(topic, extension.EventScopes[topic]) {
+	for _, id := range ps.eventSubscribers(topic) {
 		if hp := ps.get(id); hp != nil && hp.proc != nil {
 			_ = hp.proc.Notify("event."+topic, payload)
 		}

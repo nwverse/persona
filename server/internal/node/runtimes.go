@@ -12,12 +12,14 @@ package node
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -58,6 +60,9 @@ type runtimeHello struct {
 	// Launchers are more entries for the form, each with the agent it starts and its models: a runtime running
 	// several agents (Paseo: one per provider, runtimecontrol.go). runtime.launchers replaces them later.
 	Launchers []runtimeLauncher `json:"launchers,omitempty"`
+	// HostPIDs optionally names local desktop host processes (such as Antigravity Desktop's language_server)
+	// managed as siblings of a local companion runtime so child tools/shells can be OS-lineage verified for A2A.
+	HostPIDs []int `json:"host_pids,omitempty"`
 	// Package is the code the runtime runs when this node can keep it up to date (runtimepkg, docs/integrations/runtimes.md "Auto-update"):
 	// its package name and hash. A different hash than the node's gets an update offer in the reply.
 	Package *struct {
@@ -157,6 +162,7 @@ type runtimeConn struct {
 	watchTokens    map[string]uint64
 	nextWatchToken uint64
 	assistantPIDs  map[string]int
+	attestedPIDs   map[string]attestedWorker
 	// onWatchFailed is nil in production and used by concurrency tests to observe completion after locks are released.
 	onWatchFailed func()
 	// drivenTold: sessions this connection was told the hub started through another runtime (runtime.driven).
@@ -189,8 +195,9 @@ type runtimeConn struct {
 	builtinAgy bool
 	// pid is the process at the other end of the runtime socket; 0 when not known (a daemon's link, the Orca bridge,
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
-	// (mcpAssistantOf).
-	pid int
+	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
+	pid      int
+	hostPIDs []int
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -323,6 +330,36 @@ func (h *runtimeConn) inboxPolicy() bool {
 	return h.inboxPolicyLocked()
 }
 
+type attestedWorker struct {
+	pid    int
+	procID osproc.ProcIdentity
+}
+
+// runtimeSupportsInbox reports whether h is the node's verified built-in Antigravity companion advertising full
+// Inbox origin attestation and isolation policy support. External runtimes, daemons, remote agents, and older
+// companions without caps.inbox_policy are refused.
+func (n *Node) runtimeSupportsInbox(h *runtimeConn) bool {
+	if n == nil || !n.isBuiltinAgyRuntime(h) || !h.inboxPolicy() {
+		return false
+	}
+	if n.runtimeHost != nil {
+		h.mu.Lock()
+		inst := h.hello.Instance
+		peer := h.pid
+		h.mu.Unlock()
+		cur := n.runtimeHost.builtinAgyInstance()
+		if cur == "" || cur != inst {
+			return false
+		}
+		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // assistantEnvironment permits local, dedicated-worker runtimes to opt into the generic Assistant environment
 // (with session-scoped local gate proxy addresses for Auth-backed / relayed gates). A daemon or remote-agent
 // runtime can run off-machine or without local filesystem access, where local command paths and local proxy
@@ -427,6 +464,37 @@ func clipRuntimeTaskText(t string) string {
 		return string(r[:maxRuntimeTaskText]) + "…"
 	}
 	return t
+}
+
+// runtimePlan keeps a runtime row's plan within the PlanInfo contract (docs/integrations/agent-goal.md "Plan"):
+// positive Total, Done within [0, Total], Current on one line clipped to 120 runes, and At in UTC.
+func runtimePlan(p *proto.PlanInfo) *proto.PlanInfo {
+	if p == nil || p.Total <= 0 {
+		return nil
+	}
+	cp := *p
+	if cp.Done < 0 {
+		cp.Done = 0
+	} else if cp.Done > cp.Total {
+		cp.Done = cp.Total
+	}
+	cp.Current = clipRuntimePlanCurrent(cp.Current)
+	if !cp.At.IsZero() {
+		cp.At = cp.At.UTC()
+	}
+	return &cp
+}
+
+func clipRuntimePlanCurrent(s string) string {
+	const maxRunes = 120
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if r := []rune(s); len(r) > maxRunes {
+		return string(r[:maxRunes-1]) + "…"
+	}
+	return s
 }
 
 // runtimeBackground bounds and sanitizes task metadata from the runtime wire.

@@ -1,12 +1,27 @@
 import type { AgentDecisionCard, AgentDecisionQueue } from './AgentDecisionQueue';
 import { interactionIsDelegated } from './InteractionDecision';
-import { rowView } from './AgentViews';
+import { rowView, viewStatusKey } from './AgentViews';
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import type { AgentListAdapter } from '../core/AgentListAdapter';
 import type { AgentListInput, AgentListRow, AgentListPreferences, CoreAgentListGroup, CoreAgentListProjection } from '../core/AgentListProjection';
 import { CoreAgentListAdapter } from '../core/AgentListAdapter';
 import { phoneAgentGroups } from './AgentActivityGroups';
+import type {
+  CloseSpaceTarget,
+  SpaceCloseDone,
+  SpaceClosePreview,
+  SpaceCloseUndone
+} from '../core/CloseSpace';
+import {
+  buildCloseSpaceConfirmRequest,
+  buildCloseSpacePreviewRequest,
+  buildCloseSpaceUndoRequest,
+  describeCloseSpaceError,
+  parseSpaceCloseDone,
+  parseSpaceClosePreview,
+  parseSpaceCloseUndone
+} from '../core/CloseSpace';
 
 const AGENT_GROUPINGS: string[] = ['repo','space','todo','state','machine','app','recent','direction'];
 export const agentGroupingLabels: Record<string,string> = {
@@ -126,11 +141,14 @@ export class AgentWorkspace {
   @Trace mutesSpaces: string[] = [];
   @Trace mutesSessions: string[] = [];
   @Trace mutesAllowed: string[] = [];
+  @Trace keepSeenUnread: boolean = false;
+  @Trace keptSeenCount: number = 0;
   /**
-   * Mirrors iOS `ChatsView.kept`: under a quick filter (e.g. Unread), sessions that matched when
-   * entering the filter stay in place after being opened/read so the reader can step through sequentially.
+   * Mirrors iOS `ChatsView.kept` and Web `keep_seen_unread` (#19622): under a quick filter (e.g. Unread),
+   * sessions that matched when entering the filter stay in place after being opened/read so the reader can step through sequentially.
    */
   private filterKept: string[] = [];
+  private retainedKeptByScope: Map<string, string[]> = new Map();
 
   private client: ClientModel | undefined;
   @Trace private preferences: Map<string, AgentPreferences> = new Map();
@@ -218,7 +236,10 @@ export class AgentWorkspace {
     this.openingView = true; this.loading = true; this.busy = false; this.error = '';
     this.externalSelection = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.projectRows = undefined; this.historyRows = []; this.historyLoaded = false; this.frozenGroups = undefined;
     this.supervisorQueue = undefined;
-    this.quickFilter = 'all'; this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = [];
+    this.quickFilter = 'all'; this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = [];
+    this.keepSeenUnread = client.keepSeenUnread === true;
+    this.filterKept = this.keepSeenUnread ? (this.retainedKeptByScope.get(this.viewScope) || []).slice() : [];
+    this.keptSeenCount = 0;
     this.preferredGrouping = this.defaultGrouping; this.groupingMode = this.defaultGrouping;
     this.supportsTodos = false; this.supportsDirections = false;
     this.machineFilter = ''; this.search = ''; this.history = false; this.selectedKey = '';
@@ -262,9 +283,14 @@ export class AgentWorkspace {
   }
 
   hide(): void {
+    if (this.keepSeenUnread && this.viewScope && this.filterKept.length > 0) {
+      this.retainedKeptByScope.set(this.viewScope, this.filterKept.slice());
+    } else if (this.viewScope) {
+      this.retainedKeptByScope.delete(this.viewScope);
+    }
     this.supervisorQueue = undefined;
     this.projectRows = undefined;
-    this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = [];
+    this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.filterKept = []; this.keptSeenCount = 0;
     this.revision++; this.openingView = false; this.client = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.historyRows = []; this.historyLoaded = false;
     this.frozenGroups = undefined; this.readingDetail = false;
     if (this.persistTimer !== -1) clearTimeout(this.persistTimer);
@@ -276,6 +302,15 @@ export class AgentWorkspace {
     if (this.client !== client || this.viewScope !== nextScope) {
       this.open(client, readingDetail).catch(() => undefined);
       return;
+    }
+    const nextKeep = client.keepSeenUnread === true;
+    if (nextKeep !== this.keepSeenUnread) {
+      this.keepSeenUnread = nextKeep;
+      if (!nextKeep) {
+        this.filterKept = [];
+        this.keptSeenCount = 0;
+        if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
+      }
     }
     if (this.history && client.connected && !this.historySupported()) {
       this.history = false; this.latestSourceRows = this.rowsForClient(client); this.saveViewLater();
@@ -330,16 +365,20 @@ export class AgentWorkspace {
     this.compactDisplay=value;this.rebuild();
   }
 
-  /** Resets quick-filter kept rows (e.g. pull-to-refresh or reselecting active chip). */
+  /** Resets quick-filter kept rows (e.g. pull-to-refresh, Clear seen, or reselecting active chip). */
   clearFilterKept(): void {
+    if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
     if (!this.filterKept.length) return;
     this.filterKept = [];
+    this.keptSeenCount = 0;
     this.rebuild();
   }
 
   setQuickFilter(value: string): void {
     if (!['all', 'needsYou', 'working', 'unread', 'backgroundWaiting', 'feishu', 'terminal'].includes(value)) return;
-    this.releaseFreeze(); this.filterKept = []; this.quickFilter = value; this.rebuild(); this.refreezeAfterFilter(); this.saveViewLater();
+    this.releaseFreeze(); this.filterKept = []; this.keptSeenCount = 0;
+    if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
+    this.quickFilter = value; this.rebuild(); this.refreezeAfterFilter(); this.saveViewLater();
   }
 
   groupingOptions(): string[] {
@@ -568,6 +607,118 @@ export class AgentWorkspace {
       return this.ownerActive(snapshot);
     } catch (failure) { if (this.active(snapshot)) this.fail(failure as Error); return false; }
     finally { if (this.ownerActive(snapshot)) this.busy = false; }
+  }
+
+  closeSpaceTargetForRow(row: ResourceRow): CloseSpaceTarget | null {
+    const data = row.data();
+    const machineId = rowMachine(row);
+    const spaceName = Wire.text(data, 'space_name');
+    const workspaceId = Wire.text(data, 'workspace_id', Wire.text(data, 'space_id'));
+    const kind = Wire.text(data, 'space_kind');
+    if (!machineId || (!spaceName && !workspaceId)) return null;
+    const group = row.group || this.client?.profile.id || '';
+    const manager = row.manager || this.client?.profile.manager || '';
+    const sessions: string[] = [];
+    for (const candidate of this.sourceRows) {
+      if (rowMachine(candidate) !== machineId || candidate.manager !== manager) continue;
+      if (group && candidate.group && candidate.group !== group) continue;
+      const cData = candidate.data();
+      if (Wire.bool(cData, 'assistant') || Wire.bool(cData, 'archived')) continue;
+      const cSpace = Wire.text(cData, 'space_name');
+      const cWorkspace = Wire.text(cData, 'workspace_id', Wire.text(cData, 'space_id'));
+      const matchesSpace = (workspaceId && cWorkspace === workspaceId) || (spaceName && cSpace === spaceName);
+      if (matchesSpace) {
+        const sid = rowSession(candidate);
+        if (sid && !sessions.includes(sid)) sessions.push(sid);
+      }
+    }
+    if (!sessions.length) {
+      const sid = rowSession(row);
+      if (sid) sessions.push(sid);
+    }
+    return {
+      group,
+      manager,
+      machineId,
+      name: spaceName || workspaceId,
+      sessions,
+      workspaceId,
+      kind
+    };
+  }
+
+  async previewCloseSpace(target: CloseSpaceTarget): Promise<SpaceClosePreview> {
+    const client = this.client;
+    if (!client) throw new Error('offline');
+    const owner = client.directoryOwners().find((c) => c.profile.id === target.group && c.profile.manager === target.manager) || client;
+    const snapshot = this.capture(owner);
+    if (!snapshot) throw new Error('offline');
+    const path = '/api/v1/machines/' + segment(target.machineId) + '/spaces/close';
+    if (this.blocked(snapshot, path)) throw new Error('pending_action');
+    try {
+      const raw = await snapshot.repo.call(path, 'POST', buildCloseSpacePreviewRequest(target), '', (): boolean => this.ownerActive(snapshot));
+      if (!this.ownerActive(snapshot)) throw new Error('scope_changed');
+      return parseSpaceClosePreview(raw);
+    } catch (error) {
+      const errObj = error as Object as Record<string, Object>;
+      const status = Wire.number(errObj, 'status', 0);
+      const code = Wire.text(errObj, 'code', Wire.text(errObj, 'message'));
+      throw new Error(describeCloseSpaceError(status, code, error instanceof Error ? error.message : 'failed'));
+    }
+  }
+
+  async confirmCloseSpace(target: CloseSpaceTarget, token: string): Promise<SpaceCloseDone> {
+    if (!token || this.busy) throw new Error('pending_action');
+    const client = this.client;
+    if (!client) throw new Error('offline');
+    const owner = client.directoryOwners().find((c) => c.profile.id === target.group && c.profile.manager === target.manager) || client;
+    const snapshot = this.capture(owner);
+    if (!snapshot) throw new Error('offline');
+    const path = '/api/v1/machines/' + segment(target.machineId) + '/spaces/close';
+    if (this.blocked(snapshot, path)) throw new Error('pending_action');
+    this.busy = true;
+    this.error = '';
+    try {
+      const raw = await snapshot.repo.call(path, 'POST', buildCloseSpaceConfirmRequest(token), '', (): boolean => this.ownerActive(snapshot));
+      if (!this.ownerActive(snapshot)) throw new Error('scope_changed');
+      const done = parseSpaceCloseDone(raw);
+      await this.refreshAfterMutation(snapshot);
+      return done;
+    } catch (error) {
+      const errObj = error as Object as Record<string, Object>;
+      const status = Wire.number(errObj, 'status', 0);
+      const code = Wire.text(errObj, 'code', Wire.text(errObj, 'message'));
+      throw new Error(describeCloseSpaceError(status, code, error instanceof Error ? error.message : 'failed'));
+    } finally {
+      if (this.ownerActive(snapshot)) this.busy = false;
+    }
+  }
+
+  async undoCloseSpace(target: CloseSpaceTarget, undoToken: string): Promise<SpaceCloseUndone> {
+    if (!undoToken || this.busy) throw new Error('pending_action');
+    const client = this.client;
+    if (!client) throw new Error('offline');
+    const owner = client.directoryOwners().find((c) => c.profile.id === target.group && c.profile.manager === target.manager) || client;
+    const snapshot = this.capture(owner);
+    if (!snapshot) throw new Error('offline');
+    const path = '/api/v1/machines/' + segment(target.machineId) + '/spaces/close';
+    if (this.blocked(snapshot, path)) throw new Error('pending_action');
+    this.busy = true;
+    this.error = '';
+    try {
+      const raw = await snapshot.repo.call(path, 'POST', buildCloseSpaceUndoRequest(undoToken), '', (): boolean => this.ownerActive(snapshot));
+      if (!this.ownerActive(snapshot)) throw new Error('scope_changed');
+      const undone = parseSpaceCloseUndone(raw);
+      await this.refreshAfterMutation(snapshot);
+      return undone;
+    } catch (error) {
+      const errObj = error as Object as Record<string, Object>;
+      const status = Wire.number(errObj, 'status', 0);
+      const code = Wire.text(errObj, 'code', Wire.text(errObj, 'message'));
+      throw new Error(describeCloseSpaceError(status, code, error instanceof Error ? error.message : 'failed'));
+    } finally {
+      if (this.ownerActive(snapshot)) this.busy = false;
+    }
   }
 
   async delete(row: ResourceRow): Promise<boolean> {
@@ -911,12 +1062,28 @@ export class AgentWorkspace {
       const row = byId.get(id);
       return row ? [row] : [];
     });
+    const unreadSet = new Set<string>(unreadIds);
+    const activeUnreadSet = new Set<string>();
+    this.sourceRows.forEach((row: ResourceRow) => {
+      const id = coreRowId(row);
+      const v = rowView(row);
+      const isUnread = unreadSet.has(id) || (v ? viewStatusKey(v) === 'unread' : Wire.text(row.data(), 'state') === 'unread');
+      if (isUnread) activeUnreadSet.add(id);
+    });
     if (this.quickFilter !== 'all' && !this.readingDetail) {
       const nextKept = new Set<string>(this.filterKept.filter((id: string) => byId.has(id)));
       groups.forEach((group) => group.rows.forEach((id: string) => { if (byId.has(id)) nextKept.add(id); }));
       this.filterKept = Array.from(nextKept);
+      this.keptSeenCount = this.quickFilter === 'unread'
+        ? this.filterKept.filter((id: string) => !activeUnreadSet.has(id)).length
+        : 0;
+      if (this.keepSeenUnread && this.viewScope) this.retainedKeptByScope.set(this.viewScope, this.filterKept.slice());
     } else if (this.quickFilter === 'all' && this.filterKept.length) {
       this.filterKept = [];
+      this.keptSeenCount = 0;
+      if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
+    } else if (this.quickFilter !== 'unread') {
+      this.keptSeenCount = 0;
     }
     if (this.readingDetail && !this.freezeSuppressed && this.frozenGroups) {
       const frozenIds = new Set<string>(this.frozenGroups.flatMap((group) => group.memberIds));

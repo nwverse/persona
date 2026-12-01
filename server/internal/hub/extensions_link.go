@@ -226,7 +226,7 @@ func (h *Hub) features() []string {
 		featureSessionsSearch, featureAgentsPageCounts, featureAgentsProviderOR, featureSessionsHierarchy, featureSessionsCrossMachineHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentsOnly, featureMachineRename, featureDesktopUnregister, nodeproto.MCPWait, "starred_messages")
 	out = append(out, h.agentSessionArchiveFeatures()...)
 	out = append(out, h.agentAutonameFeatures()...)
-	out = append(out, h.sessionsSideFoldFeatures()...)
+	out = append(out, h.sessionsManagerFeatures()...)
 	out = append(out, h.meetingAttendanceFeatures()...)
 	out = append(out, h.meetingConversationFeatures()...)
 	out = append(out, h.meetingPhotosFeatures()...)
@@ -238,6 +238,7 @@ func (h *Hub) features() []string {
 	out = append(out, h.meetingSpeakersFeatures()...)
 	out = append(out, h.recordingDayFeatures()...)
 	out = append(out, h.assistantSearchFeatures()...)
+	out = append(out, h.conversationTopicsFeatures()...)
 	out = append(out, h.assistantPagesFeatures()...)
 	for _, f := range h.defaultManagerModuleFeatures() {
 		if f == assistantwire.CapabilityExecutionPools || f == assistantwire.CapabilityEntityLinks {
@@ -293,8 +294,8 @@ func (h *Hub) features() []string {
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
 			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureMeetingSpeakers, featureRecordingDay,
-			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureAssistantPages, featureDirectionSessions, featureAssistantStartServiceTier, featureSessionsSideFold, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, featureTodoTimeline, featurePreviewOrigin:
-			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, remote images, the To-dos view, its answers and its history
+			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, featureTodoTimeline, featurePreviewOrigin:
+			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
 		if !slices.Contains(out, f) {
 			out = append(out, f)
@@ -586,6 +587,13 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		}
 	}
 	set(extwire.HeaderHub, h.hubID())
+	if rc := requestClientOf(r.Context()); rc.Platform != "" {
+		v := rc.Platform
+		if rc.Version != "" {
+			v += "/" + rc.Version
+		}
+		set(extwire.HeaderClient, v)
+	}
 	set(extwire.HeaderDevice, p.ID)
 	set(extwire.HeaderDeviceName, p.Name)
 	set(extwire.HeaderRole, p.Role)
@@ -952,6 +960,8 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		out, err = h.hubMachinesPairLink(ctx, from, a.Extension, a.Request)
 	case extwire.HubMachinesStatus:
 		out, err = h.hubMachinesStatus(from, a.Request)
+	case extwire.HubViewLinkMint:
+		out, err = h.hubViewLinkMint(ctx, p.Params)
 	default:
 		return nil, true, errors.New("hub: no method " + p.Method)
 	}

@@ -79,28 +79,31 @@ type ModelPurpose struct {
 	Name       string     `json:"name"`
 	// Description is what the use is for, in a sentence in the request's language (#5086): wording only, it names no
 	// model and changes no binding. Built-in uses have one; a scheduled task's own, an extension's and a plugin's do not.
-	Description          string           `json:"description,omitempty"`
-	Group                string           `json:"group"`
-	Kind                 string           `json:"kind"`
-	Launch               string           `json:"launch,omitempty"` // derived from the purpose, never stored or edited
-	Parent               string           `json:"parent,omitempty"`
-	MachineID            string           `json:"machine_id,omitempty"`
-	Override             ModelBinding     `json:"override"`
-	Effective            ModelBinding     `json:"effective"`
-	EffectiveResolved    *ResolvedBinding `json:"effective_resolved,omitempty"`
-	Revision             int64            `json:"revision"`
-	InheritedFrom        string           `json:"inherited_from,omitempty"`
-	Status               string           `json:"status,omitempty"`
-	ProviderIncompatible bool             `json:"provider_incompatible,omitempty"`
-	Limit                *ai.Pause        `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
-	Fields               []string         `json:"fields"`
-	ProviderIDs          []string         `json:"provider_ids"`
-	ConfigDirs           []string         `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
+	Description          string              `json:"description,omitempty"`
+	Group                string              `json:"group"`
+	Kind                 string              `json:"kind"`
+	Launch               string              `json:"launch,omitempty"` // derived from the purpose, never stored or edited
+	Parent               string              `json:"parent,omitempty"`
+	MachineID            string              `json:"machine_id,omitempty"`
+	Override             ModelBinding        `json:"override"`
+	Effective            ModelBinding        `json:"effective"`
+	EffectiveResolved    *ResolvedBinding    `json:"effective_resolved,omitempty"`
+	EffectivePermission  *ResolvedPermission `json:"effective_permission,omitempty"`
+	Revision             int64               `json:"revision"`
+	InheritedFrom        string              `json:"inherited_from,omitempty"`
+	Status               string              `json:"status,omitempty"`
+	ProviderIncompatible bool                `json:"provider_incompatible,omitempty"`
+	Limit                *ai.Pause           `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
+	Fields               []string            `json:"fields"`
+	ProviderIDs          []string            `json:"provider_ids"`
+	ConfigDirs           []string            `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
 	// Candidates (an extension's purpose only, #10398): its candidate models as the extension sends them, and as the
 	// user keeps, switches off or replaces them (model_candidates.go).
 	Candidates *ModelCandidates `json:"candidates,omitempty"`
 	// Usage is what the purpose's calls of the last 7 days added up to (model_usage.go); the list only, none without calls.
 	Usage *db.ModelUsage `json:"usage,omitempty"`
+	// Circuit is the live sliding-window error-rate health of an API purpose (purpose_circuit.go), omitted when untouched.
+	Circuit *assistantwire.PurposeModelHealth `json:"circuit,omitempty"`
 }
 
 // launch is the purpose's execution form, independent of its provider.
@@ -301,8 +304,9 @@ type modelsState struct {
 	localDefaultsAt map[string]time.Time // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
 	localDefaults   map[string]*proto.LocalCLIDefault
 
-	customMu    sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
-	requestedMu sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
+	customMu     sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
+	requestedMu  sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
+	discoveredMu sync.Mutex // serializes first-boot grandfathering and updates of execution.discovered_opt_in
 
 	zshrcMu           sync.Mutex
 	zshrcWrite        sync.Mutex // serialize source-scoped snapshot persistence without holding the reader lock

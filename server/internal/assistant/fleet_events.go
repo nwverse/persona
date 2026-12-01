@@ -41,6 +41,10 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 			s.agentDecisionPrompt(machine, sid, hook)
 		}
 	}
+	if event == "session.items" {
+		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
+		s.conversationTopicsItems(machine, params)
+	}
 	if !s.fleetOn() {
 		return true
 	}
@@ -559,7 +563,15 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
 			return true // an older hub's or empty: the ones handed over last stay
 		}
+		before := s.pinsNow().Sessions
 		s.setPins(*p.Pins)
+		// A pinned session counts for no space (spaceorder): each list is told again with its spaces in the new order
+		// (only the ones that changed go out), so a pin or unpin moves spaces at once. Pinned spaces order nothing.
+		if !slices.Equal(before, s.pinsNow().Sessions) {
+			for _, m := range s.fleetMachines() {
+				s.publishSessions(m.ID)
+			}
+		}
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {

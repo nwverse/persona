@@ -405,6 +405,7 @@ export interface Contributes {
   quota?: QuotaItem[];
   usage?: UsageItem[];
   providers?: ProviderItem[];
+  model_channels?: ModelChannelItem[];
   api?: APIItem[];
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
@@ -429,6 +430,7 @@ export interface Contributes {
   text_lookup?: TextLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
+  web_shells?: WebShellItem[];
   cloud_hosts?: CloudHostItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
@@ -448,6 +450,30 @@ export interface SkillItem {
   /** The directory, relative to the package (or to the data directory with source data). */
   dir: string;
   source?: ContentSource;
+}
+
+/**
+ * Identifies one web_shells contribution within its extension.
+ */
+export type WebShellID = string & { readonly __brand: "WebShellID" };
+/** A WebShellID from its raw string. */
+export function webShellID(raw: string): WebShellID {
+  return raw as WebShellID;
+}
+
+/**
+ * A static Web/Desktop frontend bundle (docs "Web shells", #15396): a package directory containing index.html and
+ * static assets, served on the hub origin only when the user explicitly selects it, with a guaranteed ?shell=builtin
+ * fallback.
+ */
+export interface WebShellItem {
+  id: WebShellID;
+  /** Display name shown in Settings › Appearance. */
+  name: string;
+  /** Short summary of the layout or workflow this shell provides. */
+  description?: string;
+  /** Directory inside the package containing index.html and static assets. */
+  dir: string;
 }
 
 /**
@@ -979,6 +1005,64 @@ export interface ProviderItem {
 export interface ProviderModel {
   id: string;
   name?: string;
+}
+
+/**
+ * Identifies one model channel contribution within its extension.
+ */
+export type ModelChannelContributionID = string & { readonly __brand: "ModelChannelContributionID" };
+/** A ModelChannelContributionID from its raw string. */
+export function modelChannelContributionID(raw: string): ModelChannelContributionID {
+  return raw as ModelChannelContributionID;
+}
+
+export type ModelChannelProtocol = "anthropic_messages" | "openai_responses" | "openai_chat" | "gemini_native" | (string & {});
+export const MODEL_CHANNEL_PROTOCOLS = ["anthropic_messages", "openai_responses", "openai_chat", "gemini_native"] as const;
+
+export type ModelChannelCredentialMode = "hub_managed" | "none" | (string & {});
+export const MODEL_CHANNEL_CREDENTIAL_MODES = ["hub_managed", "none"] as const;
+
+export type ModelChannelAuthMode = "api_key" | "bearer" | (string & {});
+export const MODEL_CHANNEL_AUTH_MODES = ["api_key", "bearer"] as const;
+
+/**
+ * Credential slot metadata for a model channel. Never carries secret values.
+ */
+export interface ModelChannelCredential {
+  mode: ModelChannelCredentialMode;
+  required?: boolean;
+  auth?: ModelChannelAuthMode;
+  allow_reference?: boolean;
+  key_hint?: string;
+}
+
+/**
+ * One static protocol endpoint declared in the manifest for a non-dynamic model channel.
+ */
+export interface ModelChannelStaticEndpoint {
+  protocol: ModelChannelProtocol;
+  base_url?: string;
+  api?: boolean;
+}
+
+/**
+ * A live model channel backed by an extension. Metadata stays synced with the hub while credentials remain sealed on
+ * the hub.
+ */
+export interface ModelChannelItem {
+  id: ModelChannelContributionID;
+  name: string;
+  description?: string;
+  dynamic?: boolean;
+  default_channel_name?: string;
+  protocols: ModelChannelProtocol[];
+  supports_direct_api?: boolean;
+  base_url?: string;
+  endpoints?: ModelChannelStaticEndpoint[];
+  models?: ProviderModel[];
+  credential?: ModelChannelCredential;
+  config_keys?: string[];
+  adopt_launchers?: string[];
 }
 
 export interface APIItem {
@@ -5549,6 +5633,19 @@ export interface ConnectorKBItem {
   body_hash?: string;
   /** The item's text (a document as Markdown, a meeting's transcript), bounded by the source. */
   content?: string;
+  /** The document's summary, as kb.get shows it. */
+  summary?: string;
+  /**
+   * The document's information category, a lowercase slug (a value that is not one is left out). health, finance,
+   * relationships, emotion and legal_id make it sensitive.
+   */
+  category?: string;
+  /** The document carries sensitive information: reads follow sensitive-information gating. */
+  sensitive?: boolean;
+  /** When the content last changed at the source (kb.recent's by_modified). */
+  modified_at?: string;
+  /** The store's: who owns a controlled document (kb.put_doc). A connector's is ignored. */
+  writer?: ConnectorKBDocWriter;
   /** Every place the content was read from. */
   sources?: ConnectorKBSourceRef[];
   importance?: string;
@@ -5582,6 +5679,15 @@ export interface ConnectorKBProvenance {
   by: string;
   at: string;
   evidence?: ConnectorKBEvidence[];
+}
+
+/**
+ * Who owns a controlled knowledge-base document and the digest of its last write (kb.put_doc).
+ */
+export interface ConnectorKBDocWriter {
+  by: string;
+  sum: string;
+  at: string;
 }
 
 export interface ConnectorKBEvidence {
@@ -6220,6 +6326,19 @@ export interface KBEntry {
   relevance: number;
   tags?: string[];
   updated: string;
+  /**
+   * When the entity was last modified on disk (for recordings: meta.updated, advancing when minutes or summary are
+   * rewritten; for controlled docs: last write time). Absent when unset or from an older hub.
+   */
+  modified_at?: string;
+  /** Entity revision counter when present (recordings and documents). */
+  revision?: number;
+  /** Recording minutes version counter; absent on non-recordings or recordings without minutes. */
+  minutes_version?: number;
+  /** Controlled document category (for example health or finance); absent on other kinds or uncategorized items. */
+  category?: string;
+  /** True when a controlled document is gated as sensitive information. */
+  sensitive?: boolean;
   /** A project's short / long · status, a chat's dm / group… */
   extra?: string;
   /** A chat's source (lark, mail, wechat, github…); a document's, meeting's or event's connector (#8872). */
@@ -6245,7 +6364,9 @@ export interface KBEntry {
 
 /**
  * kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds: one feed for a
- * curation pass. Read a chat's text with kb.day, anything else with kb.get.
+ * curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true, filtering and
+ * descending ordering use modified_at (falling back to updated) so redone historical minutes or updated periodic
+ * documents are discovered incrementally.
  */
 export interface KBRecentParams {
   /** An RFC 3339 time. */
@@ -6257,6 +6378,8 @@ export interface KBRecentParams {
   /** 0 is 50. */
   limit?: number;
   offset?: number;
+  /** When true, filter and sort by modified_at (falling back to updated) instead of updated. */
+  by_modified?: boolean;
 }
 
 export interface KBRecentResult {
@@ -6856,6 +6979,58 @@ export interface KBPutRecordingResult {
 }
 
 /**
+ * A controlled document's stable ASCII slug (1-120 bytes, [a-zA-Z0-9._-], starting and ending with alphanumeric,
+ * without '..').
+ */
+export type KBDocID = string & { readonly __brand: "KBDocID" };
+/** A KBDocID from its raw string. */
+export function kBDocID(raw: string): KBDocID {
+  return raw as KBDocID;
+}
+
+/**
+ * kb.put_doc (kb.write): create or idempotently update the extension's own controlled document under docs/<id>.json
+ * (for periodic health/finance summaries and structured notes). Only the owning writer may update it
+ * (permission_denied otherwise). Sensitive categories (health, finance, relationships, emotion, legal_id)
+ * automatically mark sensitive=true and follow sensitive-information gating on read.
+ */
+export interface KBPutDocParams {
+  /** Stable traversal-safe slug identifying the document. */
+  id: KBDocID;
+  title: string;
+  /** Short summary exposed on list/detail views. */
+  summary?: string;
+  /** Document body (Markdown or plain text, at most 512 KiB). */
+  body: string;
+  /** Optional lowercase slug (for example health or finance). Known sensitive categories force sensitive=true. */
+  category?: string;
+  tags?: string[];
+  /** Marks the document sensitive; forced true for sensitive categories. */
+  sensitive?: boolean;
+  /** Optional RFC 3339 period/event timestamp; defaults to now on create and is preserved on update when omitted. */
+  at?: string;
+  /** Slugs of existing projects to link. */
+  projects?: string[];
+  /** Optional optimistic concurrency guard (0 requires creation; mismatch returns conflict). */
+  expected_revision?: number;
+}
+
+export interface KBPutDocResult {
+  id: KBDocID;
+  /** 1 when created, incremented on each content/metadata change. */
+  revision: number;
+  created?: boolean;
+  /** The normalized payload matched the last write; nothing was written. */
+  unchanged?: boolean;
+  /** Effective sensitive state stored on the document. */
+  sensitive?: boolean;
+  /** Normalized category stored on the document. */
+  category?: string;
+  /** Last modification timestamp. */
+  modified_at?: string;
+}
+
+/**
  * kb.owner takes nothing.
  */
 export interface KBOwnerParams {
@@ -7199,6 +7374,136 @@ export interface ModelRefusal {
   /** The upstream's reason: refusal (a refusal stop or part) or content_filter. */
   stop_reason?: string;
   usage: ModelUsage;
+}
+
+export interface ModelChannelDescribeParams {
+  contribution: ModelChannelContributionID;
+  channel?: string;
+  known_etag?: string;
+}
+
+export type ModelChannelSpecState = "ready" | "unconfigured" | "unchanged";
+export const MODEL_CHANNEL_SPEC_STATES: readonly ModelChannelSpecState[] = ["ready", "unconfigured", "unchanged"];
+
+/** A ModelChannelSpecState this app does not know, kept as it came. */
+export interface UnknownModelChannelSpecState {
+  unknown: string;
+}
+
+/** A raw ModelChannelSpecState: one this app knows, or UnknownModelChannelSpecState with the raw value. */
+export function parseModelChannelSpecState(raw: string): ModelChannelSpecState | UnknownModelChannelSpecState {
+  const known = MODEL_CHANNEL_SPEC_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownModelChannelSpecState = { unknown: raw };
+  return unknown;
+}
+
+export interface ModelChannelEndpointSpec {
+  protocol: ModelChannelProtocol;
+  base_url?: string;
+  api?: boolean;
+}
+
+export type ModelChannelDiscoverRefresh = "manual" | "save" | (string & {});
+export const MODEL_CHANNEL_DISCOVER_REFRESHS = ["manual", "save"] as const;
+
+export interface ModelChannelDiscoverSpec {
+  path: string;
+  protocol?: ModelChannelProtocol;
+  refresh?: ModelChannelDiscoverRefresh;
+}
+
+export type ModelChannelPolicyMode = "fixed" | "passthrough" | (string & {});
+export const MODEL_CHANNEL_POLICY_MODES = ["fixed", "passthrough"] as const;
+
+export interface ModelChannelPolicySpec {
+  mode: ModelChannelPolicyMode;
+  discover?: ModelChannelDiscoverSpec;
+}
+
+export type ModelChannelEdgeTier = "native" | "bridged_stable" | "bridged_experimental" | (string & {});
+export const MODEL_CHANNEL_EDGE_TIERS = ["native", "bridged_stable", "bridged_experimental"] as const;
+
+export type ModelChannelEffortVia = "param" | "model_suffix" | "none" | (string & {});
+export const MODEL_CHANNEL_EFFORT_VIAS = ["param", "model_suffix", "none"] as const;
+
+export interface ModelChannelEdgeSpec {
+  protocol: ModelChannelProtocol;
+  tier: ModelChannelEdgeTier;
+  wire_model?: string;
+  effort_via?: ModelChannelEffortVia;
+  warnings?: string[];
+}
+
+export interface ModelChannelModelCaps {
+  tools?: boolean;
+  thinking?: boolean;
+  thinking_text?: boolean;
+  images?: boolean;
+}
+
+export interface ModelChannelEffortWire {
+  via: ModelChannelEffortVia;
+  map?: Record<string, string>;
+}
+
+export interface ModelChannelModelSpec {
+  canonical: string;
+  name?: string;
+  efforts?: string[];
+  default_effort?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  family?: string;
+  caps?: ModelChannelModelCaps;
+  effort_wire?: ModelChannelEffortWire;
+  quota_pool?: string;
+  edges?: ModelChannelEdgeSpec[];
+}
+
+export type ModelChannelQuotaProvider = "claude" | "codex" | "antigravity" | "auto" | (string & {});
+export const MODEL_CHANNEL_QUOTA_PROVIDERS = ["claude", "codex", "antigravity", "auto"] as const;
+
+export interface ModelChannelQuotaSpec {
+  source: string;
+  provider: ModelChannelQuotaProvider;
+}
+
+export type ModelChannelAliasAPI = "messages" | "responses" | "chat" | (string & {});
+export const MODEL_CHANNEL_ALIAS_APIS = ["messages", "responses", "chat"] as const;
+
+export interface ModelChannelDefaultAlias {
+  runtime?: string;
+  api?: ModelChannelAliasAPI;
+  name: string;
+  model?: string;
+  effort?: string;
+  small_model?: string;
+  compact_window?: number;
+  args?: string[];
+}
+
+/**
+ * Live channel metadata returned by model_channel.describe. Never carries API keys or secret headers.
+ */
+export interface ModelChannelSpec {
+  state: ModelChannelSpecState;
+  etag?: string;
+  display_name?: string;
+  base_url?: string;
+  auth?: ModelChannelAuthMode;
+  endpoints?: ModelChannelEndpointSpec[];
+  model_policy?: ModelChannelPolicySpec;
+  models?: ModelChannelModelSpec[];
+  quota?: ModelChannelQuotaSpec;
+  default_aliases?: ModelChannelDefaultAlias[];
+}
+
+export interface ModelChannelChangedEvent {
+  contribution?: ModelChannelContributionID;
+  reason?: string;
 }
 
 /**
@@ -9430,6 +9735,7 @@ export const CALLS: Record<string, Call> = {
   "kb.import_checkpoint": { from: "program", params: "KBImportCheckpointParams", result: "KBImportCheckpointResult" },
   "kb.sent_markers": { from: "program", params: "KBSentMarkersParams", result: "KBSentMarkersResult" },
   "kb.put_recording": { from: "program", params: "KBPutRecordingParams", result: "KBPutRecordingResult" },
+  "kb.put_doc": { from: "program", params: "KBPutDocParams", result: "KBPutDocResult" },
   "event.kb.changed": { from: "hub", params: "KBChangedEvent", event: true },
   "event.kb.forgotten": { from: "hub", params: "KBForgottenEvent", event: true },
   "event.todo.changed": { from: "hub", params: "TodoChangedEvent", event: true },
@@ -9437,6 +9743,8 @@ export const CALLS: Record<string, Call> = {
   "event.leader.changed": { from: "hub", params: "LeaderChangedEvent", event: true },
   "event.leader.report": { from: "hub", params: "LeaderReportEvent", event: true },
   "model.complete": { from: "program", params: "ModelCompleteParams", result: "ModelCompleteResult" },
+  "model_channel.describe": { from: "hub", params: "ModelChannelDescribeParams", result: "ModelChannelSpec" },
+  "model_channel.changed": { from: "program", params: "ModelChannelChangedEvent", event: true },
   "assistant.conversations": { from: "program", params: "AssistantConversationsParams", result: "AssistantConversationsResult" },
   "assistant.messages": { from: "program", params: "AssistantMessagesParams", result: "AssistantMessagesResult" },
   "assistant.memory": { from: "program", params: "AssistantMemoryParams", result: "AssistantMemoryResult" },

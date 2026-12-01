@@ -178,10 +178,14 @@ Because a missing flag means off, every flag a client gates on has to be announc
   passes with `persona_core_only` too: the `core-node`, `core-managers` and `core-other` lanes run the whole suite
   with it ("How to build and run the core alone" below).
 - **At run time**: the settings row `modules` (the `settings` table, as every other setting; no state file) holds
-  `{"disabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
-  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules` and the ones
-  installed extensions may supply, `modapi.ExtensionModules`, on any build) before showing the existing owner approval card; `null` or an empty disabled list
-  restores the default. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
+  `{"disabled": ["<id>", …], "enabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
+  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules`, the opt-in ones
+  of `modapi.OptInModules` and the ones installed extensions may supply, `modapi.ExtensionModules`, on any build) before
+  showing the existing owner approval card; `null` or empty lists restore the default. Every module is on until
+  `disabled` names it, except an **opt-in** module (`modapi.OptInModules`: `execution-pools`), which is off until
+  `enabled` names it; `enabled` takes only opt-in ids, and an id in both lists is refused. A hub that saved execution
+  pools before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
+  `disabled` names it. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
   next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
   manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
@@ -201,9 +205,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   call the root's `init` makes must be such a seam. The only calls allowed otherwise are the root's own
   (`kernel.Provide`) and the binary-only ones below; an entry no longer called fails.
 - **Checked on a running hub**: `python3 scripts/ci/core-only-smoke.py --switched-off <ids>` builds by default, starts
-  a hub on a disposable Postgres, writes the row, restarts and checks the ids are gone (the manager's loaded modules,
-  their flags, programs' extensions, connectors, routes) while every other module stays, then clears the row,
-  restarts and checks they return.
+  a hub on a disposable Postgres, checks every module but the opt-in ones is on, writes the row (enabling the opt-in
+  modules the ids leave out), restarts and checks the ids are gone (the manager's loaded modules, their flags,
+  programs' extensions, connectors, routes) while every other module stays, then writes a row that switches nothing
+  off, restarts and checks they return.
 
 What switched off means, by seam (each port follows `Set.On`; a build without the module provides nothing at all):
 
@@ -221,6 +226,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/knowledgeuihost` | `knowledge-ui` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, days carry no sent marks |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `execution-pools` (the assistant checks the kernel, `poolsOn`) | `execution-pools` | Off by default (opt-in). The pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
 | `server/internal/node/imessageport` | `imessage` | The node answers as a computer without Messages; the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs |
 | `server/internal/node/iphoneport` | `phone-extra` | The node lists no `iphone` program and has none of its methods; the manager drops `iphone` from the node's built-in programs, so it offers and calls no phone control |
 | `server/internal/node/screenport` | `screen-share` | The node offers no screen session: a live screen is the plain relayed stream; the clients hide screen sharing (flag gone) |

@@ -5,10 +5,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { formatDate, t } from "../../i18n";
 import { getFeedState, loadFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { setAgentOpenMode } from "../../lib/agent-open";
 import { closePanel, getPanel } from "../../lib/panel";
 import { loadPages } from "../../lib/lazy-page";
-import { getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
+import { getSession, getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
 import { interactionID } from "../../lib/ids-wire";
 import type { Todo } from "../../lib/todos";
 import { stateName } from "../../lib/state-labels";
@@ -17,7 +18,8 @@ import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
 import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
-import { AssistantActionBar, DOCK_CAPSULE, FeedLineView, TaskDock } from "./Tasks";
+import { AssistantActionBar, DOCK_CAPSULE, FeedLineView } from "./Tasks";
+import { TaskDock } from "./TaskRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(() => loadPages(), 60_000);
@@ -81,6 +83,8 @@ afterEach(() => {
   setAgentOpenMode("panel");
   closePanel();
   reset();
+  resetRoster();
+  resetManagerChoice();
   delete getFeedState().plans[plan.id];
   delete getFeedState().feeds[conversation];
   delete getFeedState().taskCards[conversation];
@@ -132,7 +136,7 @@ describe("Assistant Needs you / In progress trays", () => {
   it("shows and answers the step behind a direction's rolled-up Needs you row", async () => {
     const ask = {
       outcome: "decide" as const, asked_at: at, verdict: "Release approval needed", question: "Which release should go out?",
-      recommend: "Preview", options: [{ label: "Preview" }, { label: "Stable" }],
+      recommend: "Preview", options: [{ label: "Preview", leads_to: "" }, { label: "Stable", leads_to: "" }],
     };
     const projectedAsk = { id: `todo:decision@${at}`, home: "todo" as const, kind: "decision" as const, round: at };
     const view = { phase: "needs_you" as const, section: "needs_you" as const, reason: "owner_decides" as const, rank: 0 };
@@ -200,7 +204,7 @@ describe("Assistant Needs you / In progress trays", () => {
       id: "release-review", title: "Release review", origin: "dispatch-chat", quiet: true, created_at: at, updated_at: at,
       supervision: { state: "needs_user", supervisor },
       ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "How should the fix be released?",
-        recommend: "Release and verify", options: [{ label: "Release and verify" }, { label: "Release only" }, { label: "Wait" }] },
+        recommend: "Release and verify", options: [{ label: "Release and verify", leads_to: "" }, { label: "Release only", leads_to: "" }, { label: "Wait", leads_to: "" }] },
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
     };
     moreTodos = [release, { ...release, id: "dismissed-review", decision_review: { review_at: at, dismissal_id: "dismissed" } },
@@ -1207,6 +1211,37 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(writes).toEqual([]);
   });
 
+  it.each([
+    { configuration: "one manager", manager: "assistant", search: "?machine=review-box" },
+    { configuration: "two managers", manager: "review-manager", search: "?machine=review-box&manager=review-manager" },
+  ])("opens the background supervisor outside the paged sessions list with $configuration", async ({ manager, search }) => {
+    const sid = "background-supervisor";
+    const mid = "review-box";
+    const managers = [{ id: "assistant", name: "Persona", online: true }];
+    if (manager !== "assistant") managers.push({ id: manager, name: "Review assistant", online: true });
+    mainChat = conversation;
+    assistantExtra = { background_supervisor: sid };
+    moreInteractions = [{
+      id: "ix-supervisor", machine_id: mid, session_id: sid, manager, kind: "question", created_at: at,
+      questions: [{ question: "Which change should be reviewed?", options: null }],
+    }];
+    await act(async () => {
+      setRoster({ managers, default: "assistant" });
+      chooseManager(manager);
+      Object.assign(getState(), { features: ["sessions_list"] });
+      await refresh();
+    });
+    expect(getState().sessionSummaries.map((session) => session.session_id)).toEqual(["worker"]);
+    expect(getSession(mid, sid)).toBeUndefined();
+
+    const key = `agent:${mid}/${sid}`;
+    act(() => entry("needs").click());
+    await openRows(key);
+    const title = host.querySelector<HTMLButtonElement>(`[data-needs-row="${key}"] button[data-needs-title]`)!;
+    act(() => title.click());
+    expect(opened()).toBe(`/persona/${sid}${search}`);
+  });
+
   it("keeps an expanded task question's free-text draft editable without sending it", async () => {
     moreSessions = [{ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "needs_you", status: "blocked", updated_at: at } as Session];
     moreInteractions = [{ id: "ix-draft", machine_id: "demo", session_id: "worker", kind: "question", questions: [{ question: "Which port?", options: null }] } as Interaction];
@@ -1258,7 +1293,8 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(needs.disabled).toBe(false);
     expect(needs.classList).toContain("text-ink-3");
     expect(needs.querySelector("[aria-hidden]")?.classList).toContain("bg-ink-3");
-    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-accent");
+    // In progress with work going on draws the agents' working arc, not a dot
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
     act(() => needs.click());
     expect(host.textContent).toContain(t("assistant-tasks.tray_empty_pending"));
   });
@@ -1278,9 +1314,10 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(emptyHost.textContent).toContain(t("assistant-tasks.tray_empty_progress"));
     act(() => emptyRoot.unmount());
     emptyHost.remove();
-    // one with work going on is drawn as before
+    // one with work going on is drawn as before: its working arc, never the quiet grey dot
     expect(entry("running").classList).toContain("text-ink");
-    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-accent");
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+    expect(entry("running").querySelector(".bg-ink-3")).toBeNull();
   });
 
   it("closes an open tray on Esc, from its entry or from inside it, with the focus back on the entry and the chat's Esc untouched", () => {
@@ -1734,7 +1771,7 @@ describe("Task rows opened by another conversation (#18618)", () => {
   const decision = (id: string, origin: string, supervisor = origin): Todo => ({
     id, title: `Decide ${id}`, origin, quiet: true, created_at: at, updated_at: at,
     supervision: { state: "needs_user", supervisor },
-    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A" }, { label: "B" }] },
+    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A", leads_to: "" }, { label: "B", leads_to: "" }] },
     view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
   });
 
@@ -1824,5 +1861,43 @@ describe("Task rows opened by another conversation (#18618)", () => {
     const row = needsRow("verify-from-main");
     expect(row.closest("[data-needs-supervisor]")).toBeNull();
     expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: t("sidebar.main_chat") }));
+  });
+
+  it.each([true, false])("surfaces a cross-direction card-less review-only needs_user task with its direction name and review reason (folded=%s)", async (folded) => {
+    mainChat = conversation;
+    assistantExtra = { main_background_folded: folded };
+    moreTodos = [{
+      id: "dir-nocard-review",
+      title: "Approve 50% traffic switch",
+      origin: conversation,
+      quiet: true,
+      effective_direction_id: "dir-release",
+      effective_direction_name: "Release Pipeline",
+      created_at: at,
+      updated_at: at,
+      supervision: {
+        supervisor: "dir-release",
+        state: "needs_user",
+        reviews: [{ at, verdict: "needs_user", reason: "Supervisor escalated without a chat card" }],
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    }];
+    await act(async () => refresh());
+    expect(entry("needs").textContent).toBe(`${label.needs}1`);
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const row = needsRow("dir-nocard-review");
+    expect(row).not.toBeNull();
+    expect(row.textContent).toContain("Supervisor escalated without a chat card");
+    if (folded) {
+      const group = row.closest('[data-needs-supervisor="dir-release"]')!;
+      expect(group).not.toBeNull();
+      expect(group.getAttribute("aria-label")).toBe("Release Pipeline");
+      expect(group.querySelector("h3")?.textContent).toBe("Release Pipeline");
+    } else {
+      expect(row.closest("[data-needs-supervisor]")).toBeNull();
+      const pill = row.querySelector('[data-needs-direction="dir-release"]');
+      expect(pill?.textContent).toBe("Release Pip…");
+      expect(pill?.getAttribute("title")).toBe("Release Pipeline");
+    }
   });
 });

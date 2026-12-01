@@ -530,8 +530,13 @@ func (c *Remote) hitsText(query string, hits []Hit) string {
 	fmt.Fprintf(&b, "含「%s」的消息，最新的在前：\n", query)
 	for _, h := range hits {
 		who := "我"
-		if !h.Message.FromMe && h.Message.Sender != nil {
+		switch {
+		case h.Message.Kind == "event":
+			who = "（群）"
+		case !h.Message.FromMe && h.Message.Sender != nil:
 			who = h.Message.Sender.shown()
+		case !h.Message.FromMe:
+			who = "对方"
 		}
 		fmt.Fprintf(&b, "- [%s] 「%s」[%s] %s：%s\n", c.when(h.Message.At), h.Chat.Name, h.Chat.ID, who, MaskCodes(lineText(h.Message)))
 	}

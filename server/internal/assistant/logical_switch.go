@@ -296,6 +296,9 @@ func (s *Service) beginLogicalSwitch(ctx context.Context, machine, id string, p 
 	if err != nil {
 		return nil, err
 	}
+	if health, bad := s.launcherUnusable(ctx, p.MachineID, p.Launcher); bad {
+		return nil, s.logicalUnhealthyTargetRefusal(ctx, p.MachineID, p.Launcher, health)
+	}
 	p.ConfigDir, err = s.conversationSwitchConfigDir(ctx, target.Engine, p.ConfigDir)
 	if err != nil {
 		return nil, err
@@ -734,6 +737,9 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 			}
 			if err = st.PutConversationHandoff(ctx, c.MachineID, c.SessionID, op.OperationID, handoff); err != nil {
 				return err
+			}
+			if source, fallback := handoffSummaryMeta(handoff); source != "" || fallback != "" {
+				s.recordConversationSwitchSummary(ctx, c.MachineID, c.SessionID, op.OperationID, source, fallback)
 			}
 		}
 		method := "assistant.segment.receipt"
@@ -1266,9 +1272,14 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 		// degrade to a partial handoff carrying any persisted summary instead of blocking failover.
 		if a, ok := c.Active(); ok && (errors.Is(busError(err), apierr.ErrOffline) || errors.Is(busError(err), rpc.ErrClosed) || s.machinePhysicallyOffline(ctx, a.MachineID)) {
 			h.Partial = true
+			h.SummarySource = proto.HandoffSummaryNone
+			h.SummaryFallback = "source machine offline"
 			if history, ok := s.store().(conversationHistoryStore); ok {
 				if source, herr := history.ConversationHistory(ctx, a.MachineID, a.SessionID); herr == nil && source != nil && source.SummaryKnown {
 					h.Summary = strings.TrimSpace(source.Summary)
+					if h.Summary != "" {
+						h.SummarySource = proto.HandoffSummaryPersisted
+					}
 				}
 			}
 			return h, nil
@@ -1290,20 +1301,24 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 			}
 			if source != nil && source.SummaryKnown && strings.TrimSpace(source.Summary) != "" {
 				h.Summary = source.Summary
+				h.SummarySource = proto.HandoffSummaryPersisted
 				return h, nil
 			}
 		}
 	}
 	// The source engine's own compaction result is always preferred. The logical
-	// handoff already reads persisted summaries; ask its active source once too.
+	// handoff already reads persisted summaries; ask its active source live once too,
+	// bypassing any stale empty database summary cache.
 	if a, ok := c.Active(); ok {
 		var source mainHandoff
-		if err = s.physicalHistoryCall(ctx, a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil && strings.TrimSpace(source.Summary) != "" {
+		if err = s.physicalHistoryCall(withLiveHistoryRead(ctx), a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil && strings.TrimSpace(source.Summary) != "" {
 			h.Summary = source.Summary
+			h.SummarySource = proto.HandoffSummaryRuntime
 			return h, nil
 		}
 	}
 	if len(h.Recent) == 0 {
+		h.SummarySource = proto.HandoffSummaryNone
 		return h, nil
 	}
 	page, err := s.logicalHistoryPage(ctx, st, c, historyParams{Limit: 500, LazyImages: true})
@@ -1366,8 +1381,9 @@ func boundLogicalHandoffSummary(h mainHandoff) mainHandoff {
 }
 
 // logicalSummaryTimeout bounds the one attempt a switch makes at a new handoff summary. The summary is a nicety: a
-// switch never waits on the knowledge-processing model past it. A variable so tests can shorten it.
-var logicalSummaryTimeout = 20 * time.Second
+// switch never waits on the knowledge-processing model past it, while giving large histories enough room to finish.
+// A variable so tests can shorten it.
+var logicalSummaryTimeout = 60 * time.Second
 
 // summarizeLogicalHandoff asks run once, within logicalSummaryTimeout, for the handoff's summary. The switch never
 // depends on that model: when it is paused, not set up, fails, answers nothing or does not answer in time, the
@@ -1380,15 +1396,24 @@ func summarizeLogicalHandoff(ctx context.Context, h mainHandoff, previousSummary
 	result, err := waitLogicalSummary(ctx, run)
 	if err == nil && strings.TrimSpace(result.Text) != "" {
 		h.Summary = result.Text
+		h.SummarySource = proto.HandoffSummaryModel
+		h.SummaryFallback = ""
 		h = boundLogicalHandoffSummary(h)
 		return h, "", nil
 	}
 	if ctx.Err() != nil {
 		return h, "", ctx.Err()
 	}
+	fallback := logicalSummaryFallback(err)
 	h.Summary = previousSummary
+	if strings.TrimSpace(previousSummary) != "" {
+		h.SummarySource = proto.HandoffSummaryPrevious
+	} else {
+		h.SummarySource = proto.HandoffSummaryNone
+	}
+	h.SummaryFallback = fallback
 	h.Partial = true
-	return h, logicalSummaryFallback(err), nil
+	return h, fallback, nil
 }
 
 // logicalSummaryFallback says, for the log, why a handoff went without a new summary.
@@ -1435,4 +1460,50 @@ func logicalNodeOperation(c *db.LogicalConversation, operation string) string {
 	data, _ := json.Marshal([3]string{c.MachineID, c.SessionID, operation})
 	digest := sha256.Sum256(data)
 	return "segment-" + hex.EncodeToString(digest[:])
+}
+
+func (s *Service) healthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	b := &s.health
+	b.mu.Lock()
+	s.healthLoadLocked(ctx)
+	var names []string
+	seen := map[string]bool{exclude: true}
+	for _, r := range b.recs {
+		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
+			continue
+		}
+		if r.State == healthOK && !r.unusable() {
+			seen[r.Launcher] = true
+			names = append(names, r.Launcher)
+		}
+	}
+	b.mu.Unlock()
+	slices.Sort(names)
+	if len(names) > 3 {
+		names = names[:3]
+	}
+	return names
+}
+
+func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, launcher string, health LauncherHealth) error {
+	lang := i18n.From(ctx)
+	reason := ""
+	if detail := strings.TrimSpace(clip(oneLine(health.Error), 120)); detail != "" {
+		reason = " (" + detail + ")"
+	}
+	args := i18n.Args{
+		"launcher": launcher,
+		"state":    health.State,
+		"reason":   reason,
+	}
+	key := "assistant-conversation_segments.target_unhealthy"
+	if alts := s.healthyLauncherAlternatives(ctx, machine, launcher); len(alts) > 0 {
+		args["alternatives"] = strings.Join(alts, ", ")
+		key = "assistant-conversation_segments.target_unhealthy_alternatives"
+	}
+	return &rpc.Error{
+		Code:    CodeBadRequest,
+		Message: i18n.T(lang, key, args),
+		Data:    json.RawMessage(`{"delivered":"none","reason":"launcher_unhealthy"}`),
+	}
 }

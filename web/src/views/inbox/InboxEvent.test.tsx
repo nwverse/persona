@@ -50,7 +50,7 @@ vi.mock("../../lib/extension-slots", () => ({ useInboxItemPlace: () => undefined
 vi.mock("../../lib/translate", () => ({ useTranslatePrefs: () => ({ enabled: false }), hubTranslation: () => undefined, translatesChat: () => false, translatesMail: () => false, languageName: () => "" }));
 
 import type { InboxItem } from "../../lib/inbox";
-import { resetInboxForTests, shortTime, useInbox } from "../../lib/inbox";
+import { itemKey, resetInboxForTests, shortTime, useInbox } from "../../lib/inbox";
 import { inboxReturnTo } from "../../lib/inbox-nav";
 import { sourceLine } from "../../lib/inbox-page";
 import { rowMeta } from "../../lib/inbox-now";
@@ -62,6 +62,8 @@ import { getState } from "../../lib/store";
 import type { AgentState, Session } from "../../lib/types";
 import { stateName } from "../../lib/state-labels";
 import { toast } from "../../ui/atoms";
+import { closePanel, getPanel } from "../../lib/panel";
+import { SidePanel } from "../SidePanel";
 import { InboxDetail } from "./InboxDetail";
 import { chainIconMeaning, EventBody, EventMark, SuggestionCard } from "./InboxEvent";
 import { InboxList } from "./InboxList";
@@ -131,9 +133,24 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
 });
+// the app's side panel beside the page (App.tsx), for the tests that open a chat item's conversation in it
+let panel: { host: HTMLDivElement; root: Root } | undefined;
+const mountSidePanel = () => {
+  const panelHost = document.createElement("div");
+  document.body.append(panelHost);
+  panel = { host: panelHost, root: createRoot(panelHost) };
+  act(() => panel!.root.render(<SidePanel />));
+  return panelHost;
+};
 afterEach(() => {
+  act(() => closePanel());
   act(() => root.unmount());
   host.remove();
+  if (panel) {
+    act(() => panel!.root.unmount());
+    panel.host.remove();
+    panel = undefined;
+  }
 });
 
 describe("a handoff suggestion in the open Inbox", () => {
@@ -472,11 +489,11 @@ describe("收件箱事件：详情", () => {
     expect(buttons()).toContain("处理对话");
     expect(buttons()).not.toContain("补充说明");
   });
-  it("uses rowMeta without a time and moves Original into the small line; an older item keeps sourceLine and its time", () => {
+  it("uses rowMeta without a time and moves the source control into the small line (查看对话 for a chat); an older item keeps sourceLine and its time", () => {
     const embedded = { ...showcase.items[0], lark: reply.lark };
     act(() => root.render(<InboxDetail item={embedded} loaded />));
     expect(host.querySelector("[data-detail-meta] span")?.textContent).toBe("订单群 · 张三：好的，我看一下新的");
-    expect(host.querySelector("[data-detail-meta] button")?.textContent).toBe("看原文");
+    expect(host.querySelector("[data-detail-meta] button")?.textContent).toBe("查看对话");
     expect(host.querySelector("[data-detail-meta] button")?.getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector('[data-event-body="embedded"]')).toBeNull();
     expect(host.querySelector("[data-event-now]")?.textContent).toContain("等张三确认新报价");
@@ -706,24 +723,37 @@ describe("收件箱事件：详情", () => {
     await press("看处理");
     expect(host.querySelector("[data-event-body]")).not.toBeNull();
   });
-  it("a Feishu item starts collapsed; Original mounts its chat and a chain entry focuses its message (#3262)", async () => {
+  it("a Feishu item starts with its chat closed; 查看对话 opens it in the side panel and a chain entry focuses its message (#3262)", async () => {
     const item: InboxItem = { ...reply, lark: { ...reply.lark!, start_position: "102" } };
     const around = () => calls.list.map((c) => c.path).filter((p) => p.includes("around="));
     const reports = () => calls.list.filter((c) => c.method === "POST" && /\/lark\/conversations\/[^/]+\/read(?:\?|$)/.test(c.path));
+    const chatShown = () => {
+      const p = getPanel();
+      return p?.kind === "inbox-chat" && p.key === itemKey(item);
+    };
+    const settle = async () => {
+      await flush();
+      await act(async () => { await vi.dynamicImportSettled(); }); // the panel's body is a lazy chunk
+      await flush();
+    };
+    const panelHost = mountSidePanel();
     act(() => root.render(<InboxDetail item={item} loaded />));
-    await flush();
+    await settle();
     expect(host.querySelector('[data-event-body="embedded"]')).toBeNull();
-    expect(buttons()).toContain("看原文");
-    expect(around()).toEqual([]); // the collapsed chat has not read its conversation
+    expect(buttons()).toContain("查看对话");
+    expect(getPanel()).toBeNull();
+    expect(around()).toEqual([]); // the closed chat has not read its conversation
     expect(reports()).toEqual([]);
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="inbox-original-row-toggle"]')!.click());
-    await flush();
-    expect(host.querySelector('[data-event-body="embedded"]')).not.toBeNull();
+    await settle();
+    expect(chatShown()).toBe(true);
+    expect(panelHost.querySelector("[data-side-panel]")).not.toBeNull();
+    expect(host.querySelector('[data-event-body="embedded"]')).toBeNull(); // beside the event, not under it
     expect(around().at(-1)).toContain("around=102"); // the chat, at the first new message
     const received = host.querySelector('[data-chain-entry="received"]')!;
     await act(async () => received.querySelector("button")!.click());
-    await flush();
-    expect(host.querySelector('[data-event-body="embedded"]')).not.toBeNull(); // the page stays expanded
+    await settle();
+    expect(chatShown()).toBe(true); // the panel stays open
     expect(around().at(-1)).toContain("around=100");
   });
   it.skipIf(!installedMailbox)("a mail item starts collapsed; Original reads and marks its body, then a chain entry opens that UID (#5471)", async () => {
@@ -841,7 +871,7 @@ describe("收件箱事件：列表", () => {
     expect(row(conclusion.id).closest("[data-section]")?.getAttribute("data-section")).toBe("fyi");
     // In progress never folds: no toggle on its title, its rows always shown
     const working = host.querySelector('[data-section="working"]')!;
-    expect(working.querySelector("[aria-expanded]")).toBeNull();
+    expect(working.querySelector("[aria-expanded]:not([data-row-action])")).toBeNull(); // a row's to-do menu is not a fold
     expect(working.querySelector(`[data-item="${waiting.id}"]`)).not.toBeNull();
     expect(host.querySelector('[data-section="action"] [aria-expanded]')).not.toBeNull();
   });

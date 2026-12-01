@@ -25,6 +25,12 @@ interface AgentCreationService {
      * `default` is not read (New Agent reads [newAgentModel]).
      */
     suspend fun launcherList(machineId: String): AssistantLaunchers = AssistantLaunchers(launchers(machineId))
+    /**
+     * [launcherList] for a start in engine [host] (`?host=`, #19313): on a computer with several engines, what a start there
+     * can run (Paseo's providers alone where it is Paseo); null, the computer's default. An implementation without it
+     * answers the default's list, as an older hub does.
+     */
+    suspend fun launcherList(machineId: String, host: String?): AssistantLaunchers = launcherList(machineId)
     suspend fun directories(machineId: String, path: String = ""): AgentDirectories
     suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult
     suspend fun operation(operationId: String): AgentStartResult
@@ -121,8 +127,13 @@ data class AgentWorkspace(
     val online: Boolean? = null,
     val available: Boolean? = null,
     val owned: Boolean? = null,
-    /** The source's workspace pin, independent of Persona's session/project preferences. */
+    /** The source's workspace pin time (Paseo's), independent of Persona's session/project preferences. */
     @SerialName("pinned_at") val pinnedAt: String? = null,
+    /**
+     * A native pin's place among its computer's native pins, 1 first, as the hub orders them (#19323): Paseo's pins and
+     * Orca's, which keep no time, alike. Null from an older hub or for an unpinned workspace.
+     */
+    @SerialName("pin_order") val pinOrder: Int? = null,
 )
 
 /**

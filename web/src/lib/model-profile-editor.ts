@@ -6,7 +6,8 @@ import { EFFORT_LEVELS } from "./providers";
 import { PERMISSION_MODES } from "./session-actions";
 import { validModelId } from "./model-id";
 import type { OrchestratorConfig } from "./launcher-models";
-import type { ModelBinding } from "./model-config";
+import { providerAgent, type ModelBinding, type ModelProvider, type ModelPurpose } from "./model-config";
+import { permissionModesForLauncher, permissionModesForProvider } from "./model-config-execution";
 import { isOrchestratorModelId, normalizeOrchestratorConfig } from "./orchestrator-models";
 import {
   LAUNCHER_MODEL_FIELDS,
@@ -173,8 +174,20 @@ function validProfileValue(value: string): boolean {
 const VALID_SPEEDS = new Set(["", "standard", "fast", "ultrafast"]);
 const VALID_PERMISSION_MODES = new Set<string>(PERMISSION_MODES.map((m) => m.id));
 
+function providerSupportsPermission(providerId: string, mode: string, providers: ModelProvider[], purpose?: ModelPurpose): boolean {
+  // API-only purposes reject this field as launcher-only. A launcher purpose using a Messages API provider remains valid.
+  if (purpose?.kind === "api") return false;
+  const provider = providers.find((item) => item.id === providerId);
+  const agent = providerAgent(provider, providerId);
+  // The hub always offers all five modes for Claude, regardless of a narrowed advertised list.
+  if (agent === "claude") return permissionModesForLauncher(undefined, agent).some((item) => item.id === mode);
+  if (purpose?.id === "inbox.agent") return permissionModesForProvider(purpose, provider, agent).some((item) => item.id === mode);
+  if (provider?.permission_modes?.length) return provider.permission_modes.includes(mode);
+  return permissionModesForLauncher(provider, providerAgent(provider, providerId)).some((item) => item.id === mode);
+}
+
 /** Client-side checks mirroring server/internal/assistant/model_profiles_edit.go so users see clear inline reasons before saving. */
-export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readonly<Record<string, "launcher" | "api" | undefined>>): string[] {
+export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readonly<Record<string, "launcher" | "api" | undefined>>, providers: ModelProvider[] = [], purposes: ModelPurpose[] = []): string[] {
   const problems: string[] = [];
   const name = draft.name.trim();
   if (!name || runeLength(name) > MAX_PROFILE_NAME || /[\r\n\0]/.test(name)) {
@@ -193,8 +206,12 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
       }
     }
     const permissionMode = p.permission_mode.trim();
+    const purpose = purposes.find((item) => item.id === id);
+    const provider = p.provider || purpose?.effective_resolved?.provider || purpose?.effective?.provider || "";
     if (permissionMode && (!validProfileValue(permissionMode) || !VALID_PERMISSION_MODES.has(permissionMode))) {
       problems.push(t("settings-modelprofiles.err_value", { where: id, field: "permission_mode" }));
+    } else if (permissionMode && (provider || purpose?.kind === "api") && !providerSupportsPermission(provider, permissionMode, providers, purpose)) {
+      problems.push(t("settings-modelprofiles.err_permission_provider", { where: id }));
     }
     const pModel = p.model.trim();
     const pOrch = normalizeOrchestratorConfig(p.orchestrator);
@@ -277,6 +294,8 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
       const permissionMode = cand.permission_mode.trim();
       if (permissionMode && (!validProfileValue(permissionMode) || !VALID_PERMISSION_MODES.has(permissionMode))) {
         problems.push(t("settings-modelprofiles.err_value", { where, field: "permission_mode" }));
+      } else if (permissionMode && cand.launcher && !providerSupportsPermission(`launcher.${cand.launcher}`, permissionMode, providers)) {
+        problems.push(t("settings-modelprofiles.err_permission_provider", { where }));
       }
       const speed = cand.speed.trim();
       if (!VALID_SPEEDS.has(speed)) {

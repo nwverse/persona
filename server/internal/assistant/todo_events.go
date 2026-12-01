@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // What the extensions are told of the todos (#5279, docs/extensions/extensions.md "Events"): todo.changed when a todo is created,
@@ -92,7 +93,12 @@ func (m todoMark) eventThread() *assistantwire.TodoEventThread {
 	if !m.bound {
 		return nil
 	}
-	return &assistantwire.TodoEventThread{Channel: m.thread.Channel, ChatID: m.thread.ChatID, ThreadID: m.thread.ThreadID, Title: m.thread.Title}
+	return &assistantwire.TodoEventThread{
+		Channel:  m.thread.Channel,
+		ChatID:   assistantwire.TodoEventChatID(m.thread.ChatID),
+		ThreadID: assistantwire.TodoEventThreadID(m.thread.ThreadID),
+		Title:    m.thread.Title,
+	}
 }
 
 func (m todoMark) eventResponsible() *assistantwire.TodoEventResponsible {
@@ -100,10 +106,10 @@ func (m todoMark) eventResponsible() *assistantwire.TodoEventResponsible {
 		return nil
 	}
 	return &assistantwire.TodoEventResponsible{
-		Kind:      m.responsible.Kind,
+		Kind:      assistantwire.TodoEventResponsibleKind(m.responsible.Kind),
 		Name:      m.responsible.Name,
-		MachineID: m.responsible.MachineID,
-		SessionID: m.responsible.SessionID,
+		MachineID: wireids.MachineID(m.responsible.MachineID),
+		SessionID: wireids.SessionID(m.responsible.SessionID),
 	}
 }
 
@@ -199,8 +205,10 @@ type todoEvents struct {
 	// (todoRetryDelay); a change in between is still told after todoChangedSettle.
 	retryArmed          bool
 	retries             int
-	changedSaved        bool // todoChangedHeldKey holds waiting entries to clear once resolved
-	changedRetryPending bool // held todo.changed entries were restored and need arming once s.todos.mu unlocks
+	changedSaved        bool                        // todoChangedHeldKey holds waiting entries to clear once resolved
+	changedRetryPending bool                        // held todo.changed entries were restored and need arming once s.todos.mu unlocks
+	heldChanged         map[string]savedTodoChanged // currently held todo.changed entries by todo ID
+	changedSaveMu       sync.Mutex                  // serializes PutSetting writes to todoChangedHeldKey
 
 	qmu     sync.Mutex // pending, running, dropped, held, heldArmed, heldTries, heldLoaded
 	pending []queuedTodoNotice
@@ -238,6 +246,7 @@ func (s *Service) todoMarksBaseline(todos map[string]*Todo) {
 	}
 	var (
 		gone         map[string]Todo
+		heldChanged  map[string]savedTodoChanged
 		changedSaved bool
 		retryPending bool
 	)
@@ -254,12 +263,18 @@ func (s *Service) todoMarksBaseline(todos map[string]*Todo) {
 				} else {
 					delete(marks, h.ID)
 				}
-				if h.Gone != nil {
+				if _, stillThere := todos[h.ID]; stillThere {
+					h.Gone = nil
+				} else if h.Gone != nil {
 					if gone == nil {
 						gone = map[string]Todo{}
 					}
 					gone[h.ID] = *h.Gone
 				}
+				if heldChanged == nil {
+					heldChanged = map[string]savedTodoChanged{}
+				}
+				heldChanged[h.ID] = h
 			}
 		}
 	}
@@ -276,6 +291,9 @@ func (s *Service) todoMarksBaseline(todos map[string]*Todo) {
 				}
 			}
 		}
+	}
+	if len(heldChanged) > 0 {
+		e.heldChanged = heldChanged
 	}
 	if changedSaved {
 		e.changedSaved = true
@@ -322,31 +340,97 @@ func (s *Service) loadHeldTodoChanged() []savedTodoChanged {
 	return saved
 }
 
-// saveHeldTodoChanged writes the currently held todo.changed entries under e.flushing; a clean flush with no prior
-// saved entries skips storage altogether.
+func sortedHeldTodoChangedLocked(held map[string]savedTodoChanged) []savedTodoChanged {
+	if len(held) == 0 {
+		return []savedTodoChanged{}
+	}
+	ids := make([]string, 0, len(held))
+	for id := range held {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]savedTodoChanged, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, held[id])
+	}
+	return out
+}
+
+// saveHeldTodoChanged writes the currently held todo.changed entries; a clean flush with no prior saved entries skips
+// storage altogether.
 func (s *Service) saveHeldTodoChanged(held []savedTodoChanged) {
 	st := s.store()
 	if st == nil {
 		return
 	}
 	e := &s.tevents
+	e.changedSaveMu.Lock()
+	defer e.changedSaveMu.Unlock()
 	e.mu.Lock()
-	needWrite := len(held) > 0 || e.changedSaved
+	if len(held) == 0 {
+		e.heldChanged = nil
+	} else {
+		next := make(map[string]savedTodoChanged, len(held))
+		for _, item := range held {
+			if item.Gone == nil {
+				if t, ok := e.gone[item.ID]; ok {
+					cp := t
+					item.Gone = &cp
+				}
+			}
+			next[item.ID] = item
+		}
+		e.heldChanged = next
+	}
+	needWrite := len(e.heldChanged) > 0 || e.changedSaved
+	snap := sortedHeldTodoChangedLocked(e.heldChanged)
 	e.mu.Unlock()
 	if !needWrite {
 		return
 	}
-	if held == nil {
-		held = []savedTodoChanged{}
-	}
 	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
 	defer cancel()
-	if err := st.PutSetting(ctx, todoChangedHeldKey, held); err != nil {
+	if err := st.PutSetting(ctx, todoChangedHeldKey, snap); err != nil {
 		s.logf("todos: save held todo.changed: %v", err)
 		return
 	}
 	e.mu.Lock()
-	e.changedSaved = len(held) > 0
+	e.changedSaved = len(snap) > 0
+	e.mu.Unlock()
+}
+
+// todoGonePersist attaches a deleted todo's snapshot to any already-held todo.changed entry immediately so a restart
+// before the next flush still has evidence to judge the deletion.
+func (s *Service) todoGonePersist(gone *Todo) {
+	if !s.todoEventsOn() || gone == nil {
+		return
+	}
+	st := s.store()
+	if st == nil {
+		return
+	}
+	e := &s.tevents
+	e.changedSaveMu.Lock()
+	defer e.changedSaveMu.Unlock()
+	e.mu.Lock()
+	item, ok := e.heldChanged[gone.ID]
+	if !ok || item.Gone != nil {
+		e.mu.Unlock()
+		return
+	}
+	cp := *gone
+	item.Gone = &cp
+	e.heldChanged[gone.ID] = item
+	snap := sortedHeldTodoChangedLocked(e.heldChanged)
+	e.mu.Unlock()
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	defer cancel()
+	if err := st.PutSetting(ctx, todoChangedHeldKey, snap); err != nil {
+		s.logf("todos: save held todo.changed: %v", err)
+		return
+	}
+	e.mu.Lock()
+	e.changedSaved = len(snap) > 0
 	e.mu.Unlock()
 }
 
@@ -474,6 +558,9 @@ func (s *Service) todoFlush() {
 				e.gone[id] = t
 				cp := t
 				item.Gone = &cp
+			} else if t, ok := e.gone[id]; ok {
+				cp := t
+				item.Gone = &cp
 			}
 			e.mu.Unlock()
 			heldChanged = append(heldChanged, item)
@@ -482,15 +569,15 @@ func (s *Service) todoFlush() {
 		switch {
 		case there && !known:
 			s.todoQueue(todoNotice{event: assistantwire.EventTodoChanged, params: assistantwire.TodoChangedEvent{
-				ID: id, Title: now.title, Thread: now.eventThread(), Done: now.done, Supervisor: now.supervisor, Kind: now.kind,
+				ID: wireids.TodoID(id), Title: now.title, Thread: now.eventThread(), Done: now.done, Supervisor: now.supervisor, Kind: assistantwire.TodoChangedEventKind(now.kind),
 				Responsible: now.eventResponsible(), ExternalRun: now.eventExternalRun(), What: assistantwire.TodoCreated}})
 		case there && now != was:
 			s.todoQueue(todoNotice{event: assistantwire.EventTodoChanged, params: assistantwire.TodoChangedEvent{
-				ID: id, Title: now.title, Thread: now.eventThread(), Done: now.done, Supervisor: now.supervisor, Kind: now.kind,
+				ID: wireids.TodoID(id), Title: now.title, Thread: now.eventThread(), Done: now.done, Supervisor: now.supervisor, Kind: assistantwire.TodoChangedEventKind(now.kind),
 				Responsible: now.eventResponsible(), ExternalRun: now.eventExternalRun(), What: assistantwire.TodoUpdated}})
 		case !there:
 			s.todoQueue(todoNotice{event: assistantwire.EventTodoChanged, params: assistantwire.TodoChangedEvent{
-				ID: id, Title: was.title, Thread: was.eventThread(), Done: was.done, Supervisor: was.supervisor, Kind: was.kind,
+				ID: wireids.TodoID(id), Title: was.title, Thread: was.eventThread(), Done: was.done, Supervisor: was.supervisor, Kind: assistantwire.TodoChangedEventKind(was.kind),
 				Responsible: was.eventResponsible(), ExternalRun: was.eventExternalRun(), What: assistantwire.TodoDeleted}})
 		}
 	}
@@ -546,9 +633,11 @@ func (s *Service) todoDecisionEvent(row db.TodoDecisionRow) {
 		return
 	}
 	s.todoQueue(todoNotice{event: assistantwire.EventTodoDecision, params: assistantwire.TodoDecisionEvent{
-		ID: row.TodoID, Title: m.title, Thread: m.eventThread(),
-		Decision: assistantwire.TodoEventDecision{ID: row.ID, Question: row.Question, Choice: row.Choice, Reason: row.Reason,
-			Source: row.Source, SupersedesID: row.SupersedesID}}})
+		ID: wireids.TodoID(row.TodoID), Title: m.title, Thread: m.eventThread(),
+		Decision: assistantwire.TodoEventDecision{
+			ID: assistantwire.TodoEventDecisionID(row.ID), Question: row.Question, Choice: row.Choice, Reason: row.Reason,
+			Source: row.Source, SupersedesID: assistantwire.TodoEventDecisionID(row.SupersedesID),
+		}}})
 }
 
 // todoQueue keeps the todos' writes independent of a slow or disconnected bus: one worker hands the hub what waits, in

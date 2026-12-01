@@ -20,6 +20,7 @@ import (
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"/api/v1/extensions/-/web-shells",
 	"/api/v1/admin/extensions",
 	"/api/v1/admin/extensions/",
 	"/api/v1/plugins",
@@ -73,11 +74,13 @@ var KeptRoutes = []string{
 	"/api/v1/extensions/-/widgets",
 	"/api/v1/extensions/-/shortcuts",
 	"/api/v1/extensions/-/triage-templates",
+	"/api/v1/extensions/-/web-shells",
 }
 
 // Headers the hub sets on a relayed request: who asked, as its auth found it. Any the client sent are dropped.
 const (
 	HeaderHub            = "X-Persona-Hub"
+	HeaderClient         = "X-Persona-Client"          // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
 	HeaderDevice         = "X-Persona-Device"          // the device token's id ("" for the master token)
 	HeaderDeviceName     = "X-Persona-Device-Name"     // its name
 	HeaderRole           = wire.HeaderRole             // full | answer | extension | … (the Go SDK has it too)
@@ -238,6 +241,9 @@ type Report struct {
 	// Looks are the looks of the extensions that are on (docs/extensions/extensions.md "Avatars"), with their files: the hub serves
 	// them as persona packages beside its own.
 	Looks []LookPackage `json:"looks,omitempty"`
+	// WebShells are lightweight descriptors of enabled extensions' static Web/Desktop shells (docs/extensions/extensions.md "Web shells", #15396).
+	// File bytes stay out of Report to remain well below bus.MaxMessage; the hub fetches a bundle on demand via HubWebShellBundle.
+	WebShells []WebShellRef `json:"web_shells,omitempty"`
 	// BotIdentities identify enabled bots for cross-manager conflict warnings. Never include credentials.
 	BotIdentities []BotIdentity `json:"bot_identities,omitempty"`
 	// EventsDeclared: APIs carry the types each extension declares for api.broadcast (APIPrefix.Events), and the hub
@@ -283,6 +289,42 @@ type LookPackage struct {
 	Files         map[string][]byte `json:"files"`
 }
 
+// WebShellRef is one extension's validated static Web/Desktop shell descriptor (metadata + content digest only).
+type WebShellRef struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          wire.WebShellItem `json:"item"`
+	Digest        string            `json:"digest"`
+}
+
+// WebShellBundle is HubWebShellBundle's answer: the validated static files of one web shell.
+type WebShellBundle struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          wire.WebShellItem `json:"item"`
+	Digest        string            `json:"digest"`
+	Files         map[string][]byte `json:"files"`
+}
+
+// WebShellView is an installed Web/Desktop shell entry as Web Settings lists it.
+type WebShellView struct {
+	Extension     string          `json:"extension"`
+	ExtensionName string          `json:"extension_name"`
+	Version       string          `json:"version"`
+	ID            wire.WebShellID `json:"id"`
+	Key           string          `json:"key"`
+	Name          string          `json:"name"`
+	Description   string          `json:"description,omitempty"`
+	Manager       string          `json:"manager,omitempty"`
+}
+
+// WebShellsResponse is the JSON answer of GET /api/v1/extensions/-/web-shells.
+type WebShellsResponse struct {
+	WebShells []WebShellView `json:"web_shells"`
+}
+
 // APIPrefix is one extension's part of the API. Receipts: the sends under it the hub keeps a receipt for, as for its
 // own (GET /api/v1/ops/{id}).
 type APIPrefix struct {
@@ -325,6 +367,8 @@ const (
 	// HubAudit: Audit → {}: a request of an extension's token the hub refused, for that extension's audit in its manager
 	// (plugin_audit). The manager takes the actions below only.
 	HubAudit = "audit"
+	// HubWebShellBundle: {extension, id} → WebShellBundle: read one validated web shell's static bundle on demand.
+	HubWebShellBundle = "web_shell.bundle"
 )
 
 // What the hub records with HubAudit (Audit.Action).
@@ -368,6 +412,9 @@ const (
 	// HubMachinesStatus: {extension, request} → wire.MachinesStatusResult: returns the current connection and
 	// confirmation status of a computer.
 	HubMachinesStatus = "machines.status"
+	// HubViewLinkMint: {ttl_seconds?} → {token, expires_at}: mints a short-lived read-only view link token
+	// (jv_...) for owner-only private channel links; cannot be exchanged for a permanent credential.
+	HubViewLinkMint = "auth.view_link"
 )
 
 // MethodAccept: {id} → {}: the hub holds a request for the manager (a relayed route): it dials the relay with the id.

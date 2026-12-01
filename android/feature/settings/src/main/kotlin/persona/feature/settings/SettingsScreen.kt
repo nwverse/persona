@@ -485,6 +485,12 @@ private fun SettingsPageContent(
     val hubUpdates = services.hubUpdates.takeUnless { services.demo }
     fun checkUpdate() { scope.launch { updateController.check(manual = true) } }
     fun open(destination: SettingsPage) = openPage(destination)
+    val updateValue = when {
+        busy -> stringResource(R.string.settings_update_checking)
+        installing -> stringResource(R.string.settings_update_installing)
+        update != null -> stringResource(R.string.settings_update_found)
+        else -> null
+    }
     // The first group's pages while the current assistant is offline (several assistants): what it has can't be read or
     // changed now, so they say so, as its inbox and to-dos do, rather than look empty or failed (docs/assistant/managers.md).
     if (assistant.offline != null && isAssistantSettingsPage(page)) AssistantOfflinePage(page, assistant, back) else when (page) {
@@ -628,10 +634,13 @@ private fun SettingsPageContent(
             onReady = { page = "hubs" }, onDiagnostics = { pairingDiagnostics = true }, diagnostics = services.diagnostics,
             onBack = { page = "hubs" }, skipWelcome = true, attempts = services.pairingAttempts)
         "diag" -> DiagnosticsScreen(services, onBack = back, onPairing = { open(SettingsPage.Pairing) }, footer = deviceFeedback)
+        "general" -> GeneralSettingsPage(services, translationValue, updateValue, detailKey, ::open, back, deviceFeedback)
+        "advanced" -> AdvancedSettingsPage(services, detailKey, ::open, back, deviceFeedback)
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             item { deviceFeedback() }
         }
+        "sidebar-pages" -> SidebarPagesSettingsPage(services.sidebarNavigation, services.sidebarOrganizerPages, onBack = back)
         "language" -> LanguagePage(onBack = back, footer = deviceFeedback)
         "persona" -> JListPage(title = stringResource(R.string.settings_avatar_title), onBack = back) {
             item { PersonaSettings(demo = services.demo) }
@@ -701,12 +710,7 @@ private fun SettingsPageContent(
         } else SettingsHomePage(
             services, searchQuery, { searchQuery = it }, extensionsAvailable, inboxSources, extensionSummary, channelsAvailable, channelList,
             knowledgeSelectionAvailable, connection, translationValue, hubUpdateStatus,
-            when {
-                busy -> stringResource(R.string.settings_update_checking)
-                installing -> stringResource(R.string.settings_update_installing)
-                update != null -> stringResource(R.string.settings_update_found)
-                else -> null
-            }, detailKey, ::open, onNavigate, onClose, onDemo, onExitDemo, footer = {
+            updateValue, detailKey, ::open, onNavigate, onClose, onDemo, onExitDemo, footer = {
                 if (paired) JButton(stringResource(R.string.settings_disconnect_forget), { confirmDisconnect = true },
                     Modifier.fillMaxWidth().padding(top = Tokens.Space.section), kind = JButtonKind.Destructive, enabled = !deviceState.busy)
                 deviceFeedback()
@@ -786,12 +790,34 @@ fun ReadinessScreen(
         refresh()
         try { sessions.refresh() } catch (error: CancellationException) { throw error } catch (_: Exception) { }
     }
+    var backgroundExpanded by rememberSaveable { mutableStateOf(false) }
+    val (primaryItems, deferredItems) = remember(items, notificationsOnly, backgroundOnly) {
+        partitionReadinessItems(items, notificationsOnly = notificationsOnly, backgroundOnly = backgroundOnly)
+    }
+    fun openItem(item: ReadyItem, requestNotifications: Boolean) {
+        when {
+            requestNotifications -> {
+                val firstRequest = !preferences.getBoolean("notification-requested", false)
+                preferences.edit().putBoolean("notification-requested", true).apply()
+                notificationRequested = true
+                if (firstRequest) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            item.id == "local-network" && PairingLocalNetwork.missing(context) &&
+                !preferences.getBoolean("local-network-requested", false) -> {
+                preferences.edit().putBoolean("local-network-requested", true).apply()
+                localNetwork.launch(PairingLocalNetwork.Permission)
+            }
+            else -> if (!PhoneReadiness.open(context, item.targets)) {
+                testMessage = R.string.settings_ready_open_failed
+            }
+        }
+    }
     fun finish(later: Boolean) {
         items.filter { !notificationsOnly || it.id == "notifications" || it.id.startsWith("channel") }.forEach { item ->
-            val decision = when {
-                item.satisfied == true -> "verified"
-                item.satisfied == null && preferences.getBoolean(item.id, false) -> "confirmed"
-                else -> "skipped"
+            val decision = when (item.satisfied) {
+                true -> "verified"
+                false -> "skipped"
+                null -> "guided"
             }
             records.record(item.id, decision)
         }
@@ -834,48 +860,35 @@ fun ReadinessScreen(
                 SettingsCaption(stringResource(R.string.settings_ready_about))
             }
         }
-        items(items.filter { !notificationsOnly || it.id == "notifications" || it.id.startsWith("channel") }, key = { it.id }) { item ->
+        items(primaryItems, key = { it.id }) { item ->
             val skipped = remember(item.id, revision) { records.skipped(item.id) }
-            val confirmed = remember(item.id, revision) { preferences.getBoolean(item.id, false) }
-            val status = when (item.satisfied) { true -> Status.Unread; false -> Status.NeedsYou; null -> Status.Unknown }
-            JCard(Modifier.padding(bottom = Tokens.Space.m), status = status) {
-                Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                    Text(item.title, style = PersonaTheme.type.headline, color = PersonaTheme.palette.ink)
-                    StatusLabel(status, text = stringResource(when (item.satisfied) {
-                        true -> R.string.settings_ready_satisfied
-                        false -> R.string.settings_ready_needs_setup
-                        null -> if (confirmed) R.string.settings_ready_confirmed else R.string.settings_ready_needs_confirm
-                    }))
-                    if (skipped && item.satisfied != true && !confirmed) SettingsCaption(stringResource(R.string.settings_ready_skipped_note))
-                    SettingsCaption(item.detail)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                        val requestNotifications = shouldRequestNotificationPermission(item, Build.VERSION.SDK_INT, notificationRequested)
-                        Action(stringResource(if (requestNotifications) R.string.settings_ready_allow_notifications else R.string.settings_ready_open)) {
-                            when {
-                                requestNotifications -> {
-                                    val firstRequest = !preferences.getBoolean("notification-requested", false)
-                                    preferences.edit().putBoolean("notification-requested", true).apply()
-                                    notificationRequested = true
-                                    if (firstRequest) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                }
-                                item.id == "local-network" && PairingLocalNetwork.missing(context) &&
-                                    !preferences.getBoolean("local-network-requested", false) -> {
-                                    preferences.edit().putBoolean("local-network-requested", true).apply()
-                                    localNetwork.launch(PairingLocalNetwork.Permission)
-                                }
-                                else -> if (!PhoneReadiness.open(context, item.targets)) {
-                                    testMessage = R.string.settings_ready_open_failed
-                                }
-                            }
-                        }
-                        if (item.satisfied == null) Action(stringResource(if (confirmed) R.string.settings_ready_undo_confirm else R.string.settings_ready_mark_done)) {
-                            preferences.edit().putBoolean(item.id, !confirmed).apply()
-                            records.record(item.id, if (confirmed) "pending" else "confirmed"); revision++
-                        }
-                        if (item.satisfied != true && !confirmed) Action(stringResource(if (skipped) R.string.settings_ready_unskip else R.string.settings_ready_skip)) {
-                            records.record(item.id, if (skipped) "pending" else "skipped"); revision++
-                        }
-                    }
+            val requestNotifications = shouldRequestNotificationPermission(item, Build.VERSION.SDK_INT, notificationRequested)
+            ReadinessItemCard(
+                item = item,
+                skipped = skipped,
+                requestNotifications = requestNotifications,
+                onOpen = { openItem(item, requestNotifications) },
+                onToggleSkip = { records.record(item.id, if (skipped) "pending" else "skipped"); revision++ },
+            )
+        }
+        if (deferredItems.isNotEmpty()) {
+            item("background-disclosure") {
+                ReadinessBackgroundDisclosure(
+                    deferredItems = deferredItems,
+                    expanded = backgroundExpanded,
+                    onToggle = { backgroundExpanded = !backgroundExpanded },
+                )
+            }
+            if (backgroundExpanded) {
+                items(deferredItems, key = { it.id }) { item ->
+                    val skipped = remember(item.id, revision) { records.skipped(item.id) }
+                    ReadinessItemCard(
+                        item = item,
+                        skipped = skipped,
+                        requestNotifications = false,
+                        onOpen = { openItem(item, requestNotifications = false) },
+                        onToggleSkip = { records.record(item.id, if (skipped) "pending" else "skipped"); revision++ },
+                    )
                 }
             }
         }

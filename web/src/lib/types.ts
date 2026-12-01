@@ -198,6 +198,8 @@ export interface SessionCapabilities {
   /** Returning to before a user message, with optional native file restoration. */
   rewind?: boolean;
   rewind_code?: boolean;
+  /** In-place bubble editing and read-only history branches (#18238). */
+  edit_in_place?: boolean;
   /** A Claude outside Persona's terminals with Persona's plugin: your own messages go in as your input while it rests
    *  (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). Absent from older nodes. */
   plugin_input?: boolean;
@@ -227,6 +229,8 @@ export interface WorkState {
    *  (the closeout says merged and it is not) carries it with an empty `phase`. */
   closeout?: Closeout;
   interaction_id?: string;
+  /** The owner deferred the work-card decision (wire state in server/internal/hub/sessions_list.go). */
+  deferred?: boolean;
   /** The hub's triage found the turn done before anybody looked at it, less than three hours ago: listed as Just
    *  finished (lib/agent-groups.ts justFinished, docs/protocol/agent-states.md "Just finished", #9751). Older hubs
    *  never send it. */
@@ -514,6 +518,10 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Monotonic timestamp when this Agent session's archive state last changed. */
+  archive_changed_at?: string;
+  /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
+  archive_source?: ArchiveSource;
   /** Manager-owned visibility policy; recording and direct session access remain available. */
   hidden_by_directory?: boolean;
   /** The user-defined labels of an assistant conversation (docs/assistant/assistant.md "Conversation tags"), newest
@@ -550,6 +558,12 @@ export interface Session {
   runtime_fallback?: string;
   /** The last compaction the user asked for in an assistant conversation (POST …/compact, #1727). */
   compaction?: Compaction;
+  /** Guest room conversation: rewind and in-place edit degrade to Edit as new (#18238). */
+  guest?: boolean;
+  /** Conversation is actively switching engine or segment (#18238). */
+  switching?: boolean;
+  /** Logical conversation has queued inputs waiting to flush (#18238). */
+  pending_input?: boolean;
 }
 
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).
@@ -831,8 +845,104 @@ export interface Item {
   injected?: Injected;
   /** Display provenance, independent of the model-facing role. Unknown kinds remain non-user sources. */
   source?: MessageSource;
+  /** Earlier than the latest compaction boundary: cannot be rewound or edited in place (#18238). */
+  before_compact?: boolean;
+  /** Belongs to a retired segment before an engine or machine switch: cannot be rewound or edited in place (#18238). */
+  retired_segment?: boolean;
+  /** Prior edited/rewound versions anchored at this active user item (#18238). */
+  branch_group?: BranchGroup;
+  /** Archived branch location returned by session.item fallback when an item was moved off the active branch (#18238). */
+  branch_ref?: BranchRef;
   /** Client-only promotion evidence transferred from a removed Fold.supervision_user during an overlapping merge. */
   supervisionUser?: boolean;
+}
+
+export type BranchKind = "edit" | "rewind";
+export type BranchSource = "hub" | "node" | (string & {});
+
+/** One selectable version inside a BranchGroup switcher ("‹ 1/2 ›", #18238). */
+export interface BranchVersion {
+  branch_id?: string;
+  version_index: number;
+  current?: boolean;
+  item_id?: string;
+  kind?: BranchKind;
+  preview?: string;
+  item_count?: number;
+  created_at?: string;
+  source?: BranchSource;
+}
+
+/** Overlaid on an active user Item when prior edited/rewound versions exist at its anchor (#18238). */
+export interface BranchGroup {
+  group_id: string;
+  anchor_item_id: string;
+  current_index: number;
+  total: number;
+  versions: BranchVersion[];
+}
+
+/** A detached rewound tail branch with no replacement message yet (#18238). */
+export interface BranchSummary {
+  branch_id: string;
+  group_id: string;
+  anchor_item_id: string;
+  kind: BranchKind;
+  preview?: string;
+  item_count: number;
+  created_at?: string;
+  source?: BranchSource;
+}
+
+/** Locates an archived item inside its read-only historical branch (#18238). */
+export interface BranchRef {
+  branch_id: string;
+  group_id: string;
+  version_index: number;
+  total: number;
+}
+
+/** Records who or what last archived or restored an Agent session. */
+export interface ArchiveSource {
+  kind: string;
+  action?: string;
+  client?: string;
+  device?: string;
+  tool?: string;
+  extension?: string;
+  session_id?: string;
+  todo_id?: string;
+  reason?: string;
+}
+
+/** A feed entry returned inside a read-only historical branch payload (#18238). */
+export interface BranchFeedItem {
+  id: string;
+  conversation?: string;
+  at?: string;
+  kind: string;
+  ref?: string;
+  after_item_id?: string;
+  title?: string;
+  body?: Record<string, unknown>;
+}
+
+/** Response of GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{branch_id} (#18238). */
+export interface BranchPayload {
+  branch_id: string;
+  group_id: string;
+  anchor_item_id?: string;
+  replaced_item_id?: string;
+  superseded_by_item_id?: string;
+  version_index: number;
+  kind: BranchKind;
+  source?: BranchSource;
+  read_only: boolean;
+  partial?: boolean;
+  item_count?: number;
+  created_at?: string;
+  items: Item[];
+  feed?: BranchFeedItem[];
 }
 
 /** A Claude Code model_refusal_* record (server proto.ModelRefusal) as the hub gives it: its known fields, values as
@@ -896,8 +1006,12 @@ export interface ItemsPage {
   history?: string;
   to_seq?: number;
   from_seq?: number;
-  /** Degraded durable-history fallback when the live source read failed or the machine is offline. */
+  /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh pages can be partial. */
   partial?: boolean;
+  /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
+  fallback?: boolean;
+  /** Detached rewound branches at the tail when no replacement message has been sent yet (#18238). */
+  tail_branches?: BranchSummary[];
 }
 
 export interface Question {
@@ -1229,7 +1343,6 @@ export interface AssistantInfo extends TodoReadMetadata {
   timeline_highlights?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
-  work_guide?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

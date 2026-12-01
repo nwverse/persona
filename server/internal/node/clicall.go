@@ -146,6 +146,12 @@ func (n *Node) localAssistantRoots() map[int]string {
 // MCP server is `personad mcp` too), nil for one this node runs itself.
 func (n *Node) mcpSession(c net.Conn, req sockRequest) (string, bool, *runtimeConn) {
 	if !req.Assistant {
+		if bound, ok := n.assistantCaller(c); ok {
+			// A process spawned for an assistant conversation (including an attested origin:inbox worker)
+			// must never strip its session identity or origin by setting assistant=false. Keep assistant=false
+			// (no privilege escalation) while locking session_id to the OS-verified conversation.
+			return n.canonicalAssistantSession(bound), false, nil
+		}
 		return req.SessionID, false, nil
 	}
 	pid, err := peerPID(c)
@@ -185,10 +191,39 @@ func (n *Node) mcpAssistantOf(pid int, err error, parent func(int) (int, error),
 	if id, ok := assistantIn(line, n.localAssistantRoots()); ok {
 		return id, nil, true
 	}
-	if h := n.runtimes.assistantIn(line); h != nil && n.runtimeMayName(h, session) {
-		return session, h, true
+	if h := n.runtimes.assistantIn(line); h != nil {
+		// When the caller descends from a verified runtime assistant worker PID, force-bind to that worker's own
+		// session (ignoring any caller-supplied session_id) just like localAssistantRoots(), closing cross-session
+		// PERSONA_SESSION_ID spoofing from shells spawned inside an origin:inbox or ordinary assistant worker.
+		if workerSession, ok := n.runtimeWorkerInLine(h, line, parent); ok {
+			return workerSession, h, true
+		}
+		if n.runtimeMayName(h, session) {
+			return session, h, true
+		}
 	}
 	return "", nil, false
+}
+
+// runtimeWorkerInLine returns the session of the nearest verified assistant worker of h present in process lineage
+// line, ignoring any self-reported session ID.
+func (n *Node) runtimeWorkerInLine(h *runtimeConn, line []int, parent func(int) (int, error)) (string, bool) {
+	if h == nil || len(line) == 0 {
+		return "", false
+	}
+	roots := map[int]string{}
+	for _, w := range n.runtimes.assistantWorkers() {
+		if w.host != h {
+			continue
+		}
+		if strictDescendant(w.pid, w.runtimePID, parent) && n.runtimeAssistantChat(h, w.session) {
+			roots[w.pid] = w.session
+		}
+	}
+	if len(roots) == 0 {
+		return "", false
+	}
+	return assistantIn(line, roots)
 }
 
 // runtimeWorkerCaller: the process at the other end of c is session's own, when runtime rt reported the worker that
@@ -308,24 +343,43 @@ func (n *Node) mayCall(cwd, tool string) bool {
 // task_plan, the decisions of the Agent's own to-do, …). A call that names no known Agent session gets the assistant's
 // check below, unchanged; no Agent-side exception grants connector access.
 func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
+	boundAsst, isAsstCaller := n.assistantCaller(c)
 	if slices.Contains(callerTools, req.Name) {
-		session, assistant := n.cliAgentCaller(req), false
-		if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
-			claimed := req.SessionID
-			if claimed == "" && req.CodexThreadID != "" {
-				claimed = session
-			}
-			session, assistant = n.a2aCaller(c, req, claimed)
-			if session == "" {
-				msg := "A2A requires a verified local session"
-				if isOnePasswordReadTool(req.Name) {
-					msg = req.Name + " requires a verified local Persona session"
+		session, assistant := "", false
+		if isAsstCaller {
+			// Check OS-verified assistant lineage before cliAgentCaller so an assistant or origin:inbox
+			// worker can never spoof another pane or Codex thread via request parameters. Non-A2A agent
+			// callerTools (task_plan, todo_decisions, …) stay unrouted here so they hit the assistant
+			// refusal below (#12096) instead of borrowing a forged pane.
+			if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
+				session, assistant = n.a2aCaller(c, req, "")
+				if session == "" {
+					msg := "A2A requires a verified local session"
+					if isOnePasswordReadTool(req.Name) {
+						msg = req.Name + " requires a verified local Persona session"
+					}
+					return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
 				}
-				return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
 			}
-		} else if session == "" && c != nil {
-			if pid, err := peerPID(c); err == nil {
-				session, _ = n.runtimeAgentCaller(lineage(pid, parentPID), "")
+		} else {
+			session = n.cliAgentCaller(req)
+			if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
+				claimed := req.SessionID
+				if claimed == "" && req.CodexThreadID != "" {
+					claimed = session
+				}
+				session, assistant = n.a2aCaller(c, req, claimed)
+				if session == "" {
+					msg := "A2A requires a verified local session"
+					if isOnePasswordReadTool(req.Name) {
+						msg = req.Name + " requires a verified local Persona session"
+					}
+					return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
+				}
+			} else if session == "" && c != nil {
+				if pid, err := peerPID(c); err == nil {
+					session, _ = n.runtimeAgentCaller(lineage(pid, parentPID), req, "")
+				}
 			}
 		}
 		if session != "" {
@@ -337,6 +391,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				"assistant": assistant, "guest": n.guestOf(session) != nil}
 			n.putMCPCallerCwd(c, params, session)
 			n.putSourcePermission(c, params, session, req.Name, req.Args)
+			if origin := n.assistantOrigin(session); origin != "" {
+				params["origin"] = origin
+			}
 			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 			}
@@ -347,10 +404,10 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			return proto.ErrorResult(proto.ToolErrorUnavailable, "task_spawn is not available: no Agent session is known for this pane or Codex thread", 0)
 		}
 	}
-	session, ok := n.assistantCaller(c)
-	if !ok {
+	if !isAsstCaller {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的", 0)
 	}
+	session := boundAsst
 	n.mu.Lock()
 	cwd := ""
 	p := n.procs[session]
@@ -415,9 +472,9 @@ func (n *Node) a2aCaller(c net.Conn, req sockRequest, claimed string) (string, b
 func (n *Node) a2aAgentCallerOf(pid int, parent func(int) (int, error), req sockRequest, claimed string) string {
 	line := lineage(pid, parent)
 	// A process inside a connected local runtime's tree (such as Antigravity's companion -> agy acp ->
-	// mcp-proxy.mjs / run_command) stays scoped to that runtime so it cannot pivot into another runtime,
-	// Codex thread, or ancestor pane.
-	if id, inRuntime := n.runtimeAgentCaller(line, claimed); inRuntime {
+	// mcp-proxy.mjs / run_command, or Antigravity Desktop's language_server -> run_command / mcp)
+	// stays scoped to that runtime so it cannot pivot into another runtime, Codex thread, or ancestor pane.
+	if id, inRuntime := n.runtimeAgentCaller(line, req, claimed); inRuntime {
 		return id
 	}
 	envThread := outermostCodexThread(line)
@@ -580,11 +637,17 @@ func (n *Node) liveCodexAgentForThread(thread string) string {
 }
 
 // runtimeAgentCaller binds a connected local runtime's non-assistant Agent process (e.g., Antigravity's
-// mcp-proxy.mjs / personad mcp or run_command shell calling personad tool) to the session owned by that
-// runtime. It walks strictly below the runtime process outermost-first so a shell's runtime-injected
+// mcp-proxy.mjs / personad mcp or run_command shell calling personad tool, or Antigravity Desktop's
+// language_server -> run_command / direct MCP child) to the session owned by that runtime.
+// It walks strictly below the runtime/host process outermost-first so a shell's runtime-injected
 // conversation binding cannot be overridden by deeper child processes.
-func (n *Node) runtimeAgentCaller(line []int, claimed string) (string, bool) {
+func (n *Node) runtimeAgentCaller(line []int, req sockRequest, claimed string) (string, bool) {
 	h, runtimeIdx := n.runtimes.localIn(line)
+	if h == nil || runtimeIdx <= 0 {
+		if hosts := n.agyDesktopHostPIDs(); len(hosts) > 0 {
+			h, runtimeIdx = n.runtimes.localAgyDesktopIn(line, hosts)
+		}
+	}
 	if h == nil || runtimeIdx <= 0 {
 		return "", false
 	}
@@ -601,6 +664,22 @@ func (n *Node) runtimeAgentCaller(line []int, claimed string) (string, bool) {
 		if sid := runtimeEnvSessionID(env); sid != "" {
 			id = sid
 			break
+		}
+	}
+	// A shared MCP stdio server spawned directly by a verified desktop host process (runtimeIdx == 1,
+	// no intermediate user shell) may supply a per-call conversation ID from MCP tools/call _meta.
+	if req.MCPConversationID != "" {
+		if !h.isAgyRuntime() || runtimeIdx != 1 {
+			if id == "" {
+				return "", true
+			}
+			if metaID := n.runtimeAgySession(h, req.MCPConversationID); metaID != id {
+				return "", true
+			}
+		} else if id == "" {
+			id = n.runtimeAgySession(h, req.MCPConversationID)
+		} else if metaID := n.runtimeAgySession(h, req.MCPConversationID); metaID != id {
+			return "", true
 		}
 	}
 	if id == "" || !n.runtimes.owns(h, id) {
@@ -621,7 +700,8 @@ func (h *runtimeConn) isAgyRuntime() bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.hello.Runtime == agyRuntimeID || h.hello.Agent == agyAgent
+	return h.hello.Runtime == agyRuntimeID || h.hello.Agent == agyAgent ||
+		h.hello.Runtime == agyDesktopRuntimeID || h.hello.Agent == agyDesktopRuntimeID
 }
 
 func (n *Node) runtimeAgySession(h *runtimeConn, raw string) string {

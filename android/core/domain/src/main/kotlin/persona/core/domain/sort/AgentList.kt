@@ -53,7 +53,7 @@ data class AgentListSettings(
     val heldSeen: Map<String, AgentSeenPlace> = emptyMap(),
 ) {
     private val nativePinnedWorkspaces by lazy {
-        workspaces.filter { it.inRepositoryCatalog && it.nativePinTime != null }
+        workspaces.filter { it.inRepositoryCatalog && it.nativePin != null }
             .mapTo(mutableSetOf()) { it.repoWorkspaceKey }
     }
 
@@ -373,7 +373,7 @@ fun buildFlatAgentList(
             fun quiet(members: List<AgentSession>) = !quick && members.none(::stays)
             fun section(id: String, title: CoreText, members: List<AgentSession>, level: RepoLevel, under: String?, machineFolded: Boolean,
                         tree: AgentWorktree? = null, online: Boolean = true): AgentListGroup {
-                val nativePinned = tree?.pinnedAt != null
+                val nativePinned = tree?.pin != null
                 val carriesWorkspace = level == RepoLevel.Repository && tree?.workspace?.source == "herdr"
                 val isQuiet = !nativePinned && !carriesWorkspace && quiet(members)
                 val rows = ordered(members)
@@ -393,7 +393,7 @@ fun buildFlatAgentList(
             }
             val shownWorkspaces = live.mapNotNull { it.session.repoWorkspaceKey() }.toSet()
             val catalog = settings.workspaces.filter { w ->
-                w.inRepositoryCatalog && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
+                (w.inRepositoryCatalog || w.isPinnedOrcaWorktree) && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
                     ((!quick && settings.query.isEmpty()) || w.repoWorkspaceKey in shownWorkspaces)
             }
             val knownRows = roots.filter { !it.session.assistant && !it.session.archived }.groupBy { it.session.machineId }
@@ -406,9 +406,9 @@ fun buildFlatAgentList(
                 val machineFolded = "machine/${machine.id}" in settings.folded
                 // "Recently updated": the busy repositories by their latest agent (iOS `RepoTree` under `AgentSort.updated`).
                 val repos = agentRepos(members, workspaces, mapOf(machine.id to machine.home), knownRows[machine.id].orEmpty()).let { all ->
-                    if (latest) all.sortedWith(compareByDescending<AgentRepo> { it.pinnedAt }.thenBy { quiet(it.members) }
+                    if (latest) all.sortedWith(compareBy(PinsFirst) { it: AgentRepo -> it.pin }.thenBy { quiet(it.members) }
                         .thenByDescending { repo -> repo.members.mapNotNull { it.sortDate }.maxOrNull() }.thenBy { it.id })
-                    else all.sortedWith(compareByDescending<AgentRepo> { it.pinnedAt }.thenBy { quiet(it.members) })
+                    else all.sortedWith(compareBy(PinsFirst) { it: AgentRepo -> it.pin }.thenBy { quiet(it.members) })
                 }
                 if (repos.isEmpty()) return@mapNotNull null
                 val groups = repos.flatMap { repo ->
@@ -419,7 +419,7 @@ fun buildFlatAgentList(
                         val tree = repo.worktrees.single()
                         listOf(section(tree.id, repoTitle(repo.name), repo.members, RepoLevel.Repository, null, machineFolded,
                             tree = tree.takeIf { it.workspace?.source == "herdr" }, online = machine.online))
-                    } else if (repo.pinnedAt == null && repo.worktrees.none { it.workspace?.source == "herdr" } && quiet(repo.members)) {
+                    } else if (repo.pin == null && repo.worktrees.none { it.workspace?.source == "herdr" } && quiet(repo.members)) {
                         listOf(section(repo.id, repoTitle(repo.name), repo.members, RepoLevel.Repository, null, machineFolded))
                     } else listOf(AgentListGroup(repo.id, repoTitle(repo.name), emptyList(), emptyList(), repo.id in settings.folded,
                         stateCounts = stateCounts(repo.members.filter { it.seenPlace == null }),

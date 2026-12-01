@@ -64,13 +64,13 @@ func (s *Recordings) followupRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	// A trimmed recording keeps chars in meta.json with its transcript gone, so its only material is its minutes (an
 	// all-day one past recording_days keeps its recap and no minutes: nothing to seed a follow-up with).
-	case (rec.Chars == 0 || rec.Trimmed()) && !writersOf(e).HasMinutes(rec.ID):
+	case (rec.Chars == 0 || rec.Trimmed()) && !writersOf(e).HasMinutes(string(rec.ID)):
 		apierr.WriteCode(w, http.StatusConflict, codeNoMaterial, i18n.Err("assistant-meeting.no_material"))
 		return
 	}
 	ctx, cancel := meetingSendCtx(r)
 	defer cancel()
-	conv, created, err := s.followupSend(ctx, e, rec.ID, msg)
+	conv, created, err := s.followupSend(ctx, e, string(rec.ID), msg)
 	if err != nil {
 		writeSendError(w, err)
 		return
@@ -195,14 +195,14 @@ func (s *Recordings) followupFound(ctx context.Context, id string, f *recordingw
 func (s *Recordings) followupSeed(ctx context.Context, e *kb.Engine, rec recordingwire.Recording, m recordingwire.Meeting, text string) string {
 	loc := s.location(ctx)
 	d := prompts.MeetingFollowupSeed{Title: feedMeetingName(rec, loc), Started: rec.StartedAt.In(loc).Format("2006-01-02 15:04 MST"),
-		RecordingID: rec.ID, Trimmed: rec.Trimmed(), Text: text}
+		RecordingID: string(rec.ID), Trimmed: rec.Trimmed(), Text: text}
 	if rec.Calendar != nil {
 		d.Calendar = oneLine(rec.Calendar.Title)
 	}
 	if m.Private != nil {
 		d.PrivateSet, d.Private = true, *m.Private
 	}
-	if mins, err := e.Store.ReadMinutes(rec.ID); err == nil {
+	if mins, err := e.Store.ReadMinutes(string(rec.ID)); err == nil {
 		d.Minutes = strings.TrimSpace(mins.Markdown)
 	}
 	if rec.Trimmed() {
@@ -211,7 +211,7 @@ func (s *Recordings) followupSeed(ctx context.Context, e *kb.Engine, rec recordi
 	// The photos still listed: their words after the minutes, the room's notes on them with the room thread. One the
 	// owner deleted is in neither (a follow-up made before keeps its copy).
 	budget := followupPhotoRunes
-	for _, p := range meetingPhotos(e.PhotoTexts(rec.ID)) {
+	for _, p := range meetingPhotos(e.PhotoTexts(string(rec.ID))) {
 		if n := utf8.RuneCountInString(p.Text); n > budget {
 			p.Text, d.PhotosCut = cutRunes(p.Text, budget), true
 		}
@@ -223,7 +223,7 @@ func (s *Recordings) followupSeed(ctx context.Context, e *kb.Engine, rec recordi
 			d.Notes = append(d.Notes, p)
 		}
 	}
-	if l, _, err := writersOf(e).LiveRead(rec.ID); err == nil {
+	if l, _, err := writersOf(e).LiveRead(string(rec.ID)); err == nil {
 		d.Topics = meetingTopics(l.Topics)
 		for _, h := range l.Highlights { // at their place in the transcript below
 			d.Highlights = append(d.Highlights, prompts.MeetingHighlight{At: meetingClock(h.At), Text: oneLine(h.Text)})
@@ -239,7 +239,7 @@ func (s *Recordings) followupSeed(ctx context.Context, e *kb.Engine, rec recordi
 		}
 	}
 	var lines []string
-	for _, sg := range recordingwire.MeetingLines(e.Store.RecordingSegments(rec.ID)) { // Persona's echo is not the meeting's (#5905)
+	for _, sg := range recordingwire.MeetingLines(e.Store.RecordingSegments(string(rec.ID))) { // Persona's echo is not the meeting's (#5905)
 		lines = append(lines, "["+meetingClock(sg.Start)+"] "+oneLine(sg.Text))
 	}
 	d.Transcript, d.Cut = cutMiddle(strings.Join(lines, "\n"), followupTranscriptRunes)

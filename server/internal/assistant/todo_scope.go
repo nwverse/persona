@@ -487,7 +487,8 @@ func (s *Service) todoDecisionVerdict(n todoNotice) todoVerdict {
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return todoUntold
 		}
-		return s.todoVerdicts(ctx, []string{p.ID}, nil, nil)[p.ID]
+		id := p.ID.String()
+		return s.todoVerdicts(ctx, []string{id}, nil, nil)[id]
 	case assistantwire.LeaderReportEvent:
 		return s.leaderReportVerdict(p)
 	default:

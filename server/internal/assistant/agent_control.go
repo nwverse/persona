@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -84,38 +85,29 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	if err != nil {
 		return "", err
 	}
-	if c.Assistant {
-		return "", fmt.Errorf("that is an assistant conversation, not a coding agent: it is the user's to stop")
-	}
 	then := strings.TrimSpace(a.Then)
-	if c.SourceKind != "" && (c.Capabilities == nil || !c.Capabilities.Interrupt || then != "" && !c.Capabilities.Send) {
-		return "", fmt.Errorf("this agent can only be read: %s", c.ReadOnlyReason)
-	}
-	if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
+	if err := s.interruptRefusal(ctx, self, am, c, then); err != nil {
 		return "", err
 	}
-	if stoppedAgent(c) { // read-only (#4754): nothing runs to stop; a resume is agent_send's (#8099)
-		return "", fmt.Errorf("%s has already stopped: nothing to interrupt, and nothing was sent. To go on with it and its "+
-			"context, use agent_send with resume true and resume_why; otherwise start a replacement: for its task, task_plan "+
-			"with continues (the task's todo id) and continues_why; for work on no task, agent_start", agentLabel(c))
+	ownedFollowUp := then != "" && s.ensureTodosLoaded(ctx) == nil && s.ownedAgentFollowUp(ctx, machine, self, am, c)
+	if ownedFollowUp {
+		c, err = s.ownedInterruptTarget(ctx, machine, self, am, c)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		summary := i18n.T(s.lang(ctx), "assistant-tasks.interrupt_summary", i18n.Args{"agent": agentLabel(c), "machine": am.Name})
+		if then != "" {
+			summary += "\n\n" + then
+		}
+		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agent_interrupt", then, summary, args); err != nil {
+			return "", err
+		} else if !ok {
+			return outboundNotDone(outcome, "The user declined on the phone: the agent goes on as it was.", "the agent goes on as it was"), nil
+		}
 	}
-	if err := s.exitAllowed(ctx, self, am, c, then, 0); err != nil { // refused before the turn is stopped or the user asked
-		return "", err
-	}
-	summary := i18n.T(s.lang(ctx), "assistant-tasks.interrupt_summary", i18n.Args{"agent": agentLabel(c), "machine": am.Name})
-	if then != "" {
-		summary += "\n\n" + then
-	}
-	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agent_interrupt", then, summary, args); err != nil {
-		return "", err
-	} else if !ok {
-		return outboundNotDone(outcome, "The user declined on the phone: the agent goes on as it was.", "the agent goes on as it was"), nil
-	}
-	// Check again after approval, since the task assignment can change while the phone is waiting.
-	if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
-		return "", err
-	}
-	if err := s.exitAllowed(ctx, self, am, c, then, 0); err != nil {
+	// The task assignment can change while the phone is waiting.
+	if err := s.interruptRefusal(ctx, self, am, c, then); err != nil {
 		return "", err
 	}
 	// Only a turn under way is stopped: an agent still starting has none yet (then is queued for it, as agent_send does).
@@ -157,7 +149,17 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	// closed agent is resumed first (as agent_send does), which can take minutes.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
-	if err := s.externalSessionRefusal(sctx, self, am, c); err != nil {
+	// The task or the target's privacy space can change while the stop lands. The task assignment is checked first, so
+	// a task closed meanwhile is named as such; an owned follow-up then always gets its supervision and privacy recheck
+	// (#19173), and the assignment is checked again on the session that recheck read. All of it before anything is sent.
+	err = s.externalSessionRefusal(sctx, self, am, c)
+	if err == nil && ownedFollowUp && working {
+		c, err = s.ownedInterruptTarget(sctx, machine, self, am, c)
+		if err == nil {
+			err = s.externalSessionRefusal(sctx, self, am, c)
+		}
+	}
+	if err != nil {
 		if working && !over {
 			return "", fmt.Errorf("the stop was requested, but the new instruction was withheld: %w", err)
 		}
@@ -205,6 +207,33 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 			"What it did already is not undone.", agentLabel(c), am.Name), nil
 	}
 	return fmt.Sprintf("Stopped %s on %s and sent the new instruction. What it did already is not undone.", agentLabel(c), am.Name), nil
+}
+
+func (s *Service) interruptRefusal(ctx context.Context, self string, am Device, c proto.Session, then string) error {
+	if c.Assistant {
+		return fmt.Errorf("that is an assistant conversation, not a coding agent: it is the user's to stop")
+	}
+	if c.SourceKind != "" && (c.Capabilities == nil || !c.Capabilities.Interrupt || then != "" && !c.Capabilities.Send) {
+		return fmt.Errorf("this agent can only be read: %s", c.ReadOnlyReason)
+	}
+	if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
+		return err
+	}
+	if stoppedAgent(c) { // read-only (#4754): nothing runs to stop; a resume is agent_send's (#8099)
+		return fmt.Errorf("%s has already stopped: nothing to interrupt, and nothing was sent. To go on with it and its "+
+			"context, use agent_send with resume true and resume_why; otherwise start a replacement: for its task, task_plan "+
+			"with continues (the task's todo id) and continues_why; for work on no task, agent_start", agentLabel(c))
+	}
+	return s.exitAllowed(ctx, self, am, c, then, 0)
+}
+
+func (s *Service) ownedInterruptTarget(ctx context.Context, machine, self string, am Device, c proto.Session) (proto.Session, error) {
+	current, known := s.session(ctx, am.ID, c.SessionID)
+	if !known || current.Assistant || current.HiddenByDirectory() || current.IsDeleted() || runSpace(current) != runSpace(c) ||
+		!s.ownedAgentFollowUp(ctx, machine, self, am, current) {
+		return proto.Session{}, errors.New("the Agent's supervision or privacy space changed; nothing was sent")
+	}
+	return current, nil
 }
 
 // interruptLanded waits up to interruptSettleWait for the agent's session to stop reading as working, after it was asked
@@ -1134,7 +1163,33 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
+		if a.PR != "" {
+			repair, _ := json.Marshal(map[string]any{"id": t.ID, "role": "delivery", "urls": []string{a.PR}})
+			detail := i18n.T(s.lang(ctx), "assistant-tasks.delivery_pr_unlinked") + "\n" + clip(a.PR, 2048) + "\n" + err.Error() + "\ntodo_repository_links_add " + string(repair)
+			_, signalErr := s.reportNow(ctx, t, machine, session, upReportBlocked, detail, []string{clip(a.PR, 2048)}, 0, 0, now, true)
+			if signalErr != nil {
+				return "", errors.Join(err, signalErr)
+			}
+		}
 		return "", err
+	}
+	receipt := ""
+	if a.PR != "" {
+		if store, ok := s.store().(todoRepositoryStore); ok {
+			set, readErr := store.TodoRepositories(ctx, t.ID)
+			if readErr != nil {
+				return "", readErr
+			}
+			for _, row := range set.Repositories {
+				for _, link := range row.Links {
+					role, _ := repository.NormalizeLinkRole(link.Role)
+					if link.Kind == "pull_request" && role == repository.LinkRoleDelivery && sameReplyPR(link.CanonicalURL, a.PR) {
+						raw, _ := json.Marshal(map[string]any{"todo_id": t.ID, "revision": set.Revision, "delivery_pr": link.CanonicalURL, "role": role})
+						receipt = "\ndelivery_pr_binding: " + string(raw)
+					}
+				}
+			}
+		}
 	}
 	evidence := make([]string, 0, len(a.Evidence))
 	for _, e := range a.Evidence {
@@ -1157,14 +1212,14 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		answer, queued := s.reportLater(ctx, t, machine, session, text, evidence, byMode, now)
 		if queued {
 			s.clearSpawnedDone(machine, session)
-			return answer, nil
+			return answer + receipt, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
 		res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
 		}
-		return prefix + res, err
+		return prefix + res + receipt, err
 	}
 	res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, immediate)
 	if err == nil {
@@ -1177,7 +1232,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if notUrgent {
 		res = "urgent only applies to a question (kind question); this was sent as usual. " + res
 	}
-	return res, err
+	return res + receipt, err
 }
 
 // reportLater keeps a question the agent said can wait without waking its supervisor. An active reporting conversation

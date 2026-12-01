@@ -150,6 +150,7 @@ export function ModelPicker({ models, model, followed = {}, defaultLabel, ownMod
             )}
             <IconButton icon="retry" label={t("ui-modelpicker.reload")} size={24} iconSize={12} disabled={loading} onClick={onReload} />
           </div>
+          {/* the rows' 4 px corners: the box's 8 px less the list's 4 px padding (concentric) */}
           <div role="listbox" aria-label={t("ui-modelpicker.list_label")} className="max-h-[min(50vh,360px)] overflow-y-auto p-1">
             {showDefault && <ModelRow name={followLabel} detail={defaultDetail(all, followed)} note={defaultModel(all)?.description} selected={!picked && !unlisted} onPick={() => onPick("")} />}
             {unlisted && !query.trim() && <ModelRow name={modelName({ id: unlisted })} note={typing ? t("ui-modelpicker.typed") : t("ui-modelpicker.current_unlisted")} selected onPick={() => onPick(unlisted)} mono />}
@@ -205,7 +206,7 @@ export function ModelPicker({ models, model, followed = {}, defaultLabel, ownMod
                   type="button"
                   data-testid="model-picker-other"
                   onClick={() => setEntering(true)}
-                  className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12.5px] text-ink-2 transition-colors hover:bg-hover hover:text-ink pointer-coarse:min-h-11"
+                  className="flex h-8 w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12.5px] text-ink-2 transition-colors hover:bg-hover hover:text-ink pointer-coarse:min-h-11"
                 >
                   <Icon name="keyboard" size={13} className="shrink-0 text-ink-3" />
                   <span className="min-w-0 flex-1 truncate">{otherLabel}</span>
@@ -230,7 +231,7 @@ function ModelRow({ name, detail, note, badge, selected, onPick, mono }: { name:
       aria-selected={selected}
       onClick={onPick}
       title={note}
-      className={cx("flex min-h-8 w-full items-center gap-2 rounded-[6px] px-2 py-1 text-left outline-none transition-colors focus-visible:shadow-[0_0_0_1px_var(--line-strong)]", selected ? "bg-accent-tint" : "hover:bg-hover")}
+      className={cx("flex min-h-8 w-full items-center gap-2 rounded-[4px] px-2 py-1 text-left outline-none transition-colors focus-visible:shadow-[0_0_0_1px_var(--line-strong)]", selected ? "bg-accent-tint" : "hover:bg-hover")}
     >
       <span className={cx("min-w-0 truncate text-[12.5px]", hasSecondary && "max-w-[60%]", selected ? "font-medium text-accent-ink" : "text-ink", mono && "font-mono")}>{name}</span>
       {detail ? <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-3">{detail}</span> : note ? <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-3">{note}</span> : <span className="min-w-0 flex-1" />}

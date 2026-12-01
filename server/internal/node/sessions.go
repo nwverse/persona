@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"os"
@@ -376,6 +377,31 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					if s.UpdatedAt.IsZero() && !runtimeRow.UpdatedAt.IsZero() {
 						s.UpdatedAt = runtimeRow.UpdatedAt
 					}
+					if s.Status != proto.StatusWorking {
+						if s.TurnError == "" {
+							s.TurnError = runtimeRow.TurnError
+						}
+						if s.TurnErrorKind == "" {
+							s.TurnErrorKind = runtimeRow.TurnErrorKind
+						}
+						if s.TurnErrorCode == "" {
+							s.TurnErrorCode = runtimeRow.TurnErrorCode
+						}
+						if s.TurnErrorResetsAt == nil && runtimeRow.TurnErrorResetsAt != nil {
+							resetsAt := *runtimeRow.TurnErrorResetsAt
+							s.TurnErrorResetsAt = &resetsAt
+						}
+						if !s.TurnErrorAfterWork {
+							s.TurnErrorAfterWork = runtimeRow.TurnErrorAfterWork
+						}
+						if !s.TurnErrorResumes {
+							s.TurnErrorResumes = runtimeRow.TurnErrorResumes
+						}
+					}
+					if s.Plan == nil && runtimeRow.Plan != nil {
+						cp := *runtimeRow.Plan
+						s.Plan = &cp
+					}
 					// The companion has already applied the native rewind cut.
 					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
 					n.agyRuntimeTaskLogs(&s, agyConversations[id])
@@ -503,6 +529,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 				s.SetAliases(aliases)
 			}
+		} else if isAgyDesktopRow(*s) {
+			n.enrichAgyDesktopSession(s, out[from:])
 		} else if s.Agent == agyAgent {
 			if !s.IsSubagent {
 				n.refreshAgyCompactions(s.SessionID, isAssistant)
@@ -529,7 +557,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			seen[s.SessionID] = true
 		}
 	}
-	for _, s := range n.claudeSessions(n.liveClaudes(), seen, livePanes) { // claudes outside Persona's panes (claudebg.go)
+	for _, s := range n.claudeSessions(n.liveClaudesIn(pass), seen, livePanes) { // claudes outside Persona's panes (claudebg.go)
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -622,7 +650,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	parents, origins := n.offlineDesktop()
 	linkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
 	linkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
-	linkHerdrChildren(out, agents)             // herdr's sub-agent terminals under the session of the terminal that started them
+	linkHostChildren(out, agents)              // herdr's sub-agent terminals and Orca's workers under the pane that started them
 	linkOrcaBotRuns(out, n.orcaBotHomes())     // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
 	placeClaudeDesktop(out, origins, n.home)   // and in their projects (#8521)
 	n.joinFolderSpaces(out)                    // one folder, one space, whichever app placed a session there (folderspace.go)
@@ -697,8 +725,12 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
 	}
-	s.BypassAvailable, _ = n.canBypassKnown(nil, s.SessionID) // modes.go claudeCanBypass
-	n.modeRestartRow(s)                                       // mode_restart.go
+	if (s.Agent == "" || s.Agent == "claude") && s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
+		s.BypassAvailable, _ = n.canBypassKnownIn(nil, s.SessionID, pass) // modes.go claudeCanBypass
+	} else {
+		s.BypassAvailable = n.hooks.canBypass(s.SessionID)
+	}
+	n.modeRestartRow(s) // mode_restart.go
 	n.ultracodeRow(s, pass)
 	n.wakeEffortChange(s)
 	n.assistantRewindCaps(s, st, pass)
@@ -728,8 +760,71 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		if (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
 			s.Cwd = st.Cwd
 		}
+		if st.IsSubagent && !s.Assistant {
+			n.applySubagentState(s, st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin)
+		}
 	}
 	return st, ok
+}
+
+func (n *Node) applySubagentState(s *proto.Session, parentSID, parentMID, origin string) {
+	if s == nil {
+		return
+	}
+	if s.Status == proto.StatusBlocked {
+		// Preserve #4494: blocked subagents stay surfaced as top-level rows with asking_parent_session_id.
+		if parentSID != "" && s.AskingParentSessionID() == "" {
+			s.SetAskingParentSessionID(parentSID)
+		}
+		return
+	}
+	s.IsSubagent = true
+	if s.ParentSessionID == "" && parentSID != "" {
+		s.ParentSessionID = parentSID
+	}
+	n.mu.Lock()
+	localMid := n.machineID
+	n.mu.Unlock()
+	if parentMID != "" && localMid != "" && parentMID == localMid {
+		parentMID = ""
+	}
+	s.SetSubagentProvenance(
+		cmp.Or(s.ParentMachineID(), parentMID),
+		s.A2ATaskID(),
+		cmp.Or(s.SubagentOrigin(), origin),
+	)
+}
+
+func (n *Node) recordStartSubagent(s *proto.Session, parentSID, parentMID, origin string) {
+	if s == nil || s.SessionID == "" {
+		return
+	}
+	if n.state != nil {
+		found := false
+		n.state.update(s.SessionID, func(st *sessionState) bool {
+			found = true
+			if st.IsSubagent && st.ParentSessionID == parentSID && st.ParentMachineID == parentMID && st.SubagentOrigin == origin {
+				return false
+			}
+			st.IsSubagent = true
+			st.ParentSessionID = parentSID
+			st.ParentMachineID = parentMID
+			st.SubagentOrigin = origin
+			return true
+		})
+		if !found {
+			n.state.put(s.SessionID, sessionState{
+				Launcher:        s.Launcher,
+				Cwd:             s.Cwd,
+				StartedAt:       time.Now().UTC(),
+				IsSubagent:      true,
+				ParentSessionID: parentSID,
+				ParentMachineID: parentMID,
+				SubagentOrigin:  origin,
+			})
+		}
+	}
+	n.applySubagentState(s, parentSID, parentMID, origin)
 }
 
 func snippet(s string) string {

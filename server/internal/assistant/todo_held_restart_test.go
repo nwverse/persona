@@ -228,7 +228,7 @@ func TestHeldTodoChangedSurvivesManagerRestart(t *testing.T) {
 				byID := map[string]assistantwire.TodoChangedEvent{}
 				for _, ev := range got {
 					c := changedOf(t, ev)
-					byID[c.ID] = c
+					byID[c.ID.String()] = c
 				}
 				if len(byID) != 3 {
 					t.Fatalf("main space after restart = %+v, want 3 events", got)
@@ -551,7 +551,7 @@ func TestNewHoldBeforeRecoveryPreservesPersistedEntries(t *testing.T) {
 	for _, ev := range e2.told() {
 		switch ev.name {
 		case assistantwire.EventTodoChanged:
-			if c := changedOf(t, ev); c.ID == td.ID && c.What == assistantwire.TodoCreated {
+			if c := changedOf(t, ev); c.ID.String() == td.ID && c.What == assistantwire.TodoCreated {
 				sawCreated = true
 			}
 		case assistantwire.EventTodoDecision:
@@ -567,5 +567,84 @@ func TestNewHoldBeforeRecoveryPreservesPersistedEntries(t *testing.T) {
 	}
 	if len(decisions) != 2 || decisions[0].Decision.Question != "Earlier?" || decisions[1].Decision.Question != "Later?" {
 		t.Fatalf("decisions after reveal = %+v, want Earlier? then Later?", decisions)
+	}
+}
+
+// Deleting a known to-do that already has a held todo.changed entry must persist its gone snapshot
+// immediately, so a manager restart before the next settle flush still retries and delivers (or drops
+// for health space) the deletion once its verdict becomes known.
+func TestHeldTodoDeletedBetweenFlushesSurvivesManagerRestart(t *testing.T) {
+	health := identity.HealthDir("/home/owner")
+	for _, healthSpace := range []bool{false, true} {
+		name := "main space"
+		if healthSpace {
+			name = "health space"
+		}
+		t.Run(name, func(t *testing.T) {
+			st := newHeldRestartStore()
+			e := newTodoEventEnv(t, st)
+			e.sessions("server", scopeListed()...)
+
+			td := e.create("Known before untold")
+			if got := e.settle(); len(got) != 1 {
+				t.Fatalf("baseline created = %+v, want 1", got)
+			}
+
+			// First flush holds the untold update (Known=true, Was="Known before untold", Gone=nil).
+			e.must("PUT", "/api/v1/todos/"+td.ID+"/agents/server/u_between", "")
+			e.must("PATCH", "/api/v1/todos/"+td.ID, `{"title":"Renamed while untold"}`)
+			if got := e.settle(); len(got) != 0 {
+				t.Fatalf("told while untold = %+v, want none", got)
+			}
+
+			// Delete the to-do and restart BEFORE the next settle flush runs.
+			e.must("DELETE", "/api/v1/todos/"+td.ID, "")
+			var persisted []savedTodoChanged
+			if ok, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 1 || persisted[0].Gone == nil {
+				t.Fatalf("persisted after delete before flush = (%v, %v, %+v), want 1 entry with Gone snapshot", ok, err, persisted)
+			}
+
+			restarted := newTodoEventEnv(t, st)
+			restarted.sessions("server", scopeListed()...)
+			restarted.s.recoverHeldTodoWork(context.Background())
+
+			// Still unlisted: must stay held, not be misjudged hidden and dropped.
+			restarted.clock.advance(todoRetryAfter)
+			if got := restarted.told(); len(got) != 0 {
+				t.Fatalf("after restart while still untold = %+v, want none", got)
+			}
+			persisted = nil
+			if ok, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 1 || persisted[0].Gone == nil {
+				t.Fatalf("persisted still untold after restart = (%v, %v, %+v), want 1 entry with Gone snapshot", ok, err, persisted)
+			}
+
+			// Reveal the run and advance the next retry delay.
+			cwd := "/home/owner/errands"
+			if healthSpace {
+				cwd = health
+			}
+			restarted.sessions("server", append(scopeListed(), scopeSession("u_between", "Between run", cwd))...)
+			restarted.clock.advance(todoRetryDelay(1))
+			got := restarted.told()
+			if healthSpace {
+				if len(got) != 0 {
+					t.Fatalf("health space after restart = %+v, want none", got)
+				}
+			} else {
+				if len(got) != 1 {
+					t.Fatalf("main space after restart = %+v, want 1 deleted event", got)
+				}
+				c := changedOf(t, got[0])
+				if c.ID.String() != td.ID || c.What != assistantwire.TodoDeleted || c.Title != "Known before untold" {
+					t.Fatalf("deleted event after restart = %+v, want deleted %s %q", c, td.ID, "Known before untold")
+				}
+			}
+
+			// Persisted list must be cleared once resolved.
+			persisted = nil
+			if _, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || len(persisted) != 0 {
+				t.Fatalf("persisted after resolve = (%v, %+v), want empty", err, persisted)
+			}
+		})
 	}
 }

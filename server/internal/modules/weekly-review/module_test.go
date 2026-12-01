@@ -53,10 +53,11 @@ func TestManifestMatchesRegistration(t *testing.T) {
 
 func TestSettings(t *testing.T) {
 	def := settingsOf(nil)
-	if def.Enabled || def.Weekday != 5 || def.Time != "17:00" || !def.Sources.Todos || !def.Sources.Assistant {
+	all := assistantwire.WeeklyReviewSettingsSources{Todos: true, Assistant: true, Conversations: true, Agents: true, Chats: true, Knowledge: true}
+	if def.Enabled || def.Weekday != 5 || def.Time != "17:00" || def.Sources != all {
 		t.Fatalf("defaults %+v", def)
 	}
-	ok := `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":false}}`
+	ok := `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":false,"conversations":false,"agents":true,"chats":false,"knowledge":false}}`
 	stored, err := settingCheck(json.RawMessage(ok))
 	if err != nil {
 		t.Fatal(err)
@@ -64,23 +65,33 @@ func TestSettings(t *testing.T) {
 	if got := settingsOf(stored); !got.Enabled || got.Weekday != 1 || got.Time != "09:30" || got.Sources.Assistant {
 		t.Fatalf("stored %s read %+v", stored, got)
 	}
-	if got := settingDescribe(stored); got != "on, Monday 09:30, sources todos" {
+	if got := settingDescribe(stored); got != "on, Monday 09:30, sources todos+agents" {
 		t.Fatalf("describe %q", got)
+	}
+	// An older client sends the sources it knows: the others keep what is stored (or their default). A newer one's
+	// source this module does not know is ignored.
+	older, err := parseSettings(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":false,"assistant":true}}`), settingsOf(stored).Sources)
+	if err != nil || older.Sources.Todos || !older.Sources.Assistant || older.Sources.Conversations || !older.Sources.Agents {
+		t.Fatalf("older client %+v %v", older.Sources, err)
+	}
+	if newer, err := settingCheck(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"mail":false}}`)); err != nil ||
+		settingsOf(newer).Sources != all {
+		t.Fatalf("newer client %s %v", newer, err)
 	}
 	if v, err := settingCheck(json.RawMessage("null")); err != nil || v != nil {
 		t.Fatalf("null: %s %v", v, err)
 	}
 	for name, raw := range map[string]string{
-		"a field missing":     `{"enabled":true,"weekday":1,"time":"09:30"}`,
-		"a field too many":    `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true},"x":1}`,
-		"a source missing":    `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true}}`,
-		"an unknown source":   `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true,"mail":true}}`,
-		"weekday 0":           `{"enabled":true,"weekday":0,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
-		"weekday 8":           `{"enabled":true,"weekday":8,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
-		"time 24:00":          `{"enabled":true,"weekday":1,"time":"24:00","sources":{"todos":true,"assistant":true}}`,
-		"time without a zero": `{"enabled":true,"weekday":1,"time":"9:30","sources":{"todos":true,"assistant":true}}`,
-		"enabled as a string": `{"enabled":"yes","weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
-		"not an object":       `[1]`,
+		"a field missing":       `{"enabled":true,"weekday":1,"time":"09:30"}`,
+		"a field too many":      `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true},"x":1}`,
+		"sources not an object": `{"enabled":true,"weekday":1,"time":"09:30","sources":[true]}`,
+		"a source not a switch": `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":"yes"}}`,
+		"weekday 0":             `{"enabled":true,"weekday":0,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
+		"weekday 8":             `{"enabled":true,"weekday":8,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
+		"time 24:00":            `{"enabled":true,"weekday":1,"time":"24:00","sources":{"todos":true,"assistant":true}}`,
+		"time without a zero":   `{"enabled":true,"weekday":1,"time":"9:30","sources":{"todos":true,"assistant":true}}`,
+		"enabled as a string":   `{"enabled":"yes","weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
+		"not an object":         `[1]`,
 	} {
 		if _, err := settingCheck(json.RawMessage(raw)); err == nil {
 			t.Errorf("%s: accepted %s", name, raw)
@@ -95,20 +106,25 @@ func TestSettings(t *testing.T) {
 func TestWindowAndDue(t *testing.T) {
 	shanghai, _ := time.LoadLocation("Asia/Shanghai")
 	ny, _ := time.LoadLocation("America/New_York")
-	// Friday 2026-12-04 17:00 in Shanghai is in ISO week 49.
+	// Friday 2026-12-04 17:00 in Shanghai is in ISO week 49: the window is Saturday 00:00 to then, seven dates.
 	end := time.Date(2026, 12, 4, 17, 0, 30, 0, shanghai)
 	from, to, id, week := windowAt(end, shanghai)
 	if id != "2026-W49" || week != 49 || !to.Equal(time.Date(2026, 12, 4, 17, 0, 0, 0, shanghai)) ||
-		!from.Equal(time.Date(2026, 11, 27, 17, 0, 0, 0, shanghai)) {
+		!from.Equal(time.Date(2026, 11, 28, 0, 0, 0, 0, shanghai)) {
 		t.Fatalf("window %v–%v %s %d", from, to, id, week)
+	}
+	// Prepared exactly at midnight, the window ends with the day before: Monday 00:00 closes the week before it.
+	from, _, id, _ = windowAt(time.Date(2026, 12, 7, 0, 0, 0, 0, shanghai), shanghai)
+	if id != "2026-W49" || !from.Equal(time.Date(2026, 11, 30, 0, 0, 0, 0, shanghai)) {
+		t.Fatalf("at midnight: from %v, %s", from, id)
 	}
 	// The first days of January can be the last ISO week of the year before.
 	if _, _, id, _ := windowAt(time.Date(2027, 1, 1, 12, 0, 0, 0, shanghai), shanghai); id != "2026-W53" {
 		t.Fatalf("new year's day: %s", id)
 	}
-	// Seven calendar days across a daylight-saving change are not 168 hours.
+	// Across a daylight-saving change the window still starts at midnight, six dates before the last.
 	from, to, _, _ = windowAt(time.Date(2026, 11, 6, 12, 0, 0, 0, ny), ny)
-	if to.Sub(from) != 7*24*time.Hour+time.Hour || from.In(ny).Hour() != 12 {
+	if !from.Equal(time.Date(2026, 10, 31, 0, 0, 0, 0, ny)) || to.Sub(from) != 6*24*time.Hour+13*time.Hour {
 		t.Fatalf("across the change: %v to %v (%v)", from, to, to.Sub(from))
 	}
 	// The due moment of a week, from any day of it.
@@ -199,10 +215,10 @@ func TestPages(t *testing.T) {
 	if rhythm.Days[0].Hours[16] != 0 {
 		t.Fatalf("first day %v", rhythm.Days[0].Hours)
 	}
-	if len(uses) != 2 || !uses[0].Used || uses[0].Count != 7 || !uses[1].Used || uses[1].Count != 5 {
+	if len(uses) != 6 || !uses[0].Used || uses[0].Count != 7 || !uses[1].Used || uses[1].Count != 5 || uses[2].Used || uses[5].Used {
 		t.Fatalf("uses %+v", uses)
 	}
-	if sources := pageOf(pages, "sources"); sources.Lead != "From 2026-11-27 17:00 to 2026-12-04 17:00." || len(sources.Items) != 2 {
+	if sources := pageOf(pages, "sources"); sources.Lead != "From 2026-11-27 17:00 to 2026-12-04 17:00." || len(sources.Items) != 6 {
 		t.Fatalf("sources %+v", sources)
 	}
 }
@@ -279,6 +295,8 @@ func TestBeginAndPrepare(t *testing.T) {
 	s, port := serviceAt(t, now)
 	_, _, f := weekFacts(loc)
 	port.todos, port.messages = f.todos, f.messages
+	// The to-dos and message times only (the digests are TestDigests').
+	port.setting = json.RawMessage(`{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":false,"agents":false,"chats":false,"knowledge":false}}`)
 
 	r, err := s.begin(ctx, now)
 	if err != nil {
@@ -306,7 +324,7 @@ func TestBeginAndPrepare(t *testing.T) {
 	}
 
 	// Every source failing is a failed review, saying why.
-	port.todosErr, port.messagesErr = errors.New("down"), errors.New("down")
+	port.todosErr, port.messagesErr, port.readErr = errors.New("down"), errors.New("down"), errors.New("down")
 	s.prepareWaiting(ctx)
 	got, _, _ = s.records().review(ctx, "2026-W49")
 	if got.State != assistantwire.WeeklyReviewStateFailed || got.Problem == "" || got.Pages != nil {
@@ -453,7 +471,7 @@ func TestRoutes(t *testing.T) {
 	}
 
 	if rec := do(s.settingsRoute, "GET", "/api/v1/weekly-review/settings", "", ""); rec.Code != 200 ||
-		strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true}}` {
+		strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":true,"knowledge":true}}` {
 		t.Fatalf("settings %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", `{"enabled":true}`, "full"); rec.Code != http.StatusBadRequest || port.setting != nil {
@@ -466,11 +484,20 @@ func TestRoutes(t *testing.T) {
 	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", body, "watch"); rec.Code != http.StatusForbidden {
 		t.Fatalf("watch put: %d", rec.Code)
 	}
-	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", body, "full"); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != body {
+	// An older client's two switches: the others keep their value.
+	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", body, "full"); rec.Code != 200 ||
+		strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"weekday":1,"time":"09:00","sources":{"todos":true,"assistant":false,"conversations":true,"agents":true,"chats":true,"knowledge":true}}` {
 		t.Fatalf("put %d %s", rec.Code, rec.Body)
 	}
 	if got := settingsOf(port.setting); !got.Enabled || got.Sources.Assistant {
 		t.Fatalf("stored %s", port.setting)
+	}
+	chatsOff := `{"enabled":true,"weekday":1,"time":"09:00","sources":{"chats":false}}`
+	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", chatsOff, "full"); rec.Code != 200 {
+		t.Fatalf("put chats off %d %s", rec.Code, rec.Body)
+	}
+	if got := settingsOf(port.setting).Sources; got.Assistant || got.Chats || !got.Todos || !got.Knowledge {
+		t.Fatalf("stored after chats off %+v", got)
 	}
 
 	port.loadErr = errors.New("database down")

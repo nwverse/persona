@@ -14,6 +14,10 @@ import { useUserInputs } from "./useUserInputs";
 const QuestionMarksHost = lazy(() => import("./QuestionMarksHost"));
 const TimelineHighlightsDrawer = lazy(() => import("./TimelineHighlightsDrawer").then((m) => ({ default: m.TimelineHighlightsDrawer })));
 
+
+/** The rail shows from the third message of your own: with one or two there is nothing to move between, and a lone mark
+ *  reads as a stray dash beside the chat. */
+const NAV_RAIL_MIN_INPUTS = 3;
 export interface IndexedJump {
   input: UserInputPosition;
   history: string;
@@ -82,7 +86,7 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
           <QuestionMarksHost mid={mid} sid={sid} on={!loading} lines={markLines} busy={lastBusy} ticks={ticks} scroller={scroller} onMarks={setMarks} onOpened={setOpened} />
         </Suspense>
       )}
-      {ticks.length > 0 && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={scope} marks={marks}
+      {Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={scope} marks={marks}
         highlights={highlightsOn} onPreview={loadPreview} previewAt={previewAt} />}
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>

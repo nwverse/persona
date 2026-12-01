@@ -152,6 +152,10 @@ type assistantProc struct {
 	compacted     bool // compactIdle ran in this process: it is let go when idle again
 	manual        bool // an explicit /compact (manual or idle-aware delivery): its end is reported
 	requested     bool // its first request was logged
+
+	compactLang     i18n.Lang
+	compactCanceled bool // Claude reported a local cancellation before the command's result
+
 	// release: the main conversation's release policy as the reaper last read it from its record (assistant_reap.go).
 	release           assistantRelease
 	releaseCompaction bool // the main-chat compaction before releasing the process reports its end
@@ -222,8 +226,10 @@ type assistantProc struct {
 	// starts the turn of the message that started the process, already busy, and every later one starts a turn the
 	// node may not have asked for (readAssistant).
 	initSeen bool
-	// staleLooked: when its turn was last checked against Claude Code's own record (assistant_stale_turn.go).
+	// staleLooked: when its turn was last checked against runtime state (assistant_stale_turn.go).
 	staleLooked time.Time
+	// staleProbing: an asynchronous Codex stale-turn probe is currently in flight (assistant_stale_turn.go).
+	staleProbing bool
 }
 
 func (p *assistantProc) write(line []byte) error {
@@ -364,8 +370,10 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 	return false
 }
 
+// pendingAutoCompanionRuntime is the built-in companion (agy, opencode) whose own id prefixes id ("agy-…") when this
+// node supervises the built-in companions; it does not say whether that companion is connected now.
 func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
-	if !n.autoCompanions || !runtimeSessionID(id) {
+	if !n.autoCompanionsOn() || !runtimeSessionID(id) {
 		return "", false
 	}
 	for _, rtID := range []string{agyRuntimeID, opencodeRuntimeID} {
@@ -374,6 +382,12 @@ func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// autoCompanionsOn: this node supervises the built-in companions: a stdio node sets it on itself, a resident node
+// (`personad node --attach`) on the runtime host its connections share.
+func (n *Node) autoCompanionsOn() bool {
+	return n.autoCompanions || (n.runtimeHost != nil && n.runtimeHost.autoCompanions)
 }
 
 // runtimeResumablePending reports whether id looks like an existing runtime conversation whose runtime has not yet
@@ -735,12 +749,18 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if origin == originInbox && guest == nil {
 		// Only the manager's dedicated field may carry the AI twin's own saved mode. The generic caller mode and an older
 		// manager's missing field stay in default. A live process keeps its mode; a new or stopped process uses the setting.
+		alreadyInbox := st.Origin == originInbox
 		keepCurrent := false
-		if resume {
+		if resume && alreadyInbox {
 			n.mu.Lock()
 			p := n.procs[id]
 			keepCurrent = p != nil && p.alive()
 			n.mu.Unlock()
+			if !keepCurrent {
+				if row, _, ok := n.runtimes.rowOf(id); ok && row.Status != proto.StatusOffline {
+					keepCurrent = true
+				}
+			}
 		}
 		current := ""
 		if keepCurrent {
@@ -796,17 +816,39 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime); guest != nil && (onRuntime != nil || runs) {
 		return "", errGuestAgent
 	} else if onRuntime != nil || runs {
+		var fileRuntime *runtimeConn
 		if refs, err := promptcontent.Files(text); err != nil || len(refs) > 0 {
-			return "", fileRuntimeUnsupported(ctx)
+			var ok bool
+			fileRuntime, ok = n.promptFileRuntimeFor(id, launcher, onRuntime, runs)
+			if !ok {
+				return "", fileRuntimeUnsupported(ctx)
+			}
 		}
 		if origin == originInbox {
-			// External runtimes do not yet attest the origin on their first callback. Refuse rather than leave an
-			// unguarded startup window; built-in Claude and Codex carry it in their process and session state.
-			return "", refusal(
-				proto.CodeLauncherIncompatible,
-				i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-				map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
-			)
+			targetRuntime := onRuntime
+			if targetRuntime == nil && id != "" {
+				var label string
+				var known bool
+				targetRuntime, label, known = n.runtimes.belongs(id)
+				if targetRuntime == nil && known && st.Origin == originInbox {
+					return "", errRuntimeAway(cmp.Or(label, rl))
+				}
+			}
+			if !n.runtimeSupportsInbox(targetRuntime) {
+				// External runtimes and older companions do not attest origin before tool/MCP loading. Refuse rather
+				// than leave an unguarded startup window; verified built-in Antigravity, Claude, and Codex enforce I1-I11.
+				return "", refusal(
+					proto.CodeLauncherIncompatible,
+					i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+					map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
+				)
+			}
+			if resume && !originKnown {
+				return "", errAssistantOriginUnknown
+			}
+			if mode == "auto" || mode == proto.ModePlan {
+				mode = proto.ModeDefault
+			}
 		}
 		if startTier != "" {
 			return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
@@ -820,10 +862,27 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if id != "" && (onRuntime == nil || !runs) && !(runs && launcher == "") { // another kind of agent than its own
 			return "", errors.New("换到另一种 Agent 需要新建对话")
 		}
+		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
+			return "", err
+		}
 		skillCwd := n.runtimeAssistantCwd(id, cwd, st)
+		fileLauncher := rl
+		if fileLauncher == "" && fileRuntime != nil {
+			fileLauncher = fileRuntime.id()
+		}
+		files, err := n.selectedFiles(ctx, text, skillCwd, fileLauncher, execution.Runtime)
+		if err != nil {
+			return "", err
+		}
+		if len(files) > 0 {
+			cwd = skillCwd
+		}
 		selected, err := n.selectedSkills(ctx, id, skillCwd, rl, text, execution)
 		if err != nil {
 			return "", err
+		}
+		if len(files) > 0 {
+			text += "\n\n" + prompts.RenderAssistantSelectedFiles(files, agentPromptLanguage(ctx))
 		}
 		eff := effort
 		if eff == "" {
@@ -831,7 +890,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		ctx = withRuntimeOrchestrator(ctx, execution.Orchestrator)
 		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
-		return n.assistantSendRuntime(ctx, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, selected, previousStopAt, execution.Model, eff, policy)
+		return n.assistantSendRuntime(ctx, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, origin, originKnown, selected, previousStopAt, execution.Model, eff, policy)
 	}
 	if !execution.Orchestrator.Empty() {
 		return "", errors.New("orchestrator settings require an Antigravity runtime")
@@ -1261,8 +1320,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// decision through that replacement before tool selection and persistence, including an explicitly ordinary empty origin.
 	execution.Origin = origin
 	execution.OriginKnown = originKnown || execution.OriginKnown
+	noteEffort := effectiveNoteEffort(effort, execution)
 	if startTier == "" {
-		n.noteModes(id, mode, effort) // the ordinary start keeps its original ordering
+		n.noteModes(id, mode, noteEffort) // the ordinary start keeps its original ordering
 	}
 	fresh := p == nil
 	if p == nil {
@@ -1295,7 +1355,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			n.notifySessions()
 			return "", serviceTierRefusal(ctx, "assistant_service_tier_refused")
 		}
-		n.noteModes(id, mode, effort)
+		n.noteModes(id, mode, noteEffort)
 	}
 	fromRecovery := execution.FromRecovery || recoverySwitched
 	if st, known := n.state.get(id); !known || st.Launcher != launcher || st.Cwd != cwd || (!fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint || st.ModelEffort != execution.Effort || (st.ModelFromRecovery && !execution.PersistedModel))) || st.Origin != origin || st.OriginKnown != execution.OriginKnown || st.ModelSource != execution.Source || st.IsMain != execution.IsMain || st.MainCompactWindow != execution.MainCompactWindow || st.ConfigDir != execution.ConfigDir || st.FollowsSetting != execution.FollowsSetting || st.SupervisionInstructions != execution.SupervisionInstructions || hasInput && st.TaskExecution != execution.Strict || !resume && !hasInput {
@@ -1329,7 +1389,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.state.put(id, st)
 	}
 
-	n.persistModes(id, mode, effort, callerModeExplicit && origin != originInbox && guest == nil) // after saving state, including defaults filled on resume
+	n.persistModes(id, mode, noteEffort, callerModeExplicit && origin != originInbox && guest == nil) // after saving state, including defaults filled on resume
 	if err := n.idleCompactBeforeInput(ctx, p); err != nil {
 		return "", err
 	}
@@ -1395,6 +1455,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
+		p.printed()
 		p.turnInterrupted = false
 		p.turnError = ""
 		p.turnErrorKind = ""
@@ -1694,6 +1755,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			IsError         bool                        `json:"is_error"`
 			Result          string                      `json:"result"`
 			Errors          json.RawMessage             `json:"errors"`
+			LocalCommand    string                      `json:"local_command_source"`
 			Reason          string                      `json:"reason"` // tuiFallbackSubtype: why interactive did not start
 			ModelUsage      map[string]claudeModelUsage `json:"modelUsage"`
 		}
@@ -1882,6 +1944,13 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.mu.Unlock()
 				n.emitDelta(p.id, text)
 			}
+		case "assistant":
+			// Claude Code reports local command output here, then sends a successful result with no text.
+			if ev.LocalCommand == claudeCompactionCanceled {
+				p.mu.Lock()
+				p.compactCanceled = p.manual || p.releaseCompaction
+				p.mu.Unlock()
+			}
 		case "result":
 			n.ttft.clearPending(p.id)
 			var kinds []string
@@ -1903,8 +1972,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			}
 			p.mu.Lock()
 			reportCompaction := p.manual || p.releaseCompaction
+			compactLang, compactCanceled := p.compactLang, p.compactCanceled
 			contextTokens := p.context
 			p.manual, p.releaseCompaction = false, false
+			p.compactLang, p.compactCanceled = "", false
 			window := reportedWindow(ev.ModelUsage, p.replyModel)
 			changed, idleAt := p.followWindow(window), p.compactIdleAt
 			p.compacting = false
@@ -1931,7 +2002,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if reportCompaction { // /compact ended without a boundary
 				var details []string
 				_ = json.Unmarshal(ev.Errors, &details)
-				n.compactionEnded(p.id, compactFailure(ev.IsError, ev.Result, details...))
+				n.compactionEnded(p.id, compactFailure(compactLang, compactCanceled, ev.IsError, ev.Result, details...))
 			}
 			if f, err := n.file(p.id); err == nil {
 				n.refresh(p.id, f)
@@ -2036,6 +2107,20 @@ func (p *assistantProc) needsRestartForLocked(mode string) bool {
 		return mode != "" && cmpMode(mode) != cmpMode(p.mode)
 	}
 	return p.agent == "claude" && mode == proto.ModeBypass && !p.canBypass
+}
+
+// effectiveNoteEffort is the effort recorded in session display state (modes / AppEffort): the explicit wire effort
+// when present, or the folded suffix effort carried in Exec.Spec.Effort when the wire effort was omitted because the
+// effort was folded into the wire model ID (keeping execution.Effort empty so no redundant --effort or
+// apply_flag_settings is sent to the runtime).
+func effectiveNoteEffort(effort string, execution modelExecution) string {
+	if effort != "" {
+		return effort
+	}
+	if execution.Exec != nil && execution.Exec.WireEffort == "" && execution.Exec.Spec.Effort != "" {
+		return execution.Exec.Spec.Effort
+	}
+	return ""
 }
 
 // cmpMode is a permission mode for comparing: no mode is the default one.

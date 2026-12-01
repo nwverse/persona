@@ -178,6 +178,16 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 	}
 	cfg := s.admissionSettings(ctx)
 	stored := s.storedLaunchers(ctx)
+	var mkeys []machineKey
+	if st := s.store(); st != nil {
+		_, _ = memoSetting(ctx, st, launchersMachineKeysKey, &mkeys)
+	}
+	hasMachineKey := map[string]bool{}
+	for _, k := range mkeys {
+		if k.KeySealed != "" {
+			hasMachineKey[k.Launcher] = true
+		}
+	}
 	storedByName := map[string]storedLauncher{}
 	for _, l := range stored {
 		if l.Kind == "api" && !messagesAPI(l.API) {
@@ -187,6 +197,12 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 		runtime := l.AgentType()
 		addRuntime(runtime)
 		channel := cmp.Or(l.Channel, l.Name)
+		if runtime == "claude" && l.KeySealed == "" && l.APIKey == "" && l.EnvSealed == "" && l.Env == "" && !hasMachineKey[l.Name] {
+			if d.claudeOAuthManaged == nil {
+				d.claudeOAuthManaged = map[string]bool{}
+			}
+			d.claudeOAuthManaged[channel] = true
+		}
 		if _, ok := d.channels[channel]; !ok || l.Channel == "" {
 			// A Persona-managed launcher of its own (not yet folded into a channel) is a channel of one runtime:
 			// nothing else starts on it.
@@ -245,6 +261,9 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 			for _, l := range z.Launchers {
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime
+				}
+				if !s.isDiscoveredAllowed(ctx, dev.ID, l) {
+					continue
 				}
 				if l.Name == "claude" {
 					hasListedClaude = true
@@ -308,6 +327,20 @@ func (s *Service) execDeclOf(ctx context.Context, computers bool, purpose string
 	}
 	for _, name := range slices.Sorted(maps.Keys(aliases)) {
 		d.aliases = append(d.aliases, aliases[name])
+	}
+	if computers {
+		for _, rec := range s.healthRecordsFor(ctx, healthNotLoggedIn, "", "") {
+			if rec.ChannelKind != proto.ChannelNative || rec.Channel == "" {
+				continue
+			}
+			if d.channelNotLoggedIn == nil {
+				d.channelNotLoggedIn = map[string]map[string]bool{}
+			}
+			if d.channelNotLoggedIn[rec.Machine] == nil {
+				d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
+			}
+			d.channelNotLoggedIn[rec.Machine][rec.Channel] = true
+		}
 	}
 	d.channels = runnableRuntimes(d.channels, d.runtimes)
 	return d

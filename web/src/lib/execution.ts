@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, enc } from "./api";
 import { modelName } from "./launcher-models";
+import type { LauncherHealthRecord } from "./machine-alerts";
 import type { PanelProvider } from "./model-panel";
 import type { ModelPick, Session } from "./types";
 
@@ -73,6 +74,23 @@ export interface ChannelQuota {
   provider: string;
 }
 
+export type ChannelExtensionMode = "live" | "detached";
+export type ChannelExtensionHealthState = "live" | "cached_degraded";
+
+export interface ChannelExtensionSource {
+  extension_id: string;
+  contribution_id: string;
+  mode: ChannelExtensionMode;
+  snapshot_version?: string;
+  snapshot_hash?: string;
+  snapshot_etag?: string;
+  last_synced_at?: string;
+  health_state?: ChannelExtensionHealthState;
+  degraded_reason?: string;
+  degraded_since?: string;
+  last_error?: string;
+}
+
 export interface ChannelSupply {
   name: string;
   display_name?: string;
@@ -85,6 +103,7 @@ export interface ChannelSupply {
   models?: ChannelModel[];
   model_policy?: ModelPolicy;
   quota?: ChannelQuota;
+  extension_source?: ChannelExtensionSource;
   rev?: string;
 }
 
@@ -142,6 +161,7 @@ export interface ChannelConfig {
   models?: ChannelModel[];
   model_policy?: ModelPolicy;
   quota?: ChannelQuota;
+  extension_source?: ChannelExtensionSource;
   replace_launchers?: string[];
   rev?: string;
   updated?: string;
@@ -165,6 +185,60 @@ export interface LastGoodSpec {
   spec: ExecutionSpec;
   machine: string;
   at: string;
+}
+
+export type DiscoveredSourceKind = "runtime_socket" | "shell_path" | "desktop_app";
+
+export interface DiscoveredOptInEntry {
+  key?: string;
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  updated_at?: string;
+}
+
+export interface DiscoveredToolView {
+  key: string;
+  machine: string;
+  machine_name?: string;
+  online: boolean;
+  launcher: string;
+  display_name?: string;
+  agent?: string;
+  source: string;
+  source_kind: DiscoveredSourceKind;
+  enabled: boolean;
+  hidden?: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  references?: string[];
+  updated_at?: string;
+}
+
+export interface DiscoveredMachineView {
+  machine: string;
+  name?: string;
+  online: boolean;
+  tools: DiscoveredToolView[];
+}
+
+export interface DiscoveredToolsResponse {
+  ok?: boolean;
+  version: number;
+  tools: DiscoveredToolView[];
+  machines: DiscoveredMachineView[];
+  entries: DiscoveredOptInEntry[];
+}
+
+export interface DiscoveredOptInUpdate {
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  reason?: string;
 }
 
 /** A ModelPick with the two dimensions the hub takes besides the launcher (#17368). */
@@ -248,6 +322,43 @@ export function clearExecutionCatalogCache(): void {
 export const refreshExecutionChannelModels = (name: string, revision?: number) =>
   api<unknown>(`/execution/channels/${enc(name)}/refresh-models`, { method: "POST", json: revision !== undefined ? { revision } : {} });
 
+export const syncExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; changed?: boolean; health_state?: ChannelExtensionHealthState; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/sync-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+export const detachExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/detach-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+/** GET /execution/health (?machine=&channel=&state=): channel × computer health records. */
+export const executionHealth = (params?: { machine?: string; channel?: string; state?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  if (params?.state) query.state = params.state;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health", Object.keys(query).length ? { query } : {});
+};
+
+/** POST /execution/health/check (?machine=&channel=): trigger an immediate channel × computer health probe. */
+export const checkExecutionHealth = (params?: { machine?: string; channel?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health/check", {
+    method: "POST",
+    timeout: 180_000,
+    ...(Object.keys(query).length ? { query } : {}),
+  });
+};
+
 export const executionChannels = () => api<ChannelCatalogView>("/execution/channels");
 
 /** PUT /execution/channels/{name}; `revision`: the catalog's revision the change was made on (409 when it moved). */
@@ -271,6 +382,18 @@ export const deleteExecutionChannel = (name: string, revision?: number) => {
 export const rollbackExecutionChannels = (revision?: number) => {
   clearExecutionCatalogCache();
   return api<{ ok: boolean; revision: number }>("/execution/channels/rollback", { method: "POST", json: revision !== undefined ? { revision } : {} });
+};
+
+/** GET /execution/discovered: auto-scanned external local tools per computer and their opt-in state. */
+export const executionDiscovered = (machine?: string) =>
+  api<DiscoveredToolsResponse>("/execution/discovered", machine ? { query: { machine } } : {});
+
+/** PUT /execution/discovered: toggle one or more discovered external tools and refresh the execution catalog. */
+export const saveExecutionDiscovered = (
+  payload: DiscoveredOptInUpdate | { updates: DiscoveredOptInUpdate[] } | { enabled: DiscoveredOptInEntry[] },
+) => {
+  clearExecutionCatalogCache();
+  return api<DiscoveredToolsResponse>("/execution/discovered", { method: "PUT", json: payload });
 };
 
 const conversationPath = (s: Pick<Session, "session_id">) => `/assistant/conversations/${enc(s.session_id)}/model`;

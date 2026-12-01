@@ -148,23 +148,19 @@ describe("Settings › Labs", () => {
     expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
   });
 
-  it("mounts the assistant-scoped New To-dos & Tasks toggle for the chosen manager", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+  it("shows New To-dos & Tasks on by default and saves opt-out and Reset for the chosen manager", async () => {
+    let enabled = true;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.endsWith("/api/v1/assistant")) {
-        if (init?.method === "PUT") {
-          const body = JSON.parse(String(init.body ?? "{}")) as { todos_v2?: boolean };
-          return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: body.todos_v2 === true }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { todos_v2: boolean };
+        writes.push(body);
+        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
+        enabled = body.todos_v2;
       }
-      return new Response("{}", { status: 404 });
+      return Response.json({ manager: "example", todos_v2: enabled });
     });
     chooseManager("example");
     try {
@@ -180,13 +176,17 @@ describe("Settings › Labs", () => {
         t("settings-labs.rollback"),
       ]);
       const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      await click(toggle);
       expect(toggle.getAttribute("aria-checked")).toBe("true");
-      const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
-      expect(putCall).toBeDefined();
-      expect(new Headers(putCall?.[1]?.headers).get(MANAGER_HEADER)).toBe("example");
-      expect(JSON.parse(String(putCall?.[1]?.body))).toEqual({ todos_v2: true, expected_todos_v2: false });
+      await click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(row.textContent).toContain(t("settings-labs.todos_v2_saved"));
+      const reset = [...row.querySelectorAll("button")].find((button) => button.textContent === t("settings-configuration.reset"))!;
+      await click(reset);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(writes).toEqual([
+        { todos_v2: false, expected_todos_v2: true },
+        { todos_v2: true, expected_todos_v2: false },
+      ]);
     } finally {
       act(() => chooseManager(null));
     }
@@ -198,12 +198,12 @@ describe("Settings › Labs", () => {
       if (url.endsWith("/api/v1/assistant")) {
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body ?? "{}")) as { integrations_v2?: boolean };
-          return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: false, integrations_v2: body.integrations_v2 === true }), {
+          return new Response(JSON.stringify({ manager: "example", todos_v2: false, integrations_v2: body.integrations_v2 === true }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           });
         }
-        return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: false, integrations_v2: true }), {
+        return new Response(JSON.stringify({ manager: "example", todos_v2: false, integrations_v2: true }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -236,53 +236,11 @@ describe("Settings › Labs", () => {
     }
   });
 
-  it("shows the work guide on by default and resets an opt-out", async () => {
-    let enabled = true;
-    const writes: unknown[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      if (init?.method === "PUT") {
-        const body = JSON.parse(String(init.body)) as { work_guide: boolean };
-        writes.push(body);
-        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
-        enabled = body.work_guide;
-      }
-      return Response.json({ manager: "example", work_guide: enabled });
-    });
-    chooseManager("example");
-    try {
-      await render();
-      const row = host.querySelector<HTMLElement>('[data-configuration-field="work_guide"]')!;
-      expect(row.textContent).toContain(t("settings-labs.work_title"));
-      expect(row.textContent).toContain(t("settings-labs.work_hint"));
-      expect([...row.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
-        t("settings-labs.work_scope"),
-        t("settings-labs.work_activation"),
-        t("settings-labs.work_rollback"),
-      ]);
-      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.getAttribute("aria-checked")).toBe("true");
-      await click(toggle);
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      expect(row.textContent).toContain(t("settings-labs.work_saved"));
-      const reset = [...row.querySelectorAll("button")].find((b) => b.textContent === t("settings-configuration.reset"))!;
-      await click(reset);
-      expect(toggle.getAttribute("aria-checked")).toBe("true");
-      expect(writes).toEqual([
-        { work_guide: false, expected_work_guide: true },
-        { work_guide: true, expected_work_guide: false },
-      ]);
-    } finally {
-      act(() => chooseManager(null));
-    }
-  });
-
-  it("keeps the work guide and unified integrations read-only when an older manager omits their flags", async () => {
+  it("keeps unified integrations and other assistant trials read-only when an older manager omits their flags", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/assistant")) {
-        return new Response(JSON.stringify({ manager: "example", todos_v2: false }), {
+        return new Response(JSON.stringify({ manager: "example" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -293,7 +251,7 @@ describe("Settings › Labs", () => {
     try {
       await render();
       for (const [field, hint] of [
-        ["work_guide", t("settings-labs.work_unsupported")],
+        ["todos_v2", t("settings-labs.todos_v2_unsupported")],
         ["integrations_v2", t("settings-labs.integrations_v2_unsupported")],
         ["timeline_highlights", t("settings-labs.timeline_highlights_unsupported")],
         ["agents_highlights", t("settings-labs.agents_highlights_unsupported")],
@@ -321,7 +279,7 @@ describe("Settings › Labs", () => {
         expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
         enabled = body.timeline_highlights === true;
       }
-      return Response.json({ manager: "example", work_guide: true, todos_v2: false, integrations_v2: true, timeline_highlights: enabled });
+      return Response.json({ manager: "example", todos_v2: false, integrations_v2: true, timeline_highlights: enabled });
     });
     chooseManager("example");
     try {
@@ -393,12 +351,12 @@ describe("Settings › Labs", () => {
       if (url.endsWith("/api/v1/assistant")) {
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body ?? "{}")) as { todos_v2?: boolean };
-          return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: body.todos_v2 === true }), {
+          return new Response(JSON.stringify({ manager: "example", todos_v2: body.todos_v2 === true }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           });
         }
-        return new Response(JSON.stringify({ manager: "example", work_guide: false, todos_v2: false }), {
+        return new Response(JSON.stringify({ manager: "example", todos_v2: false }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -437,7 +395,6 @@ describe("Settings › Labs", () => {
   it("displays server attention preferences, saves all 4 individually without expected_todos_v2, and refreshes to-dos", async () => {
     const serverState: Record<string, unknown> = {
       manager: "example",
-      work_guide: false,
       todos_v2: true,
       todos_v2_auto_seen: "subtasks",
       todos_v2_pending_review_sla_hours: 12,
@@ -533,7 +490,6 @@ describe("Settings › Labs", () => {
         }
         return new Response(JSON.stringify({
           manager: "example",
-          work_guide: false,
           todos_v2: true,
           todos_v2_auto_seen: "all_autonomous",
           todos_v2_pending_review_sla_hours: 24,

@@ -29,8 +29,9 @@ const (
 	// relayFailedInDoubt: it may have gone in (the time ran out, the link dropped while it went; relayInDoubt). It is
 	// looked for in the conversation, then tried again under the same once_id (#10690).
 	relayFailedInDoubt relayFailure = iota
-	// relayFailedNotNow: the conversation could not take it now (its process did not start, its computer is away): a
-	// node error with no code, internal, machine_offline or node_closed. Queued, by conversation_send too (#10194).
+	// relayFailedNotNow: the conversation could not take it now (its process did not start, its computer is away or its
+	// connection is reconnecting): a node error with no code, internal, machine_offline, node_reconnecting or
+	// node_closed. Queued, by conversation_send too (#10194).
 	relayFailedNotNow
 	// relayFailedBusy: not now either, by a code the node gives while the conversation is at work or away
 	// (relayBusyCodes). Queued; conversation_send still returns it to the sender (#11393, decision 1).
@@ -93,7 +94,7 @@ func relayFailureOf(err error) relayFailure {
 		return relayFailedLocal
 	case code == "not_found":
 		return relayFailedGone
-	case code == "" || code == "internal" || code == CodeMachineOffline || code == CodeNodeClosed:
+	case code == "" || code == "internal" || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting || code == CodeNodeClosed:
 		return relayFailedNotNow
 	case slices.Contains(relayBusyCodes, code):
 		return relayFailedBusy
@@ -109,7 +110,8 @@ func relayFailureOf(err error) relayFailure {
 // what rules out its having gone in counts, which within three classes is narrower than the class:
 //   - a setup to fix (relayFailedSetup: node_outdated, which the manager's devices layer answers before the computer is
 //     reached; no_device) and a conversation that is gone;
-//   - the computer away (relayFailedNotNow by apierr.ErrOffline or machine_offline), but not the class's node error
+//   - the computer away or its connection reconnecting (relayFailedNotNow by apierr.ErrOffline, machine_offline or
+//     node_reconnecting, which the devices layer answers before anything was sent), but not the class's node error
 //     without a code or link closed with the send on it (node_closed), which may have gone in;
 //   - the manager's own refusal (relayFailedLocal: the bus down or suspended, a call cancelled before it was written),
 //     but not a cancel after the request was written;
@@ -131,7 +133,7 @@ func sendNotTaken(err error) bool {
 		return true
 	case relayFailedNotNow:
 		code, _ := relayErrCode(err)
-		return unwritten || errors.Is(err, apierr.ErrOffline) || code == CodeMachineOffline
+		return unwritten || errors.Is(err, apierr.ErrOffline) || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting
 	case relayFailedLocal:
 		return unwritten || !errors.Is(err, context.Canceled)
 	case relayFailedInDoubt:
@@ -164,6 +166,26 @@ func roleChangeBusy(err error) bool {
 // refusedForGood: the relay send failed with err, and the conversation will never take the message.
 func refusedForGood(err error) bool {
 	return err != nil && relayFailureOf(err) == relayFailedRefused
+}
+
+// relayPermanentRPCError reports whether err is a permanent downstream RPC failure (archived Codex thread,
+// missing rollout, or JSON-RPC -32600 Invalid Request) that should back off exponentially and stop after
+// relayPermanentMaxRetries instead of spinning forever at relayRetryGap.
+func relayPermanentRPCError(err error) (code string, permanent bool) {
+	if err == nil {
+		return "", false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "is archived"):
+		return "conversation_archived", true
+	case strings.Contains(msg, "no rollout found"):
+		return "rollout_missing", true
+	case strings.Contains(msg, "-32600"):
+		return "permanent_rpc_error", true
+	default:
+		return "", false
+	}
 }
 
 // approvalResultFrom starts the From of an approval result's relay message (approval_journal.go), which is otherwise a

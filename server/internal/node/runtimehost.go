@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -76,6 +77,8 @@ type RuntimeHost struct {
 	t3code t3codeBridgeState
 	// agy runs the Antigravity CLI companion when agy is installed and autoCompanions is enabled (agybridge.go).
 	agy agyBridge
+	// agyDesktop runs the Antigravity Desktop companion on macOS while Antigravity Desktop is running and autoCompanions is enabled (agydesktopbridge.go).
+	agyDesktop agyDesktopBridge
 	// opencode runs the opencode ACP companion when opencode is installed and autoCompanions is enabled (opencodebridge.go).
 	opencode       opencodeBridge
 	autoCompanions bool
@@ -419,6 +422,7 @@ func (rh *RuntimeHost) Listen(ctx context.Context) error {
 	if rh.autoCompanions {
 		rh.setAgyBridge(true)
 		rh.setOpencodeBridge(true)
+		rh.setAgyDesktopBridge(true)
 	}
 	go func() {
 		t := time.NewTicker(15 * time.Second)
@@ -528,6 +532,9 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 		if id == agyRuntimeID {
 			rh.wakeAgyBridge()
 		}
+		if h.isAgyDesktopRuntime() {
+			rh.wakeAgyDesktopBridge()
+		}
 		if h.isOpencodeRuntime() {
 			rh.wakeOpencodeBridge()
 		}
@@ -547,6 +554,14 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	if hello.Runtime == agyRuntimeID && !h.isDaemon() {
 		instance := rh.builtinAgyInstance()
 		isBuiltinAgy = instance != "" && hello.Instance == instance
+		if isBuiltinAgy {
+			h.mu.Lock()
+			peer := h.pid
+			h.mu.Unlock()
+			if spawned := rh.builtinAgyPID(); spawned > 0 && peer > 0 && peer != spawned && !strictDescendant(peer, spawned, parentPID) {
+				isBuiltinAgy = false
+			}
+		}
 		if instance != "" && hello.Instance != instance {
 			if !rh.agy.takeover.TryLock() {
 				return &rpc.Error{Code: "runtime_conflict", Message: "another agy runtime is taking over"}
@@ -570,6 +585,48 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 				old.mu.Lock()
 				defer old.mu.Unlock()
 				return old.hello.Instance == instance
+			}
+		}
+	}
+	var yieldedAgyDesktop *runtimeConn
+	isBuiltinAgyDesktop := false
+	if !h.isDaemon() && isAgyDesktopRuntimeHello(hello) {
+		instance := rh.builtinAgyDesktopInstance()
+		isBuiltinAgyDesktop = hello.Runtime == agyDesktopRuntimeID && instance != "" && hello.Instance == instance
+		if isBuiltinAgyDesktop {
+			h.mu.Lock()
+			peer := h.pid
+			h.mu.Unlock()
+			if spawned := rh.builtinAgyDesktopPID(); spawned > 0 && peer > 0 && peer != spawned && !strictDescendant(peer, spawned, parentPID) {
+				isBuiltinAgyDesktop = false
+			}
+		}
+		if instance != "" && !isBuiltinAgyDesktop {
+			if !rh.agyDesktop.takeover.TryLock() {
+				return &rpc.Error{Code: "runtime_conflict", Message: "another antigravity-desktop runtime is taking over"}
+			}
+			defer rh.agyDesktop.takeover.Unlock()
+			if builtin, external := rh.agyDesktopPeers(instance); builtin != nil && !external {
+				builtin.peer.SuspendCalls()
+				defer builtin.peer.ResumeCalls()
+				grace := rh.agyDesktop.yieldGrace
+				if grace == 0 {
+					grace = agyDesktopYieldGrace
+				}
+				drain, cancel := context.WithTimeout(ctx, grace)
+				_ = builtin.peer.WaitPending(drain)
+				cancel()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				yieldedAgyDesktop = builtin
+			}
+			if hello.Runtime == agyDesktopRuntimeID {
+				preempt = func(old *runtimeConn, _ runtimeHello) bool {
+					old.mu.Lock()
+					defer old.mu.Unlock()
+					return old.hello.Instance == instance
+				}
 			}
 		}
 	}
@@ -611,11 +668,17 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		return err
 	}
 	rh.onRuntimeHello(hello.Runtime, hello.Instance, replacedSessions)
+	if yieldedAgyDesktop != nil && !slices.Contains(stale, yieldedAgyDesktop) {
+		stale = append(stale, yieldedAgyDesktop)
+	}
 	if yieldedOpencode != nil && !slices.Contains(stale, yieldedOpencode) {
 		stale = append(stale, yieldedOpencode)
 	}
 	h.mu.Lock()
 	h.builtinAgy = isBuiltinAgy
+	if h.daemon == "" {
+		h.hostPIDs = cleanHostPIDs(hello.HostPIDs)
+	}
 	h.mu.Unlock()
 	for _, old := range stale {
 		old.mu.Lock()
@@ -628,6 +691,12 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	}
 	if hello.Runtime == agyRuntimeID {
 		rh.wakeAgyBridge()
+	}
+	if !h.isDaemon() && isAgyDesktopRuntimeHello(hello) {
+		if isBuiltinAgyDesktop {
+			rh.noteAgyDesktopHello(hello)
+		}
+		rh.wakeAgyDesktopBridge()
 	}
 	if !h.isDaemon() && isOpencodeRuntimeHello(hello) {
 		rh.noteOpencodeHello(hello)
@@ -693,6 +762,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 				if hello.Caps.AssistantEnvironment && !hello.Caps.RemoteAgent {
 					features = append(features, "assistant_command_gate")
 				}
+				if h.inboxPolicy() {
+					features = append(features, "inbox_policy")
+				}
 			}
 		}
 		offer := rh.packageOffer(h, hello)
@@ -722,6 +794,8 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		return rh.servePackage(h, params)
 	case "runtime.a2a_mcp":
 		return rh.a2aMCPToken(h, params)
+	case "session.attest_origin":
+		return rh.attestSessionOrigin(h, params)
 	case "interaction.create":
 		n := rh.current()
 		if n == nil { // no hub to put it in front of the phone: ask again (same id) once one is connected
@@ -850,6 +924,17 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 	h.mu.Unlock()
 	if !ready {
 		return // hello first
+	}
+	if event == "runtime.host_pids" {
+		if !h.isDaemon() {
+			var p struct {
+				PIDs []int `json:"pids"`
+			}
+			if json.Unmarshal(params, &p) == nil {
+				rh.reg.setHostPIDs(h, p.PIDs)
+			}
+		}
+		return
 	}
 	if event == "runtime.assistant_pids" {
 		var p struct {
@@ -1104,6 +1189,97 @@ func (rh *RuntimeHost) servePackage(h *runtimeConn, params json.RawMessage) (any
 	}
 	rh.logger.Printf("runtime %s #%d: sent package %s %s", h.id(), h.serial, pkg.Name, pkgHash(pkg.Hash))
 	return map[string]any{"name": pkg.Name, "hash": pkg.Hash, "version": rh.version, "files": files}, nil
+}
+
+// attestSessionOrigin handles session.attest_origin from the verified built-in Antigravity companion before it loads
+// MCP servers into a new or restarted origin:inbox worker. It atomically consumes the single-use origin_token, verifies
+// OS process-tree ancestry when peer PID is available, persists Origin=inbox in node state, and binds the worker PID
+// before replying so the first MCP or permission callback sees the attested Inbox boundary with zero startup window.
+func (rh *RuntimeHost) attestSessionOrigin(h *runtimeConn, params json.RawMessage) (any, error) {
+	n := rh.current()
+	if n == nil {
+		return nil, &rpc.Error{Message: "no hub connected", Code: "node_gone"}
+	}
+	if !n.runtimeSupportsInbox(h) {
+		return nil, &rpc.Error{
+			Code:    proto.CodeLauncherIncompatible,
+			Message: "runtime does not support inbox origin attestation",
+			Data:    json.RawMessage(`{"retryable":false}`),
+		}
+	}
+	var p struct {
+		SessionID   string `json:"session_id"`
+		Origin      string `json:"origin"`
+		OriginToken string `json:"origin_token"`
+		WorkerPID   int    `json:"worker_pid"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, fmt.Errorf("bad session.attest_origin: %w", err)
+	}
+	p.SessionID = strings.TrimSpace(p.SessionID)
+	p.Origin = strings.TrimSpace(p.Origin)
+	p.OriginToken = strings.TrimSpace(p.OriginToken)
+	if p.Origin != originInbox {
+		return nil, &rpc.Error{Code: "invalid_origin", Message: "session.attest_origin only supports origin inbox"}
+	}
+	if !runtimeSessionID(p.SessionID) {
+		return nil, &rpc.Error{Code: "invalid_session_id", Message: "invalid runtime session_id"}
+	}
+	if p.WorkerPID <= 0 {
+		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid must be a positive integer"}
+	}
+	h.mu.Lock()
+	runtimePID := h.pid
+	h.mu.Unlock()
+	if runtimePID <= 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "runtime peer PID is required for inbox origin attestation"}
+	}
+	if runtimePID > 0 && !strictDescendant(p.WorkerPID, runtimePID, parentPID) {
+		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid is not a descendant of this runtime"}
+	}
+	rec, err := rh.reg.consumeOriginStart(h, p.OriginToken, p.Origin, p.SessionID)
+	if err != nil {
+		return nil, &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
+	}
+	requireFresh := rec.expectedSessionID == ""
+	if requireFresh && n.state != nil {
+		if _, exists := n.state.get(p.SessionID); exists {
+			return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
+		}
+	}
+	if err := rh.reg.bindAttestedAssistantWorker(h, p.SessionID, p.WorkerPID, requireFresh); err != nil {
+		if errors.Is(err, errAttestedSessionConflict) {
+			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
+		}
+		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
+	}
+	if n.state != nil {
+		st, exists := n.state.get(p.SessionID)
+		if !exists {
+			st = sessionState{
+				Launcher:         rec.launcher,
+				Cwd:              rec.cwd,
+				StartedAt:        time.Now().UTC(),
+				RuntimeAssistant: true,
+			}
+		} else {
+			if st.Launcher == "" {
+				st.Launcher = rec.launcher
+			}
+			if st.Cwd == "" {
+				st.Cwd = rec.cwd
+			}
+			if st.StartedAt.IsZero() {
+				st.StartedAt = time.Now().UTC()
+			}
+			st.RuntimeAssistant = true
+		}
+		st.Origin = originInbox
+		st.OriginKnown = true
+		n.state.put(p.SessionID, st)
+	}
+	rh.reg.recordOriginAttested(rec, p.SessionID)
+	return map[string]any{"ok": true}, nil
 }
 
 // pkgHash is the start of a package hash for the log; "none" for a runtime that has no package hash.

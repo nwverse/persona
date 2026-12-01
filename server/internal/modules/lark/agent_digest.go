@@ -76,8 +76,7 @@ func (l *Layer) digestAgentDone(ctx context.Context, s core, to assistantwire.Se
 
 	// First in the window: the ordinary card, so a single completion still reads and replies as before.
 	if first {
-		card, fallback := agentDoneCard(s.botLang(ctx), v.Head, v.Text, v.Place, v.Secondary, v.AwaitsReply,
-			s.openButton(ctx, to.MachineID, to.SessionID))
+		card, fallback := agentDoneCard(s.botLang(ctx), v, s.openButton(ctx, to.MachineID, to.SessionID))
 		mid, err := s.botPost(ctx, "", card, fallback)
 		if err != nil {
 			s.logf("bots: agent done: %v", err)
@@ -202,7 +201,7 @@ func (g *agentDigest) flushDigest(s core, windowOpened time.Time, messageID stri
 
 	ctx, cancel := context.WithTimeout(s.sendAs(baseCtx, "agent_done", "", ""), pushTimeout)
 	defer cancel()
-	if f, ready := s.feishuFeatures(ctx); !ready || !f.Pushes {
+	if f, ready := s.feishuFeatures(ctx); !ready || !f.Pushes || !f.AgentDone {
 		return
 	}
 	card, fallback := agentDigestCard(s.botLang(ctx), s, ctx, entries, total)
@@ -225,7 +224,7 @@ func agentDigestCard(l i18n.Lang, s core, ctx context.Context, entries []agentDi
 			line += " · " + botcard.EscapeMarkdown(e.place)
 		}
 		card.Markdown(line)
-		text := clip(oneLine(e.text), 240)
+		text := clip(sanitizeAgentDoneBody(oneLine(e.text)), 240)
 		if text != "" {
 			card.Markdown(botcard.CardMarkdown(text))
 		}

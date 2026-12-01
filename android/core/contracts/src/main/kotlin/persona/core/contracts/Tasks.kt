@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoSummary
 import persona.core.contracts.generated.TodoWait
 
@@ -80,10 +81,12 @@ data class FeedItem(
     val id: String,
     val conversation: String = "",
     @WireTime val at: String? = null,
-    @WireEnum("plan", "task", "answered", "receipt", "review", "report", "routed", "today", "brief", "message", "view", "notice", "unknown")
+    @WireEnum("plan", "task", "answered", "receipt", "review", "report", "routed", "today", "brief", "message", "view", "notice", "conclusion", "unknown")
     val kind: String = "unknown",
     val ref: String? = null,
     val body: JsonElement? = null,
+    /** Anchor transcript item id when projected alongside branch history (#18238); absent on older hubs. */
+    @SerialName("after_item_id") val afterItemId: String? = null,
 ) {
     /** A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced. */
     val plan: TaskPlan? get() = ((body as? JsonObject)?.get("plan"))?.let { runCatching { Json.decodeFromJsonElement<TaskPlan>(it) }.getOrNull() }
@@ -327,7 +330,7 @@ data class TodoAsk(
     @WireTime @SerialName("asked_at") val askedAt: String = "",
     val question: String? = null,
     @SerialName("why_owner") val whyOwner: String? = null,
-    val options: List<AskOption>? = null,
+    val options: List<TodoDecisionOption>? = null,
     @SerialName("cost_of_waiting") val costOfWaiting: String? = null,
     val background: String? = null,
     @WireTime val deadline: String? = null,
@@ -339,10 +342,6 @@ data class TodoAsk(
     val summary: String? = null,
     val link: String? = null,
 )
-
-/** One option of a decision: its [label], which is the answer, and what choosing it leads to. */
-@Serializable
-data class AskOption(val label: String = "", @SerialName("leads_to") val leadsTo: String? = null)
 
 /** Fresh observed facts for one PR of a task (#7935); older hubs omit them. */
 @KeepGeneratedSerializer

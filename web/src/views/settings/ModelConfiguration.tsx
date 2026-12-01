@@ -6,12 +6,11 @@ import {
   type ModelBinding, type ModelConfigurationBody, type ModelDraft, type ModelProvider, type ModelPurpose, type ModelPurposeBody,
 } from "../../lib/model-config";
 import {
-  agentsOverride, catalogLists, chooseProvider, claudeCodeOnly, clearPurposeOverride, configDirChoices, configDirLabel, draftFor, effectiveOverviewItems, effortOffered, executionForm, followedCategory, hasChildOverride, isModelRunLauncher, modelConfiguration, modelPatch, overridden,
-  ownRecord, parentCategory, parseJumpTarget, permissionModesForProvider, providersFor, purposeDescription, purposeGroups, purposeLaunch, resetPatch, resolvedEffortFallback, resolvedModelDisplay, resolvedProviderDisplay, resolvedPurposeRowSummary, runtimeChoices, saveModelPurpose, supportsField, withPurposeAfter,
+  agentsOverride, catalogLists, chooseProvider, claudeCodeOnly, clearPurposeOverride, configDirChoices, configDirLabel, draftFor, effectiveOverviewItems, effortOffered, executionForm, followedCategory, followTargetInfo, hasChildOverride, isModelRunLauncher, modelConfiguration, overridden, modelPatch,
+  ownRecord, parentCategory, parseJumpTarget, providersFor, purposeDescription, purposeGroups, purposeLaunch, resetPatch, resolvedEffortFallback, resolvedModelDisplay, resolvedProviderDisplay, resolvedPurposeRowSummary, restorePurposeOverride, runtimeChoices, saveModelPurpose, supportsField, withPurposeAfter,
   withUsesAfterCategories,
 } from "../../lib/model-config-execution";
-import type { ModelProfile } from "../../lib/model-profiles";
-import { BYPASS_MODE, BYPASS_WARNING, CODEX_EFFORTS, effortTitle, modeTitle } from "../../lib/session-actions";
+import { CODEX_EFFORTS, effortTitle } from "../../lib/session-actions";
 import { ASSISTANT_MODEL_PICK_FEATURE, mainChatAgentMismatch } from "../../lib/assistant-models";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import type { AssistantLaunchers } from "../../lib/session-models";
@@ -27,15 +26,16 @@ import { LauncherEffortSelect } from "../../ui/LauncherEffortSelect";
 import { Group, Pill, Row } from "./SettingsParts";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { ConfigurationManager } from "./ConfigurationManager";
-import { ModelIdValidation } from "./ApiModelSelect";
+import { ApiModelSelect, ModelIdValidation } from "./ApiModelSelect";
 import { DirectAPIEditor, DirectEffortSelect, directEffortState } from "./DirectAPIEditor";
-import { ModelPicker, useLauncherModels } from "./ModelBindingPickers";
+import { ModelPicker, useDiscoveredApiModels, useLauncherModels } from "./ModelBindingPickers";
 import { ModelProfiles } from "./ModelProfiles";
 import { OrchestratorPickers } from "./OrchestratorPickers";
 import { isOrchestratorModelId, resolveOrchestratorRoleDefaults, roleDisplayName, validateRoleModelInput } from "../../lib/orchestrator-models";
 import { candidateDraft, candidateProblem, candidateProviders, candidateUpdate, type CandidateDraft } from "../../lib/model-candidates";
 import { typedModelProblem } from "../../lib/model-id-input";
 import { ExtensionCandidates } from "./ExtensionCandidates";
+import { SafetyApprovalsSettings } from "./SafetyApprovalsSettings";
 
 const UNVERIFIED_STATUS = "未验证"; // i18n-ignore: stable wire sentinel, not user-facing text.
 
@@ -51,21 +51,6 @@ function categoryStatus(binding: ModelBinding, category: ModelPurpose): string {
   return overridden(binding)
     ? t("settings-modelconfiguration.separately_configured")
     : t("settings-modelconfiguration.follows", { name: category.name });
-}
-
-function permissionModeInEffect(p: ModelPurpose): string | undefined {
-  // Inbox never inherits Agents' bypass: only its own override replaces the safe default (assistant/start.go).
-  if (p.id === "inbox.agent") {
-    const mode = p.override?.permission_mode || "default";
-    return mode === "plan" ? "default" : mode; // legacy records predate the Plan refusal
-  }
-  return p.effective?.permission_mode;
-}
-
-function draftForPurpose(p: ModelPurpose) {
-  const draft = draftFor(p);
-  if (p.id === "inbox.agent" && draft.permission_mode === "plan") draft.permission_mode = "";
-  return draft;
 }
 
 function jumpActionLabel(target?: string): string {
@@ -85,8 +70,10 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   const [data, setData] = useState<ModelConfigurationBody | null>(null);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
-  const [activeProfile, setActiveProfile] = useState<ModelProfile | undefined>(undefined);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
+  const resettingRef = useRef(false);
+  const [activeProfileName, setActiveProfileName] = useState<string | undefined>(undefined);
   // Each load's number: only the latest one's answer is shown, so an older GET still on its way (the first one, a
   // Refresh) cannot put back what a save's reload has just replaced.
   const loads = useRef(0);
@@ -116,17 +103,64 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
     () => (data ? effectiveOverviewItems(data.purposes, data.providers, effortTitle) : []),
     [data],
   );
-  const presetNames = useMemo(() => Object.keys(activeProfile?.tiers ?? {}).sort(), [activeProfile]);
+  const primaryPurposeIds = useMemo(() => new Set(overview.flatMap((entry) => entry.purpose ? [entry.purpose.id] : [])), [overview]);
+  const advancedGroups = groups;
+  const advancedPurposes = advancedGroups.flatMap(([, purposes]) => purposes);
+  const configuredCount = advancedPurposes.filter((p) => overridden(p.override)).length;
+  useEffect(() => {
+    if (data && open && !primaryPurposeIds.has(open)) setAdvancedOpen(true);
+  }, [data, open, primaryPurposeIds]);
+  const followMeta = (purpose: ModelPurpose) => {
+    const info = data ? followTargetInfo(purpose, data.purposes, data.providers, activeProfileName, effortTitle) : null;
+    const label = !info
+      ? t("settings-modelconfiguration.follow_default")
+      : info.profileName
+        ? t("settings-modelconfiguration.follow_target_with_scheme", { target: info.targetName, scheme: info.profileName })
+        : t("settings-modelconfiguration.follow_target", { target: info.targetName });
+    const title = info?.targetSummary ? t("settings-modelconfiguration.follow_target_preview", { summary: info.targetSummary }) : undefined;
+    return { info, label, title };
+  };
   const resetPinnedPurpose = async (purpose: ModelPurpose) => {
-    if (resettingId) return;
+    if (resettingRef.current) return;
+    resettingRef.current = true;
     setResettingId(purpose.id);
+    const previousOverride = { ...purpose.override };
+    const { info } = followMeta(purpose);
+    let undone = false;
     try {
       await clearPurposeOverride(purpose, manager);
-      toast(t("settings-modelconfiguration.pinned_reset_done", { name: purpose.name }), "ok");
       await load(true);
+      resettingRef.current = false;
+      setResettingId(null);
+      toast(
+        info
+          ? t("settings-modelconfiguration.pinned_reset_done_target", { name: purpose.name, target: info.targetName })
+          : t("settings-modelconfiguration.pinned_reset_done", { name: purpose.name }),
+        "ok",
+        {
+          label: t("settings-modelconfiguration.undo"),
+          run: () => {
+            if (undone || resettingRef.current) return;
+            undone = true;
+            resettingRef.current = true;
+            setResettingId(purpose.id);
+            void restorePurposeOverride(purpose, previousOverride, manager)
+              .then(() => load(true))
+              .catch((e) => {
+                undone = false;
+                toast(errorText(e), "error");
+              })
+              .finally(() => {
+                resettingRef.current = false;
+                setResettingId(null);
+              });
+          },
+        },
+      );
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
+      resettingRef.current = false;
       setResettingId(null);
     }
   };
@@ -136,66 +170,66 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   return (
     <>
       <h2 className="mb-3 px-1 text-[15px] font-semibold text-ink">{t("settings-nav.tab_model_config")}</h2>
-      <ModelProfiles
-        manager={manager}
-        providers={data?.providers}
-        purposes={data?.purposes}
-        onChanged={() => void load()}
-        onJump={onJump}
-        onActiveProfileChange={setActiveProfile}
-      />
       {data && (
         <div data-testid="model-effective-overview" className="mb-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
           <h3 className="mb-2 text-label font-semibold text-ink">{t("settings-modelconfiguration.overview_title")}</h3>
           <div className="divide-y divide-line">
             {overview.map((entry) => {
-              const pinnedPurpose = entry.pinned ? entry.purpose : undefined;
+              const purpose = entry.purpose;
+              const pinnedPurpose = entry.pinned ? purpose : undefined;
+              const resetMeta = pinnedPurpose ? followMeta(pinnedPurpose) : null;
+              const body = <>
+                <div className="flex flex-wrap items-center gap-1.5 text-label font-medium text-ink">
+                  <span className="whitespace-nowrap">{t(`settings-modelconfiguration.overview_${entry.slot}`)}</span>
+                  {pinnedPurpose && (
+                    <span className="rounded-control bg-inset px-1.5 py-0.5 text-submeta font-medium text-accent-ink">
+                      {t("settings-modelconfiguration.pinned_badge")}
+                    </span>
+                  )}
+                </div>
+                <div className="truncate text-submeta text-ink-3">
+                  {t(`settings-modelconfiguration.overview_${entry.slot}_hint`)}
+                </div>
+                <div className="truncate text-submeta text-ink-2">
+                  {entry.resolvedText || t("settings-modelconfiguration.not_configured")}
+                </div>
+                {entry.originLabel && <div className="truncate text-submeta text-ink-3">{entry.originLabel}</div>}
+              </>;
               return (
-                <div key={entry.slot} data-testid={`overview-slot-${entry.slot}`} className="flex items-center justify-between gap-2 py-2 first:pt-0">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-label font-medium text-ink">
-                      <span>{t(`settings-modelconfiguration.overview_${entry.slot}`)}</span>
-                      {pinnedPurpose && (
-                        <span className="rounded-control bg-inset px-1.5 py-0.5 text-submeta font-medium text-accent-ink">
-                          {t("settings-modelconfiguration.pinned_badge")}
-                        </span>
-                      )}
-                    </div>
-                    <div className="truncate text-submeta text-ink-2">
-                      {entry.resolvedText || t("settings-modelconfiguration.not_configured")}
-                    </div>
-                    {entry.originLabel && (
-                      <div className="truncate text-submeta text-ink-3">{entry.originLabel}</div>
-                    )}
-                  </div>
+                <div key={entry.slot} data-testid={`overview-slot-${entry.slot}`} className="flex items-center justify-between gap-2 py-1 first:pt-0 last:pb-0">
+                  {purpose ? (
+                    <button type="button" data-primary-purpose={purpose.id} onClick={() => onOpen(purpose.id)}
+                      className="min-w-0 flex-1 rounded-control px-2 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-accent pointer-coarse:min-h-11">
+                      {body}
+                    </button>
+                  ) : <div className="min-w-0 flex-1 px-2 py-2">{body}</div>}
                   {pinnedPurpose && (
                     <Button
                       tone="quiet"
                       size="sm"
                       testId={`reset-pinned-${pinnedPurpose.id}`}
+                      title={resetMeta?.title}
                       busy={resettingId === pinnedPurpose.id}
                       disabled={Boolean(resettingId)}
                       onClick={() => void resetPinnedPurpose(pinnedPurpose)}
                     >
-                      {t("settings-modelconfiguration.follow_scheme")}
+                      {resetMeta?.label}
                     </Button>
                   )}
                 </div>
               );
             })}
-            <div data-testid="overview-slot-presets" className="flex items-center justify-between gap-2 pt-2">
-              <div className="min-w-0 flex-1">
-                <div className="text-label font-medium text-ink">{t("settings-modelconfiguration.overview_presets")}</div>
-                <div className="truncate text-submeta text-ink-2">
-                  {activeProfile
-                    ? (presetNames.length > 0 ? `${activeProfile.name} · ${presetNames.join(" · ")}` : t("settings-modelprofiles.no_tiers"))
-                    : t("settings-modelprofiles.none_active")}
-                </div>
-              </div>
-            </div>
           </div>
         </div>
       )}
+      <ModelProfiles
+        manager={manager}
+        providers={data?.providers}
+        purposes={data?.purposes}
+        onActiveProfileChange={(profile) => setActiveProfileName(profile?.name || profile?.id)}
+        onChanged={() => void load()}
+        onJump={onJump}
+      />
       <div className="mb-4 flex items-center gap-2">
         <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-3 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="text-ink-3" />
@@ -208,23 +242,48 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
       <p className="mb-5 px-1 text-[12px] leading-relaxed text-ink-3">{t("settings-modelconfiguration.intro")}</p>
       {!data && !error && <Loading />}
       {error && <p role="alert" className="mb-4 text-[13px] text-red">{error}</p>}
-      {data && groups.length === 0 && <p className="py-10 text-center text-[13px] text-ink-3">{query ? t("settings-modelconfiguration.no_match", { query }) : t("settings-modelconfiguration.no_purposes")}</p>}
-      {groups.map(([group, purposes]) => (
-        <Group key={group} title={group} footer={purposes.some((p) => p.id === "assistant") ? t("settings-modelconfiguration.schedule_default") : undefined}>
-          {purposes.map((p) => (
-            <PurposeRow
-              key={p.id}
-              purpose={p}
-              providers={data?.providers ?? []}
-              sourceName={sourceName}
-              category={categoryOf(p)}
-              onOpen={() => onOpen(p.id)}
-              resetting={resettingId === p.id}
-              onResetPinned={hasChildOverride(p) ? (target) => void resetPinnedPurpose(target) : undefined}
-            />
-          ))}
-        </Group>
-      ))}
+      {data && ((query && advancedGroups.length === 0) || (!query && data.purposes.length === 0)) && (
+        <p className="py-10 text-center text-[13px] text-ink-3">{query ? t("settings-modelconfiguration.no_match", { query }) : t("settings-modelconfiguration.no_purposes")}</p>
+      )}
+      {advancedGroups.length > 0 && (
+        <details
+          data-testid="model-config-advanced-overrides"
+          open={advancedOpen || Boolean(query)}
+          onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+          className="mb-5 rounded-card bg-surface px-3.5 py-2.5 shadow-card"
+        >
+          <summary className="flex cursor-pointer select-none items-center gap-2 text-label font-medium text-ink-2 pointer-coarse:min-h-11">
+            <span className="min-w-0 flex-1">{t("settings-modelconfiguration.advanced_overrides")}</span>
+            <span data-testid="advanced-configured-count" className="shrink-0 text-submeta font-normal text-ink-3">
+              {configuredCount > 0
+                ? t("settings-modelconfiguration.advanced_configured", { count: configuredCount })
+                : t("settings-modelconfiguration.advanced_not_configured")}
+            </span>
+          </summary>
+          <p className="mb-3 text-submeta leading-relaxed text-ink-3">{t("settings-modelconfiguration.advanced_overrides_hint")}</p>
+          <div>
+            {advancedGroups.map(([group, purposes]) => (
+              <Group key={group} title={group} footer={purposes.some((p) => p.id === "assistant") ? t("settings-modelconfiguration.schedule_default") : undefined}>
+                {purposes.map((p) => (
+                  <PurposeRow
+                    key={p.id}
+                    purpose={p}
+                    providers={data?.providers ?? []}
+                    sourceName={sourceName}
+                    category={categoryOf(p)}
+                    onOpen={() => onOpen(p.id)}
+                    resetting={resettingId === p.id}
+                    followLabel={followMeta(p).label}
+                    followTitle={followMeta(p).title}
+                    onResetPinned={hasChildOverride(p) ? (target) => void resetPinnedPurpose(target) : undefined}
+                  />
+                ))}
+              </Group>
+            ))}
+          </div>
+        </details>
+      )}
+      <SafetyApprovalsSettings manager={manager} />
       <details data-testid="model-config-advanced" className="mt-4 rounded-card bg-surface px-3.5 py-2.5 shadow-card">
         <summary className="cursor-pointer select-none text-label font-medium text-ink-2">
           {t("settings-modelconfiguration.advanced_section")}
@@ -240,7 +299,7 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
 
 /** A sibling help button keeps the editing row a single, unnested button.
  * Details expand inside the card so they stay reachable on narrow screens and at larger text sizes. */
-function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onResetPinned, resetting }: { purpose: ModelPurpose; providers: ModelProvider[]; sourceName: (id?: string) => string | undefined; category?: ModelPurpose; onOpen: () => void; onResetPinned?: (purpose: ModelPurpose) => void; resetting?: boolean }) {
+function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onResetPinned, resetting, followLabel, followTitle }: { purpose: ModelPurpose; providers: ModelProvider[]; sourceName: (id?: string) => string | undefined; category?: ModelPurpose; onOpen: () => void; onResetPinned?: (purpose: ModelPurpose) => void; resetting?: boolean; followLabel?: string; followTitle?: string }) {
   const machines = useStore((s) => s.machines);
   const form = executionForm(p, providers, machines);
   const directAPI = p.kind === "api" && !ownRecord(p) && providers.find((v) => v.id === p.effective.provider)?.kind === "api";
@@ -263,7 +322,6 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
     : p.inherited_from ? t("settings-modelconfiguration.follows", { name: sourceName(p.inherited_from) ?? "" })
     : !p.status ? t("settings-modelconfiguration.custom") : "";
   const description = purposeDescription(p);
-  const permissionMode = permissionModeInEffect(p);
   // the last 7 days' calls and tokens (#10498): which tokens, and the rest, in the line's tooltip and the help below
   const usage = p.usage?.calls ? p.usage : undefined;
   const usageDetail = usage ? t("settings-modelconfiguration.usage_detail", {
@@ -278,7 +336,7 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
         <Row label={p.id === "agent.new" ? t("newagent.title") : p.name} onClick={onOpen} wrapHint hint={<>
           {/* what the purpose is for, right under its name (#5806); the model and how it runs follow */}
           {description && <div data-testid="purpose-description" className="mb-1 whitespace-normal">{description}</div>}
-          <div className="truncate">{p.kind === "launcher" && permissionMode ? `${resolvedPurposeRowSummary(p, providers, effortTitle)} · ${modeTitle(permissionMode)}` : resolvedPurposeRowSummary(p, providers, effortTitle)}</div>
+          <div className="truncate">{resolvedPurposeRowSummary(p, providers, effortTitle)}</div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <Pill wrap>{form.label} · {form.backend}</Pill>
             {isPinnedChild && <span data-testid="purpose-pinned-badge" className="font-medium text-accent-ink">{t("settings-modelconfiguration.pinned_badge")}</span>}
@@ -301,8 +359,8 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
         </>} />
       </div>
       {isPinnedChild && onResetPinned && (
-        <Button tone="quiet" size="sm" testId={`purpose-reset-pinned-${p.id}`} busy={resetting} disabled={resetting} onClick={() => onResetPinned(p)}>
-          {t("settings-modelconfiguration.follow_scheme")}
+        <Button tone="quiet" size="sm" testId={`purpose-reset-pinned-${p.id}`} title={followTitle} busy={resetting} disabled={resetting} onClick={() => onResetPinned(p)}>
+          {followLabel ?? t("settings-modelconfiguration.follow_scheme")}
         </Button>
       )}
       <button type="button" className="flex size-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover focus-visible:outline-accent"
@@ -324,6 +382,15 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
 }
 
 const inputClass = "h-9 w-full rounded-control bg-field px-3 text-[13px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+
+function PurposeApiModelSelect({ manager, provider, ...props }: {
+  manager: string; provider: ModelProvider; value: string; emptyLabel: string; placeholder?: string;
+  disabled: boolean; onChange: (model: string) => void;
+}) {
+  const { models, listing, error, reload } = useDiscoveredApiModels(provider, manager);
+  return <ApiModelSelect {...props} models={models} listing={listing} error={error} onReload={reload}
+    hint={t("settings-modelconfiguration.api_model_hint")} />;
+}
 
 function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, onJump, onClose, onSaved }: {
   manager: string; id: string | null; sourceName: (id?: string) => string | undefined;
@@ -367,7 +434,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
       if (!alive.current || at !== loads.current) return;
       setLinkedParent(parent);
       setData(r);
-      setDraft(draftForPurpose(r.purpose));
+      setDraft(draftFor(r.purpose));
       setCandidateEdits(candidateDraft(r.purpose));
       setError("");
       setConflict(false);
@@ -404,7 +471,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   const category = p && !followsAgents && catalog ? followedCategory(p, catalog) : undefined;
   const follow = followsAgents ? t("settings-modelconfiguration.follow_agents") : category ? t("settings-modelconfiguration.follow_category", { name: category.name }) : "";
   const onlyClaudeID = useId();
-  const writable = p && (["provider", "model", "effort", "permission_mode"] as const).some((field) => supportsField(p, field));
+  const writable = p && (["provider", "model", "effort"] as const).some((field) => supportsField(p, field));
   // The Direct API editor (model discovery, efforts by model, draft test: #6887) is for a direct API category's own
   // binding. A use with a record of its own under a category (ownRecord: Meeting minutes, an extension's purpose) keeps
   // the shared editor, whose empty draft follows that category's binding and whose effort goes by effortOffered (#7980).
@@ -420,8 +487,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
     && overridden(p.override)
     && !draft.provider
     && !draft.model.trim()
-    && !draft.effort
-    && !draft.permission_mode,
+    && !draft.effort,
   );
   // A current hub flags genuinely incompatible providers with `provider_incompatible` (including unlisted runtimes
   // like Paseo on inbox.agent, without misclassifying offline/outdated compatible runtimes on lark.agent). Keep the
@@ -444,7 +510,9 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
         })
         : "";
   const blockIncompatibleSave = unavailableHeadlessProvider && !clearingOverride;
-  const listProvider = p?.kind !== "plugin" && chosen?.kind === "launcher" && !unavailableHeadlessProvider && supportsField(p!, "model") ? chosen.id : "";
+  const editableModel = !!p && !directAPI && !unavailableHeadlessProvider && supportsField(p, "model");
+  const apiModelProvider = p?.kind !== "plugin" && chosen?.kind === "api" ? chosen : undefined;
+  const listProvider = editableModel && p.kind !== "plugin" && chosen?.kind === "launcher" ? chosen.id : "";
   const { list: launcherList, reload: reloadList, hasPicker: picker } = useLauncherModels(listProvider, {
     manager,
     machine: p?.machine_id,
@@ -465,6 +533,10 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   const inheritedModel = following
     ? sameParentProvider ? parent?.effective?.model : undefined
     : sameEffectiveProvider && !p?.override?.model ? p?.effective?.model : undefined;
+  const changeModel = (model: string) => {
+    const nextIsOrch = isOrchestratorModelId(model || (!draft.provider ? inheritedModel : ""));
+    setDraft((d) => ({ ...d, model, ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }) }));
+  };
   const effortModel = draft.model.trim() || inheritedModel || chosen?.model || p?.effective?.model || "";
   const inheritedEffort = following
     ? sameParentProvider ? parent?.effective?.effort : undefined
@@ -474,14 +546,6 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
     ? directEffortState(chosen, [], effortModel) : undefined;
   const effectiveAgent = providerAgent(effectiveProvider, p?.effective?.provider);
   const chosenAgent = (launcherList.provider === listProvider && launcherList.list?.agent) || providerAgent(chosen, runsOn);
-  const permissionModes = (p ? permissionModesForProvider(p, chosen, chosenAgent) : [])
-    .filter((mode) => p?.id !== "inbox.agent" || mode.id !== "plan");
-  const currentPermissionMode = p ? permissionModeInEffect(p) : undefined;
-  const inheritedPermissionMode = p?.id === "inbox.agent"
-    ? "default"
-    : following
-      ? sameParentProvider ? parent?.effective?.permission_mode : undefined
-      : sameEffectiveProvider && !p?.override?.permission_mode ? p?.effective?.permission_mode : undefined;
   const codexRunLauncher = p?.kind === "api" && isModelRunLauncher(chosen) && chosenAgent === "codex";
   const allowed = codexRunLauncher ? ["off", ...CODEX_EFFORTS.map((level) => level.id)]
     : chosenAgent === "traex" ? CODEX_EFFORTS.map((level) => level.id)
@@ -542,19 +606,18 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
       // one patch: the reset's, keeping the runtime and the profile (a use with a record of its own clears all three
       // whatever this page grouped it under),
       // else the draft's fields, effort with them where the provider it runs on takes one
-      const permissionAllowed = permissionModes.length > 0;
       const savedDraft = { ...draft, ...launcherBinding.legacy };
       const patch = restore || (clearingOverride && ownRecord(p))
         ? resetPatch(p, draft.runtime, draft.config_dir)
-        : modelPatch(p, savedDraft, effortAllowed, permissionAllowed);
+        : modelPatch(p, savedDraft, effortAllowed);
       // Editing only the candidate order must not rewrite an independently inherited binding.
       const bindingUnchanged = !restore && candidateChange &&
-        JSON.stringify(modelPatch(p, draft, effortAllowed, permissionAllowed)) === JSON.stringify(modelPatch(p, draftForPurpose(p), effortAllowed, permissionAllowed));
+        JSON.stringify(modelPatch(p, draft, effortAllowed)) === JSON.stringify(modelPatch(p, draftFor(p), effortAllowed));
       const changes = !restore && candidateChange ? { ...(bindingUnchanged ? { revision: p.revision } : patch), candidates: candidateChange } : patch;
       const r = await saveModelPurpose(p, changes, manager);
       if (!alive.current) return;
       setData(r);
-      setDraft(draftForPurpose(r.purpose));
+      setDraft(draftFor(r.purpose));
       toast(restore ? t("settings-modelconfiguration.restored") : t("settings-modelconfiguration.saved"), "ok");
       onSaved();
       onClose();
@@ -647,7 +710,6 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
               </div>
             </Row>
           )}
-          {p.kind === "launcher" && currentPermissionMode && <Row label={t("settings-modelconfiguration.permission_mode")}><span>{modeTitle(currentPermissionMode)}</span></Row>}
           {runtimes.length > 0 && <Row label={t("settings-modelconfiguration.runtime")}><span>{runtimeLabel(p.effective?.runtime, effectiveAgent)}</span></Row>}
           {configDirChoices(p, effectiveAgent).length > 0 && <Row label={t("settings-modelconfiguration.config_dir")}><span>{configDirLabel(p.effective?.config_dir)}</span></Row>}
           {p.status && !(directAPI && p.status === UNVERIFIED_STATUS) && <Row label={t("settings-modelconfiguration.status")} stackOnNarrow={Boolean(p.provider_incompatible)}><span className={p.provider_incompatible ? "min-w-0 max-w-[220px]" : undefined}><Pill wrap={Boolean(p.provider_incompatible)} tone={p.provider_incompatible ? "red" : undefined}>{p.status}</Pill></span></Row>}
@@ -681,7 +743,10 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
         {previewForm && <div data-execution-preview><Pill wrap>{previewForm.label} · {previewForm.backend}</Pill></div>}
         {directAPI && <DirectAPIEditor key={`${manager}:${chosen.id}:${draft.provider}`} manager={manager} purpose={p} provider={chosen} draft={draft}
           disabled={busy} effortAllowed={effortAllowed} onChange={(patch) => setDraft((value) => ({ ...value, ...patch }))} />}
-        {!directAPI && !unavailableHeadlessProvider && supportsField(p, "model") && <div className="block">
+        {editableModel && apiModelProvider && <PurposeApiModelSelect key={apiModelProvider.id} manager={manager} provider={apiModelProvider}
+          value={draft.model} disabled={busy} emptyLabel={inheritsModelFromParent ? modelDefaultLabel : t("settings-modelconfiguration.provider_default")}
+          placeholder={inheritedModel || apiModelProvider.model} onChange={changeModel} />}
+        {editableModel && !apiModelProvider && <div className="block">
           <span className="mb-1 block text-[12px] font-medium text-ink-2">{t("settings-modelconfiguration.specific_model")}</span>
           {p.kind === "plugin" ? <select aria-label={t("settings-modelconfiguration.specific_model")} className={inputClass} value={draft.model} disabled={busy || (!!modelsError && models.length === 0)} onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value }))}>
             <option value="">{t("settings-modelconfiguration.follow_extension_default")}</option>
@@ -716,23 +781,8 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           /></Suspense></div> : <>
             <input aria-label={t("settings-modelconfiguration.specific_model")} className={`${inputClass} font-mono`} value={draft.model} disabled={busy}
               placeholder={(!draft.provider && resolvedModelDisplay(resolved)) || (following && inherited.model) || chosen?.model || p.effective?.model || modelDefaultLabel}
-              spellCheck={false} autoComplete="off" onChange={(e) => {
-                const next = e.target.value;
-                const nextIsOrch = isOrchestratorModelId(next || (!draft.provider ? inheritedModel : ""));
-                setDraft((d) => ({
-                  ...d,
-                  model: next,
-                  ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
-                }));
-              }} />
-            <ModelIdValidation value={draft.model} disabled={busy} onFix={(model) => {
-              const nextIsOrch = isOrchestratorModelId(model || (!draft.provider ? inheritedModel : ""));
-              setDraft((d) => ({
-                ...d,
-                model,
-                ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
-              }));
-            }} />
+              spellCheck={false} autoComplete="off" onChange={(e) => changeModel(e.target.value)} />
+            <ModelIdValidation value={draft.model} disabled={busy} onFix={changeModel} />
           </>}
           <span className="mt-1 block text-[11px] text-ink-3">
             {!picker ? t("settings-modelconfiguration.field_hint")
@@ -760,22 +810,6 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           onChange={(effort) => setDraft((d) => ({ ...d, effort }))} /> : <LauncherEffortSelect
           {...launcherBinding} defaultEffort={launcherBinding.defaultEffort || resolvedDefaultEffort} className={inputClass} disabled={busy || launcherList.status === "loading"}
           onChange={(effort) => setDraft((d) => ({ ...d, ...launcherBinding.pickEffort(effort) }))} />)}
-        {!directAPI && !unavailableHeadlessProvider && permissionModes.length > 0 && <label className="block">
-          <span className="mb-1 block text-label font-medium text-ink-2">{t("settings-modelconfiguration.permission_mode")}</span>
-          <select data-permission-mode-select className={inputClass} value={draft.permission_mode ?? ""} disabled={busy}
-            onChange={(e) => setDraft((d) => ({ ...d, permission_mode: e.target.value }))}>
-            <option value="">{inheritedPermissionMode ? t("settings-modelconfiguration.permission_mode_inherit", { mode: modeTitle(inheritedPermissionMode) }) : t("settings-modelconfiguration.follow_default")}</option>
-            {draft.permission_mode && !permissionModes.some((m) => m.id === draft.permission_mode) && (
-              <option value={draft.permission_mode}>{modeTitle(draft.permission_mode)}</option>
-            )}
-            {permissionModes.map((m) => <option key={m.id} value={m.id}>{m.title}</option>)}
-          </select>
-          <span className={`mt-1 block text-submeta ${draft.permission_mode === BYPASS_MODE ? "text-red" : "text-ink-3"}`}>
-            {draft.permission_mode === BYPASS_MODE
-              ? BYPASS_WARNING
-              : permissionModes.find((m) => m.id === draft.permission_mode)?.detail ?? t(p.id === "inbox.agent" ? "settings-modelconfiguration.permission_mode_hint_inbox" : "settings-modelconfiguration.permission_mode_hint")}
-          </span>
-        </label>}
         {runtimes.length > 0 && <div className="block">
           <span className="mb-1 block text-[12px] font-medium text-ink-2">{t("settings-modelconfiguration.runtime")}</span>
           <Segmented label={t("settings-modelconfiguration.runtime")} value={chosenAgent === "claude" ? draft.runtime : "cli"} options={runtimes.map((r) => ({ v: r.id, label: r.label }))}

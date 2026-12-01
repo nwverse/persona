@@ -344,6 +344,7 @@ type Contributes struct {
 	Quota               []QuotaItem              `json:"quota,omitempty"`
 	Usage               []UsageItem              `json:"usage,omitempty"`
 	Providers           []ProviderItem           `json:"providers,omitempty"`
+	ModelChannels       []ModelChannelItem       `json:"model_channels,omitempty"`
 	API                 []APIItem                `json:"api,omitempty"`
 	Assistant           []AssistantItem          `json:"assistant,omitempty"`
 	McpServers          []MCPServerItem          `json:"mcp_servers,omitempty"`
@@ -368,6 +369,7 @@ type Contributes struct {
 	TextLookup          []TextLookupItem         `json:"text_lookup,omitempty"`
 	MemorySources       []MemorySourceItem       `json:"memory_sources,omitempty"`
 	DiskOffload         []DiskOffloadItem        `json:"disk_offload,omitempty"`
+	WebShells           []WebShellItem           `json:"web_shells,omitempty"`
 	CloudHosts          []CloudHostItem          `json:"cloud_hosts,omitempty"`
 	Messaging           []MessagingItem          `json:"messaging,omitempty"`
 	// Extra keys stay at this object's level on the wire; they cannot replace declared fields.
@@ -380,7 +382,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "cloud_hosts", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -412,7 +414,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "cloud_hosts", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -431,6 +433,25 @@ type SkillItem struct {
 	// The directory, relative to the package (or to the data directory with source data).
 	Dir    string `json:"dir"`
 	Source string `json:"source,omitempty"`
+}
+
+// WebShellID: identifies one web_shells contribution within its extension.
+type WebShellID string
+
+// String returns the ID as it is on the wire.
+func (v WebShellID) String() string { return string(v) }
+
+// WebShellItem: A static Web/Desktop frontend bundle (docs "Web shells", #15396): a package directory containing
+// index.html and static assets, served on the hub origin only when the user explicitly selects it, with a guaranteed
+// ?shell=builtin fallback.
+type WebShellItem struct {
+	ID WebShellID `json:"id"`
+	// Display name shown in Settings › Appearance.
+	Name string `json:"name"`
+	// Short summary of the layout or workflow this shell provides.
+	Description string `json:"description,omitempty"`
+	// Directory inside the package containing index.html and static assets.
+	Dir string `json:"dir"`
 }
 
 // ContentSource: where a skill's or a prompt's files are: package (the default) or data, the extension's data
@@ -946,6 +967,75 @@ type ProviderItem struct {
 type ProviderModel struct {
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
+}
+
+// ModelChannelContributionID: identifies one model channel contribution within its extension.
+type ModelChannelContributionID string
+
+// String returns the ID as it is on the wire.
+func (v ModelChannelContributionID) String() string { return string(v) }
+
+// Values of ModelChannelProtocol.
+const (
+	ModelChannelProtocolAnthropicMessages = "anthropic_messages"
+	ModelChannelProtocolOpenaiResponses   = "openai_responses"
+	ModelChannelProtocolOpenaiChat        = "openai_chat"
+	ModelChannelProtocolGeminiNative      = "gemini_native"
+)
+
+// ModelChannelProtocols are the values of ModelChannelProtocol, in order.
+var ModelChannelProtocols = []string{"anthropic_messages", "openai_responses", "openai_chat", "gemini_native"}
+
+// Values of ModelChannelCredentialMode.
+const (
+	ModelChannelCredentialModeHubManaged = "hub_managed"
+	ModelChannelCredentialModeNone       = "none"
+)
+
+// ModelChannelCredentialModes are the values of ModelChannelCredentialMode, in order.
+var ModelChannelCredentialModes = []string{"hub_managed", "none"}
+
+// Values of ModelChannelAuthMode.
+const (
+	ModelChannelAuthModeAPIKey = "api_key"
+	ModelChannelAuthModeBearer = "bearer"
+)
+
+// ModelChannelAuthModes are the values of ModelChannelAuthMode, in order.
+var ModelChannelAuthModes = []string{"api_key", "bearer"}
+
+// ModelChannelCredential: credential slot metadata for a model channel. Never carries secret values.
+type ModelChannelCredential struct {
+	Mode           string `json:"mode"`
+	Required       bool   `json:"required,omitempty"`
+	Auth           string `json:"auth,omitempty"`
+	AllowReference bool   `json:"allow_reference,omitempty"`
+	KeyHint        string `json:"key_hint,omitempty"`
+}
+
+// ModelChannelStaticEndpoint: one static protocol endpoint declared in the manifest for a non-dynamic model channel.
+type ModelChannelStaticEndpoint struct {
+	Protocol string `json:"protocol"`
+	BaseURL  string `json:"base_url,omitempty"`
+	API      bool   `json:"api,omitempty"`
+}
+
+// ModelChannelItem: A live model channel backed by an extension. Metadata stays synced with the hub while credentials
+// remain sealed on the hub.
+type ModelChannelItem struct {
+	ID                 ModelChannelContributionID   `json:"id"`
+	Name               string                       `json:"name"`
+	Description        string                       `json:"description,omitempty"`
+	Dynamic            bool                         `json:"dynamic,omitempty"`
+	DefaultChannelName string                       `json:"default_channel_name,omitempty"`
+	Protocols          []string                     `json:"protocols"`
+	SupportsDirectAPI  bool                         `json:"supports_direct_api,omitempty"`
+	BaseURL            string                       `json:"base_url,omitempty"`
+	Endpoints          []ModelChannelStaticEndpoint `json:"endpoints,omitempty"`
+	Models             []ProviderModel              `json:"models,omitempty"`
+	Credential         *ModelChannelCredential      `json:"credential,omitempty"`
+	ConfigKeys         []string                     `json:"config_keys,omitempty"`
+	AdoptLaunchers     []string                     `json:"adopt_launchers,omitempty"`
 }
 
 type APIItem struct {
@@ -5087,6 +5177,17 @@ type ConnectorKBItem struct {
 	BodyHash string `json:"body_hash,omitempty"`
 	// The item's text (a document as Markdown, a meeting's transcript), bounded by the source.
 	Content string `json:"content,omitempty"`
+	// The document's summary, as kb.get shows it.
+	Summary string `json:"summary,omitempty"`
+	// The document's information category, a lowercase slug (a value that is not one is left out). health, finance,
+	// relationships, emotion and legal_id make it sensitive.
+	Category string `json:"category,omitempty"`
+	// The document carries sensitive information: reads follow sensitive-information gating.
+	Sensitive bool `json:"sensitive,omitempty"`
+	// When the content last changed at the source (kb.recent's by_modified).
+	ModifiedAt time.Time `json:"modified_at,omitzero"`
+	// The store's: who owns a controlled document (kb.put_doc). A connector's is ignored.
+	Writer *ConnectorKBDocWriter `json:"writer,omitempty"`
 	// Every place the content was read from.
 	Sources      []ConnectorKBSourceRef `json:"sources,omitempty"`
 	Importance   string                 `json:"importance,omitempty"`
@@ -5117,6 +5218,13 @@ type ConnectorKBProvenance struct {
 	By       string                `json:"by"`
 	At       time.Time             `json:"at"`
 	Evidence []ConnectorKBEvidence `json:"evidence,omitempty"`
+}
+
+// ConnectorKBDocWriter: who owns a controlled knowledge-base document and the digest of its last write (kb.put_doc).
+type ConnectorKBDocWriter struct {
+	By  string    `json:"by"`
+	Sum string    `json:"sum"`
+	At  time.Time `json:"at"`
 }
 
 type ConnectorKBEvidence struct {
@@ -5698,6 +5806,17 @@ type KBEntry struct {
 	Relevance int       `json:"relevance"`
 	Tags      []string  `json:"tags,omitempty"`
 	Updated   time.Time `json:"updated"`
+	// When the entity was last modified on disk (for recordings: meta.updated, advancing when minutes or summary are
+	// rewritten; for controlled docs: last write time). Absent when unset or from an older hub.
+	ModifiedAt time.Time `json:"modified_at,omitzero"`
+	// Entity revision counter when present (recordings and documents).
+	Revision int64 `json:"revision,omitempty"`
+	// Recording minutes version counter; absent on non-recordings or recordings without minutes.
+	MinutesVersion int `json:"minutes_version,omitempty"`
+	// Controlled document category (for example health or finance); absent on other kinds or uncategorized items.
+	Category string `json:"category,omitempty"`
+	// True when a controlled document is gated as sensitive information.
+	Sensitive bool `json:"sensitive,omitempty"`
 	// A project's short / long · status, a chat's dm / group…
 	Extra string `json:"extra,omitempty"`
 	// A chat's source (lark, mail, wechat, github…); a document's, meeting's or event's connector (#8872).
@@ -5718,7 +5837,9 @@ type KBEntry struct {
 }
 
 // KBRecentParams: kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds:
-// one feed for a curation pass. Read a chat's text with kb.day, anything else with kb.get.
+// one feed for a curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true,
+// filtering and descending ordering use modified_at (falling back to updated) so redone historical minutes or updated
+// periodic documents are discovered incrementally.
 type KBRecentParams struct {
 	// An RFC 3339 time.
 	Since string `json:"since"`
@@ -5729,6 +5850,8 @@ type KBRecentParams struct {
 	// 0 is 50.
 	Limit  int `json:"limit,omitempty"`
 	Offset int `json:"offset,omitempty"`
+	// When true, filter and sort by modified_at (falling back to updated) instead of updated.
+	ByModified bool `json:"by_modified,omitempty"`
 }
 
 type KBRecentResult struct {
@@ -6249,6 +6372,53 @@ type KBPutRecordingResult struct {
 	MinutesVersion int  `json:"minutes_version,omitempty"`
 }
 
+// KBDocID: A controlled document's stable ASCII slug (1-120 bytes, [a-zA-Z0-9._-], starting and ending with
+// alphanumeric, without '..').
+type KBDocID string
+
+// String returns the ID as it is on the wire.
+func (v KBDocID) String() string { return string(v) }
+
+// KBPutDocParams: kb.put_doc (kb.write): create or idempotently update the extension's own controlled document under
+// docs/<id>.json (for periodic health/finance summaries and structured notes). Only the owning writer may update it
+// (permission_denied otherwise). Sensitive categories (health, finance, relationships, emotion, legal_id)
+// automatically mark sensitive=true and follow sensitive-information gating on read.
+type KBPutDocParams struct {
+	// Stable traversal-safe slug identifying the document.
+	ID    KBDocID `json:"id"`
+	Title string  `json:"title"`
+	// Short summary exposed on list/detail views.
+	Summary string `json:"summary,omitempty"`
+	// Document body (Markdown or plain text, at most 512 KiB).
+	Body string `json:"body"`
+	// Optional lowercase slug (for example health or finance). Known sensitive categories force sensitive=true.
+	Category string   `json:"category,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+	// Marks the document sensitive; forced true for sensitive categories.
+	Sensitive bool `json:"sensitive,omitempty"`
+	// Optional RFC 3339 period/event timestamp; defaults to now on create and is preserved on update when omitted.
+	At time.Time `json:"at,omitzero"`
+	// Slugs of existing projects to link.
+	Projects []string `json:"projects,omitempty"`
+	// Optional optimistic concurrency guard (0 requires creation; mismatch returns conflict).
+	ExpectedRevision *int64 `json:"expected_revision,omitempty"`
+}
+
+type KBPutDocResult struct {
+	ID KBDocID `json:"id"`
+	// 1 when created, incremented on each content/metadata change.
+	Revision int64 `json:"revision"`
+	Created  bool  `json:"created,omitempty"`
+	// The normalized payload matched the last write; nothing was written.
+	Unchanged bool `json:"unchanged,omitempty"`
+	// Effective sensitive state stored on the document.
+	Sensitive bool `json:"sensitive,omitempty"`
+	// Normalized category stored on the document.
+	Category string `json:"category,omitempty"`
+	// Last modification timestamp.
+	ModifiedAt time.Time `json:"modified_at,omitzero"`
+}
+
 // KBOwnerParams: kb.owner takes nothing.
 type KBOwnerParams struct {
 }
@@ -6563,6 +6733,180 @@ type ModelRefusal struct {
 	// The upstream's reason: refusal (a refusal stop or part) or content_filter.
 	StopReason string     `json:"stop_reason,omitempty"`
 	Usage      ModelUsage `json:"usage"`
+}
+
+type ModelChannelDescribeParams struct {
+	Contribution ModelChannelContributionID `json:"contribution"`
+	Channel      string                     `json:"channel,omitempty"`
+	KnownEtag    string                     `json:"known_etag,omitempty"`
+}
+
+// ModelChannelSpecState is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type ModelChannelSpecState string
+
+const (
+	ModelChannelSpecStateReady        ModelChannelSpecState = "ready"
+	ModelChannelSpecStateUnconfigured ModelChannelSpecState = "unconfigured"
+	ModelChannelSpecStateUnchanged    ModelChannelSpecState = "unchanged"
+)
+
+// ModelChannelSpecStates are the values of ModelChannelSpecState, in order.
+var ModelChannelSpecStates = []ModelChannelSpecState{ModelChannelSpecStateReady, ModelChannelSpecStateUnconfigured, ModelChannelSpecStateUnchanged}
+
+// Valid reports whether v is one of ModelChannelSpecStates.
+func (v ModelChannelSpecState) Valid() bool {
+	switch v {
+	case ModelChannelSpecStateReady, ModelChannelSpecStateUnconfigured, ModelChannelSpecStateUnchanged:
+		return true
+	}
+	return false
+}
+
+type ModelChannelEndpointSpec struct {
+	Protocol string `json:"protocol"`
+	BaseURL  string `json:"base_url,omitempty"`
+	API      bool   `json:"api,omitempty"`
+}
+
+// Values of ModelChannelDiscoverRefresh.
+const (
+	ModelChannelDiscoverRefreshManual = "manual"
+	ModelChannelDiscoverRefreshSave   = "save"
+)
+
+// ModelChannelDiscoverRefreshs are the values of ModelChannelDiscoverRefresh, in order.
+var ModelChannelDiscoverRefreshs = []string{"manual", "save"}
+
+type ModelChannelDiscoverSpec struct {
+	Path     string `json:"path"`
+	Protocol string `json:"protocol,omitempty"`
+	Refresh  string `json:"refresh,omitempty"`
+}
+
+// Values of ModelChannelPolicyMode.
+const (
+	ModelChannelPolicyModeFixed       = "fixed"
+	ModelChannelPolicyModePassthrough = "passthrough"
+)
+
+// ModelChannelPolicyModes are the values of ModelChannelPolicyMode, in order.
+var ModelChannelPolicyModes = []string{"fixed", "passthrough"}
+
+type ModelChannelPolicySpec struct {
+	Mode     string                    `json:"mode"`
+	Discover *ModelChannelDiscoverSpec `json:"discover,omitempty"`
+}
+
+// Values of ModelChannelEdgeTier.
+const (
+	ModelChannelEdgeTierNative              = "native"
+	ModelChannelEdgeTierBridgedStable       = "bridged_stable"
+	ModelChannelEdgeTierBridgedExperimental = "bridged_experimental"
+)
+
+// ModelChannelEdgeTiers are the values of ModelChannelEdgeTier, in order.
+var ModelChannelEdgeTiers = []string{"native", "bridged_stable", "bridged_experimental"}
+
+// Values of ModelChannelEffortVia.
+const (
+	ModelChannelEffortViaParam       = "param"
+	ModelChannelEffortViaModelSuffix = "model_suffix"
+	ModelChannelEffortViaNone        = "none"
+)
+
+// ModelChannelEffortVias are the values of ModelChannelEffortVia, in order.
+var ModelChannelEffortVias = []string{"param", "model_suffix", "none"}
+
+type ModelChannelEdgeSpec struct {
+	Protocol  string   `json:"protocol"`
+	Tier      string   `json:"tier"`
+	WireModel string   `json:"wire_model,omitempty"`
+	EffortVia string   `json:"effort_via,omitempty"`
+	Warnings  []string `json:"warnings,omitempty"`
+}
+
+type ModelChannelModelCaps struct {
+	Tools        bool `json:"tools,omitempty"`
+	Thinking     bool `json:"thinking,omitempty"`
+	ThinkingText bool `json:"thinking_text,omitempty"`
+	Images       bool `json:"images,omitempty"`
+}
+
+type ModelChannelEffortWire struct {
+	Via string            `json:"via"`
+	Map map[string]string `json:"map,omitempty"`
+}
+
+type ModelChannelModelSpec struct {
+	Canonical       string                  `json:"canonical"`
+	Name            string                  `json:"name,omitempty"`
+	Efforts         []string                `json:"efforts,omitempty"`
+	DefaultEffort   string                  `json:"default_effort,omitempty"`
+	ContextWindow   int                     `json:"context_window,omitempty"`
+	MaxOutputTokens int                     `json:"max_output_tokens,omitempty"`
+	Family          string                  `json:"family,omitempty"`
+	Caps            *ModelChannelModelCaps  `json:"caps,omitempty"`
+	EffortWire      *ModelChannelEffortWire `json:"effort_wire,omitempty"`
+	QuotaPool       string                  `json:"quota_pool,omitempty"`
+	Edges           []ModelChannelEdgeSpec  `json:"edges,omitempty"`
+}
+
+// Values of ModelChannelQuotaProvider.
+const (
+	ModelChannelQuotaProviderClaude      = "claude"
+	ModelChannelQuotaProviderCodex       = "codex"
+	ModelChannelQuotaProviderAntigravity = "antigravity"
+	ModelChannelQuotaProviderAuto        = "auto"
+)
+
+// ModelChannelQuotaProviders are the values of ModelChannelQuotaProvider, in order.
+var ModelChannelQuotaProviders = []string{"claude", "codex", "antigravity", "auto"}
+
+type ModelChannelQuotaSpec struct {
+	Source   string `json:"source"`
+	Provider string `json:"provider"`
+}
+
+// Values of ModelChannelAliasAPI.
+const (
+	ModelChannelAliasAPIMessages  = "messages"
+	ModelChannelAliasAPIResponses = "responses"
+	ModelChannelAliasAPIChat      = "chat"
+)
+
+// ModelChannelAliasAPIs are the values of ModelChannelAliasAPI, in order.
+var ModelChannelAliasAPIs = []string{"messages", "responses", "chat"}
+
+type ModelChannelDefaultAlias struct {
+	Runtime       string   `json:"runtime,omitempty"`
+	API           string   `json:"api,omitempty"`
+	Name          string   `json:"name"`
+	Model         string   `json:"model,omitempty"`
+	Effort        string   `json:"effort,omitempty"`
+	SmallModel    string   `json:"small_model,omitempty"`
+	CompactWindow int      `json:"compact_window,omitempty"`
+	Args          []string `json:"args,omitempty"`
+}
+
+// ModelChannelSpec: live channel metadata returned by model_channel.describe. Never carries API keys or secret
+// headers.
+type ModelChannelSpec struct {
+	State          ModelChannelSpecState      `json:"state"`
+	Etag           string                     `json:"etag,omitempty"`
+	DisplayName    string                     `json:"display_name,omitempty"`
+	BaseURL        string                     `json:"base_url,omitempty"`
+	Auth           string                     `json:"auth,omitempty"`
+	Endpoints      []ModelChannelEndpointSpec `json:"endpoints,omitempty"`
+	ModelPolicy    *ModelChannelPolicySpec    `json:"model_policy,omitempty"`
+	Models         []ModelChannelModelSpec    `json:"models,omitempty"`
+	Quota          *ModelChannelQuotaSpec     `json:"quota,omitempty"`
+	DefaultAliases []ModelChannelDefaultAlias `json:"default_aliases,omitempty"`
+}
+
+type ModelChannelChangedEvent struct {
+	Contribution ModelChannelContributionID `json:"contribution,omitempty"`
+	Reason       string                     `json:"reason,omitempty"`
 }
 
 // AssistantErrorCode: error.code of the assistant calls besides permission_denied (data {scope: "assistant.read"}, or
@@ -9377,6 +9721,7 @@ var newDef = map[string]func() any{
 	"StoragePermission":              func() any { return new(StoragePermission) },
 	"Contributes":                    func() any { return new(Contributes) },
 	"SkillItem":                      func() any { return new(SkillItem) },
+	"WebShellItem":                   func() any { return new(WebShellItem) },
 	"PromptItem":                     func() any { return new(PromptItem) },
 	"ThemeColors":                    func() any { return new(ThemeColors) },
 	"ThemeItem":                      func() any { return new(ThemeItem) },
@@ -9413,6 +9758,9 @@ var newDef = map[string]func() any{
 	"UsageItem":                      func() any { return new(UsageItem) },
 	"ProviderItem":                   func() any { return new(ProviderItem) },
 	"ProviderModel":                  func() any { return new(ProviderModel) },
+	"ModelChannelCredential":         func() any { return new(ModelChannelCredential) },
+	"ModelChannelStaticEndpoint":     func() any { return new(ModelChannelStaticEndpoint) },
+	"ModelChannelItem":               func() any { return new(ModelChannelItem) },
 	"APIItem":                        func() any { return new(APIItem) },
 	"APIReceipt":                     func() any { return new(APIReceipt) },
 	"AssistantItem":                  func() any { return new(AssistantItem) },
@@ -9694,6 +10042,7 @@ var newDef = map[string]func() any{
 	"ConnectorKBItem":                func() any { return new(ConnectorKBItem) },
 	"ConnectorKBSourceRef":           func() any { return new(ConnectorKBSourceRef) },
 	"ConnectorKBProvenance":          func() any { return new(ConnectorKBProvenance) },
+	"ConnectorKBDocWriter":           func() any { return new(ConnectorKBDocWriter) },
 	"ConnectorKBEvidence":            func() any { return new(ConnectorKBEvidence) },
 	"ConnectorDocTitleParams":        func() any { return new(ConnectorDocTitleParams) },
 	"ConnectorDocTitle":              func() any { return new(ConnectorDocTitle) },
@@ -9786,6 +10135,8 @@ var newDef = map[string]func() any{
 	"KBMinutesAction":                func() any { return new(KBMinutesAction) },
 	"KBRecordingMeeting":             func() any { return new(KBRecordingMeeting) },
 	"KBPutRecordingResult":           func() any { return new(KBPutRecordingResult) },
+	"KBPutDocParams":                 func() any { return new(KBPutDocParams) },
+	"KBPutDocResult":                 func() any { return new(KBPutDocResult) },
 	"KBOwnerParams":                  func() any { return new(KBOwnerParams) },
 	"KBOwner":                        func() any { return new(KBOwner) },
 	"KBChangedEvent":                 func() any { return new(KBChangedEvent) },
@@ -9808,6 +10159,18 @@ var newDef = map[string]func() any{
 	"ModelPause":                     func() any { return new(ModelPause) },
 	"ModelInvalidOutput":             func() any { return new(ModelInvalidOutput) },
 	"ModelRefusal":                   func() any { return new(ModelRefusal) },
+	"ModelChannelDescribeParams":     func() any { return new(ModelChannelDescribeParams) },
+	"ModelChannelEndpointSpec":       func() any { return new(ModelChannelEndpointSpec) },
+	"ModelChannelDiscoverSpec":       func() any { return new(ModelChannelDiscoverSpec) },
+	"ModelChannelPolicySpec":         func() any { return new(ModelChannelPolicySpec) },
+	"ModelChannelEdgeSpec":           func() any { return new(ModelChannelEdgeSpec) },
+	"ModelChannelModelCaps":          func() any { return new(ModelChannelModelCaps) },
+	"ModelChannelEffortWire":         func() any { return new(ModelChannelEffortWire) },
+	"ModelChannelModelSpec":          func() any { return new(ModelChannelModelSpec) },
+	"ModelChannelQuotaSpec":          func() any { return new(ModelChannelQuotaSpec) },
+	"ModelChannelDefaultAlias":       func() any { return new(ModelChannelDefaultAlias) },
+	"ModelChannelSpec":               func() any { return new(ModelChannelSpec) },
+	"ModelChannelChangedEvent":       func() any { return new(ModelChannelChangedEvent) },
 	"AssistantConversationsParams":   func() any { return new(AssistantConversationsParams) },
 	"AssistantConversation":          func() any { return new(AssistantConversation) },
 	"AssistantConversationsResult":   func() any { return new(AssistantConversationsResult) },
@@ -10027,6 +10390,7 @@ var Calls = map[string]Call{
 	"kb.import_checkpoint":            {Name: "kb.import_checkpoint", From: "program", Params: "KBImportCheckpointParams", Result: "KBImportCheckpointResult"},
 	"kb.sent_markers":                 {Name: "kb.sent_markers", From: "program", Params: "KBSentMarkersParams", Result: "KBSentMarkersResult"},
 	"kb.put_recording":                {Name: "kb.put_recording", From: "program", Params: "KBPutRecordingParams", Result: "KBPutRecordingResult"},
+	"kb.put_doc":                      {Name: "kb.put_doc", From: "program", Params: "KBPutDocParams", Result: "KBPutDocResult"},
 	"event.kb.changed":                {Name: "event.kb.changed", From: "hub", Params: "KBChangedEvent", Result: "", Event: true},
 	"event.kb.forgotten":              {Name: "event.kb.forgotten", From: "hub", Params: "KBForgottenEvent", Result: "", Event: true},
 	"event.todo.changed":              {Name: "event.todo.changed", From: "hub", Params: "TodoChangedEvent", Result: "", Event: true},
@@ -10034,6 +10398,8 @@ var Calls = map[string]Call{
 	"event.leader.changed":            {Name: "event.leader.changed", From: "hub", Params: "LeaderChangedEvent", Result: "", Event: true},
 	"event.leader.report":             {Name: "event.leader.report", From: "hub", Params: "LeaderReportEvent", Result: "", Event: true},
 	"model.complete":                  {Name: "model.complete", From: "program", Params: "ModelCompleteParams", Result: "ModelCompleteResult"},
+	"model_channel.describe":          {Name: "model_channel.describe", From: "hub", Params: "ModelChannelDescribeParams", Result: "ModelChannelSpec"},
+	"model_channel.changed":           {Name: "model_channel.changed", From: "program", Params: "ModelChannelChangedEvent", Result: "", Event: true},
 	"assistant.conversations":         {Name: "assistant.conversations", From: "program", Params: "AssistantConversationsParams", Result: "AssistantConversationsResult"},
 	"assistant.messages":              {Name: "assistant.messages", From: "program", Params: "AssistantMessagesParams", Result: "AssistantMessagesResult"},
 	"assistant.memory":                {Name: "assistant.memory", From: "program", Params: "AssistantMemoryParams", Result: "AssistantMemoryResult"},

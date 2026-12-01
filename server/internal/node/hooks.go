@@ -309,9 +309,14 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 		a2aScoped := assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name)
 		// A runtime's assistant conversation names its own session: a process of another conversation's worker does
-		// not get to act as this one (todo_create filed under the wrong chat).
-		if rt != nil && assistant && !a2aScoped && n.runtimeCallerImpersonates(c, rt, sid) {
-			n.logf("mcp.call %s: the caller is another assistant conversation's process than %s: refused", req.Name, short(sid))
+		// not get to act as this one (todo_create filed under the wrong chat). Check req.SessionID as well because
+		// mcpAssistantOf locks known runtime workers to their own attested session_id.
+		if rt != nil && assistant && !a2aScoped && (n.runtimeCallerImpersonates(c, rt, sid) || (req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID))) {
+			impersonated := sid
+			if req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID) {
+				impersonated = req.SessionID
+			}
+			n.logf("mcp.call %s: the caller is another assistant conversation's process than %s: refused", req.Name, short(impersonated))
 			resp = proto.TextResult("this process belongs to another assistant conversation", true)
 			break
 		}
@@ -359,7 +364,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			params["visibility_session_id"] = viewSession
 		}
 		n.putMCPCallerCwd(c, params, sid)
-		n.putSourcePermission(c, params, sid, req.Name, req.Args)
+		// Only attach live source_permission when the caller is not making a mismatched session claim.
+		if assistant || req.SessionID == "" || n.canonicalAssistantSession(req.SessionID) == sid {
+			n.putSourcePermission(c, params, sid, req.Name, req.Args)
+		}
 		if origin := n.assistantOrigin(sid); origin != "" {
 			params["origin"] = origin
 		}
@@ -469,20 +477,6 @@ func questionInteraction(in hookInput, ix *proto.Interaction) bool {
 		ix.Questions = append(ix.Questions, proto.Question{Question: qq.Question, Header: qq.Header, MultiSelect: qq.MultiSelect, Options: qq.Options})
 	}
 	return true
-}
-
-// questionInputWithoutAnswers matches PostToolUse's answered input to PermissionRequest's original input.
-func questionInputWithoutAnswers(raw json.RawMessage) json.RawMessage {
-	var input map[string]any
-	if json.Unmarshal(raw, &input) != nil {
-		return raw
-	}
-	delete(input, "answers")
-	normalized, err := json.Marshal(input)
-	if err != nil {
-		return raw
-	}
-	return normalized
 }
 
 // handleHook returns the JSON Claude Code should read from the hook's stdout, or nil to let the TUI decide;
@@ -645,9 +639,6 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		return n.larkGateWithEdit(ctx, in, ix)
 
 	case in.HookEventName == "PostToolUse" && in.ToolName == "AskUserQuestion":
-		// A terminal answer includes answers; PermissionRequest's original input did not. Complete only the same
-		// tool_use_id, whether its waiter is already present or its completion arrives first (#2382).
-		in.ToolInput = questionInputWithoutAnswers(in.ToolInput)
 		n.questions.complete(in, time.Now())
 		return nil, nil
 

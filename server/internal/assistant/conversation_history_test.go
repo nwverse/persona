@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1279,6 +1280,30 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		}
 	})
 
+	t.Run("fresh durable page with a clipped item is partial without fallback", func(t *testing.T) {
+		s, f, st := setup(t)
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			t.Error("fresh durable page should not need a source read")
+			return nil, errors.New("unexpected source read")
+		})
+		if err := st.PutConversationPage(t.Context(), db.ConversationPage{
+			MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+			FromSeq: 0, ThroughSeq: 2, Tail: true,
+			Items: []proto.Item{
+				{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question"},
+				{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "clipped answer", FullSize: 100000},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		p := readHistory(t, s, "main-chat", map[string]any{"turns": 1, "lazy_images": true})
+		if !p.Partial || p.Fallback || len(p.Items) != 2 || p.Items[1].Stored == nil || p.Items[1].Stored.Complete {
+			t.Fatalf("expected fresh partial page with an incomplete item: %+v", p)
+		}
+	})
+
 	t.Run("online node timeout with fresh partial tail still degrades to partial durable page", func(t *testing.T) {
 		s, f, st := setup(t)
 		// Seed only partial tail coverage (seq 3..4, missing 0..2) at the exact live revision.
@@ -1289,7 +1314,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		})
 
 		p := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
-		if !p.Partial || len(p.Items) != 2 || p.History != "h1" {
+		if !p.Partial || !p.Fallback || len(p.Items) != 2 || p.History != "h1" {
 			t.Fatalf("fresh partial durable fallback failed: %+v", p)
 		}
 	})
@@ -1310,7 +1335,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		})
 
 		p := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
-		if !p.Partial || len(p.Items) != 4 || p.History != "h1" {
+		if !p.Partial || !p.Fallback || len(p.Items) != 4 || p.History != "h1" {
 			t.Fatalf("offline durable fallback failed: %+v", p)
 		}
 	})
@@ -1348,4 +1373,94 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		close(start)
 		wg.Wait()
 	})
+}
+
+// stalledItemsStore is a database whose item reads never finish on their own, as a query with a bad plan behaves:
+// it answers only when its context ends, as Postgres cancels the statement then.
+type stalledItemsStore struct {
+	*db.DB
+	mu      sync.Mutex
+	stalled int
+}
+
+func (st *stalledItemsStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+	st.mu.Lock()
+	st.stalled++
+	st.mu.Unlock()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A slow durable read must not spend the reader's whole deadline: it gives up at its own bound and the source
+// answers with the time left. A logical conversation's /items used to wait out the hub's 29.5 s in a stalled
+// conversation_items query and then reach the node with nothing left (result=deadline took=0s sent=false).
+func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
+	s, f, database, rt := historyFixture(t)
+	if err := s.historySync(t.Context(), database, "server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100}); err != nil {
+		t.Fatal(err)
+	}
+	st := &stalledItemsStore{DB: database}
+	var logged []string
+	var logMu sync.Mutex
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, args ...any) {
+		logMu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}}))
+	reader.history.mu.Lock()
+	reader.history.durableRead = 20 * time.Millisecond
+	reader.history.mu.Unlock()
+	for _, read := range []struct {
+		name   string
+		params string
+		check  func(json.RawMessage) error
+	}{
+		{"page", `{"session_id":"main-chat","lazy_images":true}`, func(raw json.RawMessage) error {
+			var page historyPage
+			if err := json.Unmarshal(raw, &page); err != nil || len(page.Items) != 6 {
+				return fmt.Errorf("source page %s: %v", raw, err)
+			}
+			return nil
+		}},
+		// The fake runtime answers any read with its page: what counts is that the source answered in time.
+		{"user inputs", `{"session_id":"main-chat","user_inputs":true}`, func(raw json.RawMessage) error {
+			if len(raw) == 0 || string(raw) == "null" {
+				return errors.New("no answer from the source")
+			}
+			return nil
+		}},
+	} {
+		rt.mu.Lock()
+		before := rt.reads
+		rt.mu.Unlock()
+		// The reader's own deadline stands in for the hub's: the durable bound is far inside it.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		var raw json.RawMessage
+		err := reader.call(ctx, "server", DeviceSessionItems, json.RawMessage(read.params), &raw)
+		ctxErr := ctx.Err()
+		cancel()
+		if err != nil || ctxErr != nil {
+			t.Fatalf("%s: a stalled database read spent the reader's deadline: %v (reader %v)", read.name, err, ctxErr)
+		}
+		if err := read.check(raw); err != nil {
+			t.Fatalf("%s: %v", read.name, err)
+		}
+		rt.mu.Lock()
+		after := rt.reads
+		rt.mu.Unlock()
+		if after == before {
+			t.Fatalf("%s: answered without reading the source", read.name)
+		}
+	}
+	st.mu.Lock()
+	stalled := st.stalled
+	st.mu.Unlock()
+	if stalled < 2 {
+		t.Fatalf("the durable path was not tried: %d stalled reads", stalled)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if !slices.ContainsFunc(logged, func(line string) bool { return strings.Contains(line, "took over its bound") }) {
+		t.Fatalf("a slow durable read left no line in the log: %q", logged)
+	}
 }
