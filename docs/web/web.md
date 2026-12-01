@@ -3400,6 +3400,14 @@ and Android follow in #5117.
   box says "{launcher} can't run on {computer}, so its default is used" (Cindy: a choice the target can't run falls back
   to its default). Following Model settings stays following; a choice the sheet merely restored gives way to the next
   computer's own (its default and latest setup, #2134); a recent setup card brings its own.
+- **Another engine** (#19313, `lib/new-agent-host.ts`): on a computer with several engines, picking another one in **Open
+  in**, or a workspace of another engine, reads that host's launchers (`machineLaunchers(mid, { host })`,
+  `GET /api/v1/machines/{mid}/launchers?host=`; the default's without `host`), once per computer and host while the sheet
+  is open. Until they are in, the pill keeps the current choice with its spinner, off, and Start waits (no other list
+  flashes in); a failed read is the line under the box with **Retry**, which reads that host's list again. A launcher picked
+  that the new list has stays; one it lacks gives way to that host's default with the same line under the box, "{launcher}
+  can't run in {engine}, so its default is used", and comes back with its model and effort on a host that has it, until
+  something else is picked. Effort and permission mode are checked against the launcher that runs as for any change.
 - **What a start sends** is unchanged: `POST /api/v1/sessions` with `launcher`, `model` and `effort` as `startPicks`
   decides them; with untouched settings none of them.
 - **Deviations from Cindy**: a Persona launcher is a provider and an engine at once, so another engine is another
