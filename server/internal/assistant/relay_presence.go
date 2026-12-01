@@ -87,7 +87,7 @@ func (msg relayMsg) rankIn(lead bool) int {
 // nobody waits on them.
 func (g superviseSignal) waitsOnDecision() bool {
 	switch g.Kind {
-	case sigStarted:
+	case sigStarted, sigAgentSendReplies:
 		return false
 	case sigReport:
 		return g.Report == upReportQuestion || g.Report == upReportBlocked

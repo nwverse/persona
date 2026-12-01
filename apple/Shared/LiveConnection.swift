@@ -78,6 +78,8 @@ nonisolated enum ServerEvent: Sendable {
     case savedPrompts(manager: String?)
     /// An invalidation for the assistant's starred snapshots. The event does not carry saved text.
     case starredMessages(manager: String?)
+    /// Content-free invalidation for one logical conversation's Conversation Topics board.
+    case conversationTopics(conversation: String, version: Int64)
     /// An assistant's settings or Labs switches changed on another device (`assistant_settings`): re-read `GET /api/v1/assistant`.
     case assistantSettings(manager: String?)
     /// The personas the hub offers changed, e.g. a tiered look moved to another tier (docs/apple/persona.md): list them again.
@@ -228,12 +230,14 @@ nonisolated enum ServerEvent: Sendable {
         var since: JSONValue?
         /// A `sessions_list` hint's `"space_order": true` (#19150); raw, as `since`.
         var spaceOrder: JSONValue?
+        /// `conversation_topics` invalidation version; raw so another event's `version` cannot break envelope decoding.
+        var version: JSONValue?
 
         enum CodingKeys: String, CodingKey {
             case type, machines, sessions, live, upsert, remove, revision, items, backlog, text, status, interaction, id, name, args, event, message, error, revs, fleet, history
             case features, epoch, seq, full, cols, rows, data, unsupported, state, desktops, mesh, channel, build, update, item, view, action, key, conversation, plan
             case plugin, badge, invalidate, cwd, dirs, git, operation, auth, source, conversations, account, reason, answers, resolution, manager
-            case effective, changed, since
+            case effective, changed, since, version
             case spaceOrder = "space_order"
             case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
             case extensionID = "extension"
@@ -338,6 +342,10 @@ nonisolated enum ServerEvent: Sendable {
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
         case "assistant_starred": return .starredMessages(manager: e.manager?.string)
+        case "conversation_topics":
+            guard let conversation = e.conversation, !conversation.isEmpty else { return nil }
+            let version = e.version?.int.map(Int64.init) ?? 0
+            return .conversationTopics(conversation: conversation, version: version)
         case "assistant_settings": return .assistantSettings(manager: e.manager?.string)
         case "text_lookup_changed": return .textLookupChanged
         case "personas": return .personas
@@ -426,7 +434,7 @@ nonisolated extension ServerEvent {
         case .sessionsList, .hello, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .taskPlan, .pluginBadge,
              .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantSettings,
-             .textLookupChanged: return self
+             .conversationTopics, .textLookupChanged: return self
         }
     }
 }

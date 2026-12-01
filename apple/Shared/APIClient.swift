@@ -811,6 +811,15 @@ nonisolated struct APIClient: Sendable {
         m.group = group
         return m
     }
+    /// The computer's engine set as it is with a new default (#17052): a pick inside a set set up on the web keeps the
+    /// others, even on a hub that reads a single engine as a set of one (docs/protocol/protocol.md "Engines").
+    func setEngineHosts(machine: String, hosts: [String], default first: String) async throws -> Machine {
+        struct Body: Encodable { var hosts: [String]; var `default`: String }
+        var m = try JSON.decoder.decode(Machine.self, from: await request("PUT", "/api/v1/machines/\(machine)/engine",
+                                                                          body: Body(hosts: hosts, default: first)))
+        m.group = group
+        return m
+    }
 
     /// Also Show botmux Sessions (#2575): whether the machine lists botmux's sessions beside its engine's. 404 on an older hub.
     func botmux(machine: String) async throws -> Bool {

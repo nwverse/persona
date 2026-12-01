@@ -70,3 +70,22 @@ func indexOfWeeklyReviewTodo(todos []modapi.WeeklyReviewTodo, id wireids.TodoID)
 	}
 	return -1
 }
+
+// TestWeeklyReviewPush: the review's push is the assistant's own, with the page a tap opens; anything but an app path
+// is refused before it reaches the hub.
+func TestWeeklyReviewPush(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeHub().withMachine()
+	port := weeklyReviewPort{s: newTestService(t, f)}
+	if err := port.Push(ctx, "Week 49 review is ready", "Pick a time.", "https://example.com/x"); err == nil {
+		t.Fatal("a URL was pushed as a link")
+	}
+	if err := port.Push(ctx, "Week 49 review is ready", "Pick a time.", "/reviews/2026-W49"); err != nil {
+		t.Fatal(err)
+	}
+	pushed := f.pushed()
+	if len(pushed) != 1 || pushed[0].Link != "/reviews/2026-W49" || pushed[0].Title != "Week 49 review is ready" ||
+		pushed[0].Kind != NotifyPush {
+		t.Fatalf("pushed %+v", pushed)
+	}
+}
