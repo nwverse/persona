@@ -226,7 +226,7 @@ test('InteractionDecisionForm prevents Plan header and Auto-Accept Edits dock tr
   const secondary = form.slice(form.indexOf('@Builder dockSecondary('), form.indexOf('@Builder beautifulPlanChoice('));
   assert.match(secondary, /constraintSize\(\{\s*minHeight:\s*Math\.max\(Tokens\.controlBar,\s*this\.dockActionSize\(false\)\)/);
   assert.match(secondary, /fontSize\(Tokens\.typeSecondary\)/);
-  assert.match(secondary, /labelStyle\(\{\s*maxLines:\s*2,\s*minFontSize:\s*12,\s*maxFontSize:\s*Tokens\.typeSecondary,\s*overflow:\s*TextOverflow\.Ellipsis\s*\}\)/);
+  assert.match(secondary, /labelStyle\(\{\s*maxLines:\s*2,\s*minFontSize:\s*12,\s*maxFontSize:\s*Tokens\.typeSecondary,\s*overflow:\s*TextOverflow\.Ellipsis,\s*textAlign:\s*TextAlign\.Center\s*\}\)/);
   assert.match(form, /Colors\.pressOverlay/);
   assert.match(form, /Colors\.hairlineGlass/);
 });
@@ -379,8 +379,8 @@ test('Wave 9: Phone recording detail, Todo detail footer fog, Assistant tray edg
   const todo = readEts('components/TodoWorkspacePage.ets');
   assert.match(todo, /detailBottomReserve\(\)/);
   assert.match(todo, /this\.detailFooterHeight\(\) \* 2 \+ 32/);
-  assert.match(todo, /Colors\.canvasFogStart/);
-  assert.match(todo, /Colors\.canvasFogEnd/);
+  assert.match(todo, /Colors\.groupedTransparent/);
+  assert.match(todo, /Colors\.grouped/);
   assert.match(todo, /\.id\('todo\.detail\.footer_fog'\)/);
 
   const cards = readEts('components/AssistantCards.ets');
@@ -438,4 +438,44 @@ test('Wave 12: Widget card, HealthKit sync, Continuation, and Drag-Drop wiring f
   assert.equal(entryAbility?.continuable, true);
   const formAbility = moduleJson.module.extensionAbilities.find((e) => e.name === 'PersonaFormAbility');
   assert.equal(formAbility?.type, 'form');
+});
+
+test('Wave 14: slab-phone contrast, sheetCard over sheetBackground, groupedTransparent scrim, and grouped chat menu', () => {
+  const quickSheet = readEts('components/QuickCommandSheet.ets');
+  assert.match(quickSheet, /\.backgroundColor\(Colors\.sheetCard\)/);
+  assert.match(quickSheet, /\.backgroundColor\(Colors\.sheetBackground\)/);
+  assert.match(quickSheet, /Colors\.hairlineGlass/);
+  assert.match(quickSheet, /bottom:\s*40/);
+  assert.doesNotMatch(quickSheet, /\.backgroundColor\(Colors\.surface\)/);
+
+  const form = readEts('components/InteractionDecisionForm.ets');
+  const dockInk = form.slice(form.indexOf('private dockActionInk()'), form.indexOf('@Builder dockSecondary('));
+  assert.doesNotMatch(dockInk, /Colors\.ink/);
+
+  const owner = readEts('components/OwnerApprovalSheet.ets');
+  assert.match(owner, /Colors\.onAction\s*:\s*Colors\.secondary/);
+
+  const todo = readEts('components/TodoWorkspacePage.ets');
+  assert.match(todo, /\[Colors\.groupedTransparent,\s*0\]/);
+  assert.match(todo, /\[Colors\.grouped,\s*0\.28\]/);
+  assert.match(todo, /\[Colors\.grouped,\s*1\]/);
+
+  const exportSheet = readEts('components/ChatExportSheet.ets');
+  assert.match(exportSheet, /MarkdownText\(\{/);
+  assert.match(exportSheet, /PersonaStatusPill\(\{/);
+  assert.match(exportSheet, /Colors\.sheetBackgroundTransparent/);
+  assert.match(exportSheet, /Colors\.codeSurfaceTransparent/);
+
+  const index = readEts('pages/Index.ets');
+  assert.match(index, /MenuItemGroup\(\{/);
+  assert.match(index, /symbolStartIcon:/);
+  assert.match(index, /showShortcuts:\s*this\.wide\(\)/);
+  assert.match(index, /shell\.header\.top_scrim/);
+
+  const md = readEts('components/MarkdownText.ets');
+  assert.match(md, /tableCellWidth\([^)]*\):\s*number\s*\{\s*if\s*\(this\.fitContent\)\s*return\s+Tokens\.markdownTableCell;/);
+  assert.match(md, /onAreaChange\([\s\S]*?if\s*\(this\.fitContent\)\s*return;/);
+  const codeCard = md.slice(md.indexOf('@Builder codeBlockCard('), md.indexOf('@Builder blockView('));
+  assert.doesNotMatch(codeCard, /\bColors\.(link|secondary|pressOverlay|selection|positive|unreadWash)\b/);
+  assert.doesNotMatch(codeCard, /this\.environment\.dark/);
 });

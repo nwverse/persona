@@ -247,10 +247,12 @@ export struct XiaoYiSettingsPage {
                   label: tr('xiaoyi_agent_card_label'),
                   value: tr('xiaoyi_agent_card_ready').replace('{count}', '6')
                 })
+                Divider().color(Colors.divider).margin({ left: Tokens.page, right: Tokens.page })
                 XiaoYiInfoRow({
                   label: tr('xiaoyi_intents_count_label'),
                   value: String(XIAOYI_INTENT_CATALOG.length)
                 })
+                Divider().color(Colors.divider).margin({ left: Tokens.page, right: Tokens.page })
                 XiaoYiInfoRow({
                   label: tr('xiaoyi_skills_runtime_label'),
                   value: this.skillsSummaryText()

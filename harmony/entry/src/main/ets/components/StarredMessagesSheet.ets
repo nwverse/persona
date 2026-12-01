@@ -247,7 +247,7 @@ export struct StarredMessagesSheet {
       Column() {
         MarkdownText({
           text: this.displayText(star),
-          chatReply: false
+          chatReply: true
         })
       }
       .width('100%')
@@ -372,7 +372,7 @@ export struct StarredMessagesSheet {
     Column({ space: 0 }) {
       PersonaSheetHeader({
         title: tr('starred_messages'),
-        subtitle: this.store.snapshots.length > 0 ? String(this.store.snapshots.length) : '',
+        subtitle: this.store.snapshots.length > 0 ? tr('starred_count_subtitle').replace('{count}', String(this.store.snapshots.length)) : '',
         closeIdentity: 'starred.close',
         showDivider: true,
         onClose: () => this.onClose()
