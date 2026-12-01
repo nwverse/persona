@@ -57,6 +57,7 @@ type Engine struct {
 	clock          func() time.Time
 	seq            atomic.Uint64
 	policies       map[collabwire.RunPolicyMode]PolicyKernel
+	revokedPermits map[collabwire.GroupRunID]*collabwire.TurnPermit
 	listeners      []EventListener
 	messagingSinks []MessagingChangedSink
 }
@@ -67,9 +68,10 @@ func NewEngine(store Store, opts ...EngineOption) *Engine {
 		store = NewMemoryStore()
 	}
 	e := &Engine{
-		store:    store,
-		clock:    func() time.Time { return time.Now().UTC() },
-		policies: defaultPolicyRegistry(),
+		store:          store,
+		clock:          func() time.Time { return time.Now().UTC() },
+		policies:       defaultPolicyRegistry(),
+		revokedPermits: make(map[collabwire.GroupRunID]*collabwire.TurnPermit),
 	}
 	if seed := seedStoreSeq(store); seed > 0 {
 		e.seq.Store(seed)
@@ -614,12 +616,6 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 	if p.GroupID == "" || p.RunID == "" || p.TurnID == "" || p.SpeakerID == "" {
 		return collabwire.SubmitTurnResult{}, fmt.Errorf("%w: incomplete turn permit", ErrInvalidInput)
 	}
-	if cached, found, err := e.store.LookupTurnOutcome(ctx, p.RunID, p.Epoch, p.TurnID); err != nil {
-		return collabwire.SubmitTurnResult{}, err
-	} else if found {
-		cached.DedupeHit = true
-		return cached, nil
-	}
 
 	g, ok, err := e.store.GetGroup(ctx, p.GroupID)
 	if err != nil {
@@ -635,6 +631,9 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 	if !ok {
 		return collabwire.SubmitTurnResult{}, fmt.Errorf("%w: run %s", ErrNotFound, p.RunID)
 	}
+	if run.GroupID != g.ID {
+		return collabwire.SubmitTurnResult{}, fmt.Errorf("%w: run %s does not belong to group %s", ErrNotFound, p.RunID, p.GroupID)
+	}
 	speaker, isMember, err := e.store.GetMember(ctx, p.GroupID, p.SpeakerID)
 	if err != nil {
 		return collabwire.SubmitTurnResult{}, err
@@ -642,12 +641,35 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 	if !isMember {
 		return collabwire.SubmitTurnResult{}, fmt.Errorf("%w: %s in %s", ErrNotGroupMember, p.SpeakerID, p.GroupID)
 	}
+	if speaker.Role == collabwire.GroupMemberRoleObserver {
+		return collabwire.SubmitTurnResult{}, ErrUnauthorizedSpeaker
+	}
+	if cached, found, err := e.store.LookupTurnOutcome(ctx, p.RunID, p.Epoch, p.TurnID); err != nil {
+		return collabwire.SubmitTurnResult{}, err
+	} else if found {
+		if cached.Message.GroupID != g.ID || cached.Message.SenderID != p.SpeakerID {
+			return collabwire.SubmitTurnResult{}, ErrUnauthorizedSpeaker
+		}
+		cached.DedupeHit = true
+		return cached, nil
+	}
 
 	now := e.now()
 
 	// Post-takeover / stale-epoch quarantine (#18605 section 2.1): late remote replies land in the collapsed
 	// "returned after takeover" area without advancing the run.
-	if p.Epoch < g.Epoch || p.Epoch < run.Epoch || run.StopReason == collabwire.RunStopReasonOwnerTakeover {
+	if run.StopReason == collabwire.RunStopReasonOwnerTakeover && p.Epoch > 0 && p.Epoch < run.Epoch {
+		if revoked, tracked := e.revokedPermits[run.ID]; tracked {
+			if revoked == nil {
+				return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
+			}
+			if !collabwire.PermitMatches(*revoked, p) {
+				if revoked.SpeakerID != p.SpeakerID {
+					return collabwire.SubmitTurnResult{}, ErrUnauthorizedSpeaker
+				}
+				return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
+			}
+		}
 		lateMsg := collabwire.GroupMessage{
 			ID:                    collabwire.GroupMessageID(e.nextID("msg")),
 			GroupID:               g.ID,
@@ -1458,6 +1480,12 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 	var pausedRun *collabwire.GroupRun
 	if g.ActiveRunID != "" {
 		if r, found, err := e.store.GetRun(ctx, g.ActiveRunID); err == nil && found {
+			if r.ActiveTurn != nil {
+				revoked := *r.ActiveTurn
+				e.revokedPermits[r.ID] = &revoked
+			} else {
+				e.revokedPermits[r.ID] = nil
+			}
 			r.Epoch = g.Epoch
 			r.ActiveTurn = nil
 			r.PendingQueue = nil
@@ -1685,6 +1713,9 @@ func (e *Engine) BuildTurnContext(ctx context.Context, permit collabwire.TurnPer
 	}
 	if !ok {
 		return collabwire.TurnContextPack{}, fmt.Errorf("%w: run %s", ErrNotFound, permit.RunID)
+	}
+	if run.GroupID != g.ID {
+		return collabwire.TurnContextPack{}, fmt.Errorf("%w: run %s does not belong to group %s", ErrNotFound, permit.RunID, permit.GroupID)
 	}
 	if run.ActiveTurn == nil || !collabwire.PermitMatches(*run.ActiveTurn, permit) {
 		return collabwire.TurnContextPack{}, ErrStaleTurnPermit
