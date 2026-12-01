@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -43,8 +44,9 @@ type findingReview struct {
 
 type recordedFinding struct {
 	investigationFinding
-	Disposition findingDisposition `json:"disposition,omitempty"`
-	ReportedAt  time.Time          `json:"reported_at"`
+	Disposition       findingDisposition            `json:"disposition,omitempty"`
+	ReportedAt        time.Time                     `json:"reported_at"`
+	OwnerAbandonments map[string]db.TodoDecisionRow `json:"owner_abandoned_follow_ups,omitempty"`
 }
 
 // A nil report is the ordinary single-scope flow. Version zero means the task was
@@ -65,6 +67,9 @@ func (r *investigationFindings) clone() *investigationFindings {
 	}
 	copy := *r
 	copy.Items = slices.Clone(r.Items)
+	for i := range copy.Items {
+		copy.Items[i].OwnerAbandonments = maps.Clone(copy.Items[i].OwnerAbandonments)
+	}
 	return &copy
 }
 
@@ -535,14 +540,14 @@ func (s *Service) findingFollowUpCovered(parent Todo, target Todo, next string) 
 	return true
 }
 
-func (s *Service) investigationActionCovered(parent Todo, f recordedFinding) bool {
+func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
 		return false
 	}
 	for _, id := range ids {
 		target, ok := s.todoNow(id)
-		if !ok || !s.findingFollowUpCovered(parent, target, f.Next) {
+		if !ok || (!s.findingFollowUpCovered(parent, target, f.Next) && !s.ownerAbandonedFollowUp(ctx, target, f)) {
 			return false
 		}
 	}
@@ -653,7 +658,7 @@ func (s *Service) investigationTransitionError(ctx context.Context, t Todo, v *S
 		switch {
 		case d.Done != "" && s.findingDoneCovered(t, v, f.Next):
 			continue
-		case len(d.followUpIDs()) > 0 && s.investigationActionCovered(t, f):
+		case len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f):
 			continue
 		case d.NeedsUser != "" && s.investigationDecisionCovers(ctx, t, f):
 			continue
@@ -706,7 +711,7 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 				continue
 			}
 			if d := f.Disposition; len(d.followUpIDs()) > 0 {
-				if !s.investigationActionCovered(current, f) {
+				if !s.investigationActionCovered(ctx, current, f) {
 					problem = fmt.Errorf("finding %q needs open or completed independent, supervised follow-up to-dos explicitly bound to its exact next action", f.ID)
 					return false
 				}
@@ -786,8 +791,19 @@ func (s *Service) investigationReceivedFindings(id string) []receivedFinding {
 }
 
 func (s *Service) receivedFindingsCloseError(t Todo, checks []ReviewCheck) error {
+	return s.receivedFindingsTransitionError(context.Background(), t, checks, false)
+}
+
+func (s *Service) receivedFindingsCancelError(ctx context.Context, t Todo) error {
+	return s.receivedFindingsTransitionError(ctx, t, nil, true)
+}
+
+func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, checks []ReviewCheck, ownerCancel bool) error {
 	for _, received := range s.investigationReceivedFindings(t.ID) {
 		f := received.Finding
+		if ownerCancel && s.ownerAbandonedFollowUp(ctx, t, f) {
+			continue
+		}
 		if findingActionMet(t.Supervision, f.Next) || slices.ContainsFunc(checks, func(c ReviewCheck) bool {
 			return sameCriterion(c.Criterion, f.Next) && c.Met && strings.TrimSpace(c.Evidence) != ""
 		}) {
