@@ -120,6 +120,41 @@
         }
       }
     },
+    "%lld files have uncommitted changes. Those changes will be lost.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld file has uncommitted changes. Those changes will be lost."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld files have uncommitted changes. Those changes will be lost."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld個のファイルに未コミットの変更があり、削除すると失われます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 %lld 个文件包含未提交的修改，这些修改将丢失。"
+          }
+        }
+      }
+    },
     "%lld to-dos [Weekly Review]": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {
@@ -179,6 +214,99 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Agents you opened yourself on your computer, not on any to-do. Touch and hold one › Link to To-do… to file it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents you opened yourself on your computer, not on any to-do. Touch and hold one › Link to To-do… to file it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピューターで自分で開いた、どのToDoにも関連付けられていないエージェントです。行を長押し ›「ToDoに関連付け…」で関連付けられます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你自己在电脑上开的、没挂在待办上的 Agent。长按一行 › 关联到待办… 可以归过去。"
+          }
+        }
+      }
+    },
+    "Also delete the local branch if merged": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also delete the local branch if merged"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マージ済みのローカルブランチも削除する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时删除已合并的本地分支"
+          }
+        }
+      }
+    },
+    "Also open in %@: messages go here only": {
+      "comment": "A session live in two engines: the others, and that messages go to this one",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also open in %1$@: messages go here only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@でも開いています：メッセージはここにだけ送られます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时在 %1$@ 中打开：消息仅发送至此处"
+          }
+        }
+      }
+    },
+    "Also renames this workspace in %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also renames this workspace in %1$@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@のこのワークスペース名も変更します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时改 %1$@ 里这个 workspace 的名字。"
+          }
+        }
+      }
     },
     "Also show chat app sessions (BotMux)": {
       "extractionState": "manual",
@@ -458,6 +586,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Checking removal status…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking removal status…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除の状態を確認中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查移除状态…"
+          }
+        }
+      }
     },
     "Close “%@”?": {
       "extractionState": "manual",
@@ -897,6 +1048,99 @@
         }
       }
     },
+    "Delete Worktree": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークツリーを削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除工作树"
+          }
+        }
+      }
+    },
+    "Delete Worktree [Agent Menu]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Tree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ツリーを削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除工作树"
+          }
+        }
+      }
+    },
+    "Desktop App [Session Source]": {
+      "comment": "Where an Agent was opened: a desktop app's own chat, such as Orca's",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desktop App"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デスクトップアプリ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面端"
+          }
+        }
+      }
+    },
+    "Discard these uncommitted changes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard these uncommitted changes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上記の未コミットの変更を破棄する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "丢弃上述未提交的修改"
+          }
+        }
+      }
+    },
     "Earlier topic messages [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -1126,6 +1370,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "このコンピューターでBotMux経由で開始したチャットアプリのセッションを表示します。オフにすると、ここでの表示と実行が停止します。"
+          }
+        }
+      }
+    },
+    "Installed, not running": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed, not running"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インストール済み・未起動"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装，没在运行"
           }
         }
       }
@@ -1368,6 +1635,30 @@
       },
       "extractionState": "manual"
     },
+    "Not compatible · %@": {
+      "comment": "An engine whose version this computer's Persona cannot use; its version follows",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not compatible · %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "互換性なし・%1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不兼容 · %1$@"
+          }
+        }
+      }
+    },
     "Off by default. You can always review your week now, below.": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {
@@ -1391,6 +1682,75 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Only %@ will be used: the other engines are turned off and only its sessions are shown.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only %1$@ will be used: the other engines are turned off and only its sessions are shown."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@だけを使います。ほかのエンジンはオフになり、%1$@のセッションだけを表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只使用 %1$@：其他引擎会关闭，只显示它里面的会话。"
+          }
+        }
+      }
+    },
+    "Only sessions in the engines this computer uses are shown.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only sessions in the engines this computer uses are shown."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターで使うエンジンのセッションだけを表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只显示这台电脑所用引擎里的会话。"
+          }
+        }
+      }
+    },
+    "Only the folder workspace entry is removed. Its directory and files are kept.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the folder workspace entry is removed. Its directory and files are kept."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォルダの登録のみ解除します。ディレクトリとファイルは保持されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅移除文件夹工作区条目，原有目录及文件均会保留。"
+          }
+        }
+      }
     },
     "Open Orca on that computer to reconnect.": {
       "extractionState": "manual",
@@ -1676,6 +2036,75 @@
         }
       }
     },
+    "Removal is not confirmed. This worktree stays here until its status is checked. No deletion will be sent again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removal is not confirmed. This worktree stays here until its status is checked. No deletion will be sent again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除を確認できません。状態を確認するまでワークツリーを保持します。削除を再送することはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除结果尚未确认。在核对状态之前，此工作树会继续保留，不会再次发送删除请求。"
+          }
+        }
+      }
+    },
+    "Remove Entry": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Entry"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登録を解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除条目"
+          }
+        }
+      }
+    },
+    "Remove Folder Workspace": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Folder Workspace"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォルダの登録を解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除文件夹工作区"
+          }
+        }
+      }
+    },
     "Restart": {
       "extractionState": "manual",
       "localizations": {
@@ -1745,6 +2174,29 @@
         }
       }
     },
+    "Review Again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再確認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新核对"
+          }
+        }
+      }
+    },
     "Review My Week": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {
@@ -1792,6 +2244,29 @@
         }
       }
     },
+    "Reviewing the worktree…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reviewing the worktree…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークツリーを確認中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在核对工作树…"
+          }
+        }
+      }
+    },
     "Reviews": {
       "comment": "Weekly review (docs/assistant/weekly-review.md)",
       "localizations": {
@@ -1816,6 +2291,29 @@
       },
       "extractionState": "manual"
     },
+    "Running agents and shells in this worktree will stop.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running agents and shells in this worktree will stop."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このワークツリーで実行中のAgentとシェルが停止します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此工作树中正在运行的 Agent 和 Shell 将会停止。"
+          }
+        }
+      }
+    },
     "Sent to Lark [BotMux]": {
       "extractionState": "manual",
       "localizations": {
@@ -1835,6 +2333,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Lark に送信しました"
+          }
+        }
+      }
+    },
+    "Sessions from every engine this computer uses are shown. New sessions from your phone open in %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions from every engine this computer uses are shown. New sessions from your phone open in %1$@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのすべてのエンジンのセッションを表示します。スマートフォンから始めるセッションは%1$@で開きます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示这台电脑所有引擎里的会话。从手机新建的会话在 %1$@ 里打开。"
           }
         }
       }
@@ -1929,6 +2450,76 @@
           "stringUnit": {
             "state": "translated",
             "value": "空间已关闭。%@"
+          }
+        }
+      }
+    },
+    "Start Claude, Codex, or TRAE CLI in %@ on this machine and it shows up here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Claude, Codex, or TRAE CLI in %1$@ on this machine and it shows up here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このマシンの%1$@でClaude、Codex、TRAE CLIを起動すると、ここに表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台机器的 %1$@ 里启动 Claude、Codex 或 TRAE CLI，就会出现在这里。"
+          }
+        }
+      }
+    },
+    "Tab name (%@ tab)": {
+      "comment": "The tab field of an Agent's rename: its terminal engine's name",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tab name (%1$@ tab)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タブ名（%1$@のタブ）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签名（%1$@ tab）"
+          }
+        }
+      }
+    },
+    "Terminals and chats in Orca": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminals and chats in Orca"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Orcaのターミナルとチャット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Orca 里的终端和对话"
           }
         }
       }
@@ -2071,6 +2662,121 @@
         }
       }
     },
+    "The branch is kept by default. Unmerged branches are always kept.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The branch is kept by default. Unmerged branches are always kept."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既定ではブランチを保持します。未マージのブランチは常に保持します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认保留本地分支，未合并的分支始终会被保留。"
+          }
+        }
+      }
+    },
+    "The checkout directory and its files will be deleted.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The checkout directory and its files will be deleted."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チェックアウトのディレクトリとファイルを削除します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检出目录及其中的文件将被删除。"
+          }
+        }
+      }
+    },
+    "The deletion preview does not match this worktree. Close and review it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The deletion preview does not match this worktree. Close and review it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除の確認内容がこのワークツリーと一致しません。閉じて確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除预览与此工作树不符，请关闭并核对。"
+          }
+        }
+      }
+    },
+    "The machine is offline; your choice takes effect once it connects. New sessions from your phone will open in %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The machine is offline; your choice takes effect once it connects. New sessions from your phone will open in %1$@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マシンはオフラインです。選択は接続後に反映されます。スマートフォンから始めるセッションは%1$@で開きます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "机器离线，选择会在连接后生效。从手机新建的会话将在 %1$@ 里打开。"
+          }
+        }
+      }
+    },
+    "The machine is offline; your choice takes effect once it connects. Only %@ will be used, and the other engines are turned off.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The machine is offline; your choice takes effect once it connects. Only %1$@ will be used, and the other engines are turned off."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マシンはオフラインです。選択は接続後に反映されます。%1$@だけを使い、ほかのエンジンはオフになります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "机器离线，选择会在连接后生效。只使用 %1$@，其他引擎会关闭。"
+          }
+        }
+      }
+    },
     "The one line each Agent turn ends with": {
       "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
       "localizations": {
@@ -2094,6 +2800,52 @@
         }
       },
       "extractionState": "manual"
+    },
+    "The session isn't running in %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session isn't running in %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションは%1$@で実行されていません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话没有在 %1$@ 里运行"
+          }
+        }
+      }
+    },
+    "The tab name syncs to %@. The session name uses Claude's /rename, so claude --resume on the Mac shows it too.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The tab name syncs to %1$@. The session name uses Claude's /rename, so claude --resume on the Mac shows it too."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タブ名は%1$@に同期されます。セッション名はClaudeの /renameを使うため、Macのclaude --resumeでも表示されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签名同步到 %1$@；会话名用 Claude 的 /rename，Mac 上 claude --resume 也看得到。"
+          }
+        }
+      }
     },
     "The voice connection dropped. Your message wasn't sent.": {
       "extractionState": "manual",
@@ -2137,6 +2889,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "このコンピューターはオフラインです。"
+          }
+        }
+      }
+    },
+    "This computer uses %@ together, with %@ as the default. To change which engines it uses, open this computer in Persona on the web.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This computer uses %1$@ together, with %2$@ as the default. To change which engines it uses, open this computer in Persona on the web."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターは%1$@を併用していて、既定は%2$@です。使うエンジンを変えるには、Web版のPersonaでこのコンピューターを開いてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑同时使用 %1$@，默认是 %2$@。要更改使用哪些引擎，请在网页版 Persona 里打开这台电脑。"
           }
         }
       }
@@ -2278,6 +3053,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "このコンピューターの Persona を更新して、もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "Updates the %@ tab and, where supported, the CLI session name.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates the %1$@ tab and, where supported, the CLI session name."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@のタブ名を変更します。CLIがセッション名の変更に対応している場合は、そちらも変更します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新 %1$@ 标签名。如果 CLI 支持改名，也会更新 CLI 会话名。"
           }
         }
       }
@@ -26715,28 +27513,6 @@
         }
       }
     },
-    "Agents you opened yourself in the terminal, on no to-do. Touch and hold one › Link to To-do… to file it.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agents you opened yourself in the terminal, on no to-do. Touch and hold one › Link to To-do… to file it."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你自己在终端里开的、没挂在待办上的 Agent。长按一行 › 关联到待办… 可以归过去。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ターミナルで自分で開いた、どのToDoにも関連付けられていないエージェントです。行を長押し ›「ToDoに関連付け…」で関連付けられます。"
-          }
-        }
-      }
-    },
     "Agents you read stay where they were, marked as seen, until you pull down to refresh.": {
       "extractionState": "manual",
       "localizations": {
@@ -29822,29 +30598,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "同时改 Tern 里这个 session 的名字。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Also renames this workspace in herdr.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Also renames this workspace in herdr."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "herdrのこのワークスペース名も変更します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "同时改 herdr 里这个 workspace 的名字。"
           }
         }
       },
@@ -136422,29 +137175,6 @@
         }
       }
     },
-    "Only sessions in the selected engine are shown.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Only sessions in the selected engine are shown."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "選択したエンジンのセッションだけを表示します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "只显示所选引擎里的会话。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Only sessions in the selected engine are shown. You can change this anytime in Settings › Machines.": {
       "localizations": {
         "en": {
@@ -181827,29 +182557,6 @@
       },
       "extractionState": "manual"
     },
-    "Start Claude, Codex, or TRAE CLI in herdr on this machine and it shows up here.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Start Claude, Codex, or TRAE CLI in herdr on this machine and it shows up here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このマシンのherdrでClaude、Codex、TRAE CLIを起動すると、ここに表示されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在这台机器的 herdr 里启动 Claude、Codex 或 TRAE CLI，就会出现在这里。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Start Meeting": {
       "localizations": {
         "en": {
@@ -189024,29 +189731,6 @@
       },
       "extractionState": "manual"
     },
-    "Tab name (herdr tab)": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tab name (herdr tab)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "タブ名（herdrのタブ）"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标签名（herdr tab）"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "Table scrolls horizontally": {
       "localizations": {
         "en": {
@@ -192024,29 +192708,6 @@
           }
         }
       }
-    },
-    "Terminals in Orca": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Terminals in Orca"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Orcaのターミナル"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Orca 里的终端"
-          }
-        }
-      },
-      "extractionState": "manual"
     },
     "Terminals in Rex": {
       "extractionState": "manual",
@@ -201760,29 +202421,6 @@
         }
       }
     },
-    "The session isn't running in herdr": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The session isn't running in herdr"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "セッションはherdrで実行されていません"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会话没有在 herdr 里运行"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
     "The session restarts in Allow Everything once this turn ends": {
       "extractionState": "manual",
       "localizations": {
@@ -202330,29 +202968,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "标签名同步到 Tern；会话名用 Claude 的 /rename，Mac 上 claude --resume 也看得到。"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "The tab name syncs to herdr. The session name uses Claude's /rename, so claude --resume on the Mac shows it too.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The tab name syncs to herdr. The session name uses Claude's /rename, so claude --resume on the Mac shows it too."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "タブ名はherdrに同期されます。セッション名はClaudeの /renameを使うため、Macのclaude --resumeでも表示されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标签名同步到 herdr；会话名用 Claude 的 /rename，Mac 上 claude --resume 也看得到。"
           }
         }
       },
@@ -223536,29 +224151,6 @@
       },
       "extractionState": "manual"
     },
-    "Updates the herdr tab and, where supported, the CLI session name.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Updates the herdr tab and, where supported, the CLI session name."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "herdr のタブ名を変更します。CLI がセッション名の変更に対応している場合は、そちらも変更します。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新 herdr 标签名。如果 CLI 支持改名，也会更新 CLI 会话名。"
-          }
-        }
-      }
-    },
     "Updates wait until the assistant and all agents are idle before restarting the hub; if the new version doesn't start, it rolls back automatically. Connections drop briefly during the restart.": {
       "localizations": {
         "en": {
@@ -228090,6 +228682,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在等待 Persona 重新连接并确认版本…"
+          }
+        }
+      }
+    },
+    "Waiting for removal…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for removal…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除の完了を待機中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待移除完成…"
           }
         }
       }
@@ -234785,6 +235400,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Worktree removed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree removed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークツリーを削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作树已移除"
+          }
+        }
+      }
     },
     "Worktree removed [Agent Worktree]": {
       "localizations": {
