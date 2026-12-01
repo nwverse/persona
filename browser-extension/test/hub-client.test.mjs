@@ -1,0 +1,200 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  checkHubHealth,
+  confirmBrowserLogin,
+  HubRequestError,
+  normalizeHubUrl,
+  pollBrowserLogin,
+  revokeDeviceCredential,
+  sendToMainConversation,
+  startBrowserLogin,
+} from "../lib/hub-client.js";
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+test("normalizeHubUrl validates http/https and strips trailing slash", () => {
+  assert.equal(normalizeHubUrl("https://persona.example.com/"), "https://persona.example.com");
+  assert.equal(normalizeHubUrl("  http://127.0.0.1:18660/// "), "http://127.0.0.1:18660");
+  assert.equal(normalizeHubUrl("https://persona.example.com/sub/"), "https://persona.example.com/sub");
+  assert.equal(normalizeHubUrl("ftp://example.com"), "");
+  assert.equal(normalizeHubUrl("https://user:pass@example.com"), "");
+  assert.equal(normalizeHubUrl("not-a-url"), "");
+});
+
+test("checkHubHealth reads hub metadata and browser_qr_login capability", async () => {
+  const fetchFn = async (url) => {
+    assert.equal(url, "https://hub.example.com/api/v1/health");
+    return jsonResponse({
+      ok: true,
+      hub_name: "Home Hub",
+      hub_id: "hub-123",
+      features: ["browser_qr_login", "browser_qr_match"],
+    });
+  };
+  const info = await checkHubHealth("https://hub.example.com/", { fetchFn });
+  assert.equal(info.hubUrl, "https://hub.example.com");
+  assert.equal(info.hubName, "Home Hub");
+  assert.equal(info.supportsBrowserQrLogin, true);
+});
+
+test("Browser QR sign-in start, poll, confirm lifecycle with replaces", async () => {
+  const seen = [];
+  const fetchFn = async (url, init) => {
+    seen.push({ url, method: init.method, body: JSON.parse(init.body) });
+    if (url.endsWith("/start")) {
+      return jsonResponse({ id: "req1", secret: "sec1", qr: { rows: ["10", "01"] }, url: "persona://browser-login?..." });
+    }
+    if (url.endsWith("/poll")) {
+      return jsonResponse({ state: "confirm" });
+    }
+    if (url.endsWith("/confirm")) {
+      return jsonResponse({ state: "approved", token: "tok_web_1", id: "dev_1", replaced: "old_dev" });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+
+  const challenge = await startBrowserLogin("http://127.0.0.1:18660", { name: "Persona Ext", replaces: "old_dev" }, { fetchFn });
+  assert.equal(challenge.id, "req1");
+  const poll = await pollBrowserLogin("http://127.0.0.1:18660", { id: challenge.id, secret: challenge.secret }, { fetchFn });
+  assert.equal(poll.state, "confirm");
+  const confirmed = await confirmBrowserLogin(
+    "http://127.0.0.1:18660",
+    { id: challenge.id, secret: challenge.secret, number: "42" },
+    { fetchFn },
+  );
+  assert.equal(confirmed.token, "tok_web_1");
+  assert.equal(confirmed.id, "dev_1");
+  assert.equal(seen[0].body.replaces, "old_dev");
+  assert.equal(seen[2].body.number, "42");
+});
+
+test("sendToMainConversation sends to existing main session with idempotency headers", async () => {
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/api/v1/assistant")) {
+      return jsonResponse({ machine_id: "box-1", main_machine_id: "box-main", main: "sess-main" });
+    }
+    if (url.endsWith("/api/v1/sessions/box-main/sess-main/messages")) {
+      return jsonResponse({ ok: true });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+
+  const res = await sendToMainConversation({
+    hubUrl: "https://hub.example.com",
+    token: "web-tok",
+    text: '<persona-context kind="context" title="T" url="https://a.test">\nhello\n</persona-context>\n\ncomment',
+    clientMsgId: "bext-1234",
+    fetchFn,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.machineId, "box-main");
+  assert.equal(res.sessionId, "sess-main");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].headers.Authorization, "Bearer web-tok");
+  assert.equal(calls[1].headers["X-Persona-Op-Id"], "bext-1234");
+  assert.equal(calls[1].body.client_msg_id, "bext-1234");
+});
+
+test("sendToMainConversation creates main conversation when assistant has no main session yet", async () => {
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/api/v1/assistant")) {
+      return jsonResponse({ machine_id: "box-1", main: "" });
+    }
+    if (url.endsWith("/api/v1/assistant/conversations")) {
+      return jsonResponse({ session: { machine_id: "box-1", session_id: "new-main" } });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+
+  const res = await sendToMainConversation({
+    hubUrl: "https://hub.example.com",
+    token: "web-tok",
+    text: "hello",
+    clientMsgId: "bext-new",
+    fetchFn,
+  });
+  assert.equal(res.sessionId, "new-main");
+  assert.equal(calls[1].url, "https://hub.example.com/api/v1/assistant/conversations");
+  assert.deepEqual(calls[1].body, { prompt: "hello", main: true });
+});
+
+test("sendToMainConversation classifies 401 as needsAuth, 5xx/network as preserveOpId, 400 as non-preserveOpId", async () => {
+  await assert.rejects(
+    () =>
+      sendToMainConversation({
+        hubUrl: "https://hub.example.com",
+        token: "revoked-tok",
+        text: "hi",
+        fetchFn: async () => jsonResponse({ error: "unauthorized" }, 401),
+      }),
+    (err) => err instanceof HubRequestError && err.needsAuth === true && err.preserveOpId === false,
+  );
+
+  await assert.rejects(
+    () =>
+      sendToMainConversation({
+        hubUrl: "https://hub.example.com",
+        token: "tok",
+        text: "hi",
+        fetchFn: async (url) => (url.endsWith("/assistant") ? jsonResponse({ machine_id: "m", main: "s" }) : jsonResponse({ error: "busy" }, 503)),
+      }),
+    (err) => err instanceof HubRequestError && err.needsAuth === false && err.preserveOpId === true,
+  );
+
+  await assert.rejects(
+    () =>
+      sendToMainConversation({
+        hubUrl: "https://hub.example.com",
+        token: "tok",
+        text: "hi",
+        fetchFn: async (url) => (url.endsWith("/assistant") ? jsonResponse({ machine_id: "m", main: "s" }) : jsonResponse({ error: "bad" }, 400)),
+      }),
+    (err) => err instanceof HubRequestError && err.needsAuth === false && err.preserveOpId === false,
+  );
+
+  await assert.rejects(
+    () =>
+      sendToMainConversation({
+        hubUrl: "https://hub.example.com",
+        token: "tok",
+        text: "hi",
+        fetchFn: async () => {
+          throw new Error("ECONNREFUSED");
+        },
+      }),
+    (err) => err instanceof HubRequestError && err.preserveOpId === true,
+  );
+});
+
+test("revokeDeviceCredential treats 200, 401, 404 as revoked and surfaces 500/network errors", async () => {
+  assert.deepEqual(
+    await revokeDeviceCredential("https://hub.example.com", "tok", "dev1", { fetchFn: async () => jsonResponse({}, 200) }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    await revokeDeviceCredential("https://hub.example.com", "tok", "dev1", { fetchFn: async () => jsonResponse({}, 404) }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    await revokeDeviceCredential("https://hub.example.com", "tok", "dev1", { fetchFn: async () => jsonResponse({}, 401) }),
+    { ok: true },
+  );
+  const failed = await revokeDeviceCredential("https://hub.example.com", "tok", "dev1", {
+    fetchFn: async () => {
+      throw new Error("offline");
+    },
+  });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /offline/);
+});

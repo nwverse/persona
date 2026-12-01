@@ -1,0 +1,156 @@
+{
+  "extName": {
+    "message": "Persona"
+  },
+  "extDescription": {
+    "message": "在任意网页划词写一句评论，直接发送到 Persona 主对话。"
+  },
+  "contextMenuSend": {
+    "message": "发送到 Persona 主对话"
+  },
+  "selectionButtonLabel": {
+    "message": "问 Persona"
+  },
+  "popoverTitle": {
+    "message": "发送到 Persona"
+  },
+  "popoverClose": {
+    "message": "关闭"
+  },
+  "popoverPlaceholder": {
+    "message": "写一句评论或问题…"
+  },
+  "popoverCancel": {
+    "message": "取消"
+  },
+  "popoverSend": {
+    "message": "发送"
+  },
+  "popoverSending": {
+    "message": "发送中…"
+  },
+  "popoverRetry": {
+    "message": "重试"
+  },
+  "popoverSentToast": {
+    "message": "已发送到 Persona"
+  },
+  "popoverDefaultComment": {
+    "message": "看看上面这段。"
+  },
+  "popoverHintShortcut": {
+    "message": "Ctrl/⌘ + Enter 发送"
+  },
+  "errorNotSignedIn": {
+    "message": "请先登录 Persona：点击浏览器工具栏中的 Persona 扩展图标完成扫码配对。"
+  },
+  "errorSessionExpired": {
+    "message": "登录已失效或被撤销，请点击浏览器工具栏中的 Persona 扩展图标重新扫码登录。"
+  },
+  "errorSendFailed": {
+    "message": "发送失败：$REASON$",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "errorNoSelection": {
+    "message": "请先在网页中选中文字。"
+  },
+  "popupTitle": {
+    "message": "Persona"
+  },
+  "popupSubtitle": {
+    "message": "在任意网页划词并写评论，直接发送到 Persona 主对话。"
+  },
+  "popupServerLabel": {
+    "message": "Persona 地址"
+  },
+  "popupServerPlaceholder": {
+    "message": "https://persona.example.com"
+  },
+  "popupConnectButton": {
+    "message": "扫码连接"
+  },
+  "popupConnecting": {
+    "message": "连接中…"
+  },
+  "popupQrTitle": {
+    "message": "用手机上的 Persona 扫码"
+  },
+  "popupQrHint": {
+    "message": "在手机上打开 Persona，前往「设置 › 设备 › 扫描浏览器登录码」。"
+  },
+  "popupQrScanned": {
+    "message": "已扫码 — 请在手机上点击「允许」继续。"
+  },
+  "popupQrNumberLabel": {
+    "message": "输入手机上显示的 2 位数字"
+  },
+  "popupQrConfirm": {
+    "message": "确认"
+  },
+  "popupQrConfirming": {
+    "message": "确认中…"
+  },
+  "popupQrRefresh": {
+    "message": "刷新二维码"
+  },
+  "popupQrDenied": {
+    "message": "已在手机上拒绝此次登录。"
+  },
+  "popupQrVoided": {
+    "message": "数字不匹配，请刷新二维码重试。"
+  },
+  "popupQrExpired": {
+    "message": "登录二维码已过期。"
+  },
+  "popupQrCancel": {
+    "message": "返回"
+  },
+  "popupConnectedBadge": {
+    "message": "已连接"
+  },
+  "popupToggleSelectionButton": {
+    "message": "划词时显示快捷按钮"
+  },
+  "popupToggleSelectionHint": {
+    "message": "关闭后仍可通过选中文字后右键菜单发送到 Persona。"
+  },
+  "popupOpenPersona": {
+    "message": "打开 Persona"
+  },
+  "popupSignOut": {
+    "message": "退出登录"
+  },
+  "popupSignOutConfirm": {
+    "message": "确认退出登录并撤销此浏览器扩展的访问凭证吗？"
+  },
+  "popupSignOutYes": {
+    "message": "退出"
+  },
+  "popupSignOutCancel": {
+    "message": "取消"
+  },
+  "popupSignOutAnyway": {
+    "message": "仅本地退出"
+  },
+  "popupSignOutRevokeFailed": {
+    "message": "无法连接 Persona 撤销此次登录（$REASON$）。可先仅在本地退出，之后在「设置 › 设备」中撤销。",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupErrorBadUrl": {
+    "message": "请输入有效的 http:// 或 https:// Persona 地址。"
+  },
+  "popupErrorNoQrSupport": {
+    "message": "该 Persona 服务不支持浏览器扫码登录。"
+  },
+  "popupDeviceName": {
+    "message": "Persona 浏览器扩展"
+  }
+}

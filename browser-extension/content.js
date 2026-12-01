@@ -1,0 +1,734 @@
+// Persona selection button & comment popover content script.
+// Isolated inside Shadow DOM so host page styles never affect Persona UI and vice versa.
+
+(() => {
+  if (globalThis.__personaSelectionExtLoaded) return;
+  globalThis.__personaSelectionExtLoaded = true;
+
+  const HOST_ID = "persona-selection-ext-host";
+  const BUTTON_WIDTH = 128;
+  const BUTTON_HEIGHT = 34;
+  const POPOVER_WIDTH = 344;
+  const POPOVER_EST_HEIGHT = 276;
+  const VIEWPORT_MARGIN = 12;
+
+  function msg(key, substitutions) {
+    try {
+      return chrome.i18n.getMessage(key, substitutions) || key;
+    } catch {
+      return key;
+    }
+  }
+
+  function clampPosition(rect, panelWidth, panelHeight, gap = 8) {
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const safeLeft = Number.isFinite(rect?.left) ? rect.left : VIEWPORT_MARGIN;
+    const safeTop = Number.isFinite(rect?.top) ? rect.top : VIEWPORT_MARGIN;
+    const safeBottom = Number.isFinite(rect?.bottom) ? rect.bottom : safeTop;
+    const safeWidth = Number.isFinite(rect?.width) ? rect.width : 0;
+
+    let left = safeLeft + safeWidth / 2 - panelWidth / 2;
+    const maxLeft = Math.max(VIEWPORT_MARGIN, vw - panelWidth - VIEWPORT_MARGIN);
+    left = Math.min(Math.max(left, VIEWPORT_MARGIN), maxLeft);
+
+    let top = safeBottom + gap;
+    if (top + panelHeight + VIEWPORT_MARGIN > vh) {
+      const above = safeTop - panelHeight - gap;
+      top = above >= VIEWPORT_MARGIN ? above : Math.max(VIEWPORT_MARGIN, vh - panelHeight - VIEWPORT_MARGIN);
+    }
+    return { left: Math.round(left), top: Math.round(top) };
+  }
+
+  function selectionPreview(raw, maxChars = 240) {
+    const normalized = String(raw || "").replace(/\s+/g, " ").trim();
+    const chars = [...normalized];
+    return chars.length <= maxChars ? normalized : `${chars.slice(0, maxChars).join("")}…`;
+  }
+
+  function isEditableTarget(node) {
+    if (!node) return false;
+    const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    if (!el || typeof el.closest !== "function") return false;
+    return Boolean(el.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'));
+  }
+
+  function makeAttemptId() {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+      return `bext-${globalThis.crypto.randomUUID()}`;
+    }
+    return `bext-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  }
+
+  const STYLE_TEXT = `
+    :host {
+      all: initial;
+      --p-bg: #ffffff;
+      --p-surface-2: #f5f5f7;
+      --p-ink: #111827;
+      --p-ink-2: #52525b;
+      --p-line: rgba(17, 24, 39, 0.12);
+      --p-line-strong: rgba(17, 24, 39, 0.24);
+      --p-accent: #18181b;
+      --p-accent-ink: #ffffff;
+      --p-accent-hover: #27272a;
+      --p-quote-bar: #3b82f6;
+      --p-danger-bg: #fef2f2;
+      --p-danger-ink: #b91c1c;
+      --p-danger-line: rgba(185, 28, 28, 0.22);
+      --p-ok-bg: #18181b;
+      --p-ok-ink: #ffffff;
+      --p-ok-dot: #22c55e;
+      --p-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.08);
+      --p-shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--p-ink);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :host {
+        --p-bg: #1c1c1e;
+        --p-surface-2: #2c2c2e;
+        --p-ink: #f4f4f5;
+        --p-ink-2: #a1a1aa;
+        --p-line: rgba(255, 255, 255, 0.13);
+        --p-line-strong: rgba(255, 255, 255, 0.28);
+        --p-accent: #f4f4f5;
+        --p-accent-ink: #111827;
+        --p-accent-hover: #e4e4e7;
+        --p-quote-bar: #60a5fa;
+        --p-danger-bg: rgba(239, 68, 68, 0.16);
+        --p-danger-ink: #fca5a5;
+        --p-danger-line: rgba(248, 113, 113, 0.34);
+        --p-ok-bg: #27272a;
+        --p-ok-ink: #f4f4f5;
+        --p-ok-dot: #4ade80;
+        --p-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.36);
+        --p-shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.3);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    .floating-btn {
+      position: fixed;
+      z-index: 2147483647;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 12px 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--p-line);
+      background: var(--p-bg);
+      color: var(--p-ink);
+      font: 500 13px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      white-space: nowrap;
+      cursor: pointer;
+      box-shadow: var(--p-shadow-sm);
+      transition: transform 0.12s ease, background 0.12s ease;
+    }
+
+    .floating-btn:hover {
+      background: var(--p-surface-2);
+      transform: translateY(-1px);
+    }
+
+    .floating-btn:focus-visible {
+      outline: 2px solid var(--p-quote-bar);
+      outline-offset: 2px;
+    }
+
+    .floating-btn[hidden], .popover[hidden], .toast[hidden], .error-box[hidden] {
+      display: none !important;
+    }
+
+    .popover {
+      position: fixed;
+      z-index: 2147483647;
+      width: min(344px, calc(100vw - 24px));
+      border-radius: 14px;
+      border: 1px solid var(--p-line);
+      background: var(--p-bg);
+      color: var(--p-ink);
+      box-shadow: var(--p-shadow);
+      overflow: hidden;
+    }
+
+    .popover-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px 8px;
+      border-bottom: 1px solid var(--p-line);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--p-ink);
+      min-width: 0;
+    }
+
+    .close-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--p-ink-2);
+      cursor: pointer;
+      font-size: 16px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+
+    .close-btn:hover {
+      background: var(--p-surface-2);
+      color: var(--p-ink);
+    }
+
+    .popover-body {
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .quote-box {
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--p-surface-2);
+      border-left: 3px solid var(--p-quote-bar);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .quote-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--p-ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .quote-text {
+      font-size: 12.5px;
+      color: var(--p-ink);
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+
+    .comment-input {
+      width: 100%;
+      min-height: 68px;
+      max-height: 160px;
+      resize: vertical;
+      padding: 9px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--p-line);
+      background: var(--p-bg);
+      color: var(--p-ink);
+      font: 400 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      outline: none;
+    }
+
+    .comment-input:focus {
+      border-color: var(--p-line-strong);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
+    }
+
+    .comment-input::placeholder {
+      color: var(--p-ink-2);
+    }
+
+    .error-box {
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--p-danger-bg);
+      border: 1px solid var(--p-danger-line);
+      color: var(--p-danger-ink);
+      font-size: 12px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .popover-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .shortcut-hint {
+      font-size: 11px;
+      color: var(--p-ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 8px;
+      font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      white-space: nowrap;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background 0.12s ease, opacity 0.12s ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .btn-secondary {
+      background: transparent;
+      border-color: var(--p-line);
+      color: var(--p-ink);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--p-surface-2);
+    }
+
+    .btn-primary {
+      background: var(--p-accent);
+      color: var(--p-accent-ink);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--p-accent-hover);
+    }
+
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 2147483647;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 14px;
+      border-radius: 999px;
+      background: var(--p-ok-bg);
+      color: var(--p-ok-ink);
+      font: 500 13px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      box-shadow: var(--p-shadow-sm);
+      white-space: nowrap;
+    }
+
+    .toast-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--p-ok-dot);
+      flex-shrink: 0;
+    }
+
+    .mark {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+  `;
+
+  const MARK_SVG = `<svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity="0.12"/><path d="M8.5 16.5V7.5h4.3c2.1 0 3.5 1.2 3.5 3.1 0 1.9-1.4 3.1-3.5 3.1h-2.3v2.8H8.5Zm2-4.6h2.1c1 0 1.7-.5 1.7-1.3s-.7-1.3-1.7-1.3h-2.1v2.6Z" fill="currentColor"/></svg>`;
+
+  let showSelectionButton = true;
+  let hostEl = null;
+  let shadow = null;
+  let floatingBtn = null;
+  let popoverEl = null;
+  let quoteTitleEl = null;
+  let quoteTextEl = null;
+  let commentInput = null;
+  let errorBox = null;
+  let cancelBtn = null;
+  let sendBtn = null;
+  let toastEl = null;
+  let toastLabelEl = null;
+
+  let currentSelection = "";
+  let currentRect = null;
+  let currentPageTitle = "";
+  let currentPageUrl = "";
+  let currentAttemptId = "";
+  let preserveOpId = false;
+  let sending = false;
+  let selectionTimer = null;
+  let toastTimer = null;
+
+  function ensureUI() {
+    if (hostEl && document.documentElement.contains(hostEl)) return;
+    hostEl = document.createElement("div");
+    hostEl.id = HOST_ID;
+    shadow = hostEl.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = STYLE_TEXT;
+    shadow.appendChild(style);
+
+    floatingBtn = document.createElement("button");
+    floatingBtn.type = "button";
+    floatingBtn.className = "floating-btn";
+    floatingBtn.hidden = true;
+    floatingBtn.setAttribute("data-persona-role", "selection-button");
+    floatingBtn.innerHTML = `${MARK_SVG}<span></span>`;
+    floatingBtn.querySelector("span").textContent = msg("selectionButtonLabel");
+    floatingBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    floatingBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPopover({
+        selectionText: currentSelection,
+        rect: currentRect,
+        pageTitle: document.title || "",
+        pageUrl: location.href,
+      });
+    });
+
+    popoverEl = document.createElement("div");
+    popoverEl.className = "popover";
+    popoverEl.hidden = true;
+    popoverEl.setAttribute("role", "dialog");
+    popoverEl.setAttribute("aria-label", msg("popoverTitle"));
+    popoverEl.setAttribute("data-persona-role", "comment-popover");
+    popoverEl.innerHTML = `
+      <div class="popover-header">
+        <div class="brand">${MARK_SVG}<span class="popover-title-text"></span></div>
+        <button type="button" class="close-btn" aria-label="">×</button>
+      </div>
+      <div class="popover-body">
+        <div class="quote-box">
+          <div class="quote-title"></div>
+          <div class="quote-text"></div>
+        </div>
+        <textarea class="comment-input" rows="3"></textarea>
+        <div class="error-box" role="alert" hidden></div>
+        <div class="popover-footer">
+          <span class="shortcut-hint"></span>
+          <div class="actions">
+            <button type="button" class="btn btn-secondary cancel-btn"></button>
+            <button type="button" class="btn btn-primary send-btn"></button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    popoverEl.querySelector(".popover-title-text").textContent = msg("popoverTitle");
+    const closeBtn = popoverEl.querySelector(".close-btn");
+    closeBtn.setAttribute("aria-label", msg("popoverClose"));
+    quoteTitleEl = popoverEl.querySelector(".quote-title");
+    quoteTextEl = popoverEl.querySelector(".quote-text");
+    commentInput = popoverEl.querySelector(".comment-input");
+    commentInput.placeholder = msg("popoverPlaceholder");
+    errorBox = popoverEl.querySelector(".error-box");
+    popoverEl.querySelector(".shortcut-hint").textContent = msg("popoverHintShortcut");
+    cancelBtn = popoverEl.querySelector(".cancel-btn");
+    cancelBtn.textContent = msg("popoverCancel");
+    sendBtn = popoverEl.querySelector(".send-btn");
+    sendBtn.textContent = msg("popoverSend");
+
+    closeBtn.addEventListener("click", () => {
+      if (!sending) closePopover();
+    });
+    cancelBtn.addEventListener("click", () => {
+      if (!sending) closePopover();
+    });
+    sendBtn.addEventListener("click", () => {
+      void submitComment();
+    });
+    commentInput.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !sending) {
+        e.preventDefault();
+        closePopover();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        void submitComment();
+      }
+    });
+    popoverEl.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+    });
+
+    toastEl = document.createElement("div");
+    toastEl.className = "toast";
+    toastEl.hidden = true;
+    toastEl.setAttribute("role", "status");
+    toastEl.setAttribute("aria-live", "polite");
+    toastEl.setAttribute("data-persona-role", "sent-toast");
+    toastEl.innerHTML = `<span class="toast-dot"></span><span class="toast-label"></span>`;
+    toastLabelEl = toastEl.querySelector(".toast-label");
+
+    shadow.appendChild(floatingBtn);
+    shadow.appendChild(popoverEl);
+    shadow.appendChild(toastEl);
+    (document.documentElement || document.body).appendChild(hostEl);
+  }
+
+  function hideFloatingButton() {
+    if (floatingBtn) floatingBtn.hidden = true;
+  }
+
+  function closePopover() {
+    if (popoverEl) popoverEl.hidden = true;
+    if (errorBox) {
+      errorBox.hidden = true;
+      errorBox.textContent = "";
+    }
+    sending = false;
+    preserveOpId = false;
+    currentAttemptId = "";
+    if (sendBtn) {
+      sendBtn.disabled = false;
+      sendBtn.textContent = msg("popoverSend");
+    }
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (commentInput) commentInput.disabled = false;
+  }
+
+  function showToast(text) {
+    ensureUI();
+    toastLabelEl.textContent = text;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      if (toastEl) toastEl.hidden = true;
+    }, 2800);
+  }
+
+  function getActiveSelectionSnapshot() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const text = sel.toString().trim();
+    if (!text) return null;
+    if (isEditableTarget(sel.anchorNode) || isEditableTarget(sel.focusNode)) return null;
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+    return { text, rect };
+  }
+
+  function openPopover({ selectionText, rect, pageTitle, pageUrl }) {
+    ensureUI();
+    hideFloatingButton();
+    const cleanText = String(selectionText || "").trim();
+    if (!cleanText) return;
+
+    currentSelection = cleanText;
+    currentPageTitle = String(pageTitle || document.title || "").trim();
+    currentPageUrl = String(pageUrl || location.href || "").trim();
+    currentAttemptId = "";
+    preserveOpId = false;
+    sending = false;
+
+    quoteTitleEl.textContent = currentPageTitle || currentPageUrl;
+    quoteTextEl.textContent = selectionPreview(cleanText);
+    commentInput.value = "";
+    commentInput.disabled = false;
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+    sendBtn.disabled = false;
+    sendBtn.textContent = msg("popoverSend");
+    cancelBtn.disabled = false;
+
+    const anchorRect = rect || {
+      left: Math.round((window.innerWidth || 1024) / 2),
+      top: 80,
+      bottom: 80,
+      width: 0,
+      height: 0,
+    };
+    const pos = clampPosition(anchorRect, POPOVER_WIDTH, POPOVER_EST_HEIGHT, 10);
+    popoverEl.style.left = `${pos.left}px`;
+    popoverEl.style.top = `${pos.top}px`;
+    popoverEl.hidden = false;
+
+    requestAnimationFrame(() => {
+      commentInput.focus();
+    });
+  }
+
+  async function submitComment() {
+    if (sending) return;
+    sending = true;
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+    sendBtn.disabled = true;
+    sendBtn.textContent = msg("popoverSending");
+    cancelBtn.disabled = true;
+    commentInput.disabled = true;
+
+    const attemptId = preserveOpId && currentAttemptId ? currentAttemptId : makeAttemptId();
+    currentAttemptId = attemptId;
+
+    try {
+      const response = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            type: "persona.sendComment",
+            selection: currentSelection,
+            comment: commentInput.value,
+            title: currentPageTitle,
+            url: currentPageUrl,
+            clientMsgId: attemptId,
+          },
+          (res) => {
+            if (chrome.runtime.lastError) {
+              resolve({
+                ok: false,
+                preserveOpId: true,
+                error: msg("errorSendFailed", [chrome.runtime.lastError.message || "Extension unavailable"]),
+              });
+              return;
+            }
+            resolve(res || { ok: false, preserveOpId: true, error: msg("errorSendFailed", ["No response"]) });
+          },
+        );
+      });
+
+      if (response.ok) {
+        closePopover();
+        showToast(msg("popoverSentToast"));
+        return;
+      }
+
+      // Failure: keep the popover open with the user's draft intact so nothing is lost.
+      sending = false;
+      preserveOpId = Boolean(response.preserveOpId);
+      errorBox.textContent = response.error || msg("errorSendFailed", ["Unknown error"]);
+      errorBox.hidden = false;
+      sendBtn.disabled = false;
+      sendBtn.textContent = msg("popoverRetry");
+      cancelBtn.disabled = false;
+      commentInput.disabled = false;
+      commentInput.focus();
+    } catch (err) {
+      sending = false;
+      preserveOpId = true;
+      errorBox.textContent = msg("errorSendFailed", [err?.message || "Unexpected error"]);
+      errorBox.hidden = false;
+      sendBtn.disabled = false;
+      sendBtn.textContent = msg("popoverRetry");
+      cancelBtn.disabled = false;
+      commentInput.disabled = false;
+    }
+  }
+
+  function scheduleSelectionCheck() {
+    clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(() => {
+      if (!showSelectionButton) {
+        hideFloatingButton();
+        return;
+      }
+      if (popoverEl && !popoverEl.hidden) return;
+      const snap = getActiveSelectionSnapshot();
+      if (!snap) {
+        hideFloatingButton();
+        return;
+      }
+      ensureUI();
+      currentSelection = snap.text;
+      currentRect = snap.rect;
+      const pos = clampPosition(snap.rect, BUTTON_WIDTH, BUTTON_HEIGHT, 8);
+      floatingBtn.style.left = `${pos.left}px`;
+      floatingBtn.style.top = `${pos.top}px`;
+      floatingBtn.hidden = false;
+    }, 60);
+  }
+
+  document.addEventListener("mouseup", (e) => {
+    if (hostEl && e.composedPath().includes(hostEl)) return;
+    scheduleSelectionCheck();
+  });
+
+  document.addEventListener("keyup", (e) => {
+    if (hostEl && e.composedPath().includes(hostEl)) return;
+    if (e.key === "Escape") {
+      hideFloatingButton();
+      if (popoverEl && !popoverEl.hidden && !sending) closePopover();
+      return;
+    }
+    scheduleSelectionCheck();
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (hostEl && e.composedPath().includes(hostEl)) return;
+    hideFloatingButton();
+    if (popoverEl && !popoverEl.hidden && !sending) {
+      closePopover();
+    }
+  });
+
+  window.addEventListener("scroll", () => {
+    hideFloatingButton();
+  }, { passive: true });
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || message.type !== "persona.openPopover") return false;
+    const snap = getActiveSelectionSnapshot();
+    const text = (message.selectionText && String(message.selectionText).trim()) || snap?.text || "";
+    if (!text) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    openPopover({
+      selectionText: text,
+      rect: snap?.rect || null,
+      pageTitle: message.pageTitle || document.title || "",
+      pageUrl: message.pageUrl || location.href,
+    });
+    sendResponse({ ok: true });
+    return false;
+  });
+
+  try {
+    chrome.runtime.sendMessage({ type: "persona.getSettings" }, (res) => {
+      if (chrome.runtime.lastError) return;
+      if (res && typeof res.showSelectionButton === "boolean") {
+        showSelectionButton = res.showSelectionButton;
+      }
+    });
+    chrome.storage?.onChanged?.addListener((changes, areaName) => {
+      if (areaName !== "local") return;
+      if (changes["persona.showSelectionButton"]) {
+        showSelectionButton = changes["persona.showSelectionButton"].newValue !== false;
+        if (!showSelectionButton) hideFloatingButton();
+      }
+    });
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+})();

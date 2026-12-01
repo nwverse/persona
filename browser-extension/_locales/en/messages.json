@@ -1,0 +1,156 @@
+{
+  "extName": {
+    "message": "Persona"
+  },
+  "extDescription": {
+    "message": "Select text on any webpage, write a comment, and send it straight to your Persona main conversation."
+  },
+  "contextMenuSend": {
+    "message": "Comment to Persona"
+  },
+  "selectionButtonLabel": {
+    "message": "Ask Persona"
+  },
+  "popoverTitle": {
+    "message": "Send to Persona"
+  },
+  "popoverClose": {
+    "message": "Close"
+  },
+  "popoverPlaceholder": {
+    "message": "Add a comment or question…"
+  },
+  "popoverCancel": {
+    "message": "Cancel"
+  },
+  "popoverSend": {
+    "message": "Send"
+  },
+  "popoverSending": {
+    "message": "Sending…"
+  },
+  "popoverRetry": {
+    "message": "Retry"
+  },
+  "popoverSentToast": {
+    "message": "Sent to Persona"
+  },
+  "popoverDefaultComment": {
+    "message": "Look at the passage above."
+  },
+  "popoverHintShortcut": {
+    "message": "Ctrl/⌘ + Enter to send"
+  },
+  "errorNotSignedIn": {
+    "message": "Sign in to Persona first. Click the Persona extension icon in your browser toolbar."
+  },
+  "errorSessionExpired": {
+    "message": "Your sign-in expired or was revoked. Click the Persona extension icon to sign in again."
+  },
+  "errorSendFailed": {
+    "message": "Couldn't send: $REASON$",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "errorNoSelection": {
+    "message": "Select some text on the page first."
+  },
+  "popupTitle": {
+    "message": "Persona"
+  },
+  "popupSubtitle": {
+    "message": "Send highlighted webpage quotes and comments to your main conversation."
+  },
+  "popupServerLabel": {
+    "message": "Persona address"
+  },
+  "popupServerPlaceholder": {
+    "message": "https://persona.example.com"
+  },
+  "popupConnectButton": {
+    "message": "Connect with QR code"
+  },
+  "popupConnecting": {
+    "message": "Connecting…"
+  },
+  "popupQrTitle": {
+    "message": "Scan with Persona on your phone"
+  },
+  "popupQrHint": {
+    "message": "Open Persona on your phone, go to Settings › Devices › Scan browser sign-in code."
+  },
+  "popupQrScanned": {
+    "message": "Scanned — tap Allow on your phone to continue."
+  },
+  "popupQrNumberLabel": {
+    "message": "Enter the 2-digit number shown on your phone"
+  },
+  "popupQrConfirm": {
+    "message": "Confirm"
+  },
+  "popupQrConfirming": {
+    "message": "Confirming…"
+  },
+  "popupQrRefresh": {
+    "message": "New code"
+  },
+  "popupQrDenied": {
+    "message": "Sign-in was declined on your phone."
+  },
+  "popupQrVoided": {
+    "message": "That number did not match. Request a new code to try again."
+  },
+  "popupQrExpired": {
+    "message": "This sign-in code expired."
+  },
+  "popupQrCancel": {
+    "message": "Back"
+  },
+  "popupConnectedBadge": {
+    "message": "Connected"
+  },
+  "popupToggleSelectionButton": {
+    "message": "Show button when selecting text"
+  },
+  "popupToggleSelectionHint": {
+    "message": "You can always right-click selected text to comment to Persona."
+  },
+  "popupOpenPersona": {
+    "message": "Open Persona"
+  },
+  "popupSignOut": {
+    "message": "Sign out"
+  },
+  "popupSignOutConfirm": {
+    "message": "Sign out and revoke this browser extension in Persona?"
+  },
+  "popupSignOutYes": {
+    "message": "Sign out"
+  },
+  "popupSignOutCancel": {
+    "message": "Cancel"
+  },
+  "popupSignOutAnyway": {
+    "message": "Sign out locally"
+  },
+  "popupSignOutRevokeFailed": {
+    "message": "Could not reach Persona to revoke this sign-in ($REASON$). You can sign out locally and remove it later in Settings › Devices.",
+    "placeholders": {
+      "reason": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupErrorBadUrl": {
+    "message": "Enter a valid http:// or https:// Persona address."
+  },
+  "popupErrorNoQrSupport": {
+    "message": "This Persona server does not support browser QR sign-in."
+  },
+  "popupDeviceName": {
+    "message": "Persona Browser Extension"
+  }
+}
