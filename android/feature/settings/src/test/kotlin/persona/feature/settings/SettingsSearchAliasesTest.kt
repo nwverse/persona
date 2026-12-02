@@ -26,7 +26,18 @@ class SettingsSearchAliasesTest {
             Triple(SettingsPage.Integrations, R.string.settings_home_integrations, listOf(R.string.settings_src_channels_title, R.string.settings_section_connectors, R.string.settings_inbox_sources, R.string.settings_section_extensions, R.string.settings_ext_market)),
             Triple(SettingsPage.Connectors, R.string.settings_section_connectors, listOf(R.string.settings_sent_title, R.string.settings_phone_data_title)),
             Triple(SettingsPage.General, R.string.settings_home_general, listOf(R.string.settings_language_title, R.string.settings_sidebar_pages_title, R.string.settings_translation_title, R.string.settings_home_about)),
-            Triple(SettingsPage.Advanced, R.string.settings_home_advanced, listOf(R.string.settings_managers_title, R.string.settings_devices_title, R.string.settings_update_v7_native_title)),
+            Triple(SettingsPage.Advanced, R.string.settings_home_advanced, listOf(R.string.settings_managers_title, R.string.settings_devices_title)),
+            Triple(
+                SettingsPage.Labs,
+                R.string.settings_home_labs,
+                listOf(
+                    R.string.settings_update_v7_native_title,
+                    R.string.settings_labs_integrations_v2_title,
+                    R.string.settings_labs_todos_v2_title,
+                    R.string.settings_labs_timeline_highlights_title,
+                    R.string.settings_labs_agents_highlights_title,
+                ),
+            ),
         )
         for (language in listOf("en", "zh-CN", "ja")) {
             val config = Configuration(context.resources.configuration).apply { setLocale(Locale.forLanguageTag(language)) }

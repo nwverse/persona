@@ -97,7 +97,10 @@ class RealAssistantRepository(
             conversationTagFilters = data["conversation_tag_filters"]?.let {
                 JsonCodec.decodeFromJsonElement<ConversationTagFilters>(it)
             } ?: ConversationTagFilters.Unsupported,
-            integrationsV2 = (data["integrations_v2"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull,
+            integrationsV2 = data.strictBooleanOrNull("integrations_v2"),
+            todosV2 = data.strictBooleanOrNull("todos_v2"),
+            timelineHighlights = data.strictBooleanOrNull("timeline_highlights"),
+            agentsHighlights = data.strictBooleanOrNull("agents_highlights"),
         )
     }
 
@@ -408,6 +411,29 @@ class RealAssistantRepository(
         }
     }
 
+    override suspend fun applyAssistantConfig(owner: String, config: AssistantConfig) {
+        val targetOwner = config.manager?.takeIf(String::isNotBlank)
+            ?: owner.ifBlank { ManagerRoster.ASSISTANT_MANAGER }
+        val transport = connection.current.value ?: return
+        val key = "${transport.scope}:assistant" + if (targetOwner == ManagerRoster.ASSISTANT_MANAGER) "" else "@$targetOwner"
+        lock.withLock {
+            val currentChoice = AssistantManagerChoice.current.value
+            val isSelected = connection.current.value === transport && currentChoice.shown == targetOwner
+            val snapshot = if (isSelected) base else cached[key] ?: return@withLock
+            val updated = snapshot.copy(
+                integrationsV2 = config.integrationsV2,
+                todosV2 = config.todosV2,
+                timelineHighlights = config.timelineHighlights,
+                agentsHighlights = config.agentsHighlights,
+            )
+            cached[key] = updated
+            if (isSelected) {
+                ++refreshVersion
+                publish(updated)
+            }
+        }
+    }
+
     private suspend fun refresh(request: Request) {
         val version = lock.withLock {
             if (!selected(request)) return
@@ -520,6 +546,10 @@ class RealAssistantRepository(
                 put("main", snapshot.mainSession?.sessionId.orEmpty())
                 put("conversations", JsonArray(snapshot.conversations.map { JsonCodec.encodeToJsonElement(it) }))
                 snapshot.backgroundSupervisor?.let { put("background_supervisor", it) }
+                snapshot.integrationsV2?.let { put("integrations_v2", it) }
+                snapshot.todosV2?.let { put("todos_v2", it) }
+                snapshot.timelineHighlights?.let { put("timeline_highlights", it) }
+                snapshot.agentsHighlights?.let { put("agents_highlights", it) }
             }, snapshot))
         }
         return session.key
@@ -706,6 +736,8 @@ internal fun JsonObject.optional(key: String): String? = string(key).takeIf { it
 internal fun JsonObject.array(key: String): JsonArray = this[key] as? JsonArray ?: JsonArray(emptyList())
 internal fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
 internal fun JsonObject.flag(key: String): Boolean = (this[key] as? JsonPrimitive)?.booleanOrNull == true
+internal fun JsonObject.strictBooleanOrNull(key: String): Boolean? =
+    (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
 internal fun JsonObject.number(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
 
 private fun sessionPath(path: String): SessionKey? = path.split('/', limit = 2).let {

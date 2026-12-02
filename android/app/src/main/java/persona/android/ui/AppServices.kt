@@ -73,6 +73,8 @@ class ShellSession(
     val sidebarNavigation: SidebarNavigationStore? = null,
     /** Hub-relayed canonical counts views (`counts_view`), scoped to the selected hub group. */
     val countsViews: CountsViewStore? = null,
+    /** Selected hub group assistant management API (`GET`/`PUT /api/v1/assistant`); null in demo mode. */
+    val assistantManagement: AssistantManagement? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -190,7 +192,8 @@ class AppServices @Inject constructor(
                     modules = moduleServices, features = socket.serverFeatures, groups = hubGroups, tasks = tasksStore, hubUpdates = hubUpdates,
                     hubAddresses = { listOf(data.credentials.hubAddress) + data.credentials.candidateAddresses + socket.knownAddresses() },
                     computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
-                    savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation, countsViews = stack.countsViews)
+                    savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
+                    countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement)
                 try {
                     coroutineScope {
                         launch {

@@ -45,6 +45,7 @@ fun SettingsPage.toInitialPage(): String = when (this) {
     SettingsPage.General -> "general"
     SettingsPage.Advanced -> "advanced"
     SettingsPage.Integrations -> "integrations"
+    SettingsPage.Labs -> "labs"
 }
 
 /** The legacy ledger page opens at its new location; the root and unknown names have no destination. */

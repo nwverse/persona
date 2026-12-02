@@ -111,8 +111,10 @@ data class SettingsServices(
     val sidebarNavigation: SidebarNavigationStore? = null,
     /** Sidebar pages available to arrange in Settings › Organize sidebar. */
     val sidebarOrganizerPages: List<SidebarOrganizerPage> = emptyList(),
-    /** Current assistant snapshot (`GET /api/v1/assistant`), exposing `integrations_v2`; null in demo or older call sites. */
+    /** Current assistant snapshot (`GET /api/v1/assistant`), exposing Labs flags; null in demo or older call sites. */
     val assistant: AssistantRepository? = null,
+    /** Selected hub assistant settings API (`GET`/`PUT /api/v1/assistant`); null in demo or older call sites. */
+    val assistantManagement: AssistantManagement? = null,
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {
@@ -160,6 +162,7 @@ internal fun SettingsServices.forAssistant(assistant: persona.core.contracts.api
         feishuBot = feishuBot?.forManager(id),
         sent = sent?.forManager(id),
         standing = standing?.forManager(id),
+        assistantManagement = assistantManagement?.forManager(id),
         // Its extensions and their source subscriptions (`/api/v1/subscriptions…`, answered by its own extension manager).
         extensions = extensions?.pinned(ManagerPins.of(listOf(listOf("extensions"), listOf("plugins"), listOf("subscriptions")), id)),
     )
