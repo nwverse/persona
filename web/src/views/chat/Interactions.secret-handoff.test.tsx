@@ -6,7 +6,7 @@
 // refused before a request. A no goes from anywhere. The hub is faked (apiOp).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
@@ -17,7 +17,7 @@ vi.mock("../../lib/ops", () => ({
     return {};
   }),
 }));
-import { InteractionCard } from "./Interactions";
+import { InteractionCard, preloadInteractionCards } from "./Interactions";
 import { setToken } from "../../lib/api";
 import { answerCard } from "../../lib/card-answer";
 import { NOTE_MESSAGE, planClick } from "../../lib/notification-answer";
@@ -26,6 +26,8 @@ import { getState } from "../../lib/store";
 import type { Interaction, Session } from "../../lib/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+// The hand-off card loads with the first such permission (SecretCards.tsx): in before the cards are drawn.
+beforeAll(() => preloadInteractionCards());
 
 let host: HTMLDivElement;
 let root: Root;

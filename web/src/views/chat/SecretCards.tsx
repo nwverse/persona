@@ -170,7 +170,7 @@ export function SecretHandoffCard({ ix }: { ix: Interaction }) {
     >
       <div className="flex flex-col gap-2">
         <p className="text-meta leading-relaxed text-ink">{store ? ix.summary : machine || site ? lead : t("chat-interactions.secret_handoff_lead_bare")}</p>
-        {starts && <p data-handoff-launcher className="text-label leading-snug break-words text-ink-2">{starts}</p>}
+        {starts && <p data-handoff-launcher className="text-meta leading-snug break-words text-ink-2">{starts}</p>}
         <ul className="flex flex-col gap-1">
           {variables.map((v) => (
             <li key={v.name} data-handoff-variable className="flex min-w-0 items-baseline gap-2">
