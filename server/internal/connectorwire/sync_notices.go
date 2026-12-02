@@ -83,7 +83,7 @@ func SyncNotices(incidents []SyncIncident, now time.Time, reserve bool) []SyncNo
 				if level == SyncNoticeImportant && !reserve && already {
 					// This P1 qualified before it was queued. Keep it if some
 					// stage still belongs to the same uninterrupted outage.
-					eligible = incident.Health.ActiveFailure()
+					eligible = incident.Health.ActiveFailure() && !incident.Health.FailureSince.After(now)
 				}
 				if eligible && (candidate == nil || incident.Health.State == SyncReconnect) {
 					candidate = incident
@@ -132,18 +132,24 @@ func (i SyncIncident) SustainedFor(now time.Time, duration time.Duration) bool {
 // SyncOutageStart carries an outage's start across changes of stage as long as
 // there was no complete recovery. The source owner calls it on each committed
 // transition, under the same write lock as the observations.
-func SyncOutageStart(before, after []SyncIncident) time.Time {
-	var now time.Time
+func SyncOutageStart(before, after []SyncIncident, at time.Time) time.Time {
+	var current, scheduled time.Time
 	for _, incident := range after {
-		now = earlierSyncTime(now, incident.activeSince())
+		if incident.Health.FailureSince.After(at) {
+			scheduled = earlierSyncTime(scheduled, incident.Health.FailureSince)
+		} else {
+			current = earlierSyncTime(current, incident.activeSince())
+		}
 	}
-	if now.IsZero() {
-		return now
+	if current.IsZero() {
+		return scheduled
 	}
 	for _, incident := range before {
-		now = earlierSyncTime(now, incident.activeSince())
+		if !incident.Health.FailureSince.After(at) {
+			current = earlierSyncTime(current, incident.activeSince())
+		}
 	}
-	return now
+	return current
 }
 
 func (i SyncIncident) activeSince() time.Time {

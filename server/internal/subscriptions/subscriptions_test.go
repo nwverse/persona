@@ -1103,6 +1103,18 @@ func TestSourceSyncSubscriptionUnconfirmedSignOutDoesNotPage(t *testing.T) {
 	}
 }
 
+func TestSourceSyncSubscriptionLegacySignOutIsNotConfirmed(t *testing.T) {
+	stored := []byte(`{"to_inbox":true,"keep":{"run_state":"not_connected","sync_reconnect_since":"2026-11-10T08:00:00Z","last_sync_p0_at":"2026-11-10T08:00:00Z"}}`)
+	sub, err := decode(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+	if h := sub.SyncHealthAt(at); h != nil && h.State == connectorwire.SyncReconnect || sub.lastSyncP0At.IsZero() {
+		t.Fatalf("old signed-out display state is ambiguous, but its cooldown must survive: %+v", sub.SyncHealthAt(at))
+	}
+}
+
 func TestSourceSyncDailyGraceUsesNextScheduledRead(t *testing.T) {
 	e := newEnv(t)
 	sub := e.turnOn(e.create(itemsRecipe()))

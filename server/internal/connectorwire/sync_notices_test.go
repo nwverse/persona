@@ -102,7 +102,7 @@ func TestSyncNoticeOverlappingStagesDoNotRestartOutage(t *testing.T) {
 		for j := range rows {
 			rows[j].OutageSince = time.Time{}
 		}
-		start := SyncOutageStart(before, rows)
+		start := SyncOutageStart(before, rows, at)
 		for j := range rows {
 			rows[j].OutageSince = start
 		}
@@ -123,5 +123,17 @@ func TestSyncNoticeOverlappingStagesDoNotRestartOutage(t *testing.T) {
 	observe(0, at.Add(15*time.Hour), SyncReadFailed)
 	if got := SyncNotices(rows, at.Add(16*time.Hour), true); len(got) != 1 {
 		t.Fatalf("new incident after all stages recovered: %v", got)
+	}
+}
+
+func TestSyncNoticeFutureStageCannotKeepOldP1(t *testing.T) {
+	start := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	queued := start.Add(time.Hour)
+	now := queued.Add(time.Minute)
+	full := SyncHealth{Subject: "binding", Stage: SyncFull, State: SyncPartial, Sustained: true,
+		FailureSince: start.Add(2 * time.Hour), LastP1At: queued}
+	rows := []SyncIncident{{Source: "lark", Category: SyncCategoryLark, Health: full, OutageSince: start}}
+	if got := SyncNotices(rows, now, false); len(got) != 0 {
+		t.Fatalf("a daily stage cannot keep a previous alert alive before it is due: %+v", got)
 	}
 }

@@ -123,6 +123,9 @@ func SustainedSyncFailure(failures int, first, latest time.Time, interval time.D
 // persisted failures can become sustained while the next poll is pending.
 func (h SyncHealth) WithElapsed(at time.Time, interval time.Duration) SyncHealth {
 	if interval > 0 && h.State == SyncPartial && !h.Sustained {
+		if h.LastAttemptAt.After(at) {
+			at = h.LastAttemptAt // do not lose grace already elapsed in a stored observation
+		}
 		h.Sustained = SustainedSyncFailure(h.Failures, h.FailureSince, at, interval)
 	}
 	return h

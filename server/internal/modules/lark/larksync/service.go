@@ -485,7 +485,7 @@ func (s *Service) changeAnd(ctx context.Context, fn func(st *syncState) error, a
 			prior = before.bindingIncidents(*old, at)
 		}
 		binding.OutageSince = time.Time{}
-		binding.OutageSince = connectorwire.SyncOutageStart(prior, st.bindingIncidents(*binding, at))
+		binding.OutageSince = connectorwire.SyncOutageStart(prior, st.bindingIncidents(*binding, at), at)
 	}
 	if !s.host.HasSettings() {
 		s.last, s.haveLast = st.clone(), true

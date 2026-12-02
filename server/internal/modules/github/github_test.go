@@ -99,6 +99,19 @@ func TestRefusedTokenIsFetchedAgainOnce(t *testing.T) {
 	}
 }
 
+func TestSourceSyncRefusedTokenRemainsConfirmedIfRefreshIsOffline(t *testing.T) {
+	ctx := context.Background()
+	m := &machine{tokens: []string{oldToken}}
+	c := newTest(t, m, oldToken)
+	c.check(ctx)
+	rejecting, _ := fakeGitHub(t)
+	c.api, m.err = rejecting.URL, ErrOffline
+	c.check(ctx)
+	if st := c.Status(ctx); !st.LoginRefused {
+		t.Fatalf("provider denial was hidden by refresh failure: %+v", st)
+	}
+}
+
 // A machine that went offline leaves the token in memory in use; with none in memory, the status says so.
 func TestOfflineMachine(t *testing.T) {
 	m := &machine{tokens: []string{oldToken}}

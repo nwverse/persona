@@ -123,7 +123,7 @@ func (h *Manager) saveMailSync(ctx context.Context, round mailSyncRound) mailSyn
 		// over only when the before and after projections both have a failure.
 		state.Outages = nil
 		for subject, after := range groupMailIncidents(h.mailIncidents(state)) {
-			if start := connectorwire.SyncOutageStart(before[subject], after); !start.IsZero() {
+			if start := connectorwire.SyncOutageStart(before[subject], after, round.at); !start.IsZero() {
 				if state.Outages == nil {
 					state.Outages = make(map[connectorwire.SyncSubject]time.Time)
 				}
