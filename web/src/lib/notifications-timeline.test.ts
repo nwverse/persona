@@ -130,7 +130,7 @@ describe("buildUnifiedNotifications", () => {
         supervision: { supervisor: "dir-release", state: "needs_user", reviews: [{ at: "2026-12-01T12:55:00Z", verdict: "needs_user", reason: "Waiting on permission" }] },
         view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
       },
-      // Held for_briefing to-do: excluded from unhandled and must NOT appear as replied.
+      // Deferred owner decisions are visible and unhandled before their briefing.
       {
         id: "todo_briefing",
         title: "Defer cleanup",
@@ -154,7 +154,7 @@ describe("buildUnifiedNotifications", () => {
       assistantMainId: "chat-main",
     });
 
-    // Strict reverse-chronological order: ix_open (13:00), ntf_1 (12:00), todo_open_decision (11:30), ix_done (10:15), run:r1 (09:00), todo_resolved_decision (08:30)
+    // Strict reverse-chronological order: ix_open (13:00), ntf_1 (12:00), todo_open_decision (11:30), ix_done (10:15), run:r1 (09:00), todo_resolved_decision (08:30), todo_briefing (07:05)
     expect(result.items.map((x) => x.id)).toEqual([
       "ix:ix_open",
       "ntf:ntf_1",
@@ -162,15 +162,16 @@ describe("buildUnifiedNotifications", () => {
       "ix:ix_done",
       "ntf:run:r1",
       "todo:todo_resolved_decision",
+      "todo:todo_briefing",
     ]);
 
     expect(result.counts).toEqual({
-      unhandled: 3,
+      unhandled: 4,
       replied: 3,
-      all: 6,
+      all: 7,
       byKind: {
         notify_user: 1,
-        needs_user: 2,
+        needs_user: 3,
         interaction: 2,
         routine_push: 1,
       },
@@ -206,6 +207,7 @@ describe("buildUnifiedNotifications", () => {
       "ix:ix_open",
       "ntf:ntf_1",
       "todo:todo_open_decision",
+      "todo:todo_briefing",
     ]);
     expect(filterUnifiedNotifications(result.items, "replied").map((x) => x.id)).toEqual([
       "ix:ix_done",
