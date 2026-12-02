@@ -1,25 +1,30 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { needsYouBySupervisor, type AssistantEntries, type NeedsYouItem } from "../../lib/assistant-entries";
-import { loadRunningTrayMode, saveRunningTrayMode, type RunningTrayMode } from "../../lib/assistant-overview";
+import { loadRunningTrayMode, partitionRunningDetails, sanitizeOneLine, saveRunningTrayMode, type QueuedRunningTask, type RunningTrayMode } from "../../lib/assistant-overview";
 import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
-import { field } from "../../lib/feed";
+import { field, useFeed } from "../../lib/feed";
 import { sessionTitle } from "../../lib/format";
 import { openAgent, openTask } from "../../lib/handoff";
 import { interactionKicker } from "../../lib/row-line";
 import { stateName } from "../../lib/state-labels";
 import { useStore } from "../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../lib/todos";
-import { reviewState } from "../../lib/supervision";
+import { latestReview, reviewState } from "../../lib/supervision";
+import { useCachedDirectionNames } from "../../lib/direction-names";
 import type { Interaction, Session } from "../../lib/types";
 import { Button, cx, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { cardLine } from "../chat/dock";
 import { TaskActivityDetail } from "./TaskActivityDetail";
-import { FinishedTasks, isDecision, NeedsYouBody, OpenEntry, ParkedTasks, ProgressTaskRow, type AssistantTray } from "./Tasks";
+import type { AssistantTray } from "./Tasks";
+import { FinishedTasks, isDecision, NeedsYouBody, OpenEntry, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle } from "./TaskRows";
 import { conversationTitle } from "./conversations";
 import { RunningModeToggle, RunningOverviewList } from "./RunningOverview";
+import { shortSourceName, SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
+import { TaskSourceLabel } from "./TaskSourceLabel";
+import { interactionTime, needsYouTime, needsYouTimeParts, type NeedsYouTime } from "../../lib/needs-you-time";
 
 /** What a Needs you row says folded (#5569): its mark, the title and, under it, what it waits for, with the kind at the
  *  end. None for the rows that are one line already (an Agent with no question, a task that only waits, a failed start). */
@@ -29,17 +34,53 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
     return { title: item.plan.tasks.length > 1 ? t("assistant-tasks.needs_more", { title: first, count: item.plan.tasks.length - 1 }) : first, kicker: t("assistant-tasks.plan_waiting") };
   }
   if (item.kind === "message") return { title: [field(item.item, "sender"), field(item.item, "chat")].filter(Boolean).join(" · ") || t("assistant-tasks.task_fallback"), line: field(item.item, "text"), kicker: stateName("needs_you") };
-  if (item.kind === "agent") return item.asks.length ? { title: sessionTitle(item.session), line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) } : undefined;
+  if (item.kind === "agent") return item.asks.length ? { title: waitingSessionTitle(item.session), line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) } : undefined;
   if (item.asks.length) return { title: item.todo.title, line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) };
   // In the urgent Needs-you tray a verification whose Pass round has not arrived is already one line (the body's
   // open-task button), so it has no folded form. The calm To verify tray keeps its folded note + one-click Pass.
   if (!calmVerify && reviewState(item.todo) === "user_check" && !personalVerificationAsk(item.todo)) return undefined;
   const ask = openAsk(item.todo);
   // a decision held for the briefing says so folded too (#5803): why it did not ring
-  if (isDecision(item.todo)) return { title: item.todo.title, line: ask?.verdict, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+  if (isDecision(item.todo)) {
+    const review = latestReview(item.todo.supervision);
+    return { title: item.todo.title, line: ask?.verdict || review?.reason || review?.note, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+  }
   if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t("assistant-tasks.review_user_check") };
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   return undefined;
+}
+
+/** The next of `deadline`'s turns after `now` (an hour before it, a minute before it, the deadline), where the time line
+ *  reads differently; none (Infinity) past it or without one. */
+function nextTurn(deadline: string | undefined, now: number): number {
+  const at = deadline ? Date.parse(deadline) : NaN;
+  return [at - 3600_000, at - 60_000, at].find((turn) => turn > now) ?? Infinity;
+}
+
+/** A folded Needs you row's time line (#18758): when it started waiting, then its deadline, amber under an hour before
+ *  it and red past it; the exact time on hover. */
+function NeedsYouTimeLine({ time }: { time: NeedsYouTime }) {
+  // mounted while the row is folded and again for each new round or deadline (its key), so the clock is read at once
+  // then; after that once a minute, and at each of the deadline's turns (an hour before, a minute before, the deadline),
+  // so the line changes when they pass rather than up to a minute later
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const wait = Math.min(60_000, nextTurn(time.deadline, now) - now);
+    const tick = window.setTimeout(() => setNow(Date.now()), Math.max(0, wait) + 50);
+    return () => window.clearTimeout(tick);
+  }, [time.deadline, now]);
+  const parts = needsYouTimeParts(time, now);
+  if (!parts.length) return null;
+  return (
+    <span data-needs-time className="block truncate text-xs text-ink-3">
+      {parts.map((part, i) => (
+        <span key={i}>
+          {i > 0 && " · "}
+          <span title={part.title} data-time-tone={part.tone} className={cx(part.tone === "soon" && "text-orange", part.tone === "overdue" && "text-red")}>{part.text}</span>
+        </span>
+      ))}
+    </span>
+  );
 }
 
 /** What a Needs you row's open state is kept under: its key and the round it asks, so the same task or Agent asking
@@ -53,10 +94,10 @@ function openKey(item: NeedsYouItem): string {
   return item.key;
 }
 
-/** A Needs you row. Open the folded line to answer in place; its expanded title opens the asking Agent (or the task
+/** A Needs you row. Open the folded line to answer in place; its expanded title opens the asking session (or the task
  *  for a task-level decision), while the chevron folds it again. `verify` draws calm non-attention styling for
  *  completed tasks awaiting optional owner verification (`user_check`). */
-function NeedsYouRow({ item, open, onToggle, onOpenChat, verify = false }: { item: NeedsYouItem; open: boolean; onToggle: () => void; onOpenChat?: () => void; verify?: boolean }) {
+function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, verify = false }: { item: NeedsYouItem; conversation: string; group?: string; open: boolean; onToggle: () => void; onOpenChat?: () => void; verify?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const opened = useRef(open);
   useEffect(() => {
@@ -82,24 +123,57 @@ function NeedsYouRow({ item, open, onToggle, onOpenChat, verify = false }: { ite
   const firstStep = steps?.[0];
   const showStep = firstStep && item.kind === "task" && !item.asks.length && !openAsk(item.todo) && !isDecision(item.todo);
   const shown = showStep ? firstStep : item;
+  // where the task the row shows came from (#18618), unless the Needs you group heading it sits under names that one
+  const source = shown.kind === "task" ? taskSourceId(shown.todo, conversation) : undefined;
+  const sourceTodo = shown.kind === "task" && source && source !== group ? shown.todo : undefined;
+  const directionNames = useCachedDirectionNames();
+  const directionId = shown.kind === "task"
+    ? (shown.todo.effective_direction_id?.trim() || shown.todo.direction_id?.trim() || (shown.todo.supervision?.state === "needs_user" ? shown.todo.supervision.supervisor?.trim() : "") || "")
+    : "";
+  const directionLabel = shown.kind === "task" && !sourceTodo && directionId && directionId !== conversation && directionId !== group
+    ? (shown.todo.effective_direction_name?.trim() || directionNames.get(directionId)?.trim() || undefined)
+    : undefined;
   const folded = foldedRow(shown, verify) ?? (steps?.length && shown.kind === "task" ?
     { title: shown.todo.title, kicker: stateName("needs_you") } : undefined);
   // Whether the To-dos page counts this to-do as open (#3331): no attribute on rows that are no to-do. The chip badge
   // is summed from this same flag, so the trays and the header tell one number.
   const countsOpenAttr = item.kind === "task" ? { "data-counts-open": item.countsOpen ? "true" : "false" } : {};
   if (!folded) return <NeedsYouBody item={item} calmVerify={verify} onOpenChat={onOpenChat} />;
-  const openTitle = item.kind === "agent" ? () => openAgent(item.session.machine_id, item.session.session_id)
+  const openTitle = item.kind === "agent" ? () => openWaitingSession(item.session)
     : shown.kind === "task" ? () => {
       const ask = shown.asks[0];
       if (ask && !showStep && reviewState(shown.todo) !== "user_check") openAgent(ask.machine_id, ask.session_id);
       else openTask(shown.todo.id);
     } : undefined;
+  const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
+  const time = !open ? needsYouTime(shown) : undefined;
+  const directionPill = (cls: string) => directionLabel ? (
+    <span data-needs-direction={directionId} title={directionLabel} className={cx("max-w-full shrink-0 items-center whitespace-nowrap rounded-full border border-line px-1.5 text-xs text-ink-2", cls)}>
+      {shortSourceName(directionLabel)}
+    </span>
+  ) : null;
   const label = <>
     {verify ? <span aria-hidden className="size-2 shrink-0 rounded-full bg-orange" /> : <StatusMark state="needs_you" />}
-    <span className="min-w-0 flex-1">
-      <span className="block truncate font-semibold">{folded.title}</span>
-      {!open && folded.line && folded.line !== folded.kicker && <span className="block truncate text-xs text-ink-2">{folded.line}</span>}
-    </span>
+    {sourceTodo || directionLabel ? (
+      // from another conversation (#18618) or supervised by another direction: the label beside the title, or leading the line under it on a narrow row
+      <span className="@container/task-row min-w-0 flex-1">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate font-semibold">{folded.title}</span>
+          {sourceTodo ? <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_INLINE} /> : directionPill(SOURCE_INLINE)}
+        </span>
+        <span className="flex min-w-0 items-start gap-1.5">
+          {sourceTodo ? <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} /> : directionPill(SOURCE_NARROW)}
+          {line && <span className="min-w-0 flex-1 truncate text-xs text-ink-2">{line}</span>}
+        </span>
+        {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
+      </span>
+    ) : (
+      <span className="min-w-0 flex-1">
+        <span className="block truncate font-semibold">{folded.title}</span>
+        {line && <span className="block truncate text-xs text-ink-2">{line}</span>}
+        {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
+      </span>
+    )}
   </>;
   const chevron = <Icon name="chevronRight" size={14} className="shrink-0 text-ink-3 transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />;
   const head = open && openTitle ? (
@@ -156,13 +230,46 @@ function RunningAgentRow({ session, activity }: { session: Session; activity?: B
   );
 }
 
+/** An open task with no active Agent waiting for a slot or unmet `after` prerequisites (Details Queued section). */
+function QueuedTaskRow({ entry }: { entry: QueuedRunningTask }) {
+  const { item, waitingAfter } = entry;
+  const detail = waitingAfter ?? sanitizeOneLine(item.todo.notes);
+  return (
+    <button
+      type="button"
+      data-task-slot={item.card.id}
+      data-counts-open={item.countsOpen ? "true" : "false"}
+      onClick={() => openTask(item.todo.id)}
+      className="flex w-full min-w-0 items-center gap-3 px-3 py-2.5 text-left hover:bg-hover"
+    >
+      <span data-task-mark="queued" className="flex w-4 shrink-0 justify-center">
+        <StatusMark state="idle" size="sm" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm font-semibold" title={item.todo.title}>{item.todo.title}</div>
+        {detail && <p data-task-queued-detail className="truncate text-xs text-ink-2" title={detail}>{detail}</p>}
+      </div>
+      <span data-task-status="queued" className="max-w-[40%] shrink-0 truncate text-right text-xs text-ink-2">
+        {t("assistant-tasks.overview_status_queued")}
+      </span>
+      <span className="flex w-4 shrink-0 justify-center">
+        <Icon name="chevronRight" className="text-ink-3" />
+      </span>
+    </button>
+  );
+}
+
 /** One of the conversation's own cards in Needs you (#4883): the card itself is in the chat above the composer, as on
  *  iOS (ActionTrayContent's asks); its row says what it waits for and closes the tray onto it. */
 function OwnAskRow({ ix, onOpen }: { ix: Interaction; onOpen: () => void }) {
+  const time = interactionTime(ix);
   return (
     <button type="button" data-own-ask={ix.id} onClick={onOpen} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm">
       <StatusMark state="needs_you" />
-      <span className="min-w-0 flex-1 truncate">{cardLine(ix)}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{cardLine(ix)}</span>
+        {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
+      </span>
       <span className="shrink-0 whitespace-nowrap text-xs text-ink-2">{interactionKicker(ix)}</span>
     </button>
   );
@@ -204,6 +311,11 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
     () => (useSummaries ? sessionSummaries : Object.values(sessionsByMachine).flat()),
     [useSummaries, sessionSummaries, sessionsByMachine],
   );
+  const plans = useFeed((s) => s.plans);
+  const runningDetails = useMemo(
+    () => (tray === "running" ? partitionRunningDetails({ running: entries.running, shelved: entries.shelved, todos, sessions, plans }) : undefined),
+    [tray, entries.running, entries.shelved, todos, sessions, plans],
+  );
   const [runningMode, setRunningMode] = useState<RunningTrayMode>(() => loadRunningTrayMode());
   const changeRunningMode = (next: RunningTrayMode) => {
     setRunningMode(next);
@@ -213,13 +325,24 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
   const own = groups[0].items;
   const asking = own.filter(isAsking);
   const rest = own.filter((item) => !asking.includes(item));
-  const supervisorTitle = (id: string) => {
+  const directionNames = useCachedDirectionNames();
+  const supervisorTitle = (id: string, groupItems?: readonly NeedsYouItem[]) => {
+    const cached = directionNames.get(id)?.trim();
+    if (cached) return cached;
+    const effective = groupItems?.find(
+      (item) => item.kind === "task" &&
+        (item.todo.effective_direction_id === id || item.todo.direction_id === id || item.todo.supervision?.supervisor === id) &&
+        item.todo.effective_direction_name?.trim(),
+    );
+    if (effective?.kind === "task" && effective.todo.effective_direction_name?.trim()) {
+      return effective.todo.effective_direction_name.trim();
+    }
     const row = conversations?.find((c) => c.session_id === id);
     return row ? conversationTitle(row) : t("assistant-tasks.needs_group_another");
   };
-  const needsRow = (item: NeedsYouItem) => {
+  const needsRow = (item: NeedsYouItem, group?: string) => {
     const key = openKey(item);
-    return <NeedsYouRow key={item.key} item={item} open={openRows.has(key)} onToggle={() => toggleRow(key)} onOpenChat={close} />;
+    return <NeedsYouRow key={item.key} item={item} conversation={conversation} group={group} open={openRows.has(key)} onToggle={() => toggleRow(key)} onOpenChat={close} />;
   };
   return (
     // The header stays visible while the list and its sticky actions scroll below it.
@@ -237,13 +360,24 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
             entries={entries}
             todos={todos}
             sessions={sessions}
+            plans={plans}
             conversation={conversation}
             showShelved={showShelved}
             toggleShelved={toggleShelved}
           />
         )}
         {tray === "running" && runningMode === "details" && <div className="divide-y divide-line">
-          {entries.running.map((item) => item.kind === "task" ? <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} activity={item.activity} countsOpen={item.countsOpen} /> : <RunningAgentRow key={item.key} session={item.session} activity={item.activity} />)}
+          {(runningDetails?.working ?? entries.running).map((item) => item.kind === "task" ? <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} activity={item.activity} countsOpen={item.countsOpen} /> : <RunningAgentRow key={item.key} session={item.session} activity={item.activity} />)}
+          {runningDetails && runningDetails.queued.length > 0 && (
+            <div data-details-queued className="divide-y divide-line">
+              <div data-details-queued-header className="px-3 py-1.5 text-submeta font-medium text-ink-3">
+                {t("assistant-tasks.overview_queued_group", { count: runningDetails.queued.length })}
+              </div>
+              {runningDetails.queued.map((entry) => (
+                <QueuedTaskRow key={entry.item.key} entry={entry} />
+              ))}
+            </div>
+          )}
           {!entries.running.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_progress")}</p>}
           {entries.shelved.length > 0 && (
             <button type="button" data-progress-shelved aria-expanded={showShelved} onClick={toggleShelved} title={t("assistant-tasks.tray_shelved_hint")} className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-ink-2 hover:bg-hover">
@@ -261,7 +395,7 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
         {tray === "verify" && <div data-tray-verify className="flex flex-col gap-2 p-2">
           {entries.verify.map((item) => {
             const key = openKey(item);
-            return <NeedsYouRow key={item.key} item={item} open={openRows.has(key)} onToggle={() => toggleRow(key)} verify />;
+            return <NeedsYouRow key={item.key} item={item} conversation={conversation} open={openRows.has(key)} onToggle={() => toggleRow(key)} verify />;
           })}
           {!entries.verify.length && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_verify")}</p>}
         </div>}
@@ -274,15 +408,18 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
           {!entries.parked.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_parked")}</p>}
         </div>}
         {tray === "needs" && <div className="flex flex-col gap-2 p-2">
-          {asking.map(needsRow)}
+          {asking.map((item) => needsRow(item))}
           {ownAsks.map((ix) => <OwnAskRow key={ix.id} ix={ix} onOpen={() => openOwn(ix.id)} />)}
-          {rest.map(needsRow)}
-          {groups.slice(1).map((group) => (
-            <section key={group.supervisor} data-needs-supervisor={group.supervisor} aria-label={supervisorTitle(group.supervisor)} className="flex flex-col gap-2">
-              <h3 className="truncate px-1 pt-1 text-xs text-ink-2">{supervisorTitle(group.supervisor)}</h3>
-              {[...group.items.filter(isAsking), ...group.items.filter((item) => !isAsking(item))].map(needsRow)}
-            </section>
-          ))}
+          {rest.map((item) => needsRow(item))}
+          {groups.slice(1).map((group) => {
+            const heading = supervisorTitle(group.supervisor, group.items);
+            return (
+              <section key={group.supervisor} data-needs-supervisor={group.supervisor} aria-label={heading} className="flex flex-col gap-2">
+                <h3 className="truncate px-1 pt-1 text-xs text-ink-2">{heading}</h3>
+                {[...group.items.filter(isAsking), ...group.items.filter((item) => !isAsking(item))].map((item) => needsRow(item, group.supervisor))}
+              </section>
+            );
+          })}
           {!needsCount && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_pending")}</p>}
         </div>}
       </div>

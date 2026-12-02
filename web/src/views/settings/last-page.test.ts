@@ -19,10 +19,18 @@ describe("remembered Settings destinations", () => {
   beforeEach(() => localStorage.removeItem(key));
   afterEach(() => vi.restoreAllMocks());
 
+  it("keeps the Models page a section's anchor opened, without the anchor (#18442)", () => {
+    expect(sanitizeSettingsDestination("/settings", "?tab=models", "#settings-runtimes")?.href).toBe("/settings?tab=models&view=computers");
+  });
+
   it.each([
     ["/settings/?tab=persona#repositories", "/settings?tab=persona"],
-    ["/settings?tab=models&purpose=agent.triage#settings-model-config", "/settings?tab=models"],
-    ["/settings?tab=models&launcher=example&add=1", "/settings?tab=models"],
+    // Models keeps its page (#18442): the use's page without its dialog, the providers' page without the wizard
+    ["/settings?tab=models&purpose=agent.triage#settings-model-config", "/settings?tab=models&view=uses"],
+    ["/settings?tab=models&launcher=example&add=1", "/settings?tab=models&view=connections"],
+    ["/settings?tab=models&view=computers", "/settings?tab=models&view=computers"],
+    ["/settings?tab=models&view=elsewhere", "/settings?tab=models"],
+    ["/settings?tab=models", "/settings?tab=models"],
     ["/settings?tab=hub&page=recovery&manager=work", "/settings?tab=hub&page=recovery&manager=work"],
     ["/settings?tab=hub&page=unknown", "/settings?tab=hub"],
     ["/settings?tab=extensions&extension=example&set=proposal&startSignIn=example&code=code&state=nonce#auth",
@@ -64,9 +72,23 @@ describe("remembered Settings destinations", () => {
   });
 
   it.each([
-    ["?tab=extensions&extension=example%40work", "/settings?tab=extensions&extension=example%40work&manager=work"],
-    ["?tab=integrations&integration=ext%3Aexample&manager=work", "/settings?tab=integrations&integration=ext%3Aexample&manager=work"],
+    ["?tab=extensions&extension=example%40work", "/settings?tab=extensions"],
+    ["?tab=integrations&integration=ext%3Aexample&manager=work&filter=tools", "/settings?tab=integrations"],
+    ["?tab=connectors&manager=work", "/settings?tab=connectors"],
+    ["?tab=sources&manager=work", "/settings?tab=sources"],
+  ])("remembers only the category from an owned address %s", (search, expected) => {
+    // Older clients saved these addresses without a storage-level manager.
+    localStorage.setItem(key, JSON.stringify({ v: 1, href: `/settings${search}` }));
+    expect(lastSettingsHref(readLastSettingsPage()!, "research")).toBe(expected);
+
+    writeLastSettingsPage("/settings", search, "work");
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ v: 1, href: expected });
+    expect(lastSettingsHref(readLastSettingsPage()!, "research")).toBe(expected);
+  });
+
+  it.each([
     ["?tab=hub&page=recovery", "/settings?tab=hub&page=recovery"],
+    ["?tab=hub&page=recovery&manager=work", "/settings?tab=hub&page=recovery&manager=work"],
     ["?tab=persona", "/settings?tab=persona"],
   ])("keeps %s when the current assistant changes", (search, expected) => {
     writeLastSettingsPage("/settings", search, "work");

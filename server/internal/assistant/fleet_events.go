@@ -18,6 +18,9 @@ import (
 
 // ---- the nodes' events and requests ----
 
+// nodeEventCheckWait bounds the tombstone check of a node's event.
+const nodeEventCheckWait = 3 * time.Second
+
 // NodeEvent takes a node's event before the hub does (devices.Options.Event); false: the hub does not get it (the
 // manager tells it what follows instead).
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
@@ -25,7 +28,11 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		s.launchersChanged(machine)
 		return false
 	}
-	if err := s.conversationParamsAvailable(context.Background(), machine, params); err != nil {
+	// Bounded (#18578): a stalled database drops this event after a few seconds instead of holding the node's read loop.
+	check, cancel := context.WithTimeout(context.Background(), nodeEventCheckWait)
+	err := s.conversationParamsAvailable(check, machine, params)
+	cancel()
+	if err != nil {
 		return false
 	}
 	var hook map[string]any
@@ -33,6 +40,10 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		if sid, _ := hook["session_id"].(string); sid != "" {
 			s.agentDecisionPrompt(machine, sid, hook)
 		}
+	}
+	if event == "session.items" {
+		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
+		s.conversationTopicsItems(machine, params)
 	}
 	if !s.fleetOn() {
 		return true
@@ -523,11 +534,8 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			s.fleet.mu.Unlock()
 			for _, ref := range c.Viewing {
 				s.cancelSessionRetirement(ref.MachineID, ref.SessionID)
-			}
-			for _, ref := range before {
-				if !slices.Contains(c.Viewing, ref) {
-					// Leaving a quiet page is the last owner activity, not its old transcript time.
-					s.rememberSessionActivity(ctx, ref.MachineID, ref.SessionID)
+				if !slices.Contains(before, ref) {
+					s.recordSessionOpened(ctx, ref.MachineID, ref.SessionID)
 				}
 			}
 			if c.AppOnline && !wasOnline {
@@ -544,6 +552,20 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			s.publishSessions(m.ID)
 		}
 		s.liveChanged(false)
+	case assistantwire.EventPins:
+		var p assistantwire.FleetPins
+		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
+			return true // an older hub's or empty: the ones handed over last stay
+		}
+		before := s.pinsNow().Sessions
+		s.setPins(*p.Pins)
+		// A pinned session counts for no space (spaceorder): each list is told again with its spaces in the new order
+		// (only the ones that changed go out), so a pin or unpin moves spaces at once. Pinned spaces order nothing.
+		if !slices.Equal(before, s.pinsNow().Sessions) {
+			for _, m := range s.fleetMachines() {
+				s.publishSessions(m.ID)
+			}
+		}
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {

@@ -135,6 +135,7 @@ type TodoSupervisionGuard struct {
 	PriorAt          *time.Time
 	DirectionID      *string
 	DirectionIfEmpty bool
+	ExternalRun      *TodoExternalRunReview
 }
 
 func (e todoStateEdit) checkSupervision(prior *time.Time) error {
@@ -147,7 +148,7 @@ func (e todoStateEdit) checkSupervision(prior *time.Time) error {
 // PutTodoSupervision commits a ledger change and any execution transition it describes together.
 func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		_, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
+		current, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
 		if err != nil {
 			return err
 		}
@@ -170,6 +171,11 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 		}
 		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
 			return err
+		}
+		if run := r.StateGuard.ExternalRun; run != nil {
+			if err := putTodoExternalRunReviewTx(ctx, tx, current, *run, r.UpdatedAt); err != nil {
+				return err
+			}
 		}
 		if r.StateGuard.DirectionID != nil {
 			_, err = tx.Exec(ctx, `UPDATE todos SET direction_id = $2, direction_stored = true WHERE id = $1 AND (NOT $3 OR direction_id = '')`, r.TodoID, *r.StateGuard.DirectionID, r.StateGuard.DirectionIfEmpty)
@@ -287,7 +293,7 @@ func ReviewDoneTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, accepte
 // ReviewTodo checks the repository revision used to verify delivery, then commits the ledger, closure and result
 // notice together. The final guard runs after the tentative writes, so a refusal also rolls back the notice.
 func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, expected TodoReviewGuard, guard func() error) (row *TodoRow, closed bool, err error) {
-	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+	err = d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
 		row, closed, err = reviewDoneTodo(ctx, tx, id, reason, accepted, at, ledger, expected, d.todoState)
 		if err != nil {

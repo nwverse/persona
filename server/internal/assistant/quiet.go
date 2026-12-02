@@ -190,8 +190,12 @@ func (s *Service) sendQuietNotice(id string) {
 			return
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if ok && c.Status != proto.StatusWorking && !c.Starting {
-			s.drainRelays(machine, []proto.Session{c})
+		if ok {
+			if c.Status != proto.StatusWorking && !c.Starting {
+				s.drainRelays(machine, []proto.Session{c})
+			} else {
+				s.drainIfIdle(ctx, machine, to)
+			}
 		}
 		return
 	}
@@ -202,6 +206,7 @@ func (s *Service) sendQuietNotice(id string) {
 		s.logf("task %s: quiet notice: %v; queued", id, err)
 		if s.queueNotice(id, n, to, msg) {
 			s.publish(ctx)
+			s.scheduleQueuedRetry(machine, to, err)
 		}
 	}
 }
@@ -337,7 +342,7 @@ func (s *Service) dropQueuedNeeds(todoID string) bool {
 // stays its origin; a calling lead or live assistant side conversation supervises its own work, otherwise main does.
 // Quiet controls notification behavior, never whether the work is tracked. The supervisor also gets a card when it differs
 // from the origin.
-func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any) (Todo, string, bool) {
+func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefRecord, distinct []TaskDistinctFrom) (Todo, string, bool) {
 	supervisor := s.settings(ctx).Main
 	source := ""
 	if s.isLeader(ctx, conversation) || s.liveSideSupervisor(ctx, conversation) {
@@ -362,7 +367,15 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 			return Todo{}, "", false
 		}
 	}
-	s.briefFor(ctx, s.callerOrigin(ctx, conversation), todo, nil, 0)
+	if len(distinct) == 0 {
+		s.briefFor(ctx, origin, todo, nil, 0)
+	} else {
+		origin.DistinctFrom, origin.Goal = distinct, todo.Title
+		if _, err := s.putTaskBrief(ctx, origin, todo.ID); err != nil {
+			s.dropAdoption(ctx, todo.ID, err)
+			return Todo{}, "", false
+		}
+	}
 	if _, err := s.appendFeed(ctx, conversation, feedTask, todo.ID, nil); err != nil {
 		s.logf("task %s: feed: %v", todo.ID, err)
 	}
@@ -384,6 +397,7 @@ func (s *Service) linkPreparedAgentTask(ctx context.Context, todo Todo, m Device
 	if sid == "" {
 		return fmt.Errorf("empty session id")
 	}
+	s.recordAgentIntroduced(m.ID, sid)
 	if err := s.linkTodoAgent(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent, runs...); err != nil {
 		s.logf("agent_start %s: link %s: %v", short(sid), todo.ID, err)
 		return err

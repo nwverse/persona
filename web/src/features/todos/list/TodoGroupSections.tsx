@@ -12,8 +12,10 @@ import { DirectionCountsText } from "../../../views/DirectionMarks";
 import type { TodoProjectGroup } from "../project-groups";
 
 import type { TodoReorganizeSelection } from "../dialogs/useTodoReorganize";
+import { useBulkSection } from "./bulk-store";
 import type { TodoRowMenuOpener } from "./list-types";
 import { DONE_UNCATEGORIZED_ID } from "./list-types";
+import { BulkSectionToggle } from "./TodoBulkParts";
 import type { TodoRowView } from "./todo-row-view";
 import { TodoListItem } from "./TodoListItem";
 import { ownerCount, OwnerMarkCount } from "./TodoRowMarks";
@@ -28,6 +30,8 @@ function TodoHierarchyRow({
   reorganize,
   slim,
   hideDirectionBadge,
+  hideProjectBadge,
+  contextGroupLabel,
   mergeTrainByTodo,
   selectedId,
   onSelect,
@@ -41,6 +45,8 @@ function TodoHierarchyRow({
   reorganize?: TodoReorganizeSelection;
   slim?: boolean;
   hideDirectionBadge?: boolean;
+  hideProjectBadge?: boolean;
+  contextGroupLabel?: string;
   mergeTrainByTodo?: Readonly<Record<string, MergeTrainTodoBadge>>;
   selectedId: string | undefined;
   onSelect: (id: string) => void;
@@ -69,6 +75,8 @@ function TodoHierarchyRow({
         onToggleReorganize={reorganize?.onToggle}
         slim={slim}
         hideDirectionBadge={hideDirectionBadge}
+        hideProjectBadge={hideProjectBadge}
+        contextGroupLabel={contextGroupLabel}
         todosById={slim && entry.todo.wait != null ? allTodosById : undefined}
         mergeTrainBadge={mergeTrainByTodo?.[entry.todo.id]}
         onSelect={onSelect}
@@ -104,6 +112,8 @@ function TodoHierarchyRow({
               onToggleReorganize={reorganize?.onToggle}
               slim={slim}
               hideDirectionBadge={hideDirectionBadge}
+              hideProjectBadge={hideProjectBadge}
+              contextGroupLabel={contextGroupLabel}
               todosById={slim && child.todo.wait != null ? allTodosById : undefined}
               mergeTrainBadge={mergeTrainByTodo?.[child.todo.id]}
               onSelect={onSelect}
@@ -167,6 +177,12 @@ export const TodoProjectSection = memo(function TodoProjectSection({
     () => (foldChildren ? nestSectionHierarchy(group.todos, allTodosById, sectionOf) : undefined),
     [foldChildren, group.todos, allTodosById, sectionOf],
   );
+  const isNamedProject = !group.unsorted;
+  const memberIds = useMemo(() => group.todos.map((td) => td.id), [group.todos]);
+  const bulk = useBulkSection(memberIds);
+  const bulkShown = bulk !== undefined && !folded;
+  const hideProjectBadge = Boolean(slim && isNamedProject);
+  const contextGroupLabel = slim && isNamedProject ? group.name : undefined;
   const renderRows = () =>
     slim && hierarchy && viewById
       ? hierarchy.map((entry) => (
@@ -177,6 +193,8 @@ export const TodoProjectSection = memo(function TodoProjectSection({
             allTodosById={allTodosById}
             reorganize={reorganize}
             slim={slim}
+            hideProjectBadge={hideProjectBadge}
+            contextGroupLabel={contextGroupLabel}
             mergeTrainByTodo={mergeTrainByTodo}
             selectedId={selectedId}
             onSelect={onSelect}
@@ -194,6 +212,8 @@ export const TodoProjectSection = memo(function TodoProjectSection({
             reorganizeSelected={reorganize?.selectedIds.has(todo.id)}
             onToggleReorganize={reorganize?.onToggle}
             slim={slim}
+            hideProjectBadge={hideProjectBadge}
+            contextGroupLabel={contextGroupLabel}
             parentGoalTitle={todo.part_of ? allTodosById?.get(todo.part_of)?.title : undefined}
             todosById={slim && todo.wait != null ? allTodosById : undefined}
             mergeTrainBadge={mergeTrainByTodo?.[todo.id]}
@@ -211,8 +231,8 @@ export const TodoProjectSection = memo(function TodoProjectSection({
     );
   }
   return (
-    <div className="mt-1 first:mt-0" data-testid="todo-group" data-group={group.key}>
-      <button type="button" aria-expanded={!folded} onClick={toggle} className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-left text-[12px] text-ink-2 hover:bg-hover">
+    <div className={cx("mt-1 first:mt-0", bulkShown && "relative")} data-testid="todo-group" data-group={group.key}>
+      <button type="button" aria-expanded={!folded} onClick={toggle} className={cx("flex h-7 w-full min-w-0 items-center gap-1.5 rounded-control px-2 text-left text-[12px] text-ink-2 hover:bg-hover", bulkShown && "pr-20")}>
         <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 opacity-60 transition-transform" style={{ transform: folded ? "rotate(-90deg)" : "none" }} />
         <Icon name="folder" size={12} stroke={2} className="shrink-0 text-ink-3" />
         <span className="min-w-0 flex-1 truncate font-semibold">{group.name}</span>
@@ -222,6 +242,7 @@ export const TodoProjectSection = memo(function TodoProjectSection({
           <span className={cx("shrink-0 text-[11px] font-semibold whitespace-nowrap", TREE_TONE[group.state])}>{treeStateLabel(group.state)}</span>
         )}
       </button>
+      {bulkShown && <BulkSectionToggle ids={memberIds} state={bulk} name={group.name} className="absolute top-0.5 right-1 h-6" />}
       {!folded && (
         <div className="flex flex-col gap-1 pl-2 pt-0.5">
           {renderRows()}
@@ -247,6 +268,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
   mergeTrainByTodo,
   completedCount = 0,
   onReviewCompleted,
+  onOpenDirectionSources,
   selectedId,
   onSelect,
   onToggleDone,
@@ -266,6 +288,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
   mergeTrainByTodo?: Readonly<Record<string, MergeTrainTodoBadge>>;
   completedCount?: number;
   onReviewCompleted?: (directionKey: string) => void;
+  onOpenDirectionSources?: (directionId: string) => void;
   selectedId: string | undefined;
   onSelect: (id: string) => void;
   onToggleDone: (todo: Todo, open?: boolean) => void;
@@ -280,6 +303,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
     [foldChildren, todos, allTodosById, sectionOf],
   );
   const directionKey = direction.secretary ? DONE_UNCATEGORIZED_ID : direction.id;
+  const contextGroupLabel = slim && !direction.secretary ? title : undefined;
   // Under todos_v2 (#17938), expanded direction headers omit the lone running arc next to "✓ Done N"
   // because every child row below already displays its own live StatusMark; folded headers keep it when
   // an Agent under the direction is actually running. Legacy mode preserves direction.running verbatim.
@@ -290,6 +314,8 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
       }
     : direction;
   const showsDirectionNeeds = headerDirection.counts.needs_you > 0;
+  const memberIds = useMemo(() => todos.map((td) => td.id), [todos]);
+  const bulk = useBulkSection(memberIds);
   return (
     <div className="mt-1 first:mt-0" data-testid="todo-group" data-group={`direction:${direction.secretary ? "secretary" : direction.id}`}>
       <div className="flex min-w-0 items-center gap-1">
@@ -301,6 +327,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
           <DirectionCountsText direction={headerDirection} className="px-0.5" />
           <span data-testid="todo-direction-open-count" className="shrink-0 text-submeta text-ink-3 tabular-nums">{todos.length}</span>
         </button>
+        {bulk !== undefined && !folded && <BulkSectionToggle ids={memberIds} state={bulk} name={title} className="h-6" />}
         {slim && completedCount > 0 && onReviewCompleted && (
           <button
             type="button"
@@ -318,6 +345,22 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
             <span>{t("todos.direction_done_count", { count: completedCount })}</span>
           </button>
         )}
+        {slim && !direction.secretary && onOpenDirectionSources && (
+          <button
+            type="button"
+            data-testid="todo-direction-sources"
+            data-direction-id={direction.id}
+            aria-label={t("todos.direction_sources_label", { direction: title })}
+            title={t("todos.direction_sources_label", { direction: title })}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenDirectionSources(direction.id);
+            }}
+            className="touch-hit inline-flex size-6 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            <Icon name="sliders" size={11} stroke={2} className="shrink-0" />
+          </button>
+        )}
       </div>
       {!folded && (
         <div className="flex flex-col gap-1 pl-2 pt-0.5">
@@ -331,6 +374,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
                   reorganize={reorganize}
                   slim={slim}
                   hideDirectionBadge={slim}
+                  contextGroupLabel={contextGroupLabel}
                   mergeTrainByTodo={mergeTrainByTodo}
                   selectedId={selectedId}
                   onSelect={onSelect}
@@ -349,6 +393,7 @@ export const TodoDirectionSection = memo(function TodoDirectionSection({
                   onToggleReorganize={reorganize?.onToggle}
                   slim={slim}
                   hideDirectionBadge={slim}
+                  contextGroupLabel={contextGroupLabel}
                   parentGoalTitle={todo.part_of ? allTodosById?.get(todo.part_of)?.title : undefined}
                   todosById={slim && todo.wait != null ? allTodosById : undefined}
                   mergeTrainBadge={mergeTrainByTodo?.[todo.id]}

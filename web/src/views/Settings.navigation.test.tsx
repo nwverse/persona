@@ -105,6 +105,7 @@ vi.mock("./settings/Integrations", () => ({
       <button type="button" data-integrations-sources onClick={() => onOpen({ ...route, view: { kind: "data-flow" } })} />
       <button type="button" data-integrations-repos onClick={() => onSettings?.("settings/persona#repositories", integrationManager(route.scope))} />
       <button type="button" data-integrations-kb onClick={() => onSettings?.("settings/knowledge#knowledge-items", integrationManager(route.scope))} />
+      <button type="button" data-integrations-connector onClick={() => onSettings?.("settings/connectors/github", viewport.selected)} />
     </div>
   ),
 }));
@@ -218,22 +219,27 @@ describe("remembering the last Settings page", () => {
     expect(host.querySelector('[data-page="model-config"]')?.getAttribute("data-open")).toBe("agent.triage");
     await leave();
     await enter();
-    expect(currentHref()).toBe("/settings?tab=models");
-    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("connections");
+    // back on the page the use was on (By use), with its dialog closed (#18442)
+    expect(currentHref()).toBe("/settings?tab=models&view=uses");
+    expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("uses");
+    expect(host.querySelector('[data-page="model-config"]')?.hasAttribute("data-open")).toBe(false);
     expect(host.querySelector('[data-page="model-config"][data-open]')).toBeNull();
     expect(location.hash).toBe("");
   });
 
-  it("restores an explicitly owned integration without replaying its prefill or sign-in link", async () => {
+  it("opens an explicitly owned link, then reopens only the category after a sidebar switch", async () => {
     const destination = "/settings?tab=integrations&integration=ext%3Aexample%40work&manager=work";
+    viewport.integrationsV2 = true;
     viewport.otherModes.work = true;
     await mount(`${destination}&set=%7B%22color%22%3A%22blue%22%7D&startSignIn=example#account`);
+    expect(host.querySelector('[data-page="integrations"][data-manager="work"][data-view="extension"]')).not.toBeNull();
+    expect(chosenManager()).toBeNull();
     await leave();
     chooseManager("research");
     viewport.selected = "research";
     await enter();
-    expect(currentHref()).toBe(destination);
-    expect(host.querySelector('[data-page="integrations"][data-manager="work"][data-view="extension"]')).not.toBeNull();
+    expect(currentHref()).toBe("/settings?tab=integrations");
+    expect(host.querySelector('[data-page="integrations"][data-view="list"]:not([data-manager])')).not.toBeNull();
     expect(chosenManager()).toBe("research");
   });
 
@@ -282,7 +288,9 @@ describe("remembering the last Settings page", () => {
     viewport.selected = undefined;
     await act(async () => root.render(settings()));
     expect(currentHref()).toBe("/settings?tab=models#settings-providers");
+    // Models opened on the page that holds the providers (#18378)
     expect(host.querySelector("[data-models-page]")?.getAttribute("data-models-page")).toBe("connections");
+    expect(document.getElementById("settings-providers")).not.toBeNull();
   });
 
   it.each([
@@ -324,15 +332,16 @@ describe("remembering the last Settings page", () => {
     }
   });
 
-  it("falls back when the remembered assistant can no longer resolve its integration page", async () => {
+  it("reopens the current Extensions list without resolving the former link's owner", async () => {
     await mount("/settings?tab=extensions&extension=example%40work");
-    expect(JSON.parse(localStorage.getItem(storageKey)!).href).toContain("manager=work");
+    expect(host.querySelector('[data-page="extensions"][data-manager="work"]')).not.toBeNull();
     await leave();
     viewport.otherModes.work = null;
+    profileReads.mockClear();
     await enter();
-    expect(currentHref()).toBe("/settings");
-    expect(host.querySelector('[role="region"]')?.getAttribute("aria-label")).toBe(t("settings-nav.tab_general"));
-    expect(host.textContent).not.toContain(t("settings.start_page_unavailable"));
+    expect(currentHref()).toBe("/settings?tab=extensions");
+    expect(host.querySelector('[data-page="extensions"]:not([data-manager]):not([data-open])')).not.toBeNull();
+    expect(profileReads).not.toHaveBeenCalled();
   });
 
   it("uses the desktop default when storage is corrupted", async () => {
@@ -643,6 +652,8 @@ describe("Settings category navigation", () => {
     expect(region.querySelector('[data-settings-row="agent-icon-backdrop"]')).not.toBeNull();
     expect(region.querySelector('[data-settings-row="agent-engine-badge"]')).not.toBeNull();
     expect(region.querySelector('[data-settings-row="sidebar-icons"]')).not.toBeNull();
+    expect(region.querySelector('[data-settings-row="turn-loading-icon"]')).not.toBeNull();
+    expect(region.querySelector('[data-settings-row="turn-loading-surface"]')).not.toBeNull();
     // the default still stores nothing
     expect(color.querySelector('[aria-checked="true"]')?.getAttribute("aria-label")).toContain(t("ui-look.default"));
 
@@ -1165,6 +1176,30 @@ describe("Settings category navigation", () => {
     await popped(() => host.querySelector<HTMLButtonElement>("[data-back-parent]")!.click());
     expect(location.href).toBe(parent);
     expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-parent")).toBe("");
+    // A second Back from the direct cross-assistant deep link returns to the current assistant's Integrations list.
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-back-parent]")!.click());
+    expect(location.search).toBe("?tab=integrations");
+    expect(host.querySelector('[data-page="integrations"]')?.getAttribute("data-view")).toBe("list");
+    expect(host.querySelector('[data-page="integrations"]')?.hasAttribute("data-manager")).toBe(false);
+  });
+
+  it("disables desktop split-pane host on cross-assistant integration deep links while keeping it for same-assistant details", async () => {
+    viewport.phone = false;
+    viewport.integrationsV2 = true;
+    const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(1100);
+    try {
+      await mount("/settings?tab=integrations&integration=ext%3Aexample%40work");
+      const crossRegion = host.querySelector<HTMLElement>('[role="region"]')!;
+      expect(crossRegion.hasAttribute("data-integrations-split-host")).toBe(false);
+      expect(crossRegion.classList.contains("overflow-y-auto")).toBe(true);
+
+      await act(async () => root.render(null));
+      await mount("/settings?tab=integrations&integration=ext%3Aexample");
+      const sameRegion = host.querySelector<HTMLElement>('[role="region"]')!;
+      expect(sameRegion.hasAttribute("data-integrations-split-host")).toBe(true);
+    } finally {
+      measure.mockRestore();
+    }
   });
 
   it.each([true, false])("shows conflicting owners without reading either assistant when the selected Labs flag is %s", async (enabled) => {
@@ -1181,7 +1216,7 @@ describe("Settings category navigation", () => {
     expect(chosenManager()).toBeNull();
   });
 
-  it("uses the linked assistant's Labs mode, and keeps scope, filter, and prefill on a live rollback", async () => {
+  it("keeps the linked assistant's Labs mode and prefill until the user switches assistants", async () => {
     viewport.integrationsV2 = true;
     viewport.otherModes.work = false;
     const set = '{ "color": "blue" }';
@@ -1199,19 +1234,17 @@ describe("Settings category navigation", () => {
       chooseManager("work");
       root.render(<Settings onToggleSidebar={() => {}} />);
     });
-    let query = new URLSearchParams(location.search);
-    expect(query.get("tab")).toBe("integrations");
-    expect(query.get("integration")).toBe("ext:example@work");
-    expect(query.get("manager")).toBe("work");
-    expect(query.get("filter")).toBe("tools");
-    expect(query.get("set")).toBe(set);
+    expect(location.search).toBe("?tab=integrations");
+    expect(host.querySelector('[data-page="integrations"][data-view="list"]:not([data-manager])')).not.toBeNull();
+  });
 
-    viewport.integrationsV2 = false;
-    await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
-    query = new URLSearchParams(location.search);
-    expect(query.get("extension")).toBe("example@work");
-    expect(query.get("set")).toBe(set);
-    expect(query.get("filter")).toBe("tools");
+  it("opens a settings shortcut from the current assistant without an owner", async () => {
+    chooseManager("work");
+    viewport.selected = "work";
+    viewport.integrationsV2 = true;
+    await mount("/settings?tab=integrations&integration=ext%3Aexample");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-integrations-connector]")!.click());
+    expect(location.search).toBe("?tab=integrations&integration=connector%3Agithub");
   });
 
   it("blocks a response from a different assistant and recovers through Back", async () => {

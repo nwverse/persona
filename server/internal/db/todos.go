@@ -11,12 +11,16 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 var (
 	ErrTodoNotFound      = errors.New("todo not found")
 	ErrTodoCompleted     = errors.New("todo is already completed")
 	ErrTodoImageNotFound = errors.New("todo image not found")
+	// ErrTodoExternalRunLinked means the same source + run_id is already bound to another to-do.
+	ErrTodoExternalRunLinked = errors.New("external run is linked to another todo")
 )
 
 // TodoImage is one picture attached to a to-do. Data is present when it is being created or explicitly read as
@@ -102,6 +106,8 @@ type TodoRow struct {
 	// Images are the to-do's pictures, in the order the client supplied them. CreateTodo stores Data atomically with
 	// the row; ListTodos reconstructs only their metadata.
 	Images []TodoImage `json:"images,omitempty"`
+	// ExternalRun is the opt-in generic workflow-run binding (#16160); nil unless one is linked.
+	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
 }
 
 // TodoResponsible is an external responsible party for a to-do (#12712, docs/assistant/todos.md): either a
@@ -226,13 +232,14 @@ type TodoAgentRow struct {
 }
 
 const todoColumns = `id, title, notes, done_at, created_at, updated_at, origin, plan_id, start_error, done_by, done_reason, reopened_at, quiet,
-	due_at, due_date, remind_at, reminded_at, priority, project, kind, seen_at, auto_seen_undone, inbox_item, part_of, after_ids, restored_at, someday_until, require_accepted_after, responsible, audience, direction_id, direction_stored, COALESCE(item_type, ''), split_from, merged_into`
+	due_at, due_date, remind_at, reminded_at, priority, project, kind, seen_at, auto_seen_undone, inbox_item, part_of, after_ids, restored_at, someday_until, require_accepted_after, responsible, audience, direction_id, direction_stored, COALESCE(item_type, ''), split_from, merged_into, external_run`
 
 // todoDest is where a row of todoColumns is scanned to.
 func todoDest(r *TodoRow) []any {
-	return []any{&r.ID, &r.Title, &r.Notes, &r.DoneAt, &r.CreatedAt, &r.UpdatedAt, &r.Origin, &r.PlanID, &r.StartError, &r.DoneBy,
+	dest := []any{&r.ID, &r.Title, &r.Notes, &r.DoneAt, &r.CreatedAt, &r.UpdatedAt, &r.Origin, &r.PlanID, &r.StartError, &r.DoneBy,
 		&r.DoneReason, &r.ReopenedAt, &r.Quiet, &r.DueAt, &r.DueDate, &r.RemindAt, &r.RemindedAt, &r.Priority, &r.Project, &r.Kind,
 		&r.SeenAt, &r.AutoSeenUndone, &r.InboxItem, &r.PartOf, &r.After, &r.RestoredAt, &r.SomedayUntil, &r.RequireAcceptedAfter, &r.Responsible, &r.Audience, &r.DirectionID, &r.DirectionStored, &r.ItemType, &r.SplitFrom, &r.MergedInto}
+	return append(dest, &r.ExternalRun)
 }
 
 // ListTodos returns all todos ordered by created_at DESC, with image metadata but without image bytes.
@@ -396,11 +403,15 @@ func createTodo(ctx context.Context, executor interface {
 	if err != nil {
 		return err
 	}
+	externalRun, err := externalRunParam(t.ExternalRun)
+	if err != nil {
+		return err
+	}
 	_, err = executor.Exec(ctx, `INSERT INTO todos (id, title, notes, done_at, created_at, updated_at, origin, plan_id, start_error, done_by,
-		done_reason, reopened_at, quiet, due_at, due_date, remind_at, reminded_at, priority, project, kind, inbox_item, part_of, after_ids, require_accepted_after, responsible, audience, direction_id, item_type, split_from, direction_stored)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, true)`,
+		done_reason, reopened_at, quiet, due_at, due_date, remind_at, reminded_at, priority, project, kind, inbox_item, part_of, after_ids, require_accepted_after, responsible, audience, direction_id, item_type, split_from, external_run, direction_stored)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, true)`,
 		t.ID, t.Title, t.Notes, t.DoneAt, t.CreatedAt, t.UpdatedAt, t.Origin, t.PlanID, t.StartError, t.DoneBy, t.DoneReason, t.ReopenedAt, t.Quiet,
-		t.DueAt, t.DueDate, t.RemindAt, t.RemindedAt, t.Priority, t.Project, t.Kind, t.InboxItem, t.PartOf, nonNilIDs(t.After), t.RequireAcceptedAfter, resp, t.Audience, strings.TrimSpace(t.DirectionID), nullableItemType(t.ItemType), t.SplitFrom)
+		t.DueAt, t.DueDate, t.RemindAt, t.RemindedAt, t.Priority, t.Project, t.Kind, t.InboxItem, t.PartOf, nonNilIDs(t.After), t.RequireAcceptedAfter, resp, t.Audience, strings.TrimSpace(t.DirectionID), nullableItemType(t.ItemType), t.SplitFrom, externalRun)
 	if err != nil {
 		return err
 	}
@@ -832,7 +843,7 @@ func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt .
 // AutoDoneTodo delivers a task while the judged work still belongs to the open round. A final guard can roll back
 // activity arriving during the write.
 func (d *DB) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*TodoRun) (row *TodoRow, closed bool, err error) {
-	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+	err = d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		cur, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
 		if err != nil {
 			return err
@@ -903,19 +914,23 @@ func CloseMergedTodoTx(ctx context.Context, tx pgx.Tx, source, target string, at
 	return row, err
 }
 
-// DeleteTodo deletes a todo by id. Cascading deletes remove its todo_agents.
+// DeleteTodo removes a todo and its owned rows. Incoming prerequisite edges keep
+// their target_ref, and prior settlements for waiting dependents become invalid.
 func (d *DB) DeleteTodo(ctx context.Context, id string) error {
-	var deleted bool
-	err := d.pool.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
-		remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after ON CONFLICT DO NOTHING)
-		SELECT EXISTS (SELECT 1 FROM removed)`, id).Scan(&deleted)
-	if err != nil {
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		var deleted bool
+		err := tx.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
+			remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after ON CONFLICT DO NOTHING)
+			SELECT EXISTS (SELECT 1 FROM removed)`, id).Scan(&deleted)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return ErrTodoNotFound
+		}
+		_, err = reactivateSatisfiedTodoDoneDependentsTx(ctx, tx, id, nil, time.Now().UTC())
 		return err
-	}
-	if !deleted {
-		return ErrTodoNotFound
-	}
-	return nil
+	})
 }
 
 func (d *DB) DeletedRequestGates(ctx context.Context) (map[string]bool, error) {
@@ -1423,12 +1438,14 @@ func (d *DB) UnlinkTodoAgent(ctx context.Context, todoID, machineID, sessionID s
 	})
 }
 
-// UpdateTodoAgentSnapshot updates the title and start_error snapshot of an active agent link.
+// UpdateTodoAgentSnapshot updates the title and start_error snapshot of an active agent link. A link already holding
+// them is not rewritten (no dead tuple, no WAL).
 func (d *DB) UpdateTodoAgentSnapshot(ctx context.Context, machineID, sessionID, title, startError string) error {
 	_, err := d.pool.Exec(ctx, `UPDATE todo_agents SET
 		title = CASE WHEN $3 != '' THEN $3 ELSE title END,
 		start_error = $4
-		WHERE machine_id = $1 AND session_id = $2 AND released_at IS NULL`,
+		WHERE machine_id = $1 AND session_id = $2 AND released_at IS NULL
+		AND (title, start_error) IS DISTINCT FROM (CASE WHEN $3 != '' THEN $3 ELSE title END, $4)`,
 		machineID, sessionID, title, startError)
 	return err
 }
