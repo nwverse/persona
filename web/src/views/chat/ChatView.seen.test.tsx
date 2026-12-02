@@ -15,6 +15,7 @@ vi.hoisted(() => {
 });
 
 const captured = vi.hoisted(() => ({
+  main: false,
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "done", state: "unread" } as Session,
   send: undefined as undefined | ((out: { text: string; images: [] }) => Promise<boolean>),
   views: [] as string[],
@@ -22,14 +23,17 @@ const captured = vi.hoisted(() => ({
 }));
 
 vi.mock("./Composer", async (importOriginal) => ({ ...await importOriginal<typeof import("./Composer")>(), Composer: ({ onSend }: { onSend: NonNullable<typeof captured.send> }) => { captured.send = onSend; return null; } }));
-const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "" }));
+const transcript = vi.hoisted(() => ({ items: [] as Item[], firstRead: false, loading: false, error: "", hasMore: false, streaming: "" }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const store = await importOriginal<typeof import("../../lib/store")>();
   return {
     ...store,
     getSession: () => captured.session,
-    useStore: <T,>(select: (s: ReturnType<typeof store.getState>) => T) => select({ ...store.getState(), sessions: { hub: [captured.session] } }),
+    useStore: <T,>(select: (s: ReturnType<typeof store.getState>) => T) => {
+      const state = store.getState();
+      return select({ ...state, assistant: captured.main ? { ...state.assistant, main: "c1" } as typeof state.assistant : state.assistant, sessions: { hub: [captured.session] } });
+    },
     viewSession: (mid: string, sid: string) => {
       captured.views.push(`${mid}/${sid}`);
       return () => captured.released.push(`${mid}/${sid}`);
@@ -61,7 +65,9 @@ const { ChatView } = await import("./ChatView");
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  captured.main = false;
   transcript.items = [];
+  transcript.firstRead = false;
   captured.send = undefined;
   captured.views = [];
   captured.released = [];
@@ -70,6 +76,57 @@ beforeEach(() => {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
+});
+
+it("reconciles an identity-preserving owner replay after an empty main-chat supervision turn", async () => {
+  captured.main = true;
+  transcript.firstRead = true;
+  captured.session = { machine_id: "hub", session_id: "c1", title: "Main", cwd: "/code", state: "working", status: "working", background_working: true };
+  const at = Date.now() - 120_000;
+  const supervision: Item[] = [
+    { id: "supervision#0", seq: 1, role: "user", kind: "text", text: "Review a synthetic task", injected: { kind: "system", state: "supervise", line: "Review a synthetic task" }, ts: new Date(at).toISOString() },
+    { id: "supervision-work#0", seq: 2, role: "assistant", kind: "thinking", text: "Checking a task", ts: new Date(at + 13_000).toISOString() },
+  ];
+  transcript.items = supervision;
+  const render = () => root.render(<StrictMode><ChatView mid="hub" sid="c1" assistant /></StrictMode>);
+  const text = withQuoteBlock([{ text: "A selected passage", comment: { body: "Check this passage" } }], "");
+  await act(async () => render());
+  await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+  const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/messages"));
+  const id = JSON.parse(request![1]!.body as string).client_msg_id as string;
+  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.textContent?.includes("Check this passage"));
+  expect(bubbles()).toHaveLength(1);
+
+  captured.session = { ...captured.session, queued: [text] };
+  await act(async () => render());
+  expect(bubbles()).toHaveLength(1);
+
+  // Exercise the identity-preserving replay hypothesis after a main-chat supervision turn settles without
+  // final prose. This fixture does not establish the reported incident's record or client identities.
+  captured.session = { ...captured.session, state: "unread", status: "done", background_working: false, queued: [],
+    state_since: new Date(at + 26_000).toISOString(), updated_at: new Date(at + 26_000).toISOString() };
+  const first: Item = { id: "first-owner-record#0", seq: 3, role: "user", kind: "text", text, client_msg_id: id, ts: new Date(at + 13_000).toISOString() };
+  transcript.items = [...supervision, first,
+    { id: "owner-work#0", seq: 4, role: "assistant", kind: "thinking", text: "Inspecting the quoted passage", ts: new Date(at + 26_000).toISOString() },
+  ];
+  await act(async () => render());
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(bubbles()).toHaveLength(1);
+  expect(host.textContent).toContain("未返回正文");
+  expect(host.textContent).toMatch(/已工作\s*13\s*秒/);
+
+  captured.session = { ...captured.session, state: "working", status: "working" };
+  transcript.items = [...transcript.items, { ...first, id: "resumed-owner-record#0", seq: 5 }];
+  await act(async () => render());
+  expect(bubbles()).toHaveLength(1);
+  expect(bubbles()[0].getAttribute("data-items")).toBe("resumed-owner-record#0");
+  expect(host.textContent).not.toContain("未返回正文");
+
+  transcript.items = [...transcript.items, { id: "owner-answer#0", seq: 6, role: "assistant", kind: "text", text: "Passage checked" }];
+  captured.session = { ...captured.session, state: "unread", status: "done" };
+  await act(async () => render());
+  expect(bubbles()).toHaveLength(1);
+  expect(host.textContent).toContain("Passage checked");
 });
 afterEach(() => {
   act(() => root.unmount());
