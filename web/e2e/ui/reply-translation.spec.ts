@@ -242,17 +242,24 @@ test("time from the click to the first translated word", async ({ openApp }) => 
 for (const theme of ["light", "dark"] as const) {
   test(`Settings › Translation sets how a reply's translation shows, ${theme}`, async ({ openApp }) => {
     const page = await openApp({ theme, viewport: { width: 1280, height: 900 } });
+    await page.addInitScript(() => localStorage.setItem("persona.language", "zh-Hans"));
     // The shared mock answers every read with {}, which the translation model's row cannot read: a purpose with no model.
     await page.route("**/api/v1/model-config/purposes/translate", (route) => route.fulfill({ status: 200, contentType: "application/json",
       body: JSON.stringify({ purpose: { id: "translate", name: "Translation", group: "assistant", kind: "api" }, providers: [] }) }));
     await page.goto("/settings?tab=general");
-    const select = page.getByRole("combobox", { name: "Show translation as" });
-    await select.scrollIntoViewIfNeeded();
+    const select = page.getByRole("combobox", { name: "译文显示方式" });
     await expect(select).toHaveValue("bilingual");
+    await expect(select.locator("option:checked")).toHaveText("原文和译文");
     const dir = process.env.REPLY_TRANSLATION_SHOTS;
     if (dir) {
+      // From the Translation heading to the note under its groups, the heading at the top of the view.
+      const heading = page.getByRole("heading", { name: "翻译", exact: true });
+      await heading.evaluate((el) => el.scrollIntoView({ block: "center" }));
+      const note = page.getByText("这些设置仅保存在当前浏览器中", { exact: false });
+      const top = (await heading.boundingBox())!;
+      const bottom = (await note.boundingBox())!;
       mkdirSync(dir, { recursive: true });
-      await page.screenshot({ path: join(dir, `${theme}-settings.png`) });
+      await page.screenshot({ path: join(dir, `${theme}-settings.png`), clip: { x: top.x - 24, y: top.y - 20, width: bottom.x + bottom.width - top.x + 48, height: bottom.y + bottom.height - top.y + 40 } });
     }
     await select.selectOption("translation");
     expect(await page.evaluate(() => localStorage.getItem("translate.replyMode"))).toBe("translation");

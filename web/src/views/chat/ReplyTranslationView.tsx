@@ -2,7 +2,7 @@
 // on intent, never on the first screen. Two ways to show it (lib/reply-translation-stream.ts ReplyTranslationMode):
 //
 // - Bilingual: the reply as it always draws (its Markdown, cards, pictures and links unchanged, and still mounted),
-//   with each block's translation under it, in its own language (lang), a quieter color and a hairline at its start.
+//   with each block's translation under it as plain text, in its own language (lang) and a quieter color.
 //   MessageActions hands the reply's Markdown the entry's override (ui/Markdown.tsx MarkdownOverride): the original
 //   with a placeholder at the end of every block, which rehypeSlots turns into a TranslationSlot following its own
 //   block. The original is parsed once; a streamed piece redraws one slot. A block still to come shows a quiet line
