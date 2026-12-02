@@ -263,6 +263,11 @@ func testPureCoreWorkspace(t *testing.T) {
 		removed.Cleanup == nil || !removed.Cleanup.Removed || len(removed.Uses) != 0 {
 		t.Fatalf("persisted workspace cleanup = %+v", removed)
 	}
+	current, err := st.TaskWorkspace(ctx, task.ReservedTodoID, "")
+	mustDo(t, err)
+	if current == nil || current.OperationID != removed.OperationID || current.Revision != removed.Revision || current.State != "removed" {
+		t.Fatalf("workspace head did not follow the cleaned operation: %+v", current)
+	}
 }
 
 func testPureCoreLarkInbox(t *testing.T) {
@@ -277,10 +282,13 @@ func testPureCoreLarkInbox(t *testing.T) {
 	f := externalRoutingFixture{Service: e.s, store: st, hub: e.f}
 	target := f.todo(t, "todo_topic", "topic_agent")
 	other := e.create("Other work")
+	peer := pureCoreEnv(t, st, e.f)
+	// Cache the rows before the first binding, so PostgreSQL must reject the duplicate.
+	peer.must(http.MethodGet, "/api/v1/todos/"+other.ID, "")
 	const chat, thread = "oc_release", "omt_release"
 	body := fmt.Sprintf(`{"channel":"feishu","chat_id":%q,"thread_id":%q}`, chat, thread)
 	e.must(http.MethodPut, "/api/v1/todos/"+string(target.ID)+"/thread", body)
-	if w := e.do(http.MethodPut, "/api/v1/todos/"+other.ID+"/thread", body); w.Code != http.StatusConflict {
+	if w := peer.do(http.MethodPut, "/api/v1/todos/"+other.ID+"/thread", body); w.Code != http.StatusConflict {
 		t.Fatalf("duplicate Lark topic = %d %s, want 409", w.Code, w.Body)
 	}
 	found, err := st.TodoOfThread(ctx, "feishu", chat, thread)
@@ -382,6 +390,10 @@ func testPureCoreParentAsk(t *testing.T) {
 	ask := prefix + viewRound(t, e.s, parent, prefix)
 	setTodosV2Enabled(t, e.s, true)
 	e = pureCoreEnv(t, st, e.f)
+	wrongRound := prefix + now.Add(-time.Second).Format(timeKeyLayout)
+	if w := answerTodoAsk(e.s, parent, wrongRound, `{"option":"Staged"}`); w.Code != http.StatusConflict {
+		t.Fatalf("old parent-row answer for a different round = %d %s, want 409", w.Code, w.Body)
+	}
 	w := answerTodoAsk(e.s, parent, ask, `{"option":"Staged"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("answer saved parent-row ask = %d %s", w.Code, w.Body)
