@@ -22,6 +22,9 @@ func TestLiveWorktree(t *testing.T) {
 	if os.Getenv("PERSONA_LIVE_WORKTREE") != "1" {
 		t.Skip("PERSONA_LIVE_WORKTREE=1 opens and removes a throwaway worktree workspace in herdr")
 	}
+	// TestMain points the package's herdr nowhere (#13549); this test is for the user's own, at herdr's default socket.
+	t.Setenv("HERDR_SOCKET_PATH", "")
+	t.Setenv("HERDR_SOCKET_PATH", herdr.SocketPath())
 	t.Setenv("GIT_AUTHOR_NAME", "Sample Dev")
 	t.Setenv("GIT_AUTHOR_EMAIL", "dev@example.com")
 	t.Setenv("GIT_COMMITTER_NAME", "Sample Dev")
@@ -77,7 +80,7 @@ func TestLiveWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("prepare: %+v", prep)
-	if prep.Root != repo || prep.RepoName != "live-repo" || prep.Branch != "main" || filepath.Base(prep.Path) != "live-repo" {
+	if prep.Root != resolved(t, repo) || prep.RepoName != "live-repo" || prep.Branch != "main" || filepath.Base(prep.Path) != "live-repo" {
 		t.Errorf("prepare = %+v", prep)
 	}
 
