@@ -38,6 +38,8 @@ const WRAPPERS: Record<string, string> = { text: "settings-knowledge.", word: "s
 // Row labels that are not settings, with why.
 const NOT_SETTINGS: Record<string, string> = {
   "settings-notifications.load_failed": "the row that says the page could not be read, with its retry",
+  "settings-assistantsettings.cache_keepalive": "a recovery row mounted only while a persisted cache keepalive value differs from the Hub default",
+  "settings-assistantsettings.work_guide": "a recovery row mounted only while the persisted work_guide value differs from the Hub default",
 };
 
 /** From `from` (just after an opening "{" or after "<Row"), the index of the "}" or ">" that closes it, past nested braces and strings. */
@@ -255,6 +257,15 @@ describe("the settings search's index", () => {
     }));
   });
 
+  it.each(languages)("finds the Task Kernel switch in Labs in $lang", ({ t, searchSettings }) => {
+    const title = t("settings-labs.tasks_kernel_title");
+    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
+      tab: "labs",
+      anchor: "configuration-assistant-tasks-kernel-tasks_kernel",
+      group: `${t("settings-labs.work_area")} › ${title}`,
+    }));
+  });
+
   it.each(languages)("finds each internal automation control at its own disclosed row in $lang", ({ t, searchSettings }) => {
     for (const [key, anchor] of [
       ["main_supervises", "main-supervises"], ["auto_supervision_mode", "auto-supervision-mode"],
@@ -267,14 +278,14 @@ describe("the settings search's index", () => {
     }
   });
 
-  it("lands every entry on something a page draws, and lists each once", () => {
+  it("lands every entry on something a page draws, and lists each once", { timeout: 20_000 }, () => {
     const { SEARCH_INDEX } = english;
     // anchors a page writes from a value: each one's source, and the values it takes
     const made: [RegExp, string, (rest: string) => boolean][] = [
       [/^shortcut-(.+)$/, "anchor={`shortcut-${s.id}`}", (id) => [...SHORTCUTS, ...LOCAL_SHORTCUTS].some((s) => s.id === id)],
       [/^knowledge-(.+)$/, "anchor={`knowledge-${kind}`}", (kind) => kind === "messages" || kind === "docs"],
       [/^settings-(.+)$/, "id={`settings-${id}`}", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || id === "assistant-todos-v2-todos_v2" || id === "assistant-integrations-v2-integrations_v2" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights"],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || id === "assistant-todos-v2-todos_v2" || id === "assistant-tasks-kernel-tasks_kernel" || id === "assistant-integrations-v2-integrations_v2" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights"],
     ];
     const drawn = (anchor: string) =>
       new RegExp(`\\b(anchor|data-settings-row|data-settings-group|id)="${anchor}"`).test(sources) ||

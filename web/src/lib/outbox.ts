@@ -32,6 +32,8 @@ export interface OutboxEntry {
   id: string;
   /** It went in another way (the prompt that started a conversation), not with `id`: only its words find it. */
   wordsOnly?: boolean;
+  /** The main Inbox handoff's server-added context refers to this item. */
+  inboxItemId?: string;
   text: string;
   images: OutboxImage[];
   at: number;
@@ -346,7 +348,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: e.images.length,
-      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind,
+      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
     }));
     if (hasImages) keptImages.set(storageKey, cloneImages(e.images));
     else keptImages.delete(storageKey);
@@ -722,9 +724,11 @@ export function startOutboxRechecks(): () => void {
 }
 
 /** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
-export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }) {
+export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[]; inboxItemId?: string }) {
   const key = outboxKey(mid, sid);
-  write(key, [...list(key), { id: uuid(), wordsOnly: true, text: out.text, images: out.images ?? [], at: Date.now(), state: "sent" }]);
+  write(key, [...list(key), {
+    id: uuid(), wordsOnly: true, text: out.text, images: out.images ?? [], inboxItemId: out.inboxItemId, at: Date.now(), state: "sent",
+  }]);
 }
 
 export function retryOutbox(mid: string, sid: string, id: string, clearDraft?: string): Promise<boolean> {

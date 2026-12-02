@@ -458,9 +458,9 @@ printf 'catalog placeholders preserved in all languages\n'
 
     def test_identical_release_retry_verifies_served_manifest(self):
         publisher = (ROOT / 'scripts/release/publish.sh').read_text()
-        start = publisher.index('curl -fsSL "$PERSONA_PUBLISH_URL/dl/latest.json"')
+        start = publisher.index('fetch_served_manifest "$OUT/served.json"')
         end = publisher.index('# Only current product names', start)
-        block = publisher[start:end].replace('curl -fsSL "$PERSONA_PUBLISH_URL/dl/latest.json" -o "$OUT/served.json" 2>/dev/null || : > "$OUT/served.json"', ':')
+        block = publisher[start:end].replace('fetch_served_manifest "$OUT/served.json"', ':')
         self.assertLess(publisher.index('for bin in "$OUT/bin"/personad-*'), publisher.index('if [ "$RETRY_SAME_BUILD" = 1 ]'))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

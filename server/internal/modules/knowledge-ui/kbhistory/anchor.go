@@ -66,6 +66,11 @@ func (c *historyAnchorsCache) since() time.Time {
 	return c.Years[len(c.Years)-1].Since
 }
 
+// covers says whether the cache finished gathering anchors back to cut.
+func (c *historyAnchorsCache) covers(cut time.Time) bool {
+	return c.Done && len(c.Years) > 0 && !cut.Before(c.since())
+}
+
 // reach makes the years go back to cut: the years missing are added, and one that was cut short is gathered again
 // from the start (its anchors found twice count once).
 func (c *historyAnchorsCache) reach(now, cut time.Time, zone *time.Location) {
@@ -80,6 +85,7 @@ func (c *historyAnchorsCache) reach(now, cut time.Time, zone *time.Location) {
 			c.Done = false
 		case y.Since.Before(c.Years[i].Since):
 			c.Years[i].Since, c.Years[i].Cursor, c.Years[i].Done = y.Since, "", false
+			c.Years[i].Hits, c.Years[i].Partial = 0, false
 			c.Done = false
 		}
 	}
@@ -155,7 +161,7 @@ func (d *historyDriver) gatherAnchors(ctx context.Context) error {
 	sel, ret := Selection(e)
 	days, need := 0, false
 	if u := Need(sel, ret, d.source, PlanChat{Kind: Unlisted}); u.Read {
-		days, need = u.Days, !cache.Done
+		days, need = u.Days, !cache.covers(e.CutoffFor(u.Days))
 	}
 	for _, r := range p.reading(sel, ret) {
 		if r.need.Whole {
@@ -349,12 +355,29 @@ func historySpan(a kb.PositionAnchor, span int) int64 {
 
 // historyWindows are the anchors' windows (historySpan on each side), merged where they overlap or touch, oldest first.
 func historyWindows(anchors []kb.PositionAnchor, span int) []historyWindow {
-	var out []historyWindow
-	for _, a := range anchors { // sorted by position
-		r := historySpan(a, span)
-		w := historyWindow{max(0, a.Pos-r), a.Pos + r}
-		if n := len(out); n > 0 && w.lo <= out[n-1].hi+1 {
-			out[n-1].hi = max(out[n-1].hi, w.hi)
+	if len(anchors) == 0 {
+		return nil
+	}
+	raw := make([]historyWindow, len(anchors))
+	for i, a := range anchors {
+		r := max(int64(0), historySpan(a, span))
+		hi := a.Pos + r
+		if a.Pos > math.MaxInt64-r {
+			hi = math.MaxInt64
+		}
+		raw[i] = historyWindow{lo: max(0, a.Pos-r), hi: hi}
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		if raw[i].lo != raw[j].lo {
+			return raw[i].lo < raw[j].lo
+		}
+		return raw[i].hi < raw[j].hi
+	})
+	out := raw[:1]
+	for _, w := range raw[1:] {
+		last := &out[len(out)-1]
+		if last.hi == math.MaxInt64 || w.lo <= last.hi+1 {
+			last.hi = max(last.hi, w.hi)
 			continue
 		}
 		out = append(out, w)
@@ -607,16 +630,27 @@ func (d *historyDriver) keepAnchorHits(ctx context.Context, e *kb.Engine, w hist
 	if err != nil {
 		return nil
 	}
+	cut := e.CutoffFor(w.need.Days)
 	var msgs []kb.SourceMessage
 	for _, a := range cache.Anchors {
-		if a.Chat == w.chat.ID && a.Message != nil {
-			m := *a.Message
-			if m.At.IsZero() {
-				m.At = a.At
-			}
-			m.Mine = m.Mine || a.Mine
-			msgs = append(msgs, m)
+		if a.Chat != w.chat.ID || a.Message == nil {
+			continue
 		}
+		if _, ok := historyAnchorKind(a, w.need); !ok {
+			continue
+		}
+		m := *a.Message
+		if m.At.IsZero() {
+			m.At = a.At
+		}
+		if !m.At.IsZero() && m.At.Before(cut) {
+			continue
+		}
+		m.Mine = m.Mine || a.Mine
+		if a.Mention && !historyMention(m) {
+			m.Mentioned = true
+		}
+		msgs = append(msgs, m)
 	}
 	saved := d.info.Media
 	d.info.Media = false // the chat cannot be read: nor can its images

@@ -61,6 +61,7 @@ describe("readable hub errors", () => {
   it("declares client features including counts_view and tool_views on REST requests unless overridden", async () => {
     expect(CLIENT_FEATURES).toContain("counts_view");
     expect(CLIENT_FEATURES).toContain("tool_views");
+    expect(CLIENT_FEATURES).toContain("urgent_call_ring"); // the hub rings this page and this browser for urgent calls (#20818)
     const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
     vi.stubGlobal("fetch", fetch);
     await api("/sessions/m/s/items", { token: "test-token" });
@@ -152,6 +153,19 @@ describe("readable hub errors", () => {
     expect(errorText("not found")).toBe("not found");
     expect(errorText(null)).toBe("null");
   });
+
+  // A busy translation model (429 model_busy, #20110) says when to ask again: the hub's words, and the seconds kept.
+  it.each([["7", 7], ["Wed, 02 Dec 2026 12:00:00 GMT", undefined], [null, undefined]] as const)(
+    "keeps Retry-After %s as seconds on the error", async (header, seconds) => {
+      const words = "The translation model is busy. Try again in a few seconds.";
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: "model_busy", error: words }),
+        { status: 429, headers: header === null ? {} : { "Retry-After": header } })));
+      const error = await api("/translate/message", { token: "test-token", method: "POST", json: {} }).catch((e: unknown) => e);
+      expect((error as ApiError).retryAfter).toBe(seconds);
+      expect((error as ApiError).code).toBe("model_busy");
+      expect(errorText(error)).toBe(words);
+    },
+  );
 
   it("leaves the original error available to callers and session-specific explanations", () => {
     const message = "transcript for session deadbeef not found";

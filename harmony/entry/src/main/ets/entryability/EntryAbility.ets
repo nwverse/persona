@@ -10,6 +10,7 @@ import { IntentSuggestionsService } from '../xiaoyi/IntentSuggestionsService';
 import { ShareReceiver } from '../xiaoyi/ShareReceiver';
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want, common } from '@kit.AbilityKit';
 import type { Configuration } from '@kit.AbilityKit';
+import { rpc } from '@kit.IPCKit';
 import { window } from '@kit.ArkUI';
 import { Strings } from '../design/Strings';
 import { ClientModel, client } from '../models/ClientModel';
@@ -22,6 +23,17 @@ import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { parseShortcutWant, resolveShortcutRoute } from '../core/NativeShortcuts';
+import { clearShortcutsOnForget, syncShortcutsOnStatus } from '../platform/NativeShortcutsSync';
+import { nativeHandPreference } from '../platform/NativeHandPreference';
+import { nativeReadAloud } from '../platform/NativeReadAloud';
+import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
+import { refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+
+class WidgetCallParcelable implements rpc.Parcelable {
+  marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
+  unmarshalling(_dataIn: rpc.MessageSequence): boolean { return true; }
+}
 
 function clearXiaoYiSuggestionsOnForget(_hubId: string, context: common.Context): Promise<void> {
   return IntentSuggestionsService.clearAll(context);
@@ -44,7 +56,16 @@ export default class EntryAbility extends UIAbility {
     XiaoYiRuntimeContext.bind(this.context);
     ClientModel.registerForgetHook(clearXiaoYiSuggestionsOnForget);
     ClientModel.registerStatusHook(syncXiaoYiSuggestionsOnStatus);
+    ClientModel.registerForgetHook(clearShortcutsOnForget);
+    ClientModel.registerStatusHook(syncShortcutsOnStatus);
     phoneTextSize.attach(this.context);
+    nativeHandPreference.attach(this.context).catch(() => {});
+    try {
+      this.callee.on('refreshWidget', (_data: rpc.MessageSequence): rpc.Parcelable => {
+        refreshWidgetFromModelNow(this.context, client).catch(() => {});
+        return new WidgetCallParcelable();
+      });
+    } catch (_) {}
     nativeEnvironment.update(this.context.config);
     Strings.bind(this.context.resourceManager);
     deviceLook.initialize(this.context).catch(() => { deviceLook.error = 'device_look_storage_failed'; });
@@ -77,6 +98,12 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       this.shareGeneration++;
+      const shortcutId = parseShortcutWant(params);
+      if (shortcutId) {
+        const decided = resolveShortcutRoute(shortcutId);
+        this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [decided.dest]));
+        return;
+      }
       const widgetDest = params['personaWidgetDest'];
       if (widgetDest === 'assistant' || widgetDest === 'todos' || widgetDest === 'usage') {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
@@ -144,9 +171,11 @@ export default class EntryAbility extends UIAbility {
     stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
   }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
-  onBackground(): void { nativeEnvironment.foreground = false; NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
+  onBackground(): void { nativeEnvironment.foreground = false; nativeHandPreference.onBackground(); nativeHarmonyShare.suspend(); NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
   onForeground(): void {
     phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
+    nativeHandPreference.onForeground();
+    nativeHarmonyShare.resume();
     nativeEnvironment.foreground = true;
     nativeMeetingServices.initialize(this.context).catch(() => {});
     nativeEnvironment.update(this.context.config);
@@ -159,5 +188,5 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => { if (this.visible && epoch === this.lifecycle) client.error = 'failed'; });
     deviceFeatures.foreground().catch(() => {});
   }
-  onDestroy(): void { this.destroyed = true; this.shareGeneration++; IntentSuggestionsService.resetSchedule(); phoneTextSize.detach(); nativeEnvironment.foreground = false; nativeLiveView.stopNow().catch(() => {}); NativeDictation.cancelActive(); nativeEnvironment.unbindWindow(); this.visible = false; this.lifecycle++; this.pendingNotification = undefined; this.pendingXiaoYiRoute = ''; deviceLook.bind(undefined).catch(() => {}); KnowledgeRecording.backgroundAll().catch(() => {}); deviceFeatures.background().catch(() => {}); client.shutdown().catch(() => {}); }
+  onDestroy(): void { this.destroyed = true; this.shareGeneration++; try { this.callee.off('refreshWidget'); } catch (_) {} IntentSuggestionsService.resetSchedule(); phoneTextSize.detach(); nativeHandPreference.detach(); nativeHarmonyShare.unregisterAll(); nativeReadAloud.shutdown().catch(() => {}); nativeEnvironment.foreground = false; nativeLiveView.stopNow().catch(() => {}); NativeDictation.cancelActive(); nativeEnvironment.unbindWindow(); this.visible = false; this.lifecycle++; this.pendingNotification = undefined; this.pendingXiaoYiRoute = ''; deviceLook.bind(undefined).catch(() => {}); KnowledgeRecording.backgroundAll().catch(() => {}); deviceFeatures.background().catch(() => {}); client.shutdown().catch(() => {}); }
 }

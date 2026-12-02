@@ -9,6 +9,7 @@
   "name_agent_triage": "Session triage",
   "name_info_tag": "Information tagging",
   "name_capture_sort": "Quick capture sorting",
+  "name_timeline_importance": "Timeline important turns",
   "name_agent_delegate": "Answering agents' questions",
   "name_inbox_draft": "Draft replies",
   "name_translate": "Text and mail translation",
@@ -41,6 +42,7 @@
   "desc_agent_triage": "Reads why an agent stopped: finished, waiting on something, or needing you.",
   "desc_info_tag": "Tags what a conversation says with categories such as health or money, so it is used only where it fits.",
   "desc_capture_sort": "Sorts what you jot down quickly into one of your spaces and tags its categories, in one short call.",
+  "desc_timeline_importance": "Identifies turns that set direction or reach a conclusion for chat timeline highlights. Runs only while Timeline highlights is turned on.",
   "desc_inbox_draft": "Drafts a reply for you to review and send.",
   "desc_translate": "Translates text and mail on its own model, using a low-cost default.",
   "desc_kb_compress": "Compresses long chats and tags them for the knowledge base.",
@@ -173,5 +175,12 @@
   "err_lark_agent_launcher": "Lark /agent requires a headless-compatible launcher (such as Claude Code, Codex, or an assistant-capable runtime) or a Messages API connection.",
   "status_circuit_open": "High failure rate ({failures}/{calls}): temporarily paused until {until}",
   "status_circuit_open_fallback": "High failure rate ({failures}/{calls}): routing to {fallback} until {until}",
-  "status_circuit_half_open": "Probing recovery after {failures}/{calls} recent failures"
+  "status_circuit_half_open": "Probing recovery after {failures}/{calls} recent failures",
+  "perm_source_explicit": "Set specifically for {purpose}",
+  "perm_source_parent": "Inherited from {parent}",
+  "perm_source_safety_boundary": "Safety boundary (never inherits Full access)",
+  "perm_source_global_default": "Global default permission",
+  "perm_source_implicit_bypass": "Implicit fallback (no Global default set)",
+  "perm_source_launcher_default": "Launcher default",
+  "err_permission_mode_meeting_room": "In-meeting conversations run as a restricted guest and do not use permission mode"
 }

@@ -249,3 +249,66 @@ func TestPathsFollowTheNodesAddresses(t *testing.T) {
 		t.Fatal("still listening while the firewall blocks")
 	}
 }
+
+func TestDirectFallsBackToEphemeralPortWhenRememberedPortIsTaken(t *testing.T) {
+	r := newDirectRig(t)
+	local, _ := screenSharing(t)
+	s, relay := r.reg.Open("pair1", local)
+	defer s.End()
+	p := newPhone(t, true)
+	p.carry(relay)
+	first := readPaths(t, p.next(TypePaths))
+	if len(first.Candidates) != 1 || first.Port == 0 {
+		t.Fatalf("initial paths: %+v", first)
+	}
+
+	// Block the firewall so Direct closes its listener while keeping the remembered port.
+	r.mu.Lock()
+	r.block = true
+	r.mu.Unlock()
+	blocked := readPaths(t, p.next(TypePaths))
+	if blocked.Unavailable != "firewall" || blocked.Port != 0 {
+		t.Fatalf("blocked paths: %+v", blocked)
+	}
+
+	// Another process claims the remembered port before the firewall unblocks.
+	hog, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(first.Port)))
+	if err != nil {
+		t.Fatalf("claim remembered port %d: %v", first.Port, err)
+	}
+	defer hog.Close()
+
+	r.mu.Lock()
+	r.block = false
+	r.mu.Unlock()
+	recovered := readPaths(t, p.next(TypePaths))
+	if recovered.Unavailable != "" || len(recovered.Candidates) != 1 || recovered.Port == 0 || recovered.Port == first.Port {
+		t.Fatalf("recovered paths stayed wedged on taken port %d: %+v", first.Port, recovered)
+	}
+
+	dc, err := dialDirect(t, recovered, []string{ALPN})
+	if err != nil {
+		t.Fatalf("dial recovered direct route on port %d: %v", recovered.Port, err)
+	}
+	direct := p.carry(dc)
+	direct.send(TypeAttach, attachBody(recovered.Token))
+	if m := p.next(TypeAttached); m.via != direct {
+		t.Fatal("attached came on another transport")
+	}
+	dc.Close()
+
+	// If listeners rebind onto a new port while the candidate list stays the same, watch must notify open sessions.
+	r.d.mu.Lock()
+	r.d.closeListenersLocked()
+	hog2, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(recovered.Port)))
+	r.d.mu.Unlock()
+	if err != nil {
+		t.Fatalf("claim second port %d: %v", recovered.Port, err)
+	}
+	defer hog2.Close()
+
+	rebound := readPaths(t, p.next(TypePaths))
+	if len(rebound.Candidates) != 1 || rebound.Port == 0 || rebound.Port == recovered.Port {
+		t.Fatalf("rebound paths with unchanged candidates: %+v (prev port %d)", rebound, recovered.Port)
+	}
+}

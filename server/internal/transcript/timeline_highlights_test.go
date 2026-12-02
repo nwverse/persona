@@ -151,15 +151,19 @@ func TestCompactUserInputsWithHighlightsColdParityAndNoPageBackfill(t *testing.T
 		}
 	}
 	// Spot-check specific turns:
-	if !reflect.DeepEqual(gotCold.Inputs[1].Marks, []string{proto.MarkStarred, proto.MarkDelivered}) || gotCold.Inputs[1].ChangedFiles != 1 {
+	// Turn 2 edited a file (must NOT mark delivered or changed_files), but its assistant reply a-02#1 is starred.
+	if !reflect.DeepEqual(gotCold.Inputs[1].Marks, []string{proto.MarkStarred}) || gotCold.Inputs[1].ChangedFiles != 0 {
 		t.Fatalf("turn 2 marks=%v changed=%d", gotCold.Inputs[1].Marks, gotCold.Inputs[1].ChangedFiles)
 	}
-	if !reflect.DeepEqual(gotCold.Inputs[3].Marks, []string{proto.MarkError}) {
-		t.Fatalf("turn 4 marks=%v", gotCold.Inputs[3].Marks)
+	// Turn 4 hit an API error (process noise; must NOT mark error).
+	if len(gotCold.Inputs[3].Marks) != 0 {
+		t.Fatalf("turn 4 API error must not mark turn: %v", gotCold.Inputs[3].Marks)
 	}
+	// Turn 6 had a failing tool_result (must NOT mark error).
 	if len(gotCold.Inputs[5].Marks) != 0 {
 		t.Fatalf("turn 6 tool_result error must not mark turn: %v", gotCold.Inputs[5].Marks)
 	}
+	// Turn 19 resolved an AskUserQuestion decision card.
 	if !reflect.DeepEqual(gotCold.Inputs[18].Marks, []string{proto.MarkDecision}) {
 		t.Fatalf("turn 19 marks=%v", gotCold.Inputs[18].Marks)
 	}

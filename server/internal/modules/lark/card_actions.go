@@ -161,14 +161,6 @@ const botBatchReplayWindow = 15 * time.Second
 
 const batchDoneMaxEntries = 256
 
-type batchPressState int
-
-const (
-	batchPressRun batchPressState = iota
-	batchPressInFlight
-	batchPressReplayed
-)
-
 func batchReplayKey(mid string, a *botcard.CardAction) string {
 	if mid == "" || a == nil {
 		return ""
@@ -181,9 +173,11 @@ func batchReplayKey(mid string, a *botcard.CardAction) string {
 	return mid + "|" + hex.EncodeToString(sum[:8])
 }
 
-func (s core) acquireBatchCard(mid, replayKey string) batchPressState {
+// acquireBatchCard claims the card for one press. It returns "" when the press may run, or the toast text key that
+// answers a press that must not (one already working, or a completed press replayed).
+func (s core) acquireBatchCard(mid, replayKey string) string {
 	if mid == "" {
-		return batchPressRun
+		return ""
 	}
 	now := s.fbot().clock()
 	window := s.timing("batch_replay_window")
@@ -193,7 +187,7 @@ func (s core) acquireBatchCard(mid, replayKey string) batchPressState {
 		s.t.batchInFlight = map[string]bool{}
 	}
 	if s.t.batchInFlight[mid] {
-		return batchPressInFlight
+		return "assistant-feishu_cards.working_on_it"
 	}
 	if replayKey != "" && window > 0 && len(s.t.batchDone) > 0 {
 		for k, at := range s.t.batchDone {
@@ -202,11 +196,11 @@ func (s core) acquireBatchCard(mid, replayKey string) batchPressState {
 			}
 		}
 		if at, ok := s.t.batchDone[replayKey]; ok && now.Sub(at) < window {
-			return batchPressReplayed
+			return "assistant-feishu_cards.already_handled"
 		}
 	}
 	s.t.batchInFlight[mid] = true
-	return batchPressRun
+	return ""
 }
 
 func (s core) finishBatchCard(mid, replayKey string, completed bool) {
@@ -257,11 +251,8 @@ func (s core) batchDecideAction(ctx context.Context, a *botcard.CardAction) *bot
 	l := s.botLang(ctx)
 	mid := a.Context.MessageID
 	replayKey := batchReplayKey(mid, a)
-	switch s.acquireBatchCard(mid, replayKey) {
-	case batchPressInFlight:
-		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
-	case batchPressReplayed:
-		return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+	if busy := s.acquireBatchCard(mid, replayKey); busy != "" {
+		return toast("info", i18n.T(l, busy))
 	}
 	done := make(chan *botcard.CardResponse, 1)
 	s.t.workers.Add(1)
@@ -508,7 +499,15 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			restore(ctx)
 			return toast("error", clip(oneLine(o.err.Error()), 80))
 		case !o.ok:
-			return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+			// Not taken: answered elsewhere while this press was out, as a late press can be. The card left the records
+			// above, so its interaction.ended finds nothing to close (#12499): put it back while it still waits, else
+			// close it here as handled, its buttons gone.
+			lost := i18n.T(l, "assistant-feishu_cards.already_handled")
+			if restore(ctx) {
+				return toast("info", lost)
+			}
+			return &botcard.CardResponse{Toast: &botcard.Toast{Type: "info", Content: lost},
+				Card: s.answeredCard(ctx, ix, i18n.T(l, "assistant-feishu_cards.handled")).Raw()}
 		}
 		return &botcard.CardResponse{Toast: &botcard.Toast{Type: "success", Content: how}, Card: s.answeredCard(ctx, ix, how).Raw()}
 	case <-time.After(s.timing("card_answer_wait")):

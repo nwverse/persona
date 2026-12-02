@@ -38,6 +38,8 @@ extension Theme {
         static let backgroundWaiting = "clock.fill"
         /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
         static let byState = "circle.grid.2x1"
+        /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
+        static let fixedOrder = listView
         /// Agents grouped by the app they run in (the Agents list's By App, #3756).
         static let byApp = "macwindow"
         static let muted = "bell.slash.fill"
@@ -217,6 +219,8 @@ extension Theme {
         /// The dictation bar's stop: the words go into the draft, nothing is sent (`DictationBar`).
         static let stopDictating = interrupt
         static let stopLoop = "stop.circle"
+        /// Stop a reply's translation while it comes in (#20662): Translate's place while it runs.
+        static let stopTranslating = interrupt
         static let run = "play.fill"
         /// Resume a stopped Agent in a terminal on its computer (#5521): the web's Resume shows the same play mark.
         static let resume = run
@@ -355,6 +359,8 @@ extension Theme {
         /// Forward in a page's history (the link panel's web view).
         static let forward = "chevron.forward"
         static let expand = "chevron.down"
+        /// How a reply's translation shows, the menu beside Translate (#20662): the web's chevron there.
+        static let translationDisplay = expand
         static let collapse = "chevron.up"
         /// All of the lines hidden between a diff's hunks shown at once (UI version 5's `context`, #827): arrows out of a line.
         static let unfoldLines = "arrow.up.and.line.horizontal.and.arrow.down"

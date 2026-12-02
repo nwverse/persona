@@ -745,7 +745,8 @@ from colliding with its buttons.
   down (`LiftLayout.handle`), and it scrolls once it has moved (`LiftLayout.moved`), not as soon as it is touched at an edge.
 - **XCUITest sees no child of a `.combine` element.** A lifted message combined into one element has no static texts to find; the long
   one is `.contain` (VoiceOver can then go through its parts, which scrolls it), and `isHittable` on its first line is what tells whether
-  something else is drawn over it.
+  something else is drawn over it. Not every `.combine` element hides them: BeautifulUI's start error line (an icon and a `Text`) is
+  listed with its parts under it, its `Text` with the same label (testing.md, #19633).
 
 ## Fog under the chat's footer (#3696)
 
@@ -3446,3 +3447,11 @@ it recursively in Swift, and re-serialized it with `JSONSerialization.data(withJ
   512 KB worker thread. Scrub them with an iterative heap-backed JSON scanner (`DevMetrics.scrubbed(_:)`), skip payloads
   already on disk before scrubbing, and run `jsonRepresentation()` on a larger-stack worker thread (`DevModeTests` tests
   a 600-frame `callStackTree` on a 512 KB `pthread`).
+
+## A bar under a list loses height to it when the keyboard is up (2026-12-01, #19500)
+
+In a `VStack` holding a `List` and a bar under it (a space's composer, its failed first message and privacy line), the
+stack offers the less flexible bar only part of the height first; with the keyboard up the page is short, and the bar's
+text was cut to one line with an ellipsis (the Liquid Glass start error, then the privacy line). Give the bar
+`.layoutPriority(1)`, so the list, which scrolls, gives up the height, and keep a reason that must be read whole with
+`.fixedSize(horizontal: false, vertical: true)`, as the BeautifulUI note already did.

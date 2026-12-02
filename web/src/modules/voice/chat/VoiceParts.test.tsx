@@ -8,6 +8,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Session } from "../../../lib/types";
 import type { VoiceProbe } from "../support";
+import { voiceCalls } from "../calls";
+import { requestVoiceCall } from "../../../lib/voice-request";
 import { useVoiceEntry, type VoiceOffer } from "./VoiceParts";
 
 const probe: VoiceProbe = {
@@ -85,5 +87,40 @@ describe("the composer's voice entry", () => {
     });
     act(() => (offered as VoiceOffer).onClick());
     expect(document.body.querySelector('[data-testid="voice-unavailable"]')).not.toBeNull();
+  });
+
+  // #20622: a call goes on while its conversation's page is away, so another chat's button may be tapped during it; as on
+  // the iPhone, it asks before it ends that call, and its confirm starts this one inside its own click
+  it("asks before ending a call live with another conversation, and calls at once when none is", async () => {
+    const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+    act(() => root.render(<Entry session={chat()} />));
+    act(() => (offered as VoiceOffer).onClick());
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0][0]).toMatchObject({ label: "Persona" });
+    const live = vi.spyOn(voiceCalls, "liveLabel", "get").mockReturnValue("Codex");
+    act(() => (offered as VoiceOffer).onClick());
+    expect(start).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="voice-replace"]')).not.toBeNull());
+    expect(document.body.querySelector('[data-testid="voice-replace"]')!.textContent).toContain("Codex");
+    const buttons = [...document.body.querySelectorAll("button")].filter((b) => b.closest('[role="dialog"]'));
+    act(() => buttons.at(-1)!.click());
+    expect(start).toHaveBeenCalledTimes(2);
+    live.mockRestore();
+    start.mockRestore();
+  });
+
+  // #20818: an urgent call answered, or a missed one called back, asks for a call in its conversation from outside
+  it("starts a call asked for from outside the page, once, in its own conversation only", () => {
+    const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+    const c = chat();
+    requestVoiceCall(c.machine_id, "another-conversation");
+    act(() => root.render(<Entry session={c} />));
+    expect(start).not.toHaveBeenCalled();
+    act(() => requestVoiceCall(c.machine_id, c.session_id));
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0][0]).toMatchObject({ mid: c.machine_id, sid: c.session_id, label: "Persona" });
+    act(() => root.render(<Entry session={chat({ title: "again" })} />));
+    expect(start).toHaveBeenCalledTimes(1);
+    start.mockRestore();
   });
 });

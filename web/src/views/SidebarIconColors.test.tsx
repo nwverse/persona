@@ -48,8 +48,8 @@ const MENU_PAGES = { 定时任务: "routines", 知识库: "kb", 机器: "machine
 const EXTENSIONS = ["Garden", "Notes", "Odd"];
 const hues = () => [...host.querySelectorAll<HTMLElement>("[style]")].map((el) => el.style.color).filter((c) => c.includes("--hue-"));
 function DrawerPages({ active = "home" }: { active?: string }) {
-  const { pages, more } = useNavPages();
-  return <NavGrid pages={pages} more={more} activeKey={active} go={() => () => {}} />;
+  const { all } = useNavPages();
+  return <NavGrid pages={all} activeKey={active} go={() => () => {}} />;
 }
 
 beforeEach(() => {

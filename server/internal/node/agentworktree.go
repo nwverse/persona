@@ -99,6 +99,7 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 		if err := n.addWorktree(ctx, repo.root, dest, args...); err != nil {
 			return res, refusal("worktree_failed", gitFailure(err), nil)
 		}
+		n.worktreeLocalFiles(ctx, repo.root, dest)
 		return proto.WorktreeAdded{Path: dest, Branch: b, Root: repo.root}, nil
 	}
 	return res, noAgentBranch(ctx)

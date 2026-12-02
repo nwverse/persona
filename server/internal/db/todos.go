@@ -436,6 +436,7 @@ type TodoEdit struct {
 	Title, Notes *string
 	InboxItem    *string
 	Done         *bool
+	Quiet        *bool
 	// CloseGuard reads the caller's current in-memory close protections while the edit can still be rolled back.
 	// It must not access the database.
 	CloseGuard func() error
@@ -480,6 +481,9 @@ func (e TodoEdit) Apply(cur *TodoRow, at time.Time) {
 	}
 	if e.Notes != nil {
 		cur.Notes = *e.Notes
+	}
+	if e.Quiet != nil {
+		cur.Quiet = *e.Quiet
 	}
 	if e.Done != nil {
 		if *e.Done {
@@ -599,11 +603,12 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	_, err = tx.Exec(ctx, `UPDATE todos SET title = $2, notes = $3, updated_at = $4,
 		due_at = $5, due_date = $6, remind_at = $7, reminded_at = $8,
 		priority = $9, project = $10, origin = $11, part_of = $12, after_ids = $13, inbox_item = $14,
-		require_accepted_after = $15, responsible = $16, audience = $17, direction_id = $18, item_type = $19, direction_stored = direction_stored OR $20
+		require_accepted_after = $15, responsible = $16, audience = $17, direction_id = $18, item_type = $19,
+		direction_stored = direction_stored OR $20, quiet = $21
 		WHERE id = $1`,
 		cur.ID, cur.Title, cur.Notes, cur.UpdatedAt, cur.DueAt, cur.DueDate, cur.RemindAt, cur.RemindedAt,
 		cur.Priority, cur.Project, cur.Origin, cur.PartOf, nonNilIDs(cur.After), cur.InboxItem,
-		cur.RequireAcceptedAfter, resp, cur.Audience, cur.DirectionID, nullableItemType(cur.ItemType), e.DirectionID != nil)
+		cur.RequireAcceptedAfter, resp, cur.Audience, cur.DirectionID, nullableItemType(cur.ItemType), e.DirectionID != nil, cur.Quiet)
 	if err != nil {
 		return nil, err
 	}
@@ -914,19 +919,23 @@ func CloseMergedTodoTx(ctx context.Context, tx pgx.Tx, source, target string, at
 	return row, err
 }
 
-// DeleteTodo deletes a todo by id. Cascading deletes remove its todo_agents.
+// DeleteTodo removes a todo and its owned rows. Incoming prerequisite edges keep
+// their target_ref, and prior settlements for waiting dependents become invalid.
 func (d *DB) DeleteTodo(ctx context.Context, id string) error {
-	var deleted bool
-	err := d.pool.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
-		remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after ON CONFLICT DO NOTHING)
-		SELECT EXISTS (SELECT 1 FROM removed)`, id).Scan(&deleted)
-	if err != nil {
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		var deleted bool
+		err := tx.QueryRow(ctx, `WITH removed AS (DELETE FROM todos WHERE id = $1 RETURNING id, require_accepted_after),
+			remembered AS (INSERT INTO deleted_request_gates (id) SELECT id FROM removed WHERE require_accepted_after ON CONFLICT DO NOTHING)
+			SELECT EXISTS (SELECT 1 FROM removed)`, id).Scan(&deleted)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return ErrTodoNotFound
+		}
+		_, err = reactivateSatisfiedTodoDoneDependentsTx(ctx, tx, id, nil, time.Now().UTC())
 		return err
-	}
-	if !deleted {
-		return ErrTodoNotFound
-	}
-	return nil
+	})
 }
 
 func (d *DB) DeletedRequestGates(ctx context.Context) (map[string]bool, error) {

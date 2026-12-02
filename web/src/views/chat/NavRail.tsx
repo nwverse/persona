@@ -23,6 +23,7 @@ import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import type { QuestionMark, QuestionState } from "../../lib/question-states";
 import { HighlightMarkPills, HighlightShapeGlyph, highlightMarkLabel, highlightOriginLabel } from "./TimelineHighlightsShape";
+import type { TurnStarControl } from "./timeline-star";
 import "./nav-rail.css";
 
 interface PreviewSelection { id: string; origin: "pointer" | "keyboard" | "drag" }
@@ -50,10 +51,9 @@ const FILTER_OPTIONS: { id: HighlightFilter; labelKey: string; mark?: HighlightM
   { id: "all", labelKey: "filter_all" },
   { id: "important", labelKey: "filter_important" },
   { id: "needs_you", labelKey: "filter_needs_you", mark: "needs_you" },
-  { id: "error", labelKey: "filter_error", mark: "error" },
   { id: "starred", labelKey: "filter_starred", mark: "starred" },
   { id: "decision", labelKey: "filter_decision", mark: "decision" },
-  { id: "delivered", labelKey: "filter_delivered", mark: "delivered" },
+  { id: "conclusion", labelKey: "filter_conclusion", mark: "conclusion" },
 ];
 
 const stateWord = (state: QuestionState) => t(`chat-navrail.state_${state}`);
@@ -63,8 +63,20 @@ export const NAV_RAIL_OBSERVER_MS = 250;
 
 function labelOf(tick: NavRailTick): string {
   if (tick.preview) return tick.preview;
+  if (tick.comments?.length) return tick.comments.join(" · ");
   if (tick.attachmentsOnly) return t("chat-navrail.attachments", { count: tick.attachmentsOnly });
   return !tick.answerExcerpt && tick.ordinal ? t("chat-navrail.input", { index: tick.ordinal }) : "";
+}
+
+function accessibleLabelOf(tick: NavRailTick): string {
+  const comments = tick.comments ?? [];
+  if (tick.preview && comments.length) {
+    return `${tick.preview} (${t("chat-navrail.comment_count", { count: comments.length })}: ${comments.join(" · ")})`;
+  }
+  if (comments.length && !tick.preview) {
+    return `${t("chat-navrail.comment_count", { count: comments.length })}: ${comments.join(" · ")}`;
+  }
+  return labelOf(tick);
 }
 
 function highlightSummaryWords(tick: NavRailTick): string {
@@ -72,7 +84,7 @@ function highlightSummaryWords(tick: NavRailTick): string {
   const origin = highlightOriginLabel(tick.origin);
   if (origin) parts.push(origin);
   for (const mark of normalizeHighlightMarks(tick.marks)) {
-    parts.push(highlightMarkLabel(mark, tick.changedFiles));
+    parts.push(highlightMarkLabel(mark));
   }
   return parts.join(", ");
 }
@@ -134,7 +146,7 @@ function isTailOnlyMutation(
   return true;
 }
 
-export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, reset, marks, highlights = false }: {
+export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, reset, marks, highlights = false, turnStar }: {
   ticks: NavRailTick[];
   total?: number;
   scroller: HTMLDivElement | null;
@@ -147,6 +159,8 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
   marks?: ReadonlyMap<string, QuestionMark>;
   /** Experimental Labs timeline highlights (#18813, #18867). When false, renders pixel-identically to the baseline rail. */
   highlights?: boolean;
+  /** Optional one-click Star / Unstar resolver for the preview card when timeline_highlights is enabled (#19893). */
+  turnStar?: (tick: NavRailTick, nextTickSeq?: number) => TurnStarControl | undefined;
 }) {
   const finePointer = useFinePointer();
   /** A touch screen's rail: with question states or when timeline highlights is enabled. */
@@ -440,18 +454,24 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
   const requestAt = previewBase ? positions.get(previewBase.id) ?? -1 : -1;
   const previewRead = previewAt?.(requestAt);
   const previewTick = previewBase && withInputPreview(previewBase, previewRead?.excerpt);
+  const previewNextSeq = requestAt >= 0 && requestAt + 1 < ticks.length ? ticks[requestAt + 1].seq : undefined;
+  const previewStar = highlights && previewTick && turnStar ? turnStar(previewTick, previewNextSeq) : undefined;
   const currentIndex = indexOf(pending ?? active);
   const focusedIndex = previewSlot ? previewIndex : indexOf(pending);
   const focusTarget = previewSlot?.id ?? (shownSlots.some((slot) => slot.id === active) ? active : shownSlots.at(-1)?.id);
   const previewMark = markOf(previewTick);
-  const previewTitle = previewTick && labelOf(previewTick);
+  const previewComments = previewTick?.comments ?? [];
+  const hasPreviewComments = previewComments.length > 0;
+  const isCommentOnly = hasPreviewComments && !previewTick?.preview;
+  const previewTitle = previewTick && !isCommentOnly ? labelOf(previewTick) : "";
+  const previewAccessible = previewTick ? accessibleLabelOf(previewTick) : "";
   const previewAnswer = previewTick?.answerExcerpt ?? "";
   const previewHighlightWords = highlights && previewTick ? highlightSummaryWords(previewTick) : "";
   const announcement = preview?.origin === "keyboard"
     ? previewTick
       ? t("chat-navrail.selection", {
         index: previewTick.ordinal ?? previewIndex + 1, count: total ?? ticks.length,
-        preview: previewTitle || previewAnswer, answer: previewTitle ? previewAnswer : "",
+        preview: previewAccessible || previewAnswer, answer: previewAccessible ? previewAnswer : "",
       })
       : previewBucket
         ? t("chat-navrail.bucket_range", { start: previewBucket.startOrdinal, end: previewBucket.endOrdinal, count: previewBucket.count })
@@ -601,7 +621,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
       onFocus={(e) => {
         if (selected.current || drag.current) return;
         const targetEl = e.target as HTMLElement;
-        if (targetEl.closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow]")) return;
+        if (targetEl.closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow], [data-nav-preview-star], [data-nav-bucket-expand]")) return;
         const button = targetEl.closest<HTMLElement>("[data-tick]");
         const id = (button && displaySlots[Number(button.dataset.tick)]?.id) || active || displaySlots.at(-1)?.id;
         if (id) pick(id, "keyboard");
@@ -626,7 +646,13 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
           setFilterOpen(false);
           return;
         }
-        if ((e.target as HTMLElement).closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow]")) {
+        if ((e.target as HTMLElement).closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow], [data-nav-preview-star], [data-nav-bucket-expand]")) {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            stopDrag();
+            dismissPreview();
+          }
           return;
         }
         const old = indexOf(preview?.id ?? active);
@@ -888,7 +914,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
               const isPreview = i === focusedIndex;
               const emphasized = isCurrent || tick.id === pending;
               const q = markOf(tick);
-              const baseLabel = t("chat-navrail.jump", { index: tick.ordinal ?? i + 1, preview: labelOf(tick) || tick.answerExcerpt || "" });
+              const baseLabel = t("chat-navrail.jump", { index: tick.ordinal ?? i + 1, preview: accessibleLabelOf(tick) || tick.answerExcerpt || "" });
               const qLabel = q ? t(q.follows ? "chat-navrail.jump_follow_state" : "chat-navrail.jump_state", { label: baseLabel, state: stateWord(q.state) }) : baseLabel;
 
               if (!highlights) {
@@ -966,7 +992,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
                     <span
                       aria-hidden
                       data-nav-shape={spec.shape}
-                      className={cx("nav-hl-shape", geom.primary === "decision" ? "nav-hl-shape-decision" : `nav-hl-shape-${spec.tone}`)}
+                      className={cx("nav-hl-shape", `nav-hl-shape-${spec.tone}`)}
                     >
                       <HighlightShapeGlyph shape={spec.shape} size={5} />
                     </span>
@@ -1043,14 +1069,106 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
                 <span>{highlightOriginLabel(previewTick.origin) ?? previewTick.origin}</span>
               </div>
             )}
-            {(previewTitle || previewMark) && (
-              <div className="flex items-baseline gap-2">
-                {previewTitle && <p data-nav-preview-title className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{previewTitle}</p>}
-                {previewMark && <p data-nav-preview-state className="max-w-1/2 shrink-0 truncate text-xs text-ink-3">{previewMark.follows ? t("chat-navrail.follow_state", { state: stateWord(previewMark.state) }) : stateWord(previewMark.state)}</p>}
-              </div>
+            {isCommentOnly ? (
+              <>
+                <div className="nav-preview-comment-head">
+                  <span data-nav-preview-comment-badge className="nav-preview-comment-badge">
+                    <Icon name="chat" size={11} className="shrink-0" />
+                    <span>{t("chat-navrail.comment_count", { count: previewComments.length })}</span>
+                  </span>
+                  {previewMark && <p data-nav-preview-state className="max-w-1/2 shrink-0 truncate text-xs text-ink-3">{previewMark.follows ? t("chat-navrail.follow_state", { state: stateWord(previewMark.state) }) : stateWord(previewMark.state)}</p>}
+                  {previewStar && (
+                    <button
+                      type="button"
+                      data-nav-preview-star
+                      aria-pressed={previewStar.starred}
+                      aria-busy={previewStar.pending || undefined}
+                      aria-label={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                      title={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                      disabled={previewStar.pending || previewStar.disabled}
+                      className="nav-hl-star-btn ml-auto"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        previewStar.toggle();
+                      }}
+                    >
+                      <Icon name="star" size={13} className={previewStar.starred ? "fill-current" : undefined} />
+                    </button>
+                  )}
+                </div>
+                {previewComments.length === 1 ? (
+                  <p data-nav-preview-title className="nav-preview-comment-primary">{previewComments[0]}</p>
+                ) : (
+                  <div data-nav-preview-comments className="nav-preview-comments nav-preview-comments-solo">
+                    <div className="nav-preview-comment-list">
+                      {previewComments.slice(0, 2).map((note, idx) => (
+                        <div key={idx} data-nav-preview-comment-item className="nav-preview-comment-item">
+                          <span aria-hidden className="nav-preview-comment-index">{idx + 1}</span>
+                          <p data-nav-preview-title={idx === 0 ? "" : undefined} className={cx("nav-preview-comment-text nav-preview-comment-clamp-1", idx === 0 && "nav-preview-comment-text-lead")}>{note}</p>
+                        </div>
+                      ))}
+                    </div>
+                    {previewComments.length > 2 && (
+                      <p data-nav-preview-comment-more className="nav-preview-comment-more">{t("chat-navrail.comment_more", { count: previewComments.length - 2 })}</p>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                {(previewTitle || previewMark || previewStar) && (
+                  <div className="flex items-center gap-2">
+                    {previewTitle && <p data-nav-preview-title className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{previewTitle}</p>}
+                    {previewMark && <p data-nav-preview-state className="max-w-1/2 shrink-0 truncate text-xs text-ink-3">{previewMark.follows ? t("chat-navrail.follow_state", { state: stateWord(previewMark.state) }) : stateWord(previewMark.state)}</p>}
+                    {previewStar && (
+                      <button
+                        type="button"
+                        data-nav-preview-star
+                        aria-pressed={previewStar.starred}
+                        aria-busy={previewStar.pending || undefined}
+                        aria-label={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                        title={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                        disabled={previewStar.pending || previewStar.disabled}
+                        className={cx("nav-hl-star-btn shrink-0", !previewTitle && !previewMark && "ml-auto")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          previewStar.toggle();
+                        }}
+                      >
+                        <Icon name="star" size={13} className={previewStar.starred ? "fill-current" : undefined} />
+                      </button>
+                    )}
+                  </div>
+                )}
+                {hasPreviewComments && (
+                  <div data-nav-preview-comments className="nav-preview-comments">
+                    <div className="nav-preview-comment-head">
+                      <span data-nav-preview-comment-badge className="nav-preview-comment-badge">
+                        <Icon name="chat" size={11} className="shrink-0" />
+                        <span>{t("chat-navrail.comment_count", { count: previewComments.length })}</span>
+                      </span>
+                      {previewComments.length > 2 && (
+                        <span data-nav-preview-comment-more className="nav-preview-comment-more">{t("chat-navrail.comment_more", { count: previewComments.length - 2 })}</span>
+                      )}
+                    </div>
+                    {previewComments.length === 1 ? (
+                      <p data-nav-preview-comment-item className="nav-preview-comment-text nav-preview-comment-clamp-2">{previewComments[0]}</p>
+                    ) : (
+                      <div className="nav-preview-comment-list">
+                        {previewComments.slice(0, 2).map((note, idx) => (
+                          <div key={idx} data-nav-preview-comment-item className="nav-preview-comment-item">
+                            <span aria-hidden className="nav-preview-comment-index">{idx + 1}</span>
+                            <p className="nav-preview-comment-text nav-preview-comment-clamp-1">{note}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
-            {highlights && <HighlightMarkPills marks={previewTick.marks} changedFiles={previewTick.changedFiles} max={3} />}
-            {previewTick.answerExcerpt && <p data-nav-preview-excerpt className={cx("line-clamp-3 break-words text-sm leading-relaxed text-ink-2", Boolean(previewTitle || previewMark || (highlights && previewTick.marks?.length)) && "mt-2")}>{previewTick.answerExcerpt}</p>}
+            {highlights && <HighlightMarkPills marks={previewTick.marks} max={3} />}
+            {previewTick.answerExcerpt && <p data-nav-preview-excerpt className={cx("line-clamp-3 break-words text-sm leading-relaxed text-ink-2", Boolean(previewTitle || hasPreviewComments || previewMark || (highlights && previewTick.marks?.length)) && "mt-2")}>{previewTick.answerExcerpt}</p>}
             {previewRead?.loading && <p data-nav-preview-loading role="status" className="mt-2 text-sm text-ink-3">{t("chat-navrail.loading_preview")}</p>}
           </div>
         </div>

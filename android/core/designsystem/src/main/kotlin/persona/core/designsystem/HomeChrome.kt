@@ -58,6 +58,8 @@ class HomeChrome(
 
 val LocalHomeChrome = staticCompositionLocalOf<HomeChrome?> { null }
 val LocalHomeDrawer = staticCompositionLocalOf { false }
+/** Narrow non-merged sidebar drawer: keeps the assistant switcher header on one compact row across all styles. */
+val LocalCompactSidebarHeader = staticCompositionLocalOf { false }
 
 /**
  * Split-pane context for a detail page in a two-pane or overlaid list-detail layout (matching iOS `SplitDetail`).

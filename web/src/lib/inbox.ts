@@ -17,7 +17,7 @@ import type { Route } from "./router";
 import { isResumed } from "./reconnect";
 import { sameValue } from "./stable-lines";
 import { onHubEvent } from "./store";
-import type { Interaction, Session } from "./types";
+import type { GatedCommandSummary, Interaction, Session } from "./types";
 import { toast } from "../ui/atoms";
 import { byTime } from "./times";
 import { homeKey } from "./folded-rows";
@@ -455,6 +455,14 @@ export function interactionTitle(ix: Interaction): string {
   return { question: t("lib-inbox.ix_persona_asks"), plan: t("lib-inbox.ix_plan"), permission: t("lib-inbox.ix_permission"), screen: t("lib-inbox.ix_screen") }[ix.kind];
 }
 
+export function gatedCommandRiskLabel(risk: GatedCommandSummary["risk"]): string {
+  switch (risk) {
+    case "read": return t("lib-inbox.gated_read");
+    case "write": return t("lib-inbox.gated_write");
+    default: return t("lib-inbox.gated_unknown");
+  }
+}
+
 /** What it asks, in a line. */
 export function interactionAsk(ix: Interaction): string {
   const input = ix.tool_input as { description?: unknown; command?: unknown } | undefined;
@@ -463,6 +471,11 @@ export function interactionAsk(ix: Interaction): string {
     case "question":
       return ix.questions?.[0]?.question || ix.summary || "";
     case "permission":
+      if (ix.gated_command) {
+        const risk = gatedCommandRiskLabel(ix.gated_command.risk);
+        const reference = ix.gated_command.references?.[0];
+        return reference ? `${risk} · ${reference}` : risk;
+      }
       return ix.summary || str(input?.description) || str(input?.command) || ix.tool_title || ix.tool_name || "";
     case "screen":
       return ix.dialog?.question || ix.summary || "";
@@ -1404,9 +1417,13 @@ function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = st
   }
   const latest = (it: InboxItem | undefined) => Math.max(it?.suggestion?.version ?? 0, ...(it?.suggestion_attempts ?? []).map((a) => a.version));
   const kept = before && (before !== ref || latest(before) > Math.max(latest(fresh), ref.suggestion?.version ?? 0)) ? before : fresh;
+  // A target conflict can arrive after a newer copy of the same draft. Keep that copy and apply the Hub's send block.
+  const suggestion = fresh.suggestion?.target_stale && kept.suggestion?.version === fresh.suggestion.version
+    ? { ...kept.suggestion, target_stale: true }
+    : kept.suggestion;
   // Match the server's existing bounded handling-chain history; missing older receipts stay unknown to the UI.
   const receipts = [...attempts.values()].sort((a, b) => a.version - b.version).slice(-50);
-  const next = { ...kept, ...(receipts.length ? { suggestion_attempts: receipts } : {}) };
+  const next = { ...kept, suggestion, ...(receipts.length ? { suggestion_attempts: receipts } : {}) };
   const uncertain = replyHintsAfterRead([keepStamp(fresh, ref)], observed);
   const replace = (it: InboxItem) => sameItem(it, ref) ? keepStamp(next, it) : it;
   set({ items: state.items.map(replace), history: state.history.map(replace), uncertainReplies: uncertain });
@@ -1431,7 +1448,7 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
   const attempt = current.suggestion_attempts?.find((a) => a.version === s.version);
   const confirmation = action === "confirm" && s.kind === "reply" && !s.handback;
   const uncertainKey = uncertainReplyKey(current, s.version);
-  if (confirmation && (state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
+  if (confirmation && (s.target_stale || state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
   // A stale editor must not silently confirm different words from the frozen attempt.
   if (confirmation && attempt && text !== undefined && text !== attempt.text) return false;
   const sentText = attempt?.text ?? text ?? s.text;
@@ -1448,6 +1465,9 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
       if (r.item) reconcileSuggestionItem(current, r.item);
       else void reloadInbox();
       toast(r.error, "info");
+    } else if (confirmation && r.code === "reply_target_changed") {
+      if (r.item) reconcileSuggestionItem(current, r.item);
+      else await readSuggestionItem(current);
     } else if (s.kind === "handoff" && r.code === "handoff_target_unavailable") {
       if (r.item) reconcileSuggestionItem(current, r.item);
       toast(t("lib-inbox-events.handoff_unavailable"), "error");

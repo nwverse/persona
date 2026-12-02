@@ -1,11 +1,24 @@
 package persona.feature.assistant
 
 import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,6 +40,7 @@ import persona.core.designsystem.JDirectionStateLabel
 import persona.core.designsystem.JDisclosureButton
 import persona.core.designsystem.JGroupItem
 import persona.core.designsystem.JRow
+import persona.core.designsystem.JStatusDot
 import persona.core.designsystem.LocalHomeDrawer
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Status
@@ -107,6 +121,7 @@ internal fun DirectionLeadRows(
     direction: Direction?, title: String, position: GroupPosition,
     onOpenTodo: ((String) -> Unit)?, onOpenAgent: ((SessionKey) -> Unit)?,
     shadedPlace: String?,
+    compact: Boolean = false,
     row: @Composable (position: GroupPosition, disclosure: (@Composable () -> Unit)?) -> Unit,
 ) {
     if (direction == null || direction.tasks.isEmpty()) {
@@ -122,20 +137,30 @@ internal fun DirectionLeadRows(
     val untitled = conversationWords().untitled
     Column {
         row(if (lines.isEmpty()) position else GroupPosition(first = position.first, last = false)) {
-            JDisclosureButton(open, { folds.toggle(foldKey) }, stringResource(R.string.assistant_direction_todos_of, title))
+            val label = stringResource(R.string.assistant_direction_todos_of, title)
+            if (compact) CompactTreeDisclosureButton(open, { folds.toggle(foldKey) }, label)
+            else JDisclosureButton(open, { folds.toggle(foldKey) }, label)
         }
         lines.forEachIndexed { index, line ->
             val content: @Composable () -> Unit = {
                 when (line) {
-                    is DirectionLine.Task -> TaskRow(line.task, line.open, { folds.toggle(directionTaskFoldKey(line.direction, line.task.id)) },
-                        onOpenTodo?.let { openTodo -> { openTodo(line.task.id) } })
-                    is DirectionLine.Agent -> AgentRow(line.agent, line.depth, line.open, { folds.toggle(directionAgentFoldKey(line.task, line.agent.key)) },
-                        onOpenAgent?.let { openAgent -> { openAgent(line.agent.openKey) } }, untitled,
-                        selected = shadedPlace == AssistantSidebarShade.agent(line.agent.key))
+                    is DirectionLine.Task -> {
+                        val onToggle = { folds.toggle(directionTaskFoldKey(line.direction, line.task.id)) }
+                        val onOpen = onOpenTodo?.let { openTodo -> { openTodo(line.task.id) } }
+                        if (compact) CompactDirectionTaskRow(line.task, line.open, onToggle, onOpen)
+                        else TaskRow(line.task, line.open, onToggle, onOpen)
+                    }
+                    is DirectionLine.Agent -> {
+                        val onToggle = { folds.toggle(directionAgentFoldKey(line.task, line.agent.key)) }
+                        val onOpen = onOpenAgent?.let { openAgent -> { openAgent(line.agent.openKey) } }
+                        val isSelected = shadedPlace == AssistantSidebarShade.agent(line.agent.key)
+                        if (compact) CompactDirectionAgentRow(line.agent, line.depth, line.open, onToggle, onOpen, untitled, isSelected)
+                        else AgentRow(line.agent, line.depth, line.open, onToggle, onOpen, untitled, selected = isSelected)
+                    }
                 }
             }
-            // The drawer's rows stand alone; the wide list's continue the lead's group.
-            if (drawer) content()
+            // Narrow compact rows and home-drawer rows stand alone; the wide list's continue the lead's group.
+            if (compact || drawer) content()
             else JGroupItem(GroupPosition(first = false, last = position.last && index == lines.lastIndex)) { content() }
         }
     }
@@ -191,4 +216,67 @@ private val AgentState.drawerStatus: Status? get() = when (this) {
     AgentState.Working -> Status.Working
     AgentState.Unread -> Status.Unread
     else -> null
+}
+
+/** Flat indented task child row under an expanded narrow Pinned direction lead. */
+@Composable
+private fun CompactDirectionTaskRow(task: DirectionTask, open: Boolean, onToggle: () -> Unit, onOpen: (() -> Unit)?) {
+    val click = onOpen ?: onToggle.takeIf { task.agents.isNotEmpty() }
+    Row(Modifier.fillMaxWidth().padding(start = Tokens.Space.xl), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(compactDisclosureSlotWidth()).heightIn(min = Tokens.MinTouch.android), contentAlignment = Alignment.Center) {
+            if (task.agents.isNotEmpty()) {
+                CompactTreeDisclosureButton(open, onToggle, stringResource(R.string.assistant_direction_agents_of, task.title))
+            }
+        }
+        Row(
+            modifier = Modifier.weight(1f).heightIn(min = Tokens.MinTouch.android)
+                .clip(PersonaTheme.shapes.controlShape)
+                .then(if (click != null) Modifier.clickable(role = Role.Button, onClick = click) else Modifier)
+                .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+        ) {
+            Text(task.title, Modifier.weight(1f), style = PersonaTheme.type.body, color = PersonaTheme.palette.ink,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            JDirectionStateLabel(task.state)
+        }
+    }
+}
+
+/** Flat indented Agent child row under an expanded narrow Pinned task or parent Agent. */
+@Composable
+private fun CompactDirectionAgentRow(
+    agent: DirectionAgent, depth: Int, open: Boolean, onToggle: () -> Unit, onOpen: (() -> Unit)?,
+    untitled: String, selected: Boolean,
+) {
+    val palette = PersonaTheme.palette
+    val title = agent.title.ifBlank { agent.agent.ifBlank { untitled } }
+    val status = AgentState.of(agent.state.ifEmpty { null }, null).drawerStatus
+    val click = onOpen ?: onToggle.takeIf { agent.children.isNotEmpty() }
+    val indent = Tokens.Space.xl + Tokens.Space.l * (1 + depth)
+    Row(Modifier.fillMaxWidth().padding(start = indent), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(compactDisclosureSlotWidth()).heightIn(min = Tokens.MinTouch.android), contentAlignment = Alignment.Center) {
+            if (agent.children.isNotEmpty()) {
+                CompactTreeDisclosureButton(open, onToggle, stringResource(R.string.assistant_direction_agents_of, title))
+            }
+        }
+        Row(
+            modifier = Modifier.weight(1f).heightIn(min = Tokens.MinTouch.android)
+                .clip(PersonaTheme.shapes.controlShape)
+                .then(if (selected) Modifier.background(palette.surfaceStrong) else Modifier)
+                .then(if (selected) Modifier.semantics(mergeDescendants = click == null) { this.selected = true } else Modifier)
+                .then(if (click != null) Modifier.clickable(role = Role.Button, onClick = click) else Modifier)
+                .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+        ) {
+            Box(Modifier.size(Tokens.Size.markS), contentAlignment = Alignment.Center) {
+                JStatusDot(status ?: Status.Idle, size = Tokens.Size.dotS, spinning = status == Status.Working, breathes = false)
+            }
+            Text(title, Modifier.weight(1f),
+                style = PersonaTheme.type.body.copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
+                color = if (selected) palette.ink else palette.ink2,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }

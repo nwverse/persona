@@ -100,12 +100,16 @@ func (s *Service) writeScopePlans(ctx context.Context) ([]*TaskPlan, error) {
 	return s.planExecutionHistory(ctx)
 }
 
-// openWriteScopes checks exact current execution bindings. A historical plan or ReuseTodo
-// reference alone confers no write scope, and nothing has to be restored into a process-local map.
 func (s *Service) openWriteScopes(ctx context.Context) (map[string]plannedWriteAssignment, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
+	return s.readOpenWriteScopes(ctx)
+}
+
+// readOpenWriteScopes checks exact current execution bindings against the loaded inventory. A historical plan or
+// ReuseTodo reference alone confers no write scope.
+func (s *Service) readOpenWriteScopes(ctx context.Context) (map[string]plannedWriteAssignment, error) {
 	plans, err := s.writeScopePlans(ctx)
 	if err != nil {
 		return nil, err
