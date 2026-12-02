@@ -110,6 +110,33 @@ describe("TodoTimeline", () => {
     expect(rows()).toHaveLength(4);
   });
 
+  it("keeps multi-page history oldest first: the latest four events collapsed, all eight in order when expanded", async () => {
+    const r1 = round("r1", "start", [entry("1", "run_started", "Oldest update 1"), entry("2", "run", "Oldest update 2")]);
+    const r2 = round("r2", "background", [entry("3", "report", "Oldest update 3"), entry("4", "report", "Oldest update 4")]);
+    const r3 = round("r3", "background", [entry("5", "report", "Newer update 5"), entry("6", "report", "Newer update 6")]);
+    const r4 = round("r4", "owner", [entry("7", "decision", "Newer update 7"), entry("8", "answer", "Newer update 8")]);
+    apiMock.mockResolvedValueOnce({ rounds: [r3, r4], more: true }).mockResolvedValueOnce({ rounds: [r1, r2] });
+
+    await draw();
+
+    expect(rows().map((row) => row.textContent)).toEqual(
+      ["Newer update 5", "Newer update 6", "Newer update 7", "Newer update 8"].map((text) => expect.stringContaining(text)),
+    );
+    expect(apiMock.mock.calls.map(([, init]) => (init as { query: Record<string, string> }).query)).toEqual([
+      { limit: "100" },
+      { limit: "100", before: "r3" },
+    ]);
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todo-timeline-toggle]")!.click());
+    await flush();
+    expect(rows().map((row) => row.textContent)).toEqual(
+      [
+        "Oldest update 1", "Oldest update 2", "Oldest update 3", "Oldest update 4",
+        "Newer update 5", "Newer update 6", "Newer update 7", "Newer update 8",
+      ].map((text) => expect.stringContaining(text)),
+    );
+  });
+
   it("stays hidden for no events and skips unknown newer event types", async () => {
     apiMock.mockResolvedValueOnce({ rounds: [] });
     await draw();
