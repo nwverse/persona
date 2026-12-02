@@ -153,9 +153,10 @@ import (
 // emitting bounded PlanInfo.items (<= 12 active-window steps with 120-rune single-line clipping and list-summary byte accounting; #19903) adds 427 B (349,969 B -> 350,396 B).
 // Antigravity agent_introduced classification (summary-db optional parent/depth columns, opening subagent step detection, and runtime/desktop agent_introduced row flagging, #19545), combined with main's agy file sign-in env (#19916), brings the generated total to 351,421 B (350,396 B -> 351,421 B).
 // Antigravity opt-in guest isolation attestation (`session.attest_guest`, `caps.guest_isolation`), isolated `--settings`/`--gemini-dir` guest policy denying all built-in host tools, fail-closed Persona MCP allowlist permission gate, and direct `PERSONA_GUEST=1` MCP wiring (#20011) add 3,184 B (351,421 B -> 354,605 B).
+// Antigravity lightweight history-reset spans for non-trivial rewrites, uninitialized watch cursor seeding, runtime-sdk `append({ reset })`, and depth-aware context-resource leading block stripping in `isPagePrompt` (#20749) bring generated packages from 354,245 B to 354,775 B (+530 B; budget 354,605 B -> 354,775 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 354_605
+	const budget = 354_775
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
