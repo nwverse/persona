@@ -111,7 +111,7 @@ func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "the card answer"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond) // sleep-ok: past submitGrace, as TestOrcaSendChecksForADialogThenPrompts does
 	pasted := false
 	for _, line := range o.Trace("terminal.send") {
 		if strings.Contains(line, "the card answer") {
@@ -138,7 +138,7 @@ func TestOrcaKeepsDrivenPaneWhileSocketIsDown(t *testing.T) {
 		t.Fatalf("before the blip: %+v", listed[sidA])
 	}
 	o.Stop()
-	time.Sleep(time.Second) // past the failed list kept for Agents
+	time.Sleep(time.Second) // sleep-ok: past orcaHost's one-second failed terminal.list cache
 	listed = byID(listSessions(t, n))
 	if listed[sidA].PaneID != pane || listed[sidA].Status != proto.StatusBlocked {
 		t.Fatalf("socket down dropped the driven pane: %+v", listed[sidA])
