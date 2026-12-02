@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 // Calls on the owner's other devices (#21320): read once the module is in, only the ones not here; read again on the
 // live_calls message and on the socket's hello; an older hub (404) is not asked again; ending one shows it ending at
-// once and asks the hub; a device without a name goes by what it is.
+// once and asks the hub; a device without a name goes by what it is. A render starts nothing: the first subscriber does.
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { LiveCall } from "../../lib/live-calls-wire";
@@ -29,7 +32,7 @@ vi.mock("../../lib/api", async (orig) => {
 });
 
 import { api } from "../../lib/api";
-import { callsElsewhere, deviceLabel, endCallElsewhere, readCallsElsewhere, resetCallsElsewhere } from "./elsewhere";
+import { callsElsewhere, deviceLabel, endCallElsewhere, readCallsElsewhere, resetCallsElsewhere, useCallsElsewhere } from "./elsewhere";
 
 const call = (id: string, more: Record<string, unknown> = {}) => ({
   id, kind: "voice", device: { id: "dev_phone", name: "iPhone", kind: "phone" }, machine_id: "server", session_id: "main1",
@@ -65,6 +68,24 @@ describe("calls on the owner's other devices", () => {
     await settle();
     expect(callsElsewhere().map((c) => c.id)).toEqual(["voice-3"]);
     expect(vi.mocked(api)).toHaveBeenCalledTimes(3);
+  });
+
+  it("starts reading when the first component subscribes, not while one renders", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    hub.calls = [call("voice-1")];
+    function Calls() {
+      return createElement("span", null, useCallsElsewhere().map((c) => c.id).join(","));
+    }
+    expect(renderToStaticMarkup(createElement(Calls))).toBe("<span></span>"); // a render alone: no read, no listener
+    expect(vi.mocked(api)).not.toHaveBeenCalled();
+    expect(hub.listeners.size).toBe(0);
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(Calls)));
+    await act(settle);
+    expect(host.textContent).toBe("voice-1");
+    expect(vi.mocked(api)).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
   });
 
   it("asks an older hub once (404) and shows nothing", async () => {
