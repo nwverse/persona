@@ -163,6 +163,33 @@ looks only at the newest review's booked meeting, at the time its to-do says now
   rings or is on (409); inside quiet hours it is refused with 409, and with no iPhone to take it, 503. A meeting that is
   not booked, or whose to-do is done, is refused with 409.
 
+### On the iPhone
+
+The call rings as the meeting's, never as an urgent one: the call and the Lock Screen say "Weekly review meeting" (the
+app's own words while Lock Screen details are off), with nothing of the review. The phone takes calls (PushKit) while
+a meeting is booked, as it does while urgent calls are on, and lets go when the owner keeps just the document or skips
+the week. Missed, it adds no "missed" notice of its own: the hub's push is the one.
+
+Answered, the weekly-review module walks the review (`WeeklyReviewCallWalk`, through the core's `ReviewMeetingCall`) on
+the urgent call's voice, one turn at a time:
+
+- Persona says what the meeting is and how to steer it, then reads each page's script (its title and lead when it has
+  none) and pauses three seconds. Silence turns to the next page; "next", "back", "again" and "stop" (in the app's
+  three languages, short phrases only) do what they say.
+- Anything longer is a question: it goes to the call's conversation as the owner's message, and the conversation's
+  answer is read out once it stops growing (at most 45 seconds; else Persona says the answer will be in the
+  conversation and goes on).
+- After the last page Persona asks once more for questions, then says goodbye and hangs up.
+- The call's page shows the page Persona is on, turning with it; a swipe or the arrows turn it too, cutting what is
+  being said, and Persona goes on from there. Under the page, the last line said and the call's controls.
+- At `max_seconds` (ten minutes) Persona stops wherever it is, says the time is up, and hangs up.
+
+Without the module (or when the review cannot be read) the call talks as an urgent one, on the urgent call page.
+
+On the review's page the meeting bar shows what came of the booked time's call ("You missed Persona's call at …") and
+**Call Me Now** while nothing rings; Settings › Weekly Review › Review Meeting offers Persona Calls You or Notification
+Only, only when the hub's settings carry `call`.
+
 ## Settings
 
 `assistant.weekly_review` (persona_settings, through the owner's approval card), or `GET` / `PUT

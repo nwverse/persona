@@ -113,6 +113,7 @@ type handoffDevs struct {
 	mu      sync.Mutex
 	without map[string]bool // nodes that did not announce secret_env
 	foreign map[string]bool // computers another manager connects
+	older   map[string]bool // nodes from before secret_env_launchers_v1
 }
 
 func (d *handoffDevs) Has(id string) bool {
@@ -123,12 +124,12 @@ func (d *handoffDevs) Has(id string) bool {
 }
 
 func (d *handoffDevs) NodeAnnounced(id, capability string) bool {
-	if capability != nodeproto.SecretEnv && capability != nodeproto.BrowserSecretFill || !d.Has(id) {
+	if capability != nodeproto.SecretEnv && capability != nodeproto.BrowserSecretFill && capability != nodeproto.SecretEnvLaunchers || !d.Has(id) {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return !d.without[id]
+	return !d.without[id] && !(capability == nodeproto.SecretEnvLaunchers && d.older[id])
 }
 
 // handoffRig is a manager whose Agent computer "box" has a node that stages sealed values with a key of its own.
@@ -153,7 +154,7 @@ func newHandoffRig(t *testing.T) *handoffRig {
 	r.f.devices = []Device{{ID: "server", Name: "Server", Online: true, Reachable: true}, {ID: "box", Name: "Box", Online: true, Reachable: true}}
 	r.f.settings = &Settings{Timezone: "Asia/Shanghai"}
 	r.f.hello.SecretHandoffGate = true
-	r.devs = &handoffDevs{fleetDevs: newFleetDevs(), without: map[string]bool{}, foreign: map[string]bool{}}
+	r.devs = &handoffDevs{fleetDevs: newFleetDevs(), without: map[string]bool{}, foreign: map[string]bool{}, older: map[string]bool{}}
 	r.devs.add("server", "Server")
 	box := r.devs.add("box", "Box")
 	var err error
@@ -1111,5 +1112,81 @@ func TestHandoffRulesNotForWhatSiriOrTheShareSheetSends(t *testing.T) {
 	r.f.items = []proto.Item{{ID: "line4", Role: "user", Kind: proto.KindText, Text: prompt, ClientMsgID: "c-typed"}}
 	if answer, errText := r.answer(r.startIn(self, handoffArgs)); errText != "" || !strings.Contains(answer, "Always rule") {
 		t.Fatalf("the typed message: answer %q, error %q", answer, errText)
+	}
+}
+
+// A launcher script on the computer's PATH and a function or alias of its shell take a hand-off too (#20563, owner
+// decision 2026-12-02); the card says which starts, the script's path or the shell launcher's name, and so does its
+// summary. Another agent's launcher, a runtime's and a node from before still do not.
+func TestHandoffToALauncherScriptOrShellLauncher(t *testing.T) {
+	for _, c := range []struct {
+		launcher, shown string
+		kind            proto.HandoffLauncherKind
+		starts          string
+		arg             string
+	}{
+		{"claude-work", "~/.local/bin/claude-work", proto.HandoffLauncherScript, "starts_script", "path"},
+		{"ca", "ca", proto.HandoffLauncherFunction, "starts_function", "name"},
+		{"cb", "cb", proto.HandoffLauncherAlias, "starts_alias", "name"},
+	} {
+		t.Run(c.launcher, func(t *testing.T) {
+			r := newHandoffRig(t)
+			r.f.zshrc = map[string][]proto.Launcher{}
+			r.f.zshrc["box"] = []proto.Launcher{{Name: "claude-work", Source: "path", Path: "~/.local/bin/claude-work"},
+				{Name: "ca", ShellKind: proto.LauncherShellFunction}, {Name: "cb", Source: "zshrc", ShellKind: proto.LauncherShellAlias}}
+			done := r.start(`{"machine":"box","cwd":"/code/app","prompt":"fix CI","launcher":"` + c.launcher + `","secret_env":{"GITHUB_TOKEN":"op://Dev/GitHub/credential1"}}`)
+			ix := r.card()
+			var in proto.SecretHandoffInput
+			if err := json.Unmarshal(ix.ToolInput, &in); err != nil || in.Launcher != c.shown || in.LauncherKind != c.kind {
+				t.Fatalf("tool input %s", ix.ToolInput)
+			}
+			starts := i18n.T(r.s.lang(context.Background()), "assistant-secret_handoff."+c.starts, i18n.Args{c.arg: c.shown})
+			if !strings.HasSuffix(ix.Summary, starts) || !strings.Contains(starts, c.shown) || strings.Contains(string(ix.ToolInput), "op://") {
+				t.Fatalf("summary %q", ix.Summary)
+			}
+			if w := r.post(ix.ID, `{"allow":false}`, &assistantwire.HandoffApprover{DeviceID: "phone-1"}); w.Code != http.StatusOK {
+				t.Fatalf("deny: %d %s", w.Code, w.Body)
+			}
+			r.answer(done)
+		})
+	}
+	for name, c := range map[string]struct {
+		launcher string
+		setup    func(r *handoffRig)
+		want     string
+	}{
+		"a Codex alias":      {"cx", nil, "only to Claude Code"},
+		"a runtime's":        {"rt", nil, "only to Claude Code"},
+		"one not listed":     {"gone", nil, "gone"},
+		"a node from before": {"ca", func(r *handoffRig) { r.devs.older["box"] = true }, "older than secrets for launcher scripts"},
+		"an unreadable list": {"ca", func(r *handoffRig) { delete(r.f.zshrc, "box") }, "could not be read"},
+		"plain claude stays": {"claude", func(r *handoffRig) { r.devs.older["box"] = true }, ""},
+		"plain codex":        {"codex", nil, "codex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newHandoffRig(t)
+			r.f.zshrc = map[string][]proto.Launcher{}
+			r.f.zshrc["box"] = []proto.Launcher{{Name: "ca", ShellKind: proto.LauncherShellFunction}, {Name: "cx", Agent: "codex", Source: "zshrc"},
+				{Name: "rt", Source: "zshrc", External: &proto.ExternalLauncher{}}}
+			if c.setup != nil {
+				c.setup(r)
+			}
+			done := r.start(`{"machine":"box","cwd":"/code/app","prompt":"x","launcher":"` + c.launcher + `","secret_env":{"KEY":"op://Dev/x/y1"}}`)
+			if c.want == "" { // the card, as before
+				ix := r.card()
+				var in proto.SecretHandoffInput
+				_ = json.Unmarshal(ix.ToolInput, &in)
+				if in.LauncherKind != proto.HandoffLauncherClaude || in.Launcher != "claude" || !strings.HasSuffix(ix.Summary, i18n.T(r.s.lang(context.Background()), "assistant-secret_handoff.summary", i18n.Args{"count": 1, "agent": in.Agent, "machine": "Box"})) {
+					t.Fatalf("plain claude: %s / %q", ix.ToolInput, ix.Summary)
+				}
+				r.post(ix.ID, `{"allow":false}`, &assistantwire.HandoffApprover{DeviceID: "phone-1"})
+				r.answer(done)
+				return
+			}
+			_, errText := r.answer(done)
+			if !strings.Contains(errText, c.want) || !strings.Contains(errText, "no agent was started") || len(r.s.pendingQuestions()) != 0 {
+				t.Fatalf("error %q, want %q", errText, c.want)
+			}
+		})
 	}
 }
