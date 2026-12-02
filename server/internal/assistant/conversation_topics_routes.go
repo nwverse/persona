@@ -561,12 +561,15 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 		return
 	}
 	snapshot, err := resolved.store.AssistantConversationTopics(ctx, resolved.key)
-	if err != nil || snapshot == nil || snapshot.Board.Freshness == "stale" {
+	if err != nil {
+		return
+	}
+	s.conversationTopicsClearBackoff(resolved.key)
+	if snapshot == nil || snapshot.Board.Freshness == "stale" {
 		return
 	}
 	updated, err := resolved.store.MarkAssistantConversationTopicsStale(ctx, resolved.key, snapshot.Board.Version, time.Now().UTC())
 	if err == nil && updated != nil && updated.Board.Version != snapshot.Board.Version {
-		s.conversationTopicsClearBackoff(resolved.key)
 		s.conversationTopicsChanged(resolved.key, updated.Board.Version)
 	}
 }

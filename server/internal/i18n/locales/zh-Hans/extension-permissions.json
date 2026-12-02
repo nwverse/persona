@@ -158,5 +158,8 @@
   "assistant_data_detail": "它的程序写的文字可以进助手的说明和技能、Agent 的项目背景，或收件箱的分拣和起草，各有大小上限。每一项都能在它的详情里单独关掉",
   "web_shells_title": "提供自定义 Web 与桌面端界面",
   "web_shells_more_title": "提供新增的自定义 Web 与桌面端界面",
-  "web_shells_detail": "提供 {names} 作为可选的 Web / 桌面端界面外壳。安装后不会自动切换；手动启用后其前端脚本会在你的 hub 同源下运行，随时可通过 ?shell=builtin 切回内置界面"
+  "web_shells_detail": "提供 {names} 作为可选的 Web / 桌面端界面外壳。安装后不会自动切换；手动启用后其前端脚本会在你的 hub 同源下运行，随时可通过 ?shell=builtin 切回内置界面",
+  "skills_agents_title": "把技能交给你所有电脑上的 Agent",
+  "skills_agents_more_title": "把更多技能交给你所有电脑上的 Agent",
+  "skills_agents_detail": "Persona 在你每台电脑上启动的 Agent 也会拿到 {names}，和 Persona 自带的技能放在一起。只有官方市场的扩展包会这样做"
 }

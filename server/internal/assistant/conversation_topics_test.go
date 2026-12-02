@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/conversationtopicsadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 var conversationTopicTestAt = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -454,5 +456,135 @@ func TestConversationTopicsMaterialsAttachConversationSendResult(t *testing.T) {
 	}
 	if strings.Contains(materials[2].Text, "unrelated tool output") {
 		t.Fatalf("non-send tool_result leaked into material: %q", materials[2].Text)
+	}
+}
+
+func TestConversationTopicsSourceIndexShortRefsAndCompatibility(t *testing.T) {
+	const (
+		segOneID   = "0123456789abcdef0123456789abcdef"
+		segTwoID   = "fedcba9876543210fedcba9876543210"
+		uuidItem   = "11111111-2222-4333-8444-555555555555#0"
+		segItemRaw = "93@aaaaaaaaaaaaaaaaaaaa#1"
+		segItem    = "segment:" + segOneID + ":" + segItemRaw
+		sendItem   = "segment:" + segOneID + ":93@aaaaaaaaaaaaaaaaaaaa#2"
+		currOldID  = "segment:" + segTwoID + ":138@bbbbbbbbbbbbbbbbbbbb#0"
+		sharedRaw  = "dup-raw#0"
+		dupSegOne  = "segment:" + segOneID + ":" + sharedRaw
+		dupSegTwo  = "segment:" + segTwoID + ":" + sharedRaw
+	)
+	deletedAt := conversationTopicTestAt
+	current := []db.AssistantConversationTopicRow{
+		{ID: "topic-existing", Title: "Old topic", Status: "needs_action", SourceItemID: currOldID},
+		{ID: "topic-owner", Title: "Owner manual topic", Status: "needs_action", SourceItemID: "", UserOverride: true},
+		{ID: "topic-deleted", Title: "Deleted topic", Status: "needs_action", SourceItemID: "deleted-src", DeletedAt: &deletedAt},
+		{ID: "topic-overlap", Title: "Overlaps new history", Status: "needs_action", SourceItemID: uuidItem},
+	}
+	history := conversationTopicHistory{
+		items: []proto.Item{
+			{ID: uuidItem, Seq: 91, Role: "user", Kind: proto.KindText, Text: "Choose release date"},
+			{ID: segItem, Seq: 93, Role: "assistant", Kind: proto.KindText, Text: "Handing off now"},
+			{ID: sendItem, Seq: 93, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__conversation_send"},
+			{ID: dupSegOne, Seq: 95, Role: "user", Kind: proto.KindText, Text: "Seg one"},
+			{ID: dupSegTwo, Seq: 96, Role: "user", Kind: proto.KindText, Text: "Seg two"},
+		},
+		materials: []conversationTopicMaterial{
+			{ItemID: uuidItem, Seq: 91, Role: "user", Kind: proto.KindText, Text: "Choose release date"},
+			{ItemID: segItem, Seq: 93, Role: "assistant", Kind: proto.KindText, Text: "Handing off now"},
+			{ItemID: sendItem, Seq: 93, Role: "assistant", Kind: proto.KindToolUse, Text: "conversation_send"},
+			{ItemID: dupSegOne, Seq: 95, Role: "user", Kind: proto.KindText, Text: "Seg one"},
+			{ItemID: dupSegTwo, Seq: 96, Role: "user", Kind: proto.KindText, Text: "Seg two"},
+		},
+	}
+
+	idx := newConversationTopicSourceIndex(current, history)
+
+	// 1. Model-facing new_history and current_topics use short monotonic refs instead of long opaque IDs.
+	if len(idx.modelNew) != 5 || idx.modelNew[0].ItemID != "m1" || idx.modelNew[1].ItemID != "m2" || idx.modelNew[2].ItemID != "m3" {
+		t.Fatalf("modelNew refs = %+v", idx.modelNew)
+	}
+	if len(idx.modelCurrent) != 3 {
+		t.Fatalf("modelCurrent count = %d, want 3 (deleted topic excluded)", len(idx.modelCurrent))
+	}
+	if idx.modelCurrent[0].SourceItemID != "c1" {
+		t.Fatalf("existing topic ref = %q, want c1", idx.modelCurrent[0].SourceItemID)
+	}
+	if idx.modelCurrent[1].SourceItemID != "" {
+		t.Fatalf("owner topic without source got ref %q", idx.modelCurrent[1].SourceItemID)
+	}
+	if idx.modelCurrent[2].SourceItemID != "m1" {
+		t.Fatalf("overlapping topic ref = %q, want m1", idx.modelCurrent[2].SourceItemID)
+	}
+
+	// 2. Short refs, canonical IDs, unique unprefixed segment IDs, and bare seq numbers resolve cleanly.
+	cases := []struct {
+		name      string
+		candidate conversationTopicModelTopic
+		want      string
+		ok        bool
+	}{
+		{"short ref new UUID", conversationTopicModelTopic{SourceItemID: "m1"}, uuidItem, true},
+		{"short ref new segment", conversationTopicModelTopic{SourceItemID: "m2"}, segItem, true},
+		{"short ref current", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: "c1"}, currOldID, true},
+		{"empty source inherits existing", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: ""}, currOldID, true},
+		{"canonical UUID compat", conversationTopicModelTopic{SourceItemID: uuidItem}, uuidItem, true},
+		{"canonical segment compat", conversationTopicModelTopic{SourceItemID: segItem}, segItem, true},
+		{"canonical current compat", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: currOldID}, currOldID, true},
+		{"unprefixed unique segment suffix", conversationTopicModelTopic{SourceItemID: segItemRaw}, segItem, true},
+		{"ambiguous unprefixed segment suffix rejected", conversationTopicModelTopic{SourceItemID: sharedRaw}, "", false},
+		{"bare seq unique", conversationTopicModelTopic{SourceItemID: "91"}, uuidItem, true},
+		{"bare seq multi-item prefers conversation_send for handoff", conversationTopicModelTopic{Status: "handed_off", TargetConversationID: "conv-b", SourceItemID: "93"}, sendItem, true},
+		{"bare seq multi-item default first material", conversationTopicModelTopic{Status: "needs_action", SourceItemID: "93"}, segItem, true},
+		{"dropped hex char rejected", conversationTopicModelTopic{SourceItemID: "138@bbbbbbbbbbbbbbbbbbb#0"}, "", false},
+		{"mistyped UUID rejected", conversationTopicModelTopic{SourceItemID: "11111111-2222-4333-8444-555555555556#0"}, "", false},
+		{"placeholder rejected", conversationTopicModelTopic{SourceItemID: "1016-placeholder"}, "", false},
+		{"unknown seq rejected", conversationTopicModelTopic{SourceItemID: "9999"}, "", false},
+		{"deleted source rejected for new topic id", conversationTopicModelTopic{ID: "topic-new", SourceItemID: "deleted-src"}, "", false},
+		{"deleted source matches tombstone when id empty", conversationTopicModelTopic{ID: "", SourceItemID: "deleted-src"}, "deleted-src", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := idx.resolve(tc.candidate)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("resolve(%+v) = (%q, %v), want (%q, %v)", tc.candidate, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+	if !idx.isNonWritableExisting("topic-owner") || !idx.isNonWritableExisting("topic-deleted") || idx.isNonWritableExisting("topic-existing") {
+		t.Fatal("non-writable existing topic classification failed")
+	}
+}
+
+func TestConversationTopicsHistoryNotReadyClassification(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		ctx := i18n.With(t.Context(), lang)
+		if !isConversationTopicHistoryNotReady(ctx, logicalRefusal(ctx, "missing_generation")) {
+			t.Fatalf("missing_generation (%s) not classified as transient history-not-ready", lang)
+		}
+		// Even a plain rpc.Error carrying the localized message or raw code is recognized.
+		if !isConversationTopicHistoryNotReady(ctx, &rpc.Error{Code: CodeBadRequest, Message: i18n.T(lang, "assistant-conversation_segments.missing_generation")}) {
+			t.Fatalf("localized rpc missing_generation (%s) not classified", lang)
+		}
+	}
+	for _, err := range []error{
+		errHistoryGenerationUnavailable,
+		fmt.Errorf("wrapped: %w", errHistoryGenerationUnavailable),
+		db.ErrConversationHistoryChanged,
+		db.ErrConversationSwitchBusy,
+		&rpc.Error{Code: "missing_generation", Message: "history not ready"},
+	} {
+		if !isConversationTopicHistoryNotReady(t.Context(), err) {
+			t.Fatalf("expected transient history-not-ready for %v", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("machine offline"),
+		logicalRefusal(t.Context(), "unavailable"),
+		db.ErrConversationDeleted,
+		&rpc.Error{Code: codeSessionNotFound, Message: "session not found"},
+	} {
+		if isConversationTopicHistoryNotReady(t.Context(), err) {
+			t.Fatalf("non-transient error %v misclassified as history-not-ready", err)
+		}
 	}
 }
