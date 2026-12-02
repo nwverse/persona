@@ -445,6 +445,8 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/personal-todos/calendar
 -                    GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/personal-todos/items/{id}
+-                    GET /api/v1/modules/task-workspace/capabilities
+-                    GET /api/v1/modules/task-workspace/health
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/ops/{id}

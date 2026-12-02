@@ -58,6 +58,12 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 			return strings.HasPrefix(path, modapi.PersonalTodosPath+"/")
 		})
 	}
+	if !s.modules.Loaded("task-workspace") {
+		want = slices.DeleteFunc(want, func(r string) bool {
+			_, path, _ := strings.Cut(r, " ")
+			return strings.HasPrefix(path, modapi.TaskWorkspacePath+"/")
+		})
+	}
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {

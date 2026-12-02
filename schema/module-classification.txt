@@ -46,6 +46,7 @@ module alarms
 module briefing
 module weekly-review
 module personal-todos
+module task-workspace
 
 # Module roots: each directory below them is the module of that name.
 go server/internal/modules/*/... *
