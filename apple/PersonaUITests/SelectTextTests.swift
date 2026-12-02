@@ -72,9 +72,10 @@ final class SelectTextTests: XCTestCase {
         sleep(3) // the list settles at the newest message; the header folds
         let title = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier IN %@", ["chat.title", "chat.compactTitle"])).firstMatch
+        let window = app.windows.firstMatch.frame
+        revealStart(of: text, under: title, in: window)
         topBar = title.exists ? title.frame : .null
         // Rows of the flipped chat list may report flipped frames: press by the centre in the window.
-        let window = app.windows.firstMatch.frame
         var f = text.frame
         if !window.contains(CGPoint(x: f.midX, y: f.midY)) { f.origin.y = window.height - f.maxY }
         // Where it shows: below the top bar (a tall message can start under it; a press there goes to the bar).
@@ -86,6 +87,25 @@ final class SelectTextTests: XCTestCase {
         XCTAssertTrue(app.buttons["复制"].exists, "复制 (the whole message) is gone")
         sleep(1)
         shot(name + "-bar")
+    }
+
+    /// A long reply can start under the top bar: the chat lands at the newest message's end, and since #20951 a reply
+    /// has its translation button under it, which put the long reply's first line under the bar. A press there went to
+    /// the bar's Back and left the chat (#21327). The chat is dragged down until that line is clear of the bar, as a
+    /// reader scrolls back to a reply's start; a message that starts below the bar is left where it is.
+    @MainActor private func revealStart(of text: XCUIElement, under title: XCUIElement, in window: CGRect) {
+        for drags in 0...3 {
+            var f = text.frame
+            if !window.contains(CGPoint(x: f.midX, y: f.midY)) { f.origin.y = window.height - f.maxY } // as `lift` reads it
+            let clear = (title.exists ? title.frame.maxY : window.minY) + Self.inset * 2
+            guard f.minY < clear else { return }
+            guard drags < 3 else { break }
+            // A short hold and a drag: a scroll, not a long press (which lifts what is under the finger).
+            let from = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: window.midX, dy: window.midY))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: min(clear - f.minY + 60, window.height / 3))))
+            sleep(1)
+        }
+        XCTFail("\(text.label.prefix(20)) stays under the top bar: \(text.frame), bar \(title.frame)")
     }
 
     /// Lifts the message and taps Select Text: all of its words are selected where they are; returns them.
