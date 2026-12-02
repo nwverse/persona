@@ -436,7 +436,7 @@ type SkillItem struct {
 	// Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
 	// linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
 	// (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
-	Programs map[string]json.RawMessage `json:"programs,omitempty"`
+	Programs map[string]map[string]string `json:"programs,omitempty"`
 }
 
 // WebShellID: identifies one web_shells contribution within its extension.

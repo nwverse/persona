@@ -128,7 +128,7 @@ func (ps *extensions) programSkill(p *extension.Extension, s extension.SkillItem
 	if !ok || err != nil {
 		return programSkillBuild{}, ok, err
 	}
-	b = programSkillBuild{digest: assistantskills.SkillDigest(files), size: size, source: p.Full, epoch: epoch}
+	b = programSkillBuild{digest: assistantskills.ProgramSkillDigest(files), size: size, source: p.Full, epoch: epoch}
 	if current {
 		ps.programSkills.mu.Lock()
 		if ps.programSkills.builds == nil {
@@ -150,7 +150,7 @@ func (ps *extensions) programFilesLoader(p *extension.Extension, s extension.Ski
 			ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: files not sent (%v)", p.Record.ID, s.ID, err))
 			return nil
 		}
-		if d := assistantskills.SkillDigest(files); d != digest {
+		if d := assistantskills.ProgramSkillDigest(files); d != digest {
 			ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: changed while being sent (%s, now %s)", p.Record.ID, s.ID, digest, d))
 			return nil
 		}

@@ -455,7 +455,7 @@ export interface SkillItem {
    * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
    * (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
    */
-  programs?: Record<string, unknown>;
+  programs?: Record<string, Record<string, string>>;
 }
 
 /**

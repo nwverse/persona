@@ -129,7 +129,7 @@ func TestSkillProgramsByPlatform(t *testing.T) {
 			t.Fatalf("%s = %q, want %q", name, got.Files[name], body)
 		}
 	}
-	if got.Digest != lin["docs"].Digest || assistantskills.SkillDigest(got.Files) != got.Digest {
+	if got.Digest != lin["docs"].Digest || assistantskills.ProgramSkillDigest(got.Files) != got.Digest {
 		t.Fatal("the files hash to the digest sent first")
 	}
 	if after := assistantSkills(t, h, "lin"); after["docs"].Files != nil {

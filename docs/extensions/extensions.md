@@ -2807,11 +2807,17 @@ used elsewhere in the manifest (a single path for every platform is refused). A 
   another version, another platform, a reinstall of the same version or a development reload; a build that changed
   under the hub since is not sent with the old digest. After a hub restart the digests are compared again and no
   bytes are sent when the node has them.
-- **Checked before use**: the node keeps such a skill only when its files hash to the digest and every program is at its
-  place; otherwise it leaves its copy as it was, logs why, and applies the extension's other skills as usual.
+- **Checked before use**: a skill with programs has a digest of its own, `p2-` and the SHA-256 of its files encoded
+  without ambiguity (the number of files, then in name order each name's length, the name, the contents' length and
+  the contents). The node keeps such a skill only when its files hash to that digest and every program is at its place;
+  otherwise it leaves its copy as it was, logs why, and applies the extension's other skills as usual. Skills without
+  programs keep the digest they always had, which only tells a changed skill from the one kept and is not a check of
+  the bytes: two different sets of files can share it.
 - **Rolling upgrades**: a hub from before refuses the manifest (unknown field), so a package that needs programs does not
-  install there. A node from before ignores the `programs` field of `assistant.prepare` and keeps the files without the
-  digest check (`bin/` is executable there too). Skills without programs go exactly as before.
+  install there. A node from before ignores the `programs` field of `assistant.prepare`, keeps the files without the
+  digest check (`bin/` is executable there too), and compares the `p2-` digest as an opaque stamp, so it is not sent
+  the files again. A node from now on refuses a skill with programs whose digest is not a `p2-` one. Skills without
+  programs, and their digests, go exactly as before.
 - Agents that Persona starts on other computers do not get these skills yet; that is `skills[].agents` (#16265, PR A).
 
 ### Assistant content from the data directory (#5770)

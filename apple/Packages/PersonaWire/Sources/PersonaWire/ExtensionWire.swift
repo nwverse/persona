@@ -1188,9 +1188,9 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
     /// darwin-<arch>, linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at
     /// bin/<name> in the skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse
     /// the manifest.
-    public var programs: [String: JSONValue]?
+    public var programs: [String: [String: String]]?
 
-    public init(id: String = "", title: String? = nil, dir: String = "", source: String? = nil, programs: [String: JSONValue]? = nil) {
+    public init(id: String = "", title: String? = nil, dir: String = "", source: String? = nil, programs: [String: [String: String]]? = nil) {
         self.id = id
         self.title = title
         self.dir = dir
@@ -1212,7 +1212,7 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
         self.title = try? c.decodeIfPresent(String.self, forKey: .title)
         self.dir = (try? c.decodeIfPresent(String.self, forKey: .dir)) ?? ""
         self.source = try? c.decodeIfPresent(String.self, forKey: .source)
-        self.programs = try? c.decodeIfPresent([String: JSONValue].self, forKey: .programs)
+        self.programs = try? c.decodeIfPresent([String: [String: String]].self, forKey: .programs)
     }
 }
 

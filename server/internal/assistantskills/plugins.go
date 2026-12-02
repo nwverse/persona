@@ -2,6 +2,7 @@ package assistantskills
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,8 +26,8 @@ import (
 
 // PluginSkill is a plugin's skill as the hub sends it; Files only when this machine does not have its Digest yet.
 // Programs name the programs it carries for this machine's platform, each at ProgramFile in Files (#16265); a skill
-// with programs is kept only when its Files hash to Digest. A hub before them sends none, and a node before them
-// ignores the field and keeps the files as they come (bin/ is executable either way).
+// with programs has a ProgramSkillDigest and is kept only when its Files hash to it. A hub before them sends none, and
+// a node before them ignores the field and keeps the files as they come (bin/ is executable either way).
 type PluginSkill struct {
 	Name     string            `json:"name"`
 	Plugin   string            `json:"plugin"`
@@ -35,7 +36,11 @@ type PluginSkill struct {
 	Programs []string          `json:"programs,omitempty"`
 }
 
-// SkillDigest is a plugin skill's digest as the hub computes it: its files' names and contents, in name order.
+// SkillDigest is the digest of a plugin skill without programs, as the hub has always computed it: its files' names
+// and contents, in name order, each name followed by a NUL. It only tells a changed skill from the one kept here: the
+// boundary between one file's contents and the next file's name is not marked, so two different sets of files can
+// share it (#16265). Kept as it is so that the skills of every hub and node before keep their digests; a skill with
+// programs uses ProgramSkillDigest.
 func SkillDigest(files map[string][]byte) string {
 	names := make([]string, 0, len(files))
 	for n := range files {
@@ -49,6 +54,38 @@ func SkillDigest(files map[string][]byte) string {
 		h.Write(files[n])
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// programDigestPrefix marks a ProgramSkillDigest, so that it is never mistaken for a SkillDigest.
+const programDigestPrefix = "p2-"
+
+// programDigestDomain begins what ProgramSkillDigest hashes.
+const programDigestDomain = "persona plugin skill with programs/2\n"
+
+// ProgramSkillDigest is the digest of a plugin skill with programs, on which the node keeps its programs: "p2-" and the
+// SHA-256 (in full) of the files encoded so that one set of files has one encoding only: the number of files, then in
+// name order each name's length, the name, the contents' length and the contents, every length 8 bytes big-endian.
+func ProgramSkillDigest(files map[string][]byte) string {
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	h := sha256.New()
+	h.Write([]byte(programDigestDomain))
+	var n [8]byte
+	length := func(l int) {
+		binary.BigEndian.PutUint64(n[:], uint64(l))
+		h.Write(n[:])
+	}
+	length(len(names))
+	for _, name := range names {
+		length(len(name))
+		h.Write([]byte(name))
+		length(len(files[name]))
+		h.Write(files[name])
+	}
+	return programDigestPrefix + hex.EncodeToString(h.Sum(nil))
 }
 
 // ProgramFile is where program name is in a skill on a computer of goos: bin/<name>, bin/<name>.exe on Windows (as
@@ -85,17 +122,21 @@ func checkProgramNames(s PluginSkill) error {
 }
 
 // checkProgramFiles holds the files of a skill with programs to what the hub sent: every program at its ProgramFile
-// for goos and the files hashing to the skill's digest, so a skill whose bytes changed on the way is not kept.
+// for goos and the files hashing to the skill's ProgramSkillDigest, so a skill whose bytes changed on the way is not
+// kept. A digest of another form (a SkillDigest) is refused: it cannot vouch for the bytes.
 func checkProgramFiles(s PluginSkill, goos string) error {
 	if len(s.Programs) == 0 || s.Files == nil {
 		return nil
+	}
+	if !strings.HasPrefix(s.Digest, programDigestPrefix) {
+		return fmt.Errorf("plugin skill %s: digest %s is not a program skill's (%s…)", s.Name, s.Digest, programDigestPrefix)
 	}
 	for _, name := range s.Programs {
 		if _, ok := s.Files[ProgramFile(name, goos)]; !ok {
 			return fmt.Errorf("plugin skill %s: program %s is not at %s", s.Name, name, ProgramFile(name, goos))
 		}
 	}
-	if got := SkillDigest(s.Files); got != s.Digest {
+	if got := ProgramSkillDigest(s.Files); got != s.Digest {
 		return fmt.Errorf("plugin skill %s: files hash to %s, not its digest %s", s.Name, got, s.Digest)
 	}
 	return nil

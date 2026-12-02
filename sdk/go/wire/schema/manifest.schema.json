@@ -457,16 +457,17 @@
         "programs": {
           "type": "object", "minProperties": 1, "maxProperties": 2,
           "propertyNames": {"$ref": "#/$defs/SkillProgramName"},
-          "additionalProperties": {"$ref": "#/$defs/Command"},
+          "additionalProperties": {
+            "type": "object", "minProperties": 1,
+            "propertyNames": {"pattern": "^(darwin|linux|windows)-[a-z0-9]+$"},
+            "additionalProperties": {"$ref": "#/$defs/PackagePath", "not": {"const": "personad"}},
+            "description": "One program's builds: a package path per platform, not the hub's own binary."
+          },
           "description": "Programs the skill runs, by name (docs \"Programs in a skill\", #16265): each one package path per darwin-<arch>, linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest."
         }
       },
       "required": ["id", "dir"],
       "allOf": [
-        {"description": "programs: one package path per darwin-<arch> / linux-<arch> / windows-<arch>, not the hub's own binary.", "properties": {"programs": {"additionalProperties": {
-          "type": "object", "minProperties": 1, "propertyNames": {"pattern": "^(darwin|linux|windows)-[a-z0-9]+$"},
-          "additionalProperties": {"$ref": "#/$defs/PackagePath", "not": {"const": "personad"}}
-        }}}},
         {"description": "programs: not for a skill from the data directory.", "anyOf": [
           {"not": {"required": ["programs"]}},
           {"not": {"required": ["source"], "properties": {"source": {"const": "data"}}}}
