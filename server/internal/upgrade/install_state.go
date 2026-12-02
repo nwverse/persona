@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
@@ -146,10 +147,19 @@ func (s InstallStatus) Intent() SwitchIntent     { return SwitchIntent{s.record.
 type InstallState struct {
 	home string
 	dir  string
+	lang i18n.Lang
 }
 
 func InstallStateAt(home string) InstallState {
-	return InstallState{home, filepath.Join(home, installStateDir)}
+	return InstallState{home, filepath.Join(home, installStateDir), i18n.En}
+}
+
+// InLanguage sets the recovery checklist language from configuration available before database startup.
+func (s InstallState) InLanguage(lang i18n.Lang) InstallState {
+	if i18n.Valid(lang) {
+		s.lang = lang
+	}
+	return s
 }
 
 func (s InstallState) path(name string) string { return filepath.Join(s.dir, name) }
@@ -376,10 +386,10 @@ type installDiagnostic struct {
 
 func (s InstallState) saveDiagnostic(r installRecord, reason string) error {
 	d := installDiagnostic{r, reason, []string{
-		"Keep the attempt record, backup, and saved programs. Copy the local evidence before making changes.",
-		"If recovery is blocked, keep all writers stopped. Check the backup manifest and the generation or commit receipt of each affected database.",
-		"Start a program verified to support the recorded generations, or restore every affected database, configuration and keys from the same verified backup before starting the previous programs.",
-		"If any material is missing, locate the corresponding backup and verify its inventory before continuing. Ask the operator to confirm the recovery plan.",
+		i18n.T(s.lang, "upgrade-recovery.preserve"),
+		i18n.T(s.lang, "upgrade-recovery.verify"),
+		i18n.T(s.lang, "upgrade-recovery.restore"),
+		i18n.T(s.lang, "upgrade-recovery.locate"),
 	}}
 	return writeInstallJSON(s.DiagnosticPath(), d)
 }
