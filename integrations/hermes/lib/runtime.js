@@ -71,6 +71,7 @@ export function createHermesRuntime({
       onPermission: (params) => s?.acp === acp ? permission(s, params) : cancelled,
       onExit: () => {
         if (s?.acp === acp) {
+          keepWorker(s)
           s.acp = undefined
           s.turn?.abort.abort()
           if (!s.turn && !s.persisted && sessions.has(s.id)) {
@@ -190,10 +191,11 @@ export function createHermesRuntime({
   }
 
   function scheduleIdle(s) {
-    if (!s.acp || !s.persisted || s.turn || s.loading || s.idleTimer || stopped) return
+    if (!s.acp || !s.persisted || s.turn || s.loading || s.starting || s.idleTimer || stopped) return
+    const target = s.acp
     s.idleTimer = setTimeout(() => {
       s.idleTimer = undefined
-      if (s.acp) discardWorker(s, s.acp)
+      if (s.acp === target && !s.turn && !s.loading && !s.starting && !stopped) discardWorker(s, target)
     }, idleMs)
     s.idleTimer.unref()
   }
@@ -204,13 +206,17 @@ export function createHermesRuntime({
   }
 
   function discardWorker(s, acp) {
-    if (s.acp === acp) s.acp = undefined
+    if (s.acp === acp) {
+      keepWorker(s)
+      s.acp = undefined
+    }
     void acp.stop().catch(() => log('Could not stop a retired Hermes worker'))
   }
 
   function loaded(s) {
     if (s.loading) return s.loading
     if (s.acp?.writable) return Promise.resolve(s.acp)
+    keepWorker(s)
     if (s.acp) discardWorker(s, s.acp)
     s.loading = (async () => {
       if (stopped) throw new Error('Hermes runtime has stopped')
@@ -364,15 +370,16 @@ export function createHermesRuntime({
       s.model = result.models?.currentModelId ?? ''
       s.startedHere = true
       s.starting = false
+      markDriven?.(s.id)
+      if (text) await begin(s, text, params.client_msg_id)
       if (params.client_msg_id) {
         startClients.set(params.client_msg_id, s.id)
         if (startClients.size > 500) startClients.delete(startClients.keys().next().value)
       }
-      markDriven?.(s.id)
-      if (text) await begin(s, text, params.client_msg_id)
       rt.sessionsChanged()
       return { session: row(s) }
     } catch (error) {
+      keepWorker(s)
       if (sessions.get(s.id) === s) sessions.delete(s.id)
       if (nativeSessions.get(s.raw) === s) nativeSessions.delete(s.raw)
       await acp.stop()

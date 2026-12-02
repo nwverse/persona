@@ -88,6 +88,7 @@ type (
 	CatalogQuery          = connectorwire.CatalogQuery
 	Capability            = connectorwire.Capability
 	Manifest              = connectorwire.Manifest
+	WritePolicy           = connectorwire.WritePolicy
 )
 
 const (

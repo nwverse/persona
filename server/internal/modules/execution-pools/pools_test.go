@@ -319,3 +319,91 @@ func TestDefaultPoolFallbackAllowedMachinesAndHTTPGuards(t *testing.T) {
 		t.Fatalf("chunked empty rollback = %d %s, want 200", chunkedRec.Code, chunkedRec.Body.String())
 	}
 }
+
+func TestCountPoolActiveTasksRespectsLauncherScope(t *testing.T) {
+	h := newFakeHost(t)
+	svc := New(h)
+	ctx := context.Background()
+
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:                 "gw-pool",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Launcher:           "gw-claude",
+		MaxConcurrentTasks: 1,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:                 "native-pool",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Spec:               proto.ExecutionSpec{Runtime: "claude", Channel: "native:claude"},
+		MaxConcurrentTasks: 1,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:                 "any-claude",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Spec:               proto.ExecutionSpec{Runtime: "claude"},
+		MaxConcurrentTasks: 2,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Native claude sessions (explicit or empty launcher) must not saturate a gw-claude pool.
+	h.sessions["m1"] = []proto.Session{
+		{State: proto.StateWorking, Launcher: "claude", Agent: "claude"},
+		{State: proto.StateWorking, Launcher: "", Agent: "claude"},
+	}
+	res, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "gw-pool"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ActiveTasks != 0 || res.Saturated {
+		t.Fatalf("gw-pool counted sessions from other launchers: active=%d saturated=%v", res.ActiveTasks, res.Saturated)
+	}
+	reserved, resID, err := svc.reserveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "gw-pool"}, i18n.En)
+	if err != nil || reserved.Saturated || resID == "" {
+		t.Fatalf("gw-pool reserve blocked by other launcher: %+v id=%q err=%v", reserved, resID, err)
+	}
+	svc.releaseExecutionPoolSlot(resID)
+
+	// A gw-claude session must not saturate native-pool, while a blank-launcher native session still counts.
+	h.sessions["m1"] = []proto.Session{
+		{State: proto.StateWorking, Launcher: "gw-claude", Agent: "claude"},
+	}
+	resNative, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "native-pool"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNative.ActiveTasks != 0 || resNative.Saturated {
+		t.Fatalf("native-pool counted gw-claude session: active=%d saturated=%v", resNative.ActiveTasks, resNative.Saturated)
+	}
+
+	h.sessions["m1"] = []proto.Session{
+		{State: proto.StateWorking, Launcher: "gw-claude", Agent: "claude"},
+		{State: proto.StateWorking, Launcher: "", Agent: "claude"},
+	}
+	resNative, err = svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "native-pool"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNative.ActiveTasks != 1 || !resNative.Saturated {
+		t.Fatalf("native-pool missed blank-launcher native session: active=%d saturated=%v", resNative.ActiveTasks, resNative.Saturated)
+	}
+
+	// A runtime-only pool (no launcher) still counts working sessions across all launchers of that runtime.
+	resAny, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "any-claude"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAny.ActiveTasks != 2 || !resAny.Saturated {
+		t.Fatalf("runtime-only pool count = %d saturated=%v, want 2 true", resAny.ActiveTasks, resAny.Saturated)
+	}
+}

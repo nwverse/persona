@@ -66,7 +66,7 @@ func TestIdleReleaseSettingsToolAndAPI(t *testing.T) {
 			if !ok {
 				return
 			}
-			if wantCard != "" && q.Summary != wantCard {
+			if wantCard != "" && cardChange(q.Summary) != wantCard {
 				t.Errorf("approval card: %q want %q", q.Summary, wantCard)
 			}
 			allowed := true

@@ -936,7 +936,7 @@ func TestDeliveryGateSettingsAndBackwardCompat(t *testing.T) {
 			t.Error("no approval card")
 			return
 		}
-		if q.Summary != wantCard {
+		if cardChange(q.Summary) != wantCard {
 			t.Errorf("card %q, want %q", q.Summary, wantCard)
 		}
 		allow := true
@@ -971,7 +971,7 @@ func TestDeliveryGateSettingsAndBackwardCompat(t *testing.T) {
 				t.Error("no approval card")
 				return
 			}
-			if wantSummary != "" && q.Summary != wantSummary {
+			if wantSummary != "" && cardChange(q.Summary) != wantSummary {
 				t.Errorf("card %q, want %q", q.Summary, wantSummary)
 			}
 			allow := true

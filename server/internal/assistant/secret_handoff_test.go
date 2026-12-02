@@ -84,7 +84,17 @@ func (f *handoffSecretsFake) HandoffRuleCovers(_ context.Context, ref, launcher,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, r := range f.rules {
-		if r.Reference == ref && r.Launcher == launcher && r.Machine == machine {
+		if r.Kind == "" && r.Reference == ref && r.Launcher == launcher && r.Machine == machine {
+			return true
+		}
+	}
+	return false
+}
+func (f *handoffSecretsFake) FillRuleCovers(_ context.Context, item, site, machine string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.rules {
+		if r.Kind == "fill" && r.Reference == item && r.Launcher == site && r.Machine == machine {
 			return true
 		}
 	}
@@ -113,7 +123,7 @@ func (d *handoffDevs) Has(id string) bool {
 }
 
 func (d *handoffDevs) NodeAnnounced(id, capability string) bool {
-	if capability != nodeproto.SecretEnv || !d.Has(id) {
+	if capability != nodeproto.SecretEnv && capability != nodeproto.BrowserSecretFill || !d.Has(id) {
 		return false
 	}
 	d.mu.Lock()

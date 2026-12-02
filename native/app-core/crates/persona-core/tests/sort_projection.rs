@@ -1059,7 +1059,13 @@ fn held_seen_works_in_five_phase_agent_view_mode_including_muted_rules() {
     assert_eq!(actual["groups"][0]["id"], serde_json::json!("state/done"));
     assert_eq!(
         actual["groups"][0]["rows"],
-        serde_json::json!(["m1/read-unread", "m1/asks-seen", "m1/still-unread", "m1/read-jf", "m1/muted-unread"])
+        serde_json::json!([
+            "m1/read-unread",
+            "m1/asks-seen",
+            "m1/still-unread",
+            "m1/read-jf",
+            "m1/muted-unread"
+        ])
     );
     assert_eq!(
         actual["groups"][0]["held_seen"],

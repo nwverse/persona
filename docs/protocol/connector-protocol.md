@@ -46,6 +46,7 @@ Manifest fields:
 | `agent_tools` | Tools exposed to coding Agents, name globs; omitted means assistant only |
 | unlisted | Tools / writes excluded from model tool list, name globs; connector's frontend calls by name, e.g. Telegram tg CLI. Not permissions: direct calls still work, writes still gated, Agent access still `agent_tools` |
 | `confirm_always` | Optional write-name globs always requiring phone confirmation. Matching `connector_gate` allow, including *, clamped to confirm; deny unchanged. User app Send via `Registry.Run` bypasses gate, unaffected. Optional field, no version change |
+| `write_policies` | Optional promises about write actions, one per exact action: `{action, reversible?, resource_arg?, ledger?}` (`docs/extensions/connectors.md` "Write policies"). They can only make the gate ask less under the hub's own checks; an action whose name sends, pays, deletes or touches credentials is refused at load. Must equal the extension manifest's declaration. Optional field, no version change |
 | `poll_seconds` | `archive.changes` polling interval; 0 uses hub default |
 | kinds | Inbox item kinds; undeclared kind logs |
 | `meta_description` | Required iff meta declared; describes every event-meta field, inserted verbatim into association prompt, max 4000 characters |

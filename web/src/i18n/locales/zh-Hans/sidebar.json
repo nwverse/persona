@@ -9,6 +9,7 @@
   "nav_board": "工作流看板",
   "nav_board_short": "看板",
   "nav_todos": "待办",
+  "nav_tasks": "任务",
   "nav_routines": "定时任务",
   "nav_routines_short": "定时任务",
   "nav_kb": "知识库",
@@ -204,5 +205,6 @@
   "undelivered_expired_other": "{count} 条消息未送达，需要你处理",
   "delete_group_title": "删除分组？",
   "nav_personal_todos": "个人待办",
-  "nav_personal_todos_hint": "个人随手记、清单与日程提醒。"
+  "nav_personal_todos_hint": "个人随手记、清单与日程提醒。",
+  "tag_groups_customize": "自定义标签分组…"
 }

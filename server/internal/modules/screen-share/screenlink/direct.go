@@ -122,17 +122,27 @@ func (d *Direct) join(s *Session) Paths {
 	return d.pathsLocked(s.token)
 }
 
-// leave forgets s; the last session to go stops listening.
+// leave forgets s and any remaining flows of s; the last session to go stops listening.
 func (d *Direct) leave(s *Session) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	delete(d.sessions, tokenKey(s.token))
+	var gone []*udpFlow
+	for id, f := range d.flows {
+		if f.s == s {
+			delete(d.flows, id)
+			gone = append(gone, f)
+		}
+	}
 	if len(d.sessions) == 0 && d.stop != nil {
 		close(d.stop)
 		d.stop = nil
 		d.closeListenersLocked()
 		d.cands, d.unavailable, d.port = nil, "", 0
 		d.blockedAt = time.Time{}
+	}
+	d.mu.Unlock()
+	for _, f := range gone {
+		f.close()
 	}
 }
 
@@ -163,8 +173,9 @@ func (d *Direct) watch(stop chan struct{}) {
 			return
 		}
 		before, why := d.cands, d.unavailable
+		beforePort, beforeUDP := d.port, d.udpPort
 		d.refreshLocked()
-		changed := !reflect.DeepEqual(before, d.cands) || why != d.unavailable
+		changed := !reflect.DeepEqual(before, d.cands) || why != d.unavailable || beforePort != d.port || (beforeUDP != 0) != (d.udpPort != 0)
 		var tell []*Session
 		if changed {
 			for _, s := range d.sessions {
@@ -206,21 +217,27 @@ func (d *Direct) refreshLocked() {
 	}
 	d.closeListenersLocked()
 	d.cands = nil
-	port := d.port
-	for _, c := range want {
-		l, err := osproc.Listen("tcp", net.JoinHostPort(c.Addr, strconv.Itoa(port)))
-		if err != nil && port != 0 {
-			continue // the port is taken on this address: the candidate is left out
+	bind := func(port int) int {
+		for _, c := range want {
+			l, err := osproc.Listen("tcp", net.JoinHostPort(c.Addr, strconv.Itoa(port)))
+			if err != nil {
+				continue // the port is taken on this address: the candidate is left out
+			}
+			if port == 0 {
+				port = l.Addr().(*net.TCPAddr).Port
+			}
+			d.listeners = append(d.listeners, l)
+			d.cands = append(d.cands, c)
+			go d.accept(l)
 		}
-		if err != nil {
-			continue
-		}
-		if port == 0 {
-			port = l.Addr().(*net.TCPAddr).Port
-		}
-		d.listeners = append(d.listeners, l)
-		d.cands = append(d.cands, c)
-		go d.accept(l)
+		return port
+	}
+	port := bind(d.port)
+	if len(d.listeners) == 0 && d.port != 0 && len(want) > 0 {
+		port = bind(0)
+	}
+	if len(d.listeners) == 0 {
+		port = 0
 	}
 	d.port = port
 	d.bindUDPLocked()
