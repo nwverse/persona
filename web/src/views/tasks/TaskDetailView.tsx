@@ -333,7 +333,7 @@ function TaskImagesStrip({
         />
       )}
       {ready.length === 0 && failed.length === 0 && (
-        <p className="text-[12.5px] text-ink-3">{t("tasks-core.images_loading")}</p>
+        <p className="text-tree-row text-ink-3">{t("tasks-core.images_loading")}</p>
       )}
       {failed.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
@@ -928,8 +928,8 @@ export function TaskDetailView({
           {headerBar}
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <Icon name="info" size={24} className="text-ink-3" />
-            <h2 className="text-[15px] font-semibold text-ink">{t("tasks-core.detail_deleted_title")}</h2>
-            <p className="max-w-sm text-[13px] text-ink-2">{t("tasks-core.detail_deleted_body")}</p>
+            <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.detail_deleted_title")}</h2>
+            <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.detail_deleted_body")}</p>
             <Button tone="secondary" onClick={() => navigate({ name: "tasks" })}>
               {t("tasks-core.return_to_tasks")}
             </Button>
@@ -944,8 +944,8 @@ export function TaskDetailView({
           {headerBar}
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <Icon name="target" size={24} className="text-ink-3" />
-            <h2 className="text-[15px] font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
-            <p className="max-w-sm text-[13px] text-ink-2">{t("tasks-core.kernel_off_body")}</p>
+            <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
+            <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
               <Button tone="primary" onClick={() => navigate("/settings?tab=labs")}>
                 {t("tasks-core.open_labs")}
@@ -965,10 +965,10 @@ export function TaskDetailView({
         {headerBar}
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" role="alert">
           <Icon name="alertCircle" size={24} className="text-orange" />
-          <h2 className="text-[15px] font-semibold text-ink">
+          <h2 className="text-card-title font-semibold text-ink">
             {offline ? t("tasks-core.offline_title") : t("tasks-core.detail_error_title")}
           </h2>
-          <p className="max-w-sm text-[13px] text-ink-2">
+          <p className="max-w-sm text-meta text-ink-2">
             {offline ? t("tasks-core.offline_body") : errorText(error)}
           </p>
           <Button tone="secondary" icon="retry" onClick={reload}>
@@ -999,7 +999,7 @@ export function TaskDetailView({
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-5 sm:px-6">
           {/* Transient refresh error banner when cached detail is still on screen */}
           {Boolean(error) && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-inset px-3 py-2 text-[12.5px] text-ink-2" role="status">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-inset px-3 py-2 text-tree-row text-ink-2" role="status">
               <span className="min-w-0 flex-1">{errorText(error)}</span>
               <Button tone="quiet" size="sm" icon="retry" onClick={reload}>
                 {t("tasks-core.retry")}
@@ -1008,7 +1008,7 @@ export function TaskDetailView({
           )}
 
           {!canWrite && (
-            <div className="rounded-xl border border-line bg-inset px-3 py-2 text-[12.5px] text-ink-2">
+            <div className="rounded-xl border border-line bg-inset px-3 py-2 text-tree-row text-ink-2">
               {t("tasks-core.readonly_notice")}
             </div>
           )}
@@ -1032,7 +1032,7 @@ export function TaskDetailView({
                   </span>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-3 tabular-nums">
+              <div className="flex flex-wrap items-center gap-2 text-submeta text-ink-3 tabular-nums">
                 {managerDisplayName && <span>{t("tasks-core.meta_manager", { name: managerDisplayName })}</span>}
                 <span>{t("tasks-core.meta_updated", { time: ago(task.updated_at) || formatDate(task.updated_at) })}</span>
                 <span>{t("tasks-core.meta_created", { time: formatDate(task.created_at) })}</span>
@@ -1130,11 +1130,11 @@ export function TaskDetailView({
           {/* Loop 3 (part A): Start failure retry card */}
           {task.start_error && (
             <section className="tasks-core-card flex flex-col gap-2" data-emphasis="danger" data-testid="task-start-error">
-              <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+              <div className="flex items-center gap-2 text-meta font-semibold text-ink">
                 <Icon name="alertCircle" size={15} className="shrink-0 text-red" />
                 <span>{t("tasks-core.start_failed_title")}</span>
               </div>
-              <p className="text-[13px] text-ink [overflow-wrap:anywhere]">{task.start_error}</p>
+              <p className="text-meta text-ink [overflow-wrap:anywhere]">{task.start_error}</p>
               {canWrite && (
                 <div className="pt-1">
                   <Button tone="secondary" size="sm" icon="retry" busy={busyAction === "retry"} onClick={handleRetryStart}>
@@ -1166,7 +1166,7 @@ export function TaskDetailView({
 
               {visibleAsk && (
                 <>
-                  <p className="text-[13.5px] font-medium text-ink [overflow-wrap:anywhere]">{visibleAsk.verdict}</p>
+                  <p className="text-sm font-medium text-ink [overflow-wrap:anywhere]">{visibleAsk.verdict}</p>
 
                   {options.length > 0 ? (
                     <div className="flex flex-wrap gap-2">
@@ -1266,15 +1266,15 @@ export function TaskDetailView({
 
               {task.brief?.goal && (
                 <div className="flex flex-col gap-0.5">
-                  <span className="text-[11.5px] font-medium text-ink-3">{t("tasks-core.brief_goal")}</span>
-                  <p className="text-[13px] text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{task.brief.goal}</p>
+                  <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_goal")}</span>
+                  <p className="text-meta text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{task.brief.goal}</p>
                 </div>
               )}
 
               {task.brief?.out_of_bounds && task.brief.out_of_bounds.length > 0 && (
                 <div className="flex flex-col gap-0.5">
-                  <span className="text-[11.5px] font-medium text-ink-3">{t("tasks-core.brief_out_of_bounds")}</span>
-                  <ul className="list-disc pl-4 text-[12.5px] text-ink-2">
+                  <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_out_of_bounds")}</span>
+                  <ul className="list-disc pl-4 text-tree-row text-ink-2">
                     {task.brief.out_of_bounds.map((item, idx) => (
                       <li key={idx} className="[overflow-wrap:anywhere]">{item}</li>
                     ))}
@@ -1284,18 +1284,18 @@ export function TaskDetailView({
 
               {criteria.length > 0 && (
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-[11.5px] font-medium text-ink-3">{t("tasks-core.brief_criteria")}</span>
+                  <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_criteria")}</span>
                   <ul className="flex flex-col gap-2">
                     {criteria.map((c, idx) => (
                       <li key={idx} className="flex flex-col gap-1 rounded-lg bg-inset px-3 py-2">
                         <div className="flex flex-wrap items-start justify-between gap-2">
-                          <span className="min-w-0 flex-1 text-[13px] text-ink [overflow-wrap:anywhere]">{c.criterion}</span>
+                          <span className="min-w-0 flex-1 text-meta text-ink [overflow-wrap:anywhere]">{c.criterion}</span>
                           <span className="tasks-core-pill" data-tone={criterionStateTone(c.state)}>
                             {criterionStateLabel(c.state)}
                           </span>
                         </div>
                         {c.evidence && (
-                          <p className="text-[12px] text-ink-2 [overflow-wrap:anywhere]">{c.evidence}</p>
+                          <p className="text-label text-ink-2 [overflow-wrap:anywhere]">{c.evidence}</p>
                         )}
                       </li>
                     ))}
@@ -1305,12 +1305,12 @@ export function TaskDetailView({
 
               {rounds.length > 0 && (
                 <details className="rounded-lg bg-inset px-3 py-2">
-                  <summary className="cursor-pointer text-[12.5px] font-medium text-ink-2">
+                  <summary className="cursor-pointer text-tree-row font-medium text-ink-2">
                     {t("tasks-core.brief_rounds", { count: rounds.length })}
                   </summary>
                   <ul className="mt-2 flex flex-col gap-1.5">
                     {rounds.map((r, idx) => (
-                      <li key={idx} className="flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-1.5 text-[12px] text-ink-2">
+                      <li key={idx} className="flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-1.5 text-label text-ink-2">
                         <span className="font-medium text-ink">
                           {t("tasks-core.round_label", { round: r.round ?? idx + 1 })}
                           {r.verdict ? ` · ${r.verdict}` : r.status ? ` · ${r.status}` : ""}
@@ -1378,17 +1378,17 @@ export function TaskDetailView({
             )}
 
             {decisions.length === 0 ? (
-              <p className="text-[12.5px] text-ink-3">{t("tasks-core.decisions_empty")}</p>
+              <p className="text-tree-row text-ink-3">{t("tasks-core.decisions_empty")}</p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {decisions.map((d) => (
                   <li key={d.id} className="flex flex-col gap-0.5 rounded-lg bg-inset px-3 py-2">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <span className="text-[12.5px] font-medium text-ink [overflow-wrap:anywhere]">{d.question}</span>
-                      <span className="text-[11.5px] text-ink-3 tabular-nums">{ago(d.created_at) || formatDate(d.created_at)}</span>
+                      <span className="text-tree-row font-medium text-ink [overflow-wrap:anywhere]">{d.question}</span>
+                      <span className="text-submeta text-ink-3 tabular-nums">{ago(d.created_at) || formatDate(d.created_at)}</span>
                     </div>
-                    <p className="text-[13px] text-ink [overflow-wrap:anywhere]">{d.choice}</p>
-                    {d.reason && <p className="text-[12px] text-ink-2 [overflow-wrap:anywhere]">{d.reason}</p>}
+                    <p className="text-meta text-ink [overflow-wrap:anywhere]">{d.choice}</p>
+                    {d.reason && <p className="text-label text-ink-2 [overflow-wrap:anywhere]">{d.reason}</p>}
                   </li>
                 ))}
               </ul>
@@ -1440,7 +1440,7 @@ export function TaskDetailView({
             )}
 
             {gates.length === 0 ? (
-              <p className="text-[12.5px] text-ink-3">{t("tasks-core.gates_empty")}</p>
+              <p className="text-tree-row text-ink-3">{t("tasks-core.gates_empty")}</p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {gates.map((g) => (
@@ -1450,10 +1450,10 @@ export function TaskDetailView({
                         <span className="tasks-core-pill" data-tone={gateStateTone(g.state)}>
                           {gateStateLabel(g.state)}
                         </span>
-                        <span className="text-[12.5px] font-medium text-ink">{gateKindLabel(g.kind)}</span>
-                        <span className="text-[11.5px] text-ink-3">{t("tasks-core.gate_epoch", { epoch: g.edge_epoch })}</span>
+                        <span className="text-tree-row font-medium text-ink">{gateKindLabel(g.kind)}</span>
+                        <span className="text-submeta text-ink-3">{t("tasks-core.gate_epoch", { epoch: g.edge_epoch })}</span>
                       </div>
-                      <span className="truncate text-[12.5px] text-ink-2" title={g.target}>{g.target}</span>
+                      <span className="truncate text-tree-row text-ink-2" title={g.target}>{g.target}</span>
                     </div>
                     {canWrite && g.state === "active" && (
                       <div className="flex items-center gap-1.5">
@@ -1566,7 +1566,7 @@ export function TaskDetailView({
             )}
 
             {links.length === 0 ? (
-              <p className="text-[12.5px] text-ink-3">{t("tasks-core.links_empty")}</p>
+              <p className="text-tree-row text-ink-3">{t("tasks-core.links_empty")}</p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {links.map((lk) => (
@@ -1581,11 +1581,11 @@ export function TaskDetailView({
                             {lk.delivery_state}
                           </span>
                         )}
-                        <span className="truncate text-[13px] font-medium text-ink">
+                        <span className="truncate text-meta font-medium text-ink">
                           {lk.label?.trim() || lk.external_ref}
                         </span>
                       </div>
-                      <span className="truncate text-[11.5px] text-ink-3">
+                      <span className="truncate text-submeta text-ink-3">
                         {lk.kind} · {lk.external_ref}
                       </span>
                     </div>
@@ -1641,7 +1641,7 @@ export function TaskDetailView({
             </div>
 
             {task.agents.length === 0 ? (
-              <p className="text-[12.5px] text-ink-3">{t("tasks-core.agents_empty")}</p>
+              <p className="text-tree-row text-ink-3">{t("tasks-core.agents_empty")}</p>
             ) : (
               <ul className="flex flex-col gap-2">
                 {task.agents.map((ag) => {
@@ -1654,14 +1654,14 @@ export function TaskDetailView({
                       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Icon name="agent" size={14} className="shrink-0 text-ink-2" />
-                          <span className="truncate text-[13px] font-medium text-ink">
+                          <span className="truncate text-meta font-medium text-ink">
                             {ag.title?.trim() || ag.session_id}
                           </span>
                           <span className="tasks-core-pill" data-tone={released ? "muted" : "green"}>
                             {released ? t("tasks-core.agent_released") : t("tasks-core.agent_active")}
                           </span>
                         </div>
-                        <span className="truncate text-[11.5px] text-ink-3">
+                        <span className="truncate text-submeta text-ink-3">
                           {[ag.machine_id, ag.agent, ago(ag.linked_at)].filter(Boolean).join(" · ")}
                         </span>
                       </div>
@@ -1790,7 +1790,7 @@ export function TaskDetailView({
             )}
 
             {!task.external_run ? (
-              <p className="text-[12.5px] text-ink-3">{t("tasks-core.external_run_empty")}</p>
+              <p className="text-tree-row text-ink-3">{t("tasks-core.external_run_empty")}</p>
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2">
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -1798,14 +1798,14 @@ export function TaskDetailView({
                     <span className="tasks-core-pill" data-tone={externalRunTone(task.external_run.status)}>
                       {externalRunStatusLabel(task.external_run.status)}
                     </span>
-                    <span className="truncate text-[13px] font-medium text-ink">
+                    <span className="truncate text-meta font-medium text-ink">
                       {task.external_run.source} / {task.external_run.run_id}
                     </span>
                   </div>
                   {task.external_run.summary && (
-                    <p className="text-[12.5px] text-ink-2 [overflow-wrap:anywhere]">{task.external_run.summary}</p>
+                    <p className="text-tree-row text-ink-2 [overflow-wrap:anywhere]">{task.external_run.summary}</p>
                   )}
-                  <span className="text-[11.5px] text-ink-3 tabular-nums">
+                  <span className="text-submeta text-ink-3 tabular-nums">
                     {t("tasks-core.meta_updated", { time: ago(task.external_run.updated_at) || formatDate(task.external_run.updated_at) })}
                   </span>
                 </div>
@@ -1824,7 +1824,7 @@ export function TaskDetailView({
               <span>{t("tasks-core.section_timeline")}</span>
             </div>
             {events.length === 0 ? (
-              <p className="text-[12.5px] text-ink-3">{t("tasks-core.timeline_empty")}</p>
+              <p className="text-tree-row text-ink-3">{t("tasks-core.timeline_empty")}</p>
             ) : (
               <ol className="flex flex-col">
                 {events.map((ev, idx) => (
@@ -1832,14 +1832,14 @@ export function TaskDetailView({
                     <span className="tasks-core-timeline-dot" data-kind={ev.kind} aria-hidden="true" />
                     <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[13px] font-medium text-ink">{eventLabel(ev.kind)}</span>
+                        <span className="text-meta font-medium text-ink">{eventLabel(ev.kind)}</span>
                         {ev.cause_ref && (
                           <span className="tasks-core-pill" data-tone="muted" data-cause-kind={ev.cause_ref.kind}>
                             {causeLabel(ev.cause_ref.kind)}: {ev.cause_ref.id}
                           </span>
                         )}
                       </div>
-                      <span className="text-[11.5px] text-ink-3 tabular-nums">
+                      <span className="text-submeta text-ink-3 tabular-nums">
                         {formatDate(ev.at, { dateStyle: "medium", timeStyle: "short" })}
                       </span>
                     </div>
@@ -1867,7 +1867,7 @@ export function TaskDetailView({
           </div>
         }
       >
-        <p className={cx("text-[13px] leading-relaxed text-ink-2 [overflow-wrap:anywhere]")}>
+        <p className={cx("text-meta leading-relaxed text-ink-2 [overflow-wrap:anywhere]")}>
           {t("tasks-core.delete_confirm_body", { title: task.title })}
         </p>
       </Dialog>
