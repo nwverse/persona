@@ -249,6 +249,7 @@ function LiveMeeting({ rec }: { rec: Recording }) {
 
 function EndedMeeting({ rec }: { rec: Recording }) {
   const done = rec.phase === "ended";
+  const photosOn = usePhotosOn();
   return (
     <section data-testid="meeting-ended" className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
       <div className="text-card-title font-semibold text-ink">{rec.title || t("recording.meet_meeting_now")}</div>
@@ -262,6 +263,7 @@ function EndedMeeting({ rec }: { rec: Recording }) {
           {t("recording.meet_step_minutes")}
         </li>
       </ol>
+      {photosOn && <PhotoStrip rec={rec} />}
       <div className="flex gap-2">
         <Button tone="secondary" onClick={() => navigate(`/kb/recordings/${rec.id}`)} disabled={!done}>{t("recording.meet_open_meeting")}</Button>
         <Button tone="quiet" onClick={clearRecording} disabled={!done}>{t("recording.meet_another")}</Button>

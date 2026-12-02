@@ -297,6 +297,7 @@
   "meet_photo": "会议照片",
   "meet_photo_sending": "正在上传",
   "meet_photo_failed": "没传上，点一下重试。",
+  "meet_photo_unusable_other": "有 {count} 张图片没能添加：浏览器读不了这种格式，或者图片太大。",
   "meet_kept_sending": "正在把「{name}」没传完的声音补传到 hub",
   "meet_kept_waiting": "「{name}」还有声音没传到 hub，连上后自动补传。",
   "meet_kept_sent": "「{name}」的声音已补全，hub 正在整理纪要。",

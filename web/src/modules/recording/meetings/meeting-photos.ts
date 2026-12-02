@@ -28,14 +28,24 @@ export interface PhotoDeps {
 const SIDE = 1600;
 const BYTES = 1 << 20;
 
-/** The image as a JPEG of at most SIDE pixels on its long side and BYTES, lowering the quality until it fits. */
+/** The image as a JPEG of at most SIDE pixels on its long side and BYTES, lowering the quality until it fits. Takes
+ *  the bitmap it is handed (a screenshot's frame) and lets it go once drawn. */
 export async function photoJpeg(image: ImageBitmap | Blob): Promise<Blob> {
   const bitmap = image instanceof Blob ? await createImageBitmap(image) : image;
-  const k = Math.min(1, SIDE / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bitmap.width * k));
-  canvas.height = Math.max(1, Math.round(bitmap.height * k));
-  canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  try {
+    const k = Math.min(1, SIDE / Math.max(bitmap.width, bitmap.height, 1));
+    canvas.width = Math.max(1, Math.round(bitmap.width * k));
+    canvas.height = Math.max(1, Math.round(bitmap.height * k));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("no_canvas");
+    // a transparent PNG would turn black as a JPEG (as lib/lark-attachments.ts)
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
   for (const quality of [0.85, 0.7, 0.55, 0.4]) {
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", quality));
     if (blob && blob.size <= BYTES) return blob;
@@ -54,6 +64,8 @@ const browserDeps: PhotoDeps = {
 let deps: PhotoDeps = browserDeps;
 let recordingId = "";
 let photos: LivePhoto[] = [];
+/** How many images could not be made photos lately (not an image this browser reads, or too big): said until dismissed. */
+let unusable = 0;
 /** Each photo's JPEG, kept to send again. */
 const jpegs = new Map<string, Blob>();
 const listeners = new Set<() => void>();
@@ -73,6 +85,16 @@ export function photosRecording(): string {
   return recordingId;
 }
 
+/** Images that could not be made photos since the last dismissal. */
+export function unusableImages(): number {
+  return unusable;
+}
+
+export function dismissUnusable(): void {
+  unusable = 0;
+  notify();
+}
+
 export function subscribePhotos(l: () => void): () => void {
   listeners.add(l);
   return () => void listeners.delete(l);
@@ -84,6 +106,7 @@ function own(recording: string) {
   for (const p of photos) deps.revoke(p.url);
   photos = [];
   jpegs.clear();
+  unusable = 0;
   recordingId = recording;
 }
 
@@ -106,14 +129,24 @@ async function send(recording: string, photo: LivePhoto) {
 }
 
 /** Adds `image` to meeting `recording` at its second `at`: shown at once, sent. Settles once it went up or failed;
- *  false when the image could not be made a photo (not an image, or too big even at low quality). */
+ *  false when the image could not be made a photo (not an image this browser reads, or too big even at low quality),
+ *  which the strip says. */
 export async function addPhoto(recording: string, at: number, image: ImageBitmap | Blob): Promise<boolean> {
   own(recording);
   let jpeg: Blob;
   try {
     jpeg = await deps.encode(image);
   } catch {
+    if (recording === recordingId) {
+      unusable += 1;
+      notify();
+    }
     return false;
+  }
+  if (recording !== recordingId) {
+    // another meeting began while this one was made: it still goes to its own meeting, shown in neither strip
+    void deps.post(recording, { id: deps.uuid(), at: Math.round(at * 10) / 10, mime: "image/jpeg", data: await base64(jpeg) }).catch(() => {});
+    return true;
   }
   const photo: LivePhoto = { id: deps.uuid(), at: Math.round(at * 10) / 10, url: deps.objectURL(jpeg), state: "sending" };
   jpegs.set(photo.id, jpeg);

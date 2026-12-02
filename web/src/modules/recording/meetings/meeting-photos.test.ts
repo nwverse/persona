@@ -45,13 +45,31 @@ describe("a meeting's photos", () => {
     expect(h.posts.map((x) => x.body.id)).toEqual([photo.id]);
   });
 
-  it("leave out what isn't an image", async () => {
+  it("leave out what isn't an image, and say so until dismissed", async () => {
     const h = harness();
     const p = await import("./meeting-photos");
     p.setPhotoDeps(h.deps);
     expect(await p.addPhoto("rec-1", 3, new Blob(["hello"], { type: "text/plain" }))).toBe(false);
     expect(p.livePhotos()).toEqual([]);
+    expect(p.unusableImages()).toBe(1);
     expect(h.deps.post).not.toHaveBeenCalled();
+    p.dismissUnusable();
+    expect(p.unusableImages()).toBe(0);
+  });
+
+  it("send a photo made while another meeting began to its own meeting, shown in neither strip", async () => {
+    const h = harness();
+    let finish: (b: Blob) => void = () => {};
+    h.deps.encode.mockImplementationOnce(() => new Promise<Blob>((r) => (finish = r)));
+    const p = await import("./meeting-photos");
+    p.setPhotoDeps(h.deps);
+    const old = p.addPhoto("rec-1", 3, new Blob(["png"], { type: "image/png" }));
+    await p.addPhoto("rec-2", 1, new Blob(["png"], { type: "image/png" }));
+    finish(new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: "image/jpeg" }));
+    expect(await old).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(p.livePhotos().map((x) => x.state)).toEqual(["sent"]);
+    expect(h.posts.map((x) => x.recording).sort()).toEqual(["rec-1", "rec-2"]);
   });
 
   it("start again for another recording, letting this computer's copies go", async () => {

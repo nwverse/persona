@@ -7,7 +7,7 @@ import { useStore } from "../../../lib/store";
 import { Button, cx, Spinner } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { MEETING_PHOTOS_FEATURE } from "../meeting-thread";
-import { addPhoto, livePhotos, photosRecording, retryPhoto, subscribePhotos } from "./meeting-photos";
+import { addPhoto, dismissUnusable, livePhotos, photosRecording, retryPhoto, subscribePhotos, unusableImages } from "./meeting-photos";
 import { grabShared, type Recording } from "./recorder";
 
 export function usePhotosOn(): boolean {
@@ -73,9 +73,29 @@ export function PhotoButton({ rec }: { rec: Recording }) {
   );
 }
 
+/** The photos taken here, and a line for images that could not be added. Shown on the ended meeting too, so a photo
+ *  whose upload failed after End can still be sent again. */
 export function PhotoStrip({ rec }: { rec: Recording }) {
   const list = useSyncExternalStore(subscribePhotos, livePhotos, livePhotos);
-  if (photosRecording() !== rec.id || !list.length) return null;
+  const unusable = useSyncExternalStore(subscribePhotos, unusableImages, unusableImages);
+  if (photosRecording() !== rec.id || (!list.length && !unusable)) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      {unusable > 0 && (
+        <p role="alert" data-testid="meeting-photo-unusable" className="flex items-center gap-2 text-label text-orange">
+          <Icon name="warning" size={13} stroke={2.2} className="shrink-0" />
+          <span className="min-w-0 flex-1">{t("recording.meet_photo_unusable", { count: unusable })}</span>
+          <button type="button" onClick={dismissUnusable} aria-label={t("recording.meet_kept_dismiss")} title={t("recording.meet_kept_dismiss")} className="flex size-6 shrink-0 items-center justify-center rounded-full text-ink-3 hover:bg-hover">
+            <Icon name="x" size={12} stroke={2.2} />
+          </button>
+        </p>
+      )}
+      {list.length > 0 && <PhotoThumbs list={list} />}
+    </div>
+  );
+}
+
+function PhotoThumbs({ list }: { list: ReturnType<typeof livePhotos> }) {
   return (
     <div data-testid="meeting-photos" className="flex flex-wrap gap-2" aria-label={t("recording.meet_photos")}>
       {list.map((p) => (
