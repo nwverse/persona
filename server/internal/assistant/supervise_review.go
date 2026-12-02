@@ -715,6 +715,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	s.forgetSupervisePending(keys...)
 	s.forgetSupervisePendingPrefix(extPrefix)
 	b.mu.Unlock()
+	dismissFor := self
+	if verdict == reviewAccepted || verdict == reviewCancelled {
+		dismissFor = ""
+	}
+	s.dismissAgentSendReplyWaitsForTodo(dismissFor, t.ID, time.Now(), t.Agents...)
 	s.resetBackgroundBreakerForTodo(t.ID)
 	// How it ended against what was asked (task_brief_result.go): each criterion of the brief, as scope changes left them.
 	var result *BriefResult
@@ -744,6 +749,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.dropTaskReport(t.ID)
 			s.dropDecision(ctx, t.ID)
 			s.sendsAccepted(ctx, t.ID, time.Now())
+			s.clearDriftCheck(t.ID)
 			if cur, ok := s.todoNow(t.ID); ok {
 				ag := lastAgent(cur)
 				s.askAcceptanceRound(cur, ag.MachineID, ag.SessionID, reviewReply(note, checks), true)
@@ -784,6 +790,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if verdict == reviewAccepted {
 			s.sendsAccepted(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
 		}
+		s.clearDriftCheck(t.ID)
 		backlogHint := s.supervisorBacklogHint(ctx, self, t.ID)
 		if verdict == reviewCancelled {
 			s.revokeCompositeOneShotsForTodo(t.ID)
@@ -1218,7 +1225,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			return nil, nil, db.ErrTodoNotFound
 		}
 		row = db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID,
-			ReopenedAt: t.ReopenedAt, Quiet: t.Quiet}
+			ReopenedAt: t.ReopenedAt}
 		reviewClose(&row, close.reason, close.accepted, now)
 		t.keepPlan(&row)
 	}
@@ -1264,13 +1271,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if before.failedStart() {
-			if p, _, err := s.currentPlanAssignment(ctx, before); err == nil {
-				s.tasks.planEdits.acquire(p.ID)
-				if current, err := s.loadPlan(ctx, p.ID); err == nil {
-					s.publishTaskPlan(ctx, current)
-				}
-				s.tasks.planEdits.release(p.ID)
-			}
+			s.republishTodoPlan(ctx, before)
 		}
 		s.afterReviewClose(ctx, before, row, close.accepted)
 	}, nil
@@ -1288,6 +1289,7 @@ func reviewClose(row *db.TodoRow, reason string, accepted bool, at time.Time) {
 
 func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.TodoRow, accepted bool) {
 	id, reason := row.ID, row.DoneReason
+	s.clearDriftCheck(id)
 	// Recording an outcome and telling the planning conversation belong to a newly closed open task, not a failed start.
 	if before.DoneAt == nil {
 		s.todoPushOver(id) // closed: nothing about it waits on the owner any more

@@ -12,6 +12,7 @@ supervision_finish
 schedule_followup
 schedule_routine
 schedule_state_set
+schedule_run_quiet
 delete_routine
 list_followups
 cancel_followup

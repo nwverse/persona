@@ -96,12 +96,14 @@ func (e *edge) spawn(binary string, standby bool) (*proc, error) {
 		return nil, err
 	}
 	p.cmd, p.out, p.started = cmd, &lineWriter{w: toSlotW}, time.Now()
-	go readMsgs(fromSlotR, p.msgs)
+	go func() {
+		defer fromSlotR.Close()
+		readMsgs(fromSlotR, p.msgs)
+	}()
 	go func() {
 		_ = cmd.Wait()
 		p.exitCode = cmd.ProcessState.ExitCode()
 		_ = toSlotW.Close()
-		_ = fromSlotR.Close()
 		p.removeSockets()
 		close(p.exited)
 	}()
@@ -180,6 +182,11 @@ func (e *edge) release(p *proc) {
 
 // startActive runs binary as a slot that serves at once and waits until it does.
 func (e *edge) startActive(binary string) (*proc, error) {
+	if e.o.AdmitStart != nil {
+		if err := e.o.AdmitStart(binary); err != nil {
+			return nil, fmt.Errorf("%w: %w", errUpdateRecovery, err)
+		}
+	}
 	p, err := e.spawn(binary, false)
 	if err != nil {
 		return nil, err

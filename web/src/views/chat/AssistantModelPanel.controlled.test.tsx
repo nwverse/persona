@@ -696,4 +696,61 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     expect(mocks.panelProps!.held).toBe(true);
     expect(document.body.querySelector("[role=dialog]")?.textContent).toContain(t("chat-modelpanel.switch_title"));
   });
+
+  it("never calls readModels or forgetModel for synthetic execution:<channel>:<runtime> IDs and routes Model-First spec picks through switch confirmation", async () => {
+    const agySession = makeSession({
+      agent: "agy",
+      launcher: "agy",
+      source_kind: "runtime",
+      source_instance_id: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
+    });
+    const agyInfo: AssistantLaunchers = {
+      launchers: [
+        { name: "agy", source: "agy", agent: "antigravity", display_name: "Antigravity CLI", assistant: true },
+        { name: "claude", source: "builtin", agent: "claude", display_name: "Claude Code" },
+      ],
+      def: { provider: "claude", model: "opus", effort: "high" },
+      unavailable: [],
+    };
+    const execCatalog: ExecutionCatalog = {
+      runtimes: [{ runtime: "claude" }, { runtime: "agy" }],
+      channels: [
+        { name: "native:claude", kind: "native", runtimes: ["claude"], models: [{ canonical: "opus", name: "Opus 5.5" }] },
+        { name: "gw", display_name: "Gateway", kind: "managed", runtimes: ["claude"], model_policy: { mode: "passthrough" }, models: [{ canonical: "sonnet", name: "Sonnet 5.5" }] },
+      ],
+      machines: [{ machine: "example-machine", online: true, known: true, runtimes: ["claude", "agy"], channels: ["native:claude", "gw"] }],
+      verdicts: [
+        { spec: { runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }, level: "allowed", tier: "native", recommended: true },
+      ],
+    };
+    const onKeepPick = vi.fn().mockResolvedValue(true);
+    mocks.getSession.mockReturnValue(agySession);
+    mocks.assistantLaunchers.mockReturnValue({ info: agyInfo });
+    mocks.assistantSetup.mockReturnValue({ provider: "agy", model: "gemini-4-neon", effort: "high", source: "own" });
+
+    await mount({
+      chat: makeChat({ session: agySession }),
+      execution: execCatalog,
+      onKeepPick,
+    });
+    await flush();
+
+    // Reloading or forgetting a synthetic execution: ID never triggers node launcher endpoints.
+    mocks.panelProps!.onReload?.("execution:unknown:claude");
+    mocks.panelProps!.onForget?.("execution:gw:claude", "vendor/custom-1");
+    expect(mocks.readModels).not.toHaveBeenCalled();
+    expect(mocks.forgetModel).not.toHaveBeenCalled();
+
+    // Model-First pick (runtime + channel attached to real provider "claude") opens switch dialog with non-empty target name.
+    await act(async () => {
+      await expect(
+        mocks.panelProps!.onPick({ provider: "claude", runtime: "claude", channel: "native:claude", model: "opus", effort: "high" }),
+      ).resolves.toBe(false);
+    });
+    expect(onKeepPick).not.toHaveBeenCalled();
+    expect(mocks.panelProps!.held).toBe(true);
+    expect(document.body.querySelector("[role=dialog]")?.textContent).toContain("Claude Code");
+  });
 });

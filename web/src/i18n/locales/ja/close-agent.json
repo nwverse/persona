@@ -5,6 +5,8 @@
   "busy_server": "サーバーを実行中です。今閉じるとサーバーが止まります。",
   "close_anyway": "それでも閉じる",
   "closed": "閉じました",
+  "already_closed": "この Agent はすでに閉じています。",
+  "nothing_to_close": "コンピュータで実行されていないため、閉じるものはありません。一覧から外すには、メニューの「アーカイブ」を使ってください。",
   "close_failed": "閉じられませんでした：{error}",
   "close_agent_title": "このエージェントを閉じますか？",
   "close_agent": "エージェントを閉じる",

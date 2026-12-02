@@ -79,6 +79,8 @@ class NativeColors {
   readonly toastSurface: ResourceColor = $r('app.color.persona_toast_surface');
   readonly codeSurface: ResourceColor = $r('app.color.persona_code_surface');
   readonly subtleScrim: ResourceColor = $r('app.color.persona_subtle_scrim');
+  // Translucent control fill over the black full-screen remote desktop, the same in light and dark.
+  readonly viewerControl: ResourceColor = $r('app.color.persona_viewer_control');
   readonly floatingShadow: ResourceColor = $r('app.color.persona_floating_shadow');
   readonly healthRose: ResourceColor = $r('app.color.persona_health_rose');
   readonly healthRoseWash: ResourceColor = $r('app.color.persona_health_rose_wash');

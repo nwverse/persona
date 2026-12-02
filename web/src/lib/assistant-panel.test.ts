@@ -54,8 +54,14 @@ describe("the setup a Persona chat's next message runs on", () => {
     expect(assistantSetup(chat({ session: session({ model_pick: { launcher: "team-api", effort: "low" } }) }), info)).toEqual({ provider: "team-api", model: undefined, effort: "low", source: "pick" });
     expect(assistantSetup(chat({ isMain: true }), info)).toEqual({ provider: "claude", model: "opus", effort: "high", source: "default" });
     expect(assistantSetup(chat(), info)).toEqual({ provider: "relay", model: "claude-sonnet-5-5", effort: "medium", source: "own" });
-    // a launcher the list no longer offers is not what it runs on: the assistant's
-    expect(assistantSetup(chat({ session: session({ launcher: "gone", model: "kimi" }) }), info)).toEqual({ provider: "claude", model: undefined, effort: "medium", source: "own" });
+    // The catalog can omit a running launcher's entry.
+    expect(assistantSetup(chat({ session: session({ launcher: "gone", model: "kimi" }) }), info)).toEqual({ provider: "gone", model: "kimi", effort: "medium", source: "own" });
+  });
+
+  it("keeps a legacy Claude session's details only on its own engine", () => {
+    const c = chat({ session: session({ launcher: undefined }) });
+    expect(assistantSetup(c, info)).toMatchObject({ provider: "claude", model: "claude-sonnet-5-5", effort: "medium" });
+    expect(assistantSetup({ ...c, config: "agy" }, info)).toEqual({ provider: "agy", source: "own" });
   });
 
   it("names a Persona chat running an effort-suffixed id by its canonical model, at the effort the id carries", () => {
@@ -446,5 +452,45 @@ describe("non-ID display names advertised in launcher.model (#18503)", () => {
     };
     expect(assistantPickOf({ provider: "agy", model: "Gemini 4 Neon (XHigh)" }, corrupted, null)).toBeNull();
     expect(assistantPickOf({ provider: "agy", model: "gemini-4-neon-xhigh" }, corrupted, null)).toEqual({ launcher: "agy", model: "gemini-4-neon-xhigh" });
+  });
+});
+
+describe("synthetic execution provider IDs and runtime alias matching", () => {
+  it("skips listOf and provider_gone synthesis for execution:<channel>:<runtime> setups and renders pill metadata cleanly", () => {
+    const requested: string[] = [];
+    const trackedListOf = (name: string): ModelList => {
+      requested.push(name);
+      return listOf(name);
+    };
+    const picked = chat({
+      session: session({ model_pick: { launcher: "", runtime: "claude", channel: "gw", model: "claude-sonnet-5-5" } }),
+    });
+    const setup = assistantSetup(picked, info);
+    expect(setup.provider).toBe("execution:gw:claude");
+    const panel = assistantPanel(setup, info, trackedListOf, { running: true, engine: "claude", switching: true });
+    expect(requested).not.toContain("execution:gw:claude");
+    expect(panel.providers.some((p) => p.id === "execution:gw:claude")).toBe(false);
+    expect(assistantPillView(picked, setup, info, {})).toMatchObject({ engine: "claude", provider: "gw", model: "sonnet 5.5" });
+  });
+
+  it("folds antigravity and agy together when evaluating cross-engine availability", () => {
+    const agyCatalog: AssistantLaunchers = {
+      launchers: [
+        { name: "agy", source: "agy", agent: "antigravity", assistant: true },
+        { name: "claude", source: "builtin", agent: "claude" },
+      ],
+      def: { provider: "agy" },
+      unavailable: [],
+    };
+    const agySetup = { provider: "agy", model: "gemini-4-neon", source: "own" as const };
+    const panel = assistantPanel(agySetup, agyCatalog, () => ({ list: { agent: "agy", models: [] } }), {
+      running: true,
+      engine: "agy",
+      switching: false,
+    });
+    expect(panel.providers.find((p) => p.id === "agy")?.unavailable).toBeUndefined();
+    expect(panel.providers.find((p) => p.id === "claude")?.unavailable).toBe(
+      t("chat-modelpanel.other_engine", { from: agentName("agy"), to: agentName("claude") }),
+    );
   });
 });

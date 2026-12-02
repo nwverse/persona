@@ -20,12 +20,13 @@ func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 		if it.Source != nil && it.Source.Kind == proto.SourceScheduledTask {
 			continue // already classified by the runtime; its visible instructions are not a Persona envelope
 		}
-		logicalSupervision := strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-") && it.Source != nil && it.Source.Kind == proto.SourceSupervision
-		if it.Role != "user" || it.Kind != proto.KindText || (it.ClientMsgID != "" && !logicalSupervision) || it.From != "" || it.Injected != nil || prompts.UserAuthoredContext(it.Text) {
+		logicalRelay := strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-")
+		if it.Role != "user" || it.Kind != proto.KindText || (it.ClientMsgID != "" && !logicalRelay) || it.From != "" || it.Injected != nil || prompts.UserAuthoredContext(it.Text) {
 			continue
 		}
 		in := prompts.ParseInjected(it.Text)
-		if in == nil {
+		logicalSupervision := logicalRelay && it.Source != nil && it.Source.Kind == proto.SourceSupervision
+		if in == nil || logicalRelay && !logicalSupervision && !prompts.IsApprovalResult(in) {
 			continue
 		}
 		if in.Kind == proto.InjectedTaskNotice {
@@ -60,6 +61,9 @@ func (h *Hub) taskByTitle(title string) string {
 // the model read it; localized wakes carry a structured marker and legacy messages retain their template fallback.
 // The line follows the viewer's language. ParseInjected supplies the canonical zh-Hans line.
 func injectedLine(l i18n.Lang, in *proto.Injected) string {
+	if prompts.IsApprovalResult(in) {
+		return prompts.ApprovalResultLine(l, in)
+	}
 	if in.Kind == proto.InjectedExtensionEvent {
 		if in.Line != "" {
 			return in.Line

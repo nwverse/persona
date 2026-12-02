@@ -1013,12 +1013,15 @@ export interface Injected {
 
 export interface ItemsPage {
   items: Item[];
+  clear_floor_seq?: number;
   has_more?: boolean;
   more_after?: boolean;
   more?: boolean;
   history?: string;
   to_seq?: number;
   from_seq?: number;
+  /** Highest committed seq when unexported projected live steps follow it (`committed_to_seq < to_seq`). */
+  committed_to_seq?: number;
   /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh pages can be partial. */
   partial?: boolean;
   /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
@@ -1119,6 +1122,16 @@ export interface SenderOption {
   hint?: string;
 }
 
+/** Static display facts from the node's examination of the submitted command. */
+export interface GatedCommandSummary {
+  risk: "read" | "write" | "unknown";
+  script?: boolean;
+  references?: string[];
+  interpreters?: string[];
+  line_count: number;
+  local_files?: boolean;
+}
+
 export interface Interaction {
   id: string;
   can_queue_answer?: boolean;
@@ -1146,6 +1159,7 @@ export interface Interaction {
   /** The permission mode a plan-mode session goes on in once this plan is approved (#3784). */
   plan_then?: string;
   tool_input?: Record<string, unknown>;
+  gated_command?: GatedCommandSummary;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
@@ -1209,6 +1223,8 @@ export interface Interaction {
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
+  /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
+  detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
   fields?: { key: string; label: string; secret?: boolean }[];
   /** The assistant is deciding whether it may answer this question for the user (docs/assistant/assistant.md "Assistant
@@ -1312,6 +1328,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   launcher?: string;
   cwd?: string;
   main?: string;
+  /** The previous main chat, when automatically archived by this manager. */
+  main_rotated_from?: { machine_id: string; session_id: string };
   timezone?: string;
   notes?: string;
   notes_effective?: string;
@@ -1338,6 +1356,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
   todos_v2?: boolean;
+  /** Experimental Task Kernel Labs toggle (#19908); off by default and absent from older hubs. */
+  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */
@@ -1395,6 +1415,8 @@ export interface SessionLive {
   thinking?: boolean;
   /** It just thought for this many seconds ("thought for 3s"). */
   thought_s?: number;
+  /** Generation is paused (for example, while a tool call executes), so token-rate measuring pauses. */
+  paused?: boolean;
   /** The model request error Claude is retrying, without the countdown or attempt suffix. */
   retry_error?: string;
   /** Current model request attempt, as shown on screen. */

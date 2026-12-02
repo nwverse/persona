@@ -14,7 +14,7 @@ import (
 //go:embed module.json
 var manifest []byte
 
-// Module contributes the Task Workspace board and its capability and readiness probes.
+// Module contributes the Task Workspace board, configuration, orchestration, governance and probes.
 type Module struct{}
 
 func (Module) Info() modapi.Info {
@@ -49,6 +49,38 @@ func (m Module) Register(h modapi.Host) error {
 	}
 	for _, r := range routes {
 		if err := h.AddHubRoute(r.pattern, ownerRoute(r.handle)); err != nil {
+			return err
+		}
+	}
+	var config modapi.WorkspaceConfigPort
+	var orchestration modapi.WorkspaceOrchestrationPort
+	var governance modapi.WorkspaceGovernancePort
+	if todos != nil {
+		config = todos.WorkspaceConfig()
+		orchestration = todos.WorkspaceOrchestration()
+		governance = todos.WorkspaceGovernance()
+	}
+	if err := addWorkspaceRoutes(h, config, configRoutes(config)); err != nil {
+		return err
+	}
+	if err := addWorkspaceRoutes(h, orchestration, orchestrationRoutes(orchestration)); err != nil {
+		return err
+	}
+	if err := addWorkspaceRoutes(h, governance, governanceRoutes(governance)); err != nil {
+		return err
+	}
+	var tools []modapi.MCPTool
+	if config != nil {
+		tools = workspaceTools(config, h.Prompts())
+	}
+	if orchestration != nil {
+		tools = append(tools, orchestrationTools(orchestration, h.Prompts())...)
+	}
+	if governance != nil {
+		tools = append(tools, governanceTools(governance, h.Prompts())...)
+	}
+	for _, tool := range tools {
+		if err := h.AddMCPTool(tool); err != nil {
 			return err
 		}
 	}

@@ -4,7 +4,19 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 )
+
+const defaultHubURL = "http://127.0.0.1:18660"
+
+func validListenPort(raw string) (string, bool) {
+	n, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || n == 0 {
+		return "", false
+	}
+	return strconv.FormatUint(n, 10), true
+}
 
 // CLIHubURL is where the hub's own commands on its machine (`hub pair`, `hub admin`, `hub peer`, `hub setup`,
 // `hub doctor`, `extension`) call it with the master token, from hub.json's listen (#9182): the address listen names
@@ -13,12 +25,16 @@ import (
 // by now (a DHCP lease moved on, and the hub's socket binds it anyway: FreeBind), and the token must not leave this
 // machine. Its port, or the default one when listen is not host:port. Dial with CLIDial.
 func CLIHubURL(listen string) string {
-	host, port, err := net.SplitHostPort(listen)
+	host, rawPort, err := net.SplitHostPort(strings.TrimSpace(listen))
 	if err != nil {
-		return "http://127.0.0.1:18660"
+		return defaultHubURL
 	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" && !ip.IsUnspecified() {
-		if ip = ip.Unmap(); ip.IsLoopback() || ownAddress(ip) {
+	port, ok := validListenPort(rawPort)
+	if !ok {
+		return defaultHubURL
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		if ip = ip.Unmap(); !ip.IsUnspecified() && (ip.IsLoopback() || ownAddress(ip)) {
 			return "http://" + net.JoinHostPort(ip.String(), port)
 		}
 	}

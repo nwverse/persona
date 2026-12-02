@@ -127,7 +127,7 @@ export function runsToFallbackNotifications(runs: readonly Run[]): AssistantNoti
   const out: AssistantNotification[] = [];
   for (const r of runs) {
     const extra = r as Run & { condition_skipped?: boolean; ended?: boolean };
-    if (!r.id || r.owner_skipped || extra.condition_skipped || extra.ended) continue;
+    if (!r.id || r.owner_skipped || r.quiet || extra.condition_skipped || extra.ended) continue; // quiet: nothing to report (#20495)
     if (!r.session_id && r.status !== "failed") continue;
     out.push({
       id: `run:${r.id}`,

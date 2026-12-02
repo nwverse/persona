@@ -109,6 +109,9 @@ const (
 	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
 	// of a chat's display name for outbound approval cards.
 	InboxChatTitle = "inbox.chat_title"
+	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
+	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
+	InboxThreadPage = "inbox.thread_page"
 	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
 	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
 	InboxOutboundPrepare = "inbox.outbound_prepare"
@@ -186,10 +189,19 @@ type InboxChatTitleResult struct {
 	Title string `json:"title,omitempty"`
 }
 
+// InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
+// key them. Limit is at most connectorwire.ThreadMost; 0 asks for that many.
+type InboxThreadPageParams struct {
+	Source string `json:"source"`
+	Thread string `json:"thread"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 // InboxOutboundPrepareParams asks the extension manager to prepare outbound
 // sender options across enabled CapOutboundSend connectors before showing an
 // outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
 	Text            string                          `json:"text"`
@@ -221,9 +233,16 @@ type InboxOutboundOption struct {
 }
 
 // InboxOutboundPrepareResult is the deterministically ordered list of sender
-// options aggregated across enabled CapOutboundSend connectors.
+// options aggregated across enabled CapOutboundSend connectors, plus an
+// optional sanitized preview of the replied-to message verified in phase 1,
+// all phase-1 sanitized canonical target aliases (so visibility checks remain
+// fail-closed even when phase 2 is skipped or fails), and whether any enabled
+// connector declared CapOutboundSend for the prepare request.
 type InboxOutboundPrepareResult struct {
-	Options []InboxOutboundOption `json:"options,omitempty"`
+	Options            []InboxOutboundOption `json:"options,omitempty"`
+	ReplyPreview       string                `json:"reply_preview,omitempty"`
+	CanonicalTargets   []string              `json:"canonical_targets,omitempty"`
+	HasCapOutboundSend bool                  `json:"has_cap_outbound_send,omitempty"`
 }
 
 // InboxSendersResponse is the strongly-typed response for

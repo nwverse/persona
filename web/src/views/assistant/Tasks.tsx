@@ -9,6 +9,7 @@ import { assistantEntries } from "../../lib/assistant-entries";
 import {  type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
+import { useClearedFinished } from "../../lib/finished-cleared";
 import {
   answeredItems,
   cardFiled,
@@ -60,9 +61,9 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
-import { feedWake, HandoffCard, HandoffCards, planTaskTodo, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
+import { feedWake, HandoffCard, HandoffCards, InboxForwardFeedLine, isInboxAutoForward, planTaskTodo, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
 import {  useShownManager } from "../../lib/manager-choice";
-import { underCard } from "../chat/Interactions";
+import { underCard } from "../chat/under-card";
 import type { RuleCard } from "../../lib/rule-suggestion";
 import { stateOf } from "../../lib/format";
 import { formatDate, t } from "../../i18n";
@@ -295,7 +296,11 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       return <AnsweredLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
     case "routed":
       // Persona's own message to the task's agent is folded, never the user's bubble (#1542)
-      if (sentByPersona(item)) return <SentLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
+      if (sentByPersona(item)) {
+        const open = known && item.ref ? () => openTask(item.ref!) : undefined;
+        if (isInboxAutoForward(item)) return <InboxForwardFeedLine item={item} title={title} onOpenTask={open} />;
+        return <SentLine item={item} title={title} onOpenTask={open} />;
+      }
       // Hub-relayed answers to decision/conclusion/acceptance cards render as a compact expandable capsule (#19825)
       if (relayedAnswer(item)) return <AnsweredLine item={item} title={title} onOpenTask={known && item.ref ? () => openTask(item.ref!) : undefined} />;
       // what the user said straight to the task (its card's Message); interrupted: from a hub before #1542
@@ -497,6 +502,7 @@ function PlanHandoffs({ plan, since, groupKey }: { plan: TaskPlan; since?: strin
   const plans = useFeed((s) => s.plans);
   const handoffs = useStoreRows((s) =>
     plan.tasks.flatMap((task, i) => {
+      if (task.skipped) return [];
       const id = planTaskTodo(plan, i, s.todos);
       // a later plan that continued the to-do holds it now; this plan's todo_id was cleared then (tasks_start.go)
       const superseded = Boolean(id && !task.todo_id && Object.values(plans).some((p) => p.id !== plan.id && p.tasks.some((x) => x.todo_id === id)));
@@ -583,6 +589,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const backgroundSupervisor = useStore((s) => s.assistant?.background_supervisor);
   const lookup = useTaskLookup();
   const [restored] = useRestoredTodos();
+  const clearedFinished = useClearedFinished();
   // a minute's tick moves tasks across the 48 h shelving line while nothing else changes, as on the To-dos page
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -590,9 +597,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     return () => window.clearInterval(id);
   }, []);
   const entries = useMemo(
-    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, now: Date.now() }),
+    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- tick: re-read the clock once a minute
-    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, tick],
+    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, tick],
   );
   const directWaiting = main === conversation;
   const waiting = useMemo(() => directWaiting ? directUserWaiting(entries.needsYou, deferred) : entries.needsYou, [directWaiting, entries.needsYou, deferred]);
@@ -609,7 +616,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const badgeOf = (items: { kind: string; countsOpen?: boolean }[]) =>
     items.reduce((n, item) => n + (item.kind === "task" ? (item.countsOpen ? 1 : 0) : 1), 0);
   // Finished counts its rows (#10922): finished work, never open work, so no To-dos count to agree with
-  const counts: Record<AssistantTray, number> = { needs: direct?.count ?? (countedOwnAsks.length + badgeOf(waiting)), verify: entries.verify.length, running: badgeOf(entries.running), parked: badgeOf(entries.parked), review: badgeOf(entries.review), finished: entries.finished.length };
+  const counts: Record<AssistantTray, number> = { needs: direct?.count ?? (countedOwnAsks.length + badgeOf(waiting)), verify: entries.verify.length, running: entries.runningCount, parked: badgeOf(entries.parked), review: badgeOf(entries.review), finished: entries.finished.length };
   // the card is in the chat already: close the tray onto it and bring it into view. A folded stack shows only its first
   // card, so use its existing expander before looking for another one (#10347).
   const scrollOwn = (id: string, keepBar = false) => {

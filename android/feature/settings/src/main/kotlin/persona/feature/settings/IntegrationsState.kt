@@ -84,7 +84,7 @@ internal sealed interface IntegrationVisual {
     data class Extension(val iconUrl: String?) : IntegrationVisual
 }
 
-internal data class IntegrationCatalogItem(
+internal data class IntegrationCatalogEntry(
     val key: String,
     val title: String,
     val subtitle: String?,
@@ -113,17 +113,17 @@ internal data class IntegrationCatalogItem(
 
 internal data class IntegrationCatalogSection(
     val group: IntegrationGroup,
-    val items: List<IntegrationCatalogItem>,
+    val items: List<IntegrationCatalogEntry>,
 )
 
 internal data class IntegrationCatalogSnapshot(
-    val items: List<IntegrationCatalogItem> = emptyList(),
+    val items: List<IntegrationCatalogEntry> = emptyList(),
 ) {
     val attentionCount: Int get() = items.count { it.group == IntegrationGroup.Attention }
 
     fun count(filter: IntegrationFilter): Int = filteredItems(filter).size
 
-    fun filteredItems(filter: IntegrationFilter): List<IntegrationCatalogItem> = when (filter) {
+    fun filteredItems(filter: IntegrationFilter): List<IntegrationCatalogEntry> = when (filter) {
         IntegrationFilter.All -> items
         IntegrationFilter.Attention -> items.filter { it.group == IntegrationGroup.Attention }
         IntegrationFilter.Channels -> items.filter { IntegrationCapability.Channels in it.capabilities }
@@ -244,14 +244,14 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
     val ownedExtensions = input.extensions.filter { input.assistant.owns(it.manager) }
     val ownedConnectors = input.connectors.filter { it.id != "mail" && it.id != "lark" && input.assistant.owns(it.manager) }
     val roster = input.assistant.roster
-    val items = mutableListOf<IntegrationCatalogItem>()
+    val items = mutableListOf<IntegrationCatalogEntry>()
 
     val claimedChannelIds = hashSetOf<String>()
     val claimedConnectorIds = hashSetOf<String>()
 
     if (input.includePhone) {
         val active = input.phonePermissionsOn > 0
-        items += IntegrationCatalogItem(
+        items += IntegrationCatalogEntry(
             key = "builtin:phone",
             title = res.getString(R.string.settings_diag_phone),
             subtitle = res.getString(R.string.settings_row_phone_subtitle),
@@ -278,7 +278,7 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
             hasAccounts -> IntegrationGroup.InUse
             else -> IntegrationGroup.Available
         }
-        items += IntegrationCatalogItem(
+        items += IntegrationCatalogEntry(
             key = "builtin:mail",
             title = res.getString(R.string.settings_row_mail),
             subtitle = res.getString(R.string.settings_row_mail_subtitle),
@@ -305,7 +305,7 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
             connected -> IntegrationGroup.InUse
             else -> IntegrationGroup.Available
         }
-        items += IntegrationCatalogItem(
+        items += IntegrationCatalogEntry(
             key = "builtin:lark",
             title = res.getString(R.string.settings_row_lark),
             subtitle = lark?.error?.takeIf { hasError && it.isNotBlank() } ?: res.getString(R.string.settings_row_lark_subtitle),
@@ -381,7 +381,7 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
             IntegrationVisual.Extension(ext.iconUrl)
         }
         val duplicateSuffix = if ((ext.manager.orEmpty() to ext.id) in repeatedExt) "-$index" else ""
-        items += IntegrationCatalogItem(
+        items += IntegrationCatalogEntry(
             key = "ext:${ext.manager.orEmpty()}:${ext.id}$duplicateSuffix",
             title = ext.name.ifBlank { primaryChannel?.label ?: ext.id },
             subtitle = subtitle,
@@ -406,7 +406,7 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
                 IntegrationDestination.MarketExtension(marketId, extId, input.owner)
             } else null
         }
-        items += IntegrationCatalogItem(
+        items += IntegrationCatalogEntry(
             key = "channel:${ch.source}:${ch.id}",
             title = ch.label,
             subtitle = ChannelText.subtitle(ch),
@@ -424,7 +424,7 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
         val (tone, group) = connectorToneAndGroup(conn)
         val subtitle = conn.error?.takeIf { conn.status == "error" && it.isNotBlank() }
             ?: listOfNotNull(conn.account, conn.via).joinToString(" · ").ifEmpty { ConnectorText.state(res, conn) }
-        items += IntegrationCatalogItem(
+        items += IntegrationCatalogEntry(
             key = "connector:${conn.manager.orEmpty()}:${conn.id}",
             title = connectorTitle(conn, ownedConnectors, roster),
             subtitle = subtitle,
@@ -438,7 +438,7 @@ internal fun buildIntegrationCatalog(res: Resources, input: IntegrationCatalogIn
     }
 
     val sorted = items.sortedWith(
-        compareBy<IntegrationCatalogItem>(
+        compareBy<IntegrationCatalogEntry>(
             { it.group.ordinal },
             { if (it.group == IntegrationGroup.Attention) it.statusTone.severityRank else 0 },
             { if (it.group == IntegrationGroup.Available && it.isMarket) 1 else 0 },

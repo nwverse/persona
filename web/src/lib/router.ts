@@ -72,6 +72,8 @@ export type Route =
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
   | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string }
+  // Core Task Kernel flat list and independent (manager, id) cold-read detail (#19908).
+  | { name: "tasks"; id?: string; manager?: string }
   | { name: "extension"; extension: string; ui: string; state?: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
@@ -169,6 +171,12 @@ export function parse(path: string, search = ""): Route {
     if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
     const state = new URLSearchParams(search).get("state");
     return state ? { name: "extension", extension: p[1], ui: p[2], state } : { name: "extension", extension: p[1], ui: p[2] };
+  }
+  if (p[0] === "tasks") {
+    const q = new URLSearchParams(search);
+    const id = p[1] || q.get("id") || undefined;
+    const manager = q.get("manager") || undefined;
+    return { name: "tasks", ...(id && { id }), ...(manager && { manager }) };
   }
   if (p[0] === "todos") {
     // the link's own query (#9930): reading the page's made routeAt() on a /todos?id= link open the to-do on screen
@@ -281,6 +289,10 @@ export function routePath(r: Route): string {
       return "/agents/archived";
     case "compare":
       return `/compare/${encodeURIComponent(r.id)}`;
+    case "tasks": {
+      const query = r.manager ? `?manager=${encodeURIComponent(r.manager)}` : "";
+      return r.id ? `/tasks/${encodeURIComponent(r.id)}${query}` : `/tasks${query}`;
+    }
     case "todos": {
       const q = new URLSearchParams();
       if (r.view) q.set("view", r.view);
@@ -361,6 +373,11 @@ if (typeof addEventListener !== "undefined") {
 export function replaceReturnedEntry(url: string, state: unknown) {
   history.replaceState(state, "", url);
   returnedTo = location.pathname + location.search;
+}
+
+/** Notifies route subscribers after an out-of-band `history.replaceState` (such as consuming `?at=`). */
+export function syncRouteAfterReplace() {
+  routeChanged();
 }
 
 /** Whether the page now at the address was reached by Back / Forward (once: the next call says no). */

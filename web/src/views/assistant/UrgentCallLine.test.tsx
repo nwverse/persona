@@ -36,4 +36,14 @@ describe("urgent call rows", () => {
     const lines = displayLines([], items as FeedItem[]);
     expect(lines.some((l) => l.kind === "feed" && l.item.id === "call-call_1")).toBe(true);
   });
+
+  // #20818: a missed urgent call is called back from its row, in its conversation
+  it("offers Call Back for a missed urgent call only, not for one answered or a review meeting's", () => {
+    const missed: UrgentCall = { ...ended, id: "call_m", state: "missed", attempt: 2, machine_id: "server" };
+    const has = (c: UrgentCall) => renderToStaticMarkup(<UrgentCallLine item={callItems("conv", [c])[0]} />).includes('data-testid="urgent-call-back"');
+    expect(has(missed)).toBe(true);
+    expect(has({ ...missed, state: "ended" })).toBe(false);
+    expect(has({ ...missed, why: "review" })).toBe(false);
+    expect(has({ ...missed, machine_id: undefined })).toBe(false);
+  });
 });

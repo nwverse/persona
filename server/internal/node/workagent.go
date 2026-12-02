@@ -161,6 +161,8 @@ func agyModeFlags(mode string) string {
 		return " --mode accept-edits"
 	case "auto":
 		return " --mode auto"
+	case proto.ModePlan:
+		return " --mode plan"
 	}
 	return ""
 }
@@ -397,6 +399,7 @@ func (n *Node) sendToPi(ctx context.Context, id, text string) error {
 func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit) (string, host.Agent, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var welcome agyWelcomeWatch
 	for {
 		select {
 		case <-ctx.Done():
@@ -406,7 +409,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 		}
 		if herdrName == agyAgent {
 			shown, _ := n.readPane(ctx, pane, "visible", 40)
-			if err := n.agyStartupFailure(ctx, pane, shown, exited); err != nil {
+			if err := n.agyStartupFailure(ctx, pane, shown, exited, &welcome); err != nil {
 				return "", host.Agent{}, err
 			}
 		}

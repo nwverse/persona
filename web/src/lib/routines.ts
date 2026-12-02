@@ -159,6 +159,9 @@ export interface Run {
   error?: string;
   manual?: boolean;
   owner_skipped?: boolean;
+  /** The run ended as nothing to report (#20495): status stays "ok"; summary is its one line. */
+  quiet?: boolean;
+  summary?: string;
   machine_id?: string;
   session_id?: string;
 }
@@ -491,13 +494,15 @@ export function taskInputSettings(d: Task, saved?: Task | null): Record<string, 
   // Presence distinguishes a deliberate rule change from an old client's repeat echo.
   body.cron = d.repeat === "cron" ? (d.cron ?? "").trim() : "";
   body.session_id = d.session_id ?? "";
-  if ((d.push ?? "") !== (saved?.push ?? "")) body.push = d.push ?? "";
+  const push = d.push ?? "";
+  if (saved ? push !== (saved.push ?? "") : d.repeat !== "once" || push !== "") body.push = push;
   if (d.repeat !== "once" && Boolean(d.fresh_each_run) !== Boolean(saved?.fresh_each_run)) body.fresh_each_run = Boolean(d.fresh_each_run);
   return body;
 }
 
 /** The JSON for POST (no `saved`) or PUT. Execution overrides are sparse; empty explicitly restores inheritance.
- *  `push` goes only when changed from `saved`. `session_id` "" makes runs use the task's own conversation; `at` is left out when there is none (Go can't read "").
+ *  On PUT `push` goes only when changed from `saved`; on POST recurring tasks always send `push` (so explicit "" overrides the hub's "asked" default) while one-offs omit "".
+ *  `session_id` "" makes runs use the task's own conversation; `at` is left out when there is none (Go can't read "").
  *  `until` follows untilBody: omit to keep, null to clear. Changed state text includes the revision the editor started with. */
 export function taskBody(d: Task, saved?: Task | null): Record<string, unknown> {
   const prompt = d.prompt.trim();
@@ -624,9 +629,9 @@ export const TEMPLATES: Template[] = [
   },
 ];
 
-/** A blank task: every workday at 09:00. */
+/** A blank task: every workday at 09:00, pushing only when it alerts. */
 export function blankTask(): Task {
-  return { id: "", title: "", prompt: "", repeat: "daily", time: "09:00", weekdays: WORKDAYS, every_minutes: 30, enabled: true };
+  return { id: "", title: "", prompt: "", repeat: "daily", time: "09:00", weekdays: WORKDAYS, every_minutes: 30, enabled: true, push: "asked" };
 }
 
 export function fromTemplate(t: Template): Task {
@@ -663,8 +668,9 @@ export function upcoming(tasks: Task[], limit = 3): Upcoming[] {
 
 // ── runs ────────────────────────────────────────────────
 
-export function runStatusWord(r: Pick<Run, "status" | "owner_skipped">): string {
+export function runStatusWord(r: Pick<Run, "status" | "owner_skipped" | "quiet">): string {
   if (r.status === "skipped" && r.owner_skipped) return t("lib-routines.status_owner_skipped");
+  if (r.status === "ok" && r.quiet) return t("lib-routines.status_quiet");
   return r.status === "ok" ? t("lib-routines.status_ran") : r.status === "skipped" ? t("lib-routines.status_skipped") : t("lib-routines.status_failed");
 }
 
@@ -672,6 +678,7 @@ export function runStatusWord(r: Pick<Run, "status" | "owner_skipped">): string 
 export function runDetail(r: Run): string {
   let detail: string;
   if (r.status !== "ok") detail = r.owner_skipped ? runStatusWord(r) : r.error || runStatusWord(r);
+  else if (r.quiet) detail = r.summary ? `${runStatusWord(r)} · ${r.summary}` : runStatusWord(r);
   else if (r.manual) detail = t("lib-routines.run_manual");
   else {
     const at = parseTime(r.at), due = parseTime(r.due);

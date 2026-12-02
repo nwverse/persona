@@ -22,7 +22,7 @@ import { useComposition } from "../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "./composer-grow";
 import { INPUT_MAX } from "./dock";
 import { imageLimitsFor, pictureRoom } from "../../lib/image-limits";
-import { filesBusy, readyFiles, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
+import { filesBusy, getComposerFiles, readyFiles, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
 import { fromDraftImage, getComposerImages, moveComposerImages, setComposerImages, takeComposerImages, useComposerImages, type Attachment } from "../../lib/composer-images";
 import { activateComposer, addContext, getContexts, newContext, registerComposer, removeContext, useContexts, withContexts, type ContextRef, type ComposerHandle } from "../../lib/links";
 import { addQuote, getQuotes, onDraftEvent, parseQuotes, removeQuote, replaceNeedsConfirm, restoreQuotes, sendDraft, setQuotes, splitQuotes, storeDraft, useQuotes, withQuoteBlock, type CommentImagePicker, type DraftEvent, type DraftImage } from "../../lib/drafts";
@@ -95,7 +95,9 @@ interface PastedBlock {
 interface ConfirmState {
   word: string;
   message: string;
-  onConfirm: () => void;
+  text: string;
+  draftKey: string;
+  draft: InlineDocument;
 }
 
 const PASTE_CHIP_CHARS = 800;
@@ -246,6 +248,11 @@ export const Composer = memo(function Composer({
   const filesReady = files.some((f) => f.file);
   const [pastedBlocks, setPastedBlocks] = useState<PastedBlock[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+  const pendingConfirmation = useRef<ConfirmState | null>(null);
+  const closeConfirmation = useCallback(() => {
+    pendingConfirmation.current = null;
+    setConfirmState(null);
+  }, []);
   const [dismissed, setDismissed] = useState(false);
   const [active, setActive] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -380,6 +387,7 @@ export const Composer = memo(function Composer({
     if (editingPrompt) return;
     const from = shownKey.current;
     shownKey.current = draftKey;
+    if (from !== draftKey) closeConfirmation();
     if (carryDraft && from !== draftKey && (doc.length || getComposerImages(from).length)) {
       // the same conversation re-addressed: what is being typed stays, saved under its new key only
       storeDraft(draftKey, skillDraft(getContexts(from), writeInlineDraft(doc)));
@@ -399,7 +407,7 @@ export const Composer = memo(function Composer({
       if (el && !focusTaken(document.activeElement, el.element)) el.focus({ preventScroll: true });
     }, 0);
     return () => clearTimeout(timer);
-  }, [draftKey, autoFocus]);
+  }, [draftKey, autoFocus, closeConfirmation]);
 
   // "Quote" / "Edit" / a queued message pulled back / an edited picture, from the chat (lib/drafts.ts)
   const draftNow = useRef(doc);
@@ -928,6 +936,24 @@ export const Composer = memo(function Composer({
     }
   };
 
+  const confirmCommand = (confirmation: ConfirmState) => {
+    if (pendingConfirmation.current !== confirmation) return;
+    closeConfirmation();
+    const { text } = confirmation;
+    if (draftKey !== confirmation.draftKey || draftNow.current !== confirmation.draft || !canWriteDraft()) return;
+    if (working || needsYou || disabled || blocked || loadingDraft || editor || dictating || ime.tracker.current.active) return;
+    if (!commands.some((command) => command.text === text && command.confirm)) return;
+
+    // The send path includes draft materials. Leave them in the box for a separate Send.
+    if (pastedBlocks.length || getComposerFiles(draftKey).length || getComposerImages(draftKey).length ||
+        getContexts(draftKey).length || getQuotes(draftKey).list.length || reading.current || commentReads.size || stageHandle.current) {
+      changeText(text);
+      input.current?.focus({ preventScroll: true });
+      return;
+    }
+    void submit([text]);
+  };
+
   const pick = (c: Command | MentionRow) => {
     if ("kind" in c) {
       setDismissed(true);
@@ -935,23 +961,21 @@ export const Composer = memo(function Composer({
       pickRow(c, { start: 0, end: draft.length, query: "" });
       return;
     }
-    const apply = () => {
-      // `/permissions` opens the permission menu at once; where the chat has no picker it goes in the box as any command
-      if (c.text === PERMISSIONS_COMMAND && requestPermissionPicker(draftKey)) {
-        setDraft([]);
-        setDismissed(true);
-        return;
-      }
-      changeText(c.text);
-      setDismissed(true);
-      input.current?.focus({ preventScroll: true });
-    };
+    setDismissed(true);
     if (c.confirm) {
       preloadComposerOverlay();
-      setConfirmState({ word: c.word, message: c.confirm, onConfirm: apply });
+      const confirmation = { word: c.word, message: c.confirm, text: c.text, draftKey, draft: doc };
+      pendingConfirmation.current = confirmation;
+      setConfirmState(confirmation);
       return;
     }
-    apply();
+    // `/permissions` opens the permission menu at once; where the chat has no picker it goes in the box as any command
+    if (c.text === PERMISSIONS_COMMAND && requestPermissionPicker(draftKey)) {
+      setDraft([]);
+      return;
+    }
+    changeText(c.text);
+    input.current?.focus({ preventScroll: true });
   };
 
   const MentionPanel = mention?.workspaces || mention?.repositories ? AssistantComposerPanel : ComposerPanel;
@@ -1142,6 +1166,27 @@ export const Composer = memo(function Composer({
               // the IME's own Escape (cancelling a candidate) must not reach ChatView's interrupt on the window
               if (e.key === "Escape") e.stopPropagation();
               return;
+            }
+            // Backspace in an empty box takes its last comment off (the owner, 2026-12-02), as a tag field drops its
+            // last tag. A held key's repeats stop at the typed text, so clearing words never eats a comment, and Undo
+            // puts the comment back where it was
+            if (e.key === "Backspace" && !e.repeat && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !editor && !draft) {
+              const list = getQuotes(draftKey).list;
+              const comments = list.filter((q) => q.comment);
+              const last = comments.at(-1);
+              if (last?.id) {
+                e.preventDefault();
+                const at = list.indexOf(last);
+                removeQuote(draftKey, last.id);
+                toast(t("chat-composer.comment_removed", { n: comments.length }), "ok", {
+                  label: t("chat-composer.undo"),
+                  run: () => {
+                    const now = getQuotes(draftKey).list;
+                    if (!now.some((q) => q.id === last.id)) setQuotes(draftKey, [...now.slice(0, at), last, ...now.slice(at)]);
+                  },
+                });
+                return;
+              }
             }
             const send = !editor && enterSends(e, hasFinePointer());
             // Mod+Enter sends rather than choosing a slash/@ row; Mod+Alt/Shift falls through to the window unchanged.
@@ -1393,7 +1438,7 @@ export const Composer = memo(function Composer({
       )}
       {confirmState && (
         <Suspense fallback={null}>
-          <ComposerOverlay confirm={confirmState} onClose={() => setConfirmState(null)} />
+          <ComposerOverlay confirm={{ ...confirmState, onConfirm: () => confirmCommand(confirmState) }} onClose={closeConfirmation} />
         </Suspense>
       )}
       </div>

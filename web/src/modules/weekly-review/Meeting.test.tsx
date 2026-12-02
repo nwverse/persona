@@ -7,12 +7,23 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WeeklyReview } from "../../lib/weekly-review-wire";
 
-const hub = vi.hoisted(() => ({ picks: [] as unknown[], refuse: false, answer: null as unknown }));
+const hub = vi.hoisted(() => ({
+  picks: [] as unknown[],
+  refuse: false,
+  answer: null as unknown,
+  pending: null as { resolve: (v: unknown) => void; reject: (e: unknown) => void } | null,
+}));
 vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
   api: (path: string, init: { method?: string; json?: unknown } = {}) => {
-    if (path === "/weekly-reviews/2026-W49/meeting" && init.method === "POST") {
+    if (path.startsWith("/weekly-reviews/") && path.endsWith("/meeting") && init.method === "POST") {
       hub.picks.push(init.json);
+      if (hub.pending === undefined) return Promise.reject(new Error("unexpected"));
+      if (hub.pending === null && hub.answer === "__DEFER__") {
+        return new Promise((resolve, reject) => {
+          hub.pending = { resolve, reject };
+        });
+      }
       return hub.refuse ? Promise.reject(new Error("That time is no longer free. Pick another.")) : Promise.resolve(hub.answer);
     }
     return Promise.reject(new Error(`unexpected ${path}`));
@@ -41,6 +52,7 @@ beforeEach(() => {
   hub.picks = [];
   hub.refuse = false;
   hub.answer = booked;
+  hub.pending = null;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -91,5 +103,44 @@ describe("the review meeting", () => {
     expect(host.textContent).toBe("");
     act(() => root.render(<MeetingBar review={{ ...offered, meeting: { state: "tentative", minutes: 30 } } as unknown as WeeklyReview} onReview={() => {}} onStale={() => {}} />));
     expect(host.textContent).toBe("");
+  });
+
+  it("deduplicates synchronous clicks and ignores stale pick settlements after unmount or review switch", async () => {
+    hub.answer = "__DEFER__";
+    const shown: WeeklyReview[] = [];
+    let stale = 0;
+    act(() => root.render(<MeetingBar review={offered} onReview={(r) => shown.push(r)} onStale={() => stale++} />));
+    const slotBtn = button(meetingTime(offered.meeting!.slots![0]!))!;
+    act(() => {
+      slotBtn.click();
+      slotBtn.click();
+    });
+    expect(hub.picks).toHaveLength(1);
+
+    // Switch to another review while the first pick is still in flight.
+    const other: WeeklyReview = { ...offered, id: "2026-W50" as WeeklyReview["id"] };
+    act(() => root.render(<MeetingBar review={other} onReview={(r) => shown.push(r)} onStale={() => stale++} />));
+
+    // Late resolution for 2026-W49 must NOT overwrite 2026-W50.
+    await act(async () => {
+      hub.pending!.resolve(booked);
+      await Promise.resolve();
+    });
+    await flush();
+    expect(shown).toEqual([]);
+
+    // Now test unmount before rejection: must NOT trigger onStale.
+    hub.pending = null;
+    const otherSlot = button(meetingTime(other.meeting!.slots![0]!))!;
+    act(() => otherSlot.click());
+    expect(hub.picks).toHaveLength(2);
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => {
+      hub.pending!.reject(new Error("slot taken"));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(stale).toBe(0);
   });
 });

@@ -46,6 +46,7 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
 	t.SplitFrom, t.MergedInto = row.SplitFrom, row.MergedInto
 	t.ItemType = row.ItemType
+	t.Quiet = row.Quiet
 }
 
 // keepPlan writes t's plan, project and the owner's marks (seen, restored, Someday) into row: a row made in memory for a
@@ -69,13 +70,14 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
 	row.SplitFrom, row.MergedInto = t.SplitFrom, t.MergedInto
 	row.ItemType = t.ItemType
+	row.Quiet = t.Quiet
 }
 
 // todoRowOf is todo t as a row (what memory has of it; the store-less PATCH changes it).
 func todoRowOf(t Todo) db.TodoRow {
 	row := db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, DoneReason: t.DoneReason,
-		ReopenedAt: t.ReopenedAt, Quiet: t.Quiet}
+		ReopenedAt: t.ReopenedAt}
 	t.keepPlan(&row)
 	return row
 }
@@ -438,12 +440,16 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 	}
 	if applied {
 		s.todoRowSet(ctx, doneKeys)
+		if cur.failedStart() && !out.failedStart() {
+			s.republishTodoPlan(ctx, cur)
+		}
 	}
 	if cur.DoneAt == nil && row.DoneAt != nil {
 		// Done by the user: what the task came to goes in its decisions and its projects' timelines (#2820). cur
 		// still has the agents that were working on it.
 		s.goRecordTaskOutcome(cur, *row.DoneAt)
 		s.todoPushOver(id)
+		s.clearDriftCheck(id)
 		s.askTodoClosed(context.WithoutCancel(ctx), id, row.Title) // a question's to-do closed unanswered (ask_todo.go)
 		maySatisfyAfter := row.StartError == "" && row.DoneBy != db.DoneByCancelled
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
@@ -456,6 +462,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)
+		s.clearDriftCheck(id)
 	}
 	return out, nil
 }
@@ -508,6 +515,7 @@ func (s *Service) deleteTodoChecked(ctx context.Context, id string, check func(T
 		return err
 	}
 	s.todoPushOver(id)
+	s.clearDriftCheck(id)
 	s.revokeCompositeOneShotsForTodo(id)
 	s.askTodoClosed(context.WithoutCancel(ctx), id, cur.Title) // a question's to-do deleted unanswered (ask_todo.go)
 	s.onTodoWorkspaceReleased(ctx, cur, false)

@@ -1581,6 +1581,17 @@ With Automatic translation enabled, content not in the target language (Simplifi
   `translations[target language]` (also in the database, survives restarts). The list directly shows translated titles and summaries (translation icon by the title); opening mail retrieves this first via `translate/mail`, immediately.
   Only runs if some device enabled Translation › Email; disabling stops new translations.
 - UI: mail titles and bodies become translations, with "Translated to Simplified Chinese · Show original" above the body; Lark bubbles have a gray translation line below (`LarkTranslationLine`).
+- **Translate under a reply** (#20662, the web's #20453; `App/ReplyTranslation.swift`, `Views/Chat/ReplyTranslationViews.swift`): the footer under each finished exchange's last reply
+  (`ReplyUsageFooter`, where its time and cost are; `ReplyUsageLoader` publishes those replies as `replyAnswers`) starts with Translate, into the interface language as on the web (not the target above).
+  It asks `POST /api/v1/translate/message {text, target, stream: true}` and polls `{id, after}` by the answer's cursor (`ReplyTranslationEntry`; the protocol's `stream` row); the button turns into Stop at once,
+  and Stop, hiding it, the reply's last view going (the chat closed, another page pushed, the row scrolled far away; 300 ms later) or the app going to the background send `{id, cancel: true}`.
+  Shown again, it goes on from what the hub kept. A 404 `translation_gone` starts again; a busy model's `retry_after` ≤ 60 s is waited out once; an older hub's `{text}` shows in place of the reply.
+  Two displays, switched by the menu beside Translate without asking again (the choice becomes the default; Settings › Translation › Translating Replies › Show Translation As, `translate.replyMode` on the device):
+  **Original and Translation** draws the reply with an empty link `[](persona-tr:<id>)` at each block's end and the theme `personaBilingual`, whose paragraphs (list items' and quotes' too), headings and table cells draw
+  that block's translation under them (`ReplyTranslationSlotView`: `Theme.Reply.translationSize` em, `Theme.Reply.secondaryInk`, no rule beside it), a quiet bar (`ReplyTranslationPlaceholder`) while it is still to come;
+  **Translation Only** draws the reply's Markdown with each block's words replaced, growing as a streamed reply does. A long answer drawn in parts (`AnswerParts`) is cut where the original is.
+  Copy on the long press copies what shows (`ReplyTranslations.copied`). Mock: `MOCK_REPLY_TRANSLATE=1|stall|old` (`scripts/mock/reply_translation_mock.py`); DEBUG `-showReplyTranslation bilingual|translation`
+  translates a reply in another language as its footer appears. Unit tests `ReplyTranslationTests`, UI tests `ReplyTranslationUITests`.
 - Screenshots / tests: `mock_hub.py` mail 504 is English; the Design review (f2) chat has English messages; `/api/v1/translate` returns "【译】原文" ("[Translated] original text");
   UI tests `TranslationTests`; DEBUG `-openTranslationSettings YES` opens Settings.
 
@@ -2008,9 +2019,13 @@ every platform are described from #13430; this section is the Apple side.
 - **`weekly-review`** (`apple/Modules/WeeklyReview/`, #19125, `feature` = `module.weekly-review`;
   `docs/assistant/weekly-review.md`): Settings › Weekly Review (listed under Advanced: the weekly switch, the day and
   time, one switch per source, Review My Week and the kept reviews) and the presenter a review opens in, full screen, a
-  page at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`). It adds only the `weekly-review`
-  settings entry and, in DEBUG, a launch hook for its sample (`-showWeeklyReviewSample YES` gives the page a sample
-  review without a hub, `-openWeeklyReviewSample YES` also opens it, `-weeklyReviewPage <n>` picks the page). The
+  page at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`). It adds the `weekly-review`
+  settings entry, the review links of its pushes (#19126), the `ReviewMeetingCall` capability, which walks a review
+  meeting's call (#19127; without the module the call talks as an urgent one), and, in DEBUG, a launch hook for its
+  sample (`-showWeeklyReviewSample YES` gives the page a sample review without a hub, `-openWeeklyReviewSample YES` also
+  opens it, `-weeklyReviewPage <n>` picks the page, `-weeklyReviewMeeting booked` books its meeting and
+  `-weeklyReviewMeetingCall missed` says what came of the call; `-showReviewCallSample YES` shows the meeting's call
+  page on that page, with no ring or audio). The
   presenter reads a review being prepared again every 2 seconds only while it is on screen (`.task`, P9). Compiled into
   the iPhone and iPad app only (`apple/modules.yml`), not the Vision app.
 - **`recording`, a flag without a packaged module** (#15214): the recording code is still core app code

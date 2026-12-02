@@ -96,6 +96,8 @@ interactive Agents use the target computer's terminal host environment and launc
 direct API purposes use provider connections/credentials and no terminal or Claude/Codex profile;
 plugins use their own environment, configuration and credentials.
 **Unverified** means launcher execution on the target computer has not been confirmed, not that a paid model request succeeded or failed.
+The web leaves it out where it says nothing (#20353): on a purpose that calls a model API directly (a direct API connection,
+or a managed launcher's Messages gateway rather than a CLI run per request) and on one whose calls already went through.
 
 ### Testing background Direct API drafts on the web
 
@@ -229,10 +231,18 @@ only the prompt and the answer travel.
   day, purpose, route, provider and model (calls, failures, the four token sums); a write drops the days older than 60.
   `GET /api/v1/model-config` gives each listed purpose its last 7 UTC days as `usage` (its own calls and those of the
   unlisted uses under it: Information processing's titles, translation and the rest), and the web's Settings › Models
-  shows "Last 7 days: N calls · M tokens" under a purpose with calls (#10498), then "· K failed" in red when any of
-  them failed, so a purpose whose every call fails does not read as merely busy. Its tokens are input + output + cache
+  shows "Last 7 days: N calls · M tokens" under a purpose with calls (#10498), then the failure rate and count when any
+  of them failed ("· 12.5% failed (773)", #20353), so a purpose whose every call fails does not read as merely busy. The
+  rate sets its tone: plain under 2%, orange up to 10%, red above. Its tokens are input + output + cache
   writes; cache reads are left out of that number, since they cost a fraction and would swamp it, and the line's
-  tooltip lists all four. The Apple and Android apps do not show it yet.
+  tooltip lists all four. A direct API purpose's `circuit` (its live breaker: the last calls since the hub started)
+  tells now from the past: with a clean window the 7-day failures lose their tone and read "· the last 6 went
+  through", failures in the window show beside the status ("Recent: 2 of 6 failed"), and a tripped breaker's status
+  is red (open) or orange (half open). `circuit.last_failure` is the last failure's one line (`ai.LogReason`) and
+  `last_failure_kind` what it ran into, which the hub tells from the error itself, never its text
+  (`purposeFailureKindFor`: `timeout`, `truncated`, `rate_limit`, `auth`, `upstream`, `other`). The row's **?** and
+  the editor show both, and suggest a lower effort when the purpose runs at the highest (`xhigh`, `max`) and ran out
+  of time or output. The Apple and Android apps do not show it yet.
 - **How it runs and isolation guarantees**: the node runs the launcher in a fresh `persona-check-*` temporary directory
   that is removed afterwards. Prompts and system instructions are passed through `0600` temp files / stdin (never argv)
   and are never logged. Each supported CLI enforces zero-tool, zero-MCP, zero-hook, and no-session-persistence boundaries
@@ -720,7 +730,7 @@ Persona names no model in code and preselects none (`docs/design/PRINCIPLES.md` 
 | Worker, well-scoped | the task's (`agent.new`) | A bug fix, a feature against a spec, a read-only investigation | One tier below the daily driver (Sonnet 5.5) at `medium` | A second rework round: raise to `high`, then to the daily-driver tier (Opus 5.5) at `medium` |
 | Worker, open-ended | the task's (`agent.new`) | Debugging without a known cause, work across several PRs, computer use | The daily-driver tier (Opus 5.5) at `medium` | Still short at `high`: the top tier (Fable 5.2) at `medium` |
 | Independent reviewer | `agents.review` in `manager.json` | Reads a finished change cold and reports findings | The tier of the agent that wrote the change, never below it | Findings miss what the supervisor then catches |
-| Triage, routing, done judge, titles, question delegation | The categories `inbox.triage` (Inbox sorting, and with it the read-only `agent.triage`, `inbox.judge`, `info.tag` and `capture.sort`), `kb` (titles, and with it the read-only `assistant.route`), `agent.delegate` | Classify, extract, name, decide who answers | The smallest tier (Haiku 5.5) at its default | A measured error rate that costs more than the tier saves; the delegate first, since a wrong answer there reaches an agent |
+| Triage, routing, done judge, titles, question delegation | The categories `inbox.triage` (Inbox sorting, and with it the read-only `agent.triage`, `inbox.judge`, `info.tag`, `capture.sort` and `timeline.importance`), `kb` (titles, and with it the read-only `assistant.route`), `agent.delegate` | Classify, extract, name, decide who answers | The smallest tier (Haiku 5.5) at its default | A measured error rate that costs more than the tier saves; the delegate first, since a wrong answer there reaches an agent |
 
 - **The main chat's tier is not lowered to make it fast.** What makes it slow is background work in its conversation, which the background supervisor and the owner-first queue remove (`docs/assistant/assistant.md` "Messages from the system wait for the owner", `docs/assistant/unified-entry.md` "Background supervisor"). Only when its reply wait fails on idle days is the model the cause.
 - **One model per conversation.** A prompt cache belongs to the model that wrote it, so a changed binding costs a cache write on the whole conversation at its next message. A different model for supervision is free only because the background supervisor is a conversation of its own.

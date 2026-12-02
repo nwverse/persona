@@ -35,6 +35,7 @@ export async function startFakeNode(t, opts = {}) {
   const server = createServer((socket) => {
     const p = new Peer(socket, {
       prefix: 'b',
+      cancels: opts.cancels,
       onRequest: async (method, params) => {
         if (method === 'runtime.hello') {
           n.hellos++
@@ -43,7 +44,7 @@ export async function startFakeNode(t, opts = {}) {
           n.hello = params
           n.peer = p
           setImmediate(connected)
-          const res = { protocol: 1, node_version: 'fake', hub: n.hub, features: opts.features ?? ['prefer_running', 'resume_argv', 'handover', 'input'] }
+          const res = { protocol: 1, node_version: 'fake', hub: n.hub, features: opts.features ?? ['prefer_running', 'resume_argv', 'handover', 'input', 'session_live'] }
           if (n.offerUpdates !== false && n.offer && params?.package?.name === n.offer.name && params.package.hash !== n.offer.hash) {
             res.update = { name: n.offer.name, hash: n.offer.hash, version: n.offer.version ?? 'fake' }
           }
