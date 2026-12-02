@@ -491,7 +491,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   to text paste. Android: the video row and the Paste chip in every style (`ComposerPaste.kt`).
 - Web selection comments (#11585, #14518): selecting chat text opens a floating comment bar by the passage, or
   above the keyboard on a narrow or touch screen. Save leaves a numbered pin beside the passage. One compact
-  chip above the composer lists draft comments and opens the same editor as the pin. Paste a picture into the
+  chip above the composer lists draft comments and opens the same editor as the pin. A sent bubble folds its
+  comments into the same kind of chip; pointing at it or clicking it opens a read-only card of every comment. Paste a picture into the
   comment field or use its labeled image button. The editor reuses the composer's removable attachment tiles.
   Saving and reopening a note keeps its pictures. Escape discards a new comment or restores the note and pictures
   from before the edit. All pictures in the draft share the message's limits. The editor starts loading when a
@@ -5467,3 +5468,23 @@ so the supervisor can explicitly bind the delivery in one tool call after checki
 introduced. Successful reports return the stored canonical delivery URL and repository revision to the Agent.
 Supervision also flags code tasks in review or deployment with no delivery PR. Reuse report deduplication, suppress
 the reminder once a delivery link is present, and do not flag general tasks or tasks still in development.
+
+## Unified composer background-wait disclosure (#21108)
+
+Audience: everyday Assistant users and Agents users whose latest reply is already complete while a shell or monitor
+background command still holds the foreground turn open. Instead of stacking a second bar above the composer or leaving
+the blocking task hidden behind a generic queue header:
+
+- **Single top slot**: when no user message is queued in an Assistant conversation (`QueuePanel`), show one quiet 1-line
+  ambient strip naming the leading active task, its live duration (or warm-amber stalled notice from
+  `background_stalled_since`), and a **Details** toggle; in Agent conversations `RunningStatusBar` remains the single
+  status strip before queueing without stacking a second bar. Once any message is queued, fuse the cause into the single
+  `[data-queue-header]` row as an interactive pill alongside **Queued** so sending a message transitions in place without
+  adding a second bar.
+- **Progressive inline task inspector**: collapsed by default (`0px` height cost). Expanding opens an inset drawer under
+  the unified slot listing each holding task's plain title, live status badge, duration, truncated command with **Copy**,
+  **View output** (opens the Background tasks side panel), and **Stop waiting** (interrupts the wait). Pressing `Escape`
+  closes the drawer without triggering the session interrupt shortcut.
+- **Honest placeholder and lazy Web placement**: the composer placeholder explicitly states that new messages queue until
+  background tasks finish, and the wait UI and `chat-queuepanel` strings stay inside the lazy `QueuePanel` chunk so
+  `FIRST_SCREEN_BUDGET` stays bounded.
