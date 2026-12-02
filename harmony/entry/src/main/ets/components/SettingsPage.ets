@@ -987,14 +987,14 @@ export struct SettingsPage {
         .id('machines.os.' + (this.selectedPlatform.family || 'unknown'))
       Column({ space: Tokens.fine }) {
         Text(this.machineRow()?.title || this.initialMachine?.title || this.initialMachine?.id || tr('machine'))
-          .fontSize(Tokens.title).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+          .fontSize(Tokens.title).minFontScale(Tokens.typeMinScaleFor(Tokens.title)).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.selectedPlatform.detail) Text(this.selectedPlatform.detail).fontSize(Tokens.meta).fontColor(Colors.secondary)
+        if (this.selectedPlatform.detail) Text(this.selectedPlatform.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
         Text(tr(this.machinePending ? 'machine_pending' : Wire.bool(this.machineIdentity, 'online') ? 'machine_status_online' : 'offline'))
-          .fontSize(Tokens.meta).fontWeight(FontWeight.Medium)
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium)
           .fontColor(this.machinePending ? Colors.working : Wire.bool(this.machineIdentity, 'online') ? Colors.positive : Colors.secondary)
         if (Wire.text(this.machineIdentity, 'error') || !Wire.bool(this.machineIdentity, 'online') && Wire.text(this.machineIdentity, 'state'))
-          Text(Wire.text(this.machineIdentity, 'error') || Wire.text(this.machineIdentity, 'state')).fontSize(Tokens.meta).fontColor(Colors.secondary)
+          Text(Wire.text(this.machineIdentity, 'error') || Wire.text(this.machineIdentity, 'state')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center)
       .backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius)
@@ -1044,9 +1044,9 @@ export struct SettingsPage {
             if (this.namingCurrent()) {
               ListItem() {
                 Column({ space: Tokens.gap }) {
-                  TextInput({ text: this.nameDraft, placeholder: this.machineRow()?.id || '' }).accessibilityText(tr('machine_rename'))
+                  TextInput({ text: this.nameDraft, placeholder: this.machineRow()?.id || '' }).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).accessibilityText(tr('machine_rename'))
                     .onChange((value: string) => this.nameDraft = value).onSubmit(() => this.saveMachineName()).enabled(!this.management.saving).id('machines.rename.input')
-                  Text(tr('machine_rename_hint')).fontSize(Tokens.caption).fontColor(Colors.secondary)
+                  Text(tr('machine_rename_hint')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
                   Row({ space: Tokens.gap }) {
                     Button(tr('cancel')).attributeModifier(ButtonStyles.secondary).enabled(!this.management.saving).onClick(() => this.namingMachine = '')
                     Button(tr('save')).attributeModifier(ButtonStyles.primary).enabled(!this.management.saving).onClick(() => this.saveMachineName()).id('machines.rename.save')

@@ -26,7 +26,7 @@ export struct HubDemoVideo {
           .width('100%').aspectRatio(2 / 3).objectFit(ImageFit.Contain).controls(true).autoPlay(false).muted(true)
           .borderRadius(Tokens.card).clip(true).onStart(() => this.playing = true).onPause(() => this.playing = false)
           .onFinish(() => { this.playing = false; this.finished = true; }).onError(() => { this.failed = true; this.playing = false; }).id('tour.player')
-        Text(tr(this.failed ? 'hub_tour_error' : 'hub_tour_note')).fontSize(Tokens.meta).fontColor(Colors.secondary).textAlign(TextAlign.Center)
+        Text(tr(this.failed ? 'hub_tour_error' : 'hub_tour_note')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).textAlign(TextAlign.Center)
         if (!this.failed) Button(tr(this.playing ? 'hub_tour_pause' : 'hub_tour_play')).attributeModifier(ButtonStyles.primary)
           .width('100%').onClick(() => this.togglePlayback()).id('tour.play')
         Button(tr('hub_tour_try')).attributeModifier(ButtonStyles.secondary).width('100%').onClick(() => this.onDemo()).id('tour.demo')

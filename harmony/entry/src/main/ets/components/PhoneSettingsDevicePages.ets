@@ -113,12 +113,12 @@ export struct PhoneSettingsDevicePages {
   }
   @Builder hubRename(profile:HubProfile) {
     Column({space:8}) {
-      TextInput({text:this.hubDraft,placeholder:profile.name || profile.hubId}).onChange((name:string)=>this.hubDraft=name)
+      TextInput({text:this.hubDraft,placeholder:profile.name || profile.hubId}).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).onChange((name:string)=>this.hubDraft=name)
         .accessibilityText(tr('workspace_local_name')).onSubmit(()=>this.saveHubName(profile)).enabled(!this.hubSaving).id('settings.hub.rename.input')
-      Text(tr('workspace_local_name')).fontSize(13).fontColor(Colors.secondary)
+      Text(tr('workspace_local_name')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
       Row({space:8}) {
-        Button(tr('cancel'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontColor(Colors.link).enabled(!this.hubSaving).onClick(()=>this.renamingHub='')
-        Button(tr('save'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontColor(Colors.link).enabled(!this.hubSaving).onClick(()=>this.saveHubName(profile)).id('settings.hub.rename.save')
+        Button(tr('cancel'),{buttonStyle:ButtonStyleMode.TEXTUAL}).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.link).enabled(!this.hubSaving).onClick(()=>this.renamingHub='')
+        Button(tr('save'),{buttonStyle:ButtonStyleMode.TEXTUAL}).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.link).enabled(!this.hubSaving).onClick(()=>this.saveHubName(profile)).id('settings.hub.rename.save')
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:4,bottom:8})
   }
