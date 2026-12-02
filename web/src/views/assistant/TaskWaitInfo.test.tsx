@@ -465,7 +465,7 @@ describe("watch evidence", () => {
     expect(text("[data-watch-summary]")).toContain("Still building");
     expect(text("[data-watch-summary]")).toContain("The build completes");
     expect(text("[data-watch-details]")).toContain("check-build");
-    expect(text("[data-watch-details]")).toContain("computer");
+    expect(text("[data-watch-summary]")).toContain("computer");
     expect(host.querySelector("[data-watch-details]")?.hasAttribute("open")).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -513,6 +513,19 @@ describe("watch controls", () => {
     await render(makeTodo(undefined, { wait: { kind: "external_event", watch: { ...watch, park_at: "2026-11-18T11:00:00Z" } } }));
     expect(host.querySelector<HTMLButtonElement>('[data-testid="watch-check"]')?.disabled).toBe(false);
     expect(host.textContent).not.toContain("Watch stopped");
+  });
+  it("uses the typed stopped projection without requiring legacy supervision", async () => {
+    const todo = makeTodo(undefined, { wait: { kind: "external_event", watch: { ...watch, stopped: true } } });
+    delete todo.supervision;
+    await render(todo);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Watch stopped");
+    expect(host.querySelector('[data-testid="watch-check"]')).toBeNull();
+    expect(host.querySelector('[data-testid="watch-stop"]')).toBeNull();
+    const resumed = makeTodo(undefined, { wait: { kind: "external_event", watch: { ...watch, stopped: false } } });
+    resumed.supervision!.parked!.watch_stopped = true;
+    await render(resumed);
+    expect(host.querySelector('[data-testid="watch-check"]')).not.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
   it("shows stop failures and allows retry, then accepts 204", async () => {
     fetchMock.mockResolvedValueOnce(new Response("Review changed", { status: 409 })).mockResolvedValueOnce(new Response(null, { status: 204 }));

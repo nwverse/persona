@@ -58,7 +58,7 @@ export function TaskWaitInfo({ todo, merges: legacyMerges = [], expanded = false
   const isExpanded = expanded || open;
   const watch = todo.wait?.watch;
   const observation = watch?.observation;
-  const watchStopped = !!todo.supervision?.parked?.watch_stopped || stoppedIdentity === watchIdentity.current;
+  const watchStopped = (watch?.stopped ?? todo.supervision?.parked?.watch_stopped) || stoppedIdentity === watchIdentity.current;
   const condition = info.wake;
   const controlWatch = async (action: "check" | "stop") => {
     if (!watch?.park_at || pending.current || watchStopped) return;
@@ -153,11 +153,9 @@ export function TaskWaitInfo({ todo, merges: legacyMerges = [], expanded = false
       <div id={detailsId} data-wait-details className="space-y-1 break-words">
         {watch && <details data-watch-details className="space-y-1">
           <summary className="touch-hit cursor-pointer text-ink-3">{t("task-wait.watch_details")}</summary>
-          <p>{t("task-wait.watch_machine", { machine: watch.machine, seconds: watch.interval_s ?? "—" })}</p>
           <pre className="whitespace-pre-wrap break-all font-mono text-xs">{watch.command}</pre>
           <p>{watchCondition}</p>
           <p>{t("task-wait.watch_timeout", { seconds: watch.timeout_s ?? "—" })}</p>
-          <p>{t("task-wait.watch_risk", { risk: watch.risk ? t(`task-wait.watch_risk_${watch.risk}`, { defaultValue: watch.risk }) : t("task-wait.watch_unknown") })}</p>
           {observation?.result && <p>{t("task-wait.watch_exit", { code: observation.result.exit_code })}</p>}
           {observation?.result?.output_hash && <p className="break-all font-mono">{t("task-wait.watch_hash", { hash: observation.result.output_hash })}</p>}
           {!!observation?.failures && <p>{t("task-wait.watch_failures", { count: observation.failures })}</p>}

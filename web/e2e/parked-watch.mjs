@@ -20,7 +20,7 @@ const iso = ms => new Date(now + ms).toISOString();
 const since = iso(-3600000);
 const watch = { park_at: since, machine: "Example computer", command: "check-release --status", interval_s: 60, timeout_s: 10, trigger: "exit_code", exit_code: 0, risk: "low", observation: { checked_at: iso(-60000), result: { exit_code: 1, summary: "Release is still building" } } };
 const task = { id: "watch-task", title: "Wait for the release", origin: "demo-main", created_at: since, updated_at: since, agents: [],
-  wait: { kind: "external_event", waiting_on: "Release", wake_condition: "The release is ready", until: iso(3600000), watch },
+  wait: { kind: "external_event", waiting_on: "Release", wake_condition: "The release is ready", since, until: iso(3600000), watch },
   supervision: { supervisor: "demo-main", state: "parked", parked: { reason: "Waiting for the release", until: iso(3600000), waiting_on: "external_event", count: 1 } } };
 const tasks = [task];
 const reads = [], writes = [], forbidden = [], cases = [];
@@ -31,7 +31,7 @@ const api = async (route) => {
     writes.push({ method: req.method(), path });
     if (/^\/todos\/watch-task\/watch\/(check|stop)$/.test(path)) {
       assert.deepEqual(req.postDataJSON(), { park_at: since });
-      if (path.endsWith("/stop")) task.supervision.parked.watch_stopped = true;
+      if (path.endsWith("/stop")) watch.stopped = true;
       await route.fulfill({ status: path.endsWith("/stop") ? 204 : 202 }); return;
     }
     // The pre-existing Today-card refresh is mocked too; no model or real hub is contacted.
@@ -62,7 +62,7 @@ const api = async (route) => {
 const browser = await chromium.launch({ executablePath: flag("--chromium") || "/usr/bin/chromium", headless: true });
 try {
   for (const theme of ["light", "dark"]) for (const size of ["standard", "large"]) {
-    delete task.supervision.parked.watch_stopped;
+    delete watch.stopped;
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, colorScheme: theme, reducedMotion: "reduce", serviceWorkers: "block" });
     await context.addInitScript(({ theme, size }) => {
       localStorage.setItem("persona.token", "synthetic-demo-token");
