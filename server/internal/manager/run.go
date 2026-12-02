@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/managerupdate"
@@ -118,11 +119,6 @@ func (e *env) runManager(ctx context.Context, build update.Build, dir string) er
 		return e.runBoundManager(ctx, build, dir, hostDataDir, env, out)
 	})
 	worker := managerupdate.IsUpdateWorker(dir, build)
-	if !worker && (err == nil || errors.Is(err, context.Canceled)) {
-		if stopped := managerupdate.AcknowledgeManagerShutdown(dir, build); stopped != nil {
-			return errors.Join(err, stopped)
-		}
-	}
 	if errors.Is(err, managerupdate.ErrReloadLauncher) && !worker {
 		if shouldWatchBinary(e.getenv) {
 			return nil // the supervisor starts the installed launcher again
@@ -181,6 +177,8 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		} else {
 			close(watched)
 		}
+		var acknowledgeStop func() error
+		var stopErr error
 		err = runManagerWith(run, build, dir, assistant.MainHooks{
 			PrepareDatabase: func(ctx context.Context, dir string, c *assistant.ManagerConfig) error {
 				controlled, err := managerupdate.AdmitManagerStartup(ctx, dir, build, c.DatabaseURL)
@@ -192,6 +190,9 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 				}
 				_, err = e.prepareDatabase(ctx, dir, c)
 				return err
+			},
+			BeforeDatabaseClose: func(database *db.DB) {
+				acknowledgeStop, stopErr = managerupdate.ObserveManagerShutdown(dir, build, database)
 			},
 			HostDataDir:          hostDataDir,
 			Ready:                func(p assistant.Idle) { idle.Store(&p) },
@@ -206,6 +207,12 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		})
 		stop()
 		<-watched
+		if stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		if acknowledgeStop != nil && (err == nil || errors.Is(err, context.Canceled)) {
+			return errors.Join(err, acknowledgeStop())
+		}
 		if renew.Load() && ctx.Err() == nil {
 			if worker && watch.prepareExitForNew(ctx) {
 				return managerupdate.ErrReloadLauncher

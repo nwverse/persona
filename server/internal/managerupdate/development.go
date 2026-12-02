@@ -22,6 +22,7 @@ type DevelopmentImage struct {
 	Target         devicewire.DevelopmentTarget `json:"target"`
 	SHA256         string                       `json:"sha256"`
 	FromGeneration int64                        `json:"from_generation,omitempty"`
+	ActiveDatabase string                       `json:"active_database,omitempty"`
 }
 
 func (i *DevelopmentImage) Error() string { return "restart manager on " + i.Target.Version }

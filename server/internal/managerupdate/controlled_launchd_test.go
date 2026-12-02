@@ -8,9 +8,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -178,12 +180,68 @@ func TestDevelopmentCutoverIgnoresAnOrdinaryPackage(t *testing.T) {
 		t.Fatalf("absent package declaration selected a migration: %d, %v", got, err)
 	}
 	dir := t.TempDir()
-	plan, err := selectManagerCutover(t.Context(), dir, 0)
+	plan, err := selectManagerCutover(t.Context(), dir, 0, "")
 	if err != nil || !plan.Empty() {
 		t.Fatalf("ordinary package reached the database or provisioning: %v", err)
 	}
 	if ok, err := update.Load(developmentStatePath(dir), new(developmentState)); ok || err != nil {
 		t.Fatalf("ordinary package wrote upgrade state: %v, %v", ok, err)
+	}
+}
+
+func TestManagerCutoverBindsTheServingDatabase(t *testing.T) {
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	requireManagerDrillClients(t, base)
+	dir := t.TempDir()
+	configured := prepareManagerDrillDB(t, base)
+	if err := writeJSON(filepath.Join(dir, "manager.json"), map[string]string{"database_url": configured}); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := db.Attach(t.Context(), prepareManagerDrillDB(t, base), db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer actual.Close()
+	identity, err := actual.Identity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan, err := selectManagerCutover(t.Context(), dir, 1, identity); err == nil || !plan.Empty() {
+		t.Fatalf("package selected a different configured database: %v", err)
+	}
+	plan, err := selectManagerCutover(t.Context(), dir, 1, "")
+	if err != nil || plan.Empty() {
+		t.Fatalf("guardian selection: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, next := update.Build{Version: "previous", Number: 1}, update.Build{Version: "next", Number: 2, Commit: strings.Repeat("b", 40)}
+	if _, err := beginManagerCutover(dir, plan, next, prior.Version, exe, strings.Repeat("a", 64), exe); err != nil {
+		t.Fatal(err)
+	}
+	if ack, err := ObserveManagerShutdown(dir, prior, actual); err == nil || ack != nil {
+		t.Fatalf("guardian accepted a different active database: %v", err)
+	}
+	correct, err := db.Attach(t.Context(), configured, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := ObserveManagerShutdown(dir, prior, correct)
+	correct.Close()
+	if err != nil || ack == nil {
+		t.Fatalf("guardian refused the actual database: %v", err)
+	}
+	state := managerInstallState(dir)
+	if status, err := state.Inspect(); err != nil || status.Phase() != upgrade.Prepared() {
+		t.Fatalf("observing the writer acknowledged prematurely: %v, %v", status.Phase(), err)
+	}
+	if err := ack(); err != nil {
+		t.Fatal(err)
 	}
 }
 

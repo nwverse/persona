@@ -144,6 +144,9 @@ func runReferenceManager(ctx context.Context, dir, scenario string, candidate bo
 			if _, err := conn.Exec(ctx, `INSERT INTO reference_entries VALUES (2, 'second', 'shutdown')`); err != nil {
 				return err
 			}
+			if err := conn.QueryRow(ctx, `SELECT system_identifier::text || '/' || current_database() FROM pg_control_system()`).Scan(&next.ActiveDatabase); err != nil {
+				return err
+			}
 			return &next
 		}
 		var data string

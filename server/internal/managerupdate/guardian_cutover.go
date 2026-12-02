@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
@@ -26,7 +27,7 @@ func (c *Controller) prepareGuardianCutover(ctx context.Context, p Plan) (upgrad
 	if err != nil || from == 0 {
 		return plan, "", err
 	}
-	plan, err = selectManagerCutover(ctx, p.Dir, from)
+	plan, err = selectManagerCutover(ctx, p.Dir, from, "")
 	if err != nil || plan.Empty() {
 		return plan, "", err
 	}
@@ -35,27 +36,33 @@ func (c *Controller) prepareGuardianCutover(ctx context.Context, p Plan) (upgrad
 	return plan, version, err
 }
 
-// AcknowledgeManagerShutdown runs after the original installed process drained its workers and closed its stores.
-// Package-follow supervisors write their acknowledgement directly after the previous worker returns.
-func AcknowledgeManagerShutdown(dir string, build update.Build) error {
+// ObserveManagerShutdown matches the original service's live database to the guardian's selected target.
+// The returned acknowledgement must be recorded after the pool closes.
+func ObserveManagerShutdown(dir string, build update.Build, active *db.DB) (func() error, error) {
 	state := managerInstallState(dir)
 	status, err := state.Inspect()
 	if err != nil || status.Phase() != upgrade.Prepared() || privateManagerCandidate(dir, status.Intent()) {
-		return err
+		return nil, err
 	}
 	intent := status.Intent()
 	if intent.ManagerProgramPath() == "" {
-		return nil
+		return nil, nil
 	}
 	from, _ := intent.ManagerVersions()
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if from == build.Version && sameProgram(exe, intent.ManagerProgramPath()) {
-		return state.MarkQuiesced(status.AttemptID())
+	if !(from == build.Version && sameProgram(exe, intent.ManagerProgramPath())) && !IsUpdateWorker(dir, build) {
+		return nil, nil
 	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	identity, err := active.Identity(ctx)
+	if err != nil || !intent.Cutover().IncludesDatabase(db.ManagerMigrationTrack(), identity) {
+		return nil, errors.Join(errors.New("the guardian's selected database differs from the serving Manager's database"), err)
+	}
+	return func() error { return state.MarkQuiesced(status.AttemptID()) }, nil
 }
 
 func (c *Controller) guardianCutover(p Plan) (managerCutover, error) {

@@ -41,7 +41,7 @@ func managerInstallState(dir string) upgrade.InstallState {
 
 // selectManagerCutover is only used for an opted-in package or guardian. It binds the active, private database
 // before the switch and checks the prerequisites again through ExecuteCutover after writers have stopped.
-func selectManagerCutover(ctx context.Context, dir string, from int64) (upgrade.CutoverPlan, error) {
+func selectManagerCutover(ctx context.Context, dir string, from int64, activeDatabase string) (upgrade.CutoverPlan, error) {
 	var plan upgrade.CutoverPlan
 	if from == 0 {
 		return plan, nil
@@ -67,6 +67,12 @@ func selectManagerCutover(ctx context.Context, dir string, from int64) (upgrade.
 		return plan, err
 	}
 	defer database.Close()
+	if activeDatabase != "" {
+		current, err := database.Identity(ctx)
+		if err != nil || current != activeDatabase {
+			return plan, errors.Join(errors.New("configured database changed while the previous Manager was serving"), err)
+		}
+	}
 	if err := plan.Select(ctx, database, db.ManagerMigrationTrack(), from); err != nil || plan.Empty() {
 		return plan, err
 	}
@@ -166,7 +172,10 @@ func developmentBuild(image *DevelopmentImage) update.Build {
 
 func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.Build, s *developmentState, candidate *DevelopmentImage) (managerCutover, error) {
 	var cutover managerCutover
-	plan, err := selectManagerCutover(ctx, dir, candidate.FromGeneration)
+	if candidate.ActiveDatabase == "" {
+		return cutover, errors.New("package cutover requires the active Manager database identity")
+	}
+	plan, err := selectManagerCutover(ctx, dir, candidate.FromGeneration, candidate.ActiveDatabase)
 	if err != nil || plan.Empty() {
 		return cutover, err
 	}
