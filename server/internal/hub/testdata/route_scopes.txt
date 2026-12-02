@@ -868,6 +868,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/managers
 -                    POST /api/v1/managers/{id}/code
 -                    POST /api/v1/managers/{id}/machines
+-                    POST /api/v1/managers/{id}/restart
 -                    POST /api/v1/managers/{id}/sources
 -                    POST /api/v1/messaging/{source}/conversations/{id}/outbound
 -                    POST /api/v1/model-profiles/deactivate
