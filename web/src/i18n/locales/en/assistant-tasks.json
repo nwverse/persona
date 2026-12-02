@@ -289,5 +289,21 @@
   "plan_overlap_skip_task": "Skip this task",
   "plan_overlap_skipped_label": "Skipped",
   "plan_auto_covered_toast": "Already covered by an active task",
-  "plan_overlap_open": "View original task"
+  "plan_overlap_open": "View original task",
+  "inbox_forward_summary_one_task": "Auto-forwarded {count} inbox messages to \"{title}\"",
+  "inbox_forward_summary_tasks": "Auto-forwarded {count} inbox messages to {tasks} tasks",
+  "inbox_forward_single_to": "Auto-forwarded to \"{title}\"",
+  "inbox_forward_from": "From {sender}",
+  "inbox_forward_status_forwarded": "Forwarded",
+  "inbox_forward_status_queued": "Queued",
+  "inbox_forward_status_resumed": "Resumed & forwarded",
+  "inbox_forward_status_fallback": "Sent to supervisor",
+  "inbox_forward_status_failed": "Failed",
+  "inbox_forward_status_unknown": "Processed",
+  "inbox_forward_summary_fallback_one": "{count} sent to supervisor",
+  "inbox_forward_summary_fallback_other": "{count} sent to supervisor",
+  "inbox_forward_summary_failed_one": "{count} failed",
+  "inbox_forward_summary_failed_other": "{count} failed",
+  "inbox_forward_open_message": "Original message",
+  "inbox_forward_open_link": "View link"
 }

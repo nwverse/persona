@@ -69,7 +69,9 @@ func (n *Node) runtimeStart(ctx context.Context, p runtimeStartParams) (*proto.S
 // (instead: a runtime that runs only its own launchers says it), nil when it runs as asked.
 func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error) {
 	if h.agent() == agyAgent && n.runtimeHost != nil && n.runtimeHost.agyDraining(h.instance()) {
-		return nil, nil, refusal("agy_upgrading", "Antigravity is upgrading and waiting to restart.", map[string]any{"retryable": true})
+		err := refusal(proto.CodeAgyUpgrading, "Antigravity is upgrading and waiting to restart.", map[string]any{"retryable": true})
+		n.logf("runtime %s session.start failed (reason=%s)", h.id(), creationFailureReason(err))
+		return nil, nil, err
 	}
 	if p.PermissionMode == "plan" {
 		// Only a runtime that promises read-only starts (caps.readonly) gets one: without that promise its provider
@@ -168,6 +170,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		if p.SessionID != "" && p.Prompt != "" && !maybeDelivered(err) {
 			n.ttft.disarm(p.SessionID, sentAt)
 		}
+		n.logf("runtime %s session.start failed (reason=%s)", h.id(), creationFailureReason(err))
 		return nil, nil, err
 	}
 	var s proto.Session
