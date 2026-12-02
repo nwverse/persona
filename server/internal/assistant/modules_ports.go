@@ -590,6 +590,11 @@ func (p briefDeliveryPort) MarkListed(f *modapi.BriefSnapshot) {
 
 type briefPromptPort struct{}
 
+func (briefPromptPort) ToolPrompt(name string) (string, modapi.ToolSchema) {
+	tool := prompts.Tool(name)
+	return tool.Description, modapi.ToolSchema(tool.InputSchema)
+}
+
 func (briefPromptPort) RenderBriefFacts(b modapi.BriefFacts) string {
 	return prompts.RenderBriefFacts(b)
 }

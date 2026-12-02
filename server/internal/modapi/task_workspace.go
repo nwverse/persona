@@ -57,6 +57,12 @@ type WorkspaceConfigPort interface {
 	EditProfile(context.Context, WorkspaceProfileEdit) (WorkspaceProfile, error)
 	AttentionPrefs(context.Context) (WorkspaceAttentionPrefs, error)
 	SaveAttentionPrefs(context.Context, int) (WorkspaceAttentionPrefs, error)
+
+	// Tool writes use the Manager's owner confirmation flow.
+	ProposeDirectionNotes(context.Context, ToolCall, string, WorkspaceDirectionID, string) (string, error)
+	ProposeRepository(context.Context, ToolCall, string, WorkspaceRepositorySave) (string, error)
+	ProposeProfile(context.Context, ToolCall, string, WorkspaceProfileEdit) (string, error)
+	ProposeAttentionPrefs(context.Context, ToolCall, string, int) (string, error)
 }
 
 var ErrWorkspaceConfigInvalid = errors.New("invalid workspace configuration")

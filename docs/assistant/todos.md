@@ -1841,6 +1841,9 @@ The digest reads the existing Assistant preference until the first workspace sav
 The notification gate honors it after a restart with Task Workspace off, subject to the existing `todos_v2`
 switch and notification exemptions. Quiet hours and the other to-do preferences keep using Assistant settings.
 
+The `workspace_directions`, `workspace_repositories`, `workspace_profiles`, and `workspace_attention_prefs` tools
+are available when the module loads. Assistant sessions with tool discovery defer all four by default. The tools
+inspect the same manager's saved configuration and use the existing owner confirmation cards for changes.
 
 ## Calendar
 

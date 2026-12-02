@@ -28,5 +28,11 @@
     "PUT /api/v1/modules/task-workspace/workspace-profiles",
     "GET /api/v1/modules/task-workspace/attention-prefs",
     "PUT /api/v1/modules/task-workspace/attention-prefs"
+  ],
+  "mcp_tools": [
+    "workspace_directions",
+    "workspace_repositories",
+    "workspace_profiles",
+    "workspace_attention_prefs"
   ]
 }

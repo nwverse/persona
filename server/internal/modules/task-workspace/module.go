@@ -70,6 +70,13 @@ func (m Module) Register(h modapi.Host) error {
 			return err
 		}
 	}
+	if config != nil {
+		for _, tool := range workspaceTools(config, h.Prompts()) {
+			if err := h.AddMCPTool(tool); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
