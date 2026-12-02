@@ -491,4 +491,104 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(host.querySelector('[data-testid="task-detail-deleted"]')).not.toBeNull();
   });
+
+  it("sends review_at on decision dismiss, keeps Undo reachable across reload, and sends review_at + dismissal_id on Undo", async () => {
+    const calls: { method: string; url: string; body: unknown }[] = [];
+    let dismissed = false;
+    const reviewAt = "2026-12-01T09:59:30Z";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ method, url, body });
+
+        if (url.endsWith("/timeline")) {
+          return json({ id: "todo_dismiss", manager: "team-mgr", events: [] });
+        }
+        if (url.endsWith("/decision-dismiss")) {
+          dismissed = true;
+          return json({ review_at: reviewAt, dismissal_id: "dismiss_receipt_1" });
+        }
+        if (url.endsWith("/decision-undo-dismiss")) {
+          dismissed = false;
+          return json({ review_at: reviewAt });
+        }
+        if (url.endsWith("/tasks/todo_dismiss")) {
+          return json(
+            makeRichDetail({
+              id: "todo_dismiss",
+              images: [],
+              supervision: {
+                state: "needs_user",
+                reviews: [{ at: reviewAt, verdict: "needs_user", note: "Pick rollout scope" }],
+              },
+              ask: dismissed
+                ? null
+                : {
+                    verdict: "Approve the flat /tasks release scope?",
+                    outcome: "decide",
+                    asked_at: "2026-12-01T10:00:00Z",
+                    options: [{ label: "Ship flat core" }],
+                  },
+            }),
+          );
+        }
+        if (url.endsWith("/tasks/todo_other")) {
+          return json(makeRichDetail({ id: "todo_other", images: [], ask: null }));
+        }
+        return json({});
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_dismiss" manager="team-mgr" />));
+    await flush();
+
+    // Dismiss decision -> must send review_at from supervision review round (not asked_at key)
+    const dismissBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === t("tasks-core.ask_dismiss"),
+    )!;
+    expect(dismissBtn).toBeTruthy();
+    act(() => dismissBtn.click());
+    await flush();
+
+    const dismissCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/tasks/todo_dismiss/decision-dismiss");
+    expect(dismissCall?.body).toEqual({ review_at: reviewAt });
+
+    // Even after the post-dismiss detail reload (which clears ask), the inline Undo button remains reachable.
+    const undoBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss"),
+    )!;
+    expect(undoBtn).toBeTruthy();
+
+    // Clicking Undo sends both review_at and dismissal_id and restores the ask.
+    act(() => undoBtn.click());
+    await flush();
+
+    const undoCall = calls.find(
+      (c) => c.method === "POST" && c.url === "/api/v1/tasks/todo_dismiss/decision-undo-dismiss",
+    );
+    expect(undoCall?.body).toEqual({ review_at: reviewAt, dismissal_id: "dismiss_receipt_1" });
+    expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
+    ).toBeUndefined();
+
+    // Dismiss again, then switch to a different taskId -> receipt must reset on task change.
+    const dismissBtn2 = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === t("tasks-core.ask_dismiss"),
+    )!;
+    act(() => dismissBtn2.click());
+    await flush();
+    expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
+    ).toBeTruthy();
+
+    act(() => root.render(<TaskDetailView taskId="todo_other" manager="team-mgr" />));
+    await flush();
+    expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
+    ).toBeUndefined();
+  });
 });

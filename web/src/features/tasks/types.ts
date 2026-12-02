@@ -389,6 +389,11 @@ export interface TaskAskAnswered {
   receipt?: string;
 }
 
+export interface TaskDecisionDismissalReply {
+  review_at: string;
+  dismissal_id?: string;
+}
+
 export interface TaskDoneCheckReply {
   verdict?: string;
   reason?: string;

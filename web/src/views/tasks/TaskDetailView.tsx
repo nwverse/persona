@@ -65,6 +65,7 @@ import {
   unbindTaskAgent,
   undoDismissTaskDecision,
   unmarkTaskSeen,
+  type TaskDetailRow,
   type TaskDetailsResponse,
   type TaskExternalRunStatus,
   type TaskGateKind,
@@ -93,6 +94,20 @@ function phaseLabel(phase: string): string {
   const parsed = parseCoreTaskPhase(phase);
   if (typeof parsed === "string") return t(`tasks-core.phase_${parsed}`);
   return t("tasks-core.phase_unknown");
+}
+
+function taskDecisionReviewAt(task: TaskDetailRow | undefined): string {
+  if (!task) return "";
+  const latest = task.supervision?.reviews?.at(-1);
+  if (latest?.at) return latest.at;
+  return task.ask?.asked_at || "";
+}
+
+function sameInstant(a: string, b: string): boolean {
+  if (a === b) return true;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  return !Number.isNaN(ta) && !Number.isNaN(tb) && ta === tb;
 }
 
 function externalRunStatusLabel(status: string): string {
@@ -324,7 +339,7 @@ export function TaskDetailView({
 
   // Loop 3: Ask reply & manual decision recording
   const [askReplyText, setAskReplyText] = useState("");
-  const [dismissReceipt, setDismissReceipt] = useState<string | null>(null);
+  const [dismissReceipt, setDismissReceipt] = useState<{ dismissalId: string; reviewAt: string } | null>(null);
   const [decisionFormOpen, setDecisionFormOpen] = useState(false);
   const [decisionQuestion, setDecisionQuestion] = useState("");
   const [decisionChoice, setDecisionChoice] = useState("");
@@ -350,6 +365,12 @@ export function TaskDetailView({
   const [extSummary, setExtSummary] = useState("");
   const [extUrl, setExtUrl] = useState("");
 
+  // Reset per-task transient ask state only when switching to a different (owner, manager, taskId).
+  useEffect(() => {
+    setDismissReceipt(null);
+    setAskReplyText("");
+  }, [taskId, effectiveManager, owner]);
+
   // Reset drafts & load fresh cold-read detail + timeline whenever (owner, effectiveManager, taskId, reloadTick) changes.
   useEffect(() => {
     const ac = new AbortController();
@@ -360,8 +381,6 @@ export function TaskDetailView({
     setNotesDraft(existing?.detail.task.notes ?? "");
     setError(null);
     setLoading(!existing);
-    setDismissReceipt(null);
-    setAskReplyText("");
 
     const load = async () => {
       try {
@@ -375,6 +394,13 @@ export function TaskDetailView({
         setDetail(fetched);
         setTitleDraft(fetched.task.title);
         setNotesDraft(fetched.task.notes ?? "");
+        const fetchedReviewAt = taskDecisionReviewAt(fetched.task);
+        setDismissReceipt((prev) => {
+          if (!prev) return null;
+          if (isTerminalTaskPhase(fetched.task.phase)) return null;
+          if (fetchedReviewAt && !sameInstant(fetchedReviewAt, prev.reviewAt)) return null;
+          return prev;
+        });
         setCachedTaskDetail(fetched.task.manager || effectiveManager, taskId, fetched);
         setLoading(false);
         // Fetch lifecycle timeline independently (failure is non-fatal to detail display).
@@ -580,10 +606,39 @@ export function TaskDetailView({
 
   const handleDismissAsk = () => {
     if (!task || !ask || !canWrite) return;
+    const reviewAt = taskDecisionReviewAt(task) || ask.asked_at;
+    if (!reviewAt) return;
+    const dismissedTaskId = task.id;
+    const dismissedManager = targetManager;
+    const dismissedOwner = owner;
     void runAction("dismiss", async () => {
-      const res = await dismissTaskDecision(task.id, ask.asked_at, targetManager);
-      if (res.dismissal_id) setDismissReceipt(res.dismissal_id);
-      toast(t("tasks-core.ask_answered"), "ok");
+      const res = await dismissTaskDecision(dismissedTaskId, reviewAt, dismissedManager);
+      const receipt = res.dismissal_id
+        ? { dismissalId: res.dismissal_id, reviewAt: res.review_at || reviewAt }
+        : null;
+      if (receipt) setDismissReceipt(receipt);
+      toast(
+        t("tasks-core.ask_answered"),
+        "ok",
+        receipt
+          ? {
+              label: t("tasks-core.ask_undo_dismiss"),
+              run: async () => {
+                if (credentialOwner() !== dismissedOwner) return;
+                try {
+                  await undoDismissTaskDecision(dismissedTaskId, receipt.reviewAt, receipt.dismissalId, dismissedManager);
+                  setDismissReceipt((cur) => (cur?.dismissalId === receipt.dismissalId ? null : cur));
+                  onMutated?.();
+                  reload();
+                } catch (err) {
+                  if (credentialOwner() === dismissedOwner) {
+                    toast(t("tasks-core.action_failed", { error: errorText(err) }), "error");
+                  }
+                }
+              },
+            }
+          : undefined,
+      );
       onMutated?.();
       reload();
     });
@@ -591,9 +646,10 @@ export function TaskDetailView({
 
   const handleUndoDismiss = () => {
     if (!task || !dismissReceipt || !canWrite) return;
+    const receipt = dismissReceipt;
     void runAction("undo-dismiss", async () => {
-      await undoDismissTaskDecision(task.id, dismissReceipt, targetManager);
-      setDismissReceipt(null);
+      await undoDismissTaskDecision(task.id, receipt.reviewAt, receipt.dismissalId, targetManager);
+      setDismissReceipt((cur) => (cur?.dismissalId === receipt.dismissalId ? null : cur));
       onMutated?.();
       reload();
     });

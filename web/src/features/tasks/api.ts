@@ -14,6 +14,7 @@ import type {
   TaskAskAnswerInput,
   TaskCapability,
   TaskCreateInput,
+  TaskDecisionDismissalReply,
   TaskDecisionInput,
   TaskDecisionRow,
   TaskDetailsResponse,
@@ -359,19 +360,28 @@ export async function answerTaskAsk(
   });
 }
 
-export async function dismissTaskDecision(id: string, askedAt: string, manager?: string): Promise<{ ok?: boolean; dismissal_id?: string }> {
-  return api<{ ok?: boolean; dismissal_id?: string }>(`/tasks/${enc(id)}/decision-dismiss`, {
+export async function dismissTaskDecision(
+  id: string,
+  reviewAt: string,
+  manager?: string,
+): Promise<TaskDecisionDismissalReply> {
+  return api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-dismiss`, {
     method: "POST",
     headers: managerHeaders(manager),
-    json: { asked_at: askedAt },
+    json: { review_at: reviewAt },
   });
 }
 
-export async function undoDismissTaskDecision(id: string, dismissalId: string, manager?: string): Promise<TaskWriteOK> {
-  return api<TaskWriteOK>(`/tasks/${enc(id)}/decision-undo-dismiss`, {
+export async function undoDismissTaskDecision(
+  id: string,
+  reviewAt: string,
+  dismissalId: string,
+  manager?: string,
+): Promise<TaskDecisionDismissalReply> {
+  return api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-undo-dismiss`, {
     method: "POST",
     headers: managerHeaders(manager),
-    json: { dismissal_id: dismissalId },
+    json: { review_at: reviewAt, dismissal_id: dismissalId },
   });
 }
 

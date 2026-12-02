@@ -12,6 +12,7 @@ import {
   clearTaskExternalRun,
   createTask,
   deleteTask,
+  dismissTaskDecision,
   doneCheckTask,
   editTask,
   filterTaskSummaries,
@@ -40,6 +41,7 @@ import {
   taskImagePath,
   taskManagerID,
   unbindTaskAgent,
+  undoDismissTaskDecision,
   unmarkTaskSeen,
   type TaskDetailsResponse,
   type TaskSummary,
@@ -205,6 +207,8 @@ describe("Core Task Kernel API client & capability negotiation", () => {
     await unmarkTaskSeen("todo_42", "mgr-b");
     await acceptTask("todo_42", { asked_at: "2026-12-01T01:00:00Z", option: "Ship it" }, "mgr-b");
     await answerTaskAsk("todo_42", "todo:decision@2026-12-01T01:00:00Z", { text: "Go ahead" }, "mgr-b", "op-2");
+    await dismissTaskDecision("todo_42", "2026-12-01T01:00:00Z", "mgr-b");
+    await undoDismissTaskDecision("todo_42", "2026-12-01T01:00:00Z", "dismiss_abc123", "mgr-b");
     await doneCheckTask("todo_42", true, "mgr-b");
     await retryTaskStart("todo_42", undefined, "mgr-b");
     await recordTaskDecision("todo_42", { question: "Scope?", choice: "Core only" }, "mgr-b");
@@ -230,6 +234,13 @@ describe("Core Task Kernel API client & capability negotiation", () => {
     expect(seen.every((s) => s.manager === "mgr-b")).toBe(true);
     expect(seen.some((s) => s.method === "POST" && s.url.endsWith("/api/v1/tasks") && s.opId === "op-1")).toBe(true);
     expect(seen.some((s) => s.method === "POST" && s.url.includes("/asks/todo%3Adecision%402026-12-01T01%3A00%3A00Z/answer") && s.opId === "op-2")).toBe(true);
+    expect(seen.find((s) => s.url.endsWith("/api/v1/tasks/todo_42/decision-dismiss"))?.body).toEqual({
+      review_at: "2026-12-01T01:00:00Z",
+    });
+    expect(seen.find((s) => s.url.endsWith("/api/v1/tasks/todo_42/decision-undo-dismiss"))?.body).toEqual({
+      review_at: "2026-12-01T01:00:00Z",
+      dismissal_id: "dismiss_abc123",
+    });
     expect(seen.some((s) => s.method === "DELETE" && s.url.endsWith("/api/v1/tasks/todo_42/links?id=link_1"))).toBe(true);
     expect(seen.some((s) => s.method === "PUT" && s.url.endsWith("/api/v1/tasks/todo_42/external-run"))).toBe(true);
     expect(seen.some((s) => s.method === "DELETE" && s.url.endsWith("/api/v1/tasks/todo_42/agents/mac-1/sess-1"))).toBe(true);
