@@ -138,8 +138,8 @@ type Todo struct {
 	// execution_wait_actor and automated dependency blockers; omitted when unset (#21058).
 	WaitingKind string `json:"waiting_kind,omitempty"`
 	WaitingOn   string `json:"waiting_on,omitempty"`
-	SplitFrom       string `json:"split_from,omitempty"`
-	MergedInto      string `json:"merged_into,omitempty"`
+	SplitFrom   string `json:"split_from,omitempty"`
+	MergedInto  string `json:"merged_into,omitempty"`
 	// ItemType: stored explicit 2-type classification ("personal" or "task"), or "" when unset (#15758).
 	// Emitted only on listedTodo when todos_v2=true so legacy/mobile wire payloads remain byte-identical when off.
 	ItemType string `json:"-"`
@@ -1208,7 +1208,7 @@ func (s *Service) todoRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
 			return
 		}
-		filtered := filterConvID != "" || filterWaitingKind != "" 
+		filtered := filterConvID != "" || filterWaitingKind != ""
 		writes := s.trevision.writes.Load()
 		ctx := r.Context()
 		isExtension := r.Header.Get(RoleHeader) == roleExtension

@@ -107,8 +107,8 @@ type TodoRow struct {
 	// interaction-card execution_wait_actor and automated dependency blockers (#21058).
 	WaitingKind string `json:"waiting_kind,omitempty"`
 	WaitingOn   string `json:"waiting_on,omitempty"`
-	SplitFrom       string `json:"split_from,omitempty"`
-	MergedInto      string `json:"merged_into,omitempty"`
+	SplitFrom   string `json:"split_from,omitempty"`
+	MergedInto  string `json:"merged_into,omitempty"`
 	// ItemType is the optional explicit 2-type classification ("personal" or "task"), or "" (SQL NULL) when unset (#15758).
 	ItemType string `json:"item_type,omitempty"`
 	// Images are the to-do's pictures, in the order the client supplied them. CreateTodo stores Data atomically with
