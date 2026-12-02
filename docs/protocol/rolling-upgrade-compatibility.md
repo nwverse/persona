@@ -65,6 +65,23 @@
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
 | Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
 
+### Single-session existence probes
+
+`session_exists_v1` is additive and does not raise the node protocol floor. A node announcing it answers
+`sessions.exists {session_id}` from its latest complete visible inventory, without synchronously rebuilding that
+inventory. The answer uses the same primary-ID and alias matching as `sessions.list`. An inventory that has not been
+built or is more than five seconds old returns an error rather than claiming absence.
+
+| Pair or state | Behavior |
+| --- | --- |
+| New manager and capable node | The archived-worker and vanished-segment live checks use `sessions.exists` with an eight-second single-probe cap; the caller's earlier deadline or cancellation still wins. A valid `exists:false` confirms absence; `exists:true` keeps the worker live. |
+| New manager and older node | No capability means the manager uses the original full `sessions.list` probe. An explicit `unknown method`, `unknown_method` or `method_not_found` despite an announcement uses the same fallback within the original probe budget. |
+| Older manager and new node | The older manager never calls the additive method and keeps its original full-list behavior. |
+| Stale inventory, other RPC error, timeout, cancellation, offline/reconnect grace, or malformed answer | The manager remains fail-closed and does not declare the session missing. It does not retry through another method, except for the explicit unsupported-method cases above. |
+
+The hub's display cache alone never proves absence. The owner-result transaction's final recheck remains in-memory
+with no RPC or database read, and existing turn-closure and result-delivery proofs are unchanged.
+
 ### Sessions started by Persona
 
 A manager sends the boolean `persona_started_sessions_only` in `node.configure` only to nodes that announce the
