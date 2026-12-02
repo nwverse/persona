@@ -10,6 +10,7 @@ describe("the existing Hub update decoder", () => {
       // This is the parsing path used by the WebSocket before it dispatches hub_update.
       const event = compatibleEnvelope<HubUpdateEvent>(JSON.parse(JSON.stringify(sample.event)));
       expect(event.type).toBe("hub_update");
+      expect(event.redacted).toBe(true);
       expect(event.update.state).toBe(sample.state);
       expect(updateWorking(event.update)).toBe(sample.working);
       if (sample.name === "pinned Docker") {

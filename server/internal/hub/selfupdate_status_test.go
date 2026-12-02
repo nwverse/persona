@@ -214,8 +214,8 @@ func TestDockerUpdateProjectionValidatesImageReference(t *testing.T) {
 func testUpdateEvent(t *testing.T, event []byte) updateView {
 	t.Helper()
 	var wire hubUpdateEvent
-	if err := json.Unmarshal(event, &wire); err != nil || wire.Type != proto.HubUpdateEventType {
-		t.Fatalf("decode update event %s: %v", event, err)
+	if err := json.Unmarshal(event, &wire); err != nil || wire.Type != proto.HubUpdateEventType || !wire.Redacted {
+		t.Fatalf("expected a redacted update event, got %s: %v", event, err)
 	}
 	return wire.Update
 }

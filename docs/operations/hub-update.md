@@ -1254,6 +1254,9 @@ The shared event carries known states, version identifiers, counts and approved 
 carries validated image references so pinned installations can follow the tag change instructions. It gives generic
 messages for errors and holds. Fetch the authorized HTTP response for private source and backup settings, release
 notes and error details. Replay uses the same projection for events persisted by earlier hubs.
+Live and replayed events with this projection carry `redacted: true`. Web Settings applies their shared state
+immediately, keeps matching authorized details and refreshes those details through the authorized response.
+An event without the marker carries the older Hub's full view.
 
 ### Running since and errors
 

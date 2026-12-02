@@ -6,6 +6,7 @@
       "working": false,
       "event": {
         "event_seq": 1,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -43,6 +44,7 @@
       "working": false,
       "event": {
         "event_seq": 2,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -114,6 +116,7 @@
       "working": true,
       "event": {
         "event_seq": 3,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -190,6 +193,7 @@
       "working": true,
       "event": {
         "event_seq": 4,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -265,6 +269,7 @@
       "working": true,
       "event": {
         "event_seq": 5,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -340,6 +345,7 @@
       "working": true,
       "event": {
         "event_seq": 6,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -415,6 +421,7 @@
       "working": false,
       "event": {
         "event_seq": 7,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,
@@ -492,6 +499,7 @@
       "working": false,
       "event": {
         "event_seq": 8,
+        "redacted": true,
         "type": "hub_update",
         "update": {
           "can_cancel": false,

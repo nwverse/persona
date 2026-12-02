@@ -251,5 +251,7 @@ func (e updateBroadcastEnvelope) redacted(lang i18n.Lang) ([]byte, error) {
 	if err := json.Unmarshal(e.Update, &view); err != nil {
 		return nil, err
 	}
-	return json.Marshal(newHubUpdateEvent(publicUpdateView(view, lang)))
+	projected := newHubUpdateEvent(publicUpdateView(view, lang))
+	projected.Redacted = true
+	return json.Marshal(projected)
 }

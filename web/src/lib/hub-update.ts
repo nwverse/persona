@@ -102,7 +102,36 @@ export interface HubUpdateStatus {
 export interface HubUpdateEvent {
   type: "hub_update";
   event_seq?: number;
+  /** Older hubs sent the full status and omit this marker. */
+  redacted?: boolean;
   update: HubUpdateStatus;
+}
+
+/** Keep authorized details while this Hub's redacted push advances the shared state. */
+export function mergeRedactedHubUpdate(previous: HubUpdateStatus | undefined, update: HubUpdateStatus): HubUpdateStatus {
+  if (!previous || previous.build !== update.build || previous.version !== update.version ||
+      previous.channel !== update.channel || previous.process?.started_at !== update.process?.started_at) return update;
+
+  const sameSource = (previous.source ?? "release") === (update.source ?? "release");
+  const previousLatest = previous.latest;
+  const latest = update.latest;
+  const sameCandidate = sameSource && previousLatest && latest && previousLatest.version === latest.version &&
+    previousLatest.build === latest.build && previousLatest.commit === latest.commit && previousLatest.backup_id === latest.backup_id &&
+    previous.upgrade?.candidate_id === update.upgrade?.candidate_id;
+  const previousDevelopment = previous.development;
+  const development = update.development;
+  return {
+    ...update,
+    latest: sameCandidate ? { ...latest, notes: previousLatest.notes } : latest,
+    update_url: sameSource ? previous.update_url : undefined,
+    update_url_from: sameSource ? previous.update_url_from : undefined,
+    development: development && previousDevelopment ? {
+      ...development,
+      backup_directory: development.backup_directory_is_default === previousDevelopment.backup_directory_is_default
+        ? previousDevelopment.backup_directory : undefined,
+      backup_default_directory: previousDevelopment.backup_default_directory,
+    } : development,
+  };
 }
 
 export interface HubUpdateRecord {
@@ -125,7 +154,7 @@ export interface Skill {
   source: string; // user | builtin
 }
 
-export const hubUpdate = () => api<HubUpdateStatus>("/hub/update");
+export const hubUpdate = (options?: { signal?: AbortSignal; dedupe?: boolean }) => api<HubUpdateStatus>("/hub/update", options);
 /** `now`: don't wait for the assistant and the agents to be idle. */
 export const startHubUpdate = (now: boolean) => api<HubUpdateStatus>("/hub/update", { method: "POST", json: now ? { now: true } : {} });
 export const setHubUpdateSettings = (s: {
