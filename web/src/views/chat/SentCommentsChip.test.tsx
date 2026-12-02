@@ -99,4 +99,14 @@ describe("SentCommentsChip", () => {
     act(() => chip().click()); // the chip again closes it
     expect(card()).toBeNull();
   });
+  it("from the keyboard the card takes the focus, and the focus leaving both closes it", async () => {
+    await render();
+    act(() => chip().click()); // detail 0: Enter or Space
+    await vi.waitFor(() => expect(card()).not.toBeNull());
+    await vi.waitFor(() => expect(card()!.contains(document.activeElement)).toBe(true));
+    const elsewhere = document.body.appendChild(document.createElement("button"));
+    act(() => elsewhere.focus());
+    expect(card()).toBeNull();
+    elsewhere.remove();
+  });
 });
