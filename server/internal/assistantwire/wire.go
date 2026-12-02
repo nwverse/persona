@@ -208,12 +208,14 @@ type Device struct {
 // capabilities and heartbeat"): one per signed-in device, newest first. Platform is ios (an iPad too: its OS says
 // iPadOS) | macos | watchos | visionos | android; never the web, which the hub serves (its version is the hub's).
 type ClientApp struct {
-	Platform  string    `json:"platform"`
-	Version   string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
-	Build     string    `json:"build,omitempty"` // the build number
-	OS        string    `json:"os,omitempty"`    // "iOS 26.1"
-	Simulator bool      `json:"simulator,omitempty"`
-	SeenAt    time.Time `json:"seen_at"` // its last client_hello
+	Platform       string    `json:"platform"`
+	Version        string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
+	Build          string    `json:"build,omitempty"` // the build number
+	ClientProtocol int       `json:"client_protocol,omitempty"`
+	MinHubProtocol int       `json:"min_hub_protocol,omitempty"`
+	OS             string    `json:"os,omitempty"` // "iOS 26.1"
+	Simulator      bool      `json:"simulator,omitempty"`
+	SeenAt         time.Time `json:"seen_at"` // its last client_hello
 }
 
 // ErrNoDevice: the hub has no machine by the id a DeviceCall gave.
@@ -410,6 +412,8 @@ type Snapshot struct {
 	// Partial: some of the state could not be read (the database did not answer). The hub no longer reads it: it
 	// used to ask again with manager.resync.
 	Partial bool `json:"partial,omitempty"`
+	// TasksKernel is the manager's current opt-in. An omitted value means it is off.
+	TasksKernel bool `json:"tasks_kernel,omitempty"`
 	// Sessions are the assistant's conversations it has something to say about.
 	Sessions []SessionView `json:"sessions"`
 	// Interactions are the questions it asks on the phone (ask_user: headless Claude has no AskUserQuestion), and its

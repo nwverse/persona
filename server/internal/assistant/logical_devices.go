@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -783,40 +784,83 @@ func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalC
 	return s.isZeroTurnPreparedSegment(ctx, c, seg) || s.isFirstTranscriptPendingSegment(ctx, c, seg)
 }
 
-func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
-	physical := s.physicalDevices()
-	if physical != nil {
-		if _, found := physical.Session(seg.MachineID, seg.SessionID); found {
+// physicalSessionUnlisted reports that a live machine's current-connection
+// inventory is known and contains neither session nor one of its aliases. Any
+// match, including ambiguous alias forks, makes the worker live and fail-closed.
+// It performs no I/O, so a transaction guard can use it to reject a session that
+// has reappeared or a machine whose replacement connection has not supplied a list yet.
+func physicalSessionUnlisted(physical Devices, machine, session string) bool {
+	if physical == nil {
+		return false
+	}
+	list, known := physical.Sessions(machine)
+	if !known {
+		return false
+	}
+	for _, row := range list {
+		if sessionNamesID(row, session) {
 			return false
 		}
-		if live, ok := physical.(currentConnectionListState); ok {
-			if !live.CurrentConnectionListed(seg.MachineID) {
-				return false
+	}
+	if live, ok := physical.(currentConnectionListState); ok {
+		return live.CurrentConnectionListed(machine)
+	}
+	sum, known := physical.Summary(machine)
+	if !known || !sum.Online {
+		return false
+	}
+	shown, ok := physical.Shown(machine)
+	return ok && shown.Listed && shown.Until.IsZero()
+}
+
+const physicalSessionProbeBudget = 8 * time.Second
+
+func (s *Service) physicalSessionMissing(ctx context.Context, machine, session string) bool {
+	physical := s.physicalDevices()
+	if physical != nil && !physicalSessionUnlisted(physical, machine, session) {
+		return false
+	}
+	// Never decide absence from the display cache alone: Shown.Listed can hold a
+	// retained pre-reconnect snapshot or lag behind a slow list push after segment
+	// prepare. Probe the live node authoritatively. The eight-second cap leaves
+	// room inside ownerResultDelivery's ten-second budget; a parent's earlier
+	// deadline or cancellation always wins.
+	probeCtx, cancel := context.WithTimeout(ctx, physicalSessionProbeBudget)
+	defer cancel()
+	if probeCtx.Err() != nil {
+		return false
+	}
+	if physical != nil {
+		if nodes, ok := physical.(nodeAnnouncer); ok && nodes.NodeAnnounced(machine, nodeproto.SessionExists) {
+			params, _ := json.Marshal(map[string]string{"session_id": session})
+			raw, err := physical.CallNode(probeCtx, machine, devicewire.MethodSessionsExists, params)
+			if err == nil {
+				var answer struct {
+					Exists *bool `json:"exists"`
+				}
+				if probeCtx.Err() != nil || json.Unmarshal(raw, &answer) != nil || answer.Exists == nil {
+					return false
+				}
+				return !*answer.Exists
 			}
-		} else {
-			sum, known := physical.Summary(seg.MachineID)
-			if !known || !sum.Online {
-				return false
-			}
-			if shown, ok := physical.Shown(seg.MachineID); !ok || !shown.Listed || !shown.Until.IsZero() {
+			if !isUnknownNodeMethod(err, devicewire.MethodSessionsExists) {
 				return false
 			}
 		}
 	}
-	// Never decide absence from the display cache alone: Shown.Listed can hold a
-	// retained pre-reconnect snapshot or lag behind a slow >3s list push after
-	// segment prepare. Probe the live node authoritatively with a bounded timeout;
-	// offline, grace, unready, malformed, or timed-out probes stay uncertain.
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	if probeCtx.Err() != nil {
+		return false
+	}
+	// A node without session_exists_v1, including one that answers unknown
+	// method despite its announcement, keeps the original full-list fallback.
 	var raw json.RawMessage
 	var err error
 	if physical != nil {
-		raw, err = physical.CallNode(probeCtx, seg.MachineID, DeviceSessionsList, json.RawMessage(`{}`))
+		raw, err = physical.CallNode(probeCtx, machine, DeviceSessionsList, json.RawMessage(`{}`))
 	} else {
-		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), seg.MachineID, DeviceSessionsList, map[string]any{}, &raw)
+		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), machine, DeviceSessionsList, map[string]any{}, &raw)
 	}
-	if err != nil {
+	if err != nil || probeCtx.Err() != nil {
 		return false
 	}
 	var fields map[string]json.RawMessage
@@ -834,11 +878,15 @@ func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlo
 		}
 	}
 	for _, row := range sessions {
-		if row.SessionID == seg.SessionID {
+		if sessionNamesID(row, session) {
 			return false
 		}
 	}
 	return true
+}
+
+func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+	return s.physicalSessionMissing(ctx, seg.MachineID, seg.SessionID)
 }
 
 func (s *Service) isVanishedZeroTurnSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {

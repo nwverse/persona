@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellcmd"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 func newUUID() string {
@@ -40,7 +39,9 @@ func newUUID() string {
 // newID is the id a new session gets (startAsync picked it already); empty: a fresh one.
 // agentType is the agent the user picked for the launcher (claude, codex, traex, omp, pi, cursor, agy); empty: what
 // the launcher runs.
-func (n *Node) start(ctx context.Context, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType string, options ...modelExecution) (_ *proto.Session, startErr error) {
+// startOnce is the single start implementation. Callers go through n.start, which wraps it with the #19711
+// herdr pane_not_found resync+recycle recovery and may invoke startOnce a second time on a recovered server.
+func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType string, options ...modelExecution) (_ *proto.Session, startErr error) {
 	if id := cmp.Or(resume, newID); id != "" {
 		// Until its process is listed, a read of it is an empty page (startingSession): a Resume keeps the record's
 		// first start time, and its transcript may be gone (healClaudeRefusalTranscript) or never written (#11450).
@@ -464,15 +465,14 @@ func (n *Node) start(ctx context.Context, cwd, launcher, prompt, resume, workspa
 	if err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)
 	}
-	if b := backendLaunchFrom(ctx); b != nil && a.Cwd != b.executor.journal.Plan.RootPath {
+	if b := backendLaunchFrom(ctx); b != nil && n.backendAgentCwd(ctx, *a, true) != b.executor.journal.Plan.RootPath {
 		if resume == "" {
-			err := b.executor.recordLaunchSession(id)
-			n.closeNewTab(ctx, launch, created, ws)
-			if err != nil {
+			closed := n.closeRejectedBackendTab(ctx, launch, created, ws)
+			if err := b.executor.rejectLaunch(id, closed); err != nil {
 				return nil, err
 			}
 		}
-		return nil, taskworkspace.Failure("result_mismatch", "start", b.executor.journal.OperationID, "", b.executor.journal.Plan.RootPath)
+		return nil, b.cwdMismatch()
 	}
 	n.bindPane(pane, id)
 	n.starts.recovered(id)
@@ -793,7 +793,7 @@ func (n *Node) sessionFor(id string, a host.Agent) *proto.Session {
 		title = ""
 	}
 	s := &proto.Session{
-		SessionID: id, Cwd: a.Cwd, Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
+		SessionID: id, Cwd: n.reportedAgentCwd(context.Background(), id, a), Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
 		WorkspaceID: a.WorkspaceID, AgentName: a.Name, Title: title, Agent: a.Agent, UpdatedAt: time.Now().UTC(), // just started
 	}
 	_ = n.refreshHosts(context.Background())
@@ -856,7 +856,8 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	}
 	if !ok {
 		if mine {
-			return n.closeAfterExit(ctx, id, st, before)
+			_, err := n.closeAfterExit(ctx, id, st, before)
+			return err
 		}
 		return failure("close_not_in_terminal", i18n.T(i18n.From(ctx), "rpc-errors.close_not_in_terminal"), nil)
 	}

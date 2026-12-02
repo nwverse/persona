@@ -65,8 +65,12 @@ export struct AgentPendingCards {
         Row({ space: 6 }) {
           Circle().width(7).height(7).fill(Colors.needsMark).accessibilityLevel('no')
           Text(tr('chat_pending_cards_count').replace('{count}', String(this.cards.length)))
-            .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600).fontColor(Colors.ink)
-            .lineHeight(String(15.75*Math.min(this.env.fontScale,Tokens.interfaceScaleFor(13)))+'vp')
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(600).fontColor(Colors.ink)
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
             .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         }
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })

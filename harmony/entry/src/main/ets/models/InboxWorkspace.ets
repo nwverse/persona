@@ -377,6 +377,9 @@ export class InboxWorkspace {
   @Trace attachmentBusy: boolean = false;
   @Trace handoffDraft: string = '';
   @Trace handoffBusy: boolean = false;
+  @Trace retryBusy: boolean = false;
+  @Trace retryError: string = '';
+  @Trace retryNotice: string = '';
   @Trace referenceMode: boolean = false;
   @Trace referenceThreadId: string = '';
   @Trace referenceThreadTitle: string = '';
@@ -641,7 +644,13 @@ export class InboxWorkspace {
   capability(name: string): boolean { return this.sourceCapabilities.includes(name); }
   hasConversation(): boolean { return !!this.currentConversation && !!this.currentSource && (!this.isThreadReference() || this.referenceThreadLoaded); }
   canWrite(): boolean {
-    return !this.handoffBusy && !this.attachmentBusy && !['sending', 'saving', 'pending', 'unknown'].includes(this.writeState);
+    return !this.handoffBusy && !this.attachmentBusy && !this.retryBusy && !['sending', 'saving', 'pending', 'unknown'].includes(this.writeState);
+  }
+  canRetryHandling(): boolean {
+    if (this.referenceMode || !this.selectedKey || !this.selected.id || done(this.selected)) return false;
+    if (Object.keys(Wire.object(this.detail, 'suggestion')).length > 0) return false;
+    const handling = Wire.object(this.detail, 'handling');
+    return Wire.text(this.detail, 'now') === 'failed' || Wire.text(handling, 'state') === 'failed';
   }
   canSendGeneric(): boolean {
     const threadTargetReady = !this.isThreadReference() || this.referenceThreadLoaded && !!this.currentThreadRootMessage &&
@@ -834,6 +843,7 @@ export class InboxWorkspace {
     this.sourceStatus = {}; this.sourceMe = {}; this.quickReactions = []; this.mailTranslation = {}; this.translationError = '';
     this.translatedMailUid = 0; this.translationBusy = false; this.showOriginal = true; this.writeState = ''; this.writeOutbound = false; this.attachment = undefined; this.attachmentBusy = false;
     this.threadReplyTo = ''; this.threadReply = false; this.handoffDraft = ''; this.handoffBusy = false;
+    this.retryBusy = false; this.retryError = ''; this.retryNotice = '';
     this.referenceMode = false; this.referenceThreadId = ''; this.referenceThreadTitle = '';
     this.currentThreadRootMessage = ''; this.currentThreadCanReply = false; this.referenceThreadLoaded = false;
     this.kbChat = {};
@@ -1583,6 +1593,24 @@ export class InboxWorkspace {
     }
   }
 
+  async processInboxRow(row: ResourceRow): Promise<boolean> {
+    if (!this.canWrite() || this.referenceMode || row.kind !== 'inbox' || !row.id || !this.client?.connected) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(row); }
+    catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return false; }
+    const nextDone = !done(row), path = this.targetActionPath(row, 'done');
+    this.writeOutbound = false; this.writeState = 'saving'; this.error = '';
+    try {
+      const result = await owner.repo.call(path, 'POST', Wire.payload(['done'], [nextDone]), '', () => this.owns(owner, false), false, this.acknowledgeEntry(row));
+      if (!this.owns(owner, false)) return false;
+      const data = this.receiptEntry(result), updated = this.detailRow(data, row);
+      if (this.selected.key() === row.key()) { this.selected = updated; this.selectedKey = updated.key(); this.detail = data; }
+      this.items = updateResourceList(this.items, updated);
+      this.doneItems = done(updated) ? updateResourceList(this.doneItems, updated) : this.doneItems.filter((item: ResourceRow) => item.key() !== updated.key());
+      this.writeState = ''; return true;
+    } catch (error) { if (this.owns(owner, false)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); } return false; }
+  }
+
   async processInbox(): Promise<boolean> {
     if (!this.canWrite()) return false;
     if (this.referenceMode) return false;
@@ -1643,6 +1671,70 @@ export class InboxWorkspace {
       return target;
     } catch (error) { if (this.owns(owner)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); } return undefined; }
     finally { if (this.owns(owner)) this.handoffBusy = false; }
+  }
+
+  async retryInboxItem(): Promise<boolean> {
+    if (!this.canRetryHandling() || !this.canWrite() || this.retryBusy) return false;
+    const row = this.selected;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(row); } catch (error) {
+      this.retryError = error instanceof Error ? error.message : 'offline';
+      return false;
+    }
+    const path = this.targetActionPath(row, 'retry');
+    this.retryBusy = true;
+    this.retryError = '';
+    this.retryNotice = '';
+    try {
+      const result = await owner.repo.call(path, 'POST', {}, '', () => this.owns(owner));
+      if (!this.owns(owner)) return false;
+      const data = this.receiptEntry(result);
+      const updated = this.detailRow(data, row);
+      this.selected = updated;
+      this.selectedKey = updated.key();
+      this.detail = data;
+      this.items = updateResourceList(this.items, updated);
+      return true;
+    } catch (error) {
+      if (!this.owns(owner)) return false;
+      if (error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
+        try {
+          const suggestPath = this.targetActionPath(row, 'suggestion');
+          const clientId = util.generateRandomUUID();
+          const fallback = await owner.repo.call(
+            suggestPath,
+            'POST',
+            Wire.payload(['action', 'text', 'client_id'], ['instruct', 'Please try again.', clientId]),
+            clientId,
+            () => this.owns(owner)
+          );
+          if (!this.owns(owner)) return false;
+          const data = this.receiptEntry(fallback);
+          const updated = this.detailRow(data, row);
+          this.selected = updated;
+          this.selectedKey = updated.key();
+          this.detail = data;
+          this.items = updateResourceList(this.items, updated);
+          return true;
+        } catch (fallbackError) {
+          if (this.owns(owner)) this.retryError = this.errorCode(fallbackError as Error);
+          return false;
+        }
+      }
+      if (error instanceof HttpFailure && error.status === 409) {
+        if (error.code === 'inbox_retry_stale' || !error.code || error.code === 'request_failed') {
+          this.retryNotice = error.userMessage || 'inbox_retry_stale';
+        } else {
+          this.retryError = error.userMessage || this.errorCode(error as Error);
+        }
+        this.refreshDetail().catch(() => {});
+        return false;
+      }
+      this.retryError = this.errorCode(error as Error);
+      return false;
+    } finally {
+      if (this.owns(owner)) this.retryBusy = false;
+    }
   }
 
   async openMailCompose(): Promise<void> {

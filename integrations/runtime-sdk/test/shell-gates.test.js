@@ -92,6 +92,23 @@ test('matchShellGate detects unquoted command-substitution and line-continuation
   }
 })
 
+test('matchShellGate detects locale-quoted strings and POSIX backtick escape sequences', () => {
+  const bypassed = [
+    '$"send"-mail --to alice',
+    'send$""-mail --to alice',
+    '$\\\n"send"-mail --to alice',
+    'bash $"-c" \'$"send"-mail --to alice\'',
+    'echo "`send\\"\\"-mail --to alice`"',
+    'echo `\\$\'send\\\\x2dmail\' --to alice`',
+    'echo `send\\\\\n-mail --to alice`',
+    'echo `send\\`true\\`-mail --to alice`',
+    'echo "`\\$\'send\\\\x2dmail\' --to alice`"',
+  ]
+  for (const cmd of bypassed) {
+    assert.equal(matchShellGate(cmd, gates)?.name, 'mail_send', `expected gate hit for: ${cmd}`)
+  }
+})
+
 test('matchShellGate preserves non-matching shell invocations without false positives', () => {
   const safe = [
     "sh -c 'echo ok'",
@@ -113,6 +130,8 @@ test('matchShellGate preserves non-matching shell invocations without false posi
     'sh -o',
     'echo my-send-mail-helper',
     'bash -c "echo my-send-mail-helper"',
+    'echo $"my-send-mail-helper"',
+    'echo "`echo my-send-mail-helper`"',
     'ls -la',
   ]
   for (const cmd of safe) {

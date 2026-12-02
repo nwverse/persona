@@ -8,6 +8,7 @@ import { ClientModel } from '../models/ClientModel';
 import { HubProfile } from '../models/Wire';
 import { workoutAccess, WorkoutAccessResult } from '../platform/PhoneWorkoutAccess';
 import { screenScrollPreference, ScreenScrollPreference } from '../platform/ScreenScrollPreference';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { screenScrollChoices } from '../core/ScreenWheel';
 import { LicenseNotices } from './LicenseNotices';
 
@@ -18,6 +19,7 @@ export struct PhoneSettingsDevicePages {
   @Param elevated:boolean=false;
   @Event onOpen:(page:string)=>void=()=>{};
   @Event onPair:()=>void=()=>{};
+  @Local private env:NativeEnvironment=nativeEnvironment;
   @Local version:string='';
   @Local buildNumber:string='';
   @Local cacheBytes:number=-1;
@@ -72,13 +74,26 @@ export struct PhoneSettingsDevicePages {
   }
   @Builder info(label:string,value:string) {
     Row({space:10}) {
-      Text(label).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.ink).layoutWeight(1)
-      Text(value).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
-    }.width('100%').constraintSize({minHeight:48}).padding({left:20,right:20}).accessibilityGroup(true)
+      Text(label)
+        .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontColor(Colors.ink).layoutWeight(1)
+      Text(value)
+        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(Colors.secondary)
+    }.width('100%').constraintSize({minHeight:48}).padding({left:20,right:20,top:6,bottom:6}).accessibilityGroup(true)
   }
   @Builder action(label:string,id:string,tap:()=>void) {
     Button(label,{type:ButtonType.Normal,buttonStyle:ButtonStyleMode.TEXTUAL})
-      .width('100%').constraintSize({minHeight:48}).fontColor(Colors.link).onClick(tap).id(id)
+      .width('100%').constraintSize({minHeight:48})
+      .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+      .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+      .fontColor(Colors.link).onClick(tap).id(id)
   }
   @Builder notices() { LicenseNotices() }
   build() {
@@ -96,22 +111,42 @@ export struct PhoneSettingsDevicePages {
           else if (this.workoutState==='granted' || this.workoutState==='not_granted') {
             this.info(tr('phone_workout_access'),tr('phone_workout_'+this.workoutState))
           } else { Text(tr('phone_workout_'+this.workoutState)+(this.workoutCode ? ' ('+this.workoutCode+')':''))
-            .fontSize(15).fontColor(Colors.secondary).width('100%').padding(16) }
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary).width('100%').padding(16) }
           }.width('100%').id('settings.health.access.'+(this.workoutState || 'checking'))
-          Text(tr('phone_workout_access_note')).fontSize(13).fontColor(Colors.secondary).padding(16)
+          Text(tr('phone_workout_access_note'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary).padding(16)
           this.action(tr('phone_workout_check'),'settings.health.check',()=>{this.load().catch(() => {});})
         } else if (this.page==='phone_live_screen') {
-          Text(tr('phone_screen_scroll_speed')).fontSize(15).fontWeight(FontWeight.Medium).fontColor(Colors.secondary).padding(12)
+          Text(tr('phone_screen_scroll_speed'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).padding(12)
           ForEach(screenScrollChoices,(choice:string)=>{
             Button({type:ButtonType.Normal}) { Row({space:8}) {
-              Text(tr('phone_screen_'+choice)).fontSize(17).fontColor(Colors.ink).layoutWeight(1)
-              if (this.screenScroll.choice===choice) SymbolGlyph($r('sys.symbol.checkmark')).fontSize(17).fontColor([Colors.link])
+              Text(tr('phone_screen_'+choice))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink).layoutWeight(1)
+              if (this.screenScroll.choice===choice) SymbolGlyph($r('sys.symbol.checkmark')).fontSize('17vp').fontColor([Colors.link])
             }.width('100%').padding({left:20,right:20}) }.width('100%').constraintSize({minHeight:48}).backgroundColor(Color.Transparent)
               .accessibilitySelected(this.screenScroll.choice===choice).enabled(this.screenScroll.ready && !this.screenScroll.saving)
               .onClick(()=>{this.screenScroll.choose(choice).then((saved:boolean)=>{if(this.active && !saved)this.getUIContext().getPromptAction().showToast({message:tr('cache_unavailable')});});})
               .id('settings.live_screen.speed.'+choice)
           },(choice:string)=>choice)
-          Text(tr('phone_screen_scroll_hint')).fontSize(13).fontColor(Colors.secondary).padding(16)
+          Text(tr('phone_screen_scroll_hint'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary).padding(16)
         } else if (this.page==='storage') {
           this.info(tr('phone_settings_data_size'),this.bytes(this.dataBytes))
           this.info(tr('phone_settings_cache_size'),this.bytes(this.cacheBytes))

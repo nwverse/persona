@@ -1,4 +1,5 @@
-import { assistantSwitchNeeded } from "./assistant-execution";
+import { assistantEngineId, assistantSwitchNeeded } from "./assistant-execution";
+import { executionProviderId, isExecutionProviderId, parseExecutionProviderId } from "./execution-id";
 // What a Persona chat's model pill says (#5033, docs/web/web.md "Model pill and model panel"; docs/assistant/model-config.md
 // "A conversation's own model"): the launcher, model and effort its next message runs on, and where that comes from.
 // A Persona chat switches models freely: its own pick is kept on the hub (`model_pick`, feature `assistant_model_pick`)
@@ -85,7 +86,7 @@ export const canonicalLauncher = (name: string) => name.startsWith("launcher.") 
 
 /** Looks up a launcher in the assistant catalog by exact name or canonical name without the `launcher.` prefix. */
 export function findAssistantLauncher(info: AssistantLaunchers | undefined, name: string | undefined): AssistantLauncher | undefined {
-  if (!info || !name) return undefined;
+  if (!info || !name || isExecutionProviderId(name)) return undefined;
   return info.launchers.find((l) => l.name === name)
     ?? info.launchers.find((l) => canonicalLauncher(l.name) === canonicalLauncher(name));
 }
@@ -145,7 +146,7 @@ export function mainChatAgentMismatch(c: AssistantChat, info: AssistantLaunchers
   if (!configured) return undefined;
   const configuredAgent = agentId(providerAgent(configured.agent_type || configured.agent, configured.name));
   const actualAgent = agentId(sessionAgent(s).agent);
-  if (configuredAgent === actualAgent && !assistantSwitchNeeded(s, configured, configuredAgent)) return undefined;
+  if (assistantEngineId(configuredAgent) === assistantEngineId(actualAgent) && !assistantSwitchNeeded(s, configured, configuredAgent)) return undefined;
   return { configuredLauncher, configuredAgent, actualLauncher, actualAgent };
 }
 
@@ -162,7 +163,7 @@ function runningConnectionProvider(c: AssistantChat, info: AssistantLaunchers | 
   if (!actualLauncher && actualAgent === "claude") return undefined;
   const cfg = configuredAgentOf(configuredLauncher, info);
   if (!cfg.known || !cfg.agent) return undefined;
-  if (cfg.agent === actualAgent && (!cfg.launcher || !assistantSwitchNeeded(s, cfg.launcher, cfg.agent))) return undefined;
+  if (assistantEngineId(cfg.agent) === assistantEngineId(actualAgent) && (!cfg.launcher || !assistantSwitchNeeded(s, cfg.launcher, cfg.agent))) return undefined;
   return actualLauncher || actualAgent;
 }
 
@@ -187,7 +188,7 @@ export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | unde
   const speed = tier ? { speed: speedId(tier) } : {};
   // An Antigravity variant pick carries its effort in the new model ID.
   const sessionEffort = (model?: string) => s?.agent === "agy" && model && model !== s.model ? undefined : s?.effort;
-  if (pick) return { provider: pick.launcher || (pick.runtime && pick.channel ? `execution:${encodeURIComponent(pick.channel)}:${encodeURIComponent(pick.runtime)}` : pick.channel || pick.runtime || ""), model: pick.model, effort: pick.effort ?? sessionEffort(pick.model), ...speed, source: "pick" };
+  if (pick) return { provider: pick.launcher || (pick.runtime && pick.channel ? executionProviderId(pick.channel, pick.runtime) : pick.channel || pick.runtime || ""), model: pick.model, effort: pick.effort ?? sessionEffort(pick.model), ...speed, source: "pick" };
   const def = c.def === undefined ? info?.def : c.def;
   const mismatch = mainChatAgentMismatch(c, info);
   if (s && mismatch) return { provider: mismatch.actualLauncher, model: s.model, effort: s.effort, ...speed, source: "own" };
@@ -211,19 +212,22 @@ export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | unde
 /** What the pill draws: the launcher (its name for people), the model as its list names it (none set: its default entry,
  *  else the model it is configured with), the effort and speed. */
 export function assistantPillView(c: AssistantChat, setup: AssistantSetup, info: AssistantLaunchers | undefined, e: ModelList): PillView {
+  const execRoute = parseExecutionProviderId(setup.provider);
   const launcher = findAssistantLauncher(info, setup.provider);
   const actual = c.session ? sessionActualLauncher(c.session) : undefined;
-  const providerBare = canonicalLauncher(setup.provider);
+  const providerBare = execRoute ? execRoute.channel : canonicalLauncher(setup.provider);
   const matchesSession = Boolean(
+    !execRoute &&
     c.session && (
       (actual && canonicalLauncher(actual) === providerBare) ||
       (!actual && !launcher && !isMarked(agentId(providerBare)))
     ),
   );
   const launcherEngine = launcher ? providerAgent(launcher.agent_type || launcher.agent, launcher.name) : "";
-  const providerMarked = providerBare && isMarked(agentId(providerBare)) ? agentId(providerBare) : "";
+  const providerMarked = !execRoute && providerBare && isMarked(agentId(providerBare)) ? agentId(providerBare) : "";
   const sessionEng = c.session ? sessionAgent(c.session).agent : "";
   const engine = agentId(
+    execRoute?.runtime ||
     launcherEngine ||
     e.list?.agent ||
     providerMarked ||

@@ -1,0 +1,1051 @@
+// HTTP client, scoped snapshot cache, and pure helpers for the Task Workspace module
+// (/api/v1/modules/task-workspace/*, #19908 P4-6). Kept inside src/modules/task-workspace so
+// zero bytes ship on the first screen or while the module is off.
+import { api, ApiError, credentialOwner, enc, onCredentialChange } from "../../lib/api";
+import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
+import type {
+  TodoBoardCounts,
+  TodoBoardEntry,
+  TodoBoardProjection,
+  TodoBoardSectionKey,
+  TodoChildSummary,
+} from "../../lib/todo-board-wire";
+
+const PREFIX = "/modules/task-workspace";
+
+export const DEFAULT_STALE_HOURS = 72;
+
+export interface WorkspaceBoardQuery {
+  manager?: string;
+  direction?: string;
+  repository?: string;
+  stale?: boolean;
+  staleHours?: number;
+  signal?: AbortSignal;
+  owner?: string;
+}
+
+export interface WorkspaceDirectionItem {
+  id: string;
+  name?: string;
+  title?: string;
+  project?: string;
+  ended_at?: string;
+}
+
+export interface WorkspaceRepositoryItem {
+  id?: string;
+  name?: string;
+  canonical_key?: string;
+  provider?: string;
+  provider_name?: string;
+  host?: string;
+  owner?: string;
+  repo?: string;
+  url?: string;
+  clone_url?: string;
+  purpose?: string;
+  task_workflow?: string;
+  verification_status?: string;
+}
+
+export interface WorkspaceHierarchyLink {
+  task_id: string;
+  part_of: string;
+}
+
+export interface WorkspaceHierarchy extends WorkspaceHierarchyLink {
+  children: string[];
+}
+
+export type WorkspaceDecisionCauseKind =
+  | "shared_blocker"
+  | "shared_pr"
+  | "shared_parent"
+  | "shared_cause"
+  | "singleton"
+  | (string & {});
+
+export interface WorkspaceDecisionOption {
+  id?: string;
+  label: string;
+  leads_to?: string;
+}
+
+export interface WorkspaceDecisionAsk {
+  outcome?: string;
+  verdict: string;
+  summary?: string;
+  recommend?: string;
+  link?: string;
+  asked_at: string;
+  risk?: string;
+  question?: string;
+  why_owner?: string;
+  options?: WorkspaceDecisionOption[];
+  cost_of_waiting?: string;
+  stands?: string;
+  background?: string;
+  deadline?: string;
+  default?: string;
+  responses?: string[];
+  response?: string;
+  for_briefing?: boolean;
+}
+
+export interface WorkspacePendingDecision {
+  task_id: string;
+  ask_id: string;
+  asked_at: string;
+  ask: WorkspaceDecisionAsk;
+}
+
+export interface WorkspaceDecisionGroup {
+  key: string;
+  cause_kind: WorkspaceDecisionCauseKind;
+  label: string;
+  url?: string;
+  items: WorkspacePendingDecision[];
+  count: number;
+}
+
+export interface WorkspaceDecisionGroups {
+  groups: WorkspaceDecisionGroup[];
+  total_pending: number;
+}
+
+export interface WorkspaceDecisionAnswer {
+  task_id: string;
+  expected_ask_id: string;
+  expected_asked_at: string;
+  option?: string;
+  reply?: string;
+}
+
+export interface WorkspaceDecisionBatch {
+  items: WorkspaceDecisionAnswer[];
+}
+
+export type WorkspaceDecisionErrorCode =
+  | "ask_fence_required"
+  | "ask_stale"
+  | "send_in_doubt"
+  | (string & {});
+
+export interface WorkspaceDecisionFailure {
+  status: number;
+  code?: WorkspaceDecisionErrorCode;
+  message: string;
+}
+
+export interface WorkspaceDecisionResult {
+  task_id: string;
+  ok: boolean;
+  error?: WorkspaceDecisionFailure;
+}
+
+export interface WorkspaceDecisionReceipt {
+  results: WorkspaceDecisionResult[];
+  succeeded: number;
+  failed: number;
+}
+
+export interface WorkspaceReorganizeRequest {
+  ids: string[];
+  part_of?: string;
+  direction_id?: string;
+  include_children?: boolean;
+  transfer_supervision?: boolean;
+}
+
+export interface WorkspaceReorganizedTask {
+  id: string;
+  title: string;
+  part_of: string;
+  direction_id: string;
+}
+
+export interface WorkspaceReorganizeResult {
+  updated: WorkspaceReorganizedTask[];
+  transferred_ids?: string[];
+}
+
+export interface WorkspaceRetitledTask {
+  id: string;
+  old_title: string;
+  new_title: string;
+}
+
+export interface WorkspaceRetitleResult {
+  dry_run: boolean;
+  todos: WorkspaceRetitledTask[];
+}
+
+export type WorkspaceConflictLayer = "static" | "runtime" | "both" | (string & {});
+export type WorkspaceConflictAction = "serialize" | "warn_overridden" | (string & {});
+
+export interface WorkspaceWriteConflict {
+  task_a: string;
+  task_b: string;
+  repo_key: string;
+  layer: WorkspaceConflictLayer;
+  action: WorkspaceConflictAction;
+  static_overlaps?: string[];
+  runtime_files?: string[];
+}
+
+export interface WorkspaceWriteConflicts {
+  conflicts: WorkspaceWriteConflict[];
+}
+
+export type WorkspaceMergeTrainState = "queued" | "active" | "awaiting_approval" | (string & {});
+export type WorkspaceMergeTrainReviewPolicy = "human_review_required" | "auto_merge" | (string & {});
+
+export interface WorkspaceMergeTrainItem {
+  todo_id: string;
+  pr_number?: number;
+  pr_url?: string;
+  state: WorkspaceMergeTrainState;
+  policy: WorkspaceMergeTrainReviewPolicy;
+  approved: boolean;
+  position: number;
+  conflicts: boolean;
+  head_oid?: string;
+  checked_at?: string;
+}
+
+export interface WorkspaceMergeTrainRepoQueue {
+  repo_key: string;
+  head?: WorkspaceMergeTrainItem;
+  queue: WorkspaceMergeTrainItem[];
+}
+
+export interface WorkspaceMergeTrainTodoBadge {
+  repo_key: string;
+  position: number;
+  ahead_pr_url?: string;
+  state: WorkspaceMergeTrainState;
+}
+
+export interface WorkspaceMergeTrainSnapshot {
+  repos: WorkspaceMergeTrainRepoQueue[];
+  by_todo: Record<string, WorkspaceMergeTrainTodoBadge>;
+}
+
+export type WorkspaceSplitPriority = "high" | "normal" | "low";
+
+export interface WorkspaceSplitChild {
+  title: string;
+  notes?: string;
+  priority?: WorkspaceSplitPriority;
+  after_indices?: number[];
+  after?: string[];
+  move_blocker_ids?: string[];
+  copy_repo_links?: boolean;
+}
+
+export interface WorkspaceSplitRequest {
+  children: WorkspaceSplitChild[];
+}
+
+export interface WorkspaceSplitChildResult {
+  id: string;
+  title: string;
+  after?: string[];
+}
+
+export interface WorkspaceSplitResult {
+  source_id: string;
+  children: WorkspaceSplitChildResult[];
+  moved_blockers: number;
+}
+
+export interface WorkspaceMergeRequest {
+  source_id: string;
+  force_with_active_agent?: boolean;
+}
+
+export interface WorkspaceMergeResult {
+  target_id: string;
+  source_id: string;
+  reparented_children: string[];
+  transferred_blockers: number;
+  transferred_links: number;
+}
+
+export type WorkspaceTaskCauseKind = "task" | "decision" | "gate" | "external_run" | (string & {});
+
+export interface WorkspaceTaskCauseRef {
+  kind: WorkspaceTaskCauseKind;
+  id: string;
+}
+
+export interface WorkspaceTraceEvent {
+  kind: string;
+  at: string;
+  cause_ref?: WorkspaceTaskCauseRef;
+}
+
+export interface WorkspaceTraceNode extends WorkspaceTaskCauseRef {
+  events?: WorkspaceTraceEvent[];
+}
+
+export interface WorkspaceTraceEdge {
+  cause: WorkspaceTaskCauseRef;
+  task_id: string;
+  event_index: number;
+}
+
+export interface WorkspaceTaskTrace {
+  task_id: string;
+  manager: string;
+  nodes: WorkspaceTraceNode[];
+  edges: WorkspaceTraceEdge[];
+  truncated?: boolean;
+}
+
+export interface WorkspaceTraceEdgeSummary {
+  key: string;
+  cause: WorkspaceTaskCauseRef;
+  task_id: string;
+  event_index: number;
+  event_kind?: string;
+  event_at?: string;
+  isCycle: boolean;
+  isShared: boolean;
+}
+
+export interface WorkspaceTraceLayerNode {
+  key: string;
+  node: WorkspaceTraceNode;
+  depth: number;
+  isRoot: boolean;
+  /** Edges where this node's events point to an upstream cause. */
+  outgoingCauses: WorkspaceTraceEdgeSummary[];
+  /** Number of downstream edges citing this node as a cause. */
+  downstreamCount: number;
+}
+
+export interface WorkspaceTraceView {
+  rootKey: string;
+  layers: { depth: number; nodes: WorkspaceTraceLayerNode[] }[];
+  cycleEdges: WorkspaceTraceEdgeSummary[];
+  nodeCount: number;
+  edgeCount: number;
+  truncated: boolean;
+}
+
+export const WORKSPACE_DECISION_BATCH_LIMIT = 50;
+
+export interface WorkspaceFilterOption {
+  id: string;
+  label: string;
+  count?: number;
+}
+
+export interface TaskWorkspaceContext {
+  bucket?: TodoBoardSectionKey;
+  direction?: { id: string; label: string };
+  projectLabel?: string;
+  repositories: { id: string; label: string; providerName?: string; url?: string }[];
+  parentTitle?: string;
+  childSummary?: TodoChildSummary;
+  foldedCount: number;
+}
+
+const EMPTY_COUNTS: TodoBoardCounts = {
+  needs_you: 0,
+  can_wait: 0,
+  in_progress: 0,
+  pending_review: 0,
+  waiting: 0,
+  todo: 0,
+  someday: 0,
+  done: 0,
+  cancelled: 0,
+  open_total: 0,
+};
+
+function managerHeaders(manager?: string): Record<string, string> | undefined {
+  const m = manager?.trim();
+  return m ? { [MANAGER_HEADER]: m } : currentHeaders();
+}
+
+function authFence(owner?: string): (() => boolean) | undefined {
+  return owner ? () => owner === credentialOwner() : undefined;
+}
+
+function scopeKey(owner: string, manager?: string): string {
+  return `${owner}\u0000${manager?.trim() || ""}`;
+}
+
+interface WorkspaceSnapshot {
+  board?: TodoBoardProjection;
+  directions?: WorkspaceDirectionItem[];
+  repositories?: WorkspaceRepositoryItem[];
+  fetchedAt: number;
+}
+
+const snapshots = new Map<string, WorkspaceSnapshot>();
+
+onCredentialChange(() => {
+  snapshots.clear();
+});
+
+export function clearWorkspaceCache(): void {
+  snapshots.clear();
+}
+
+export function getCachedWorkspaceSnapshot(owner: string, manager?: string): WorkspaceSnapshot | undefined {
+  return snapshots.get(scopeKey(owner, manager));
+}
+
+function mergeSnapshot(owner: string, manager: string | undefined, patch: Partial<WorkspaceSnapshot>): void {
+  const key = scopeKey(owner, manager);
+  const prev = snapshots.get(key);
+  snapshots.set(key, {
+    ...prev,
+    ...patch,
+    fetchedAt: Date.now(),
+  });
+}
+
+function normalizeBoard(raw: Partial<TodoBoardProjection> | null | undefined): TodoBoardProjection {
+  return {
+    status_groups: Array.isArray(raw?.status_groups)
+      ? raw.status_groups.map((g) => ({
+          ...g,
+          total_count: typeof g.total_count === "number" ? g.total_count : 0,
+          visible_count: typeof g.visible_count === "number" ? g.visible_count : 0,
+          entries: Array.isArray(g.entries) ? g.entries : [],
+        }))
+      : [],
+    direction_groups: Array.isArray(raw?.direction_groups)
+      ? raw.direction_groups.map((g) => ({
+          ...g,
+          todo_ids: Array.isArray(g.todo_ids) ? g.todo_ids : [],
+        }))
+      : [],
+    project_groups: Array.isArray(raw?.project_groups)
+      ? raw.project_groups.map((g) => ({
+          ...g,
+          repositories: Array.isArray(g.repositories) ? g.repositories : [],
+          todo_ids: Array.isArray(g.todo_ids) ? g.todo_ids : [],
+        }))
+      : [],
+    pending_decisions: Array.isArray(raw?.pending_decisions) ? raw.pending_decisions : [],
+    sidebar_tree: Array.isArray(raw?.sidebar_tree) ? raw.sidebar_tree : [],
+    counts: { ...EMPTY_COUNTS, ...(raw?.counts ?? {}) },
+  };
+}
+
+/** Validates a positive finite stale-hours input matching server `boardQuery`. */
+export function parseStaleHours(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n;
+}
+
+/** True when the Manager returned 404 (module not loaded / disabled on this Manager). */
+export function isWorkspaceModuleUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
+/** True when the Manager is offline or unreachable (503). */
+export function isWorkspaceManagerOfflineError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 503;
+}
+
+export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promise<TodoBoardProjection> {
+  const query: Record<string, string> = {};
+  const dir = opts.direction?.trim();
+  const repo = opts.repository?.trim();
+  if (dir) query.direction = dir;
+  if (repo) query.repository = repo;
+  if (opts.stale) {
+    query.stale = "true";
+    if (opts.staleHours !== undefined && Number.isFinite(opts.staleHours) && opts.staleHours > 0) {
+      query.stale_hours = String(opts.staleHours);
+    }
+  }
+  const raw = await api<TodoBoardProjection>(`${PREFIX}/board`, {
+    query: Object.keys(query).length ? query : undefined,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const board = normalizeBoard(raw);
+  const owner = opts.owner ?? credentialOwner();
+  if (!dir && !repo && !opts.stale && owner === credentialOwner()) {
+    mergeSnapshot(owner, opts.manager, { board });
+  }
+  return board;
+}
+
+export async function fetchWorkspaceDirections(
+  opts: { manager?: string; signal?: AbortSignal; owner?: string } = {},
+): Promise<WorkspaceDirectionItem[]> {
+  const res = await api<{ directions?: WorkspaceDirectionItem[] }>(`${PREFIX}/directions`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const directions = Array.isArray(res.directions) ? res.directions : [];
+  const owner = opts.owner ?? credentialOwner();
+  if (owner === credentialOwner()) {
+    mergeSnapshot(owner, opts.manager, { directions });
+  }
+  return directions;
+}
+
+export async function fetchWorkspaceRepositories(
+  opts: { manager?: string; signal?: AbortSignal; owner?: string } = {},
+): Promise<WorkspaceRepositoryItem[]> {
+  const res = await api<{ repositories?: WorkspaceRepositoryItem[] }>(`${PREFIX}/repositories`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const repositories = Array.isArray(res.repositories) ? res.repositories : [];
+  const owner = opts.owner ?? credentialOwner();
+  if (owner === credentialOwner()) {
+    mergeSnapshot(owner, opts.manager, { repositories });
+  }
+  return repositories;
+}
+
+export function isAbortLikeError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+export interface WorkspaceRequestOptions {
+  manager?: string;
+  signal?: AbortSignal;
+  owner?: string;
+}
+
+export async function fetchWorkspaceHierarchy(
+  taskId: string,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceHierarchy> {
+  const res = await api<Partial<WorkspaceHierarchy>>(`${PREFIX}/hierarchy/${enc(taskId)}`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    task_id: res.task_id || taskId,
+    part_of: res.part_of || "",
+    children: Array.isArray(res.children) ? res.children : [],
+  };
+}
+
+export async function setWorkspaceTaskParent(
+  taskId: string,
+  partOf: string,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceHierarchyLink> {
+  const res = await api<Partial<WorkspaceHierarchyLink>>(`${PREFIX}/hierarchy/${enc(taskId)}`, {
+    method: "PUT",
+    json: { part_of: partOf },
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    task_id: res.task_id || taskId,
+    part_of: res.part_of || partOf,
+  };
+}
+
+export async function detachWorkspaceTaskParent(
+  taskId: string,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceHierarchyLink> {
+  const res = await api<Partial<WorkspaceHierarchyLink>>(`${PREFIX}/hierarchy/${enc(taskId)}`, {
+    method: "DELETE",
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    task_id: res.task_id || taskId,
+    part_of: res.part_of || "",
+  };
+}
+
+export async function fetchWorkspaceDecisionGroups(
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceDecisionGroups> {
+  const res = await api<Partial<WorkspaceDecisionGroups>>(`${PREFIX}/decisions/groups`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const groups = Array.isArray(res.groups)
+    ? res.groups.map((g) => ({
+        ...g,
+        items: Array.isArray(g.items) ? g.items : [],
+        count: typeof g.count === "number" ? g.count : Array.isArray(g.items) ? g.items.length : 0,
+      }))
+    : [];
+  const totalPending =
+    typeof res.total_pending === "number"
+      ? res.total_pending
+      : groups.reduce((acc, g) => acc + g.count, 0);
+  return { groups, total_pending: totalPending };
+}
+
+export async function submitWorkspaceDecisionBatch(
+  batch: WorkspaceDecisionBatch,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceDecisionReceipt> {
+  const res = await api<Partial<WorkspaceDecisionReceipt>>(`${PREFIX}/decisions/batch`, {
+    method: "POST",
+    json: {
+      items: batch.items.map((item) => ({
+        task_id: item.task_id,
+        expected_ask_id: item.expected_ask_id,
+        expected_asked_at: item.expected_asked_at,
+        ...(item.option ? { option: item.option } : {}),
+        ...(item.reply ? { reply: item.reply } : {}),
+      })),
+    },
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  const results = Array.isArray(res.results) ? res.results : [];
+  return {
+    results,
+    succeeded: typeof res.succeeded === "number" ? res.succeeded : results.filter((r) => r.ok).length,
+    failed: typeof res.failed === "number" ? res.failed : results.filter((r) => !r.ok).length,
+  };
+}
+
+export async function reorganizeWorkspaceTasks(
+  req: WorkspaceReorganizeRequest,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceReorganizeResult> {
+  const payload: WorkspaceReorganizeRequest = {
+    ids: req.ids,
+    ...(req.part_of !== undefined ? { part_of: req.part_of } : {}),
+    ...(req.direction_id !== undefined ? { direction_id: req.direction_id } : {}),
+    ...(req.include_children ? { include_children: true } : {}),
+    ...(req.transfer_supervision ? { transfer_supervision: true } : {}),
+  };
+  const res = await api<Partial<WorkspaceReorganizeResult>>(`${PREFIX}/reorganize`, {
+    method: "POST",
+    json: payload,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    updated: Array.isArray(res.updated) ? res.updated : [],
+    transferred_ids: Array.isArray(res.transferred_ids) ? res.transferred_ids : [],
+  };
+}
+
+export async function retitleWorkspaceTasks(
+  dryRun: boolean,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceRetitleResult> {
+  const res = await api<Partial<WorkspaceRetitleResult>>(`${PREFIX}/retitle`, {
+    method: "POST",
+    query: dryRun ? { dry_run: "1" } : undefined,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    dry_run: Boolean(res.dry_run ?? dryRun),
+    todos: Array.isArray(res.todos) ? res.todos : [],
+  };
+}
+
+export async function fetchWorkspaceWriteConflicts(
+  opts: WorkspaceRequestOptions & { taskId?: string } = {},
+): Promise<WorkspaceWriteConflicts> {
+  const taskId = opts.taskId?.trim();
+  const res = await api<Partial<WorkspaceWriteConflicts>>(`${PREFIX}/write-conflicts`, {
+    query: taskId ? { task_id: taskId } : undefined,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    conflicts: Array.isArray(res.conflicts) ? res.conflicts : [],
+  };
+}
+
+export async function fetchWorkspaceMergeTrain(
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceMergeTrainSnapshot> {
+  const res = await api<Partial<WorkspaceMergeTrainSnapshot>>(`${PREFIX}/mergetrain`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    repos: Array.isArray(res.repos)
+      ? res.repos.map((r) => ({
+          ...r,
+          queue: Array.isArray(r.queue) ? r.queue : [],
+        }))
+      : [],
+    by_todo: res.by_todo && typeof res.by_todo === "object" ? res.by_todo : {},
+  };
+}
+
+export async function splitWorkspaceTask(
+  taskId: string,
+  req: WorkspaceSplitRequest,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceSplitResult> {
+  const payload: WorkspaceSplitRequest = {
+    children: req.children.map((c) => ({
+      title: c.title,
+      ...(c.notes?.trim() ? { notes: c.notes.trim() } : {}),
+      ...(c.priority ? { priority: c.priority } : {}),
+      ...(c.after_indices && c.after_indices.length > 0 ? { after_indices: c.after_indices } : {}),
+      ...(c.after && c.after.length > 0 ? { after: c.after } : {}),
+      ...(c.move_blocker_ids && c.move_blocker_ids.length > 0 ? { move_blocker_ids: c.move_blocker_ids } : {}),
+      ...(c.copy_repo_links ? { copy_repo_links: true } : {}),
+    })),
+  };
+  const res = await api<Partial<WorkspaceSplitResult>>(`${PREFIX}/tasks/${enc(taskId)}/split`, {
+    method: "POST",
+    json: payload,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    source_id: res.source_id || taskId,
+    children: Array.isArray(res.children) ? res.children : [],
+    moved_blockers: typeof res.moved_blockers === "number" ? res.moved_blockers : 0,
+  };
+}
+
+export async function mergeWorkspaceTasks(
+  targetId: string,
+  req: WorkspaceMergeRequest,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceMergeResult> {
+  const payload: WorkspaceMergeRequest = {
+    source_id: req.source_id,
+    ...(req.force_with_active_agent ? { force_with_active_agent: true } : {}),
+  };
+  const res = await api<Partial<WorkspaceMergeResult>>(`${PREFIX}/tasks/${enc(targetId)}/merge`, {
+    method: "POST",
+    json: payload,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    target_id: res.target_id || targetId,
+    source_id: res.source_id || req.source_id,
+    reparented_children: Array.isArray(res.reparented_children) ? res.reparented_children : [],
+    transferred_blockers: typeof res.transferred_blockers === "number" ? res.transferred_blockers : 0,
+    transferred_links: typeof res.transferred_links === "number" ? res.transferred_links : 0,
+  };
+}
+
+export async function fetchWorkspaceTaskTrace(
+  taskId: string,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceTaskTrace> {
+  const res = await api<Partial<WorkspaceTaskTrace>>(`${PREFIX}/tasks/${enc(taskId)}/trace`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+  return {
+    task_id: res.task_id || taskId,
+    manager: res.manager || opts.manager || "",
+    nodes: Array.isArray(res.nodes) ? res.nodes : [],
+    edges: Array.isArray(res.edges) ? res.edges : [],
+    truncated: Boolean(res.truncated),
+  };
+}
+
+export function traceNodeKey(ref: WorkspaceTaskCauseRef): string {
+  return `${ref.kind}:${ref.id}`;
+}
+
+/**
+ * Organizes a raw server causal trace graph into finite BFS depth layers from the root task,
+ * safely identifying cycles (back-edges to equal/shallower depth or ancestors) and shared
+ * branching causes without ever looping infinitely.
+ */
+export function buildCausalTraceView(trace: WorkspaceTaskTrace): WorkspaceTraceView {
+  const rootRef: WorkspaceTaskCauseRef = { kind: "task", id: trace.task_id };
+  const rootKey = traceNodeKey(rootRef);
+
+  const nodeMap = new Map<string, WorkspaceTraceNode>();
+  for (const node of trace.nodes) {
+    const k = traceNodeKey(node);
+    if (!nodeMap.has(k)) nodeMap.set(k, node);
+  }
+  if (!nodeMap.has(rootKey)) {
+    nodeMap.set(rootKey, { ...rootRef, events: [] });
+  }
+
+  // Group edges by downstream task node key (an event in task_id was caused by edge.cause).
+  const edgesByTask = new Map<string, WorkspaceTraceEdge[]>();
+  const downstreamCounts = new Map<string, number>();
+  for (const edge of trace.edges) {
+    const fromKey = traceNodeKey({ kind: "task", id: edge.task_id });
+    const causeKey = traceNodeKey(edge.cause);
+    const list = edgesByTask.get(fromKey);
+    if (list) list.push(edge);
+    else edgesByTask.set(fromKey, [edge]);
+    downstreamCounts.set(causeKey, (downstreamCounts.get(causeKey) ?? 0) + 1);
+    if (!nodeMap.has(causeKey)) {
+      nodeMap.set(causeKey, { kind: edge.cause.kind, id: edge.cause.id });
+    }
+  }
+
+  // BFS from root to compute shortest upstream depth per reachable node.
+  const depthByKey = new Map<string, number>([[rootKey, 0]]);
+  const queue: string[] = [rootKey];
+  for (let i = 0; i < queue.length; i++) {
+    const curKey = queue[i]!;
+    const curDepth = depthByKey.get(curKey)!;
+    for (const edge of edgesByTask.get(curKey) ?? []) {
+      const causeKey = traceNodeKey(edge.cause);
+      if (!depthByKey.has(causeKey)) {
+        depthByKey.set(causeKey, curDepth + 1);
+        queue.push(causeKey);
+      }
+    }
+  }
+
+  // Any orphan nodes still returned by the server attach at maxDepth + 1 so nothing is dropped.
+  let maxDepth = 0;
+  for (const d of depthByKey.values()) {
+    if (d > maxDepth) maxDepth = d;
+  }
+  for (const key of nodeMap.keys()) {
+    if (!depthByKey.has(key)) {
+      depthByKey.set(key, maxDepth + 1);
+    }
+  }
+
+  // Detect cycle edges via DFS path tracking over the directed graph (node -> upstream cause).
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const cycleEdgeKeys = new Set<string>();
+  const edgeId = (e: WorkspaceTraceEdge, idx: number) =>
+    `${e.task_id}#${e.event_index}->${traceNodeKey(e.cause)}:${idx}`;
+
+  const dfs = (key: string) => {
+    visiting.add(key);
+    const list = edgesByTask.get(key) ?? [];
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]!;
+      const nextKey = traceNodeKey(e.cause);
+      if (visiting.has(nextKey)) {
+        cycleEdgeKeys.add(edgeId(e, i));
+      } else if (!visited.has(nextKey)) {
+        dfs(nextKey);
+      }
+    }
+    visiting.delete(key);
+    visited.add(key);
+  };
+  dfs(rootKey);
+  for (const key of nodeMap.keys()) {
+    if (!visited.has(key)) dfs(key);
+  }
+
+  const cycleEdges: WorkspaceTraceEdgeSummary[] = [];
+  const layerBuckets = new Map<number, WorkspaceTraceLayerNode[]>();
+
+  for (const [key, node] of nodeMap) {
+    const depth = depthByKey.get(key) ?? 0;
+    const rawEdges = edgesByTask.get(key) ?? [];
+    const outgoingCauses: WorkspaceTraceEdgeSummary[] = rawEdges.map((edge, idx) => {
+      const ev = node.events?.[edge.event_index];
+      const eKey = edgeId(edge, idx);
+      const causeKey = traceNodeKey(edge.cause);
+      const isCycle = cycleEdgeKeys.has(eKey);
+      const isShared = (downstreamCounts.get(causeKey) ?? 0) > 1;
+      const summary: WorkspaceTraceEdgeSummary = {
+        key: eKey,
+        cause: edge.cause,
+        task_id: edge.task_id,
+        event_index: edge.event_index,
+        ...(ev?.kind ? { event_kind: ev.kind } : {}),
+        ...(ev?.at ? { event_at: ev.at } : {}),
+        isCycle,
+        isShared,
+      };
+      if (isCycle) cycleEdges.push(summary);
+      return summary;
+    });
+
+    const layerNode: WorkspaceTraceLayerNode = {
+      key,
+      node,
+      depth,
+      isRoot: key === rootKey,
+      outgoingCauses,
+      downstreamCount: downstreamCounts.get(key) ?? 0,
+    };
+    const bucket = layerBuckets.get(depth);
+    if (bucket) bucket.push(layerNode);
+    else layerBuckets.set(depth, [layerNode]);
+  }
+
+  const layers = [...layerBuckets.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([depth, nodes]) => ({ depth, nodes }));
+
+  return {
+    rootKey,
+    layers,
+    cycleEdges,
+    nodeCount: nodeMap.size,
+    edgeCount: trace.edges.length,
+    truncated: Boolean(trace.truncated),
+  };
+}
+
+export function directionDisplayName(d: WorkspaceDirectionItem): string {
+  return d.name?.trim() || d.title?.trim() || d.id;
+}
+
+export function repositoryDisplayName(r: WorkspaceRepositoryItem): string {
+  const name = r.name?.trim();
+  if (name) return name;
+  if (r.owner && r.repo) return `${r.owner}/${r.repo}`;
+  return r.canonical_key?.trim() || r.url?.trim() || r.id || "";
+}
+
+/** Merges direction options from catalog and board groups without duplicates. */
+export function buildDirectionOptions(
+  board: TodoBoardProjection | null | undefined,
+  catalog: readonly WorkspaceDirectionItem[],
+): WorkspaceFilterOption[] {
+  const byId = new Map<string, WorkspaceFilterOption>();
+  for (const d of catalog) {
+    if (!d.id || d.ended_at) continue;
+    byId.set(d.id, { id: d.id, label: directionDisplayName(d) });
+  }
+  for (const g of board?.direction_groups ?? []) {
+    const id = g.direction_id?.trim();
+    if (!id) continue;
+    const prev = byId.get(id);
+    const label = g.label?.trim() || prev?.label || id;
+    byId.set(id, { id, label, count: g.counts.total });
+  }
+  return [...byId.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** Merges repository options from catalog and board project groups without duplicates. */
+export function buildRepositoryOptions(
+  board: TodoBoardProjection | null | undefined,
+  catalog: readonly WorkspaceRepositoryItem[],
+): WorkspaceFilterOption[] {
+  const byId = new Map<string, WorkspaceFilterOption>();
+  for (const r of catalog) {
+    const id = r.id?.trim();
+    if (!id) continue;
+    byId.set(id, { id, label: repositoryDisplayName(r) || id });
+  }
+  for (const pg of board?.project_groups ?? []) {
+    for (const r of pg.repositories ?? []) {
+      const id = r.repo_id?.trim();
+      if (!id) continue;
+      const prev = byId.get(id);
+      const label = r.label?.trim() || prev?.label || id;
+      const count = (prev?.count ?? 0) + pg.counts.total;
+      byId.set(id, { id, label, count });
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** Extracts lightweight workspace metadata for a single task from the board projection and catalogs. */
+export function resolveTaskWorkspaceContext(
+  taskId: string,
+  board: TodoBoardProjection | null | undefined,
+  directions: readonly WorkspaceDirectionItem[],
+  repositories: readonly WorkspaceRepositoryItem[],
+): TaskWorkspaceContext | null {
+  if (!board) return null;
+  let bucket: TodoBoardSectionKey | undefined;
+  let matchedEntry: TodoBoardEntry | undefined;
+  for (const group of board.status_groups) {
+    const found = group.entries.find((e) => e.todo_id === taskId);
+    if (found) {
+      bucket = group.key;
+      matchedEntry = found;
+      break;
+    }
+  }
+
+  let direction: { id: string; label: string } | undefined;
+  for (const dg of board.direction_groups) {
+    const id = dg.direction_id?.trim();
+    if (!id) continue;
+    if (dg.todo_ids.includes(taskId as never)) {
+      const catalogMatch = directions.find((d) => d.id === id);
+      direction = {
+        id,
+        label: dg.label?.trim() || (catalogMatch ? directionDisplayName(catalogMatch) : id),
+      };
+      break;
+    }
+  }
+
+  const repoCatalogById = new Map(repositories.filter((r) => r.id).map((r) => [r.id!, r]));
+  const repoMap = new Map<string, { id: string; label: string; providerName?: string; url?: string }>();
+  let projectLabel: string | undefined;
+  for (const pg of board.project_groups ?? []) {
+    if (!pg.todo_ids.includes(taskId as never)) continue;
+    if (!projectLabel && (pg.label?.trim() || pg.project?.trim())) {
+      projectLabel = pg.label?.trim() || pg.project?.trim();
+    }
+    for (const r of pg.repositories ?? []) {
+      const id = r.repo_id?.trim();
+      if (!id || repoMap.has(id)) continue;
+      const cat = repoCatalogById.get(id);
+      repoMap.set(id, {
+        id,
+        label: r.label?.trim() || (cat ? repositoryDisplayName(cat) : id),
+        ...(cat?.provider_name ? { providerName: cat.provider_name } : cat?.provider ? { providerName: cat.provider } : {}),
+        ...(cat?.url ? { url: cat.url } : {}),
+      });
+    }
+  }
+
+  const repoList = [...repoMap.values()];
+  if (!bucket && !direction && !projectLabel && repoList.length === 0 && !matchedEntry?.parent_title && !matchedEntry?.child_summary) {
+    return null;
+  }
+
+  return {
+    ...(bucket ? { bucket } : {}),
+    ...(direction ? { direction } : {}),
+    ...(projectLabel ? { projectLabel } : {}),
+    repositories: repoList,
+    ...(matchedEntry?.parent_title ? { parentTitle: matchedEntry.parent_title } : {}),
+    ...(matchedEntry?.child_summary && matchedEntry.child_summary.total > 0 ? { childSummary: matchedEntry.child_summary } : {}),
+    foldedCount: matchedEntry?.folded_count ?? 0,
+  };
+}

@@ -19,6 +19,7 @@ import { Group, Pill, Row, Switch } from "./SettingsParts";
 import { loadWebPush, turnOffWebPush, turnOnWebPush, useWebPush, WebPushError, webPushFlag, webPushSupport } from "../../lib/web-push";
 import { WebPushSettings } from "./WebPushSettings";
 import { DesktopIslandSettings } from "./DesktopIslandSettings";
+import { UrgentCallRingSettings } from "./UrgentCallRingSettings";
 
 const DONE: { v: DonePref; key: string }[] = [
   { v: "off", key: "settings-notifications.done_off" },
@@ -172,6 +173,8 @@ export function NotificationSettings() {
       </Group>
 
       <DesktopIslandSettings />
+
+      <UrgentCallRingSettings />
 
       <Group footer={t("settings-notifications.sound_footer")}>
         <Row icon="volume" anchor="notify-sound" label={t("settings-notifications.sound")} hint={t("settings-notifications.sound_hint")}>

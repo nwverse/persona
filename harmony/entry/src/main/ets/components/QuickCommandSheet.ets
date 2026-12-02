@@ -37,7 +37,9 @@ export struct QuickCommandSheet {
   @Event onSelectEntry: (entry: QuickCommandEntry) => void = () => {};
   @Event onClose: () => void = () => {};
   @Local private query: string = '';
+  @Local private pressedEntryId: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
+  private searchFieldController: TextInputController = new TextInputController();
 
   private sessionInputs(): QuickSessionInput[] {
     const rows = this.model.directoryReady && this.model.directorySessions.length
@@ -228,6 +230,7 @@ export struct QuickCommandSheet {
         SymbolGlyph(this.entrySymbol(entry))
           .fontSize('15vp')
           .fontColor([entry.iconKey === 'xiaoyi' ? Colors.ai : this.toneColor(entry.tone)])
+          .symbolEffect(new PulseSymbolEffect(), !this.env.reduceMotion && entry.iconKey === 'xiaoyi')
       }
     }
     .width(32)
@@ -243,16 +246,19 @@ export struct QuickCommandSheet {
         this.entryLeadingIcon(entry)
         Column({ space: Tokens.spaceXxs }) {
           Text(entry.title)
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(entry.tone === 'needs_you' ? FontWeight.Bold : FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           if (entry.subtitle) {
             Text(entry.subtitle)
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
               .fontColor(Colors.secondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -264,7 +270,7 @@ export struct QuickCommandSheet {
         }
         if (entry.category !== 'actions') {
           SymbolGlyph(Symbols.expand)
-            .fontSize(Tokens.interfaceFontVp(Tokens.typeLabel, this.env.fontScale))
+            .fontSize(Tokens.cappedFontVp('label', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([Colors.tertiary])
             .flexShrink(0)
         }
@@ -276,7 +282,13 @@ export struct QuickCommandSheet {
     }
     .width('100%')
     .padding(0)
-    .backgroundColor(Color.Transparent)
+    .backgroundColor(this.pressedEntryId === entry.id ? Colors.pressOverlay : Color.Transparent)
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) this.pressedEntryId = entry.id;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedEntryId === entry.id) this.pressedEntryId = '';
+      }
+    })
     .onClick(() => this.triggerEntry(entry))
     .id('quick.palette.item.' + entry.id)
   }
@@ -292,18 +304,20 @@ export struct QuickCommandSheet {
 
       Row({ space: Tokens.spaceS }) {
         SymbolGlyph(Symbols.search)
-          .fontSize(Tokens.interfaceFontVp(16, this.env.fontScale))
+          .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
           .fontColor([Colors.secondary])
           .flexShrink(0)
-        TextInput({ text: this.query, placeholder: tr('quick_palette_placeholder') })
+        TextInput({ text: this.query, controller: this.searchFieldController, placeholder: tr('quick_palette_placeholder') })
           .layoutWeight(1)
-          .height(Tokens.controlBar - Tokens.spaceSm)
-          .fontSize(Tokens.typeSecondary)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+          .constraintSize({ minHeight: Tokens.controlBar - Tokens.spaceSm })
+          .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
           .fontColor(Colors.ink)
           .placeholderColor(Colors.secondary)
           .backgroundColor(Color.Transparent)
-          .padding({ left: 0, right: 0 })
+          .padding({ left: 0, right: 0, top: 6, bottom: 6 })
           .enterKeyType(EnterKeyType.Go)
           .defaultFocus(this.autoFocus)
           .onChange((value: string) => {
@@ -313,7 +327,7 @@ export struct QuickCommandSheet {
           .id('quick.palette.search')
         if (this.query.length > 0) {
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.interfaceFontVp(11, this.env.fontScale)).fontColor([Colors.secondary])
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.cappedFontVp('badge', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.secondary])
           }
           .width(26)
           .height(26)
@@ -343,8 +357,9 @@ export struct QuickCommandSheet {
         Column({ space: Tokens.spaceS }) {
           SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
           Text(tr('quick_palette_empty'))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
         }
         .width('100%')
@@ -357,7 +372,7 @@ export struct QuickCommandSheet {
           Column({ space: Tokens.spaceM }) {
             ForEach(this.groups, (group: QuickCommandGroup) => {
               Column({ space: Tokens.spaceSm }) {
-                PersonaSectionLabel({ text: this.categoryTitle(group.category) })
+                PersonaSectionLabel({ text: this.categoryTitle(group.category), trailing: String(group.entries.length) })
 
                 Column() {
                   ForEach(group.entries.slice(), (entry: QuickCommandEntry, index: number) => {
@@ -387,6 +402,7 @@ export struct QuickCommandSheet {
         .layoutWeight(1)
         .align(Alignment.TopStart)
         .scrollBar(BarState.Off)
+        .onScrollStart(() => this.searchFieldController.stopEditing())
         .animation(Motion.state(this.env.reduceMotion))
       }
     }

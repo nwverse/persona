@@ -559,6 +559,37 @@
     {
       "name": "export_card_dark_positive_wash",
       "value": "#244CC38A"
-    }
+    },
+    { "name": "persona_message_surface_own", "value": "#F0F0F3" },
+    { "name": "persona_beautiful_round_ink", "value": "#1F2124" },
+    { "name": "persona_composer_round_ink", "value": "#0D0D0D" },
+    { "name": "persona_beautiful_round_symbol", "value": "#F1F2F3" },
+    { "name": "persona_composer_round_symbol", "value": "#FFFFFF" },
+    { "name": "persona_beautiful_tool_ink", "value": "#62656B" },
+    { "name": "persona_composer_tool_ink", "value": "#000000" },
+    { "name": "persona_beautiful_surface", "value": "#FFFFFF" },
+    { "name": "persona_beautiful_composer_rim", "value": "#ECEDEF" },
+    { "name": "persona_beautiful_control", "value": "#F7F8F9" },
+    { "name": "persona_beautiful_segment_surface", "value": "#F2F2F3" },
+    { "name": "persona_beautiful_segment_rim", "value": "#ECEDEF" },
+    { "name": "persona_peer_action_shadow", "value": "#14000000" },
+    { "name": "persona_avatar_hue_0", "value": "#2E6FD0" },
+    { "name": "persona_avatar_hue_1", "value": "#1D7A4C" },
+    { "name": "persona_avatar_hue_2", "value": "#B35400" },
+    { "name": "persona_avatar_hue_3", "value": "#D62E5C" },
+    { "name": "persona_avatar_hue_4", "value": "#5856D6" },
+    { "name": "persona_switcher_offline", "value": "#8E8E93" },
+    { "name": "persona_drawer_shadow", "value": "#2E000000" },
+    { "name": "persona_decision_top_rim", "value": "#CCFFFFFF" },
+    { "name": "persona_space_tab_needs_border", "value": "#22318AFF" },
+    { "name": "persona_space_tab_working_border", "value": "#24F49B37" },
+    { "name": "persona_space_tab_unread_border", "value": "#2248B78C" },
+    { "name": "persona_patch_added_fill", "value": "#182CAB69" },
+    { "name": "persona_patch_removed_fill", "value": "#1CDA5350" },
+    { "name": "persona_button_primary_shadow", "value": "#24007AFF" },
+    { "name": "persona_readiness_shadow", "value": "#1A000000" },
+    { "name": "persona_swipe_danger_bg", "value": "#D93025" },
+    { "name": "persona_swipe_warning_bg", "value": "#B85D00" },
+    { "name": "persona_swipe_positive_bg", "value": "#1B7E39" }
   ]
 }

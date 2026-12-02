@@ -24,7 +24,8 @@ const (
 )
 
 // supervisionConfirmRetryLimit bounds how many transcript-confirmation failure cycles an unconfirmed supervision
-// relay undergoes before retiring the stuck queue head and alerting the owner so newer supervision can deliver.
+// relay undergoes before retiring the stuck queue head so newer supervision can deliver. The notice goes to another
+// conversation (reportSupervisionUnconfirmed); it is not an owner push.
 var supervisionConfirmRetryLimit = 3
 
 // supervisionConfirmDelays bounds brief post-send settle re-checks for a successful supervision RPC whose
@@ -100,6 +101,10 @@ func relayWords(s string) string {
 func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	text := strings.TrimSpace(relayDeliveryText(msg))
 	want := relayWords(text)
+	approvalResult := msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom)
+	if approvalResult {
+		want = relayWords(msg.Text)
+	}
 	ctx, cancel := context.WithTimeout(withLiveHistoryRead(context.Background()), relayCheckWait)
 	defer cancel()
 	var res struct {
@@ -122,9 +127,12 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 		}
 		// New supervision sends carry a delivery ID. A different attempt
 		// with the same rendered words cannot confirm this one.
+		// Item.Queued is a Claude Code queued_command absorbed mid-turn: the prompt is already in the
+		// transcript, so a matching relay id is delivery. It is not the RPC queued:true flag, which has
+		// no transcript item yet and never reaches this comparison (#19292).
 		markedSupervision := msg.Tool == superviseTool && prompts.RelayMessageID(it.Text) != ""
 		if msg.TodoDeliveryID != "" || markedSupervision {
-			if !it.Queued && prompts.RelayMessageID(it.Text) == relayMsgID(to, msg) {
+			if prompts.RelayMessageID(it.Text) == relayMsgID(to, msg) {
 				return true, nil
 			}
 			continue
@@ -146,7 +154,15 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 				continue
 			}
 		}
-		if relayWords(it.Text) != want {
+		got := relayWords(it.Text)
+		if approvalResult {
+			if it.From != "" || prompts.UserAuthoredContext(it.Text) ||
+				it.ClientMsgID != "" && it.ClientMsgID != proto.SegmentOnceIDPrefix+relayMsgID(to, msg) {
+				continue
+			}
+			got = strings.TrimSpace(prompts.ApprovalResultBody(got))
+		}
+		if got != want {
 			continue
 		}
 		return true, nil

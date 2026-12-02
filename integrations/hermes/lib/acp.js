@@ -53,9 +53,13 @@ export class HermesAcp {
         disconnect()
       }
     })
-    child.stdin.once('error', () => {
+    child.stdin.on('error', () => {
+      this.writeFailed = true
       void this.stop().catch(disconnect)
     })
+    child.stdout.on('error', () => {})
+    child.stderr.on('error', () => {})
+    lines.on('error', () => {})
     lines.on('line', (line) => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
@@ -119,6 +123,7 @@ export class HermesAcp {
       }
       const fail = (error) => finish(reject, error)
       const timer = timeout > 0 ? setTimeout(() => fail(new Error(`Hermes ACP ${method} timed out`)), timeout) : null
+      timer?.unref?.()
       this.pending.set(id, {
         fail,
         reply: (msg) => msg.error

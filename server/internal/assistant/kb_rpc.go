@@ -283,7 +283,7 @@ func (s *Service) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams, s
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	if sentOrigin && s.ui != nil { // without the knowledge-ui module a day carries no sent marks
+	if sentOrigin { // the marks are the core's (assistant/kbsent), with or without the knowledge-ui module
 		out, err := s.kbDaySent(ctx, e, day)
 		return &out, kbRPCError(err)
 	}

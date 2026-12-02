@@ -11,12 +11,13 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
 	approvalJournalKey           = "assistant.approval_clarifications"
-	approvalRestartCancelledText = "The assistant restarted, so nothing was applied and the retained operation was cancelled without executing. Ask for a fresh approval card if the change is still wanted."
+	approvalRestartCancelledText = prompts.ApprovalRestartCancelledText
 	invalidationSummaryRunes     = 200
 	invalidationLabelRunes       = 80
 )
@@ -621,6 +622,7 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		}
 		if !pending {
 			a.Result = consumedContinuationText(a.ID)
+			a.Status = "consumed"
 		}
 	}
 	if _, deleted, err := s.deletedConversation(ctx, a.MachineID, a.SessionID); err != nil {
@@ -644,7 +646,8 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		title = "Question result"
 	}
 	msg := relayMsg{From: approvalResultFrom + a.ID, FromTitle: title, Tool: askAnswerTool,
-		Text: a.Result, At: a.UpdatedAt, Private: a.Private, Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
+		Text: a.Result, ApprovalResultMarker: a.resultMarker(), At: a.UpdatedAt, Private: a.Private,
+		Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
 	if msg.At.IsZero() {
 		msg.At = time.Now().UTC()
 	}
@@ -653,7 +656,7 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 	}
 	working, placeholder := false, false
 	if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
-		working = c.Status == proto.StatusWorking || c.Starting
+		working = c.Status == proto.StatusWorking || c.Starting || (a.Continuation && c.Status == proto.StatusBlocked)
 		placeholder = c.LogicalPlaceholder || (c.Assistant && c.Cwd == "" && c.Space == "" && s.isLogicalOfflineRow(c))
 	}
 	if !working {
@@ -670,6 +673,26 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		}
 	}
 	return s.queueApprovalResult(a.MachineID, a.SessionID, msg)
+}
+
+func (a approvalJournalEntry) resultMarker() string {
+	if a.Kind == proto.IxQuestion {
+		return prompts.ApprovalResultMarker(a.ID, "invalidated", "question", "")
+	}
+	status := a.Status
+	switch {
+	case status == "resolved":
+		status = "applied"
+	case status == "cancelled" && strings.HasSuffix(a.Result, approvalRestartCancelledText):
+		status = "invalidated"
+	}
+	// The original summary can be shell text or other data supplied to the card.
+	// Only the fixed tool description is safe to repeat as display metadata.
+	summary := ""
+	if a.Fingerprint != "" || a.Continuation {
+		summary = detachedApprovalResultSummary
+	}
+	return prompts.ApprovalResultMarker(a.ID, status, "approval", summary)
 }
 
 func consumedContinuationText(id string) string {
@@ -693,6 +716,7 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 	}
 	if !pending {
 		msg.Text = consumedContinuationText(id)
+		msg.ApprovalResultMarker = prompts.ApprovalResultMarker(id, "consumed", "approval", detachedApprovalResultSummary)
 	}
 	return s.tryQueuedRelayText(ctx, machine, to, original, msg)
 }

@@ -491,7 +491,7 @@ func TestMemoryDreamApprovalTitleLocalized(t *testing.T) {
 			if shown.Setting != wantTitle {
 				t.Fatalf("title = %q, want %q", shown.Setting, wantTitle)
 			}
-			if card.Summary != wantChange {
+			if cardChange(card.Summary) != wantChange {
 				t.Fatalf("summary = %q, want %q", card.Summary, wantChange)
 			}
 			allow := false

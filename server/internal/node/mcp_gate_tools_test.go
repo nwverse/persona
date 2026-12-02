@@ -990,3 +990,107 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPGateToolEditedExecutionErrorAndSubstitutedDetachedRetry(t *testing.T) {
+	t.Run("downstream HTTP 400 error after owner edit preserves edited_text notice", func(t *testing.T) {
+		r := newMCPGateProxyRig(t, "/api/v1")
+		const edited = "Owner edited text that must survive retry"
+
+		// Point gate upstream at a server returning HTTP 400 validation error.
+		r.n.mu.Lock()
+		r.n.larkCfg.Gates[0].Env[r.n.larkCfg.Gates[0].BaseEnv] = r.api.URL
+		r.n.mu.Unlock()
+		// Trigger HTTP 400 via fakeAPI's /status/400 suffix? Instead, send to /conversations/c1/messages
+		// backed by a dedicated 400 upstream server so editableLarkCall recognizes the route.
+		failSrv := newStatusServer(t, http.StatusBadRequest, `{"error":"invalid reply_to"}`)
+		r.n.mu.Lock()
+		r.n.larkCfg.Gates[0].Env[r.n.larkCfg.Gates[0].BaseEnv] = failSrv.URL
+		r.n.mu.Unlock()
+
+		// 1) Immediate edit + downstream HTTP 400 -> error preserves edited text.
+		r.setResolve(func(ix proto.Interaction) proto.Resolution {
+			return proto.Resolution{Allow: boolp(true), EditedText: edited}
+		})
+		res := r.callMCP("POST", "/conversations/c1/messages", `{"text":"stale draft"}`)
+		text := callText(res)
+		if res["is_error"] != true {
+			t.Fatalf("edited HTTP 400 = %v, want is_error=true", res)
+		}
+		if !strings.Contains(text, `invalid reply_to`) || !strings.Contains(text, edited) || !strings.Contains(text, "MUST reuse the owner's edited text") {
+			t.Fatalf("edited HTTP 400 result did not preserve error + edited_text: %q", text)
+		}
+
+		// 2) Detached already-substituted retry + downstream HTTP 400 -> still preserves edited text without double-substitution.
+		r.setResolve(func(ix proto.Interaction) proto.Resolution {
+			return proto.Resolution{Allow: boolp(true), ApprovalID: "ix_orig_400", EditedText: edited, EditedFrom: "stale draft"}
+		})
+		res = r.callMCP("POST", "/conversations/c1/messages", `{"text":"`+edited+`"}`)
+		text = callText(res)
+		if res["is_error"] != true {
+			t.Fatalf("detached substituted HTTP 400 = %v, want is_error=true", res)
+		}
+		if !strings.Contains(text, `invalid reply_to`) || !strings.Contains(text, edited) || !strings.Contains(text, "MUST reuse the owner's edited text") {
+			t.Fatalf("detached substituted HTTP 400 result = %q", text)
+		}
+
+		// 3) Non-edited approval + downstream HTTP 400 -> error MUST NOT include the edited-text notice.
+		r.setResolve(func(ix proto.Interaction) proto.Resolution {
+			return proto.Resolution{Allow: boolp(true)}
+		})
+		res = r.callMCP("POST", "/conversations/c1/messages", `{"text":"plain unedited draft"}`)
+		text = callText(res)
+		if res["is_error"] != true || !strings.Contains(text, `invalid reply_to`) {
+			t.Fatalf("non-edited HTTP 400 = %v (text=%q)", res, text)
+		}
+		if strings.Contains(text, "MUST reuse the owner's edited text") {
+			t.Fatalf("non-edited HTTP 400 unexpectedly included edited-text notice: %q", text)
+		}
+	})
+
+	t.Run("edited HTTP 200 success and detached substituted retry audit stay clean", func(t *testing.T) {
+		r := newMCPGateProxyRig(t, "/api/v1")
+		const (
+			original = "original draft"
+			edited   = "edited final text $10"
+			origID   = "ix_mcp_detached_orig"
+		)
+		r.setResolve(func(ix proto.Interaction) proto.Resolution {
+			return proto.Resolution{Allow: boolp(true), ApprovalID: origID, EditedText: edited, EditedFrom: original}
+		})
+		res := r.callMCP("POST", "/conversations/c1/messages", `{"text":"`+edited+`"}`)
+		text := callText(res)
+		if res["is_error"] == true {
+			t.Fatalf("detached substituted MCP call = %v, want success", res)
+		}
+		if strings.Contains(text, "MUST reuse the owner's edited text") || !strings.Contains(text, `{"ok":true}`) {
+			t.Fatalf("edited success output = %q, want clean upstream body", text)
+		}
+		reqs := r.api.requests()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream requests = %d, want 1", len(reqs))
+		}
+		if _, gotText, ok := editableTextFields(reqs[0].Body); !ok || gotText != edited {
+			t.Fatalf("upstream body = %s, want %q", reqs[0].Body, edited)
+		}
+		waitFor(t, "detached substituted MCP LarkSent report", func() bool { return r.sentCount() == 1 })
+		sent := r.lastSent()
+		if sent.Text != edited || sent.LetThrough.InteractionID != origID || sent.LetThrough.EditedFrom != original {
+			t.Fatalf("LarkSent = %+v, want Text=%q InteractionID=%q EditedFrom=%q", sent, edited, origID, original)
+		}
+	})
+}
+
+func newStatusServer(t *testing.T, status int, body string) *fakeAPI {
+	t.Helper()
+	srv := newFakeAPI(t)
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.Header.Get("User-Agent") == larkCardContextAgent {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	})
+	return srv
+}
