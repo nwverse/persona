@@ -135,7 +135,7 @@ func (c syncConnector) Status(ctx context.Context) connectorwire.Status {
 		if b.pending() {
 			continue
 		}
-		last.SyncHealth = append(last.SyncHealth, bindingSyncHealth(b)...)
+		last.SyncHealth = append(last.SyncHealth, st.bindingHealth(b)...)
 		if !b.Enabled {
 			continue
 		}
@@ -161,22 +161,48 @@ func (c syncConnector) Status(ctx context.Context) connectorwire.Status {
 	return last
 }
 
-// SourceSyncHealth distinguishes an unavailable settings read from a healthy source.
-func (c syncConnector) SourceSyncHealth(ctx context.Context) ([]connectorwire.SyncHealth, error) {
-	if !c.s.host.HasSettings() {
-		return nil, nil
-	}
-	var bindings []syncBinding
-	if _, err := c.s.host.Setting(ctx, bindingsKey, &bindings); err != nil {
+// SourceSyncIncidents distinguishes an unavailable settings read from a healthy source.
+func (c syncConnector) SourceSyncIncidents(ctx context.Context) ([]connectorwire.SyncIncident, error) {
+	st, err := c.s.load(ctx)
+	if err != nil {
 		return nil, err
 	}
-	var out []connectorwire.SyncHealth
-	for _, b := range bindings {
+	var out []connectorwire.SyncIncident
+	for _, b := range st.bindings {
 		if !b.pending() {
-			out = append(out, bindingSyncHealth(b)...)
+			out = append(out, st.bindingIncidents(b)...)
 		}
 	}
 	return out, nil
+}
+
+func (st syncState) bindingIncidents(b syncBinding) []connectorwire.SyncIncident {
+	var out []connectorwire.SyncIncident
+	for _, h := range st.bindingHealth(b) {
+		window := b.PreviousFullFailure
+		if h.Stage == connectorwire.SyncIncremental {
+			window = b.PreviousIMFailure
+		}
+		out = append(out, connectorwire.SyncIncident{Source: larksyncwire.ConnectorID, Category: connectorwire.SyncCategoryLark, Health: h,
+			PreviousFailureSince: window.Since, PreviousFailureEndedAt: window.EndedAt})
+	}
+	return out
+}
+
+func (st syncState) bindingHealth(b syncBinding) []connectorwire.SyncHealth {
+	out := bindingSyncHealth(b)
+	if st.imPollEnabled() && st.effectiveTier(b) == larksyncwire.TierFull {
+		return out
+	}
+	for i, h := range out {
+		// Credential rejection applies to the entire binding, even if the
+		// incremental reader was the first to discover it.
+		if h.Stage == connectorwire.SyncIncremental && h.State != connectorwire.SyncReconnect {
+			out[i] = h.Disabled()
+			out[i].LastP1At = h.LastP1At
+		}
+	}
+	return out
 }
 
 // bindingSyncHealth reads the existing binding. Its legacy health remains authoritative for
@@ -241,6 +267,10 @@ func (c syncConnector) QueueSourceSyncNotices(ctx context.Context, at time.Time,
 	}
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
+	st, err := c.s.loadLocked(ctx)
+	if err != nil {
+		return err
+	}
 	return store.UpdateSettingWithPushes(ctx, bindingsKey, at, func(raw json.RawMessage) (json.RawMessage, []assistantwire.Notification, error) {
 		var bindings []syncBinding
 		if len(raw) > 0 {
@@ -254,10 +284,7 @@ func (c syncConnector) QueueSourceSyncNotices(ctx context.Context, at time.Time,
 			if binding.pending() || !binding.Enabled {
 				continue
 			}
-			var incidents []connectorwire.SyncIncident
-			for _, health := range bindingSyncHealth(*binding) {
-				incidents = append(incidents, connectorwire.SyncIncident{Source: larksyncwire.ConnectorID, Category: connectorwire.SyncCategoryLark, Health: health})
-			}
+			incidents := st.bindingIncidents(*binding)
 			notices := connectorwire.SyncNotices(incidents, at, true)
 			if len(notices) == 0 {
 				continue

@@ -87,3 +87,24 @@ func TestSyncNoticeCriticalInboxAndScheduledGrace(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncNoticeOverlappingStagesDoNotRestartOutage(t *testing.T) {
+	at := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	first := SyncIncident{Source: "mail", Category: SyncCategoryMail, Health: (SyncHealth{Subject: "account", Stage: SyncInboxAccount}).Observe(at, 0, SyncReadFailed)}
+	other := SyncIncident{Source: "mail", Category: SyncCategoryMail, Health: SyncHealth{Subject: "account", Stage: SyncArchiveAccount}}
+	rows := []SyncIncident{first, other}
+	if got := SyncNotices(rows, at.Add(time.Hour), true); len(got) != 1 {
+		t.Fatalf("first notice = %v", got)
+	}
+	rows[1].Health = rows[1].Health.Observe(at.Add(90*time.Minute), 0, SyncReadFailed)
+	rows[0].PreviousFailureSince, rows[0].PreviousFailureEndedAt = rows[0].Health.FailureSince, at.Add(2*time.Hour)
+	rows[0].Health = rows[0].Health.Observe(at.Add(2*time.Hour), 0, "")
+	if got := SyncNotices(rows, at.Add(13*time.Hour), true); len(got) != 0 {
+		t.Fatalf("overlapping outage notified twice: %v", got)
+	}
+	rows[1].Health = rows[1].Health.Observe(at.Add(14*time.Hour), 0, "")
+	rows[0].Health = rows[0].Health.Observe(at.Add(15*time.Hour), 0, SyncReadFailed)
+	if got := SyncNotices(rows, at.Add(16*time.Hour), true); len(got) != 1 {
+		t.Fatalf("new incident after all stages recovered: %v", got)
+	}
+}

@@ -17,11 +17,17 @@ const mailSyncHealthKey = "source_sync_health.v1.mail"
 
 type mailSyncHealth map[connectorwire.SyncStage]map[connectorwire.SyncSubject]connectorwire.SyncHealth
 
+type mailSyncHistory struct {
+	Since   time.Time `json:"since"`
+	EndedAt time.Time `json:"ended_at"`
+}
+
 type mailSyncState struct {
-	InboxBlockedSince map[connectorwire.SyncSubject]time.Time `json:"inbox_blocked_since,omitempty"`
-	ListedAt          time.Time                               `json:"listed_at,omitzero"`
-	Accounts          []connectorwire.SyncSubject             `json:"accounts,omitempty"`
-	Stages            mailSyncHealth                          `json:"stages"`
+	PreviousFailures  map[connectorwire.SyncStage]map[connectorwire.SyncSubject]mailSyncHistory `json:"previous_failures,omitempty"`
+	InboxBlockedSince map[connectorwire.SyncSubject]time.Time                                   `json:"inbox_blocked_since,omitempty"`
+	ListedAt          time.Time                                                                 `json:"listed_at,omitzero"`
+	Accounts          []connectorwire.SyncSubject                                               `json:"accounts,omitempty"`
+	Stages            mailSyncHealth                                                            `json:"stages"`
 }
 
 type mailSyncRound struct {
@@ -80,6 +86,7 @@ func (h *Manager) saveMailSync(ctx context.Context, round mailSyncRound) mailSyn
 				for subject, previous := range records {
 					if subject != "" && !slices.Contains(state.Accounts, subject) && !previous.LastAttemptAt.After(round.at) {
 						delete(records, subject)
+						delete(state.PreviousFailures[stage], subject)
 						if stage == connectorwire.SyncInboxAccount {
 							delete(state.InboxBlockedSince, subject)
 						}
@@ -111,7 +118,17 @@ func (h *Manager) saveMailSync(ctx context.Context, round mailSyncRound) mailSyn
 						}
 					}
 				}
-				state.Stages[stage][subject] = current.Observe(round.at, round.interval, code)
+				next := current.Observe(round.at, round.interval, code)
+				if current.ActiveFailure() && !next.ActiveFailure() && !current.FailureSince.IsZero() {
+					if state.PreviousFailures == nil {
+						state.PreviousFailures = make(map[connectorwire.SyncStage]map[connectorwire.SyncSubject]mailSyncHistory)
+					}
+					if state.PreviousFailures[stage] == nil {
+						state.PreviousFailures[stage] = make(map[connectorwire.SyncSubject]mailSyncHistory)
+					}
+					state.PreviousFailures[stage][subject] = mailSyncHistory{Since: current.FailureSince, EndedAt: round.at}
+				}
+				state.Stages[stage][subject] = next
 			}
 		}
 		return json.Marshal(state)

@@ -14,11 +14,13 @@ const (
 // SyncIncident is an in-process projection of a persisted source failure. Its
 // identity is used for delivery only. User copy uses the category and health state.
 type SyncIncident struct {
-	Source      string
-	Category    SyncCategory
-	Health      SyncHealth
-	BlocksInbox bool
-	InboxSince  time.Time
+	Source                 string
+	Category               SyncCategory
+	Health                 SyncHealth
+	BlocksInbox            bool
+	InboxSince             time.Time
+	PreviousFailureSince   time.Time
+	PreviousFailureEndedAt time.Time
 }
 
 // SyncState describes source synchronization independently of connection and triage state.

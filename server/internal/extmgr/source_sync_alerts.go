@@ -34,13 +34,11 @@ func (h *Manager) SourceSyncIncidents(ctx context.Context) ([]connectorwire.Sync
 	}
 	if c := h.connectors.Get(larksyncwire.ConnectorID); c != nil && h.sourceArchiveEnabled(c.ID()) {
 		if local, ok := c.(localSourceSync); ok {
-			health, err := local.SourceSyncHealth(ctx)
+			incidents, err := local.SourceSyncIncidents(ctx)
 			if err != nil {
 				readErr = errors.Join(readErr, err)
 			}
-			for _, record := range health {
-				out = append(out, connectorwire.SyncIncident{Source: c.ID(), Category: connectorwire.SyncCategoryLark, Health: record})
-			}
+			out = append(out, incidents...)
 		}
 	}
 	if subs := h.subsLive.Load(); subs != nil {
@@ -58,7 +56,7 @@ func (h *Manager) SourceSyncIncidents(ctx context.Context) ([]connectorwire.Sync
 }
 
 type localSourceSync interface {
-	SourceSyncHealth(context.Context) ([]connectorwire.SyncHealth, error)
+	SourceSyncIncidents(context.Context) ([]connectorwire.SyncIncident, error)
 	QueueSourceSyncNotices(context.Context, time.Time, func(connectorwire.SyncNotice) assistantwire.Notification) error
 }
 
@@ -84,7 +82,9 @@ func (h *Manager) mailIncidents(state mailSyncState) []connectorwire.SyncInciden
 		default:
 			continue // stage outcomes roll up into the account outcome
 		}
-		out = append(out, connectorwire.SyncIncident{Source: "mail", Category: connectorwire.SyncCategoryMail, Health: record, BlocksInbox: entry, InboxSince: since})
+		history := state.PreviousFailures[record.Stage][record.Subject]
+		out = append(out, connectorwire.SyncIncident{Source: "mail", Category: connectorwire.SyncCategoryMail, Health: record, BlocksInbox: entry, InboxSince: since,
+			PreviousFailureSince: history.Since, PreviousFailureEndedAt: history.EndedAt})
 	}
 	return out
 }
@@ -93,7 +93,7 @@ func (h *Manager) subscriptionIncident(sub subscriptions.Subscription) (connecto
 	_, migrated := subscriptions.MigratedFrom(sub)
 	inbox := (sub.ToInbox || migrated) && (!migrated || h.connectors.Feeds(sub.Connector, connector.FeedInbox))
 	archive := sub.ToKB && !h.kbOff() && !h.kbReadOnly()
-	if subscriptions.IsPush(sub) || !h.connectors.Enabled(sub.Connector) || !h.inboxVisibilitySubscriptionAllowed(sub.ID, sub.Connector) || !inbox && !archive {
+	if subscriptions.IsPush(sub) || h.connectors.Get(sub.Connector) == nil || !h.connectors.Enabled(sub.Connector) || !h.inboxVisibilitySubscriptionAllowed(sub.ID, sub.Connector) || !inbox && !archive {
 		return connectorwire.SyncIncident{}, false
 	}
 	health := sub.SyncHealth()

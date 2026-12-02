@@ -1396,6 +1396,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 		if health == larksyncwire.HealthNeedsReauth || b.Health == larksyncwire.HealthNeedsReauth && runErr != nil {
 			health = larksyncwire.HealthNeedsReauth
 		}
+		beforeFull, beforeIM := b.FullSync, b.IncrementalSync
 		if code := syncHealthCode(health); code != "" || !res.Partial {
 			if imOnly {
 				b.IncrementalSync = b.IncrementalSync.Observe(now, imEvery, code)
@@ -1410,6 +1411,8 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 				}
 			}
 		}
+		b.PreviousFullFailure.record(beforeFull, b.FullSync, now)
+		b.PreviousIMFailure.record(beforeIM, b.IncrementalSync, now)
 		if imOnly && health == larksyncwire.HealthOK && b.Health == larksyncwire.HealthScopeMissing {
 			// Keep a full run's missing-scope status (e.g. Drive/Wiki) until the next full run clears it.
 		} else {

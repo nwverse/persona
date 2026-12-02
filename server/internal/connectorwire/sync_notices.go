@@ -71,6 +71,17 @@ func SyncNotices(incidents []SyncIncident, now time.Time, reserve bool) []SyncNo
 				p1 = h.LastP1At
 			}
 		}
+		// A stage may have recovered after another stage began failing.
+		// Follow overlapping intervals back to the first uninterrupted failure.
+		for changed := !first.IsZero(); changed; {
+			changed = false
+			for _, i := range indexes {
+				incident := incidents[i]
+				if !incident.PreviousFailureSince.IsZero() && incident.PreviousFailureSince.Before(first) && !incident.PreviousFailureEndedAt.Before(first) {
+					first, changed = incident.PreviousFailureSince, true
+				}
+			}
+		}
 		for _, level := range []SyncNoticeLevel{SyncNoticeImportant, SyncNoticeUrgent} {
 			last := p1
 			if level == SyncNoticeUrgent {
