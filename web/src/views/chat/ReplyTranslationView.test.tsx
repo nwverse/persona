@@ -11,7 +11,8 @@ vi.mock("../../lib/api", async (original) => ({ ...await original<typeof import(
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { LinkManager } from "../../lib/manager-choice";
-import { MODE_KEY, resetReplyTranslationsForTests } from "../../lib/reply-translation-stream";
+import { MODE_KEY } from "../../lib/reply-translation-mode";
+import { resetReplyTranslationsForTests } from "../../lib/reply-translation-stream";
 import { Markdown } from "../../ui/Markdown";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import { MessageActions } from "./MessageActions";

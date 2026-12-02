@@ -238,3 +238,23 @@ test("time from the click to the first translated word", async ({ openApp }) => 
   expect(ms).toBeLessThan(modelFirstToken + 700);
 });
 
+
+for (const theme of ["light", "dark"] as const) {
+  test(`Settings › Translation sets how a reply's translation shows, ${theme}`, async ({ openApp }) => {
+    const page = await openApp({ theme, viewport: { width: 1280, height: 900 } });
+    // The shared mock answers every read with {}, which the translation model's row cannot read: a purpose with no model.
+    await page.route("**/api/v1/model-config/purposes/translate", (route) => route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ purpose: { id: "translate", name: "Translation", group: "assistant", kind: "api" }, providers: [] }) }));
+    await page.goto("/settings?tab=general");
+    const select = page.getByRole("combobox", { name: "Show translation as" });
+    await select.scrollIntoViewIfNeeded();
+    await expect(select).toHaveValue("bilingual");
+    const dir = process.env.REPLY_TRANSLATION_SHOTS;
+    if (dir) {
+      mkdirSync(dir, { recursive: true });
+      await page.screenshot({ path: join(dir, `${theme}-settings.png`) });
+    }
+    await select.selectOption("translation");
+    expect(await page.evaluate(() => localStorage.getItem("translate.replyMode"))).toBe("translation");
+  });
+}

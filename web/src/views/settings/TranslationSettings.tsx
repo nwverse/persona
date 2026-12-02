@@ -11,7 +11,7 @@ import { managerOf, useRoster } from "../../lib/managers";
 import { otherManager, useChosenManager } from "../../lib/manager-choice";
 import { useLarkOn } from "../../lib/store";
 import { LANGUAGES, larkChatChoices, setTranslatePrefs, useTranslatePrefs, type TranslateChat } from "../../lib/translate";
-import { defaultReplyMode, setDefaultReplyMode, type ReplyTranslationMode } from "../../lib/reply-translation-stream";
+import { defaultReplyMode, setDefaultReplyMode, type ReplyTranslationMode } from "../../lib/reply-translation-mode";
 import { Button, cx, Dialog, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { LarkAvatar } from "../inbox/InboxParts";

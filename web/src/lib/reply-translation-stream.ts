@@ -15,27 +15,9 @@ import { t } from "../i18n";
 import { api, ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
 import { stampedHeaders } from "./manager-choice";
 
-/** How a translation shows: under each block of the original, or in place of the original. */
-export type ReplyTranslationMode = "bilingual" | "translation";
+import { defaultReplyMode, type ReplyTranslationMode } from "./reply-translation-mode";
 
-export const MODE_KEY = "translate.replyMode";
-
-/** The default way a translation shows (Settings › Translation), kept in this browser. */
-export function defaultReplyMode(): ReplyTranslationMode {
-  try {
-    return localStorage.getItem(MODE_KEY) === "translation" ? "translation" : "bilingual";
-  } catch {
-    return "bilingual";
-  }
-}
-
-export function setDefaultReplyMode(mode: ReplyTranslationMode) {
-  try {
-    localStorage.setItem(MODE_KEY, mode);
-  } catch {
-    // not kept: this page still uses it
-  }
-}
+export type { ReplyTranslationMode } from "./reply-translation-mode";
 
 /** One block of the reply as the hub split it. */
 export interface TranslationBlock {
