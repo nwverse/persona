@@ -249,6 +249,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 			if backup && sw.transientOn() {
 				s.tryGatewayFallback(ctx, k[0], c)
 			}
+			s.settleRateLimitStop(ctx, c, e)
 			return
 		}
 	}
@@ -389,6 +390,10 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	if kind == "continued" {
 		current, ok := s.workEntry(k)
 		if ok && current.TurnAt.Equal(e.TurnAt) && current.Work.RetiredAt == nil {
+			if transientRateLimited(c) {
+				e.RateLimitRetries++
+				e.RateLimitLauncher = c.Launcher
+			}
 			clearWorkWake(&e)
 			s.putWork(ctx, e)
 		}
@@ -572,7 +577,7 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 				return
 			}
 			if c.HiddenByDirectory() || c.Assistant && !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c) || c.State != proto.StateUnread || c.Work != nil || now.Sub(c.UpdatedAt) > workBackfill ||
-				now.Sub(c.UpdatedAt) < settle || !full && (c.TurnError == "" || !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c)) {
+				now.Sub(c.UpdatedAt) < settle || !full && !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c) {
 				continue
 			}
 			k := [2]string{d.ID, c.SessionID}
