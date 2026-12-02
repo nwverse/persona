@@ -3,6 +3,7 @@
 // an independent `(manager, id)` cold-read `TaskDetailView`.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { TasksPageSlot, useHasTasksSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
@@ -43,6 +44,26 @@ export interface TasksBasicPageProps {
 }
 
 const LIST_PAGE_LIMIT = 50;
+const TASKS_VIEW_KEY = "persona.tasks.view";
+
+type TasksViewMode = "workspace" | "basic";
+
+function readTasksViewPref(): TasksViewMode {
+  try {
+    return localStorage.getItem(TASKS_VIEW_KEY) === "basic" ? "basic" : "workspace";
+  } catch {
+    return "workspace";
+  }
+}
+
+function writeTasksViewPref(mode: TasksViewMode): void {
+  try {
+    if (mode === "workspace") localStorage.removeItem(TASKS_VIEW_KEY);
+    else localStorage.setItem(TASKS_VIEW_KEY, mode);
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
 
 function phaseLabel(phase: string): string {
   const parsed = parseCoreTaskPhase(phase);
@@ -118,7 +139,20 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const [newTitle, setNewTitle] = useState("");
   const [newNotes, setNewNotes] = useState("");
   const [creating, setCreating] = useState(false);
+  const [viewMode, setViewMode] = useState<TasksViewMode>(readTasksViewPref);
   const titleInputRef = useRef<HTMLInputElement>(null);
+
+  const hasWorkspaceSlot = useHasTasksSlot("tasks.page");
+
+  const chooseViewMode = useCallback((next: TasksViewMode) => {
+    setViewMode(next);
+    writeTasksViewPref(next);
+  }, []);
+
+  const toggleComposer = useCallback(() => {
+    setComposerOpen((open) => !open);
+    requestAnimationFrame(() => titleInputRef.current?.focus());
+  }, []);
 
   const refreshList = useCallback(() => {
     setRefreshTick((n) => n + 1);
@@ -242,13 +276,22 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     [roster],
   );
 
-  const selectTask = (task: TaskSummary) => {
+  const selectTask = useCallback((task: TaskSummary) => {
     navigate({
       name: "tasks",
       id: task.id,
       ...(task.manager ? { manager: task.manager } : {}),
     });
-  };
+  }, []);
+
+  const selectTaskById = useCallback((id: string, manager?: string) => {
+    const resolvedManager = manager?.trim() || listManager;
+    navigate({
+      name: "tasks",
+      id,
+      ...(resolvedManager ? { manager: resolvedManager } : {}),
+    });
+  }, [listManager]);
 
   const selectedKey = selectedId ? taskCompositeKey(detailManager, selectedId) : undefined;
   const showListPane = !narrow || !selectedId;
@@ -276,7 +319,58 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     { id: "done", label: t("tasks-core.filter_done"), count: counts.closed },
   ];
 
-  return (
+  const composerElement = composerOpen && canWriteList ? (
+    <form
+      onSubmit={(e) => void handleCreate(e)}
+      className="flex flex-col gap-2 border-b border-line bg-inset px-4 py-3"
+      data-testid="tasks-create-form"
+    >
+      <input
+        ref={titleInputRef}
+        type="text"
+        value={newTitle}
+        placeholder={t("tasks-core.new_title_placeholder")}
+        onChange={(e) => setNewTitle(e.target.value)}
+        className="tasks-core-input"
+        required
+      />
+      <textarea
+        rows={2}
+        value={newNotes}
+        placeholder={t("tasks-core.new_notes_placeholder")}
+        onChange={(e) => setNewNotes(e.target.value)}
+        className="tasks-core-input resize-y"
+      />
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button tone="quiet" size="sm" onClick={() => setComposerOpen(false)}>
+          {t("tasks-core.cancel")}
+        </Button>
+        <Button tone="primary" size="sm" type="submit" busy={creating} disabled={!newTitle.trim()}>
+          {creating ? t("tasks-core.creating") : t("tasks-core.create")}
+        </Button>
+      </div>
+    </form>
+  ) : null;
+
+  const detailPaneElement = selectedId ? (
+    <TaskDetailView
+      taskId={selectedId}
+      manager={routeManager || listManager}
+      canWrite={!detailCapability.known || detailCapability.canWrite}
+      onBack={narrow ? () => navigate({ name: "tasks" }) : undefined}
+      onMutated={refreshList}
+      onDeleted={() => navigate({ name: "tasks" }, true)}
+      onToggleSidebar={onToggleSidebar}
+    />
+  ) : (
+    <div className="tasks-core-detail-pane items-center justify-center p-8 text-center" data-testid="tasks-detail-placeholder">
+      <Icon name="target" size={28} className="mb-3 text-ink-3" />
+      <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
+      <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
+    </div>
+  );
+
+  const basicView = (
     <div className="tasks-core-shell @container" data-testid="tasks-basic-page">
       <div className="tasks-core-body">
         {showListPane && (
@@ -300,16 +394,24 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
+                {hasWorkspaceSlot && !kernelUnavailable && (
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="layers"
+                    testId="tasks-switch-workspace"
+                    onClick={() => chooseViewMode("workspace")}
+                  >
+                    {t("tasks-core.view_workspace")}
+                  </Button>
+                )}
                 <IconButton icon="retry" label={t("tasks-core.refresh")} onClick={refreshList} />
                 {!kernelUnavailable && canWriteList && (
                   <Button
                     tone="primary"
                     size="sm"
                     icon="plus"
-                    onClick={() => {
-                      setComposerOpen((open) => !open);
-                      requestAnimationFrame(() => titleInputRef.current?.focus());
-                    }}
+                    onClick={toggleComposer}
                   >
                     {t("tasks-core.new_task")}
                   </Button>
@@ -317,38 +419,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
               </div>
             </header>
 
-            {composerOpen && canWriteList && (
-              <form
-                onSubmit={(e) => void handleCreate(e)}
-                className="flex flex-col gap-2 border-b border-line bg-inset px-4 py-3"
-                data-testid="tasks-create-form"
-              >
-                <input
-                  ref={titleInputRef}
-                  type="text"
-                  value={newTitle}
-                  placeholder={t("tasks-core.new_title_placeholder")}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  className="tasks-core-input"
-                  required
-                />
-                <textarea
-                  rows={2}
-                  value={newNotes}
-                  placeholder={t("tasks-core.new_notes_placeholder")}
-                  onChange={(e) => setNewNotes(e.target.value)}
-                  className="tasks-core-input resize-y"
-                />
-                <div className="flex flex-wrap justify-end gap-2">
-                  <Button tone="quiet" size="sm" onClick={() => setComposerOpen(false)}>
-                    {t("tasks-core.cancel")}
-                  </Button>
-                  <Button tone="primary" size="sm" type="submit" busy={creating} disabled={!newTitle.trim()}>
-                    {creating ? t("tasks-core.creating") : t("tasks-core.create")}
-                  </Button>
-                </div>
-              </form>
-            )}
+            {composerElement}
 
             {!kernelUnavailable && (
               <div className="tasks-core-toolbar">
@@ -501,26 +572,29 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
           </section>
         )}
 
-        {showDetailPane && (
-          selectedId ? (
-            <TaskDetailView
-              taskId={selectedId}
-              manager={routeManager || listManager}
-              canWrite={!detailCapability.known || detailCapability.canWrite}
-              onBack={narrow ? () => navigate({ name: "tasks" }) : undefined}
-              onMutated={refreshList}
-              onDeleted={() => navigate({ name: "tasks" }, true)}
-              onToggleSidebar={onToggleSidebar}
-            />
-          ) : (
-            <div className="tasks-core-detail-pane items-center justify-center p-8 text-center" data-testid="tasks-detail-placeholder">
-              <Icon name="target" size={28} className="mb-3 text-ink-3" />
-              <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
-              <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
-            </div>
-          )
-        )}
+        {showDetailPane && detailPaneElement}
       </div>
     </div>
+  );
+
+  return (
+    <TasksPageSlot
+      active={hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable}
+      selectedId={selectedId}
+      manager={listManager}
+      detailManager={detailManager}
+      tasks={tasks}
+      canWrite={canWriteList}
+      narrow={narrow}
+      refreshTick={refreshTick}
+      onSelectTask={selectTaskById}
+      onSwitchToBasic={() => chooseViewMode("basic")}
+      onRefresh={refreshList}
+      onNewTask={canWriteList ? toggleComposer : undefined}
+      onToggleSidebar={onToggleSidebar}
+      composerSlot={composerElement}
+      detailPane={detailPaneElement}
+      fallback={basicView}
+    />
   );
 }
