@@ -587,15 +587,18 @@ export struct ChatExportSheet {
               this.includeTimestamps = v;
             })
             Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
-            Row({ space: Tokens.spaceXxs }) {
-              this.cardThemeButton(false, tr('export_card_theme_light'), $r('sys.symbol.sun_max'), 'export.card.theme.light')
-              this.cardThemeButton(true, tr('export_card_theme_dark'), $r('sys.symbol.moon'), 'export.card.theme.dark')
+            Row() {
+              Row({ space: Tokens.spaceXxs }) {
+                this.cardThemeButton(false, tr('export_card_theme_light'), $r('sys.symbol.sun_max'), 'export.card.theme.light')
+                this.cardThemeButton(true, tr('export_card_theme_dark'), $r('sys.symbol.moon'), 'export.card.theme.dark')
+              }
+              .width('100%')
+              .padding(Tokens.spaceXs)
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusCapsule)
             }
             .width('100%')
-            .padding(Tokens.spaceXs)
-            .backgroundColor(Colors.control)
-            .borderRadius(Tokens.radiusCapsule)
-            .margin({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceS })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceS })
           }
           .width('100%')
           .backgroundColor(Colors.sheetCard)

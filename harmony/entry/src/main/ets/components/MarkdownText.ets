@@ -450,7 +450,10 @@ export struct MarkdownText {
 
   private textRoleLineHeight(size: number, readingBody: boolean, spacingEm: number, nodes: MarkdownInline[], promptBody: boolean,
     headingLevel: number, isTableCell: boolean): string | undefined {
-    if (promptBody || this.recapReading || (readingBody && this.scaleAgentProse) || (this.fixedType && (this.agentReply || this.agentPrompt))) {
+    if (promptBody || this.recapReading || (readingBody && (this.scaleAgentProse || (this.fixedType && (this.agentReply || this.agentPrompt))))) {
+      if (readingBody && this.fixedType && !this.scaleAgentProse && !promptBody && !this.recapReading) {
+        return String(Math.round(this.agentBodyVp * 1.45 * 10) / 10) + 'vp';
+      }
       return this.inlineLineHeight(size, readingBody, spacingEm, nodes, promptBody);
     }
     const compact = this.environment.isCompactSlab;

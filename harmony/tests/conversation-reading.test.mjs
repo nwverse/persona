@@ -389,7 +389,7 @@ test('MarkdownText uses water-fill table column widths, word-boundary wrapping, 
   const Tokens = new Function('return ' + stripTypeScriptTypes(tokensSrc.slice(tokensSrc.indexOf('export class Tokens')).replace('export class ', 'class ')))();
 
   const helperSlice = md.slice(md.indexOf('function inlinePlainText'), md.indexOf('@ComponentV2'));
-  const mdMethods = ['headingSize', 'inlineCodeFontSize', 'tableColumnCount', 'tableEffectiveCellFontVp', 'tableFit', 'tableCellWidth', 'tableOverflows', 'cellNeedsBreakAll']
+  const mdMethods = ['headingSize', 'scaledLineHeightVp', 'inlineCodeFontSize', 'textRoleFontSize', 'textRoleMaxScale', 'textRoleLineHeight', 'inlineLineHeight', 'readingPoints', 'tableColumnCount', 'tableEffectiveCellFontVp', 'tableFit', 'tableCellWidth', 'tableOverflows', 'cellNeedsBreakAll']
     .map(name => {
       const m = new RegExp('  private ' + name + '\\(').exec(md);
       assert.ok(m, name);
@@ -402,9 +402,9 @@ test('MarkdownText uses water-fill table column widths, word-boundary wrapping, 
       return md.slice(start, i);
     }).join('\n');
 
-  const TableView = new Function('Tokens', stripTypeScriptTypes(
+  const TableView = new Function('Tokens', 'nativeEnvironment', 'hasHanProse', stripTypeScriptTypes(
     helperSlice + '\nclass TableView {\n' + mdMethods + '\n}'
-  ) + '\nreturn TableView;')(Tokens);
+  ) + '\nreturn TableView;')(Tokens, { fontScale: 3.2 }, () => false);
 
   const view = Object.assign(new TableView(), {
     fitContent: false,
@@ -414,9 +414,33 @@ test('MarkdownText uses water-fill table column widths, word-boundary wrapping, 
     agentReply: false,
     agentPrompt: false,
     recapReading: false,
+    scaleAgentProse: false,
+    agentBodyVp: 17,
+    promptBodyVp: 17,
     containerWidth: 340,
     environment: { fontScale: 1, isCompactSlab: false }
   });
+
+  // Under fixedType + agentReply + chatReply (PhoneMessageLift), non-readingBody blocks (headings, table cells, lists)
+  // must stay deterministic 'vp' and never mix 'vp' fontSize with 'fp' lineHeight.
+  const liftView = Object.assign(new TableView(), {
+    fitContent: false,
+    fixedType: true,
+    chatReply: true,
+    compactHeadings: false,
+    agentReply: true,
+    agentPrompt: false,
+    recapReading: false,
+    scaleAgentProse: true,
+    agentBodyVp: 48,
+    promptBodyVp: 53,
+    containerWidth: 340,
+    environment: { fontScale: 3.2, isCompactSlab: false }
+  });
+  assert.match(String(liftView.textRoleFontSize(22, false, false, 1, false)), /^\d+(\.\d+)?vp$/);
+  assert.match(String(liftView.textRoleLineHeight(22, false, 0.26, [], false, 1, false)), /^\d+(\.\d+)?vp$/);
+  assert.match(String(liftView.textRoleLineHeight(14.5, false, 0.22, [], false, 0, true)), /^\d+(\.\d+)?vp$/);
+  assert.match(String(liftView.textRoleLineHeight(17, false, 0.26, [], false, 0, false)), /^\d+(\.\d+)?vp$/);
 
   // Headings in chatReply mode: H1 22/20, H2 19/17.5, H3 17/16, H4+ 15.5/15
   assert.deepEqual([1, 2, 3, 4].map(l => view.headingSize(l)), [22, 19, 17, 15.5]);
