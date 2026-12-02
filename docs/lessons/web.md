@@ -1845,6 +1845,14 @@ and use the existing message outline when the passage cannot be matched in the d
 
 In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
 
+## Targeted quota checks must not fan out to other collectors (#19387)
+
+After a native launcher query has collected its windows, read back the hub's stored windows with GET. Do not follow it
+with the all-account Refresh action: another provider's collector can time out and keep the target's successful query
+waiting. Propagate readback failures to the check button instead of swallowing them and reporting success. Preserve the
+shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
+both a successful native check followed by changed readings and a successful check followed by a failed readback.
+
 ## New Agent directory labels are not launch paths (#21085)
 
 Inbox forwards context without a directory preset. New Agent restores the computer's last folder from browser storage;

@@ -1404,12 +1404,28 @@ Use an invalidation revision as the task key and handle the flag after completio
 - Link endings have one rule (`Links`): stop at whitespace or any non-ASCII (Chinese / fullwidth punctuation), strip trailing `.,;:!?` and unmatched `)` / `]`.
   MarkdownUI cmark-gfm autolinks stop only at whitespace, swallowing Chinese paragraphs after URLs (2026-10-30). Run all MarkdownUI text through
   `Links.markdown` (bare links become `<url>`): replies, plans, files, Lark messages, knowledge. `FilePaths` also stops at non-ASCII.
-- Reply tables must not grow by content (MarkdownUI Grid uses widest cells, sending long Chinese columns offscreen): `FittedTable` allocates available widths,
-  preserves short columns and wraps long ones, scrolling horizontally only `if` minimum widths do not fit; right-edge fade hints at scrolling (`TablePlan`).
-  - A fitted cell is framed to its column's whole planned width, so the `gridColumnAlignment` MarkdownUI sets from the delimiter row no longer moves
+- Reply tables must not grow by content (MarkdownUI Grid uses widest cells, sending long Chinese columns offscreen): `FittedTable` keeps each column
+  between a narrowest and its one-line width and lets the Grid share the width it is offered, so short columns keep theirs and long ones wrap. Where
+  there is room the narrowest keeps figures (`6,120 / 14,800`) and short lines whole and gives sentences five ems, so the sentences wrap and the
+  numbers do not (#21184: split at their spaces they read worse than the words); without it only the longest word stays whole, and only when even
+  that does not fit does it scroll horizontally, each column then fixed; right-edge fade hints at scrolling (`TablePlan`).
+  - Never make a sideways `ScrollView`'s content depend on the scroll view's own width (#21184). The scroll view measures its content once per
+    change of the content's inputs and keeps that size: content sized from state an `onGeometryChange` wrote, or by `containerRelativeFrame`, is
+    measured at the previous width and settles only if another layout comes (a swiftc probe: the width went from 800 to 80 pt and the content kept
+    its 33 pt height). The table's columns used to wait for its width that way: on a phone a table ran off the right edge with no fade and was cut
+    under a row, the heading after it drawn on its lower edge. MarkdownUI also makes a block anew whenever its words change (`BlockSequence` keys
+    blocks by index and value), so a streamed table started from its first layout every few characters. Now a table that fits is in no scroll view
+    (its Grid shares the width in the same layout), and a table that scrolls has fixed columns that depend only on its words. A view drawn as a
+    fitting table before it is known not to fit must report the width it was offered, not its own: a Grid wider than that, reported through
+    `frame(maxWidth: .infinity)`, made MarkdownUI's stack and the whole reply as wide, and the table then fitted the reply it had widened and never
+    scrolled (`RichReplyTests` caught it; `OfferedWidth`). Check a sizing
+    question with a swiftc probe (`NSHostingView`, a custom `Layout` that prints) before a build ticket; `ReplyBlockHeightTests` compares a
+    table's height after one layout with its settled height.
+  - A fitted cell is framed to its column's whole width, so the `gridColumnAlignment` MarkdownUI sets from the delimiter row no longer moves
     anything and `| --: |` drew leading (#3863). The cell aligns itself (`MarkdownTableText.alignments`, passed through the environment like the
-    widths; the frame's alignment and `multilineTextAlignment`). Measure in the font the cells draw: tabular digits (`monospacedDigitSystemFont`
-    with `FontDigitVariant(.monospaced)`), or a number measured in proportional digits can wrap at its last digit.
+    columns; the frame's alignment and `multilineTextAlignment`). Measure in the font the cells draw: tabular digits (`monospacedDigitSystemFont`
+    with `FontDigitVariant(.monospaced)`), or a number measured in proportional digits can wrap at its last digit; MarkdownUI draws `<br>` as a
+    line break, so a cell is measured by its widest line.
   - A sideways `ScrollView` takes less height when it is offered less, a stack's paragraphs do not: the theme fixes them to their height
     (`.paragraph`'s `fixedSize(horizontal: false, vertical: true)`), so a reply offered less than it needs gave the whole shortfall to the
     table, cut under a row with the next paragraph drawn whole right under the cut (#10012). Fix every sideways scroll view in a reply

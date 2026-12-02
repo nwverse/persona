@@ -3754,7 +3754,10 @@ struct ChatView: View {
             }
         }
         .rewindDialogs(menu: menu)
-        return presented
+        // Stage the onChange/task modifier tail as its own expression. Written as a dot-continuation of
+        // `return presented` it was one ~18-level generic chain that Xcode 26.0 could not type-check in
+        // reasonable time (ChatView.swift:3757 error, #21353; the same split as #2971). Runtime unchanged.
+        let tailed = presented
         // New content while following: back to offset 0 (exact; nothing to estimate).
         .onChange(of: store.clearGeneration) { _, _ in
             if case .line = entry { entry = nil }
@@ -3835,6 +3838,7 @@ struct ChatView: View {
         }
         // Parse what rows will show (Markdown, paths) in the background as messages load: scrolling then only lays out.
         .task(id: prewarmKey) { await prewarmRows() }
+        return tailed
     }
 
     #if DEBUG

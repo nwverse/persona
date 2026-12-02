@@ -995,7 +995,7 @@ passed in the login shell and reset the launcher to `ok`, so the assistant kept 
 
 ## A subscription reset time is not proof that quota is still exhausted (#9386)
 
-Quota can recover before the reported reset. Skipping every on-demand probe until `resets_at` made a stale usage-limit record refuse starts even while the launcher worked. Reuse the machine × launcher single-flight probe and throttle; only a passing model request clears the record. A successful terminal start alone does not prove quota recovered. A default Sonnet probe cannot clear an Opus limit: request and verify the limited family. Capture the health record before sending the probe and compare it atomically when recording the answer; newer exhaustion must survive an older success. Save a failed probe's new reset evidence instead of releasing a weekly limit at an older short-window reset. Merge, never overwrite: a later failure with fewer details ("usage limit reached") must not erase the known family or reset, an unrelated failure (a timeout) says nothing of the quota, and a pass clears only its own family; patching each overwrite one at a time kept reopening the same hole. Keep each family's own reset: one shared reset let a known Opus reset release a Sonnet limit whose reset was unknown. Any change to the evidence, merging an older failure included, is a new version of the record that an in-flight pass cannot clear; comparing only the check time missed merges that keep it. An unknown reset is rechecked on the same throttle, not left to the periodic round. Keep periodic probes waiting for the reset so an idle, genuinely exhausted subscription spends no extra requests. Evidence that is never recorded is a hole too: an Agent's turn whose reset was unknown was skipped, so another family's pass admitted the family it named (#9646). Record it with an unknown reset, dated by the turn's own time so a transcript the hub reads late goes stale sooner. The record has one evidence time for all its families, so when that goes stale, a sibling family's known reset must still hold.
+Quota can recover before the reported reset. Skipping every on-demand probe until `resets_at` made a stale usage-limit record refuse starts even while the launcher worked. Reuse the machine × launcher single-flight probe and throttle; only a passing model request clears the record. A successful terminal start alone does not prove quota recovered. A default Sonnet probe cannot clear an Opus limit: request and verify the limited family. Capture the health record before sending the probe and compare it atomically when recording the answer; newer exhaustion must survive an older success. Save a failed probe's new reset evidence instead of releasing a weekly limit at an older short-window reset. Merge, never overwrite: a later failure with fewer details ("usage limit reached") must not erase the known family or reset, an unrelated failure (a timeout) says nothing of the quota, and a pass clears only its own family; patching each overwrite one at a time kept reopening the same hole. Keep each family's own reset: one shared reset let a known Opus reset release a Sonnet limit whose reset was unknown. Any change to the evidence, merging an older failure included, is a new version of the record that an in-flight pass cannot clear; comparing only the check time missed merges that keep it. An unknown reset is rechecked on the same throttle, not left to the periodic round. Recheck already-known quota failures on a bounded cadence before the reset, including idle nondefault runtimes, while keeping general scans and repairs opt-in. Evidence that is never recorded is a hole too: an Agent's turn whose reset was unknown was skipped, so another family's pass admitted the family it named (#9646). Record it with an unknown reset, dated by the turn's own time so a transcript the hub reads late goes stale sooner. The record has one evidence time for all its families, so when that goes stale, a sibling family's known reset must still hold.
 
 ## Don't default to bare claude when resuming externally created sessions (2026-11-05, #411)
 
@@ -2106,6 +2106,31 @@ worker. Its check budget must cover the pre-spawn shared-capacity admission wait
 timing out must remove that queued admission so it cannot start late. A caller joining someone else's startup bounds
 only its own wait and must not cancel the owner. Test both no late start after capacity is released and a later check
 passing once capacity is available.
+
+## Keep unavailable launchers visible without making them startable
+
+Assistant model selection distinguishes an installed launcher that is temporarily unavailable from one that is missing. Reuse the unavailable catalog and carry the known subscription reset as data; do not restore it to the pickable list or clear health to make it visible.
+
+## Quota reset estimates must not prevent recovery checks
+
+A usage-limit reset is an upper bound from an earlier refusal, not proof that an account remains exhausted. Keeping it in a durable health record while general scans are opt-in can otherwise leave a recovered launcher unavailable indefinitely. Recheck known quota failures on a bounded cadence, including nondefault runtime launchers, without enabling general scans or repair. Only a real successful model check clears health; a process start or an unrelated account reading is insufficient.
+
+
+## Do not promote model quota evidence to a launcher outage
+
+A runtime may expose several models with independent subscription limits. Keep the failed model identity with the reset, project only that model as unavailable, and probe that exact model for recovery. A different model answering proves the launcher still works, not that every tier has recovered. Never use a previous successful model as the identity of a later unlabelled quota failure.
+
+
+## Estimated quota resets are not recovery evidence
+
+A user can manually restore a model's quota before the advertised reset. Retry after a bounded, per-model exponential cooldown and clear the failure on an actual success. Treat the estimate as explanatory UI metadata only, in both directions: neither a future estimate nor a passed estimate proves availability. Keep the failed model's cooldown independent from successful traffic on other models.
+
+When one of several quota-limited models recovers, publish the availability change even if the aggregate launcher state is still failing. Refresh cached model metadata, including an older GET that overlaps the event, so successful recovery does not leave the picker stale.
+
+
+## A health response is not a native quota read
+
+An ordinary collector refresh may only return a runtime's cached sample. Keep explicit native quota queries separate from automatic health checks, require an acknowledgement, and do not claim an older health-only runtime refreshed quota. A new manual action needs its own route so an old server cannot interpret an unknown flag as a broad legacy health sweep. Share debounce on the server across UI surfaces; do not duplicate the readings refresh after one successful action. Since reset dates are estimates, a newer actual check may replace them with an earlier time.
 
 ## Fork delivery association (#19603)
 
