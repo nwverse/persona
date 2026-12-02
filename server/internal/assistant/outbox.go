@@ -272,10 +272,19 @@ func (b *BusHub) handOver(ctx context.Context) error {
 		var send []assistantwire.OutboxItem
 		var stale []string
 		var validSync map[string]bool
+		var syncErr error
+		skipped := 0
 		size := 0
 		for _, it := range items {
-			w := assistantwire.OutboxItem{ID: it.ID, At: it.CreatedAt}
 			keepFor := pushKeep
+			if it.Kind == outboxBroadcast {
+				keepFor = broadcastKeep
+			}
+			if now.Sub(it.CreatedAt) > keepFor {
+				stale = append(stale, it.ID)
+				continue
+			}
+			w := assistantwire.OutboxItem{ID: it.ID, At: it.CreatedAt}
 			switch it.Kind {
 			case outboxPush:
 				var n Notification
@@ -284,11 +293,12 @@ func (b *BusHub) handOver(ctx context.Context) error {
 					continue
 				}
 				if strings.HasPrefix(it.ID, connectorwire.SyncNoticePrefix) {
-					if validSync == nil {
-						validSync, err = b.activeSourceSyncNotices(ctx, now)
-						if err != nil {
-							return err
-						}
+					if validSync == nil && syncErr == nil {
+						validSync, syncErr = b.activeSourceSyncNotices(ctx, now)
+					}
+					if syncErr != nil {
+						skipped++
+						continue
 					}
 					if !validSync[it.ID] {
 						stale = append(stale, it.ID)
@@ -303,11 +313,7 @@ func (b *BusHub) handOver(ctx context.Context) error {
 					stale = append(stale, it.ID)
 					continue
 				}
-				w.Message, keepFor = json.RawMessage(it.Body), broadcastKeep
-			}
-			if now.Sub(it.CreatedAt) > keepFor {
-				stale = append(stale, it.ID)
-				continue
+				w.Message = json.RawMessage(it.Body)
 			}
 			if size += len(it.Body); size > outboxBatchBytes && len(send) > 0 {
 				break // the rest in the next batch
@@ -325,6 +331,9 @@ func (b *BusHub) handOver(ctx context.Context) error {
 		}
 		if len(done) < len(send) {
 			return errors.New("the hub took part of the outbox")
+		}
+		if skipped > 0 && (len(items) < outboxBatch || len(done)+len(stale) == 0) {
+			return syncErr
 		}
 	}
 }

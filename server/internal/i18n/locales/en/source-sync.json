@@ -7,5 +7,6 @@
   "subscription": "A subscription",
   "connector": "A connected source",
   "inbox_settings": "Settings › Inbox Sources",
-  "lark_settings": "Settings › Connectors › Lark bot"
+  "lark_settings": "Settings › Connectors › Lark bot",
+  "mail_settings": "Settings › Connectors › Mail"
 }

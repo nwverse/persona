@@ -60,26 +60,14 @@ func SyncNotices(incidents []SyncIncident, now time.Time, reserve bool) []SyncNo
 	for _, indexes := range bySource {
 		var first, p0, p1 time.Time
 		for _, i := range indexes {
-			h := incidents[i].Health
-			if h.ActiveFailure() && !h.FailureSince.IsZero() && (first.IsZero() || h.FailureSince.Before(first)) {
-				first = h.FailureSince
-			}
+			incident := incidents[i]
+			h := incident.Health
+			first = earlierSyncTime(first, incident.activeSince())
 			if h.LastP0At.After(p0) {
 				p0 = h.LastP0At
 			}
 			if h.LastP1At.After(p1) {
 				p1 = h.LastP1At
-			}
-		}
-		// A stage may have recovered after another stage began failing.
-		// Follow overlapping intervals back to the first uninterrupted failure.
-		for changed := !first.IsZero(); changed; {
-			changed = false
-			for _, i := range indexes {
-				incident := incidents[i]
-				if !incident.PreviousFailureSince.IsZero() && incident.PreviousFailureSince.Before(first) && !incident.PreviousFailureEndedAt.Before(first) {
-					first, changed = incident.PreviousFailureSince, true
-				}
 			}
 		}
 		for _, level := range []SyncNoticeLevel{SyncNoticeImportant, SyncNoticeUrgent} {
@@ -127,4 +115,35 @@ func (i SyncIncident) noticeDue(now time.Time, level SyncNoticeLevel) bool {
 		return !h.FailureSince.IsZero() && now.Sub(h.FailureSince) >= time.Hour
 	}
 	return i.BlocksInbox && (h.State == SyncReconnect || !i.InboxSince.IsZero() && now.Sub(i.InboxSince) >= 24*time.Hour)
+}
+
+// SyncOutageStart carries an outage's start across changes of stage as long as
+// there was no complete recovery. The source owner calls it on each committed
+// transition, under the same write lock as the observations.
+func SyncOutageStart(before, after []SyncIncident) time.Time {
+	var now time.Time
+	for _, incident := range after {
+		now = earlierSyncTime(now, incident.activeSince())
+	}
+	if now.IsZero() {
+		return now
+	}
+	for _, incident := range before {
+		now = earlierSyncTime(now, incident.activeSince())
+	}
+	return now
+}
+
+func (i SyncIncident) activeSince() time.Time {
+	if !i.Health.ActiveFailure() {
+		return time.Time{}
+	}
+	return earlierSyncTime(i.OutageSince, i.Health.FailureSince)
+}
+
+func earlierSyncTime(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
 }

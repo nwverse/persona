@@ -59,6 +59,10 @@ func sourceSyncCopy(lang i18n.Lang, incident connectorwire.SyncIncident) string 
 	switch incident.Category {
 	case connectorwire.SyncCategoryMail:
 		category = "source-sync.mail"
+		if incident.Health.State == connectorwire.SyncReconnect {
+			repair = "source-sync.mail_settings"
+			entry = deeplink.Settings("connectors", "mail")
+		}
 	case connectorwire.SyncCategoryLark:
 		category, repair = "source-sync.lark", "source-sync.lark_settings"
 		entry = deeplink.Settings("connectors", "feishu-bot")

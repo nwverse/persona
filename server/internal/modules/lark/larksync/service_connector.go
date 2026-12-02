@@ -179,12 +179,7 @@ func (c syncConnector) SourceSyncIncidents(ctx context.Context) ([]connectorwire
 func (st syncState) bindingIncidents(b syncBinding) []connectorwire.SyncIncident {
 	var out []connectorwire.SyncIncident
 	for _, h := range st.bindingHealth(b) {
-		window := b.PreviousFullFailure
-		if h.Stage == connectorwire.SyncIncremental {
-			window = b.PreviousIMFailure
-		}
-		out = append(out, connectorwire.SyncIncident{Source: larksyncwire.ConnectorID, Category: connectorwire.SyncCategoryLark, Health: h,
-			PreviousFailureSince: window.Since, PreviousFailureEndedAt: window.EndedAt})
+		out = append(out, connectorwire.SyncIncident{Source: larksyncwire.ConnectorID, Category: connectorwire.SyncCategoryLark, Health: h, OutageSince: b.OutageSince})
 	}
 	return out
 }

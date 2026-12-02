@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -454,5 +455,47 @@ func TestWhatTheOutboxKeeps(t *testing.T) {
 	}
 	if !b.keep(context.Background(), "bc_ok", outboxBroadcast, []byte(`{"type":"todos"}`)) {
 		t.Error("a JSON body not kept")
+	}
+}
+
+func TestSourceSyncReadFailureDoesNotHoldOrdinaryPushes(t *testing.T) {
+	h := newOutboxHub(t)
+	out := &memOutbox{}
+	ctx := t.Context()
+	now := time.Now()
+	for _, row := range []struct {
+		id string
+		at time.Time
+	}{
+		{"source_sync_old", now.Add(-25 * time.Hour)}, {"source_sync_wait", now}, {"ordinary-push", now},
+	} {
+		body, err := json.Marshal(push(row.id).Notification)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := out.OutboxAdd(ctx, db.OutboxItem{Kind: outboxPush, ID: row.id, Body: body, CreatedAt: row.at}, pushesKept, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := NewBusHub(BusOptions{Hub: h.srv.URL, Token: "jb_x", Logf: testLogf(t), Outbox: out})
+	svc := New(Options{Hub: b, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+	svc.SetExtensions(&sourceSyncFixture{err: errors.New("source read unavailable")})
+	run, cancel := context.WithCancel(ctx)
+	served := make(chan error, 1)
+	go func() { served <- b.Serve(run, svc) }()
+	t.Cleanup(func() { cancel(); <-served })
+	h.up.Store(true)
+	wait, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	if err := b.client.Wait(wait); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.handOver(wait)
+	if got := h.taken(); !slices.Contains(got, "push ordinary-push") || slices.Contains(got, "push source_sync_wait") || slices.Contains(got, "push source_sync_old") {
+		t.Fatalf("delivered %v", got)
+	}
+	pending, err := out.OutboxItems(ctx, 10)
+	if err != nil || !slices.ContainsFunc(pending, func(it db.OutboxItem) bool { return it.ID == "source_sync_wait" }) || slices.ContainsFunc(pending, func(it db.OutboxItem) bool { return it.ID == "source_sync_old" }) {
+		t.Fatalf("pending %v, %v", pending, err)
 	}
 }

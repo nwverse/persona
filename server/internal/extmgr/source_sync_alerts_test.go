@@ -137,3 +137,57 @@ func TestSourceSyncMailCriticalEntryIsTheInboxPage(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceSyncMailOverlappingStagesAcrossRestarts(t *testing.T) {
+	st := newMemStore()
+	mail := &healthTestMail{pagedMail: &pagedMail{}}
+	h := newBrokenMailHub(t, mail)
+	h.store = st
+	at := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	state := func() mailSyncState {
+		t.Helper()
+		var saved mailSyncState
+		if _, err := st.Setting(t.Context(), mailSyncHealthKey, &saved); err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	observe := func(stage connectorwire.SyncStage, elapsed time.Duration, code connectorwire.SyncReadCode) {
+		t.Helper()
+		h.sourceSyncNow = func() time.Time { return at.Add(elapsed) }
+		round := h.startMailSync(0)
+		round.note(stage, mailwire.MailAccountID("example"), code)
+		if got := h.saveMailSync(t.Context(), round); got == nil {
+			t.Fatal("health was not persisted")
+		}
+	}
+	observe(connectorwire.SyncInboxAccount, 0, connectorwire.SyncReadFailed)
+	initial := state()
+	rows := h.mailIncidents(initial)
+	notices := connectorwire.SyncNotices(rows, at.Add(time.Hour), true)
+	if len(notices) != 1 {
+		t.Fatalf("first incident: %v", notices)
+	}
+	for _, i := range rows {
+		initial.Stages[i.Health.Stage][i.Health.Subject] = i.Health
+	}
+	if err := st.PutSetting(t.Context(), mailSyncHealthKey, initial); err != nil {
+		t.Fatal(err)
+	}
+	observe(connectorwire.SyncArchiveAccount, 90*time.Minute, connectorwire.SyncReadFailed)
+	observe(connectorwire.SyncInboxAccount, 2*time.Hour, "")
+	h = newBrokenMailHub(t, mail)
+	h.store = st
+	observe(connectorwire.SyncInboxAccount, 3*time.Hour, connectorwire.SyncReadFailed)
+	observe(connectorwire.SyncArchiveAccount, 4*time.Hour, "")
+	observe(connectorwire.SyncArchiveAccount, 5*time.Hour, connectorwire.SyncReadFailed)
+	observe(connectorwire.SyncInboxAccount, 6*time.Hour, "")
+	if got := connectorwire.SyncNotices(h.mailIncidents(state()), at.Add(13*time.Hour), true); len(got) != 0 {
+		t.Fatalf("continuous outage reissued after restart: %v", got)
+	}
+	observe(connectorwire.SyncArchiveAccount, 14*time.Hour, "")
+	observe(connectorwire.SyncInboxAccount, 15*time.Hour, connectorwire.SyncReadFailed)
+	if got := connectorwire.SyncNotices(h.mailIncidents(state()), at.Add(16*time.Hour), true); len(got) != 1 {
+		t.Fatalf("next outage after full recovery: %v", got)
+	}
+}

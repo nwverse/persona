@@ -96,14 +96,28 @@ func TestSyncNoticeOverlappingStagesDoNotRestartOutage(t *testing.T) {
 	if got := SyncNotices(rows, at.Add(time.Hour), true); len(got) != 1 {
 		t.Fatalf("first notice = %v", got)
 	}
-	rows[1].Health = rows[1].Health.Observe(at.Add(90*time.Minute), 0, SyncReadFailed)
-	rows[0].PreviousFailureSince, rows[0].PreviousFailureEndedAt = rows[0].Health.FailureSince, at.Add(2*time.Hour)
-	rows[0].Health = rows[0].Health.Observe(at.Add(2*time.Hour), 0, "")
+	observe := func(i int, at time.Time, code SyncReadCode) {
+		before := append([]SyncIncident(nil), rows...)
+		rows[i].Health = rows[i].Health.Observe(at, 0, code)
+		for j := range rows {
+			rows[j].OutageSince = time.Time{}
+		}
+		start := SyncOutageStart(before, rows)
+		for j := range rows {
+			rows[j].OutageSince = start
+		}
+	}
+	observe(1, at.Add(90*time.Minute), SyncReadFailed)
+	observe(0, at.Add(2*time.Hour), "")
+	observe(0, at.Add(3*time.Hour), SyncReadFailed)
+	observe(1, at.Add(4*time.Hour), "")
+	observe(1, at.Add(5*time.Hour), SyncReadFailed)
+	observe(0, at.Add(6*time.Hour), "")
 	if got := SyncNotices(rows, at.Add(13*time.Hour), true); len(got) != 0 {
 		t.Fatalf("overlapping outage notified twice: %v", got)
 	}
-	rows[1].Health = rows[1].Health.Observe(at.Add(14*time.Hour), 0, "")
-	rows[0].Health = rows[0].Health.Observe(at.Add(15*time.Hour), 0, SyncReadFailed)
+	observe(1, at.Add(14*time.Hour), "")
+	observe(0, at.Add(15*time.Hour), SyncReadFailed)
 	if got := SyncNotices(rows, at.Add(16*time.Hour), true); len(got) != 1 {
 		t.Fatalf("new incident after all stages recovered: %v", got)
 	}

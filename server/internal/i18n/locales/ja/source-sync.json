@@ -7,5 +7,6 @@
   "subscription": "購読ソース",
   "connector": "接続済みのソース",
   "inbox_settings": "設定の「受信トレイのソース」",
-  "lark_settings": "設定の「コネクター › Lark ボット」"
+  "lark_settings": "設定の「コネクター › Lark ボット」",
+  "mail_settings": "設定の「コネクター › メール」"
 }

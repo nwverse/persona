@@ -203,7 +203,7 @@ func TestSourceSyncSubscriptionReceiptSurvivesConcurrentEdit(t *testing.T) {
 	ctx := t.Context()
 	at := time.Now().UTC()
 	row := SubscriptionRow{ID: "sub_sync", Connector: "example", Source: "notices", Revision: 1,
-		Data: []byte("{\"label\":\"Original\",\"keep\":{}}"), CreatedAt: at, UpdatedAt: at}
+		Data: []byte("{\"label\":\"Original\",\"triage_rules\":\"one\\u0000two\",\"keep\":{}}"), CreatedAt: at, UpdatedAt: at}
 	if err := d.CreateSubscription(ctx, row); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestSourceSyncSubscriptionReceiptSurvivesConcurrentEdit(t *testing.T) {
 	}
 	// A user edit began before this worker recorded its receipt, while the
 	// public recipe revision was still the same.
-	row.Revision, row.Data = 2, []byte("{\"label\":\"Edited\",\"keep\":{}}")
+	row.Revision, row.Data = 2, []byte("{\"label\":\"Edited\",\"triage_rules\":\"one\\u0000two\",\"keep\":{}}")
 	if ok, err := d.UpdateSubscription(ctx, row, 1); err != nil || !ok {
 		t.Fatalf("update: %v %v", ok, err)
 	}

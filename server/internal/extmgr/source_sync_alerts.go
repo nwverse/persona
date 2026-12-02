@@ -82,9 +82,8 @@ func (h *Manager) mailIncidents(state mailSyncState) []connectorwire.SyncInciden
 		default:
 			continue // stage outcomes roll up into the account outcome
 		}
-		history := state.PreviousFailures[record.Stage][record.Subject]
 		out = append(out, connectorwire.SyncIncident{Source: "mail", Category: connectorwire.SyncCategoryMail, Health: record, BlocksInbox: entry, InboxSince: since,
-			PreviousFailureSince: history.Since, PreviousFailureEndedAt: history.EndedAt})
+			OutageSince: state.Outages[record.Subject]})
 	}
 	return out
 }

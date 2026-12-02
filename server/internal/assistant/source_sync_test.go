@@ -13,10 +13,11 @@ import (
 type sourceSyncFixture struct {
 	ExtensionTools
 	health []connectorwire.SyncIncident
+	err    error
 }
 
 func (f *sourceSyncFixture) SourceSyncIncidents(context.Context) ([]connectorwire.SyncIncident, error) {
-	return f.health, nil
+	return f.health, f.err
 }
 
 func TestSourceSyncSnapshotReadsCurrentOutage(t *testing.T) {

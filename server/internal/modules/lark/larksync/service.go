@@ -189,11 +189,10 @@ type syncBinding struct {
 	// them among the binding's missing scopes. A run without such a gap or a new authorization clears them.
 	SkippedScopes []string `json:"skipped_scopes,omitempty"`
 	// Failures counts the consecutive failed runs (the circuit, failBackoff).
-	Failures            int                      `json:"failures,omitempty"`
-	PreviousFullFailure syncFailureWindow        `json:"previous_full_failure,omitzero"`
-	PreviousIMFailure   syncFailureWindow        `json:"previous_im_failure,omitzero"`
-	FullSync            connectorwire.SyncHealth `json:"full_sync,omitzero"`
-	IncrementalSync     connectorwire.SyncHealth `json:"incremental_sync,omitzero"`
+	Failures        int                      `json:"failures,omitempty"`
+	OutageSince     time.Time                `json:"outage_since,omitzero"`
+	FullSync        connectorwire.SyncHealth `json:"full_sync,omitzero"`
+	IncrementalSync connectorwire.SyncHealth `json:"incremental_sync,omitzero"`
 	// BackfillVersion records the highest completed one-time data repair version for this binding (backfillVersion).
 	BackfillVersion int `json:"backfill_version,omitempty"`
 	// LinksBackfillVersion records the highest completed one-time dropped-links remediation version (linksBackfillVersion).
@@ -212,17 +211,6 @@ type syncBinding struct {
 	AuthMode        string    `json:"auth_mode,omitempty"`
 	AuthInterval    int       `json:"auth_interval,omitempty"`
 	AuthExpiresAt   time.Time `json:"auth_expires_at,omitzero"`
-}
-
-type syncFailureWindow struct {
-	Since   time.Time `json:"since"`
-	EndedAt time.Time `json:"ended_at"`
-}
-
-func (w *syncFailureWindow) record(before, after connectorwire.SyncHealth, at time.Time) {
-	if before.ActiveFailure() && !after.ActiveFailure() && !before.FailureSince.IsZero() {
-		*w = syncFailureWindow{Since: before.FailureSince, EndedAt: at}
-	}
 }
 
 // pending says whether b is an authorization under way rather than a binding.
@@ -487,6 +475,16 @@ func (s *Service) changeAnd(ctx context.Context, fn func(st *syncState) error, a
 	before := st.clone()
 	if err := fn(&st); err != nil {
 		return before, err
+	}
+	for i := range st.bindings {
+		binding := &st.bindings[i]
+		old := before.binding(binding.Key)
+		var prior []connectorwire.SyncIncident
+		if old != nil {
+			prior = before.bindingIncidents(*old)
+		}
+		binding.OutageSince = time.Time{}
+		binding.OutageSince = connectorwire.SyncOutageStart(prior, st.bindingIncidents(*binding))
 	}
 	if !s.host.HasSettings() {
 		s.last, s.haveLast = st.clone(), true
