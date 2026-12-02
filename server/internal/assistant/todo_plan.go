@@ -445,6 +445,10 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			return Todo{}, err
 		}
 	}
+	var categoryBefore Todo
+	if e.Title != nil || e.Project != nil {
+		categoryBefore, _ = s.todoNow(id)
+	}
 	var row *db.TodoRow
 	if st := s.todoDB(); st != nil {
 		var err error
@@ -488,6 +492,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		return Todo{}, hold
 	}
 	if applied {
+		if categoryBefore.ID != "" && (categoryBefore.Title != out.Title || categoryBefore.Project != out.Project) {
+			s.categoryAfterTodoWrite(ctx, id)
+		}
 		s.todoRowSet(ctx, doneKeys)
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
