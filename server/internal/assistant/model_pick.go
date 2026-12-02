@@ -393,6 +393,16 @@ func (s *Service) conversationMachine(ctx context.Context, sid, machine string) 
 	if d := s.directionOf(sid); d != nil && d.Outside == nil && d.MachineID != "" {
 		return d.MachineID
 	}
+	if m := s.originMachine(ctx, sid); m != "" {
+		if _, ok := s.device(ctx, m); ok {
+			return m
+		}
+	}
+	if m := s.titleMachine(ctx, sid); m != "" {
+		if _, ok := s.device(ctx, m); ok {
+			return m
+		}
+	}
 	return cfg.MachineID
 }
 
