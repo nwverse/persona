@@ -18,7 +18,7 @@ import (
 const developmentBackupRetainMax = 50
 
 func (u *updater) writeUpdateConflict(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, errUpgradeRecovery) {
+	if errors.Is(err, errUpgradeRecovery) || errors.Is(err, errUpgradePreflight) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		writeJSON(w, u.viewIn(u.h.requestLang(r)))
@@ -320,6 +320,7 @@ func (u *updater) routes(api *http.ServeMux) {
 			u.settings = prev
 		} else if u.settings.Source != prev.Source {
 			u.release, u.blocked, u.lastCheck = nil, nil, time.Time{}
+			u.upgradeFor, u.upgradeProblem = nil, ""
 			u.releaseRead, u.refreshTried = time.Time{}, time.Time{}
 			u.setLocked("idle", "", "")
 			u.androidNote, u.behindNote = "", ""

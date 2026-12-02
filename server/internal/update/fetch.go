@@ -313,7 +313,10 @@ func CheckBinary(ctx context.Context, bin string, m *Manifest) error {
 func versionOf(ctx context.Context, bin string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "version", "-v").Output()
+	cmd := exec.CommandContext(ctx, bin, "version", "-v")
+	cmd.Env = []string{}
+	cmd.WaitDelay = 200 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}

@@ -146,11 +146,14 @@ type updater struct {
 	checking    bool
 	opGen       uint64 // bumped whenever an update or check starts, preventing busy-check ABA races
 	now         bool   // the user confirmed "Update now": stop waiting for idle
-	confirmed   bool   // no update to confirm, or this process confirmed it
+	nowBy       upgradeRequester
+	confirmed   bool // no update to confirm, or this process confirmed it
 
 	developmentProgress *update.DevelopmentProgress // protected by mu, like the phase
 	developmentStarted  time.Time
 	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
+	upgradeFor          *update.Published       // the selection the checks belong to
+	upgradeProblem      string                  // localized key for a declared check that could not run
 
 	// refreshing is held by the one request reading latest.json for an install script (freshRelease); refreshTried
 	// is when one last did. releaseRead is when release was read: a read that worked (lastCheck is when the hub last
@@ -906,6 +909,13 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 	}
 	v.Upgrade = u.upgradeStatus
 	v.State = controlledUpdateState(v.State, v.Upgrade)
+	if u.candidateBlockedLocked(u.release) {
+		v.CanUpdate = false
+		v.Error = su(l, "upgrade_checks_blocked")
+		if u.upgradeProblem != "" {
+			v.Error = su(l, u.upgradeProblem)
+		}
+	}
 	if v.Upgrade != nil && v.Upgrade.Attempt != nil && v.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked {
 		v.Error = su(l, "broadcast_recovery")
 		v.CanUpdate = false

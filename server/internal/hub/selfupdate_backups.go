@@ -153,8 +153,10 @@ func (u *updater) beginDevelopmentRestore(ctx context.Context, id string) error 
 		Manifest:    &update.Manifest{Version: chosen.Version, Build: chosen.Build, Commit: chosen.Commit, Edition: u.h.build.Edition.Marker()},
 		Development: &update.DevelopmentCandidate{Branch: "main", Commit: chosen.Commit, BackupID: chosen.ID, UpdatedAt: chosen.UpdatedAt},
 	}
+	u.carryPreflightLocked(r)
 	u.release = r
 	u.running, u.now = true, false
+	u.nowBy = upgradeRequester{}
 	u.opGen++
 	u.reserveDevelopmentLocked(ctx)
 	u.setLocked("applying_backup", "", "")
