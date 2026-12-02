@@ -17,11 +17,11 @@ import (
 
 // The knowledge pages' module (internal/modules/knowledge-ui, docs/architecture/core-and-modules.md "Knowledge UI"):
 // the import of the connectors' older chat history (the kb_history_* tools, its loop's rounds and the selection
-// page's chat lists) and the marks of what the owner sent from Persona on a knowledge base day. The core reaches it
-// only through internal/knowledgeuihost; s.ui is nil when the module is left out of the build
-// (persona_without_knowledge_ui, persona_core_only) or switched off (the modules row), and then the core offers no
-// kb_history_* tool, runs no import, answers the selection page's chat list as a source without history and gives
-// a day as it is (SentOrigin "unavailable"). The knowledge base itself stays in the core.
+// page's chat lists). The core reaches it only through internal/knowledgeuihost; s.ui is nil when the module is left
+// out of the build (persona_without_knowledge_ui, persona_core_only) or switched off (the modules row), and then the
+// core offers no kb_history_* tool, runs no import and answers the selection page's chat list as a source without
+// history. The knowledge base itself stays in the core, and so do the marks of what the owner sent from Persona on a
+// knowledge base day (kb_sent_marks.go) and an installed provider's view of an import (kb_import_checkpoint.go).
 
 // historyToolNames are the module's assistant tools, in the order toolNames lists them.
 var historyToolNames = []string{"kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume"}
@@ -57,9 +57,10 @@ func (s *Service) historyTool(ctx context.Context, name string, args json.RawMes
 	return s.ui.Tool(ctx, name, args)
 }
 
-// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (the module's kbsent).
+// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kb_sent_marks.go):
+// the core's, with or without the module.
 func (s *Service) kbDaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return s.ui.Day(ctx, e, p)
+	return kbSentDay(ctx, s.store(), dayStart, e, p)
 }
 
 // knowledgeUIHost is the Service as the module reaches it (knowledgeuihost.Host).
@@ -71,7 +72,6 @@ func (h knowledgeUIHost) Location(ctx context.Context) *time.Location    { retur
 func (h knowledgeUIHost) Engine(ctx context.Context) (*kb.Engine, error) { return h.s.kbGet(ctx) }
 func (h knowledgeUIHost) Connected() bool                                { return h.s.kbConnected() }
 func (h knowledgeUIHost) Wake()                                          { h.s.kbHistoryWake() }
-func (h knowledgeUIHost) DayStart(now time.Time) time.Time               { return dayStart(now) }
 
 func (h knowledgeUIHost) Settings(ctx context.Context) *assistantwire.KBSettings {
 	return h.s.kbSettings(ctx)
@@ -148,19 +148,4 @@ func (h knowledgeUIHost) ArchiveMedia(ctx context.Context, id, ref string) (conn
 	}
 	err := h.s.appCall(ctx, AppConnectors, assistantwire.ConnectorsArchiveMedia, map[string]any{"id": id, "ref": ref}, &out)
 	return out.Media, err
-}
-
-// The sent-as-user ledger (the manager's Postgres), when the store keeps it.
-
-func (h knowledgeUIHost) HasSentLedger() bool {
-	_, ok := h.s.store().(chatSentStore)
-	return ok
-}
-
-func (h knowledgeUIHost) SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
-	st, ok := h.s.store().(chatSentStore)
-	if !ok {
-		return nil, nil
-	}
-	return st.SentAsUsersForArchive(ctx, connector, since, until)
 }

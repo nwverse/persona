@@ -1,4 +1,4 @@
-package kbsent
+package assistant
 
 import (
 	"encoding/json"

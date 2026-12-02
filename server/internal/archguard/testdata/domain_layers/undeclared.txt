@@ -120,7 +120,6 @@ internal/modules/health
 internal/modules/imessage
 internal/modules/knowledge-ui
 internal/modules/knowledge-ui/kbhistory
-internal/modules/knowledge-ui/kbsent
 internal/modules/lark
 internal/modules/lark/connector/larkcli
 internal/modules/lark/feishubot

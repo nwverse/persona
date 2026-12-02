@@ -1,4 +1,4 @@
-package kbsent
+package assistant
 
 import (
 	"context"
@@ -29,9 +29,6 @@ type kbSentLine struct {
 	mine     bool
 }
 
-// DayStart is the start of the day that now is in, in now's zone.
-type DayStart func(now time.Time) time.Time
-
 func kbZone(zone *time.Location) *time.Location {
 	if zone == nil {
 		return time.UTC
@@ -39,9 +36,13 @@ func kbZone(zone *time.Location) *time.Location {
 	return zone
 }
 
-// Day is the day p names, each of its lines marked as sent by the user when the store's ledger says so. st is the
-// assistant's store: one without the ledger gives the day as it is, SentOrigin "unavailable".
-func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+// kbSentDay is the day p names, each of its lines marked as sent by the user when the store's ledger says so. st is
+// the assistant's store: one without the ledger gives the day as it is, SentOrigin "unavailable". dayStart is the
+// start of the day now is in, in now's zone (nil: midnight in the archive's zone).
+//
+// The ledger (the manager's Postgres) and the day files are both the core's, so the marks are too: they do not
+// depend on the knowledge-ui module or on any import provider (#16266).
+func kbSentDay(ctx context.Context, st any, dayStart func(now time.Time) time.Time, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 	if e == nil {
 		return assistantwire.KBDayResult{Day: p.Day, Messages: []kb.DayMessage{}, SentOrigin: "unavailable"}, errors.New("knowledge base unavailable")
 	}

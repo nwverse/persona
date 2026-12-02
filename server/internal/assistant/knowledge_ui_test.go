@@ -145,8 +145,9 @@ func historyIndexedNow(s *Service, data string) bool {
 }
 
 // With the knowledge-ui module absent (left out of the build or switched off) the kb_history_* tools are not offered
-// and answer as unknown, the selection page's chat list says the source has no history and asks nothing, and a
-// knowledge base day comes as it is, with no sent marks. With it, all of these are there.
+// and answer as unknown, the selection page's chat list says the source has no history and asks nothing, and an
+// installed provider's checkpoint and markers are refused (there is no importer to report on). With it, all of these
+// are there. The marks of what the owner sent from Persona on a knowledge base day are the core's: there either way.
 func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -162,7 +163,7 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 			f.answerApp(AppConnectors, assistantwire.ConnectorsHistoryChats, func(json.RawMessage) (any, error) {
 				return assistantwire.HistoryChatsResult{Chats: []connectorwire.HistoryChat{{ID: "d1", Name: "Direct One", Kind: "dm"}}}, nil
 			})
-			st := newKBStore()
+			st := &kbSentLedgerStore{kbStore: newKBStore()}
 			s := New(Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, KB: &KBOptions{Dir: t.TempDir()}, ModulesOff: c.off})
 			t.Cleanup(s.kbEnd)
 			if (s.ui != nil) != c.on {
@@ -189,6 +190,18 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 			}
 			if n := len(f.appParams(AppConnectors, assistantwire.ConnectorsHistoryChats)); (n > 0) != c.on {
 				t.Errorf("asked the source %d times (module on: %v)", n, c.on)
+			}
+			if day := sentLedgerDay(t, s, st); day.SentOrigin != "available" || day.Messages[0].SentBy != "assistant" || day.Messages[1].SentBy != "" {
+				t.Errorf("sent marks (module on: %v): %+v", c.on, day)
+			}
+			if !c.on {
+				for _, method := range []string{assistantwire.MethodKBProviderCheckpoint, assistantwire.MethodKBProviderSentMarkers} {
+					out, handled, err := s.kbRPCRequest(context.Background(), method, json.RawMessage(`{"extension":"knowledge-provider","storage_id":"install","installed_at":"2026-11-01T12:00:00Z","params":{}}`))
+					if !handled {
+						t.Fatalf("unhandled %s", method)
+					}
+					requireKBProviderRPCError(t, out, err, "permission_denied", "knowledge import selection unavailable")
+				}
 			}
 		})
 	}
