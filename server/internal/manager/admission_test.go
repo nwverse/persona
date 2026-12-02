@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -84,6 +85,37 @@ func TestManagerRejectsFutureGenerationBeforeBindingOrMovingConfig(t *testing.T)
 	var migrations int
 	if err := conn.QueryRow(t.Context(), `SELECT count(*) FROM schema_migrations`).Scan(&migrations); err != nil || migrations != 1 {
 		t.Fatalf("ledger changed: %d, %v", migrations, err)
+	}
+	home := t.TempDir()
+	if err := managerconf.WriteOwnDatabase(home, managerconf.OwnDatabase{URL: url, Container: "fixture-db"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := JoinBuiltin(t.Context(), JoinOptions{Hub: srv.URL, Code: "mi_good"}, home); !errors.Is(err, db.ErrUnsupportedGeneration) || j.trades.Load() != 0 {
+		t.Fatalf("JoinBuiltin bound before checking its configured database: %v, trades %d", err, j.trades.Load())
+	}
+}
+
+func TestJoinAcceptsAnAbsentDatabaseWithoutCreatingIt(t *testing.T) {
+	isolate(t)
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	url := dbtest.Scratch(base)
+	j := &joinHub{}
+	srv := httptest.NewServer(j)
+	defer srv.Close()
+	_, c, err := Join(t.Context(), JoinOptions{Hub: srv.URL, Code: "mi_good", Dir: t.TempDir(), DatabaseURL: url})
+	if err != nil || c.DatabaseURL != url || j.trades.Load() != 1 {
+		t.Fatalf("initial join with a new database: %v, trades %d", err, j.trades.Load())
+	}
+	conn, err := pgx.Connect(t.Context(), url)
+	if conn != nil {
+		_ = conn.Close(t.Context())
+	}
+	var missing *pgconn.PgError
+	if !errors.As(err, &missing) || missing.Code != "3D000" {
+		t.Fatalf("joining created the database: %v", err)
 	}
 }
 
