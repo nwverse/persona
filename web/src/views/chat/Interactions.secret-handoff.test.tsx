@@ -79,6 +79,40 @@ describe("the hand-off card", () => {
     expect(host.querySelectorAll("[data-handoff-variable]")).toHaveLength(2);
   });
 
+  it("names a browser fill's website, and no directory or script (#20352)", async () => {
+    await render(card({
+      id: "ix_fill",
+      tool_input: {
+        variables: [{ name: "password", provider: "onepassword", provider_name: "1Password", title: "Example Login › password" }],
+        agent: "浏览器", machine_name: "MacBook", cwd: "https://login.example.com", prompt: "await page.fill(\"@3\", {secret: …});", site: "login.example.com",
+      },
+    }));
+    const text = host.textContent ?? "";
+    expect(text).toContain("把密码填进网站？");
+    expect(text).toContain("MacBook 上的浏览器要把这些填进 login.example.com：");
+    expect(text).toContain("1Password › Example Login › password");
+    expect(host.querySelector("[data-handoff-cwd]")).toBeNull();
+    expect(host.querySelector("[data-handoff-prompt]")).toBeNull();
+    expect(host.querySelector("[data-handoff-launcher]")).toBeNull();
+  });
+
+  it("says what an Agent starts through, as it is (#20563)", async () => {
+    for (const [kind, launcher, want] of [
+      ["script", "~/.local/bin/claude-work", "启动：~/.local/bin/claude-work"],
+      ["function", "ca", "启动：shell 函数 ca"],
+      ["alias", "cb", "启动：shell 别名 cb"],
+      ["shell", "cc", "启动：shell 里的 cc"],
+      ["provider", "gateway", "启动：gateway"],
+      ["claude", "claude", "启动：claude"],
+    ]) {
+      await render(card({ id: `ix_${kind}`, tool_input: { ...card().tool_input, launcher, launcher_kind: kind } }));
+      expect(host.querySelector("[data-handoff-launcher]")?.textContent).toBe(want);
+      expect(host.querySelector("[data-handoff-cwd]")?.textContent).toBe("/code/app");
+    }
+    await render(card({ id: "ix_unknown", tool_input: { ...card().tool_input, launcher: "x", launcher_kind: "rocket" } }));
+    expect(host.querySelector("[data-handoff-launcher]")).toBeNull();
+  });
+
   it("approves only from its buttons, with the card's feature on that request", async () => {
     await render(card());
     await act(async () => button("允许")!.click());
