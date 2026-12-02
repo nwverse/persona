@@ -1254,7 +1254,7 @@
   },
   {
     "name": "interaction_answer",
-    "description": "Answer a routed card as supervisor/internal reviewer, including routed internal assistant cards; never your own or a non-routed assistant card. Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items; never send legacy answers too. Each item's exact question takes options: one offered label for single-choice, several for multi-select, or one terminal label/number. Permissions/plans use allow and reason. Your answer becomes a task decision. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for task cards).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Answer a routed card as supervisor/internal reviewer, including routed internal assistant cards; never your own or a non-routed assistant card. Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items; never send legacy answers too. Each item's exact question takes options: one offered label for single-choice, several for multi-select, one terminal label/number, or one free-text answer when no options are offered. Permissions/plans use allow and reason. Your answer becomes a task decision. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for task cards).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1300,7 +1300,7 @@
         },
         "answers": {
           "type": "object",
-          "description": "legacy question→label(s); never with answer_items"
+          "description": "legacy question→label(s) or optionless text; never with answer_items"
         },
         "allow": {
           "type": "boolean",
@@ -2636,7 +2636,7 @@
   },
   {
     "name": "conversations_switch",
-    "description": "Preview switches. `fresh_segment` makes a clean same-execution segment when idle; non-idle refuses `busy`. Ordinary busy chats wait. Returns batch/restore IDs.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2650,6 +2650,9 @@
           "uniqueItems": true
         },
         "machine_id": {
+          "type": "string"
+        },
+        "target_machine_id": {
           "type": "string"
         },
         "runtime": {
@@ -2818,7 +2821,7 @@
   },
   {
     "name": "conversation_new",
-    "description": "Open a chat the owner requested. Returns its ID and preset configuration. It reports via conversation_send; failure or silence leaves one notice. Respect read-only refusals.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Open a requested chat. Returns its ID and preset. It reports via conversation_send; failure or silence leaves one notice. Respect read-only refusals.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2829,20 +2832,24 @@
           "type": "string",
           "description": "Self-contained first message"
         },
+        "machine_id": {
+          "type": "string",
+          "description": "Target computer"
+        },
         "tags": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Only if asked; up to 10 tags, 32 characters each"
+          "description": "Only if asked; max 10 tags, 32 chars each"
         },
         "tier": {
           "type": "string",
-          "description": "Active profile preset or old name; unknown/assistant-incompatible: refused"
+          "description": "Active preset or old name; unknown/incompatible refused"
         },
         "pin": {
           "type": "boolean",
-          "description": "Ask for approval to pin after the first turn"
+          "description": "Ask to pin after first turn"
         },
         "quote": {
           "type": "string",
@@ -3806,7 +3813,7 @@
   },
   {
     "name": "task_scope",
-    "description": "The supervisor can change criteria, modes or the estimate. This log preserves the original brief and records changes and reasons for the owner's next digest, including criteria edits via agent_supervise or agent_send. Give the full done_when list. Removed criteria appear at completion. For an owner-only step, ask via ask_user or task_review needs_user and retry in the owner's reply turn. Notify the Agent via agent_send. Scope resets overdue. A new estimate also resets estimate_due. A finished task past the settle window without an owner card needs task_review first. Use needs_user or accepted with user_check when the owner must act.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "The supervisor can change title, criteria, modes or estimate. This log keeps the original brief and records changes and reasons for the owner's next digest, including criteria edits via agent_supervise or agent_send. Give the full done_when list; removed criteria appear at completion. For an owner-only step, ask via ask_user or task_review needs_user and retry in the owner's reply turn. Notify the Agent via agent_send. Scope resets overdue; a new estimate also resets estimate_due. A finished task past the settle window without an owner card needs task_review first; use needs_user or accepted with user_check when the owner must act.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3821,7 +3828,11 @@
         },
         "inbox_item": {
           "type": "string",
-          "description": "Inbox ID to link to the existing task and its Agents. Omit to skip linking."
+          "description": "Inbox ID to link to the task and its Agents; omit to skip."
+        },
+        "title": {
+          "type": "string",
+          "description": "New task title; omit to keep."
         },
         "change": {
           "type": "string",
@@ -3838,7 +3849,7 @@
             "research",
             "coordinate"
           ],
-          "description": "New work mode. Omit to keep the current mode."
+          "description": "New work mode; omit to keep."
         },
         "completion_mode": {
           "type": "string",
@@ -3849,7 +3860,7 @@
             "landed",
             "verified"
           ],
-          "description": "Omit to keep it. Inherit uses the assistant's delivery gate."
+          "description": "Omit to keep; inherit uses the delivery gate."
         },
         "done_when": {
           "type": "array",
@@ -3858,12 +3869,12 @@
           "items": {
             "type": "string"
           },
-          "description": "the criteria after the change, the whole list; leave it out to keep them as they are"
+          "description": "Full criteria list after the change; omit to keep."
         },
         "expect_minutes": {
           "type": "integer",
           "minimum": 0,
-          "description": "how long the task should take from now; leave it out (or 0) to keep it"
+          "description": "Minutes from now; omit or 0 to keep."
         }
       }
     },
