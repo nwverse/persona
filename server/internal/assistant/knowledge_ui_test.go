@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -235,5 +236,63 @@ func TestKnowledgeUIToolsFollowTheModuleSwitchBeforeTheLayerStarts(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// What an import wrote stays the knowledge base's: with the knowledge-ui module absent (built out or switched off,
+// s.ui nil) the imported lines read through kb.day as any other, the chat's import state is still there for an
+// importer to resume from, and a page written again adds nothing.
+func TestImportedHistoryStaysReadableWithoutTheModule(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+	s.ui = nil
+	y := time.Now().In(e.Store.Zone()).AddDate(0, 0, -1)
+	start := time.Date(y.Year(), y.Month(), y.Day(), 9, 0, 0, 0, e.Store.Zone())
+	page := make([]kb.SourceMessage, 6)
+	for i := range page {
+		page[i] = kb.SourceMessage{ID: "m" + strconv.Itoa(i), SenderID: "u1", SenderName: "Alice Example", Type: "TEXT",
+			Text: "synthetic imported line " + strconv.Itoa(i), At: start.Add(time.Duration(i) * time.Minute)}
+	}
+	chat := &kb.Chat{Source: "example", SourceID: "thread", Connector: "example", Kind: "dm", Name: "Example"}
+	write := func() int {
+		t.Helper()
+		added, err := e.WriteHistory(context.Background(), chat, page, kb.HistoryWrite{Mode: kb.HistoryFull})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added
+	}
+	if added := write(); added != len(page) {
+		t.Fatalf("first write added %d lines", added)
+	}
+	id := kb.ChatID("example", "thread")
+	if err := e.Store.PutHistoryState(id, kb.HistoryState{Connector: "example", SourceID: "thread", Source: "example",
+		Mode: kb.HistoryFull, Cursor: "m0", Read: 6, Written: 6, State: kb.HistoryRunning, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if added := write(); added != 0 {
+		t.Fatalf("a page read again added %d lines", added)
+	}
+	params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(id), Day: start.Format("2006-01-02")})
+	out, _, err := s.kbRequest(context.Background(), assistantwire.MethodKBDay, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := out.(assistantwire.KBDayResult)
+	got := 0
+	for _, m := range day.Messages {
+		if strings.Contains(m.Text, "synthetic imported line ") {
+			got++
+		}
+	}
+	if got != len(page) {
+		t.Fatalf("kb.day without the module read %d imported lines, want %d: %+v", got, len(page), day.Messages)
+	}
+	reopened, err := kb.NewStore(e.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok, err := reopened.HistoryState(id); err != nil || !ok || st.Cursor != "m0" || st.Written != 6 || st.State != kb.HistoryRunning {
+		t.Fatalf("import state after a restart: %+v, %v, %v", st, ok, err)
 	}
 }
