@@ -477,13 +477,11 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
 		return a2aCheckRetry(old, err, to, contextID, text, wake, launch)
 	}
-	var targetSess proto.Session
 	if launch == nil {
 		if c.Ref.Session != "" && !s.a2aAllowed(ctx, cfg, c.Ref) {
 			return nil, errA2AUnavailable
 		}
-		var err error
-		if targetSess, err = s.a2aSession(ctx, cfg, to); err != nil {
+		if _, err := s.a2aSession(ctx, cfg, to); err != nil {
 			return nil, err
 		}
 	} else if err := s.checkDispatchCapacity(ctx, c.Ref, time.Now()); err != nil {
@@ -503,11 +501,7 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	t := a2aTask{A2ARow: db.A2ARow{ID: randomHex(16), Owner: c.Owner, Request: id, Context: contextID,
 		TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
 		a2aBody: a2aBody{Wake: wake, Launch: launch}}
-	ev := a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued}
-	if launch == nil && s.a2aTargetOffline(ctx, to, targetSess) {
-		ev.DeliveryReason = a2aOfflineWaitingReason
-	}
-	t.append(ev)
+	t.append(a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued})
 	t.Body, _ = json.Marshal(t.a2aBody)
 	created, err := decodeA2A(st.A2ACreate(ctx, t.A2ARow))
 	out, err := a2aCheckRetry(created, err, to, contextID, text, wake, launch)
@@ -659,14 +653,10 @@ func a2aReturn(t *a2aTask, ev a2aEvent) a2aEvent {
 }
 
 func a2aContinue(t *a2aTask, id, text string) (bool, error) {
-	return a2aContinueWithReason(t, id, text, "")
-}
-
-func a2aContinueWithReason(t *a2aTask, id, text, reason string) (bool, error) {
 	if !a2aValidID(id) || !a2aValidText(text) {
 		return false, errA2AInvalid
 	}
-	ev := a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued, DeliveryReason: reason}
+	ev := a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued}
 	if slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) {
 		return a2aAppendOnce(t, ev)
 	}

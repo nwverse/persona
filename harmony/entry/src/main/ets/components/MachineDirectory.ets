@@ -342,7 +342,7 @@ export struct MachineDirectory {
       Rect().width(42).height(42).radius(11).fill(this.osColor(c)).opacity(0.13)
       if (MARKS[c.family]) Image(MARKS[c.family]).width(23.5).height(23.5).objectFit(ImageFit.Contain)
         .supportSvg2(true).colorFilter(this.osColor(c))
-      else SymbolGlyph(Symbols.device).fontSize('23vp').fontColor([this.osColor(c)])
+      else SymbolGlyph(Symbols.machine).fontSize('23vp').fontColor([this.osColor(c)])
     }.width(42).height(42).accessibilityLevel('no')
   }
   @Builder count(label:string,n:number,tint:ResourceColor,dot:ResourceColor) {
@@ -902,7 +902,7 @@ export struct MachineDirectory {
           }
           if (!this.cards.length && !this.loading) ListItem() {
             Column({space:8}) {
-              SymbolGlyph(Symbols.device).fontSize('34vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+              SymbolGlyph(Symbols.machine).fontSize('34vp').fontColor([Colors.secondary]).accessibilityLevel('no')
               Text(tr('machine_empty_title')).fontSize(Tokens.typeSize('pageTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.typeMaxScale('pageTitle')).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
               Text(tr('machine_empty_detail')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).textAlign(TextAlign.Center)
             }.width('100%').padding({left:24,right:24,top:35,bottom:16}).accessibilityGroup(true)

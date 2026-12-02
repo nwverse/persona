@@ -28,16 +28,48 @@ const (
 // Missing policies on older saved plans are fixed too: inferred intent cannot
 // authorize moving work (and its local directory) to a different computer.
 func (t *PlanTask) normalizeMachinePolicy() error {
-	if t.backendWorkspace() {
-		t.MachinePolicy = machineFixed
-	}
 	if t.MachinePolicy == "" {
 		t.MachinePolicy = machineFixed
 	}
 	if t.MachinePolicy != machineFixed && t.MachinePolicy != machineFlexible {
 		return fmt.Errorf("unknown machine_policy %q; use fixed or flexible", t.MachinePolicy)
 	}
+	if t.machineLocalWorkspace() {
+		t.MachinePolicy = machineFixed
+	}
 	return nil
+}
+
+// A checkout selected explicitly or already allocated belongs to its computer. An inferred directory can be resolved again.
+func (t *PlanTask) machineLocalWorkspace() bool {
+	return t.inPane != "" || t.Start != nil && t.Start.State == remedying && t.Start.Pane != "" ||
+		t.usesPreparedWorkspace() ||
+		t.Workspace != nil && t.Workspace.Mode == workspaceExisting && !t.WorkspaceInferred ||
+		t.WorkspaceResolved != nil && (t.WorkspaceResolved.Created || t.WorkspaceResolved.Reused)
+}
+
+func (t *PlanTask) canReroute() bool {
+	return t.MachinePolicy == machineFlexible && !t.machineLocalWorkspace()
+}
+
+func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from, alt Device) bool {
+	p := placementOf(ctx)
+	if key, args, err := s.machineMatchesPlacementConstraintsWith(ctx, task, alt, true); err != nil {
+		p.hit(alt.ID, key, args)
+		return false
+	}
+	if task.scratchWorkspace() {
+		if !alt.ScratchWorkspace {
+			p.hit(alt.ID, "scratch_unsupported", nil)
+		}
+		return alt.ScratchWorkspace
+	}
+	cwd := rehome(task.Cwd, from, alt)
+	if assistantWorkspace(alt, cwd) {
+		p.hit(alt.ID, "assistant_workspace", nil)
+		return false
+	}
+	return s.taskDirectoryExists(ctx, alt.ID, cwd)
 }
 
 // placeTask names t's machine by its id and makes ~ in its directory that machine's home; false: no such machine.
@@ -54,7 +86,7 @@ func (s *Service) placeTask(ctx context.Context, t *PlanTask) bool {
 // healthyPlace moves t off a machine where its launcher failed its health check, to one where it works and the directory exists
 // (launcher_health_check.go); its why says so. False: it stays.
 func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
-	if t.MachinePolicy != machineFlexible {
+	if !t.canReroute() {
 		return false
 	}
 	m, ok := s.machineByName(ctx, t.Machine)
@@ -62,16 +94,7 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		return false
 	}
 	launcher := s.startLauncher(ctx, t.Launcher)
-	suitable := func(alt Device) bool {
-		if t.scratchWorkspace() {
-			if !alt.ScratchWorkspace {
-				placementOf(ctx).hit(alt.ID, "scratch_unsupported", nil)
-				return false
-			}
-			return true
-		}
-		return s.taskDirectoryExists(ctx, alt.ID, rehome(t.Cwd, m, alt))
-	}
+	suitable := func(alt Device) bool { return s.taskRerouteWorkspace(ctx, *t, m, alt) }
 	var alt Device
 	var note string
 	var moved bool

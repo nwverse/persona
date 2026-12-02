@@ -211,5 +211,21 @@
   "trace_event_delivered": "Delivered",
   "trace_event_reopened": "Reopened",
   "trace_event_closed": "Closed",
-  "trace_event_cancelled": "Cancelled"
+  "trace_event_cancelled": "Cancelled",
+  "settings_intro": "Manage how this assistant names task folders, guides directions, tracks repositories, and batches task notifications.",
+  "settings_chapter_workspace": "Workspace & Naming",
+  "settings_chapter_directions": "Directions",
+  "settings_chapter_repositories": "Repositories",
+  "settings_chapter_attention": "Attention",
+  "settings_workspace_group": "Task Workspace",
+  "settings_workspace_footer": "Controls whether new tasks reuse an existing folder or start clean, and how folders and branches are named.",
+  "settings_attention_group": "Task attention & notifications",
+  "settings_attention_footer": "Controls how tasks surface for review, quiet hours, and digest batching.",
+  "settings_unavailable_title": "Task Workspace settings aren't available on this assistant",
+  "settings_unavailable_body": "Turn on Task Workspace for this assistant in Labs and restart it to configure workspace profiles here.",
+  "settings_offline_title": "Assistant is offline",
+  "settings_offline_body": "Can't load Task Workspace settings right now. Retry once the assistant is back online.",
+  "settings_open_labs": "Open Labs",
+  "settings_preference_saved": "Workspace preference saved.",
+  "settings_preference_failed": "Couldn't save workspace preference: {error}"
 }

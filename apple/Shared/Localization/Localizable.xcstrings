@@ -59917,6 +59917,29 @@
       },
       "extractionState": "manual"
     },
+    "Copy the pairing link from hub setup or from Devices › Connect a new device on a connected device.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy the pairing link from hub setup or from Devices › Connect a new device on a connected device."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub のセットアップ画面、または接続済みデバイスの「デバイス › 新しいデバイスを接続」からペアリングリンクをコピーしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从 hub 的安装界面复制配对链接，也可以在已连接设备的「设备 › 连接新设备」中复制。"
+          }
+        }
+      }
+    },
     "Copy the pairing link printed by `personad hub pair` (persona://pair?…), then click “Paste Pairing Link”.": {
       "localizations": {
         "en": {
@@ -80400,6 +80423,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "请输入要告诉健康的话。"
+          }
+        }
+      }
+    },
+    "Enter the connection password set by your administrator in the system sign-in window. Use a pairing link for self-signed certificates.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the connection password set by your administrator in the system sign-in window. Use a pairing link for self-signed certificates."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "システムのログイン画面で管理者が設定した接続用パスワードを入力してください。自己署名証明書の場合はペアリングリンクを使用してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在系统登录窗口输入管理员设置的连接密码。自签名证书请使用配对链接。"
           }
         }
       }

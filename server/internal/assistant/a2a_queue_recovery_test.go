@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -226,112 +225,5 @@ func TestA2AIdleNotificationBypassesBusyPollLease(t *testing.T) {
 	})
 	if len(h.sentCalls()) != 1 {
 		t.Fatalf("idle request was not delivered exactly once: %+v", h.sentCalls())
-	}
-}
-
-func TestA2ASendToOfflineTargetStatesNoWakeAndTenMinuteTimeout(t *testing.T) {
-	s, h, st, cfg, parent, child := a2aFixture(t)
-	h.wakes = make(chan DeviceCall, 1)
-	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusOffline)
-	h.sessions[child.Machine][0].Capabilities = &proto.SessionCapabilities{
-		Send: true, Read: true, A2AWakeOnSend: true, StopCause: proto.StopIdle,
-	}
-
-	args, _ := json.Marshal(a2aToolArgs{a2aRef: child, ID: "offline-req", Text: "Please check this."})
-	res := s.a2aTool(t.Context(), parent.Ref, "a2a_send", args)
-	if res.IsError {
-		t.Fatalf("a2a_send to offline target failed unexpectedly: %s", resultText(res))
-	}
-	var view a2aTaskView
-	if err := json.Unmarshal([]byte(resultText(res)), &view); err != nil {
-		t.Fatalf("decode view: %v (%s)", err, resultText(res))
-	}
-	for _, want := range []string{"offline", "do not wake", "10 minutes"} {
-		if !strings.Contains(view.WaitingReason, want) {
-			t.Fatalf("waiting_reason = %q, want %q", view.WaitingReason, want)
-		}
-	}
-
-	// A second queued task behind it in FIFO also reports the offline non-wake warning.
-	args2, _ := json.Marshal(a2aToolArgs{a2aRef: child, ID: "offline-req-2", Text: "Second queued."})
-	res2 := s.a2aTool(t.Context(), parent.Ref, "a2a_send", args2)
-	if res2.IsError {
-		t.Fatalf("second a2a_send failed: %s", resultText(res2))
-	}
-	var view2 a2aTaskView
-	if err := json.Unmarshal([]byte(resultText(res2)), &view2); err != nil {
-		t.Fatalf("decode view2: %v", err)
-	}
-	if !view2.Queued || !strings.Contains(view2.WaitingReason, "FIFO") || !strings.Contains(view2.WaitingReason, "do not wake") || !strings.Contains(view2.WaitingReason, "10 minutes") {
-		t.Fatalf("queued offline waiting_reason = %q, want FIFO + offline no-wake + 10 minutes", view2.WaitingReason)
-	}
-
-	// Processing must not wake the offline session; after 10 minutes it fails with the offline explanation.
-	task := a2aProcessOne(t, s, st, cfg, view.ID)
-	if len(h.sentCalls()) != 0 || len(h.wakes) != 0 {
-		t.Fatalf("offline message triggered send/wake: sends=%+v wakes=%d", h.sentCalls(), len(h.wakes))
-	}
-	if task.State != a2aSubmitted || task.Events[0].Delivery != a2aQueued {
-		t.Fatalf("unexpected task state while waiting: %+v", task)
-	}
-	task.Events[0].WaitingSince = time.Now().Add(-a2aConfirmFor - time.Minute)
-	if err := s.a2aSave(t.Context(), st, task); err != nil {
-		t.Fatal(err)
-	}
-	task = a2aProcessOne(t, s, st, cfg, task.ID)
-	last := task.Events[len(task.Events)-1]
-	if task.State != a2aFailed || !strings.Contains(last.Text, "ten minutes") || !strings.Contains(last.Text, "offline") || !strings.Contains(last.Text, "do not wake") {
-		t.Fatalf("expired offline task = %+v", task)
-	}
-}
-
-func TestA2AOfflineReasonClearsWhenTargetReturnsAndAppliesToReplies(t *testing.T) {
-	s, h, st, cfg, parent, child := a2aFixture(t)
-	ctx := t.Context()
-
-	// Start while offline, then target comes back online and busy -> reason reverts to generic live-and-idle.
-	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusOffline)
-	task, err := s.a2aStart(ctx, st, cfg, parent, child, "recover-req", "", "Work.", true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(task.view().WaitingReason, "do not wake") {
-		t.Fatalf("initial waiting_reason = %q, want offline no-wake warning", task.view().WaitingReason)
-	}
-	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusWorking)
-	task = a2aProcessOne(t, s, st, cfg, task.ID)
-	if got := task.view().WaitingReason; got != "Waiting for the receiving session to become live and idle." {
-		t.Fatalf("busy waiting_reason after return = %q, want generic live-and-idle reason", got)
-	}
-
-	// Deliver, transition to input_required, then target goes offline before reply.
-	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusIdle)
-	task = a2aProcessOne(t, s, st, cfg, task.ID)
-	task, err = s.a2aMutate(ctx, st, cfg, a2aSessionCaller(child), task.ID, func(task *a2aTask) (bool, error) {
-		return a2aReport(task, child, "need-input", a2aInput, "Which option?")
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusOffline)
-	replyArgs, _ := json.Marshal(a2aToolArgs{Task: task.ID, ID: "reply-offline", Text: "Use option A."})
-	res := s.a2aTool(ctx, parent.Ref, "a2a_send", replyArgs)
-	if res.IsError {
-		t.Fatalf("reply to offline target failed: %s", resultText(res))
-	}
-	var view a2aTaskView
-	if err := json.Unmarshal([]byte(resultText(res)), &view); err != nil {
-		t.Fatalf("decode reply view: %v", err)
-	}
-	if !strings.Contains(view.WaitingReason, "do not wake") || !strings.Contains(view.WaitingReason, "10 minutes") {
-		t.Fatalf("reply waiting_reason = %q, want offline no-wake + 10 minutes", view.WaitingReason)
-	}
-
-	// Tool description mentions offline non-wake and 10-minute timeout in all languages.
-	for _, lang := range []string{"", "zh-Hans", "en", "ja"} {
-		desc := prompts.Tool("a2a_send", lang).Description
-		if !strings.Contains(desc, "does not wake it if it is offline") || !strings.Contains(desc, "10 minutes") {
-			t.Errorf("a2a_send/%q description missing offline non-wake / 10-minute guidance: %q", lang, desc)
-		}
 	}
 }

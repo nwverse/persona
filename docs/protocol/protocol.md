@@ -367,6 +367,7 @@ The authenticated WS `hello.features` always lists server capabilities; trusted 
   - Always: `sessions_list` (see "Bounded Agents lists"), `sessions_lookup` (see "Exact runtime-session detail"), `sessions_search` (see "Ranked runtime search"), `sessions_pane_source` (see "Pane/host origins"), `sessions_manager` (see "One manager's sessions"), `sessions_page_counts` and `agents_page_counts` (see "Counts with the page"), `agents_provider_or` (see "Personal-agent provider OR sets"), `sessions_hierarchy` and `sessions_cross_machine_hierarchy` (see "Session hierarchy"), `sessions_catalog` (see "Projects and spaces"), `sessions_agents_only` (see "Agents-only sessions"), `sessions_todo` (see "Sessions by to-do"), `sessions_quick_filters` (see "Quick filters"), `sessions_just_finished` (see "Just finished rows"), `sessions_agent_introduced` (see "Agent-introduced sessions"), `machine_rename` (see "Renaming a computer").
   - `mcp_wait_v1`: token-bearing MCP calls may opt into ephemeral, enum-only wait updates over the existing node and device channels (see "MCP tools (`personad mcp`)"). The node forwards that opt-in only when this hub feature is present, and reads that feature afresh for each local call. A manager independently names `mcp_wait_v1` in `manager.hello`; the hub sends it hub-mediated approval updates only while its current connection declares that capability. A target node separately names it in `node.info` to promise that `computer.call` preserves `call_id` through a nested `computer.elicit`; without that target capability the manager omits the id and reports `unknown` for the delegated RPC. Missing opt-in, capability or updates otherwise keeps the old single-response behavior and the `Still waiting` fallback.
   - `assistant_segments` only while the connected default manager names it in `manager.hello`; extension reports cannot add it. This enables the explicit logical assistant conversation switch operation (see "Logical assistant conversation segments"). The default-enabled switch setting controls new switches, while existing segment routing remains active for rollback.
+  - `assistant_direction_clear` only while the connected default manager names it in `manager.hello`. The direction’s active node must separately announce `assistant_segment_clear_v1`. See "Direction conversation clearing".
   - Execution pools ([execution-pools.md](../assistant/execution-pools.md)): `execution_pools` (the routes under `/api/v1/execution/pools` and `/api/v1/execution/topology`, and `pool`, `allowed_machines`, `machine_dirs` and `sticky_machine` on `POST /api/v1/sessions`) and `entity_links` (the routes under `/api/v1/entities/`, and `parent` and `links` on `POST /api/v1/sessions`). The hub lists each feature only while the connected default manager names it in `manager.hello`. A session start that needs a feature its manager lacks returns 409 `manager_outdated`. A manager names `execution_pools` (and `execution_pool_reserve`) only while its opt-in `execution-pools` module is on (off on a new hub, #18707); with it off, a start that names a `pool` returns the same 409.
   - `meeting_attendance` only while the default manager (the one recording routes go to) is connected and names it in its `manager.hello` capabilities (an extension's report cannot add it): attending a recorded meeting (the `attendance` / `attending_session` upload fields, `…/live`, `…/ask` and the `meeting_attendance_default` setting, see "Recording sync"). The phone offers a role only when the hub lists it, since an older hub or manager accepts the fields and ignores them.
   - `meeting_conversation` only while the default manager names both `meeting_attendance` and `meeting_conversation` in its `manager.hello` capabilities, the same way: the meeting conversation's phase 1 (the upload's `room` and `private`, the room conversation, `…/ask` answered by it, `…/just-me`, `…/private`, `…/followup`, the origins `meeting` and `meeting_followup`, the `meeting_live` event and the fields phase 1 adds to `GET …/live` and `detail.meta`; see "Meeting conversation (#3862)").
@@ -4992,23 +4993,28 @@ page, request excerpts when needed, and open a conversation at a chosen position
 - **Timeline highlights (`highlights=1`).** When `highlights=1` is passed alongside `user_inputs=1` (opt-in behind the
   assistant-scoped `timeline_highlights` Labs toggle, default `false`), each position may carry additive optional
   `marks` (canonical priority order: `needs_you`, `starred`, `decision`, `conclusion`) and `origin` (`supervision`,
-  `scheduled_task`, `conversation`, `extension`, `system`; omitted for genuine user inputs). `needs_you` (live pending
-  interactions, open task plans, `pending_review` to-dos) and `starred` (user stars) are purely deterministic;
-  `decision` combines resolved substantive decision cards (excluding tool permission prompts) with asynchronous
-  background model judgments (`timeline.importance`, read-only child purpose under `inbox.triage`) for user
-  direction-setting, pivots, vetoes, and corrections; `conclusion` comes from background model judgments cached in
-  Postgres `timeline_turn_judgments` (keyed by `(machine_id, session_id, history, item_id)` with content hash and
-  prompt version so rewind and in-place edits invalidate automatically). When opening an older Assistant conversation
-  with unjudged recent turns, reads return immediately with optional `highlights_pending: true` and trigger a
-  non-blocking batched backfill of up to the most recent 40 turns, emitting `timeline_highlights` when ready. Legacy
-  Phase 1 marks (`error`, `interrupted`, `delivered`, `changed_files`) are no longer emitted and are stripped by
-  manager-side sanitization from un-upgraded Phase 1 nodes. Visible non-user turns that carry an active importance mark
-  enter with their `origin`, and `preview=<seq>:<id>&highlights=1` serves excerpts for those positions. When
-  `highlights=1` is omitted, servers and nodes perform no highlight scan. Older clients ignore unknown fields. When a
-  starred snapshot carries optional `seq` (`StarInput.seq`), the manager overlay maps starred replies onto their
-  enclosing turn (`inputs[i].seq <= star.seq < inputs[i+1].seq`) even for cold, non-persisted node sessions, while
-  durable `conversation_items` metadata and positional `source_fingerprint` proofs stay authoritative whenever durable
-  rows exist.
+  `scheduled_task`, `conversation`, `extension`, `system`; omitted for genuine user inputs). `needs_you` (live
+  owner-facing pending interactions and open owner-waiting task plans — excluding supervisor `pending_review` to-dos,
+  auto-started or worker plans, and `Delegating`/internal/claimed/mirrored cards) and `starred` (user stars) are purely
+  deterministic; `decision` combines decision cards answered directly by the owner (excluding `task_plan` / `plan`
+  feeds, `task_review`, supervisor/assistant-answered cards, deadline defaults, cancellations, dismissals, and tool
+  permission prompts) with asynchronous background model judgments (`timeline.importance`, read-only child purpose
+  under `inbox.triage`) for user direction-setting, pivots, vetoes, and corrections; `conclusion` comes from background
+  model judgments cached in Postgres `timeline_turn_judgments` (keyed by `(machine_id, session_id, history, item_id)`
+  with content hash and prompt version so rewind and in-place edits invalidate automatically). Combined
+  `decision`/`conclusion` density is capped at `<= 10%` (`max(1, baseTurns / 10)` so short conversations keep at least
+  one), with `needs_you` and `starred` exempt. When opening an older Assistant conversation with unjudged recent turns,
+  reads return immediately with optional `highlights_pending: true` and trigger a non-blocking batched backfill of up
+  to the most recent 40 turns, tracking unjudgeable/unreachable turns per `(machine, session, history)` so backfill
+  converges without repeating `timeline_highlights` broadcasts. Legacy Phase 1 marks (`error`, `interrupted`,
+  `delivered`, `changed_files`) are no longer emitted and are stripped by manager-side sanitization from un-upgraded
+  Phase 1 nodes. Visible non-user turns that carry an active importance mark enter with their `origin`, and
+  `preview=<seq>:<id>&highlights=1` serves excerpts for those positions. When `highlights=1` is omitted, servers and
+  nodes perform no highlight scan. Older clients ignore unknown fields. When a starred snapshot carries optional `seq`
+  (`StarInput.seq`), the manager overlay maps starred replies onto their enclosing turn
+  (`inputs[i].seq <= star.seq < inputs[i+1].seq`) even for cold, non-persisted node sessions, while durable
+  `conversation_items` metadata and positional `source_fingerprint` proofs stay authoritative whenever durable rows
+  exist.
 - **Previews.** Repeat `preview=<seq>:<item id>` for 1–16 distinct positions returned by the index. Percent-encode
   the value, including any `#` in the ID. The first colon separates the sequence from the opaque ID. Missing,
   automated (unless `highlights=1` is set) and stale positions are omitted. Excerpts use the same 100- and 180-code-point limits as the legacy
@@ -5669,7 +5675,7 @@ hub → node requests:
 | `plugin.node.have` / `plugin.node.put.begin` / `.chunk` / `.commit` | the plugin's package on this computer (`docs/extensions/extensions.md` ("Programs running on computers")): `{id, version, digest}` → `{have}`; `begin {id, version, digest, size}` → `{upload_id}`, `chunk {upload_id, offset, data}` (in order, 1 MB), `commit {upload_id}`: verifies sha256 and unpacks into `~/.persona/plugins/<id>/<version>/` |
 | `plugin.node.start` / `plugin.node.stop` | `start {id, name, version, command, args?, env?, rpc, http?, keep, lease_seconds, init}` → `{id, version, state, error?}`: starts it (if identical to what is running, leaves it alone and just renews the lease; if a new version doesn't come up within 30 seconds, rolls back to the previous version and reports an error). `init` is the program's `initialize` (config, secrets sent to the computer, never written to disk). `stop {id}` |
 | `plugin.node.sync` / `plugin.node.renew` / `plugin.node.status` | `sync {programs: [{id, version, digest}], installed: [id]}` → `{programs: [state]}`: those not in `programs` are stopped and their packages deleted; those not in `installed` are deleted along with their data. `renew {ids, lease_seconds}`; `status` → `{programs}` |
-| `agent.skills.apply` | `{skills: [{name, plugin, digest, files?, programs?}]}` → `{need: [name]}`: the whole set of extension skills the Agents Persona starts on this computer get (`skills[].agents`, `docs/extensions/extensions.md` ("Skills for Agents on every computer")). `digest` is the skill's `p2-` digest; `files` (slash path → base64 contents) come only for a skill the node named in `need`, one skill per call; `programs` name its programs for this platform, at `bin/<name>`. A skill not listed is removed, `[]` removes them all, `null` changes nothing. The node keeps only files that hash to the digest, answers the listed skills it lacks (or whose copy no longer hashes) in `need`, keeps the files that come aside, and only when a call leaves nothing in `need` replaces its kept set with the listed one and writes the next plugin version (so a round makes one version, and a round that stops halfway changes nothing the Agents load); a set it refuses as a whole (a name or path that is not one) changes nothing and is the call's error. Only to a node that announces `agent_skills_v1` |
+| `agent.skills.apply` | `{skills: [{name, plugin, digest, files?, programs?, granted?}]}` → `{need: [name]}`: the whole set of extension skills the Agents Persona starts on this computer get (`skills[].agents`, `docs/extensions/extensions.md` ("Skills for Agents on every computer")). `digest` is the skill's `p2-` digest; `files` (slash path → base64 contents) come only for a skill the node named in `need`, one skill per call; `programs` name its programs for this platform, at `bin/<name>`. `granted: true` says the manager grants the skill the place of the built-in skill of its name (only the official office package's `persona-office`, `docs/assistant/office.md` ("From the office extension")); the node takes it only for the extension and programs its own table names, and a node before it ignores the field and keeps the built-in. A skill not listed is removed, `[]` removes them all, `null` changes nothing. The node keeps only files that hash to the digest, answers the listed skills it lacks (or whose copy no longer hashes) in `need`, keeps the files that come aside, and only when a call leaves nothing in `need` replaces its kept set with the listed one and writes the next plugin version (so a round makes one version, and a round that stops halfway changes nothing the Agents load); a set it refuses as a whole (a name or path that is not one) changes nothing and is the call's error. Only to a node that announces `agent_skills_v1` |
 | `plugin.node.dial` | `{id, plugin}` → `{}`: connects to this plugin program's HTTP socket and opens a stream `id` (after that, bytes flow over `stream.*` events, same as `port.dial`); if the program isn't running or doesn't serve HTTP it returns `code: not_running` |
 | `plugin.node.call` | `{id, method, params?}` → the program's answer: a plugin protocol method (programs on the hub call it via `nodes.call`); if the program isn't running it returns `code: not_running` |
 | `port.dial` | `{id, port, keep_awake?, pair?, link?, attach?, stream_version?}` → `{}`, `{stream_version: 1}` for negotiated directional EOF, or `{link: 1}` when it opened a screen session for 5900 with `pair` (`link`; `attach` rejoins a live one without dialing, else `session_gone`; [computer-use.md](../extensions/computer-use.md) "Live screen routes (#6398)"). Dials this local port (the address it was bound to at scan time, otherwise 127.0.0.1 then ::1; local only) and opens stream `id`. If nothing is listening, it returns `code: port_gone`. Both sides pass bytes over the `stream.*` events below. On a Mac a paired 5900 stream is also read for the phone's pixel scroll records (RFB client message type 200), which never reach Screen Sharing ([computer-use.md](../extensions/computer-use.md) "Pixel scrolling (#7775)") |
@@ -6042,6 +6048,12 @@ The assistant's dedicated one-way events `kb.changed {kind,id,what}` and `kb.for
 - Assistant → hub: `device.call`, `app.call` → the result as is; `notify.request {notification}` → `{ok:true}` (when push grading held the push: `{ok:true,held:true,reason}`, the reason being the same intercept reason as `GET /api/v1/push/intercepts`; for kind `assistant` and `done` also `devices`, how many devices it was handed to now, `kept` when offline devices keep it for their next connection, and with `devices` 0 and nothing held `reason` `no_device` or `filtered`, as `POST /api/v1/notify`; an older hub, a card's push, a reply reminder and a decision have no `devices`; the assistant's `notify_user` shows all of it to the model, [server.md](../server/server.md) "Push grading"; a notification `id` the hub took from that manager within two hours, recorded in its database, is not delivered again); `manager.outbox {items:[{id, at, notification | message}]}` → `{done:[id…]}`: what the manager kept while the hub was away, oldest first, sent after it reported its state on the connection, each id delivered once per manager and only about its own machines, sessions and cards (an older hub answers `unknown_method`; `docs/operations/hub-restart.md` ("The manager while the hub is away")); `manager.snapshot` → `{ok,seq}` (the snapshot carries `profile`: the parts of the assistant's settings the hub's own features need; the hub keeps the last one); one-way event `manager.status {pending_restart}` (live roster status update for `pending_restart`, pushing `{"type":"managers"}` when it changes; dropped by older hubs); one-way event `ws.broadcast` (see below).
   Added 2026-11-04: `device.call` hands the node `assistant.prepare`, `assistant.warm`, `assistant.memory`, `assistant.compact`, `assistant.handoff`, `launchers.list`, `launchers.probe` (`devices.list` gained `kind`, `data_dir`), and `assistant.start`, which the hub answered itself, was removed;
   `app.call` gained `models.record`, `models.save`, `models.apply_picked`, `models.launchers`, `models.launcher_check`, `kb.dirs`, `connectors.signed_in`, `plugins.assistant`, `plugins.skills_need`, `settings.list`, and `models.assistant_send` was removed.
+  `plugins.assistant {machine_id}` → `{instructions, skills: [{name, plugin, digest, files?, programs?, granted?}]}`, the
+  skills the assistant passes on as `assistant.prepare`'s `plugin_skills` (`docs/extensions/extensions.md` ("Assistant")).
+  `granted` (#16265) is the same as on `agent.skills.apply`: the skill takes the built-in's place
+  (`docs/assistant/office.md` ("From the office extension")). A grant taken or withdrawn counts as a change, so the next
+  prepare sends it even when the skill's digest is the same; a manager before it sends none, and a node before it keeps
+  the built-in.
   `connectors.lark_reply` reads only an explicitly bound named-person Lark topic through the configured built-in reader:
   `connectorwire.LarkReplyWatch` (source, brand, app/account/person OpenIDs, chat/topic and request message IDs) returns
   `connectorwire.LarkReplyObservation` (echoed checked identity, request/reply identity and provider-time bounds,
@@ -6618,7 +6630,7 @@ in plan order (a task without `todo_id` did not start and has no link); no extra
 //          "waiting":[{"id":"<card id>","title":"what the card asks (a line, in the hub's language)","from":"who asked","link"?:"<web page>","machine_id"?,"session_id"?,"waited_s":4800,"nudged"?:true}],
 //          "failed":[{"kind":"task|routine","id","ref"?,"title","at","why"?,"skipped"?}],"failed_total":3,       // as in today.failed: what didn't go through in the last `hours` hours, newest first, at most 8
 //          "done":[{"id":"<to-do id>","title","at"}],"done_total":12,                                           // to-dos closed in that window, newest first, at most 10 (those waiting to be verified are under accept only)
-//          "accept":[{"id":"<to-do id>","title","detail"?:"what changed","from"?,"link"?,"waited_s","asked_at":"…","verdict"?:"the verdict line","outcome"?:"done|cannot|decide","recommend"?:"…"}],  // to-dos waiting to be verified, or whose conclusion waits for the owner, the longest waiting first
+//          "accept":[{"id":"<to-do id>","title","detail"?:"what changed","from"?,"link"?,"waited_s","asked_at":"…","handled"?:true,"verdict"?:"the verdict line","outcome"?:"done|cannot|decide","recommend"?:"…"}],  // to-dos waiting to be verified, or whose conclusion waits for the owner, the longest waiting first. On reads, handled:true means that exact round has ended.
 //          "later"?:[{"id":"<question id>","title":"what was asked (a line)","from"?,"link"?:"<the Agent's chat>","machine_id"?,"session_id"?,"waited_s"}],"later_total"?:3,  // questions Agents left for a briefing (urgent false), the oldest first, at most 10; both left out when the queue is empty; the Handled button posts the id to POST /api/v1/later/{id}/handled
 //          "progress":[{"id":"<to-do id>","title","stage"?:"plan|develop|review|merge|deploy|verify","stage_kind"?:"code|general"}],"progress_total":2,  // open to-dos whose Agents are working, the longest open first, at most 8
 //          "setup"?:[{"id":"delegate|standing_authorizations|task_trust|triage_decide|triage_auto_continue|triage_wake|leaders|review_sample|independent_review|supervisor_tier",
@@ -7938,7 +7950,7 @@ are stable and independent of transport IDs and engine workspace IDs.
 | --- | --- |
 | `task.workspace.capabilities` | Read-only probe → `{capability: "task_workspace_v1", start?, empty_repositories?, local_git?}`. |
 | `task.workspace.prepare` | Adopt or resume the exact saved naming plan and operation. Returns actual repository paths, Git locations, frozen source commits, phases and structured errors. A local source carries an optional `local` object on its preparation repository and is valid only with one repository at the root. An empty container verifies ownership of the task root before ready. |
-| `task.workspace.inspect` | Read-only physical observation. It does not fetch, reset, repair or adopt an unrelated directory. |
+| `task.workspace.inspect` | Read-only physical observation. It does not fetch, reset, repair or adopt an unrelated directory. Optional `check_idle: true` asks the Node to check root identity, running Agents and files outside planned repositories. `idle_checked: true` acknowledges the extra checks. The Manager also checks the repository results and confirms prior uses and launches are released before replacing a head on another computer. |
 | `task.workspace.cancel` | Prevent the operation from preparing again; retain physical resources. |
 | `task.workspace.cleanup` | Explicit worktree cleanup using `force?` and `delete_branch?`, both false by default. Returns removed flags and retained Git paths. |
 | `task.workspace.acquire` | Register `use_id` against ready resources after physical inspection; prevent cleanup. |
@@ -8098,6 +8110,42 @@ request, including the original epoch; it must not read a new epoch and silently
 create a second operation. Registered runtime identity is part of a segment's
 opaque engine identity, so two runtimes embedding the same engine are distinct
 execution paths. Unknown engine kinds or identity suffixes are rejected.
+
+### Direction conversation clearing
+
+A full-access client sends `POST /api/v1/assistant/conversations/{id}/clear` with `{machine_id, operation_id,
+expected_epoch, confirmation_token?}`. The conversation must be an active direction lead. Its public machine and
+conversation IDs remain the routing keys for tasks, follow-ups, history and links. Read the epoch from the same
+`/segments` resource used by explicit switches. Its optional `direction_clear` field indicates current eligibility and Node support.
+A new attempt uses a new operation ID. A transport retry uses the
+original ID and epoch. Repeat the POST to read the current phase of an operation accepted for processing.
+
+- HTTP 200 with `phase: "accepted"` reports the committed empty segment, the current `epoch` and `history`, `clear_floor_seq` and `clear_floor_at`.
+  That receipt stays accepted if a later input fails. The new segment uses the direction’s current execution and
+  supervision policy. Its first input gets current direction context without a transcript handoff.
+- HTTP 202 with an operation phase reports work awaiting preparation, activation or reconciliation. Keep the same
+  operation ID and epoch on retry. While the operation is unfinished the manager holds undelivered inputs and
+  defers due follow-ups that continue in this conversation.
+- HTTP 409 returns `code` and `message`, with `state` when the manager has a current Node observation.
+  `segment_confirmation_required` also sends an opaque `confirmation_token` and `state.turn_id` / `state.expires_at`.
+  When the user confirms that turn, repeat the POST with the same operation ID and epoch plus the token.
+  A token is bound to one physical session and turn. An expired token or a changed turn requires a new preflight.
+  Pending questions and approvals block clearing. The other turn refusals above are relayed to the client.
+  `segment_clear_unsupported` means the active node needs an update. `segment_clear_ineligible` means this action
+  is unavailable for that conversation. `segment_clear_epoch_changed` means the client should refresh the conversation.
+
+The transcript generation changes when a clear commits. HTTP item pages, user-input indexes, and WebSocket `items`
+frames then include `clear_floor_seq`. The boundary is an exclusive lower bound for default item reads. A cleared,
+empty segment returns no items and a zero-width span at the boundary. Discard cached items and cursors when the
+logical history generation changes. A reconnect with an older cursor resumes at the boundary.
+
+To page above the boundary, explicitly request `include_before_clear=1&before_seq=<clear_floor_seq + 1>` on the
+existing items endpoint and continue using the returned page boundaries. Send `include_before_clear=1` with
+`user_inputs=1` when the expanded navigation index is needed. Targeted item and navigation window requests still
+resolve older links through the public conversation. The conversation feed defaults to items created after the clear.
+Its `before_clear=1` mode pages earlier cards using the existing feed cursor. Keep that mode on continuation requests.
+The feed response includes `clear_floor_at` after a clear commits. The views, view actions, and inline card keys in the feed
+snapshot follow the same window. An explicitly addressed card retains its original identity.
 
 ### Cache keepalive fields (#12786)
 
