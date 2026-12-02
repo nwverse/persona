@@ -228,7 +228,7 @@ test('a wedged prompt surfaces an error and the next send can recycle ACP', asyn
   const row = () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === pid)
   await until('timeout published', () => row()?.turn_error?.includes('prompt inactive'), SLOW)
   assert.notEqual(row().status, 'working')
-  assert.equal(idle(), true)
+  await until('timed-out turn finishes recycling ACP', idle, SLOW)
   await n.peer.call('session.send', { session_id: pid, text: 'reply' })
   await until('next prompt completes', () => row()?.last_text === 'Finished.', SLOW)
   assert.equal(row().turn_error, undefined)
@@ -844,7 +844,7 @@ test('permission cards forward always_label, honor always responses, and never s
     assert.deepEqual(permissionAnswers(record)[0].result, cancelled)
   })
 
-  await t.test('detached pending permission resumes the same approval before running a queued clarification', async (t) => {
+  await t.test('detached pending permission consumes a fresh grant before running a queued clarification', async (t) => {
     const { n, record, start } = await agyRuntime(t, { node: { features: ['prefer_running', 'assistant_command_gate'] } })
     const askSpec = {
       toolCall: { name: 'run_command', rawInput: { CommandLine: `ol POST /conversations/c1/messages '{"text":"clarify"}'` } },
@@ -859,13 +859,22 @@ test('permission cards forward always_label, honor always responses, and never s
     const queued = await n.peer.call('session.send', { session_id: pid, text: 'reply', assistant: true })
     assert.deepEqual(queued, { ok: true, queued: true })
     const approvalGate = Promise.withResolvers()
-    n.resolve = () => approvalGate.promise
-    pendingGate.resolve({ dismiss: true, pending: true, approval_id: n.asked[0].id, message: 'Owner asked a question.' })
+    const original = n.asked[0]
+    n.resolve = ({ id, continue_approval_id, ...call }) => {
+      if (id === original.id) return approvalGate.promise
+      assert.deepEqual({ ...call, id: original.id }, original)
+      assert.equal(continue_approval_id, original.id)
+      assert.equal(n.asked.length, 3)
+      return { allow: true, approval_id: original.id }
+    }
+    pendingGate.resolve({ dismiss: true, pending: true, approval_id: original.id, message: 'Owner asked a question.' })
     await until('same approval waits again', () => n.asked.length === 2, SLOW)
     assert.equal(n.asked[0].id, n.asked[1].id)
     assert.equal(permissionAnswers(record).length, 0)
     assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
-    approvalGate.resolve({ allow: true })
+    approvalGate.resolve({ dismiss: true, approval_id: original.id, reason: 'detached_approved' })
+    await until('ACP permission consumes the grant', () => permissionAnswers(record).length === 1, SLOW)
+    assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
     const prompts = () => received(record).filter((m) => m.method === 'session/prompt')
     await until('queued clarification question runs next', () => prompts().length === 2, SLOW)
     assert.deepEqual(prompts()[1].params.prompt, [{ type: 'text', text: 'reply' }])

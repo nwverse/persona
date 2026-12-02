@@ -18,8 +18,8 @@ async function fixture(t, options = {}) {
   t.after(async () => { await runtime.stop(); rmSync(dir, { recursive: true, force: true }) })
   runtime.start(); await n.ready
   const calls = () => readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
-  const start = prompt => n.peer.call('session.start', { cwd: dir, prompt, permission_mode: 'bypassPermissions' })
-  return { n, calls, start, runtime }
+  const start = (prompt, permission_mode = 'bypassPermissions') => n.peer.call('session.start', { cwd: dir, prompt, permission_mode })
+  return { n, calls, start, runtime, modePath: join(agyDir, 'brain', raw, '.persona-permission-mode') }
 }
 const shapes = [
   { name: 'exit_plan_mode', rawInput: { plan: '# Plan\nRun checks' } },
@@ -42,6 +42,18 @@ for (const [i, toolCall] of shapes.entries()) test(`native plan approval: ${tool
   assert.equal(n.asked[0].kind, 'plan'); assert.equal(n.asked[0].tool_name, 'ExitPlanMode'); assert.equal(n.asked[0].plan, '# Plan\nRun checks')
   assert.deepEqual(calls().find(m => m.id?.startsWith?.('perm-')).result, { outcome: { outcome: 'selected', optionId: 'once' } })
 })
+for (const [mode, native] of Object.entries({ auto: 'auto', acceptEdits: 'accept-edits', bypassPermissions: 'accept-edits', default: 'default' })) test(`native plan approval switches to ${mode} before execution`, { timeout: 15_000 }, async t => {
+  const { n, calls, start, modePath } = await fixture(t)
+  n.resolve = () => ({ approve: true, mode })
+  await start(`ask-full ${JSON.stringify({ toolCall: shapes[0], endOnAnswer: true })}`, 'plan')
+  await until('plan answered', () => calls().some(m => m.id?.startsWith?.('perm-')), 10_000)
+  const messages = calls()
+  const prompt = messages.findIndex(m => m.method === 'session/prompt')
+  const answer = messages.findIndex(m => m.id?.startsWith?.('perm-'))
+  assert.deepEqual(messages.slice(prompt + 1, answer).filter(m => m.method === 'session/set_mode').map(m => m.params.modeId), [native])
+  assert.equal(messages[answer].result.outcome.optionId, 'allow')
+  assert.equal(readFileSync(modePath, 'utf8').trim(), mode)
+})
 for (const field of ['feedback', 'message']) test(`plan refusal returns ${field} to the agent`, { timeout: 15_000 }, async t => {
   const { n, calls, start } = await fixture(t)
   n.resolve = () => ({ approve: false, [field]: '  Include validation  ' })
@@ -49,6 +61,13 @@ for (const field of ['feedback', 'message']) test(`plan refusal returns ${field}
   await until('feedback follow-up', () => calls().filter(m => m.method === 'session/prompt').length === 2, 10_000)
   assert.equal(calls().find(m => m.id?.startsWith?.('perm-')).result.outcome.optionId, 'reject')
   assert.deepEqual(calls().filter(m => m.method === 'session/prompt')[1].params.prompt, [{ type: 'text', text: '（没有执行）Include validation' }])
+})
+
+test('URL elicitation requires an HTTP(S) URL with a host', () => {
+  for (const url of ['file:///tmp/confirm', 'javascript:void(0)', 'ftp://example.com', 'http://', 'https://?confirm', '/confirm', '']) {
+    assert.equal(mapElicitationRequest({ mode: 'url', url }), null, url)
+  }
+  assert.equal(mapElicitationRequest({ mode: 'url', url: 'http://example.com' }).url, 'http://example.com')
 })
 
 for (const action of ['accept', 'decline', 'cancel']) test(`URL elicitation: ${action}`, { timeout: 15_000 }, async t => {

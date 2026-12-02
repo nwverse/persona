@@ -35,7 +35,8 @@ const (
 	agyPresenceActiveWindow = time.Minute
 	// agyExportSettleWindow is how long after the companion finishes work on a conversation its own transcript export
 	// may still update the transcript file (matches the Antigravity companion's exportSettleTimeoutMs).
-	agyExportSettleWindow = 15 * time.Second
+	agyExportSettleWindow   = 15 * time.Second
+	agyPresenceProbeTimeout = 2 * time.Second
 )
 
 // agyLockState is what the node can tell about presence/<conversation>.lock without taking flock.
@@ -90,7 +91,9 @@ func agyPresenceSession(pid int) *host.AgentSession {
 	if pid <= 0 {
 		return nil
 	}
-	if id := agyPresenceOf(pid); id != "" {
+	ctx, cancel := context.WithTimeout(context.Background(), agyPresenceProbeTimeout)
+	defer cancel()
+	if id := agyPresenceOf(ctx, pid); id != "" {
 		return &host.AgentSession{Source: agyPresenceSource, Agent: agyAgent, Kind: "id", Value: id}
 	}
 	return nil
@@ -110,18 +113,21 @@ func agyPresenceForPane(ctx context.Context, h host.Host, pane string) *host.Age
 	if h == nil || pane == "" || !agyPresenceScanSupported() {
 		return nil
 	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, agyPresenceProbeTimeout)
+	defer cancel()
 	pids, err := h.PaneProcesses(pctx, host.ParsePane(pane))
-	cancel()
 	if err != nil || len(pids) == 0 {
 		return nil
 	}
 	found := ""
 	for _, pid := range pids {
+		if pctx.Err() != nil {
+			return nil
+		}
 		if pid <= 0 {
 			continue
 		}
-		id := agyPresenceOf(pid)
+		id := agyPresenceOf(pctx, pid)
 		if id == "" || !uuidRe.MatchString(id) {
 			continue
 		}
@@ -130,7 +136,7 @@ func agyPresenceForPane(ctx context.Context, h host.Host, pane string) *host.Age
 		}
 		found = id
 	}
-	if found == "" {
+	if found == "" || pctx.Err() != nil {
 		return nil
 	}
 	return &host.AgentSession{Source: agyPresenceSource, Agent: agyAgent, Kind: "id", Value: found}

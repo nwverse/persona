@@ -6,12 +6,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-const agyLsofTimeout = 2 * time.Second
 
 // agyRunLsof reports process exit codes separately from execution and context errors.
 var agyRunLsof = func(ctx context.Context, args ...string) ([]byte, int, error) {
@@ -25,9 +22,7 @@ var agyRunLsof = func(ctx context.Context, args ...string) ([]byte, int, error) 
 	return out, 0, err
 }
 
-func agyPresenceLocks(pid int) string {
-	ctx, cancel := context.WithTimeout(context.Background(), agyLsofTimeout)
-	defer cancel()
+func agyPresenceLocks(ctx context.Context, pid int) string {
 	out, code, err := agyRunLsof(ctx, "-p", strconv.Itoa(pid), "-Fn")
 	if err != nil || code != 0 {
 		return ""

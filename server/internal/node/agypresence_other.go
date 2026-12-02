@@ -2,10 +2,13 @@
 
 package node
 
-import "os"
+import (
+	"context"
+	"os"
+)
 
 // agyPresenceLocks leaves the terminal's conversation unknown on platforms without an open-file probe.
-func agyPresenceLocks(pid int) string { return "" }
+func agyPresenceLocks(context.Context, int) string { return "" }
 
 // agyPresenceLockState reports only whether the presence file exists so the caller uses the non-locking fallback.
 func agyPresenceLockState(path string) agyLockState {

@@ -1975,6 +1975,7 @@ runs its whole session without a lock if that fails (#14561). On Linux, read `/p
 inode; on macOS, ask `fcntl(F_GETLK)`, which reports another process's flock as a conflicting write lock and takes
 none (#18988: the fallback missed a terminal agy idle for over a minute); elsewhere fall back to the presence file plus
 recent transcript writes by another process.
+On macOS, share the pane process lookup deadline with every foreground PID's `lsof` probe so multiple PIDs share one timeout.
 Calls that drive the conversation go to the pane, or are refused (`agy_in_terminal`) while held. So every engine that can
 run agy must list it as a pane and learn the pane's conversation: Orca did neither, and every message to an agy open in
 an Orca terminal was refused (#16531).
