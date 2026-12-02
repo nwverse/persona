@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type highlightRequestParams struct {
@@ -168,12 +169,20 @@ type highlightPlansStore interface {
 }
 
 // overlayTimelineHighlights merges manager-owned signals (pending confirmations, open task plans,
-// pending-review to-dos, starred messages, historical resolved interactions, and assistant feed items)
-// onto a highlights=1 UserInputIndex. It also ensures older nodes still receive manager-side marks.
+// pending-review to-dos, starred messages, substantive resolved interactions, and cached background
+// importance judgments) onto a highlights=1 UserInputIndex, strips legacy Phase 1 noise marks from
+// older nodes during rolling upgrades, and schedules non-blocking on-demand backfill for recent turns.
 func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, session string, raw json.RawMessage) json.RawMessage {
 	var index proto.UserInputIndex
 	if json.Unmarshal(raw, &index) != nil || len(index.Inputs) == 0 {
 		return raw
+	}
+
+	// 0. Rolling-upgrade sanitization: strip legacy error/interrupted/delivered marks and changed_files
+	// emitted by un-upgraded Phase 1 nodes so upgrading Manager alone eliminates process noise.
+	for i := range index.Inputs {
+		index.Inputs[i].Marks = proto.SanitizeHighlightMarks(index.Inputs[i].Marks)
+		index.Inputs[i].ChangedFiles = 0
 	}
 
 	pending := s.pendingInteractionsForSession(machine, session)
@@ -239,7 +248,7 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 		index.Inputs[idx].Marks = proto.MergeHighlightMarks(index.Inputs[idx].Marks, mark)
 	}
 
-	// 1. Starred messages (P2): exact ID match or durable conversation_items seq mapping.
+	// 1. Starred messages (manual zero-noise layer): exact ID match or durable conversation_items seq mapping.
 	if len(stars) > 0 {
 		byID := make(map[string]int, len(index.Inputs))
 		for i, pos := range index.Inputs {
@@ -265,7 +274,7 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 		}
 	}
 
-	// 2. Active pending confirmations, open TaskPlans, and pending_review Todos (P0).
+	// 2. Active pending confirmations, open TaskPlans, and pending_review Todos (P0: needs_you).
 	alreadyHasNeedsYou := false
 	for _, pos := range index.Inputs {
 		if slices.Contains(pos.Marks, proto.MarkNeedsYou) {
@@ -286,7 +295,7 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 		addMark(turnIndexForTime(at, true), proto.MarkNeedsYou)
 	}
 
-	// 3. Historical resolved interactions (P3) & assistant_feed items (P3 / P4) when turn timestamps are known.
+	// 3. Historical resolved substantive decision interactions & plan/answered feed items.
 	if hasTurnTS {
 		if ist, ok := s.store().(highlightInteractionsStore); ok {
 			if recs, err := ist.Interactions(ctx, machine, session, 200); err == nil {
@@ -304,13 +313,55 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 					switch row.Kind {
 					case "plan", "answered":
 						addMark(turnIndexForTime(row.At, false), proto.MarkDecision)
-					case "report", "review", "view", "brief":
-						addMark(turnIndexForTime(row.At, false), proto.MarkDelivered)
 					}
 				}
 			}
 		}
 	}
+
+	// 4. Cached background model importance judgments (decision / conclusion) + non-blocking 40-turn backfill.
+	if jst, ok := s.store().(timelineTurnJudgmentStore); ok && index.History != "" {
+		if judged, err := jst.TimelineTurnJudgments(ctx, wireids.MachineID(machine), wireids.SessionID(session), index.History); err == nil {
+			for i, pos := range index.Inputs {
+				if row, hit := judged[proto.UserInputItemID(pos.ID)]; hit && row.PromptVersion == timelineImportancePromptVer {
+					for _, mark := range filterModelImportanceMarks(row.Marks) {
+						addMark(i, mark)
+					}
+				}
+			}
+			if s.timelineHighlightsEnabled(ctx) && s.isTimelineImportanceEligible(ctx, machine, session) {
+				var tailIDs []proto.UserInputItemID
+				for _, pos := range index.Inputs {
+					if pos.Origin == "" && pos.ID != "" {
+						tailIDs = append(tailIDs, proto.UserInputItemID(pos.ID))
+					}
+				}
+				if len(tailIDs) > timelineImportanceBackfillMax {
+					tailIDs = tailIDs[len(tailIDs)-timelineImportanceBackfillMax:]
+				}
+				var missing []proto.UserInputItemID
+				for _, id := range tailIDs {
+					if row, hit := judged[id]; !hit || row.PromptVersion != timelineImportancePromptVer {
+						missing = append(missing, id)
+					}
+				}
+				if len(missing) > 0 && s.maybeEnqueueTimelineBackfill(ctx, machine, session, index.History, missing) {
+					index.HighlightsPending = true
+				}
+			}
+		}
+	}
+
+	// 5. Drop non-user turns whose legacy marks were stripped and carry no current importance mark.
+	filtered := index.Inputs[:0]
+	for _, pos := range index.Inputs {
+		if pos.Origin != "" && len(pos.Marks) == 0 {
+			continue
+		}
+		filtered = append(filtered, pos)
+	}
+	index.Inputs = filtered
+	index.Total = len(index.Inputs)
 
 	encoded, err := json.Marshal(index)
 	if err != nil {
@@ -321,6 +372,10 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 
 func isHighlightHistoricalDecision(rec db.InteractionRecord) bool {
 	if rec.Interaction.FoldedUnder != "" || rec.Interaction.FoldedSide != "" {
+		return false
+	}
+	// Tool permission approvals are routine execution grants, not direction decisions.
+	if rec.Interaction.Kind == proto.IxPermission {
 		return false
 	}
 	resolved := rec.Status == "resolved" || (rec.Status == "expired" && rec.Resolution != nil && rec.Resolution.Late)
