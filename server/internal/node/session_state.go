@@ -23,12 +23,13 @@ type stateFile struct {
 	// it only after persist returns; neither n.mu nor mu is held across persist. Node recovery/ultracode writers take
 	// their recoveryPersistMu / ultracodeState.persistMu before this lock (releasing n.mu after their own snapshots),
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
-	persistMu    sync.Mutex
-	mu           sync.Mutex
-	Sessions     map[string]sessionState `json:"sessions"`
-	olderStarts  map[string]bool
-	startAliases map[string]string
-	persist      func(id string, v sessionState)
+	persistMu             sync.Mutex
+	mu                    sync.Mutex
+	Sessions              map[string]sessionState `json:"sessions"`
+	olderStarts           map[string]bool
+	startAliases          map[string]string
+	provisionalGuestRooms map[string]string
+	persist               func(id string, v sessionState)
 	// loading: the hub's copy has yet to come (Serve opens it before loadState runs, which closes it). Until then a
 	// session missing from Sessions may still be Persona's. Nil once loaded.
 	loading chan struct{}
@@ -706,7 +707,36 @@ func (s *stateFile) put(id string, v sessionState) bool {
 	return false
 }
 
-// delete removes session id from in-memory state (used when permanently deleting a meeting room).
+// setProvisionalGuestRoom remembers runtime session id -> deterministic room id in memory only during an in-flight
+// guest session.start (before post-start verification promotes it into persisted GuestRoomID).
+func (s *stateFile) setProvisionalGuestRoom(id, roomID string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if roomID == "" {
+		delete(s.provisionalGuestRooms, id)
+		return
+	}
+	if s.provisionalGuestRooms == nil {
+		s.provisionalGuestRooms = map[string]string{}
+	}
+	s.provisionalGuestRooms[id] = roomID
+}
+
+func (s *stateFile) provisionalGuestRoom(id string) string {
+	if s == nil || id == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.provisionalGuestRooms[id]
+}
+
+// delete removes session id from in-memory state (used when permanently deleting or aborting a guest meeting room).
+// When the session already had a persisted GuestRoomID, a cleared state.put is persisted so a subsequent state.load
+// cannot resurrect the deleted/aborted room mapping across node restarts.
 func (s *stateFile) delete(id string) {
 	if s == nil || id == "" {
 		return
@@ -714,6 +744,13 @@ func (s *stateFile) delete(id string) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
+	old, had := s.Sessions[id]
 	delete(s.Sessions, id)
+	delete(s.provisionalGuestRooms, id)
+	persist := s.persist
 	s.mu.Unlock()
+	if had && old.GuestRoomID != "" && persist != nil {
+		old.GuestRoomID = ""
+		persist(id, old)
+	}
 }

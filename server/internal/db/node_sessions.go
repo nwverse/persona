@@ -190,8 +190,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 				'is_subagent', COALESCE((settings.value->>'is_subagent')::boolean, false) OR $47::boolean,
 				'parent_session_id', COALESCE(NULLIF(settings.value->>'parent_session_id', ''), $48::text),
 				'parent_machine_id', COALESCE(NULLIF(settings.value->>'parent_machine_id', ''), $49::text),
-				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text),
-				'guest_room_id', COALESCE(NULLIF(settings.value->>'guest_room_id', ''), $51::text))
+				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text))
 			-- start_op_id is immutable once recorded: a later update carrying "" keeps the original op id.
 			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> '' AND $37::text = ''
 				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')

@@ -321,7 +321,9 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 	}
 	hubMu.Unlock()
 
-	// assistant.guest_delete closes the runtime session, removes state, and deletes the room directory.
+	// assistant.guest_delete closes the runtime session, clears persisted GuestRoomID, removes state, and deletes the room directory.
+	persisted := map[string]sessionState{}
+	n.state.persist = func(id string, v sessionState) { persisted[id] = v }
 	delAny, err := n.assistantGuestDelete(marshalTestJSON(t, map[string]any{
 		"dir":        guestMeetingDir + "/" + recID,
 		"session_id": runtimeID,
@@ -340,6 +342,14 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 	}
 	if _, exists := n.state.get(runtimeID); exists {
 		t.Fatalf("session state for %s still exists after delete", runtimeID)
+	}
+	if p, ok := persisted[runtimeID]; !ok || p.GuestRoomID != "" {
+		t.Fatalf("expected assistantGuestDelete to persist cleared GuestRoomID, got ok=%v state=%+v", ok, p)
+	}
+	reloaded := newState()
+	reloaded.merge(persisted)
+	if id, _, ok := reloaded.byGuestRoom(roomID); ok {
+		t.Fatalf("deleted guest room %q resurrected as %q after restart/merge", roomID, id)
 	}
 }
 
@@ -382,6 +392,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		n, hub := runtimeNode(t)
 		n.dir = filepath.Join(n.home, ".persona")
 		assistantHub(hub)
+		persisted := map[string]sessionState{}
+		n.state.persist = func(id string, v sessionState) { persisted[id] = v }
 		fr, _ := dialBuiltinAgyForInbox(t, n, "builtin-guest-escalated", map[string]any{"guest_isolation": true})
 		workerPID := spawnTestWorkerChild(t)
 		var closed []string
@@ -425,6 +437,11 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		}
 		if got := n.findGuestRoomSession(roomID); got != "" {
 			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after aborted start", roomID, got)
+		}
+		reloaded := newState()
+		reloaded.merge(persisted)
+		if id, _, ok := reloaded.byGuestRoom(roomID); ok {
+			t.Fatalf("aborted guest start resurrected GuestRoomID %q -> %q after restart/merge", roomID, id)
 		}
 	})
 

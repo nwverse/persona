@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -441,8 +442,10 @@ func (n *Node) guestMCPSessionID(id string) string {
 	if id == "" || n.state == nil {
 		return id
 	}
-	if st, ok := n.state.get(id); ok && len(st.Guest) > 0 && st.GuestRoomID != "" {
-		return st.GuestRoomID
+	if st, ok := n.state.get(id); ok && len(st.Guest) > 0 {
+		if roomID := cmp.Or(st.GuestRoomID, n.state.provisionalGuestRoom(id)); roomID != "" {
+			return roomID
+		}
 	}
 	return id
 }

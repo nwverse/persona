@@ -1388,10 +1388,12 @@ func (rh *RuntimeHost) attestSessionGuest(h *runtimeConn, params json.RawMessage
 		}
 		st.Guest = slices.Clone(rec.tools)
 		st.GuestKind = rec.kind
-		if rec.roomSessionID != "" {
-			st.GuestRoomID = rec.roomSessionID
-		}
 		n.state.put(p.SessionID, st)
+		if rec.roomSessionID != "" {
+			// Keep the deterministic room mapping provisional in memory until assistantSendRuntime verifies
+			// session.start succeeded, so an aborted start never leaves a resurrectable guest_room_id in Postgres.
+			n.state.setProvisionalGuestRoom(p.SessionID, rec.roomSessionID)
+		}
 	}
 	rh.reg.recordGuestAttested(rec, p.SessionID)
 	return map[string]any{"ok": true}, nil

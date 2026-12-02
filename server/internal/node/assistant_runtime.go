@@ -439,6 +439,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				st = persisted
 				known = true
 			}
+			if isGuest && n.state != nil {
+				if roomID := newIDFrom(ctx); roomID != "" {
+					st.GuestRoomID = roomID
+					n.state.put(id, st)
+					n.state.setProvisionalGuestRoom(id, "")
+				}
+			}
 		}
 		st.AwaitingFirstMessage = true
 		if supportsPolicy {
