@@ -424,6 +424,8 @@ type tasksState struct {
 	limitLooks     map[SessionRef]time.Time
 	recheckStopped bool
 	recheckTimers  map[*time.Timer]struct{}
+	recheckCtx     context.Context
+	recheckCancel  context.CancelFunc
 	recheckWG      sync.WaitGroup
 	reachAttempts  int
 	reachBackoff   time.Duration
