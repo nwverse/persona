@@ -229,6 +229,8 @@ def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
         yield "PlanStartView", f"{where}.expected.start", c["expected"]["start"]
+        if "covered_by" in c["expected"]:
+            yield "PlanTaskCoveredBy", f"{where}.expected.covered_by", c["expected"]["covered_by"]
 
 
 def prompt_caches():
@@ -254,6 +256,12 @@ def urgent_call_values():
     for where, c in domain_cases("urgent-call"):
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
+def map_tiles():
+    """(definition, sample) of every answer GET /api/v1/map-tiles gives for a manager.json map-tiles pins (#20774)."""
+    for c in cases("map-tiles/descriptors.json"):
+        yield "MapTiles", f"map-tiles/descriptors.json {c['name']}.expected.map_tiles", c["expected"]["map_tiles"]
+
+
 def hub_upgrade_statuses():
     for where, c in domain_cases("hub-upgrade"):
         if status := c["event"]["update"].get("upgrade"):
@@ -264,7 +272,7 @@ SAMPLES = {"agent-view.schema.json": agent_views, "collab.schema.json": collab_v
            "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections,
-           "machine-handoff.schema.json": machine_handoffs, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "recents.schema.json": recent_setups, "urgent-call.schema.json": urgent_call_values,
            "task-core.schema.json": functools.partial(task_contracts, "task-core"),
            "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),

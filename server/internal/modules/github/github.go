@@ -121,6 +121,7 @@ type Connector struct {
 	web       string
 	secrets   connectorwire.Secrets
 	dev       deviceLogin
+	devGen    uint64 // bumped on Reload, UseSecrets, forgetDevice, and committed device-store loads/saves
 	devLoaded bool
 	// devUnreadable: the last read of the secrets failed (the store is down, or the secret no longer opens).
 	devUnreadable bool

@@ -146,6 +146,9 @@ func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bo
 	if s.quietScheduledInput(ctx, machine, sess) {
 		return true
 	}
+	if _, quiet := s.quietRunTurn(ctx, machine, sess); quiet { // nothing to report (schedule_quiet.go)
+		return true
+	}
 	return s.quietTaskOwnFinish(ctx, sess)
 }
 

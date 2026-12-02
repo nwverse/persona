@@ -419,6 +419,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的", 0)
 	}
 	session := boundAsst
+	if n.guestOf(session) != nil {
+		return toolVisibilityDenied()
+	}
 	n.mu.Lock()
 	cwd := ""
 	p := n.procs[session]

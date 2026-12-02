@@ -414,4 +414,128 @@ describe("TaskWorkspaceDetailContext", () => {
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-children"] button')!.click());
     expect(onOpenTask).toHaveBeenCalledWith("todo_sub_1", "team-mgr");
   });
+
+  it("renders non-link chips instead of anchors for unsafe repository and delivery URLs", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          return json({
+            ...FULL_BOARD,
+            project_groups: [
+              {
+                key: "dir_release::mixed",
+                direction_id: "dir_release",
+                label: "Mixed Repos",
+                repositories: [
+                  { repo_id: "repo_bad_js", label: "bad/js" },
+                  { repo_id: "repo_bad_userinfo", label: "bad/userinfo" },
+                  { repo_id: "repo_ok", label: "example/safe" },
+                ],
+                todo_ids: ["todo_verify"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({ manager: "team-mgr", directions: [{ id: "dir_release", name: "Release" }] });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+          return json({
+            manager: "team-mgr",
+            repositories: [
+              { id: "repo_bad_js", name: "bad/js", url: "javascript:alert(1)" },
+              { id: "repo_bad_userinfo", name: "bad/userinfo", url: "https://user:pass@evil.example/repo" },
+              { id: "repo_ok", name: "example/safe", url: " https://github.com/example/safe " },
+            ],
+            catalog_revision: 1,
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/hierarchy/todo_verify") {
+          return json({ task_id: "todo_verify", part_of: "", children: [] });
+        }
+        return json({});
+      }),
+    );
+
+    const detail: TaskDetailsResponse = {
+      task: {
+        id: taskID("todo_verify"),
+        manager: taskManagerID("team-mgr"),
+        title: "Verify release" as never,
+        notes: "",
+        phase: "working",
+        created_at: "2026-12-01T08:00:00Z",
+        updated_at: "2026-12-01T11:00:00Z",
+        done_at: null,
+        quiet: false,
+        agents: [],
+      },
+      criteria: [],
+      rounds: [],
+      decisions: [],
+      links: [
+        {
+          id: "lk_bad_js",
+          kind: "github_pr",
+          external_ref: "bad#1",
+          role: "delivery",
+          label: "Bad JS PR",
+          url: "javascript:alert(1)",
+          created_at: "2026-12-01T09:00:00Z",
+          updated_at: "2026-12-01T09:00:00Z",
+        },
+        {
+          id: "lk_bad_rel",
+          kind: "github_pr",
+          external_ref: "bad#2",
+          role: "delivery",
+          label: "Single Slash PR",
+          url: "https:/admin",
+          created_at: "2026-12-01T09:00:00Z",
+          updated_at: "2026-12-01T09:00:00Z",
+        },
+        {
+          id: "lk_safe",
+          kind: "github_pr",
+          external_ref: "example/safe#42",
+          role: "delivery",
+          label: "Safe PR #42",
+          url: " https://github.com/example/safe/pull/42 ",
+          created_at: "2026-12-01T09:00:00Z",
+          updated_at: "2026-12-01T09:00:00Z",
+        },
+      ],
+    };
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceDetailContext
+          taskId="todo_verify"
+          manager="team-mgr"
+          detail={detail}
+          canWrite
+          onOpenTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+
+    const reposEl = host.querySelector('[data-testid="tw-detail-repos"]')!;
+    expect(reposEl.textContent).toContain("bad/js");
+    expect(reposEl.textContent).toContain("bad/userinfo");
+    expect([...reposEl.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/example/safe",
+    ]);
+
+    const deliveryEl = host.querySelector('[data-testid="tw-detail-delivery"]')!;
+    expect(deliveryEl.textContent).toContain("Bad JS PR");
+    expect(deliveryEl.textContent).toContain("Single Slash PR");
+    expect([...deliveryEl.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/example/safe/pull/42",
+    ]);
+  });
 });
