@@ -3887,6 +3887,8 @@ export struct Conversation {
                 .keyboardAppearance(this.environment.dark ? KeyboardAppearance.DARK_IMMERSIVE : KeyboardAppearance.LIGHT_IMMERSIVE)
                 .maxLength(Tokens.maxMessage).width('100%')
                 .fontSize(this.expandedComposer() ? String(this.readingSize.points) + 'vp' : Tokens.body)
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
                 .placeholderFont({size:String(this.restingSize.promptPoints) + 'vp'})
                 .fontColor(Colors.ink).placeholderColor(Color.Transparent).caretColor(Colors.action).backgroundColor(Color.Transparent)
                 .lineHeight(this.expandedComposer() ? String(this.readingSize.advance) + 'vp' : String(Tokens.lineHeight) + 'fp')

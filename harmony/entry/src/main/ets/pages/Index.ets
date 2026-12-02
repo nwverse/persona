@@ -2995,7 +2995,7 @@ struct Index {
       if (!this.wide() && !this.drawerSearching) {
         Row({ space: 8 }) {
           if (this.drawerManager) this.assistantHeading(this.drawerManager)
-          else Text(tr('persona')).fontSize(27).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.interfaceScaleFor(27)).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+          else Text(tr('persona')).fontSize(Tokens.typeSize('display', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSize('display', this.environment.isCompactSlab))).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
           PhoneIconButton({symbol: $r('sys.symbol.magnifyingglass'), label:tr('search'), identity:'spaces.search_toggle', controlDiameter:this.drawerMetric(46),
             action:() => { if (this.drawerAcceptsTap()) { this.drawerSearch = ''; this.drawerSearching = true; } }})
         }.width('100%').padding({left:24,right:24,top:8,bottom:8})

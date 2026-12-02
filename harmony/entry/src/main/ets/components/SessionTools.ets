@@ -1991,14 +1991,14 @@ export struct SessionTools {
 
   @Builder commitInfo(commit: Record<string,Object>) {
     Column({space:this.phoneGitReader ? 8 : 5}) {
-      Text(Wire.text(commit,'subject')).fontSize(this.phoneGitReader ? 17 : 18).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+      Text(Wire.text(commit,'subject')).fontSize(this.phoneGitReader ? Tokens.typeHeading : Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .lineHeight(this.phoneGitReader ? String(PhoneStyle.formSize(20.3,27.7,nativeEnvironment.fontScale))+'vp' : undefined)
         .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-      if (Wire.text(commit,'body')) Text(Wire.text(commit,'body')).fontSize(this.phoneGitReader ? 17 : 15)
+      if (Wire.text(commit,'body')) Text(Wire.text(commit,'body')).fontSize(this.phoneGitReader ? Tokens.typeBody : Tokens.typeSize('secondary', this.isCompact))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .lineHeight(this.phoneGitReader ? String(PhoneStyle.formSize(20.3,28.3,nativeEnvironment.fontScale))+'vp' : undefined).fontColor(Colors.secondary).copyOption(CopyOptions.LocalDevice)
       Text([Wire.text(commit,'author'),this.commitDate(Wire.text(commit,'date'))].filter((v:string) => !!v).join(' · '))
-        .fontSize(this.phoneGitReader ? 12 : 13).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
+        .fontSize(this.phoneGitReader ? Tokens.typeLabel : Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
         .lineHeight(this.phoneGitReader ? String(PhoneStyle.formSize(14.3,21.7,nativeEnvironment.fontScale))+'vp' : undefined).fontColor(Colors.secondary)
       Button({type:ButtonType.Normal}) {
         Row({space:7}) {

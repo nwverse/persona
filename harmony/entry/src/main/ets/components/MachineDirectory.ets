@@ -747,7 +747,7 @@ export struct MachineDirectory {
       Text(key === 'load'
         ? formatMachineLoad(this.currentChartValue(key,upload),Wire.number(this.cards[0]?.system || {},'cores'),tr('machine_load_per_core'))
         : this.present(key,this.currentChartValue(key,upload)))
-        .fontSize(key === 'network' ? 18 : Tokens.typeSize('display', this.isCompact)).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.typeMaxScale(key === 'network' ? 'pageTitle' : 'display')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+        .fontSize(key === 'network' ? Tokens.typeSize('navTitle', this.isCompact) : Tokens.typeSize('display', this.isCompact)).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.typeMaxScale(key === 'network' ? 'pageTitle' : 'display')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
     }.accessibilityGroup(true)
   }
   // The horizontal time labels are outside the canvas. Scale the remaining plot and its vertical axis together.

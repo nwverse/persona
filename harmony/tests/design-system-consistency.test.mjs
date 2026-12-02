@@ -940,6 +940,87 @@ test('Wave 21 typography guard 3: zero bare-number .lineHeight(N) or Tokens.line
   assert.match(readEts('components/MarkdownText.ets'), /private textRoleLineHeight\([\s\S]*?return String\(Math\.round\([\s\S]*?\+\s*'vp'/);
 });
 
+function splitTernaryLeaves(expr) {
+  let depthP = 0, depthB = 0, depthC = 0, qIdx = -1, ternDepth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < expr.length && expr[i] !== q) {
+        if (expr[i] === '\\') i++;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') depthP++;
+    else if (ch === ')') depthP--;
+    else if (ch === '[') depthB++;
+    else if (ch === ']') depthB--;
+    else if (ch === '{') depthC++;
+    else if (ch === '}') depthC--;
+    else if (depthP === 0 && depthB === 0 && depthC === 0) {
+      if (ch === '?' && expr[i + 1] !== '?' && expr[i + 1] !== '.') {
+        if (qIdx === -1) qIdx = i;
+        ternDepth++;
+      } else if (ch === ':' && qIdx !== -1) {
+        ternDepth--;
+        if (ternDepth === 0) {
+          return [
+            ...splitTernaryLeaves(expr.slice(qIdx + 1, i).trim()),
+            ...splitTernaryLeaves(expr.slice(i + 1).trim())
+          ];
+        }
+      }
+    }
+  }
+  return [expr.trim()];
+}
+
+function stripCallArgsAndStrings(expr) {
+  let out = '';
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < expr.length && expr[i] !== q) {
+        if (expr[i] === '\\') i++;
+        i++;
+      }
+      i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '(') {
+      const close = findMatchingDelim(expr, i, '(', ')');
+      if (close !== -1) {
+        out += '()';
+        i = close + 1;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function isExplicitVpLeaf(leaf) {
+  return (
+    /['"][^'"]*vp['"]/.test(leaf) ||
+    /\+\s*['"]vp['"]/.test(leaf) ||
+    /Tokens\.cappedFontVp\s*\(/.test(leaf) ||
+    /Tokens\.interfaceFontVp\s*\(/.test(leaf) ||
+    /PhoneStyle\.recapCloseGlyph\s*\(/.test(leaf) ||
+    /ReadinessStyle\.font\s*\(/.test(leaf) ||
+    /readingSize\.points/.test(leaf) ||
+    /searchTextSize\(\)/.test(leaf) ||
+    /latestArrowSize/.test(leaf)
+  );
+}
+
 test('Wave 21 typography guard 4: universal scaling bounds across components, pages, design, and widget Form card', () => {
   const violations = [];
   for (const file of listUiEtsFiles()) {
@@ -969,7 +1050,7 @@ test('Wave 21 typography guard 4: universal scaling bounds across components, pa
       if (kind === 'Button') {
         const modArg = chain.attrs.find((a) => a.name === 'attributeModifier')?.arg || '';
         const isContainerBtn = chain.hasBody && (chain.argsText === '' || chain.argsText.startsWith('{'));
-        if (/ButtonStyles\./.test(modArg) || isContainerBtn) continue;
+        if (/ButtonStyles\.(primary|secondary|quiet)\b/.test(modArg) || isContainerBtn) continue;
       }
 
       const fsArg = chain.attrs.find((a) => a.name === 'fontSize')?.arg || '';
@@ -978,16 +1059,8 @@ test('Wave 21 typography guard 4: universal scaling bounds across components, pa
       const hasMinSize = chain.attrs.some((a) => a.name === 'minFontSize');
       const hasMaxSize = chain.attrs.some((a) => a.name === 'maxFontSize');
       const hasFeedbackExtend = file === 'components/BeautifulSendStatus.ets' && chain.attrs.some((a) => a.name === 'feedbackType');
-      const isExplicitVp =
-        /['"][^'"]*vp['"]/.test(fsArg) ||
-        /\+\s*['"]vp['"]/.test(fsArg) ||
-        /Tokens\.cappedFontVp\s*\(/.test(fsArg) ||
-        /Tokens\.interfaceFontVp\s*\(/.test(fsArg) ||
-        /PhoneStyle\.recapCloseGlyph\s*\(/.test(fsArg) ||
-        /fixedType/.test(fsArg) ||
-        /readingSize\.points/.test(fsArg) ||
-        /searchTextSize\(\)/.test(fsArg) ||
-        /latestArrowSize/.test(fsArg);
+      const fsLeaves = fsArg ? splitTernaryLeaves(fsArg) : [];
+      const isExplicitVp = fsLeaves.length > 0 && fsLeaves.every((leaf) => isExplicitVpLeaf(leaf));
 
       // Explicitly audited reading-tier exceptions where tests forbid .maxFontScale:
       const idArg = chain.attrs.find((a) => a.name === 'id')?.arg || '';
@@ -1081,7 +1154,7 @@ test('Wave 21 typography guard 7: zero raw numeric .fontSize(12..32) regressions
     'components/ConversationRecap.ets:Text(markdownVisibleText(parseMarkdown(item.text)))',
     'components/InboxWorkspacePage.ets:Text(tr(inboxTierLabel(choice.key)))',
     'components/MachineDirectory.ets:Text(tr(key))',
-    'components/PhoneConversationSearch.ets:phone_search_conversation_count',
+    'components/ProjectsPage.ets:Text(this.displayAgentTitle(agent))',
     "pages/Index.ets:Text(tr('phone_new_chat_title'))"
   ]);
   const violations = [];
@@ -1095,7 +1168,19 @@ test('Wave 21 typography guard 7: zero raw numeric .fontSize(12..32) regressions
       if (!chain) continue;
       const fsAttr = chain.attrs.find((a) => a.name === 'fontSize');
       if (!fsAttr) continue;
-      if (!/^(12|13|14|15|16|17|18|20|22|24|28|32)$/.test(fsAttr.arg)) continue;
+
+      const rawNumbers = [];
+      for (const leaf of splitTernaryLeaves(fsAttr.arg)) {
+        if (isExplicitVpLeaf(leaf)) continue;
+        const stripped = stripCallArgsAndStrings(leaf);
+        for (const nm of stripped.matchAll(/\b(\d+(?:\.\d+)?)\b/g)) {
+          const val = Number(nm[1]);
+          if (val >= 12 && val <= 32) {
+            rawNumbers.push(nm[1]);
+          }
+        }
+      }
+      if (rawNumbers.length === 0) continue;
 
       const pinKey = `${file}:${kind}(${chain.argsText})`;
       const isSearchCount =
@@ -1103,8 +1188,8 @@ test('Wave 21 typography guard 7: zero raw numeric .fontSize(12..32) regressions
         chain.attrs.some((a) => a.name === 'id' && a.arg === "'phone_search.count'");
       if (legacyTestPinned.has(pinKey) || isSearchCount) continue;
 
-      violations.push(`${file}:${fsAttr.line} ${kind}.fontSize(${fsAttr.arg})`);
+      violations.push(`${file}:${fsAttr.line} ${kind}.fontSize(${fsAttr.arg}) [raw=${rawNumbers.join(',')}]`);
     }
   }
-  assert.deepEqual(violations, [], `Raw numeric .fontSize(N) regressions: ${violations.join('; ')}`);
+  assert.deepEqual(violations, [], `Raw numeric .fontSize(12..32) regressions: ${violations.join('; ')}`);
 });
