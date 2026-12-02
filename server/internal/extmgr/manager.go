@@ -418,7 +418,22 @@ func (h *Manager) approveCardWithClass(ctx context.Context, by asker, tool, summ
 		ToolInput: input, SessionTitle: "Persona", Cwd: h.askerCwd(by), DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: private,
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC(),
 	}
+	var (
+		followRule connector.UserRule
+		canFollow  bool
+	)
+	if !private {
+		followRule, canFollow = h.clubFollowCardRule(ctx, by, tool, input)
+	}
+	if canFollow {
+		yes := true
+		ix.AlwaysLabel = clubFollowAlwaysLabel
+		ix.AlwaysHonored = &yes
+	}
 	r, _ := h.waitInteraction(ctx, ix)
+	if canFollow && r.Allow != nil && *r.Allow && r.Always && r.AnsweredBy == "" && !r.Remembered && !r.Late {
+		h.grantClubFollowCardRule(ctx, followRule, summary)
+	}
 	return r, ix.ID
 }
 

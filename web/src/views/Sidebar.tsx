@@ -67,7 +67,6 @@ import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog } from "./chat/Ses
 import { AGENT_ARCHIVES_FEATURE } from "../lib/agent-archives";
 import { AgentRowMenu, MarkSeenDialog as MarkSeenDialogContent, NodeMenu, SpaceMenu } from "./AgentMenus";
 import { SPACE_CLOSE_FEATURE } from "../lib/close-space-request";
-import { SidebarUsage as SidebarUsageContent } from "./UsageBars";
 import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
 import { useSidebarTerminals } from "../lib/sidebar-terminals";
@@ -75,7 +74,7 @@ import { usePanes } from "../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../lib/terminals";
 import type { LinkTargetSpace } from "./LinkTodoDialog";
 import { lazyDialog } from "./LazyOverlay";
-import { lazyPage } from "../lib/lazy-page";
+import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
 import { FoldScope, useFolded } from "../lib/use-folded";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { AGENTS_FOLD, onGrouping, pagedAgentList, PREVIOUS_GROUPING_KEY } from "../lib/sidebar-api";
@@ -120,25 +119,30 @@ export { SidebarRail } from "./SidebarRail";
 // loads. A chunk that will not load is reported, and the next mount asks again.
 const HerdrNoticesContent = lazyPage(() => import("./agents/HerdrNotices").then((m) => m.HerdrNotices));
 const SidebarSpacesLazy = lazy(() => import("./SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
-export const HerdrNotices = memo(function HerdrNotices() {
-  const [ready, setReady] = useState(HerdrNoticesContent.ready);
-  useEffect(() => {
-    if (ready) return;
-    let live = true;
-    HerdrNoticesContent.preload().then(
-      () => live && setReady(true),
-      (error: unknown) => reportBoundary(error, "herdr_notices", isChunkError(error)),
-    );
-    return () => {
-      live = false;
-    };
-  }, [ready]);
-  return ready ? <HerdrNoticesContent /> : null;
-});
+/** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
+function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
+  return memo(function DrawnWhenIn() {
+    const [ready, setReady] = useState(Content.ready);
+    useEffect(() => {
+      if (ready) return;
+      let live = true;
+      Content.preload().then(
+        () => live && setReady(true),
+        (error: unknown) => reportBoundary(error, report, isChunkError(error)),
+      );
+      return () => {
+        live = false;
+      };
+    }, [ready]);
+    return ready ? <Content /> : null;
+  });
+}
+export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
 
 // Skip parent pushes with unchanged props; each leaf still receives its own state and subscription updates.
 const HubNoticeLine = memo(HubNoticeLineContent);
-const SidebarUsage = memo(SidebarUsageContent);
+// The usage card (#2432) draws nothing until a reading is in, so its code waits off the first screen too (#20767).
+const SidebarUsage = drawnWhenIn(lazyPage(() => import("./UsageBars").then((m) => m.SidebarUsage)), "sidebar_usage");
 const LinkTodoDialog = memo(lazyDialog(() => import("./LinkTodoDialog").then((m) => m.LinkTodoDialog)));
 // All Persona chats as a panel beside the sidebar, from its own chunk on the first open
 const AllChatsPopover = lazyDialog(() => import("./assistant/AllChatsPopover").then((m) => m.AllChatsPopover));

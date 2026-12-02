@@ -465,6 +465,12 @@ func (s *Service) DryRun(ctx context.Context, in DryRunRequest) (DryRun, error) 
 	if in.Connector == "" || in.Source == "" {
 		return DryRun{}, errorf(http.StatusBadRequest, CodeBadRequest, "a dry run needs id, or connector and source")
 	}
+	if sub != nil && !s.readAllowed(ctx, *sub) {
+		dr := newDryRun()
+		dr.Error = readPausedProblem()
+		dr.Warnings = append(unknownWarnings(in.Unknown), dr.Warnings...)
+		return dr, nil
+	}
 	c, ok := s.o.Connectors.Find(ctx, in.Connector)
 	if !ok {
 		return DryRun{}, notFound("connector")
@@ -478,22 +484,34 @@ func (s *Service) DryRun(ctx context.Context, in DryRunRequest) (DryRun, error) 
 	return dr, nil
 }
 
+func newDryRun() DryRun {
+	return DryRun{
+		Checks:   []Check{{Key: CheckReadOnly}, {Key: CheckArgs}, {Key: CheckFields}, {Key: CheckDedup}, {Key: CheckInterval}},
+		Items:    []Preview{},
+		Paths:    []PathValue{},
+		Warnings: []Warning{},
+	}
+}
+
+func readPausedProblem() *Problem {
+	return &Problem{CodeNotConnected, "The source is paused by private-chat visibility."}
+}
+
 // check is a full validation of a recipe on a source: read-only, arguments, a real call and its fields, dedup and
 // the interval it would run at (-1: the default for the recipe; daily set: once a day). With no recipe, the source's
 // first own one is used. t is filled as far as it got.
 func (s *Service) check(ctx context.Context, c ConnectorInfo, sourceID string, recipe *Recipe, sub *Subscription, interval int, daily string) (DryRun, target) {
-	dr := DryRun{Checks: []Check{{Key: CheckReadOnly}, {Key: CheckArgs}, {Key: CheckFields}, {Key: CheckDedup}, {Key: CheckInterval}},
-		Items: []Preview{}, Paths: []PathValue{}, Warnings: []Warning{}}
+	dr := newDryRun()
 	t := target{conn: c, sub: sub}
 	fail := func(p *Problem) (DryRun, target) {
 		dr.Error = p
 		return dr, t
 	}
+	if sub != nil && !s.readAllowed(ctx, *sub) {
+		return fail(readPausedProblem())
+	}
 	if !c.ready() {
 		return fail(&Problem{CodeNotConnected, "The connector cannot be reached now."})
-	}
-	if sub != nil && !s.readAllowed(ctx, *sub) {
-		return fail(&Problem{CodeNotConnected, "The source is paused by private-chat visibility."})
 	}
 	sources, err := s.catalog(ctx, c, time.Minute)
 	if err != nil {
@@ -821,6 +839,11 @@ func (s *Service) Update(ctx context.Context, id string, p Patch, by Actor) (Sub
 	now := s.now()
 	var changed []string
 	if p.Recipe != nil {
+		if !s.readAllowed(ctx, *cur) {
+			dr := newDryRun()
+			dr.Error = readPausedProblem()
+			return Subscription{}, refused(dr)
+		}
 		c, ok := s.o.Connectors.Find(ctx, cur.Connector)
 		if !ok {
 			return Subscription{}, errorf(http.StatusServiceUnavailable, CodeNotConnected, "the connector is not registered")
@@ -1140,6 +1163,15 @@ func (e *Error) MarshalJSON() ([]byte, error) {
 func (s *Service) Recent(ctx context.Context, id string, n int) ([]Held, error) {
 	if n <= 0 {
 		return []Held{}, nil
+	}
+	if s.o.ReadAllowed != nil {
+		sub, err := s.o.Store.GetSubscription(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if sub == nil || !s.readAllowed(ctx, *sub) {
+			return []Held{}, nil
+		}
 	}
 	held, err := s.o.Store.HeldItems(ctx, id, ItemQuery{Limit: n, Newest: true})
 	if err != nil {

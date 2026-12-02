@@ -17,6 +17,7 @@ import { ago } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
+import { resetClearedFinishedCache } from "../../lib/finished-cleared";
 import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
 import { AssistantActionBar, DOCK_CAPSULE, FeedLineView } from "./Tasks";
 import { TaskDock } from "./TaskRows";
@@ -841,6 +842,47 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(rows().map((row) => row.dataset.taskSlot)).toEqual(["task:f-new", "task:f-seen"]);
     expect(rows().map((row) => row.querySelector("[data-task-status]")!.getAttribute("data-task-status"))).toEqual(["done", "done"]);
     expect(entry("finished").textContent).toBe(`${label.finished}2`);
+  });
+
+  it("takes a Finished row off the list with its ×, without touching the to-do, and Undo brings it back (#20873)", async () => {
+    const done = (id: string, title: string, doneAt: string): Todo => ({ id, title, origin: conversation, created_at: "2026-11-09T07:00:00Z", updated_at: doneAt, done_at: doneAt, agents: [] });
+    moreTodos = [done("f-a", "Fix the export button", "2026-11-10T08:10:00Z"), done("f-b", "Rename the settings tab", "2026-11-10T08:30:00Z")];
+    await act(async () => refreshTodos());
+    const toastsHost = document.createElement("div");
+    document.body.append(toastsHost);
+    const toastsRoot = createRoot(toastsHost);
+    act(() => toastsRoot.render(<Toasts />));
+    try {
+      act(() => entry("finished").click());
+      const rows = () => [...host.querySelectorAll<HTMLButtonElement>("[data-tray-finished] [data-task-slot]")].map((row) => row.dataset.taskSlot);
+      await vi.waitFor(() => expect(rows()).toEqual(["task:f-b", "task:f-a"]));
+      const remove = host.querySelector<HTMLButtonElement>('[data-tray-finished] [data-finished-remove="f-b"]')!;
+      expect(remove.tagName).toBe("BUTTON");
+      expect(remove.getAttribute("aria-label")).toBe(t("assistant-finishedtaskrows.remove", { title: "Rename the settings tab" }));
+      // revealed on hover or keyboard focus, always where there is no hover
+      expect(remove.className).toContain("group-hover/finished:opacity-100");
+      expect(remove.className).toContain("focus-visible:opacity-100");
+      expect(remove.className).toContain("[@media(hover:none)]:opacity-100");
+      remove.focus();
+      act(() => remove.click());
+      expect(rows()).toEqual(["task:f-a"]);
+      expect(entry("finished").textContent).toBe(`${label.finished}1`);
+      // nothing is written to the hub: the to-do keeps its state, Agents and records
+      expect(writes).toEqual([]);
+      expect(getState().todos.find((x) => x.id === "f-b")?.done_at).toBe("2026-11-10T08:30:00Z");
+      expect(document.body.textContent).toContain(t("assistant-finishedtaskrows.removed", { title: "Rename the settings tab" }));
+      const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("assistant-finishedtaskrows.undo"));
+      expect(undo).toBeDefined();
+      act(() => undo!.click());
+      expect(rows()).toEqual(["task:f-b", "task:f-a"]);
+      expect(entry("finished").textContent).toBe(`${label.finished}2`);
+      expect(writes).toEqual([]);
+    } finally {
+      act(() => toastsRoot.unmount());
+      toastsHost.remove();
+      localStorage.clear();
+      resetClearedFinishedCache();
+    }
   });
 
   it("shows the final Codex reply instead of startup progress, ignores legacy startup progress while active, and keeps newer real progress ahead of stale replies", async () => {

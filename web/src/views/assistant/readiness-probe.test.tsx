@@ -9,7 +9,9 @@ import { HubTimeoutError, pastHub, READ_TIMEOUT_MS, setToken } from "../../lib/a
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { PROBE_HUB_MS, refreshReadiness, resetReadiness, useReadiness, type Readiness, type ReadinessStep } from "../../lib/readiness";
 import { getState } from "../../lib/store";
-import { ReadinessCard, type ReadinessGate } from "./Readiness";
+import type { ReadinessGate } from "./Readiness";
+// the card itself (Readiness.tsx draws it through a lazy chunk, #20767)
+import { ReadinessCard } from "./ReadinessCards";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
