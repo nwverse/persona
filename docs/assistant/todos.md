@@ -324,7 +324,7 @@ carry their round and outcome information.
 
 | Command or companion read | Body and behavior |
 | --- | --- |
-| `POST /api/v1/tasks` | Create with `title` and optional `notes` and `images`. |
+| `POST /api/v1/tasks` | Create with `title` and optional `notes` and `images`. The default item type is `task`. |
 | `PATCH /api/v1/tasks/{id}` | Edit fields such as `title`, `notes` and `done`. Completing a task with active work uses the existing owner confirmation. |
 | `DELETE /api/v1/tasks/{id}` | Delete the task and return `{"ok":true}`. |
 | `POST /api/v1/tasks/{id}/accept`, `/done-check`, `/retry`, `/start/answer` | Use the corresponding to-do action bodies and outcomes. |

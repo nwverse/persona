@@ -55,7 +55,8 @@ func TestCoreTaskWritesShareTheTodoLedger(t *testing.T) {
 		t.Fatalf("Core detail after alternating writes: %+v, receipt %+v", state, done)
 	}
 	row, err := st.GetTodo(t.Context(), id)
-	if err != nil || row.DoneAt == nil || !row.DoneAt.Equal(state.DoneAt.Truncate(time.Microsecond)) || row.Notes != state.Notes || !row.Quiet {
+	if err != nil || row.DoneAt == nil || !row.DoneAt.Equal(state.DoneAt.Truncate(time.Microsecond)) ||
+		row.Notes != state.Notes || !row.Quiet || row.ItemType != db.ItemTypeTask {
 		t.Fatalf("persisted row: %+v (%v)", row, err)
 	}
 	seen := decodeTaskReply[assistantwire.TaskWriteReply](t, e.must(http.MethodPut, core+"/seen", "")).Task

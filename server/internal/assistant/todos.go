@@ -1270,6 +1270,7 @@ func (s *Service) todoRoutes() {
 	// records one of the owner's concerns (concerns.go): it closes only once its outcome is reported (…/decisions
 	// {source: "reported"}).
 	s.handleTodoAndTask("POST /api/v1/todos", assistantwire.RouteTaskCreate, func(w http.ResponseWriter, r *http.Request) {
+		core := r.Pattern == assistantwire.RouteTaskCreate
 		if !todoWriter(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
@@ -1330,7 +1331,11 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if s.settings(r.Context()).todosV2On() && in.ItemType != nil {
+		if core {
+			itemType := db.ItemTypeTask
+			plan.ItemType = &itemType
+		}
+		if in.ItemType != nil && (core || s.settings(r.Context()).todosV2On()) {
 			it, err := todoItemType(*in.ItemType)
 			if err != nil {
 				apierr.Write(w, http.StatusBadRequest, err)
@@ -1368,7 +1373,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
-		if r.Pattern == assistantwire.RouteTaskCreate {
+		if core {
 			s.writeTaskReply(w, resTodo)
 			return
 		}
