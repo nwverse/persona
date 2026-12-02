@@ -55,6 +55,19 @@ import persona.core.designsystem.NavItem
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.SidebarIconMode
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.contracts.Direction
+import persona.core.contracts.DirectionAgent
+import persona.core.contracts.DirectionCounts
+import persona.core.contracts.DirectionTask
+import persona.core.contracts.DirectionTaskState
+import persona.core.contracts.DirectionTree
+import persona.core.designsystem.Status
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import java.io.File
+import java.time.Instant
 
 /**
  * Wave A-1 narrow non-merged sidebar drawer tests:
@@ -536,5 +549,192 @@ class NarrowSidebarDrawerTest {
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
         rule.waitForIdle()
         rule.onAllNodesWithText("4").assertCountEquals(1)
+    }
+
+    @Test fun compactConversationDotStatusRespectsShowStateAndPrioritizesOwnState() {
+        // Real conversation: NeedsYou > Unread > Working/child-working > Idle
+        assertEquals(Status.NeedsYou, compactConversationDotStatus(Status.NeedsYou, working = true, showState = true))
+        assertEquals(Status.Unread, compactConversationDotStatus(Status.Unread, working = true, showState = true))
+        assertEquals(Status.Working, compactConversationDotStatus(Status.Working, working = false, showState = true))
+        assertEquals(Status.Working, compactConversationDotStatus(Status.Idle, working = true, showState = true))
+        assertEquals(Status.Error, compactConversationDotStatus(Status.Error, working = false, showState = true))
+        assertEquals(Status.Idle, compactConversationDotStatus(Status.Idle, working = false, showState = true))
+        assertEquals(Status.Idle, compactConversationDotStatus(Status.Offline, working = false, showState = true))
+        // External direction (showState = false): never fabricates own state, only spins on tree activity.
+        assertEquals(Status.Working, compactConversationDotStatus(Status.NeedsYou, working = true, showState = false))
+        assertEquals(Status.Idle, compactConversationDotStatus(Status.NeedsYou, working = false, showState = false))
+        assertEquals(Status.Idle, compactConversationDotStatus(Status.Unread, working = false, showState = false))
+        assertEquals(Status.Idle, compactConversationDotStatus(Status.Working, working = false, showState = false))
+    }
+
+    @Test fun narrowDrawerRendersCompactSingleLineTreeRowsAndRecentInfoHeadingAcrossStyles() {
+        val now = Instant.now()
+        val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle", updatedAt = now.minusSeconds(60).toString())
+        val leadExpandable = Session(
+            machineId = "hub", sessionId = "p1", title = "Persona 研发", origin = "spawned",
+            status = "idle", state = "unread", updatedAt = now.minusSeconds(120).toString(),
+            lastText = "这段预览只应在长按菜单里显示，不在单行里占高度。",
+        )
+        val leadLeaf = Session(
+            machineId = "hub", sessionId = "p2", title = "SingScale", origin = "spawned",
+            status = "idle", updatedAt = now.minusSeconds(86_400).toString(),
+            lastText = "第二条常驻的预览正文。",
+        )
+        val recentUnread1 = Session(
+            machineId = "hub", sessionId = "r1", title = "1130 | 研究 | 查圣诞礼物",
+            status = "idle", state = "unread", updatedAt = now.minusSeconds(2 * 86_400).toString(),
+            lastText = "最近对话预览正文不应该直接渲染在列表中。",
+            tags = listOf("调研"),
+        )
+        val recentUnread2 = Session(
+            machineId = "hub", sessionId = "r2", title = "1130 | 探索 | 查圣诞机票",
+            status = "idle", state = "unread", updatedAt = now.minusSeconds(3 * 86_400).toString(),
+        )
+        val recentSeen = Session(
+            machineId = "hub", sessionId = "r3", title = "1130 | 探索 | 查询信诺方案",
+            status = "idle", updatedAt = now.minusSeconds(4 * 86_400).toString(),
+        )
+        val tree = DirectionTree(listOf(
+            Direction(
+                id = "p1", name = "Persona 研发",
+                counts = DirectionCounts(working = 1),
+                tasks = listOf(
+                    DirectionTask("t1", "对齐窄屏单行树", DirectionTaskState.Working, listOf(
+                        DirectionAgent("hub", "a1", title = "Compose Worker", state = "working"),
+                    )),
+                ),
+            ),
+        ))
+        val groups = ConversationGroups(
+            main = main,
+            directions = listOf(leadExpandable, leadLeaf),
+            others = listOf(recentUnread1, recentUnread2, recentSeen),
+            recent = listOf(recentUnread1, recentUnread2, recentSeen),
+            names = mapOf("p1" to "Persona 研发", "p2" to "SingScale"),
+            tree = tree,
+        )
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(true)
+        var fullWindowSearch by mutableStateOf(false)
+        var found by mutableStateOf<List<FoundChat>?>(null)
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                CompositionLocalProvider(LocalHomeDrawer provides (style == AppStyle.Glass)) {
+                    Box(Modifier.testTag("shot").width(360.dp).height(880.dp).background(PersonaTheme.palette.background)) {
+                        AssistantDrawer(
+                            query = if (found != null) "预览" else "",
+                            onQuery = {},
+                            groups = groups,
+                            active = recentSeen.key,
+                            hasMain = true,
+                            onEnd = {},
+                            onMain = {},
+                            onOpen = {},
+                            onInfo = {},
+                            onNew = {},
+                            onSettings = {},
+                            onArchive = {},
+                            onCopy = {},
+                            fullWindowSearch = fullWindowSearch,
+                            found = found,
+                            switcher = { head, trailing, _ ->
+                                JAssistantSwitcherHeader(
+                                    name = "助手",
+                                    status = "在线",
+                                    expanded = false,
+                                    onClick = {},
+                                    modifier = head,
+                                    avatar = {},
+                                    trailing = trailing,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        val outDir = File(System.getProperty("persona.shots") ?: "build/narrow-a2-shots").also { it.mkdirs() }
+        for (s in AppStyle.entries) {
+            for (d in listOf(true, false)) {
+                rule.runOnIdle { style = s; dark = d }
+                rule.waitForIdle()
+                // No normal-mode lastText preview or StatusLabel in narrow compact rows across Glass, Brief, and Board.
+                rule.onAllNodesWithText("这段预览只应在长按菜单里显示，不在单行里占高度。").assertCountEquals(0)
+                rule.onAllNodesWithText("最近对话预览正文不应该直接渲染在列表中。").assertCountEquals(0)
+                rule.onAllNodesWithText("已看").assertCountEquals(0)
+                rule.onAllNodesWithText("完成未看").assertCountEquals(0)
+                // Tag chip still shows on tagged conversation row.
+                rule.onNodeWithText("调研").assertExists()
+                // Expandable and leaf Pinned rows align horizontally at the exact same surface left edge.
+                val expandableBounds = rule.onNodeWithTag("sidebar-compact-row-${leadExpandable.key.path}").fetchSemanticsNode().boundsInRoot
+                val leafBounds = rule.onNodeWithTag("sidebar-compact-row-${leadLeaf.key.path}").fetchSemanticsNode().boundsInRoot
+                assertEquals("Pinned rows align status dots vertically in $s", expandableBounds.left, leafBounds.left, 1f)
+                // Leading tree disclosure sits left of the expandable Pinned row surface.
+                val disclosureBounds = rule.onNodeWithContentDescription("Persona 研发 的待办").fetchSemanticsNode().boundsInRoot
+                assertTrue("Disclosure sits left of row in $s", disclosureBounds.right <= expandableBounds.left + 2f)
+                // Subheadings are indented relative to Persona 对话.
+                val chatsHeadLeft = rule.onNodeWithTag("sidebar-chats-heading").fetchSemanticsNode().boundsInRoot.left
+                val pinnedHeadLeft = rule.onNodeWithTag("sidebar-directions-heading").fetchSemanticsNode().boundsInRoot.left
+                val recentHeadLeft = rule.onNodeWithTag("sidebar-recent-heading").fetchSemanticsNode().boundsInRoot.left
+                assertTrue("Pinned subheading indented in $s", pinnedHeadLeft > chatsHeadLeft)
+                assertTrue("Recent subheading indented in $s", recentHeadLeft > chatsHeadLeft)
+                // Active row exposes selected semantics.
+                rule.onNodeWithText("1130 | 探索 | 查询信诺方案").assertIsSelected()
+
+                val bmp = rule.onNodeWithTag("shot").captureToImage().asAndroidBitmap()
+                File(outDir, "narrow-a2-${s.name.lowercase()}-${if (d) "dark" else "light"}.png").outputStream().use {
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                }
+            }
+        }
+
+        // Long-press and ⋯ menu still show the full lastText preview in JActionSheet.
+        rule.runOnIdle { style = AppStyle.Brief; dark = true }
+        rule.waitForIdle()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
+        rule.onNodeWithText("这段预览只应在长按菜单里显示，不在单行里占高度。").assertExists()
+        rule.onNodeWithText("拷贝会话 ID").performClick()
+
+        // Leading tree disclosure expands flat task & Agent rows without breaking layout.
+        rule.onNodeWithContentDescription("Persona 研发 的待办").performClick()
+        rule.onNodeWithText("对齐窄屏单行树").assertExists()
+        rule.onNodeWithContentDescription("对齐窄屏单行树 的 Agent").performClick()
+        rule.onNodeWithText("Compose Worker").assertExists()
+        rule.onNodeWithContentDescription("Persona 研发 的待办").performClick()
+        rule.onNodeWithText("对齐窄屏单行树").assertDoesNotExist()
+
+        // Recent ⓘ info button opens lightweight dialog with Web recent_chats_help text and closes cleanly.
+        rule.onNodeWithTag("sidebar-recent-info").performClick()
+        rule.onNode(
+            hasText("按最近活跃时间排列。主对话、常驻对话、已归档对话，以及定时任务与后台工作产生的对话不在此处显示。") and hasAnyAncestor(isDialog()),
+        ).assertExists()
+        rule.onNode(hasText("关闭") and hasAnyAncestor(isDialog())).performClick()
+        rule.onAllNodesWithText("按最近活跃时间排列。", substring = true).assertCountEquals(0)
+
+        // Folding Recent (even while recentSeen is active!) hides rows and shows unread tally (2).
+        rule.onNodeWithTag("sidebar-recent-heading").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("1130 | 探索 | 查询信诺方案").assertDoesNotExist()
+        rule.onNodeWithTag("sidebar-recent-unread-tally").assertExists()
+        rule.onNodeWithText("2").assertExists()
+        // Reopening Recent hides the tally and restores rows.
+        rule.onNodeWithTag("sidebar-recent-heading").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("sidebar-recent-unread-tally").assertCountEquals(0)
+        rule.onNodeWithText("1130 | 探索 | 查询信诺方案").assertExists()
+
+        // Search hit renders the highlighted match snippet on the conditional second line.
+        val hit = AssistantSearchHit(itemId = "m1", snippet = "搜索命中关键词片段", ranges = listOf(listOf(4, 7)))
+        rule.runOnIdle { found = listOf(FoundChat(leadExpandable, hit)) }
+        rule.waitForIdle()
+        rule.onNodeWithText("搜索命中关键词片段").assertExists()
+
+        // Wide mode (fullWindowSearch = true) stays untouched: restores JSectionHeader & Brief multi-line preview.
+        rule.runOnIdle { found = null; fullWindowSearch = true }
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("sidebar-recent-info").assertCountEquals(0)
+        rule.onAllNodesWithTag("sidebar-compact-row-${leadExpandable.key.path}").assertCountEquals(0)
+        rule.onNodeWithText("这段预览只应在长按菜单里显示，不在单行里占高度。").assertExists()
     }
 }

@@ -54,7 +54,9 @@ func (e *edge) supervise() error {
 		case <-exited:
 			e.setActive(nil)
 			e.hold()
-			e.clearConfirm()
+			if p.exitCode == RespawnCode {
+				e.clearConfirm()
+			}
 			if e.ctx.Err() != nil {
 				return nil
 			}
@@ -69,15 +71,25 @@ func (e *edge) supervise() error {
 				e.failures++
 			}
 			if e.failures >= maxFailedStarts {
+				if e.confirmBy != nil && e.o.RestoreUpdate != nil {
+					if err := e.unconfirmed(); err != nil {
+						return err
+					}
+					if e.current() != nil || e.retry != nil {
+						continue
+					}
+				}
 				return fmt.Errorf("hub edge: the hub exited %d times in a row", e.failures)
 			}
 			e.startAgain(p.binary)
 		case <-e.retry:
+			binary := e.retryBinary
 			e.retry = nil
+			e.retryBinary = ""
 			if e.ctx.Err() != nil {
 				return nil
 			}
-			np, err := e.startActive(e.retryBinary)
+			np, err := e.startActive(binary)
 			if err != nil {
 				if errors.Is(err, errUpdateRecovery) {
 					return err
@@ -88,9 +100,17 @@ func (e *edge) supervise() error {
 				e.failures++
 				e.logf("hub edge: the hub did not start: %v", err)
 				if e.failures >= maxFailedStarts {
+					if e.confirmBy != nil && e.o.RestoreUpdate != nil {
+						if uerr := e.unconfirmed(); uerr != nil {
+							return uerr
+						}
+						if e.current() != nil || e.retry != nil {
+							continue
+						}
+					}
 					return fmt.Errorf("hub edge: the hub did not start %d times in a row: %w", e.failures, err)
 				}
-				e.startAgain(e.retryBinary)
+				e.startAgain(binary)
 				continue
 			}
 			e.setActive(np)
@@ -292,6 +312,26 @@ func (e *edge) unconfirmed() error {
 		return nil // confirmed, rolled back, or shutting down meanwhile
 	}
 	e.logf("hub edge: the update to build %d was not confirmed within %s: going back", build, e.o.ConfirmWait)
+	e.retry = nil
+	e.retryBinary = ""
+	e.failures = 0
+	if e.current() == nil {
+		np, berr := e.startActive(binary)
+		if berr != nil {
+			if errors.Is(berr, errUpdateRecovery) {
+				return berr
+			}
+			if e.ctx.Err() != nil {
+				return nil
+			}
+			e.logf("hub edge: going back: %v", berr)
+			e.failures++
+			e.startAgain(binary)
+			return nil
+		}
+		e.setActive(np)
+		return nil
+	}
 	if err := e.switchTo(switchReq{m: Msg{T: MsgSwitch, Binary: binary, Kind: KindRollback}}); err != nil {
 		if errors.Is(err, errUpdateRecovery) {
 			return err

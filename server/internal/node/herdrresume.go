@@ -83,12 +83,16 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 	if spec.TaskInstructionFile != "" {
 		cmd += " --append-system-prompt-file " + q(spec.TaskInstructionFile)
 	}
-	cmd += " --mcp-config " + q(n.agentMCPConfig()) + " --allowedTools " + q(n.agentAllowedTools(spec.Plugins))
+	plugin := "" // read once: the rule and --plugin-dir name the same version (agentAllowedToolsWith)
+	if spec.Plugins {
+		plugin = n.pluginDir()
+	}
+	cmd += " --mcp-config " + q(n.agentMCPConfig()) + " --allowedTools " + q(n.agentAllowedToolsWith(plugin))
 	if spec.Model != "" {
 		cmd += " --model " + q(spec.Model)
 	}
-	if spec.Plugins {
-		cmd += " --plugin-dir " + q(n.pluginDir())
+	if plugin != "" {
+		cmd += " --plugin-dir " + q(plugin)
 	}
 	if spec.Hooks != "" {
 		cmd += " --plugin-dir " + q(spec.Hooks)

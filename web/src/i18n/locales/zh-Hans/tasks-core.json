@@ -193,5 +193,6 @@
   "readonly_notice": "当前助手仅支持只读任务视图。",
   "meta_updated": "更新于 {time}",
   "meta_created": "创建于 {time}",
-  "meta_manager": "助手：{name}"
+  "meta_manager": "助手：{name}",
+  "view_workspace": "看板"
 }

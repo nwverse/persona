@@ -1,0 +1,289 @@
+/* Task Workspace lazy-loaded board and detail context styles (#19908 P4-6).
+ * Loaded only inside the lazy `task-workspace` chunk; zero impact on FIRST_SCREEN_BUDGET.
+ * Uses only Persona design-system tokens. */
+
+.tw-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  background: var(--page);
+  color: var(--ink);
+}
+
+.tw-body {
+  display: flex;
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tw-board-pane {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  background: var(--page);
+}
+
+@container (min-width: 900px) {
+  .tw-board-pane {
+    flex: 0 0 440px;
+    max-width: 500px;
+    border-right: 1px solid var(--line);
+  }
+}
+
+.tw-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 56px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.tw-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--inset);
+  flex-shrink: 0;
+}
+
+.tw-select {
+  min-width: 0;
+  max-width: 180px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--text-submeta);
+  line-height: 1.3;
+  outline: none;
+  transition: border-color 140ms ease;
+}
+
+.tw-select:focus-visible {
+  border-color: var(--accent);
+}
+
+.tw-hours-input {
+  width: 64px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--text-submeta);
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.tw-hours-input:focus-visible {
+  border-color: var(--accent);
+}
+
+.tw-hours-input[aria-invalid="true"] {
+  border-color: var(--red);
+}
+
+.tw-stale-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.tw-stale-pill:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-stale-pill[aria-pressed="true"] {
+  border-color: var(--orange);
+  background: var(--orange-tint);
+  color: var(--orange);
+}
+
+.tw-stale-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tw-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 14px 20px;
+}
+
+.tw-bucket {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.tw-bucket[data-tone="attention"] {
+  border-color: var(--attention);
+}
+
+.tw-bucket-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.tw-bucket-header:hover {
+  background: var(--hover);
+}
+
+.tw-bucket-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.tw-bucket-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.tw-bucket-dot[data-tone="attention"] {
+  background: var(--attention);
+}
+
+.tw-bucket-dot[data-tone="ai"] {
+  background: var(--ai);
+}
+
+.tw-bucket-dot[data-tone="green"] {
+  background: var(--green);
+}
+
+.tw-bucket-dot[data-tone="orange"] {
+  background: var(--orange);
+}
+
+.tw-bucket-dot[data-tone="muted"] {
+  background: var(--ink-3);
+}
+
+.tw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.tw-card:hover {
+  background: var(--hover);
+}
+
+.tw-card[data-selected="true"] {
+  background: var(--hover-2);
+}
+
+.tw-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.tw-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: var(--inset);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.tw-chip[data-tone="attention"] {
+  background: var(--orange-tint);
+  color: var(--attention);
+  font-weight: 500;
+}
+
+.tw-chip[data-tone="orange"] {
+  background: var(--orange-tint);
+  color: var(--orange);
+}
+
+.tw-chip[data-tone="green"] {
+  background: var(--green-tint);
+  color: var(--green);
+}
+
+.tw-chip[data-tone="ai"] {
+  background: var(--ai-tint);
+  color: var(--ai);
+}
+
+.tw-context-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  color: var(--ink);
+  font-size: var(--text-submeta);
+  line-height: 1.45;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.tw-context-link:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.tw-context-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

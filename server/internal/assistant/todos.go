@@ -520,6 +520,7 @@ func (s *Service) todosLoaded() bool {
 // todosChanged tells the apps to read the todos again ({"type":"todos"}), once the rest of the write is in
 // (todosPushSoon).
 func (s *Service) todosChanged(ctx context.Context) {
+	s.bumpTodoOverlapVersion()
 	s.todoRevisionChanged() // seen/restored/Someday come through here too, without moving updated_at
 	s.todoChangedSoon()
 	s.remindSoon()        // a reminder set, moved or done (todo_plan.go)
@@ -2227,6 +2228,12 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
+	if !allowDone && startError == "" {
+		if todo, ok := s.todoNow(todoID); ok {
+			s.reconcileOpenPlansForTodo(ctx, todo)
+			s.scheduleOpenPlanSuspectedRefresh(todo.Origin)
+		}
+	}
 	return nil
 }
 

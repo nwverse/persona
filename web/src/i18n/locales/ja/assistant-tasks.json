@@ -250,5 +250,21 @@
   "time_hours": "{count} 時間",
   "time_days": "{count} 日",
   "time_left_under_minute": "残り 1 分未満",
-  "time_just_overdue": "期限を過ぎたところです"
+  "time_just_overdue": "期限を過ぎたところです",
+  "plan_start_remaining_other": "残り{count}件を開始",
+  "plan_started_partial": "{started}件を開始、{skipped}件をスキップ",
+  "plan_covered_all": "既存のタスクで対応済み",
+  "plan_covered_by_title": "「{title}」で対応済み",
+  "plan_covered_running": "実行中",
+  "plan_covered_done": "完了",
+  "plan_covered_waiting": "作成済み",
+  "plan_overlap_suspected_title": "この作業は「{title}」で既に対応されている可能性があります",
+  "plan_overlap_suspected_untitled": "この作業は既存のタスクで既に対応されている可能性があります",
+  "plan_overlap_will_skip": "スキップ予定",
+  "plan_overlap_will_start": "別タスクとして開始",
+  "plan_overlap_start_anyway": "このまま開始",
+  "plan_overlap_skip_task": "スキップする",
+  "plan_overlap_skipped_label": "スキップ済み",
+  "plan_auto_covered_toast": "進行中のタスクで既に対応されています",
+  "plan_overlap_open": "元のタスクを開く"
 }
