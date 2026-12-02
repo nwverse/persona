@@ -17,7 +17,7 @@ import (
 )
 
 // Offline evaluation of the judgments that decide whether, and how loudly, the assistant interrupts the owner
-// (docs/assistant/prompts.md "Notify judgment evaluation", spec/fixtures/notify-judgment/README.md). Three sets, each
+// (spec/fixtures/notify-judgment/README.md). Three sets, each
 // with an eval file and a held-out file of synthetic cases:
 //
 //   - notify:   a run or event arrives; does the assistant stay silent, notify (notify_user, P1) or interrupt (P0)?

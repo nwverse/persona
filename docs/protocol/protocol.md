@@ -367,6 +367,7 @@ The authenticated WS `hello.features` always lists server capabilities; trusted 
   - Always: `sessions_list` (see "Bounded Agents lists"), `sessions_lookup` (see "Exact runtime-session detail"), `sessions_search` (see "Ranked runtime search"), `sessions_pane_source` (see "Pane/host origins"), `sessions_manager` (see "One manager's sessions"), `sessions_page_counts` and `agents_page_counts` (see "Counts with the page"), `agents_provider_or` (see "Personal-agent provider OR sets"), `sessions_hierarchy` and `sessions_cross_machine_hierarchy` (see "Session hierarchy"), `sessions_catalog` (see "Projects and spaces"), `sessions_agents_only` (see "Agents-only sessions"), `sessions_todo` (see "Sessions by to-do"), `sessions_quick_filters` (see "Quick filters"), `sessions_just_finished` (see "Just finished rows"), `sessions_agent_introduced` (see "Agent-introduced sessions"), `machine_rename` (see "Renaming a computer").
   - `mcp_wait_v1`: token-bearing MCP calls may opt into ephemeral, enum-only wait updates over the existing node and device channels (see "MCP tools (`personad mcp`)"). The node forwards that opt-in only when this hub feature is present, and reads that feature afresh for each local call. A manager independently names `mcp_wait_v1` in `manager.hello`; the hub sends it hub-mediated approval updates only while its current connection declares that capability. A target node separately names it in `node.info` to promise that `computer.call` preserves `call_id` through a nested `computer.elicit`; without that target capability the manager omits the id and reports `unknown` for the delegated RPC. Missing opt-in, capability or updates otherwise keeps the old single-response behavior and the `Still waiting` fallback.
   - `assistant_segments` only while the connected default manager names it in `manager.hello`; extension reports cannot add it. This enables the explicit logical assistant conversation switch operation (see "Logical assistant conversation segments"). The default-enabled switch setting controls new switches, while existing segment routing remains active for rollback.
+  - `assistant_direction_clear` only while the connected default manager names it in `manager.hello`. The direction’s active node must separately announce `assistant_segment_clear_v1`. See "Direction conversation clearing".
   - Execution pools ([execution-pools.md](../assistant/execution-pools.md)): `execution_pools` (the routes under `/api/v1/execution/pools` and `/api/v1/execution/topology`, and `pool`, `allowed_machines`, `machine_dirs` and `sticky_machine` on `POST /api/v1/sessions`) and `entity_links` (the routes under `/api/v1/entities/`, and `parent` and `links` on `POST /api/v1/sessions`). The hub lists each feature only while the connected default manager names it in `manager.hello`. A session start that needs a feature its manager lacks returns 409 `manager_outdated`. A manager names `execution_pools` (and `execution_pool_reserve`) only while its opt-in `execution-pools` module is on (off on a new hub, #18707); with it off, a start that names a `pool` returns the same 409.
   - `meeting_attendance` only while the default manager (the one recording routes go to) is connected and names it in its `manager.hello` capabilities (an extension's report cannot add it): attending a recorded meeting (the `attendance` / `attending_session` upload fields, `…/live`, `…/ask` and the `meeting_attendance_default` setting, see "Recording sync"). The phone offers a role only when the hub lists it, since an older hub or manager accepts the fields and ignores them.
   - `meeting_conversation` only while the default manager names both `meeting_attendance` and `meeting_conversation` in its `manager.hello` capabilities, the same way: the meeting conversation's phase 1 (the upload's `room` and `private`, the room conversation, `…/ask` answered by it, `…/just-me`, `…/private`, `…/followup`, the origins `meeting` and `meeting_followup`, the `meeting_live` event and the fields phase 1 adds to `GET …/live` and `detail.meta`; see "Meeting conversation (#3862)").
@@ -6629,7 +6630,7 @@ in plan order (a task without `todo_id` did not start and has no link); no extra
 //          "waiting":[{"id":"<card id>","title":"what the card asks (a line, in the hub's language)","from":"who asked","link"?:"<web page>","machine_id"?,"session_id"?,"waited_s":4800,"nudged"?:true}],
 //          "failed":[{"kind":"task|routine","id","ref"?,"title","at","why"?,"skipped"?}],"failed_total":3,       // as in today.failed: what didn't go through in the last `hours` hours, newest first, at most 8
 //          "done":[{"id":"<to-do id>","title","at"}],"done_total":12,                                           // to-dos closed in that window, newest first, at most 10 (those waiting to be verified are under accept only)
-//          "accept":[{"id":"<to-do id>","title","detail"?:"what changed","from"?,"link"?,"waited_s","asked_at":"…","verdict"?:"the verdict line","outcome"?:"done|cannot|decide","recommend"?:"…"}],  // to-dos waiting to be verified, or whose conclusion waits for the owner, the longest waiting first
+//          "accept":[{"id":"<to-do id>","title","detail"?:"what changed","from"?,"link"?,"waited_s","asked_at":"…","handled"?:true,"verdict"?:"the verdict line","outcome"?:"done|cannot|decide","recommend"?:"…"}],  // to-dos waiting to be verified, or whose conclusion waits for the owner, the longest waiting first. On reads, handled:true means that exact round has ended.
 //          "later"?:[{"id":"<question id>","title":"what was asked (a line)","from"?,"link"?:"<the Agent's chat>","machine_id"?,"session_id"?,"waited_s"}],"later_total"?:3,  // questions Agents left for a briefing (urgent false), the oldest first, at most 10; both left out when the queue is empty; the Handled button posts the id to POST /api/v1/later/{id}/handled
 //          "progress":[{"id":"<to-do id>","title","stage"?:"plan|develop|review|merge|deploy|verify","stage_kind"?:"code|general"}],"progress_total":2,  // open to-dos whose Agents are working, the longest open first, at most 8
 //          "setup"?:[{"id":"delegate|standing_authorizations|task_trust|triage_decide|triage_auto_continue|triage_wake|leaders|review_sample|independent_review|supervisor_tier",
@@ -8109,6 +8110,42 @@ request, including the original epoch; it must not read a new epoch and silently
 create a second operation. Registered runtime identity is part of a segment's
 opaque engine identity, so two runtimes embedding the same engine are distinct
 execution paths. Unknown engine kinds or identity suffixes are rejected.
+
+### Direction conversation clearing
+
+A full-access client sends `POST /api/v1/assistant/conversations/{id}/clear` with `{machine_id, operation_id,
+expected_epoch, confirmation_token?}`. The conversation must be an active direction lead. Its public machine and
+conversation IDs remain the routing keys for tasks, follow-ups, history and links. Read the epoch from the same
+`/segments` resource used by explicit switches. Its optional `direction_clear` field indicates current eligibility and Node support.
+A new attempt uses a new operation ID. A transport retry uses the
+original ID and epoch. Repeat the POST to read the current phase of an operation accepted for processing.
+
+- HTTP 200 with `phase: "accepted"` reports the committed empty segment, the current `epoch` and `history`, `clear_floor_seq` and `clear_floor_at`.
+  That receipt stays accepted if a later input fails. The new segment uses the direction’s current execution and
+  supervision policy. Its first input gets current direction context without a transcript handoff.
+- HTTP 202 with an operation phase reports work awaiting preparation, activation or reconciliation. Keep the same
+  operation ID and epoch on retry. While the operation is unfinished the manager holds undelivered inputs and
+  defers due follow-ups that continue in this conversation.
+- HTTP 409 returns `code` and `message`, with `state` when the manager has a current Node observation.
+  `segment_confirmation_required` also sends an opaque `confirmation_token` and `state.turn_id` / `state.expires_at`.
+  When the user confirms that turn, repeat the POST with the same operation ID and epoch plus the token.
+  A token is bound to one physical session and turn. An expired token or a changed turn requires a new preflight.
+  Pending questions and approvals block clearing. The other turn refusals above are relayed to the client.
+  `segment_clear_unsupported` means the active node needs an update. `segment_clear_ineligible` means this action
+  is unavailable for that conversation. `segment_clear_epoch_changed` means the client should refresh the conversation.
+
+The transcript generation changes when a clear commits. HTTP item pages, user-input indexes, and WebSocket `items`
+frames then include `clear_floor_seq`. The boundary is an exclusive lower bound for default item reads. A cleared,
+empty segment returns no items and a zero-width span at the boundary. Discard cached items and cursors when the
+logical history generation changes. A reconnect with an older cursor resumes at the boundary.
+
+To page above the boundary, explicitly request `include_before_clear=1&before_seq=<clear_floor_seq + 1>` on the
+existing items endpoint and continue using the returned page boundaries. Send `include_before_clear=1` with
+`user_inputs=1` when the expanded navigation index is needed. Targeted item and navigation window requests still
+resolve older links through the public conversation. The conversation feed defaults to items created after the clear.
+Its `before_clear=1` mode pages earlier cards using the existing feed cursor. Keep that mode on continuation requests.
+The feed response includes `clear_floor_at` after a clear commits. The views, view actions, and inline card keys in the feed
+snapshot follow the same window. An explicitly addressed card retains its original identity.
 
 ### Cache keepalive fields (#12786)
 

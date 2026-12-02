@@ -168,7 +168,7 @@ import { sessionMarkName } from "../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
-import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext } from "../assistant/Handoff";
+import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
@@ -3456,6 +3456,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     ...failedBefore(d.kind === "chat" ? d.id : ""),
                     d.kind === "handoff_run" ? (
                       <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} />
+                    ) : d.kind === "inbox_forward_run" ? (
+                      <InboxForwardFeedRun key={d.id} items={d.items} />
                     ) : d.kind === "feed" ? (
                       <FeedLineView key={d.id} item={d.item} simplified />
                     ) : d.kind === "quick" ? (
@@ -4296,8 +4298,10 @@ export const Header = memo(function Header({
   const panelItems = chrome?.items ?? [];
   // a single Agent's menu is laid out by views/agent-menu-layout.ts, which comes with its first opening (#18057): the menu
   // opens once it is in, never in the order before it. Grouped or not, it has items exactly when `own` has.
-  const menuLayout = agentMenuLayout.useModule(isAgentMenu && Boolean(menu.anchor));
-  const sessionItems = isAgentMenu && menuLayout ? menuLayout.groupAgentMenu(own) : own;
+  // a Persona conversation's too, in the phone's sections and order (groupAssistantMenu)
+  const laidOut = isAgentMenu || Boolean(assistant && session);
+  const menuLayout = agentMenuLayout.useModule(laidOut && Boolean(menu.anchor));
+  const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
   const items = panelItems.length && sessionItems.length
     ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
     : [...panelItems, ...sessionItems];
@@ -4447,7 +4451,7 @@ export const Header = memo(function Header({
       {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}
       {chrome && <IconButton icon="x" label={t("sidepanel.close")} onClick={chrome.onClose} />}
       </div>
-      {menu.anchor && (menuLayout || !isAgentMenu) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
+      {menu.anchor && (menuLayout || !laidOut) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
       {tabs.anchor && (
         <Menu
           anchor={tabs.anchor}

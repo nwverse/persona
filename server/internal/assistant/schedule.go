@@ -2122,6 +2122,10 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 		if !t.Enabled {
 			continue
 		}
+		if t.continuesSource() && s.directionClearInProgress(ctx, t.MachineID, t.SessionID) {
+			held[t.ID] = now.Add(scheduleIdle)
+			continue
+		}
 		// End time reached: turn it off and record a skip. Do not run, and do not move At.
 		if t.Repeat != repeatOnce && !t.Until.IsZero() && !now.Before(t.Until) {
 			reason := i18n.T(s.lang(ctx), "assistant-schedule.until")
@@ -3661,13 +3665,17 @@ func humanDuration(d time.Duration) string {
 // broadcastSchedule: the list changed. The scheduler re-reads it, the apps are told (event assistant_schedule) and
 // the hub gets the tasks in the snapshot.
 func (s *Service) broadcastSchedule() {
-	select { // the scheduler re-reads the list
-	case s.sched.wakeup() <- struct{}{}:
-	default:
-	}
+	s.wakeSchedule()
 	ctx := context.Background()
 	s.publish(ctx)
 	s.event(ctx, map[string]any{"type": "assistant_schedule"})
+}
+
+func (s *Service) wakeSchedule() {
+	select {
+	case s.sched.wakeup() <- struct{}{}:
+	default:
+	}
 }
 
 // taskViews are the tasks as the snapshot reports them; nil while the schedule can't be read.
