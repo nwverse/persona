@@ -18,8 +18,8 @@ export const PEEK_OPEN_MS = 250;
 /** How long the pointer may be off it before it folds back (a slip past its edge keeps it). */
 export const PEEK_CLOSE_MS = 200;
 const RAIL = 56;
-const OPEN_MS = 420;
-const CLOSE_MS = 260;
+const OPEN_MS = 340;
+const CLOSE_MS = 220;
 const CLOSE_EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
 /** What the pointer may be over and keep it: the rail, the panel, and the menus and dialogs the panel opens (portals). */
 const KEEPS = '[data-sidebar-rail], [data-sidebar-peek], [role="menu"], [role="dialog"], [role="listbox"]';
@@ -27,10 +27,10 @@ const KEEPS = '[data-sidebar-rail], [data-sidebar-peek], [role="menu"], [role="d
 const MOVERS = "[data-assistant-switcher], [data-sidebar-collapse], a[href], button[aria-label]";
 const typing = (el: Element | null) => Boolean(el?.matches("input, textarea, [contenteditable='true']"));
 
-/** A lightly damped spring (ζ 0.8, settling in about 420 ms) as a CSS linear() curve; the house ease without it. */
+/** A lightly damped spring (ζ 0.8, settling in about 340 ms) as a CSS linear() curve; the house ease without it. */
 export function springEase(): string {
   if (typeof CSS === "undefined" || !CSS.supports?.("transition-timing-function", "linear(0, 1)")) return EASE;
-  const w = (2 * Math.PI) / 0.5,
+  const w = (2 * Math.PI) / 0.4,
     z = 0.8,
     wd = w * Math.sqrt(1 - z * z);
   const at = (t: number) => 1 - Math.exp(-z * w * t) * (Math.cos(wd * t) + ((z * w) / wd) * Math.sin(wd * t));
