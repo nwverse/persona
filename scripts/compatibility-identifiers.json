@@ -1631,6 +1631,40 @@
       ],
       "path_tokens": [],
       "external_refs": []
+    },
+    "integrations/antigravity/test/inbox-policy.test.js": {
+      "reason": "Exact lookalike and legacy MCP server tool-name regression fixtures.",
+      "tokens": [
+        "jarvis",
+        "mcp_jarvis_kb_get"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/runtime-sdk/lib/items.js": {
+      "reason": "Runtime SDK content parser recognizes the legacy context block marker.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "scripts/test/upgrade_cutover_drill.py": {
+      "reason": "Upgrade cutover drill locates the legacy home directory and its home environment variable.",
+      "tokens": [
+        ".jarvis",
+        "JARVIS_HOME"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/assistant/supervise_drift_test.go": {
+      "reason": "Supervision drift fixtures use legacy home working-directory paths.",
+      "tokens": [
+        ".jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
     }
   }
 }
