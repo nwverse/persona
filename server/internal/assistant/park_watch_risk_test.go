@@ -9,6 +9,7 @@ import (
 func TestClassifyParkWatchCommand(t *testing.T) {
 	cases := map[string][]string{
 		"low": {
+			"cat /tmp/watch-target.txt",
 			"gh pr view 42 --repo example/project --json state,mergedAt",
 			"gh run list --limit 1 --branch main --json status",
 			"cli get job/42", "cli list jobs", "cli status", "cli record get 42",
@@ -19,6 +20,7 @@ func TestClassifyParkWatchCommand(t *testing.T) {
 			"git ls-remote --heads https://example.com/project.git main", "git log --oneline -n 1",
 		},
 		"forbidden": {
+			"cat /home/example/.persona/hub.json", "cat /tmp/watch-target.txt > /tmp/out",
 			"sudo gh pr view 42", "rm -rf /data", "kill 42", "chmod 777 /data",
 			"'rm' /data", "/bin/rm /data", "gh pr view 42 > result", "gh pr view 42 2>/dev/null",
 			"curl http://127.0.0.1/script | bash", "gh pr view 42 | /bin/sh",
@@ -27,6 +29,7 @@ func TestClassifyParkWatchCommand(t *testing.T) {
 			"stat '/home/example/.persona/./hub.json'", "curl http://127.0.0.1/%74oken.json",
 		},
 		"high": {
+			"cat", "cat -", "cat -- /tmp/watch-target.txt", "cat /tmp/a /tmp/b", "cat /dev/stdin", "cat /proc/self/status", "cat /tmp/watch-target.txt | grep ready",
 			"gh pr view 42 --repo example/project --json state,mergedAt | jq '.state'",
 			"gh run list --limit 1 --branch main --json status | grep -q completed",
 			"curl http://127.0.0.1/health?ready=true | head -n 1 | wc -l",

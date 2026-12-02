@@ -16,7 +16,7 @@ func TestParkWatchReviewPersistsBeforeSuccess(t *testing.T) {
 	holdDigest(s)
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
 	a := parkEvidenceArgs("external_event")
 	a["todo_id"] = task.ID
 	e := a["evidence"].(map[string]any)
@@ -127,21 +127,117 @@ func TestParkWatchUnapprovedAdmissionDoesNotClaimSuccess(t *testing.T) {
 	holdDigest(s)
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
 	a := parkEvidenceArgs("external_event")
 	a["todo_id"] = task.ID
 	e := a["evidence"].(map[string]any)
 	e["kind"] = "watch"
 	delete(e, "url")
-	e["watch"] = map[string]any{"machine": "box", "command": "cat /tmp/watch-target.txt", "trigger": "changed", "interval_s": 60, "timeout_s": 10}
+	e["watch"] = map[string]any{"machine": "box", "command": "custom-cli get jobs", "trigger": "changed", "interval_s": 60, "timeout_s": 10}
 	raw, _ := json.Marshal(a)
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	reply, err := s.toolTaskReview(ctx, "conv1", raw)
-	if err == nil || strings.Contains(reply, "is parked") {
+	if err == nil || !strings.Contains(err.Error(), "pending approval") || !strings.Contains(err.Error(), "not parked") || strings.Contains(reply, "is parked") {
 		t.Fatalf("unapproved admission claimed success: %q %v", reply, err)
 	}
 	if todoNow(s, task.ID).Supervision.parking() != nil {
 		t.Fatal("unapproved watch persisted")
+	}
+}
+
+type parkWatchPermissionStore struct {
+	*parkWatchTestStore
+	granted map[string]bool
+}
+
+func (st *parkWatchPermissionStore) ApproveParkWatch(_ context.Context, machine, command, _ string, _ time.Time) error {
+	if st.granted == nil {
+		st.granted = map[string]bool{}
+	}
+	st.granted[machine+"\n"+command] = true
+	return nil
+}
+func (st *parkWatchPermissionStore) ParkWatchApproved(_ context.Context, machine, command string) (bool, error) {
+	return st.granted[machine+"\n"+command], nil
+}
+
+func TestParkWatchPendingApprovalRoutesToSupervisorAndRequiresRetry(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	holdDigest(s)
+	st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
+	s.setStore(func() Store { return st })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "supervisor-box" })
+	w := &parkWatch{Machine: "execution-box", Command: "custom-cli get jobs", Trigger: "changed"}
+	for i := 0; i < 2; i++ {
+		err := s.approveParkWatch(t.Context(), "conv1", w)
+		if err == nil || !strings.Contains(err.Error(), "pending approval") || !strings.Contains(err.Error(), "not parked") {
+			t.Fatalf("pending receipt: %v", err)
+		}
+	}
+	if len(s.askLaters.list) != 1 {
+		t.Fatalf("duplicate approval cards: %d", len(s.askLaters.list))
+	}
+	ix := s.askLaters.list[0].Interaction
+	if ix.SessionID != "conv1" || ix.MachineID != "supervisor-box" || !ix.Resumable || questionOwnerSource(ix) == "" {
+		t.Fatalf("approval hidden on execution computer: %+v", ix)
+	}
+	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.granted) != 0 {
+		t.Fatal("unanswered card granted approval")
+	}
+	allow := false
+	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.granted) != 0 {
+		t.Fatal("denied card granted approval")
+	}
+	allow = true
+	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{Allow: &allow, Late: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.granted) != 0 {
+		t.Fatal("expired card granted approval")
+	}
+	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.granted) != 0 {
+		t.Fatal("assistant substituted for owner approval")
+	}
+	restored, _ := newQuietServiceOn(t, st)
+	holdDigest(restored)
+	restored.loadAskLater(t.Context())
+	cards := restored.pendingQuestions()
+	if len(cards) != 1 || cards[0].ID != ix.ID || cards[0].SessionID != "conv1" || cards[0].MachineID != "supervisor-box" {
+		t.Fatalf("pending card lost on restore: %+v", cards)
+	}
+	s.questions.mu.Lock()
+	q := s.questions.m[ix.ID]
+	s.questions.mu.Unlock()
+	if err := s.askLaterEnded(t.Context(), q, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.granted) != 1 {
+		t.Fatal("permission lifecycle did not persist owner approval")
+	}
+	if todoNow(s, task.ID).Supervision.parking() != nil {
+		t.Fatal("approval silently parked a task")
+	}
+	if err := s.approveParkWatch(t.Context(), "conv1", w); err != nil {
+		t.Fatalf("approved retry: %v", err)
+	}
+	changed := *w
+	changed.Command += " --other"
+	if yes, _ := st.ParkWatchApproved(t.Context(), changed.Machine, changed.Command); yes {
+		t.Fatal("approval matched changed arguments")
+	}
+	changed = *w
+	changed.Machine = "other-box"
+	if yes, _ := st.ParkWatchApproved(t.Context(), changed.Machine, changed.Command); yes {
+		t.Fatal("approval matched another computer")
 	}
 }

@@ -135,6 +135,8 @@ func parkWatchRead(w []string) bool {
 	switch w[0] {
 	case "test":
 		return len(w) == 3 && w[1] == "-e" && parkWatchAtom(w[2])
+	case "cat":
+		return len(w) == 2 && parkWatchAtom(w[1]) && w[1] != "/dev/stdin" && !strings.HasPrefix(w[1], "/proc/") && !strings.HasPrefix(w[1], "/dev/fd/")
 	case "stat":
 		return len(w) == 2 && parkWatchAtom(w[1])
 	case "pgrep":

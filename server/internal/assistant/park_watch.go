@@ -97,24 +97,35 @@ func (s *Service) approveParkWatch(ctx context.Context, self string, w *parkWatc
 	if err != nil || approved {
 		return err
 	}
-	input, _ := json.Marshal(struct {
-		Machine string `json:"machine"`
-		Command string `json:"command"`
-	}{w.Machine, w.Command})
+	input, _ := json.Marshal(parkWatchPermission{Machine: w.Machine, Command: w.Command, WhyOwner: whyPriority})
+	owner := self
+	machine := s.conversationMachine(ctx, owner, "")
+	if owner == "" || machine == "" {
+		return errors.New("watch approval has no reachable supervisor; not parked")
+	}
+	s.loadAskLater(ctx)
+	s.questions.mu.Lock()
+	pending := ""
+	for id, q := range s.questions.m {
+		if q.later && q.ix.ToolName == "park_watch" && q.ix.SessionID == owner && string(q.ix.ToolInput) == string(input) && time.Now().Before(q.ix.ExpiresAt) {
+			pending = id
+			break
+		}
+	}
+	s.questions.mu.Unlock()
+	if pending != "" {
+		return fmt.Errorf("watch pending approval %s in supervisor conversation %s; not parked; retry after approval", pending, owner)
+	}
 	id := "ix_" + randomHex(6)
 	now := time.Now().UTC()
-	s.logf("watch approval %s: waiting for owner on computer %s", id, w.Machine)
-	reply, err := s.ask(ctx, proto.Interaction{ID: id, MachineID: w.Machine, SessionID: self, Kind: proto.IxPermission,
+	_, err = s.askLaterStart(ctx, proto.Interaction{ID: id, MachineID: machine, SessionID: owner, Kind: proto.IxPermission,
 		ToolName: "park_watch", ToolInput: input, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
 		Summary: i18n.T(s.lang(ctx), "assistant-schedule.watch_approval"), CreatedAt: now, ExpiresAt: now.Add(settingCardWait)})
 	if err != nil {
-		s.logf("watch approval %s: %v", id, err)
-		return err
+		return fmt.Errorf("watch approval could not be published; not parked: %w", err)
 	}
-	if !reply.UserAllowed() {
-		return errors.New("watch command was not approved by the owner")
-	}
-	return st.ApproveParkWatch(ctx, w.Machine, w.Command, id, time.Now().UTC())
+	s.logf("watch approval %s: pending in supervisor %s on computer %s", id, owner, machine)
+	return fmt.Errorf("watch pending approval %s in supervisor conversation %s; not parked; retry after approval", id, owner)
 }
 
 // observeParkWatch evaluates only a successful execution. The first changed result establishes the baseline.
@@ -311,7 +322,7 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 	if err != nil {
 		return "", err
 	}
-	if err := s.approveParkWatch(ctx, session, p.Evidence.Watch); err != nil {
+	if err := s.approveParkWatch(ctx, s.taskReceiver(ctx, t), p.Evidence.Watch); err != nil {
 		return "", err
 	}
 	s.todos.writing.Lock()
@@ -345,4 +356,26 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 // PostgreSQL timestamps keep microseconds; reviews are JSON and can retain nanoseconds.
 func sameWatchRound(a, b time.Time) bool {
 	return !a.IsZero() && a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
+}
+
+// Approval authorizes only the exact command/computer. It never parks a task on its own.
+type parkWatchPermission struct {
+	WhyOwner string `json:"why_owner"`
+	Machine  string `json:"machine"`
+	Command  string `json:"command"`
+}
+
+func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
+	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission || !r.UserAllowed() {
+		return nil
+	}
+	var input parkWatchPermission
+	if json.Unmarshal(ix.ToolInput, &input) != nil || input.Machine == "" || input.Command == "" {
+		return errors.New("invalid watch approval binding")
+	}
+	st, ok := s.store().(parkWatchStore)
+	if !ok {
+		return errors.New("watch approval requires durable storage")
+	}
+	return st.ApproveParkWatch(ctx, input.Machine, input.Command, ix.ID, time.Now().UTC())
 }
