@@ -592,9 +592,10 @@ type binaryWatch struct {
 	// guardPath optionally persists the last restart target identity across process restarts to break restart loops.
 	guardPath string
 	// waitUntilIdle, when true, never interrupts active turns past idleMost and cancels waiting if the file reverts.
-	waitUntilIdle bool
-	hostDataDir   string
-	hubVersion    atomic.Pointer[func() string]
+	waitUntilIdle   bool
+	hostDataDir     string
+	hubVersion      atomic.Pointer[func() string]
+	drainForCutover func() bool
 }
 
 // newBinaryWatch follows the file this process runs from; nil when it cannot tell which.
@@ -732,7 +733,13 @@ func (w *binaryWatch) nextWith(ctx context.Context, idle func() assistant.Idle, 
 		case <-t.C:
 		}
 		fi, err := os.Stat(w.path)
-		if err != nil || sameFile(fi, w.seen) || !w.confirmedReplacement(ctx) {
+		if err != nil || sameFile(fi, w.seen) {
+			continue
+		}
+		if w.drainForCutover != nil && w.drainForCutover() {
+			return true
+		}
+		if !w.confirmedReplacement(ctx) {
 			continue
 		}
 		if w.loopGuarded(fi) {

@@ -1,5 +1,8 @@
 """SSH publication setup fails closed without leaking proxy connections."""
 import copy
+import gzip
+import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -410,6 +413,36 @@ class PublisherSetupTests(unittest.TestCase):
                         'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
                 client.assert_not_called()
                 conn.assert_not_called()
+
+
+class DigestCompatibilityTests(unittest.TestCase):
+    # #20478: promote_hub_release runs on remote Hub hosts with Python 3.9/3.10,
+    # where hashlib.file_digest does not exist. The chunked helpers must not
+    # call it and must produce the standard SHA-256 vector for files and
+    # gzip streams.
+    def test_digest_matches_sha256_without_file_digest(self):
+        # Larger than the helpers' 1 MiB read chunk so the loop runs at least
+        # two read iterations plus the b'' sentinel (ARK P3 on #20481).
+        payload = bytes((i * 37 + 11) % 256 for i in range(2_500_000))
+        expected = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'artifact.gz'
+            path.write_bytes(payload)
+            with patch.object(hashlib, 'file_digest', create=True,
+                               side_effect=AssertionError('Python 3.11+ file_digest used')):
+                self.assertEqual(promoter.digest(path), expected)
+                self.assertEqual(promoter._sha256_stream(io.BytesIO(payload)), expected)
+
+    def test_gzip_stream_binary_checksum_uses_chunked_helper(self):
+        # Raw payload exceeds 1 MiB so the chunked read loop spans iterations
+        # through the gzip decompression stream.
+        raw = b'persona-manager-binary' * 60_000
+        compressed = gzip.compress(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        with patch.object(hashlib, 'file_digest', create=True,
+                          side_effect=AssertionError('Python 3.11+ file_digest used')):
+            with gzip.open(io.BytesIO(compressed), 'rb') as stream:
+                self.assertEqual(promoter._sha256_stream(stream), expected)
 
 
 if __name__ == '__main__':

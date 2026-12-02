@@ -99,7 +99,7 @@
   "upgrade_restart_edge": "The hub's front process cannot protect this database update. Restart the hub service with the current program, then check again.",
   "upgrade_split_node": "A computer service uses the same program as the hub. Move it to its own persona-node program or stop and disable it before updating.",
   "upgrade_install_pg_dump": "The hub cannot find pg_dump. Install the PostgreSQL client tools in the hub's environment before updating.",
-  "upgrade_restore_permission": "The hub cannot verify that it can restore a backup. Check that pg_restore is installed and the backup account can create a database on the primary.",
-  "upgrade_backup_space": "The backup folder has insufficient or unverified space. Free disk space or select a backup folder with room for the databases.",
+  "upgrade_restore_permission": "The hub cannot verify that it can restore a backup. Check that pg_restore and psql are installed and that the backup account can create and rename databases on the primary.",
+  "upgrade_backup_space": "The hub could not verify enough space for the database backup. Free disk space on the hub machine and check again.",
   "upgrade_controlled_runner": "This version requires a database migration with writers stopped and a verified backup. Use an installer that supports that procedure."
 }

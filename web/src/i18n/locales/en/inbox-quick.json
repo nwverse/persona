@@ -10,7 +10,7 @@
   "more_agents": "More…",
   "target_label": "Hand to: {target}",
   "hand_to": "Hand to {target}",
-  "one_tap_hint": "One tap hands it off; undo within 5 seconds",
+  "quick_actions": "Quick AI actions",
   "field_placeholder": "Tell the AI what to do…",
   "field_label": "What to tell the AI",
   "handing": "Handing to {target}: {what}…",

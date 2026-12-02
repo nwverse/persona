@@ -48,6 +48,10 @@ type stagedSecrets struct {
 	env      []proto.SecretEnvVar
 	expires  time.Time
 	reserved bool // a start named it: no other start may (secretStage.reserve)
+	// fill: a browser call's values (secret.stage with fill, browser_fill.go), in its items' order: only browser.call
+	// takes them (takeFill), never a start, and they are not hidden in everything the process sends (they may be short).
+	fill   bool
+	values [][]byte
 }
 
 type stageKey struct {
@@ -114,6 +118,9 @@ func (n *Node) secretStageCall(params json.RawMessage) (any, error) {
 	}
 	s := n.handoffs()
 	now := time.Now()
+	if p.Fill && !p.Check {
+		return s.stageFill(p, now)
+	}
 	if p.Check {
 		s.mu.Lock()
 		s.dropExpired(now)
@@ -205,6 +212,7 @@ func (s *secretStage) dropExpired(now time.Time) {
 	for t, st := range s.staged {
 		if now.After(st.expires) {
 			clearEnv(st.env)
+			clearValues(st.values)
 			delete(s.staged, t)
 		}
 	}
@@ -226,8 +234,9 @@ func (s *secretStage) take(ticket string, use bool) []proto.SecretEnvVar {
 	if !ok {
 		return nil
 	}
-	if !use || !st.reserved || time.Now().After(st.expires) { // only for the start that named it
+	if !use || !st.reserved || st.fill || time.Now().After(st.expires) { // only for the start that named it
 		clearEnv(st.env)
+		clearValues(st.values)
 		return nil
 	}
 	return st.env
@@ -238,7 +247,7 @@ func (s *secretStage) has(ticket string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.staged[ticket]
-	return ok && !st.reserved && time.Now().Before(st.expires)
+	return ok && !st.reserved && !st.fill && time.Now().Before(st.expires)
 }
 
 // reserve gives ticket to the start that names it first: false when it is unknown, expired or another start has it.
@@ -246,7 +255,7 @@ func (s *secretStage) reserve(ticket string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.staged[ticket]
-	if !ok || st.reserved || time.Now().After(st.expires) {
+	if !ok || st.reserved || st.fill || time.Now().After(st.expires) {
 		return false
 	}
 	st.reserved = true
@@ -669,7 +678,9 @@ func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) st
 func (n *Node) capabilities() []string {
 	capabilities := slices.Clone(nodeproto.Announced)
 	if n.keeper == nil {
-		capabilities = slices.DeleteFunc(capabilities, func(c string) bool { return c == nodeproto.SecretEnv })
+		capabilities = slices.DeleteFunc(capabilities, func(c string) bool {
+			return c == nodeproto.SecretEnv || c == nodeproto.BrowserSecretFill
+		})
 	}
 	if n.external != nil {
 		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)

@@ -73,7 +73,7 @@ func (b *shutdownBudget) run(ctx context.Context, run func() error) error {
 	}
 }
 
-func (b *shutdownBudget) step(h *Hub, name string, stop func(context.Context) error) {
+func (b *shutdownBudget) step(h *Hub, name string, stop func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(b.start(), shutdownStepTimeout)
 	defer cancel()
 	done := make(chan error, 1)
@@ -83,8 +83,10 @@ func (b *shutdownBudget) step(h *Hub, name string, stop func(context.Context) er
 		if err != nil {
 			h.logf("shutdown %s: %v", name, err)
 		}
+		return err
 	case <-ctx.Done():
 		h.logf("shutdown %s: %v", name, ctx.Err())
+		return ctx.Err()
 	}
 }
 
