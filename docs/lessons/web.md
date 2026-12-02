@@ -1,5 +1,38 @@
 # Lessons: web UI and interactions
 
+## Inbox handoff previews need their item identity across a reload (#20746)
+
+A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
+Match the wrapper's item and the full submitted payload, one preview per queue occurrence. Preserve the item ID
+when saving the preview, so a page reload while the handoff is queued still shows a single entry.
+
+## Importing the store must not read storage (2026-12-01, #19641)
+
+`lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
+Vitest's Node environment has no `localStorage` (`vite.config.ts` turns Node's own off), and about 250 Node test files
+import the store through some module, so 228 of them failed before running a test. A run of the changed files alone
+(jsdom ones) did not show it.
+
+- A value the store computes at import reads the cheap, guarded source first (`getTemporaryViewToken`) and touches
+  `localStorage` only when it decides the answer.
+- A new import-time call into `lib/api` also breaks partial `vi.mock("./api", () => ({ … }))` factories
+  (`links.test.ts`, `PathLinks.test.tsx`): add the export to them.
+- Before merging a change to what `store.ts` or `api.ts` run at import, run the Node test files that reach the store,
+  not only the files the change touches.
+
+## A clamped scroll at the end is not the reader leaving it (2026-12-01, #19453)
+
+The chat ended following when a scroll event moved the offset up while a press on the view itself was held (a scroll
+bar drag). That press often gets no `pointerup` (a scroll bar press, `pointercancel`, a release outside the window), so
+the flag stayed set, and the browser clamping `scrollTop` when the content got shorter (a work group folding, the live
+line ending) read as a drag up: the reader sat at the end and the next message landed below the view.
+
+- Decide "left the end" from where the view is after the event (`gap > REPIN_AT_BOTTOM` in `leavesOnScrollbarDrag`),
+  not from the direction alone: a clamp leaves the view at the end, a real drag up does not.
+- Do not compare heights between the scroll event and the size observer to spot a clamp: the observer runs in the
+  frame the content shrank, before the clamp's scroll event is dispatched, so it has already seen the new height. A
+  test has to call the observer first (`ChatView.follow-shrink.test.tsx`).
+
 ## Inline marks and click-only modules on the first screen: measure each move (#18057)
 
 The first screen went 4,270 B over `FIRST_SCREEN_BUDGET` in ja from four features. Moving their code behind
@@ -20,6 +53,12 @@ Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDG
 `lazyPage` (the palette) that imports it now counts its chunk. #18087's `lib/shortcut-catalog.ts` added 640 B there.
 Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
 gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
+
+A fix inside a module an idle page bundles fails every build once the tier has no room left (#20587): #20410's Unicode
+case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when the tier had under 120 B of room, and
+`vite build` failed on `main` from then on. Code an idle page needs only once it is open (the palette's file matcher and
+the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
+`lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
 
 ## Split a click-only overlay without moving its owner state
 
@@ -59,6 +98,10 @@ the dated rows already in memory.
 Use `board.counts.needs_you` for the Web attention total. The section's visible count includes surfaced rows that
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
+
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
 
 ## Keep to-do projections from one list response (#18344)
 
@@ -665,6 +708,8 @@ The old Agent work line was called folded, but still previewed five tool/thinkin
 
 External jump/search reveals use the expansion-memory API, not the summary button. When run overrides are separate from remembered history state, bridge those reveals into the live override and collapse both at completion. Mark untouched resumed runs too: otherwise an earlier historical expansion can return automatically at completion. A fold's virtual block ID can differ from its first real nonzero block; test the real segment parser and stabilize both the transcript row and summary identity, while leaving wire IDs unchanged. Preserve existing input-backed segment identities.
 
+When narration placement depends on expansion (#20988), the turn layout needs the same keyed expansion state as the summary header. Subscribe to both manual toggles and external reveals. Keep the reveal notification separate because it tells long timelines to draw every step immediately for a jump.
+
 A background wake can reopen an exchange before its recap. Find the live exchange from the latest source item rather than the last drawn block; keep continuation calls in the normal summary, not a second drawer. Test actual browser replacement, manual expansion, folded history, recap wakes and reload. A lazy collapse can retain its children during its closing animation; checking raw `textContent` then is not a visibility assertion. Use the latest-text slot and folded header state, or browser-visible locators.
 
 
@@ -1170,6 +1215,9 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - Upward scroll position does not necessarily mean user action: composer height remeasurement briefly collapses it, growing the viewport and causing the browser to clamp `scrollTop` upward a few pixels; again, the event arrives late.
   Stop following only when the user is scrolling (upward wheel, touch, scroll keys, scrollbar drag, and within 700ms afterward) and position moves upward (`followsAfterScroll`).
 - When content below the list (composer, task dock, question card) grows, content stays unchanged but viewport shrinks. ResizeObserver must observe the viewport too, or the latest row is covered.
+- Detect prepends against the chat's last rendered front (#19778). A newest page or socket replay can add earlier
+  rows over a cached tail before the reader has asked for an older page. Once the reader scrolls up, keep the
+  reading row at its offset on any such prepend. `ChatView.cachedTurn.test.tsx` covers both arrivals.
 - Regression: `scripts/test/web_chat_scroll_e2e.py` (usage in `docs/web/web.md`, "Running it").
 
 ## Spreadsheet viewer (2026-11-04, #1310)
@@ -1682,6 +1730,12 @@ even through memoized rows. Carry it as a prop only on live transcript lines (in
 background round). Compare message-action renders for starting and ending separately against different history
 lengths, and retain the single-timer tests for Agent and Persona chats.
 
+## Direct links and local selection both drive the split pane (#19908)
+
+The address identifies the to-do to cold-read. In the wide To-dos workspace, a row or prerequisite click can select
+another item immediately. Keep the local selection for those clicks, and synchronize it to a changed link before
+paint. The existing row, prerequisite and subtask tests exercise this alongside the direct-link tests.
+
 ## Same-address history replacements need a route snapshot change (#12055)
 
 `history.replaceState` can change a drill-down's origin while leaving its URL unchanged. Calling the router's listeners is
@@ -1754,3 +1808,16 @@ misses this ordering and can pass while the deployed page still replaces the pre
 A query, fragment or session-to-tab normalization can change the address while the same chat stays open.
 After creating a continuation, compare the source conversation identity before navigating; preserve a deliberate
 move elsewhere and offer an explicit Open new chat action so the created conversation stays reachable.
+Assistant chats also render on `/tracks/<slug>/<sid>`: include that route in the identity check and test both
+an unchanged track address and navigation away while creation is pending.
+
+## A comment's selection can start outside its reply wrapper (#19560)
+
+A DOM Range whose start or end is on a parent element can still select only one reply. Resolve the selected child at
+each boundary and check that both belong to the same reply. When the words are streamed, retain the prompt's item ID
+until the reply has its own. A draft with missing source metadata can search paginated and folded replies for its quote
+and use the existing message outline when the passage cannot be matched in the displayed Markdown.
+
+## Keep active rolling text in flex flow inside `<button>`
+
+In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.

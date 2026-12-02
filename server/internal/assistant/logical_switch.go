@@ -46,6 +46,7 @@ type logicalInput struct {
 	Method    string               `json:"method"`
 	Params    map[string]any       `json:"params"`
 	Transport *devicewire.NodeCall `json:"transport,omitempty"`
+	Wake      *routedWake          `json:"card_wake,omitempty"`
 }
 type segmentTarget struct {
 	Registered        bool   `json:"registered"`
@@ -295,6 +296,9 @@ func (s *Service) beginLogicalSwitch(ctx context.Context, machine, id string, p 
 	target, err := s.logicalTarget(ctx, p.MachineID, p.Launcher)
 	if err != nil {
 		return nil, err
+	}
+	if health, bad := s.launcherUnusable(ctx, p.MachineID, p.Launcher); bad {
+		return nil, s.logicalUnhealthyTargetRefusal(ctx, p.MachineID, p.Launcher, health)
 	}
 	p.ConfigDir, err = s.conversationSwitchConfigDir(ctx, target.Engine, p.ConfigDir)
 	if err != nil {
@@ -752,6 +756,9 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 		}
 		params := map[string]any{"operation_id": logicalNodeOperation(c, op.OperationID), "launcher": p.Launcher, "model": p.Model, "effort": p.Effort, "permission_mode": p.PermissionMode, "is_main": c.SessionID == s.settings(ctx).Main}
 		s.withSwitchExec(ctx, params, p)
+		if err := s.fingerprintSegmentTurn(ctx, params); err != nil {
+			s.logf("[%s] %s: prepared segment's model: %v", c.MachineID, short(c.SessionID), err)
+		}
 		if method == "assistant.segment.prepare" {
 			row, _ := s.session(ctx, c.MachineID, c.SessionID)
 			params["title"] = row.Title
@@ -1060,6 +1067,15 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 	if queued.Transport != nil {
 		ctx = context.WithValue(ctx, logicalTransportKey{}, *queued.Transport)
 	}
+	if queued.Method == DeviceAssistantSend && queued.Wake == nil {
+		queued.Wake, err = s.queuedRoutedWake(ctx, c.SessionID, queued.Params)
+		if err != nil {
+			return err
+		}
+	}
+	if queued.Wake != nil {
+		ctx = context.WithValue(ctx, routedWakeKey{}, *queued.Wake)
+	}
 	if err = s.putSupervisionInstructions(ctx, c.MachineID, c.SessionID, queued.Params); err != nil {
 		return err
 	}
@@ -1073,6 +1089,11 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		queued.Params["launcher"], queued.Params["model"], queued.Params["effort"], queued.Params["permission_mode"] = a.Launcher, a.Model, a.Effort, a.PermissionMode
 		route := c.Route(a.ID)
 		s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
+		// Fingerprinted like the preparation and a direct send: a choice that no longer checks goes on as before
+		// rather than holding the queue.
+		if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
+			s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
+		}
 		// The active segment's mode is inherited state, not the queued caller's explicit choice. A Claude segment uses
 		// the current default; non-Claude and external segments keep their legacy generic mode without a resume default.
 		delete(queued.Params, assistantwire.PermissionModeExplicitParam)
@@ -1127,6 +1148,11 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		if !valid {
 			return db.ErrConversationEpoch
 		}
+		if err := s.checkRoutedWake(lease.ctx, queued.Method); err != nil {
+			// Withdrawal is independent of the activated target's ability to receive input.
+			dispatched, sendErr = true, err
+			return nil
+		}
 		if vanishedActiveTarget && current.Switch != nil && current.Switch.Phase == "active" && s.physicalSegmentMissing(lease.ctx, active) {
 			return logicalRefusal(ctx, "unavailable")
 		}
@@ -1154,12 +1180,12 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 	outcome := "accepted"
 	if sendErr != nil {
 		outcome = "in_doubt"
-		if logicalNotTaken(sendErr) {
+		if errors.Is(sendErr, errStandalonePermissionStale) || logicalNotTaken(sendErr) {
 			outcome = "rejected"
 		}
 	}
 	operation := ""
-	if c.Switch != nil {
+	if c.Switch != nil && !errors.Is(sendErr, errStandalonePermissionStale) {
 		operation = c.Switch.OperationID
 	}
 	if err = delivery.ResolveClaimedConversationDelivery(ctx, c.MachineID, c.SessionID, c.Epoch, *input, operation, outcome); err != nil {
@@ -1457,4 +1483,50 @@ func logicalNodeOperation(c *db.LogicalConversation, operation string) string {
 	data, _ := json.Marshal([3]string{c.MachineID, c.SessionID, operation})
 	digest := sha256.Sum256(data)
 	return "segment-" + hex.EncodeToString(digest[:])
+}
+
+func (s *Service) healthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	b := &s.health
+	b.mu.Lock()
+	s.healthLoadLocked(ctx)
+	var names []string
+	seen := map[string]bool{exclude: true}
+	for _, r := range b.recs {
+		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
+			continue
+		}
+		if r.State == healthOK && !r.unusable() {
+			seen[r.Launcher] = true
+			names = append(names, r.Launcher)
+		}
+	}
+	b.mu.Unlock()
+	slices.Sort(names)
+	if len(names) > 3 {
+		names = names[:3]
+	}
+	return names
+}
+
+func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, launcher string, health LauncherHealth) error {
+	lang := i18n.From(ctx)
+	reason := ""
+	if detail := strings.TrimSpace(clip(oneLine(health.Error), 120)); detail != "" {
+		reason = " (" + detail + ")"
+	}
+	args := i18n.Args{
+		"launcher": launcher,
+		"state":    health.State,
+		"reason":   reason,
+	}
+	key := "assistant-conversation_segments.target_unhealthy"
+	if alts := s.healthyLauncherAlternatives(ctx, machine, launcher); len(alts) > 0 {
+		args["alternatives"] = strings.Join(alts, ", ")
+		key = "assistant-conversation_segments.target_unhealthy_alternatives"
+	}
+	return &rpc.Error{
+		Code:    CodeBadRequest,
+		Message: i18n.T(lang, key, args),
+		Data:    json.RawMessage(`{"delivered":"none","reason":"launcher_unhealthy"}`),
+	}
 }

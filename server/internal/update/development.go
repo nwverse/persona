@@ -200,6 +200,14 @@ func BeginDevelopmentAdoption(dir string, p Pending) error {
 // preimage before making the complete recovery record durable. Callers must use
 // InstallPrepared afterward: Swap would overwrite the saved preimages.
 func PrepareDevelopmentAdoption(dir string, p *Pending) error {
+	if err := PrepareProgramRecovery(p); err != nil {
+		return err
+	}
+	return Save(DevelopmentAdoptionPath(dir), p)
+}
+
+// PrepareProgramRecovery saves the preimages before an installer journals a controlled replacement.
+func PrepareProgramRecovery(p *Pending) error {
 	p.Prev = p.Target + ".prev"
 	if err := copyFile(p.Target, p.Prev); err != nil {
 		return err
@@ -217,7 +225,7 @@ func PrepareDevelopmentAdoption(dir string, p *Pending) error {
 		}
 	}
 	p.RecoveryReady = true
-	return Save(DevelopmentAdoptionPath(dir), p)
+	return nil
 }
 
 // InstallPrepared atomically replaces a program whose preimage is already in
@@ -238,6 +246,11 @@ func DetachDevelopmentWeb(dir, web string, p *Pending) error {
 	p.Web, p.WebPrev = web, previous
 	if err := Save(DevelopmentAdoptionPath(dir), p); err != nil {
 		return err
+	}
+	if p.ControlledAttempt != "" {
+		if err := Save(PendingPath(dir), p); err != nil {
+			return err
+		}
 	}
 	if err := os.Rename(web, previous); err != nil {
 		return err

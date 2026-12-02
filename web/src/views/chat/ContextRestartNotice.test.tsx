@@ -6,6 +6,7 @@ import { t } from "../../i18n";
 import { archiveSession } from "../../lib/agent-archives";
 import { api } from "../../lib/api";
 import { apiOp } from "../../lib/ops";
+import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import { toast } from "../../ui/atoms";
 import { navigate } from "../../lib/router";
 import { getState, reset } from "../../lib/store";
@@ -42,6 +43,7 @@ beforeEach(() => {
   reset();
   vi.clearAllMocks();
   localStorage.clear();
+  resetManagerChoice();
   getState().features = ["assistant_main_new"];
   host = document.createElement("div");
   document.body.append(host);
@@ -50,6 +52,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetManagerChoice();
   reset();
 });
 
@@ -109,6 +112,38 @@ describe("post-compaction context usage notice", () => {
   });
 
   it.each([
+    ["/tracks/travel/source", true],
+    ["/tracks/travel/source?at=message#latest", true],
+    ["/tracks/travel/other", false],
+    ["/tracks/travel/new", false],
+    ["/tracks/travel", false],
+    ["/settings", false],
+  ])("continues from a space track while respecting navigation to %s", async (address, automatic) => {
+    history.replaceState(null, "", "/tracks/travel/source");
+    vi.mocked(apiOp).mockImplementationOnce(async () => {
+      history.replaceState(null, "", address);
+      return { session: { ...main, session_id: "fresh" } };
+    });
+    await show({ ...main, session_id: "source", assistant: true }, true, false);
+    await act(async () => action(t("chat-contextrestart.continue")).click());
+    expect(apiOp).toHaveBeenCalledOnce();
+    const target = { name: "persona", sid: "fresh" };
+    const followUp = vi.mocked(toast).mock.calls[0]?.[2];
+    if (automatic) {
+      expect(navigate).toHaveBeenCalledExactlyOnceWith(target);
+      expect(followUp?.label).toBe(t("chat-contextrestart.archive"));
+      await act(async () => followUp?.run());
+      expect(api).toHaveBeenCalledWith("/assistant/conversations/source/archive", { method: "POST", json: {} });
+    } else {
+      expect(navigate).not.toHaveBeenCalled();
+      expect(followUp?.label).toBe(t("chat-contextrestart.open"));
+      await act(async () => followUp?.run());
+      expect(navigate).toHaveBeenCalledExactlyOnceWith(target);
+      expect(api).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
     [true, "/persona/other"],
     [true, "/persona/source?machine=elsewhere"],
     [true, "/persona/source?manager=other"],
@@ -130,6 +165,19 @@ describe("post-compaction context usage notice", () => {
     expect(navigate).toHaveBeenCalledWith(assistant
       ? { name: "persona", sid: "fresh" } : { name: "session", mid: "hub", sid: "fresh" });
     expect(archiveSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves a manager switch on the same space track address", async () => {
+    history.replaceState(null, "", "/tracks/travel/source");
+    vi.mocked(apiOp).mockImplementationOnce(async () => {
+      chooseManager("other");
+      return { session: { ...main, session_id: "fresh" } };
+    });
+    await show({ ...main, session_id: "source", assistant: true }, true, false);
+    await act(async () => action(t("chat-contextrestart.continue")).click());
+    expect(navigate).not.toHaveBeenCalled();
+    expect(vi.mocked(toast).mock.calls[0]?.[2]?.label).toBe(t("chat-contextrestart.open"));
+    expect(api).not.toHaveBeenCalledWith(expect.stringContaining("/archive"), expect.anything());
   });
 
   it("leaves the source open and never offers archive when the new chat failed to start", async () => {

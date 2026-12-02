@@ -320,6 +320,142 @@ func TestDocSearchResumesWhereTheBudgetStopped(t *testing.T) {
 	}
 }
 
+// When the budget runs out partway through an incremental doc_search page, what was already read is kept, the run is
+// marked partial, and the docs_search cursor stays put so the next run picks up the skipped hits on that page.
+func TestDocSearchIncrementalMidPageBudgetKeepsCursorAndMarksPartial(t *testing.T) {
+	clk := &fakeClock{t: testNow}
+	f := newFakeOpen(t, clk)
+	emptyDocs(f)
+	prevNewest := testNow.Add(-10 * time.Hour)
+	new1Edited := testNow.Add(-5 * time.Minute)
+	new2Edited := testNow.Add(-5 * time.Hour)
+	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+		writeData(w, map[string]any{"res_units": []any{
+			searchUnitOf("DOC", "doxNew1", "DOCX", "https://tenant.feishu.cn/docx/doxNew1", new1Edited),
+			searchUnitOf("DOC", "doxNew2", "DOCX", "https://tenant.feishu.cn/docx/doxNew2", new2Edited),
+			searchUnitOf("DOC", "doxOld", "DOCX", "https://tenant.feishu.cn/docx/doxOld", testNow.Add(-30*24*time.Hour)),
+		}})
+	})
+	docxDoc(f, "doxNew1", 1, "first body")
+	docxDoc(f, "doxNew2", 1, "second body")
+	docxDoc(f, "doxOld", 1, "old body")
+	f.handle("/open-apis/docx/v1/documents/doxNew1/blocks", func(w http.ResponseWriter, _ *http.Request) {
+		clk.advance(2 * time.Minute) // exhaust budget after reading the first hit on the page
+		writeData(w, map[string]any{"items": []any{
+			map[string]any{"block_id": "doxNew1", "block_type": 1, "children": []string{"x"}},
+			map[string]any{"block_id": "x", "parent_id": "doxNew1", "block_type": 2, "text": map[string]any{"elements": []any{map[string]any{"text_run": map[string]any{"content": "first body"}}}}},
+		}})
+	})
+
+	s := newTestSyncer(t, clk)
+	b := binding(f, "primary~a1", larksyncwire.TierDocs)
+	b.Budget = time.Minute
+	idx := newMemIndex()
+	cursors := map[string]string{
+		larksyncwire.ResDrive:              secs(testNow),
+		larksyncwire.ResDrive + fullSuffix: "1",
+		larksyncwire.ResDocSearch:          fmt.Sprintf(`{"done":true,"newest":%d}`, prevNewest.Unix()),
+		larksyncwire.ResMinuteSearch:       fmt.Sprintf(`{"done":true,"since":%d}`, testNow.Unix()),
+	}
+
+	res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+	if err != nil || len(res.Errors) != 0 {
+		t.Fatalf("first run: %v %+v", err, res.Errors)
+	}
+	if !res.Partial {
+		t.Fatal("incremental run that ran out of budget mid-page was not marked partial")
+	}
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxNew1"); !ok {
+		t.Fatal("doxNew1 read before budget ran out was dropped")
+	}
+	if _, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxNew2"); ok {
+		t.Fatal("doxNew2 should not have been read after budget expired")
+	}
+	if raw, moved := res.Cursors[larksyncwire.ResDocSearch]; moved {
+		t.Fatalf("docs_search cursor advanced past unread hits on mid-page budget exhaustion: %s", raw)
+	}
+
+	// Next run with fresh budget re-reads the page without re-fetching doxNew1, delivers doxNew2, and advances cursor.
+	b.Budget = 0
+	res, err = s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+	if err != nil || len(res.Errors) != 0 || res.Partial {
+		t.Fatalf("second run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
+	}
+	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxNew2"); !ok || d.Body != "second body" {
+		t.Fatalf("doxNew2 = %+v (ok=%v), want delivered on next run", d, ok)
+	}
+	if c := f.count("/open-apis/docx/v1/documents/doxNew1/blocks"); c != 1 {
+		t.Errorf("doxNew1 blocks read %d times, want 1", c)
+	}
+	if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); !prog.Done || prog.Newest != new1Edited.Unix() {
+		t.Errorf("cursor = %+v, want done with newest=%d", prog, new1Edited.Unix())
+	}
+}
+
+// An incremental doc_search page whose units omit update_time/edit_time (oldestOf == 0) must not terminate pagination
+// before reading subsequent pages that still contain recent edits.
+func TestDocSearchIncrementalContinuesPastTimestampLessPage(t *testing.T) {
+	clk := &fakeClock{t: testNow}
+	f := newFakeOpen(t, clk)
+	emptyDocs(f)
+	prevNewest := testNow.Add(-10 * time.Hour)
+	page2Edited := testNow.Add(-5 * time.Minute)
+	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		page, _ := body["page_token"].(string)
+		switch page {
+		case "":
+			writeData(w, map[string]any{
+				"has_more":   true,
+				"page_token": "inc2",
+				"res_units": []any{
+					map[string]any{
+						"entity_type":       "DOC",
+						"title_highlighted": "No Timestamp",
+						"result_meta": map[string]any{
+							"token":     "doxNoTime",
+							"doc_types": "DOCX",
+							"url":       "https://tenant.feishu.cn/docx/doxNoTime",
+						},
+					},
+				},
+			})
+		case "inc2":
+			writeData(w, map[string]any{
+				"res_units": []any{
+					searchUnitOf("DOC", "doxPage2", "DOCX", "https://tenant.feishu.cn/docx/doxPage2", page2Edited),
+				},
+			})
+		default:
+			t.Errorf("unexpected page_token %q", page)
+			writeData(w, map[string]any{"res_units": []any{}})
+		}
+	})
+	docxDoc(f, "doxNoTime", 1, "no time body")
+	docxDoc(f, "doxPage2", 1, "page two body")
+
+	s := newTestSyncer(t, clk)
+	b := binding(f, "primary~a1", larksyncwire.TierDocs)
+	cursors := map[string]string{
+		larksyncwire.ResDrive:              secs(testNow),
+		larksyncwire.ResDrive + fullSuffix: "1",
+		larksyncwire.ResDocSearch:          fmt.Sprintf(`{"done":true,"newest":%d}`, prevNewest.Unix()),
+		larksyncwire.ResMinuteSearch:       fmt.Sprintf(`{"done":true,"since":%d}`, testNow.Unix()),
+	}
+
+	res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, newMemIndex())
+	if err != nil || len(res.Errors) != 0 || res.Partial {
+		t.Fatalf("run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
+	}
+	if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxPage2"); !ok || d.Body != "page two body" {
+		t.Fatalf("doxPage2 = %+v (ok=%v), want delivered from page 2", d, ok)
+	}
+	if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); !prog.Done || prog.Newest != page2Edited.Unix() {
+		t.Errorf("cursor = %+v, want done with newest=%d", prog, page2Edited.Unix())
+	}
+}
+
 // A binding whose first run read only the last 30 days (an older hub) has a Drive cursor but no complete walk: its
 // next run walks the whole Drive and the wiki again, reading what is older and not held yet, and only then moves the
 // cursors. After that a walk reads only recent edits.

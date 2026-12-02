@@ -68,15 +68,9 @@ func (c *Card) Note(s string) *Card {
 	return c
 }
 
-// Collapsible adds a folded panel: title on its header, md inside.
+// Collapsible adds a folded panel with a border and expand arrow: title on its header, md inside.
 func (c *Card) Collapsible(title, md string) *Card {
-	if strings.TrimSpace(md) == "" {
-		return c
-	}
-	c.Body.Elements = append(c.Body.Elements, map[string]any{"tag": "collapsible_panel", "expanded": false,
-		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": title}},
-		"elements": []any{map[string]any{"tag": "markdown", "content": md}}})
-	return c
+	return c.Panel(title, false, md)
 }
 
 func (c *Card) HR() *Card {
@@ -165,23 +159,29 @@ func (c *Card) AppendToLinks(b Button) *Card {
 	return c.Buttons(b)
 }
 
-// linkRowMost is how many links a row shows as buttons; past that it shows one less and a "more" menu with the rest.
-const linkRowMost = 3
-
 // linkItem is one link of a row of links: what it says, where it goes, and where it goes on the desktop (pc).
 type linkItem struct{ label, url, pc string }
 
-// Link adds a link to the card's row of links, the last element when it is one, else a new one at the end: at most
-// linkRowMost buttons, the rest in the row's "more" menu, each address once. A link a card cannot open is left out.
+// Link adds a link to the card's row of links, the last element when it is one, else a new one at the end: every link
+// renders as a real open_url button in a flowing column_set, each address once. A link a card cannot open is left out.
 func (c *Card) Link(label, u string) *Card { return c.addLink(linkItem{label, u, u}) }
 
 // PageLink is Link for a page of Persona's web app, opened in Feishu's sidebar on the desktop (PageBtn).
 func (c *Card) PageLink(label, u string) *Card { return c.addLink(linkItem{label, u, SidebarURL(u)}) }
 
 func (c *Card) addLink(it linkItem) *Card {
-	if it.label = strings.TrimSpace(it.label); it.label == "" || !linkOK(it.url) {
+	norm, ok := normalizeOpenURL(it.url)
+	if it.label = strings.TrimSpace(it.label); it.label == "" || !ok {
 		return c
 	}
+	if it.pc == "" || it.pc == it.url {
+		it.pc = norm
+	} else if normPC, okPC := normalizeOpenURL(it.pc); okPC {
+		it.pc = normPC
+	} else {
+		it.pc = norm
+	}
+	it.url = norm
 	if i := c.linkRowAt(); i >= 0 {
 		items, _ := linkRowItems(c.Body.Elements[i])
 		for _, x := range items {
@@ -226,33 +226,22 @@ func smallPrint(el any) bool {
 	return false
 }
 
-// linkRow lays links out as a row: all as buttons up to linkRowMost, else one less and a "more" menu.
+// linkRow lays links out as a flowing row of open_url buttons (column_set flex_mode="flow" wraps across lines on
+// narrow screens). Links are never placed inside an overflow menu because Feishu Card JSON 2.0 ignores option-level
+// multi_url when an overflow carries callback behaviors; LinkBtn open_url opens reliably on desktop and mobile.
 func linkRow(items []linkItem) map[string]any {
-	shown := items
-	var rest []linkItem
-	if len(items) > linkRowMost {
-		shown, rest = items[:linkRowMost-1], items[linkRowMost-1:]
-	}
-	var bs []Button
-	for _, it := range shown {
+	bs := make([]Button, 0, len(items))
+	for _, it := range items {
 		b := LinkBtn(it.label, it.url)
 		if it.pc != "" {
 			b["behaviors"].([]any)[0].(map[string]any)["pc_url"] = it.pc
 		}
 		bs = append(bs, b)
 	}
-	if len(rest) > 0 {
-		var menu []MenuItem
-		for _, it := range rest {
-			menu = append(menu, MenuItem{Label: it.label, URL: it.url, PC: it.pc})
-		}
-		bs = append(bs, Overflow(map[string]any{"a": "nop"}, menu...))
-	}
 	return buttonRow(bs)
 }
 
-// linkRowItems are the links of a row of links (link buttons, then a "more" menu of links); ok is false for any
-// other element.
+// linkRowItems are the links of a row of links (all open_url link buttons); ok is false for any other element.
 func linkRowItems(el any) (items []linkItem, ok bool) {
 	row, isMap := el.(map[string]any)
 	if !isMap || row["tag"] != "column_set" || row["flex_mode"] != "flow" {
@@ -281,15 +270,11 @@ func linkRowItems(el any) (items []linkItem, ok bool) {
 			default:
 				return nil, false
 			}
-			if it, isLink := linkButton(b); isLink {
-				items = append(items, it)
-				continue
-			}
-			menu, isMenu := linkMenu(b)
-			if !isMenu {
+			it, isLink := linkButton(b)
+			if !isLink {
 				return nil, false
 			}
-			items = append(items, menu...)
+			items = append(items, it)
 		}
 	}
 	return items, true
@@ -325,29 +310,6 @@ func plainContent(v any) string {
 		return s
 	}
 	return ""
-}
-
-// linkMenu is the links of b when it is a "more" menu of links only.
-func linkMenu(b Button) ([]linkItem, bool) {
-	if b["tag"] != "overflow" {
-		return nil, false
-	}
-	opts, _ := b["options"].([]any)
-	var items []linkItem
-	for _, raw := range opts {
-		o, isMap := raw.(map[string]any)
-		if !isMap {
-			return nil, false
-		}
-		mu, _ := o["multi_url"].(map[string]any)
-		u, _ := mu["url"].(string)
-		if u == "" {
-			return nil, false
-		}
-		pc, _ := mu["pc_url"].(string)
-		items = append(items, linkItem{plainContent(o["text"]), u, pc})
-	}
-	return items, len(items) > 0
 }
 
 // Form adds a form: its fields (Input, Select, MarkdownBlock) and the submit buttons under them.
@@ -398,6 +360,114 @@ func (c *Card) JSON() string {
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(c)
 	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// StripLinkButtons removes open_url link buttons (and any column / column_set left empty by their removal) from a
+// rendered Card JSON 2.0 payload while preserving prose Markdown, tables, panels, headers, notes, and callback
+// buttons. It returns (cardJSON, false) when the card contains no open_url buttons or cannot be parsed.
+func StripLinkButtons(cardJSON string) (string, bool) {
+	var root map[string]any
+	if err := json.Unmarshal([]byte(cardJSON), &root); err != nil {
+		return cardJSON, false
+	}
+	body, ok := root["body"].(map[string]any)
+	if !ok {
+		return cardJSON, false
+	}
+	els, ok := body["elements"].([]any)
+	if !ok || len(els) == 0 {
+		return cardJSON, false
+	}
+	next, changed := stripLinkButtonsInElements(els)
+	if !changed {
+		return cardJSON, false
+	}
+	body["elements"] = next
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(root); err != nil {
+		return cardJSON, false
+	}
+	return strings.TrimSuffix(b.String(), "\n"), true
+}
+
+func stripLinkButtonsInElements(els []any) ([]any, bool) {
+	changed := false
+	out := make([]any, 0, len(els))
+	for _, raw := range els {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		if isOpenURLButton(m) {
+			changed = true
+			continue
+		}
+		switch m["tag"] {
+		case "column_set":
+			cols, _ := m["columns"].([]any)
+			keptCols := make([]any, 0, len(cols))
+			setChanged := false
+			for _, rawCol := range cols {
+				col, ok := rawCol.(map[string]any)
+				if !ok {
+					keptCols = append(keptCols, rawCol)
+					continue
+				}
+				colEls, _ := col["elements"].([]any)
+				keptEls, colChanged := stripLinkButtonsInElements(colEls)
+				if colChanged {
+					setChanged = true
+				}
+				if len(keptEls) == 0 && len(colEls) > 0 {
+					setChanged = true
+					continue
+				}
+				if colChanged {
+					col["elements"] = keptEls
+				}
+				keptCols = append(keptCols, col)
+			}
+			if setChanged {
+				changed = true
+				if len(keptCols) == 0 {
+					continue
+				}
+				m["columns"] = keptCols
+			}
+		case "collapsible_panel", "form":
+			if sub, ok := m["elements"].([]any); ok {
+				keptSub, subChanged := stripLinkButtonsInElements(sub)
+				if subChanged {
+					changed = true
+					m["elements"] = keptSub
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	return out, changed
+}
+
+func isOpenURLButton(m map[string]any) bool {
+	if m["tag"] != "button" {
+		return false
+	}
+	if _, ok := m["multi_url"]; ok {
+		return true
+	}
+	if _, ok := m["url"]; ok {
+		return true
+	}
+	behs, _ := m["behaviors"].([]any)
+	for _, raw := range behs {
+		if b, ok := raw.(map[string]any); ok && b["type"] == "open_url" {
+			return true
+		}
+	}
+	return false
 }
 
 // Raw is the card as a callback's new card (CardResponse.Card).

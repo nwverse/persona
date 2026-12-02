@@ -325,12 +325,12 @@ type SnapshotOpenTodo struct {
 }
 
 // SnapshotReport is a supervised task's agent's latest report: its kind (progress, question, blocked, done), the step
-// of how many (0: not said), what it said in a line and how many minutes ago.
+// of how many (0: not said), what it said in a line, and when it was recorded in the user's zone.
 type SnapshotReport struct {
 	Kind        string
 	Step, Steps int
 	Text        string
-	Minutes     int
+	At          time.Time
 }
 
 // SnapshotWorkflow is a Claude Code workflow run still running in an agent's background (#2935): the agent's turn
@@ -366,11 +366,12 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
-	ModelProfile  *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
-	Now           time.Time        // in the user's zone
-	Zone          string
-	Machines      []SnapshotMachine
-	Needs, Unread []SnapshotAgent
+	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
+	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
+	Now                time.Time        // in the user's zone
+	Zone               string
+	Machines           []SnapshotMachine
+	Needs, Unread      []SnapshotAgent
 	// Waiting: stopped on something the hub waits out for them (a retry, a deploy, another agent); Done: finished
 	// within a day. Their details stay out of the snapshot; Done renders only a count and agents_list state=done.
 	// Unread (finished, the result not looked at) renders its count and agents_list state=unread too, with rows only
@@ -545,6 +546,9 @@ type TaskRun struct {
 	Continued bool
 	// PushAsked: the task pushes only what the run sends with notify_user (its push "asked", #2396).
 	PushAsked bool
+	// QuietOK: the run may end as nothing to report with schedule_run_quiet (#20495): not in the main conversation,
+	// not a briefing or a dashboard routine.
+	QuietOK bool
 	// InboxWorthy, InboxEvery: the task's inbox setting (#6430): a run puts a row in the Inbox only when it finds something
 	// worth a look (inbox_post), or the manager puts one after every run.
 	InboxWorthy, InboxEvery bool
@@ -892,6 +896,10 @@ type SuperviseEntry struct {
 	ParentCloseout string
 	// OutageRecovery: localized coalesced recovery summary after a provider-wide outage held interrupted/unjudged signals (#13158).
 	OutageRecovery string
+	// AgentSendIncomplete marks a reply batch with targets that settled without a reply.
+	AgentSendIncomplete bool
+	// DriftCheck carries a read-only [Drift Check] advisory block attached in model_led supervision.
+	DriftCheck string
 }
 
 // SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.

@@ -48,9 +48,11 @@ export function useContinueInNewChat(session: Session, assistant: boolean | unde
         : { name: "session" as const, mid: next.machine_id, sid: next.session_id };
       const current = parse(stripBase(location.pathname), location.search);
       const stillAtSource = assistant
-        ? current.name === "persona" && current.sid === session.session_id
-          && (!current.mid || current.mid === session.machine_id)
-          && (current.manager ?? chosenManager() ?? defaultManager()) === sourceManager
+        ? (current.name === "track" && current.sid === session.session_id
+          && (chosenManager() ?? defaultManager()) === sourceManager)
+          || (current.name === "persona" && current.sid === session.session_id
+            && (!current.mid || current.mid === session.machine_id)
+            && (current.manager ?? chosenManager() ?? defaultManager()) === sourceManager)
         : showsSession(current, session.machine_id, session.session_id);
       if (stillAtSource) navigate(target);
       started();

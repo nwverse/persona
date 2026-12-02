@@ -1,4 +1,10 @@
 {
+  "segment_turn_changed": "The turn changed. Review its current state before trying again.",
+  "segment_turn_unverified": "This computer cannot safely interrupt this specific turn. Wait for the conversation to finish.",
+  "segment_confirmation_expired": "The confirmation expired. Check the current turn before confirming again.",
+  "segment_interaction_pending": "Answer the pending question or approval before clearing this conversation.",
+  "segment_background_work": "Clearing cannot safely continue while background work is running or its status is unknown.",
+  "segment_interrupt_unconfirmed": "The turn’s interruption could not be confirmed. Refresh the conversation to check its state.",
   "busy": "This conversation is busy. Try again when its current work is finished.",
   "private_segment": "Open this message through its conversation.",
   "unavailable": "This conversation is temporarily unavailable.",
@@ -12,5 +18,7 @@
   "explicit_switch_required": "Use the conversation’s model panel to confirm a connection switch before continuing on another engine.",
   "switch_expired_notice": "Switching “{title}” to {target} did not finish within {limit}, so it went back to {source} and takes messages again. Messages sent meanwhile are delivered there. You can try the switch again later.",
   "switch_expired_untitled": "a conversation",
-  "switching": "This conversation is moving to another launcher, so it can’t take messages for a moment. Nothing was delivered; your message can be sent again once the switch finishes. A switch that does not finish is rolled back within a few minutes."
+  "switching": "This conversation is moving to another launcher, so it can’t take messages for a moment. Nothing was delivered; your message can be sent again once the switch finishes. A switch that does not finish is rolled back within a few minutes.",
+  "target_unhealthy": "Cannot switch to {launcher}: launcher health is {state}{reason}.",
+  "target_unhealthy_alternatives": "Cannot switch to {launcher}: launcher health is {state}{reason}. Try a healthy launcher instead: {alternatives}."
 }

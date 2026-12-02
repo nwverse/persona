@@ -188,6 +188,68 @@ func TestMeetingPick(t *testing.T) {
 	}
 }
 
+func TestMeetingEqualQuietHoursAndOlderSlotPick(t *testing.T) {
+	ctx := context.Background()
+	s, port, loc := meetingWeek(t)
+	want := []string{"2026-12-05T10:00:00+08:00", "2026-12-06T10:00:00+08:00", "2026-12-07T10:00:00+08:00"}
+
+	port.quietOn = true
+	for _, q := range [][2]int{{0, 0}, {10 * 60, 10 * 60}, {0, 24 * 60}} {
+		port.quiet = q
+		if got := read(t, s, "2026-W49").Meeting.Slots; !slices.Equal(got, want) {
+			t.Errorf("quiet %v slots = %v, want %v", q, got, want)
+		}
+	}
+	port.quietOn = false
+
+	w48, _, err := s.records().review(ctx, "2026-W48")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w48.Meeting = &assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateSkipped, Minutes: 30}
+	if err := s.records().put(ctx, w48); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{
+		Choice: assistantwire.WeeklyReviewMeetingChoiceSlot,
+		At:     "2026-12-05T10:00:00+08:00",
+	}); err != errMeetingNotReady {
+		t.Errorf("older skipped review slot pick: err = %v, want %v", err, errMeetingNotReady)
+	}
+	if port.bookings != 0 {
+		t.Errorf("older skipped review made %d bookings, want 0", port.bookings)
+	}
+
+	todoID, err := port.BookMeeting(ctx, "", "Weekly review meeting · week 48", "", time.Date(2026, 11, 28, 10, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeBookings := port.bookings
+	w48.Meeting = &assistantwire.WeeklyReviewMeeting{
+		State:   assistantwire.WeeklyReviewMeetingStateBooked,
+		At:      "2026-11-28T10:00:00+08:00",
+		TodoID:  todoID,
+		Minutes: 30,
+	}
+	if err := s.records().put(ctx, w48); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{
+		Choice: assistantwire.WeeklyReviewMeetingChoiceSlot,
+		At:     "2026-12-06T10:00:00+08:00",
+	}); err != errMeetingNotReady {
+		t.Errorf("older booked review slot move: err = %v, want %v", err, errMeetingNotReady)
+	}
+	if port.bookings != beforeBookings {
+		t.Errorf("older booked review made extra booking: %d -> %d", beforeBookings, port.bookings)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{
+		Choice: assistantwire.WeeklyReviewMeetingChoiceSkip,
+	}); err != nil {
+		t.Errorf("older booked review cancel via skip: %v", err)
+	}
+}
+
 func TestMeetingRoute(t *testing.T) {
 	s, _, _ := meetingWeek(t)
 	do := func(id, body, role string) *httptest.ResponseRecorder {
@@ -220,5 +282,149 @@ func TestMeetingRoute(t *testing.T) {
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Meeting == nil ||
 		got.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked {
 		t.Fatalf("booked %d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestReadyPush: the week's scheduled review, once ready, pushes the owner once with the page it opens; preparing it
+// again does not push again, and a review the owner prepared by hand is not pushed (#19126).
+func TestReadyPush(t *testing.T) {
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2026, 12, 4, 17, 0, 30, 0, loc)
+	s, port := serviceAt(t, now)
+	_, _, f := weekFacts(loc)
+	port.todos, port.messages = f.todos, f.messages
+	port.setting = json.RawMessage(`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":false,"agents":false,"chats":false,"knowledge":false}}`)
+
+	s.schedule(ctx)
+	s.prepareWaiting(ctx)
+	if want := []string{"Week 49 review is ready|Pick a time to go through it with Persona, or read it yourself.|/reviews/2026-W49"}; !slices.Equal(port.pushes, want) {
+		t.Fatalf("pushes %q", port.pushes)
+	}
+	if _, err := s.begin(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	s.prepareWaiting(ctx)
+	if len(port.pushes) != 1 {
+		t.Fatalf("pushed again: %q", port.pushes)
+	}
+
+	byHand, port2 := serviceAt(t, now)
+	port2.todos = f.todos
+	if _, err := byHand.begin(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	byHand.prepareWaiting(ctx)
+	if len(port2.pushes) != 0 {
+		t.Fatalf("a review prepared by hand pushed %q", port2.pushes)
+	}
+}
+
+func TestMeetingOlderStateAndRouteValidation(t *testing.T) {
+	ctx := context.Background()
+	s, port, loc := meetingWeek(t)
+
+	// Older reviews with non-booked meeting states hide Meeting on read and refuse document/skip picks.
+	for _, state := range []assistantwire.WeeklyReviewMeetingState{
+		assistantwire.WeeklyReviewMeetingStateSkipped,
+		assistantwire.WeeklyReviewMeetingStateDocument,
+	} {
+		w48, _, err := s.records().review(ctx, "2026-W48")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w48.Meeting = &assistantwire.WeeklyReviewMeeting{State: state, Minutes: 30}
+		if err := s.records().put(ctx, w48); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, s, "2026-W48"); got.Meeting != nil {
+			t.Errorf("older review with %s state exposed Meeting = %+v, want nil", state, got.Meeting)
+		}
+		for _, choice := range []assistantwire.WeeklyReviewMeetingChoice{
+			assistantwire.WeeklyReviewMeetingChoiceSkip,
+			assistantwire.WeeklyReviewMeetingChoiceDocument,
+		} {
+			if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{Choice: choice}); err != errMeetingNotReady {
+				t.Errorf("older %s review pick(%s): err = %v, want %v", state, choice, err, errMeetingNotReady)
+			}
+		}
+	}
+
+	// Cancelling a live older booked meeting clears Meeting to nil, and an older review whose booked to-do
+	// was already removed on the calendar refuses further picks with errMeetingNotReady.
+	todoID, err := port.BookMeeting(ctx, "", "Weekly review meeting · week 48", "", time.Date(2026, 11, 28, 10, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w48, _, _ := s.records().review(ctx, "2026-W48")
+	w48.Meeting = &assistantwire.WeeklyReviewMeeting{
+		State:   assistantwire.WeeklyReviewMeetingStateBooked,
+		At:      "2026-11-28T10:00:00+08:00",
+		TodoID:  todoID,
+		Minutes: 30,
+	}
+	if err := s.records().put(ctx, w48); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{Choice: assistantwire.WeeklyReviewMeetingChoiceSkip})
+	if err != nil || cancelled.Meeting != nil {
+		t.Errorf("older booked cancel: meeting = %+v, err = %v; want nil meeting and nil err", cancelled.Meeting, err)
+	}
+	if got := read(t, s, "2026-W48"); got.Meeting != nil {
+		t.Errorf("older cancelled review read: meeting = %+v, want nil", got.Meeting)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{Choice: assistantwire.WeeklyReviewMeetingChoiceDocument}); err != errMeetingNotReady {
+		t.Errorf("older already-cancelled review second pick: err = %v, want %v", err, errMeetingNotReady)
+	}
+
+	goneTodo, err := port.BookMeeting(ctx, "", "Weekly review meeting · week 48", "", time.Date(2026, 11, 29, 10, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = port.CancelMeeting(ctx, goneTodo)
+	w48.Meeting = &assistantwire.WeeklyReviewMeeting{
+		State:   assistantwire.WeeklyReviewMeetingStateBooked,
+		At:      "2026-11-29T10:00:00+08:00",
+		TodoID:  goneTodo,
+		Minutes: 30,
+	}
+	if err := s.records().put(ctx, w48); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pick(ctx, "2026-W48", assistantwire.WeeklyReviewMeetingPick{Choice: assistantwire.WeeklyReviewMeetingChoiceSkip}); err != errMeetingNotReady {
+		t.Errorf("older review with deleted booked to-do: err = %v, want %v", err, errMeetingNotReady)
+	}
+
+	// document, skip and call reject non-empty at.
+	for _, bad := range []assistantwire.WeeklyReviewMeetingPick{
+		{Choice: assistantwire.WeeklyReviewMeetingChoiceSkip, At: "2026-12-05T10:00:00+08:00"},
+		{Choice: assistantwire.WeeklyReviewMeetingChoiceDocument, At: "not-a-time"},
+		{Choice: assistantwire.WeeklyReviewMeetingChoiceCall, At: "2026-12-05T10:00:00+08:00"},
+	} {
+		if _, err := s.pick(ctx, "2026-W49", bad); err != errPickInvalid {
+			t.Errorf("pick(%+v): err = %v, want %v", bad, err, errPickInvalid)
+		}
+	}
+
+	// meetingRoute returns 413 on oversized bodies and 400 on trailing JSON tokens.
+	do := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/weekly-reviews/2026-W49/meeting", strings.NewReader(body))
+		req.SetPathValue("id", "2026-W49")
+		req.Header.Set(assistantwire.RoleHeader, "full")
+		rec := httptest.NewRecorder()
+		s.meetingRoute(rec, req)
+		return rec
+	}
+	oversized := `{"choice":"skip"` + strings.Repeat(" ", pickBodyMax+16) + `}`
+	if rec := do(oversized); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized body: status = %d, want %d (%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+	for _, trailing := range []string{
+		`{"choice":"skip"}{"choice":"document"}`,
+		`{"choice":"skip"} trailing`,
+	} {
+		if rec := do(trailing); rec.Code != http.StatusBadRequest {
+			t.Errorf("trailing tokens %q: status = %d, want 400", trailing, rec.Code)
+		}
 	}
 }

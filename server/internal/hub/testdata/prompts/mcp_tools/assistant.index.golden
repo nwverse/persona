@@ -12,6 +12,7 @@ supervision_finish
 schedule_followup
 schedule_routine
 schedule_state_set
+schedule_run_quiet
 delete_routine
 list_followups
 cancel_followup
@@ -103,6 +104,10 @@ direction_name
 leader_progress
 decision_record
 decisions_query
+rulebook_read
+todo_split
+todo_merge
+todo_external_run
 subscription_list
 subscription_get
 subscription_sources

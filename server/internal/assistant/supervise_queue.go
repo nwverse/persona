@@ -107,6 +107,7 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 		level = supervisionInfo
 	}
 	list = joinTurnReports(list)
+	list = coalesceAgentSendReplyEntries(list)
 	return prompts.RenderSupervise(prompts.Supervise{Level: level, Entries: sortEntries(list), Leader: leader, Background: background,
 		Fresh: fresh, Side: to != here.Main && !leader, Escalated: escalatedIn(list),
 		BackgroundEscalated: slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind == sigEscalated && e.Background }),
@@ -165,6 +166,9 @@ func joinTurnReports(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 		if e.Step > 0 {
 			stop.Step, stop.Steps = e.Step, e.Steps
 		}
+		if stop.DriftCheck == "" && e.DriftCheck != "" {
+			stop.DriftCheck = e.DriftCheck
+		}
 		joined[j] = stop
 		taken[i] = true // told in the stop entry; the caller's list is left as it is
 	}
@@ -196,6 +200,9 @@ func reportRank(kind string) int {
 // recheckDigestTo honors explicit moves through the same policy as immediate dispatch. Otherwise it preserves
 // a queued legacy supervisor: a default-policy change alone is not permission to rehome an existing relay.
 func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	if g.TaskResultID != "" {
+		return g.To
+	}
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
 		return s.digestTo(ctx, cfg, g)
 	}
@@ -203,7 +210,7 @@ func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g supervise
 		return s.digestTo(ctx, cfg, g)
 	}
 	switch g.Kind {
-	case sigEscalated, sigFailed, sigStarted, sigLeaderStuck:
+	case sigEscalated, sigFailed, sigStarted, sigLeaderStuck, sigStuckEscalated:
 		return cfg.Main
 	}
 	t, ok := s.todoNow(g.Todo)
@@ -300,6 +307,13 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		if s.externalRunFollowUpPaused(ctx, g) {
 			continue // the outbox still owns the follow-up
 		}
+		if g.TaskResultID != "" {
+			if current, err := s.taskResultSignalCurrent(ctx, g); err != nil {
+				return msg, false, true, false
+			} else if !current {
+				continue
+			}
+		}
 		if live, err := s.todoSignalLive(ctx, g); err != nil {
 			return msg, false, true, false
 		} else if !live {
@@ -333,7 +347,13 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 		var e prompts.SuperviseEntry
 		var ok bool
-		if g.todoV2Wake() {
+		if g.Kind == sigAdmissionWait {
+			var retry bool
+			e, ok, retry = s.admissionWaitDigestEntry(ctx, g, web)
+			if retry {
+				return msg, false, true, false
+			}
+		} else if g.todoV2Wake() {
 			var retry bool
 			e, ok, retry = s.todoV2WakeDigestEntry(ctx, g, web)
 			if retry {
@@ -342,6 +362,11 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		} else {
 			if g.Kind == sigCardlessWait && s.cardlessDigestShouldRetry(g) {
 				return msg, false, true, false
+			}
+			if !tried && g.DriftCheck != "" {
+				if t, ok := s.todoNow(g.Todo); !ok || !s.driftCheckStillValid(ctx, to, t, prompts.SuperviseEntry{}, g) {
+					clearSignalDriftCheck(&g)
+				}
 			}
 			e, ok = s.digestEntryRecheck(ctx, g, web, tried)
 		}
@@ -364,6 +389,12 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 			target := s.queuedDigestTarget(ctx, here, to, msg, g)
 			if target == "" {
 				return msg, false, true, false
+			}
+			if !tried && (e.DriftCheck != "" || g.DriftCheck != "") {
+				if t, ok := s.todoNow(g.Todo); !ok || !s.driftCheckStillValid(ctx, target, t, e, g) {
+					e.DriftCheck = ""
+					clearSignalDriftCheck(&g)
+				}
 			}
 			groups[target] = append(groups[target], g)
 			entries[target] = append(entries[target], e)

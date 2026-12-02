@@ -2,10 +2,12 @@ package larksync
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -245,6 +247,88 @@ func TestLarkSyncViewReportsExactMissingScopes(t *testing.T) {
 	noSecretIn(t, "view with missing_scopes", marshalJSON(t, view), "acc-ok", "ref-ok", "acc-leg", "ref-leg", "primary-secret", "cli_sync-secret", "_enc")
 }
 
+// A run that only had to pass one kind of document over for a missing scope (a sheet gap) keeps the binding healthy
+// with its real counts and no raw error; the view lists the refused scope among the missing ones, authorizing again
+// asks for it by name, and a run without the gap clears it. A gap naming no scope of the tier stays an error.
+func TestLarkSyncSheetScopeGapKeepsHealthAndCounts(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := context.Background()
+	key, acc := w.adopt(t, larksyncwire.PrimaryBot, "ou_owner", "example-access", "example-refresh", 24*time.Hour)
+	// A legacy grant: drive:drive:readonly stands in for the sheets scope, yet the tenant refused the sheet.
+	granted := slices.DeleteFunc(larksyncwire.ScopesFor(larksyncwire.TierDocs), func(sc string) bool { return sc == "sheets:spreadsheet:readonly" })
+	granted = append(granted, "drive:drive:readonly")
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.Tier, b.GrantedScopes = larksyncwire.TierDocs, granted
+		b.Health, b.LastError = larksyncwire.HealthScopeMissing, "drive scope lark list sheets: "+sheetsScopeRefused
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gap := larksyncwire.ResourceError{Resource: scopeGapResource + "sheet", Kind: larksyncwire.ErrKindScope,
+		Detail: "unreadable: list sheets (" + sheetsScopeRefused + ", code 99991679)"}
+	result := larksyncwire.Result{
+		Docs:    []larksyncwire.Doc{{Key: larksyncwire.KeyDoc + "doxA", Kind: "docs", ObjToken: "doxA", ObjType: "docx", Title: "Plan", Revision: 1, Body: "# Plan", BodyHash: "h1"}},
+		Cursors: map[string]string{"drive": "100"},
+		Errors:  []larksyncwire.ResourceError{gap},
+	}
+	w.script(larksyncwire.PrimaryBot, acc, func(context.Context, larksyncwire.Binding, func(context.Context) (string, error), map[string]string, larksyncwire.Index) (larksyncwire.Result, error) {
+		return result, nil
+	})
+
+	if err := w.svc.runMode(ctx, key, larksyncwire.ModeFull); err != nil {
+		t.Fatal(err)
+	}
+	b := w.binding(t, key)
+	if b.Health != larksyncwire.HealthOK || b.LastError != "" || b.Failures != 0 || b.LastDocs != 1 {
+		t.Fatalf("health %q error %q failures %d docs %d, want ok, none, 0, 1", b.Health, b.LastError, b.Failures, b.LastDocs)
+	}
+	if !slices.Equal(b.SkippedScopes, []string{"sheets:spreadsheet:readonly"}) {
+		t.Fatalf("skipped scopes = %v", b.SkippedScopes)
+	}
+	if w.store.cursorsOf(key)["drive"] != "100" {
+		t.Fatalf("cursors = %v, want the Drive cursor kept", w.store.cursorsOf(key))
+	}
+	_, view := w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	bView := view["bindings"].([]any)[0].(map[string]any)
+	if bView["health"] != larksyncwire.HealthOK || bView["error"] != nil || bView["last_docs"] != float64(1) {
+		t.Fatalf("binding view = %v", bView)
+	}
+	if got, ok := stringSliceField(t, bView, "missing_scopes"); !ok || !slices.Equal(got, []string{"sheets:spreadsheet:readonly"}) {
+		t.Fatalf("binding missing_scopes = %v (present=%v)", got, ok)
+	}
+
+	w.ua.configure = larksyncwire.RedirectReport{Configured: true, Published: true}
+	if _, err := w.svc.change(ctx, func(st *syncState) error { st.prefs.PrimaryRedirect = testRedirect; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	code, out := w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/primary/authorize", `{"redirect_uri":"`+testRedirect+`","tier":"docs_standard"}`)
+	if code != 200 || out["mode"] != modeBrowser {
+		t.Fatalf("authorize: status=%d out=%v", code, out)
+	}
+	if len(w.ua.configured) != 1 || len(w.ua.authorized) != 1 || !slices.Contains(w.ua.authorized[0].Scopes, "sheets:spreadsheet:readonly") {
+		t.Fatalf("authorizing again configured %v and asked for %v, want the skipped sheets scope by name", w.ua.configured, w.ua.authorized)
+	}
+
+	// A refusal that names no scope of the tier is not dropped: it stays the binding's missing-scope error.
+	result.Errors = []larksyncwire.ResourceError{{Resource: scopeGapResource + "sheet", Kind: larksyncwire.ErrKindScope, Detail: "missing sheets scope"}}
+	if err := w.svc.runMode(ctx, key, larksyncwire.ModeFull); err != nil {
+		t.Fatal(err)
+	}
+	if b := w.binding(t, key); b.Health != larksyncwire.HealthScopeMissing || b.LastError == "" || len(b.SkippedScopes) != 0 {
+		t.Fatalf("unnamed gap: health %q error %q skipped %v", b.Health, b.LastError, b.SkippedScopes)
+	}
+
+	// A run without the gap clears it.
+	result.Errors = nil
+	if err := w.svc.runMode(ctx, key, larksyncwire.ModeFull); err != nil {
+		t.Fatal(err)
+	}
+	if b := w.binding(t, key); b.Health != larksyncwire.HealthOK || len(b.SkippedScopes) != 0 {
+		t.Fatalf("after a clean run: health %q skipped %v", b.Health, b.SkippedScopes)
+	}
+}
+
 func TestLarkSyncAddScopesCurrentTierDocsStandardAndValidation(t *testing.T) {
 	w := newServiceWorld(t)
 	ctx := context.Background()
@@ -470,5 +554,234 @@ func TestLarkSyncViewAndAuthLegacyCoarseAndFineGrainedScopes(t *testing.T) {
 	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
 	if got, ok := stringSliceField(t, view["bindings"].([]any)[0].(map[string]any), "missing_scopes"); !ok || !slices.Equal(got, []string{"sheets:spreadsheet:readonly"}) {
 		t.Fatalf("sheets 99991672 error missing_scopes = %v (present=%v), want [sheets:spreadsheet:readonly]", got, ok)
+	}
+}
+
+func TestDeleteBindingDuringRunPreventsOverlapAndStaleCursorCommit(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	key, acc := w.adopt(t, larksyncwire.PrimaryBot, "ou_a", "acc-1", "ref-1", 2*time.Hour)
+
+	started1 := make(chan struct{})
+	canceled1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var closeRelease1 sync.Once
+	unlock1 := func() { closeRelease1.Do(func() { close(release1) }) }
+	t.Cleanup(unlock1)
+	w.script(larksyncwire.PrimaryBot, acc, func(runCtx context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+		close(started1)
+		go func() {
+			<-runCtx.Done()
+			close(canceled1)
+		}()
+		<-release1
+		return larksyncwire.Result{
+			Messages: []larksyncwire.Message{{ID: "om_stale", ChatID: "oc_stale", Text: "stale", At: w.now()}},
+			Cursors:  map[string]string{"drive": "stale-from-run1"},
+		}, nil
+	})
+
+	run1Err := make(chan error, 1)
+	go func() {
+		run1Err <- w.svc.runSync(ctx, key)
+	}()
+	select {
+	case <-started1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first run did not start")
+	}
+
+	if code, _ := w.do(t, "DELETE", "/api/v1/bots/feishu/sync/bindings/"+key, ""); code != http.StatusOK {
+		t.Fatalf("delete binding: %d", code)
+	}
+	select {
+	case <-canceled1:
+	case <-time.After(200 * time.Millisecond):
+		t.Errorf("deleting binding did not cancel in-flight run context")
+	}
+
+	// Re-authorize the same account/bot while run 1 has not finished unwinding.
+	w.advance(time.Minute)
+	key2, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_a", "acc-2", "ref-2", 2*time.Hour)
+	if key2 != key {
+		t.Fatalf("re-authorized key = %q, want %q", key2, key)
+	}
+
+	var run2SeenCursors map[string]string
+	w.script(larksyncwire.PrimaryBot, acc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), cursors map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+		run2SeenCursors = cursors
+		return larksyncwire.Result{Cursors: map[string]string{"drive": "fresh-run2"}}, nil
+	})
+
+	// While run 1 is still active, a second run for the same key must not overlap it.
+	if err := w.svc.runSync(ctx, key); !errors.Is(err, errRunning) {
+		t.Errorf("concurrent run while deleted run is still active: err = %v, want errRunning", err)
+	}
+
+	unlock1()
+	select {
+	case err := <-run1Err:
+		if !errors.Is(err, errNoBinding) {
+			t.Errorf("revoked run err = %v, want errNoBinding", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoked run did not finish")
+	}
+
+	if got := w.store.cursorsOf(key); len(got) != 0 {
+		t.Fatalf("revoked run corrupted re-authorized binding cursors: %v", got)
+	}
+	if len(w.kicks()) != 0 {
+		t.Fatalf("revoked run triggered KB kicks: %v", w.kicks())
+	}
+
+	if err := w.svc.runSync(ctx, key); err != nil {
+		t.Fatalf("fresh run after revoked run exited: %v", err)
+	}
+	if len(run2SeenCursors) != 0 {
+		t.Fatalf("fresh run saw stale cursors: %v", run2SeenCursors)
+	}
+	if got := w.store.cursorsOf(key); got["drive"] != "fresh-run2" {
+		t.Fatalf("fresh run cursors = %v, want drive=fresh-run2", got)
+	}
+}
+
+func TestDeleteAndReauthDuringTokenRefreshDoesNotClobberNewTokens(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := context.Background()
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_refresh", "acc-old", "ref-old", 5*time.Minute)
+
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	w.ua.refresh = func(_ larksyncwire.App, _ string) (larksyncwire.Token, error) {
+		close(refreshStarted)
+		<-releaseRefresh
+		return larksyncwire.Token{
+			AccessToken:  "acc-stale-rotated",
+			RefreshToken: "ref-stale-rotated",
+			ExpiresAt:    w.now().Add(2 * time.Hour),
+		}, nil
+	}
+
+	refreshErr := make(chan error, 1)
+	go func() {
+		_, err := w.svc.accessToken(ctx, key, "")
+		refreshErr <- err
+	}()
+	select {
+	case <-refreshStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("token refresh did not start")
+	}
+
+	if code, _ := w.do(t, "DELETE", "/api/v1/bots/feishu/sync/bindings/"+key, ""); code != http.StatusOK {
+		t.Fatalf("delete binding: %d", code)
+	}
+
+	adoptDone := make(chan struct{})
+	go func() {
+		defer close(adoptDone)
+		w.adopt(t, larksyncwire.PrimaryBot, "ou_refresh", "acc-new", "ref-new", 2*time.Hour)
+	}()
+
+	wait := time.NewTimer(50 * time.Millisecond)
+	defer wait.Stop()
+	select {
+	case <-adoptDone:
+		close(releaseRefresh)
+		<-refreshErr
+		b := w.binding(t, key)
+		gotAccess, _ := w.svc.open(b.AccessTokenEnc)
+		t.Fatalf("adopt bypassed in-flight refresh lock (stored access token = %q, want acc-new)", gotAccess)
+	case <-wait.C:
+	}
+
+	close(releaseRefresh)
+	select {
+	case err := <-refreshErr:
+		if !errors.Is(err, errNoBinding) {
+			t.Fatalf("deleted binding refresh err = %v, want errNoBinding", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale refresh did not finish")
+	}
+	select {
+	case <-adoptDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("adopt did not finish after stale refresh released lock")
+	}
+
+	b := w.binding(t, key)
+	gotAccess, err := w.svc.open(b.AccessTokenEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRefresh, err := w.svc.open(b.RefreshTokenEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAccess != "acc-new" || gotRefresh != "ref-new" {
+		t.Fatalf("tokens = (%q, %q), want (acc-new, ref-new)", gotAccess, gotRefresh)
+	}
+	tok, err := w.svc.accessToken(ctx, key, "")
+	if err != nil || tok != "acc-new" {
+		t.Fatalf("accessToken after reauth = (%q, %v), want (acc-new, nil)", tok, err)
+	}
+}
+
+func TestDeleteSyncBotDuringRunRevokesBindingAndDropsCursors(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.addSyncBot(t, "bsync", "cli_sync", larksyncwire.TierDocs)
+	key, acc := w.adopt(t, "bsync", "ou_b", "acc-b", "ref-b", 2*time.Hour)
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var closeRelease sync.Once
+	unlock := func() { closeRelease.Do(func() { close(release) }) }
+	t.Cleanup(unlock)
+	w.script("bsync", acc, func(runCtx context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+		close(started)
+		go func() {
+			<-runCtx.Done()
+			close(canceled)
+		}()
+		<-release
+		return larksyncwire.Result{Cursors: map[string]string{"drive": "bot-stale"}}, nil
+	})
+
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- w.svc.runSync(ctx, key)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bot run did not start")
+	}
+
+	if code, _ := w.do(t, "DELETE", "/api/v1/bots/feishu/sync/bots/bsync", ""); code != http.StatusOK {
+		t.Fatalf("delete sync bot: %d", code)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(200 * time.Millisecond):
+		t.Errorf("deleting sync bot did not cancel in-flight run")
+	}
+
+	unlock()
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, errNoBinding) {
+			t.Fatalf("revoked bot run err = %v, want errNoBinding", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoked bot run did not finish")
+	}
+	if got := w.store.cursorsOf(key); len(got) != 0 {
+		t.Fatalf("revoked bot run left cursors behind: %v", got)
 	}
 }

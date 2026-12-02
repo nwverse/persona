@@ -117,8 +117,13 @@ func (r *run) readDocSearch(ctx context.Context) error {
 		if err != nil {
 			return r.settle(ctx, resource, err)
 		}
+		if r.overBudget() {
+			r.partial = true
+			return nil // this page stopped part way: the cursor stays so the next pass reads it again
+		}
 		newest = max(newest, seen)
-		if !more || tok == "" || oldestOf(units) < floor {
+		oldest := oldestOf(units)
+		if !more || tok == "" || (oldest > 0 && oldest < floor) {
 			break
 		}
 		page = tok

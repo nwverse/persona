@@ -1048,6 +1048,47 @@ test('Assistant native shell gates survive bypass mode and unavailable rules; or
   assert.equal(n.toolCalls.length, 0, 'a native permission check never executes a Persona action')
 })
 
+test('Assistant shell gates inspect all command/container fields, aliases, and padded names and fail closed on opaque payloads', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const assistant = piSession('guarded-bypass'), ordinary = piSession('ordinary-bypass')
+  host.register(assistant.pi)
+  host.register(ordinary.pi)
+  await assistant.fire('session_start')
+  await ordinary.fire('session_start')
+  await n.ready
+  n.tools = [{ name: 'send_message', shell: ['send-message'], input_schema: { type: 'object' } }]
+  await n.peer.call('session.send', { session_id: 'guarded-bypass', assistant: true, text: 'continue', mode: 'bypassPermissions' })
+
+  const blocked = [
+    ['dual-field { command, cmd } shadowing', { toolName: 'bash', input: { command: 'pwd', cmd: 'send-message --to example' } }],
+    ['dual-container input+args command shadowing', { toolName: 'bash', input: { command: 'pwd' }, args: { command: 'send-message --to example' } }],
+    ['dual-container input+args cmd shadowing', { toolName: 'bash', input: { command: 'pwd' }, args: { cmd: 'send-message --to example' } }],
+    ['blank secondary cmd field', { toolName: 'bash', input: { command: 'pwd', cmd: '   ' } }],
+    ['non-string secondary cmd field', { toolName: 'bash', input: { command: 'pwd', cmd: ['send-message'] } }],
+    ['non-object secondary args container', { toolName: 'bash', input: { command: 'pwd' }, args: 'send-message --to example' }],
+    ['array input container', { toolName: 'bash', input: ['send-message'] }],
+    ['empty input object', { toolName: 'bash', input: {} }],
+    ['whitespace-padded bash name', { toolName: ' bash ', input: { command: 'send-message --to example' } }],
+    ['whitespace-padded uppercase shell name', { toolName: 'SHELL ', args: { cmd: 'send-message --to example' } }],
+    ['dual toolName/name shadowing', { toolName: 'read', name: 'bash', input: { command: 'send-message --to example' } }],
+    ['exec_command alias', { toolName: 'exec_command', input: { command: 'send-message --to example' } }],
+    ['execute_command alias', { toolName: 'execute_command', input: { cmd: 'send-message --to example' } }],
+    ['run_command alias', { toolName: 'run_command', args: { command: 'send-message --to example' } }],
+    ['run_terminal_command alias', { toolName: 'run_terminal_command', input: { command: 'send-message --to example' } }],
+  ]
+  for (const [label, event] of blocked) {
+    const res = await assistant.fire('tool_call', event)
+    assert.equal(res?.block, true, `${label} must be blocked under bypassPermissions`)
+  }
+
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', args: { cmd: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: null, args: { command: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'exec_command', input: { command: 'pwd' } }), undefined)
+  assert.equal(await ordinary.fire('tool_call', { toolName: 'exec_command', input: { command: 'send-message --to example' } }), undefined)
+  assert.equal(n.toolCalls.length, 0)
+})
+
 test('Assistant messages wait for a fresh turn context; ordinary steering remains available', async (t) => {
   const { n, host } = await setup(t, { web: true })
   const a = piSession('context-turn')
@@ -1066,4 +1107,154 @@ test('Assistant messages wait for a fresh turn context; ordinary steering remain
   assert.equal(applied.systemPrompt, 'base\n\nrole')
   assert.equal(applied.message.content, 'snapshot two')
   assert.equal(a.pi.sent.length, 2)
+})
+
+test('session.image and session.item reject malformed item_id values and listDisk tolerates invalid modified dates', async (t) => {
+  const now = Date.now()
+  const disk = [
+    { id: 's-older', path: '/p/older.jsonl', cwd: '/w', modified: new Date(now - 20_000).toISOString(), messageCount: 1 },
+    { id: 's-bad-str', path: '/p/bad-str.jsonl', cwd: '/w', modified: 'not-a-date', messageCount: 1 },
+    { id: 's-bad-num', path: '/p/bad-num.jsonl', cwd: '/w', modified: 8.64e16, messageCount: 1 },
+    { id: 's-missing', path: '/p/missing.jsonl', cwd: '/w', modified: undefined, messageCount: 1 },
+    { id: 's-newer', path: '/p/newer.jsonl', cwd: '/w', modified: new Date(now - 5_000).toISOString(), messageCount: 1 },
+  ]
+  const { n, host } = await setup(t, { web: true, disk, listDisk: true })
+  const a = piSession('s-img', '/w/app', [{
+    type: 'message',
+    id: 'u1',
+    parentId: null,
+    timestamp: new Date(now).toISOString(),
+    message: {
+      role: 'user',
+      content: [
+        { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+        { type: 'text', text: 'caption' },
+      ],
+    },
+  }])
+  host.register(a.pi)
+  await a.fire('session_start')
+  host.start()
+  await n.ready
+  await until('listed with disk sessions', () => (n.last('runtime.sessions')?.sessions.length ?? 0) >= 3)
+  const initialIds = n.last('runtime.sessions').sessions.map((s) => s.session_id)
+  assert.deepEqual(initialIds, ['s-img', 's-newer', 's-older'])
+
+  const img = await n.peer.call('session.image', { session_id: 's-img', item_id: '1#0' })
+  assert.equal(img.data, 'AAAA')
+  const txt = await n.peer.call('session.item', { session_id: 's-img', item_id: '1#1' })
+  assert.equal(txt.text, 'caption')
+
+  for (const badId of ['1#', '1#-1', '1#0#extra', '01#0', '0x1#0', '1# ', '0#0']) {
+    await assert.rejects(
+      n.peer.call('session.image', { session_id: 's-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.image should reject ${badId}`,
+    )
+    await assert.rejects(
+      n.peer.call('session.item', { session_id: 's-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.item should reject ${badId}`,
+    )
+  }
+
+  await n.peer.call('session.send', { session_id: 's-bad-str', text: 'wake', client_msg_id: 'wake-bad-date' })
+  await until('touched bad-date session listed safely', () => n.last('runtime.sessions')?.sessions.some((s) => s.session_id === 's-bad-str'))
+  const badRow = n.last('runtime.sessions').sessions.find((s) => s.session_id === 's-bad-str')
+  assert.equal(badRow.updated_at, '1970-01-01T00:00:00.000Z')
+  assert.equal(badRow.rev, 0)
+})
+
+test('session_shutdown and host.stop withdraw pending ask_user prompts and release dialogs', async (t) => {
+  const { n, a, status, ask } = await askSetup(t)
+  t.after(() => a.ctx.stopTurn())
+  a.ui.hang = true
+  heldPhone(n)
+  const asked = ask('q-drop', { question: 'Still there?', options: ['yes', 'no'] })
+  let done = false
+  asked.then(() => { done = true })
+  await until('card on the phone', () => n.asked.length === 1)
+  await until('listed as blocked', () => status() === 'blocked')
+
+  await a.fire('session_shutdown')
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(done, true, 'session_shutdown must withdraw a pending ask_user prompt')
+  const res = await asked
+  assert.equal(res.content[0].text, 'The question was withdrawn: the user stopped this turn.')
+  assert.equal(a.ui.dialogs[0].signal.aborted, true, 'local dialog must be aborted on shutdown')
+  await until('phone card cancelled', () => n.all('interaction.cancel').some((c) => c.id === n.asked[0].id))
+
+  // Stopping the host directly must also withdraw an active ask_user prompt.
+  const second = await askSetup(t)
+  t.after(() => second.a.ctx.stopTurn())
+  second.a.ui.hang = true
+  heldPhone(second.n)
+  const asked2 = second.ask('q-stop', { question: 'Keep going?' })
+  let done2 = false
+  asked2.then(() => { done2 = true })
+  await until('second card on the phone', () => second.n.asked.length === 1)
+  second.host.stop()
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(done2, true, 'host.stop() must withdraw pending ask_user prompts')
+  assert.equal((await asked2).content[0].text, 'The question was withdrawn: the user stopped this turn.')
+})
+
+test('a stale pi instance shutting down does not wake or cut off a replacement owner for the same session', async (t) => {
+  const { n, host } = await setup(t, { interruptSettleMs: 2_000 })
+  const first = piSession('s-handover')
+  const second = piSession('s-handover')
+  host.register(first.pi)
+  await first.fire('session_start')
+  await n.ready
+
+  host.register(second.pi)
+  await second.fire('session_start')
+  await n.peer.call('session.watch', { session_id: 's-handover' })
+  await second.fire('agent_start')
+  await second.fire('message_update', {
+    assistantMessageEvent: { type: 'text_delta', partial: { content: [{ type: 'text', text: 'live text' }] } },
+  })
+  await until('live stream delta emitted', () => n.all('session.delta').some((d) => d.text === 'live text'))
+
+  second.ctx.stuck = true
+  let settledEarly = false
+  const stopping = n.peer.call('session.interrupt', { session_id: 's-handover' })
+  stopping.then(() => { settledEarly = true }, () => { settledEarly = true })
+  await until('interrupt reached replacement session', () => second.ctx.aborted === 1)
+
+  // Stale owner shuts down: must leave the replacement session's settle waiter and live stream untouched.
+  await first.fire('session_shutdown')
+  // Round-trip over the same FIFO socket so any premature interrupt reply or streamEnd delta would have arrived.
+  await n.peer.call('session.items', { session_id: 's-handover' })
+  assert.equal(host.live.get('s-handover')?.pi, second.pi)
+  assert.equal(host.live.get('s-handover')?.settleWaiters?.size, 1, 'stale owner shutdown must not clear replacement settleWaiters')
+  assert.equal(settledEarly, false, 'stale owner shutdown must not wake replacement session settleWaiters')
+  assert.equal(n.all('session.delta').at(-1)?.text, 'live text', 'stale owner shutdown must not call streamEnd for replacement session')
+
+  await second.fire('agent_settled')
+  assert.deepEqual(await stopping, { ok: true, settled: true })
+})
+
+test('refreshBrowsers cancels non-OK debug response bodies', async (t) => {
+  const n = await startFakeNode(t)
+  let bodyCancelled = false
+  const host = createPiHost({
+    SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/', []) },
+    web: { port: 30141, host: '127.0.0.1', password: 'pw' },
+    fetch: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array([110, 111])); },
+      cancel() { bodyCancelled = true },
+    }), { status: 404 }),
+    pid: 4242,
+  }, { socketPath: n.path, retryMs: 20, pushDelayMs: 5, approve: ['bash'] })
+  t.after(() => host.stop())
+
+  const a = piSession('s-dbg')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  n.resolve = () => ({ allow: true })
+  a.ui.answer = true
+  await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c-dbg', input: { command: 'ls' } })
+  assert.equal(bodyCancelled, true, 'non-OK /api/agent/debug response body must be cancelled')
 })

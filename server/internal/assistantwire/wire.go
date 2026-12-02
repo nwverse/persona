@@ -208,12 +208,14 @@ type Device struct {
 // capabilities and heartbeat"): one per signed-in device, newest first. Platform is ios (an iPad too: its OS says
 // iPadOS) | macos | watchos | visionos | android; never the web, which the hub serves (its version is the hub's).
 type ClientApp struct {
-	Platform  string    `json:"platform"`
-	Version   string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
-	Build     string    `json:"build,omitempty"` // the build number
-	OS        string    `json:"os,omitempty"`    // "iOS 26.1"
-	Simulator bool      `json:"simulator,omitempty"`
-	SeenAt    time.Time `json:"seen_at"` // its last client_hello
+	Platform       string    `json:"platform"`
+	Version        string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
+	Build          string    `json:"build,omitempty"` // the build number
+	ClientProtocol int       `json:"client_protocol,omitempty"`
+	MinHubProtocol int       `json:"min_hub_protocol,omitempty"`
+	OS             string    `json:"os,omitempty"` // "iOS 26.1"
+	Simulator      bool      `json:"simulator,omitempty"`
+	SeenAt         time.Time `json:"seen_at"` // its last client_hello
 }
 
 // ErrNoDevice: the hub has no machine by the id a DeviceCall gave.
@@ -345,6 +347,11 @@ type Notification struct {
 	// RecordingID is the recording a NotifyPush push is about (a meeting's minutes, #3862 phase 6): the push carries it
 	// as `recording_id`, and apps that know it open the meeting's thread instead of the session. Older hubs drop it.
 	RecordingID string `json:"recording_id,omitempty"`
+	// Link is the page a NotifyPush push opens when tapped: an app path ("/reviews/2026-W49", PushLinkOK), which the
+	// push carries as `link`; the web opens that path, the apps hand `persona://app<path>` to whichever module claims
+	// it. Apps that do not know it open what they open today (the session it names, or the app), and hubs from before
+	// the field drop it, so older and newer managers, hubs and apps interoperate (#19126).
+	Link string `json:"link,omitempty"`
 	// Level is how urgent the push is for the hub's low-distraction (ln) mode: "P0", "P1" or "P2". "" lets the hub
 	// derive one from the kind. Hubs from before the field derive the level, so older and newer managers interoperate.
 	Level string `json:"level,omitempty"`
@@ -405,6 +412,8 @@ type Snapshot struct {
 	// Partial: some of the state could not be read (the database did not answer). The hub no longer reads it: it
 	// used to ask again with manager.resync.
 	Partial bool `json:"partial,omitempty"`
+	// TasksKernel is the manager's current opt-in. An omitted value means it is off.
+	TasksKernel bool `json:"tasks_kernel,omitempty"`
 	// Sessions are the assistant's conversations it has something to say about.
 	Sessions []SessionView `json:"sessions"`
 	// Interactions are the questions it asks on the phone (ask_user: headless Claude has no AskUserQuestion), and its
@@ -555,4 +564,22 @@ var ErrStaleSnapshot = errors.New("stale_snapshot: a newer snapshot came in")
 type SnapshotResult struct {
 	OK  bool   `json:"ok"`
 	Seq uint64 `json:"seq"`
+}
+
+// pushLinkMax bounds a push's link.
+const pushLinkMax = 200
+
+// PushLinkOK says whether link is a push's link as Notification.Link allows it: an app path starting with one "/",
+// at most pushLinkMax bytes, of letters, digits and "/-_.~" only (nothing to encode, no query, no scheme).
+func PushLinkOK(link string) bool {
+	if len(link) < 2 || len(link) > pushLinkMax || link[0] != '/' || link[1] == '/' {
+		return false
+	}
+	for i := 0; i < len(link); i++ {
+		c := link[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("/-_.~", c) >= 0) {
+			return false
+		}
+	}
+	return !strings.Contains(link, "/../") && !strings.HasSuffix(link, "/..")
 }

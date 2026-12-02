@@ -265,7 +265,6 @@ private fun PageFrame(
                 modifier.fillMaxSize().background(palette.background).onConsumedWindowInsetsChanged { consumedInsets = it },
             ) { constraints ->
                 val loose = constraints.copy(minWidth = 0, minHeight = 0)
-                val inset = if (fullWidth) Tokens.Space.flush else readingInset(constraints.maxWidth.toDp())
                 val unconsumedNavigation = navigationInsets.exclude(consumedInsets)
                 val navigationBottom = unconsumedNavigation.getBottom(this)
                 val navigation = navigationBottom.toDp()
@@ -287,27 +286,61 @@ private fun PageFrame(
                     totalHeight = constraints.maxHeight, minimumContentHeight = Tokens.MinTouch.android.roundToPx(),
                     bottomInset = flatDockInset)
                 val split = pageLayout as? TabletopPageLayout.Split
+                // Brief and Board reserve layout space for non-floating chrome instead of drawing scroll edges over
+                // content. Standalone dockless pages (edges = true) therefore end their viewport above the unconsumed
+                // system navigation bar (and clear of landscape side navigation bars) instead of letting scrollable
+                // rows bleed behind three-button controls. Embedded dockless pages (edges = true with
+                // chrome.handlesNavigationBar) preserve chrome.bottom forwarding and guard the bar via PageSlot.Edges,
+                // while edges = false hosts (e.g. AssistantScreen hosting ChatScreen and ChatLinkHost) draw no edge
+                // strip over body, matching AppStyle.Glass.
+                val reserveDocklessNavigation = split == null && dock.isEmpty() && !chrome.handlesNavigationBar && edges
+                val bodyStart = if (reserveDocklessNavigation) dockStart.coerceIn(0, constraints.maxWidth) else 0
+                val bodyEnd = if (reserveDocklessNavigation) dockEnd.coerceIn(0, (constraints.maxWidth - bodyStart).coerceAtLeast(0)) else 0
+                val bodyWidth = (constraints.maxWidth - bodyStart - bodyEnd).coerceAtLeast(0)
+                val inset = if (fullWidth) Tokens.Space.flush else readingInset(bodyWidth.toDp())
                 val contentBottom = when {
                     split != null -> TabletopHingeSpacing.contentBottom
-                    bottomBar != null -> 0.dp
+                    bottomBar != null || reserveDocklessNavigation -> Tokens.Space.flush
                     chrome.handlesNavigationBar -> chrome.bottom
                     else -> navigation
                 }
-                val dockSpace = if (dock.isEmpty()) 0 else dockHeight + flatDockInset
-                val contentHeight = ((split?.bodyHeight ?: constraints.maxHeight - dockSpace) - topHeight).coerceAtLeast(0)
+                val bottomSpace = when {
+                    dock.isNotEmpty() -> dockHeight + flatDockInset
+                    reserveDocklessNavigation -> navigationBottom
+                    else -> 0
+                }
+                val contentHeight = ((split?.bodyHeight ?: constraints.maxHeight - bottomSpace) - topHeight).coerceAtLeast(0)
+                val clipBody = split != null || (reserveDocklessNavigation && (navigationBottom > 0 || bodyStart > 0 || bodyEnd > 0))
                 val body = subcompose(PageSlot.Content) {
                     if (probePage != null) AdaptiveBoundsProbe(
                         probePage,
-                        contentBounds = Rect(0f, topHeight.toFloat(), constraints.maxWidth.toFloat(), (topHeight + contentHeight).toFloat()),
+                        contentBounds = Rect(bodyStart.toFloat(), topHeight.toFloat(), (bodyStart + bodyWidth).toFloat(), (topHeight + contentHeight).toFloat()),
                         hingeBounds = split?.let { Rect(0f, it.bodyHeight.toFloat(), constraints.maxWidth.toFloat(), it.hingeBottom.toFloat()) },
                     )
-                    Box(Modifier.fillMaxSize().then(if (split != null) Modifier.clipToBounds() else Modifier)
+                    Box(Modifier.fillMaxSize()
+                        .then(if (clipBody) Modifier.clipToBounds() else Modifier)
+                        .then(if (reserveDocklessNavigation) Modifier.consumeWindowInsets(WindowInsets.navigationBars) else Modifier)
                         .dismissKeyboardOnBlankTap()) {
                         CompositionLocalProvider(LocalReadingInset provides inset) { content(PaddingValues(bottom = contentBottom)) }
                     }
-                }.map { it.measure(constraints.copy(minHeight = contentHeight, maxHeight = contentHeight)) }
+                }.map {
+                    it.measure(constraints.copy(
+                        minWidth = if (bodyStart > 0 || bodyEnd > 0) bodyWidth else constraints.minWidth,
+                        maxWidth = bodyWidth,
+                        minHeight = contentHeight,
+                        maxHeight = contentHeight,
+                    ))
+                }
+                val maxGuardHeight = (constraints.maxHeight - topHeight).coerceAtLeast(0)
+                val navGuardHeight = if (edges && split == null && dock.isEmpty() && chrome.handlesNavigationBar) {
+                    chrome.bottom.roundToPx().coerceIn(0, maxGuardHeight)
+                } else 0
+                val navGuard = if (navGuardHeight <= 0) emptyList() else subcompose(PageSlot.Edges) {
+                    Box(Modifier.fillMaxSize().background(palette.background))
+                }.map { it.measure(constraints.copy(minHeight = navGuardHeight, maxHeight = navGuardHeight)) }
                 layout(constraints.maxWidth, constraints.maxHeight) {
-                    body.forEach { it.place(0, topHeight) }
+                    body.forEach { it.place(bodyStart, topHeight) }
+                    navGuard.forEach { it.place(0, constraints.maxHeight - navGuardHeight) }
                     bars.forEach { it.place(0, above) }
                     dock.forEach {
                         val dockPlacement = split?.dockPlacement as? TabletopDockPlacement.BottomBar

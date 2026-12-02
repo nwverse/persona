@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -22,6 +23,11 @@ type backendLaunch struct {
 func backendLaunchFrom(ctx context.Context) *backendLaunch {
 	b, _ := ctx.Value(backendLaunchKey{}).(*backendLaunch)
 	return b
+}
+
+func (b *backendLaunch) cwdMismatch() error {
+	j := &b.executor.journal
+	return taskworkspace.Failure("result_mismatch", "start", j.OperationID, "", j.Plan.RootPath)
 }
 
 // Persist the intent before the first command can reach the terminal or runtime.
@@ -63,8 +69,16 @@ func (e *workspaceExecutor) startSession(ctx context.Context, req taskworkspace.
 			if observed := e.observedLaunch(ctx); observed != nil {
 				return map[string]any{"session": observed}, nil
 			}
+			if e.launchStopped(ctx) {
+				j.Launch = nil
+				if err := e.save(); err != nil {
+					return nil, err
+				}
+			}
 		}
-		return problem("operation_unknown")
+		if j.Launch != nil {
+			return problem("operation_unknown")
+		}
 	}
 	if !e.owned(j.Plan.RootPath) {
 		return problem("identity_mismatch")
@@ -137,6 +151,24 @@ func (e *workspaceExecutor) recordLaunchSession(id string) error {
 	return e.save()
 }
 
+// A verified close makes the use retryable. Keep the session index so an
+// independent resume cannot bypass the receipt and reopen the rejected start.
+func (e *workspaceExecutor) rejectLaunch(id string, closed bool) error {
+	if !closed {
+		return e.recordLaunchSession(id)
+	}
+	if err := e.rememberLaunch(id); err != nil {
+		return err
+	}
+	previous := e.journal.Launch
+	e.journal.Launch = nil
+	if err := e.save(); err != nil {
+		e.journal.Launch = previous
+		return err
+	}
+	return nil
+}
+
 // Reconcile the exact identity named before dispatch or returned by the engine.
 func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 	l := e.journal.Launch
@@ -148,7 +180,17 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 		return nil
 	}
 	for _, row := range e.n.sessionList(ctx, true) {
-		if row.SessionID != id || row.Cwd != e.journal.Plan.RootPath || row.Starting || row.Archived || row.StartError != "" {
+		if row.SessionID != id || row.Starting || row.Archived || row.StartError != "" {
+			continue
+		}
+		if host.ParsePane(row.PaneID).Kind == host.Orca {
+			a, live := e.n.agent(id)
+			if !live || a.PaneID != row.PaneID {
+				continue
+			}
+			row.Cwd = e.n.backendAgentCwd(ctx, a, true)
+		}
+		if row.Cwd != e.journal.Plan.RootPath {
 			continue
 		}
 		switch row.Status {
@@ -167,6 +209,9 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 // A disconnected engine or an empty inventory alone cannot release a checkout.
 func (e *workspaceExecutor) launchStopped(ctx context.Context) bool {
 	id := e.journal.Launch.SessionID
+	if id == "" {
+		id = e.journal.Launch.ExpectedSessionID
+	}
 	if id == "" {
 		return false
 	}
@@ -189,7 +234,7 @@ func (e *workspaceExecutor) launchStopped(ctx context.Context) bool {
 	}
 	for _, s := range n.sessionList(ctx, false) {
 		if s.SessionID == id && !s.Starting && s.Cwd == e.journal.Plan.RootPath {
-			return s.Status == proto.StatusInterrupted || s.Status == proto.StatusOffline && (s.ReadOnlyReason == stoppedReason || s.Archived)
+			return s.Status == proto.StatusInterrupted || s.Status == proto.StatusOffline && (s.ReadOnlyReason == stoppedReason || s.Archived || s.StartError != "")
 		}
 	}
 	return false

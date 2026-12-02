@@ -935,7 +935,10 @@ class ModelProfilesScreenTest {
         rule.onNodeWithTag("overview-slot-new_agent").assertIsDisplayed()
         rule.onNodeWithTag("overview-slot-background").assertIsDisplayed()
         rule.onNodeWithTag("overview-slot-presets").assertIsDisplayed()
-        rule.onNodeWithTag("overview-reset-schedule").assertIsDisplayed().performClick()
+        rule.onNodeWithTag("overview-reset-schedule")
+            .assertIsDisplayed()
+            .assertTextContains(rule.activity.getString(R.string.settings_src_model_overview_assistant_default), substring = true)
+            .performClick()
         rule.waitForIdle()
         assertTrue("reset:schedule:false" in ops)
 

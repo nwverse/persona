@@ -177,6 +177,8 @@ func nodeInstall(e *env, from string, fromAny ...bool) error {
 		}
 		for _, step := range [][]string{{"daemon-reload"}, {"enable", "--now", e.residentUnitName()}} {
 			if out, err := e.systemctl(step...); err != nil {
+				_ = os.Remove(file)
+				_, _ = e.systemctl("daemon-reload")
 				return link.NewTextError("link-cli.systemctl_step_failed", nil, i18n.Args{"step": strings.Join(step, " "), "error": orErr(out, err)})
 			}
 		}
@@ -186,7 +188,8 @@ func nodeInstall(e *env, from string, fromAny ...bool) error {
 		}
 		domain := "gui/" + strconv.Itoa(e.uid)
 		_, _ = e.command("launchctl", "bootout", domain+"/"+e.residentLabel())
-		if out, err := e.command("launchctl", "bootstrap", domain, file); err != nil {
+		if out, err := e.bootstrapLaunchd(domain, file); err != nil {
+			_ = os.Remove(file)
 			return link.NewTextError("link-cli.launchctl_bootstrap_failed", nil, i18n.Args{"error": orErr(out, err)})
 		}
 	}
@@ -286,8 +289,15 @@ func nodeCmd(e *env, args []string) error {
 		}
 		return nodeSwitch(context.Background(), e, to)
 	case "status":
+		asJSON := false
+		for _, a := range args[1:] {
+			if a != "--json" {
+				return errUsage
+			}
+			asJSON = true
+		}
 		st := nodeStatus(e)
-		if len(args) > 1 && args[1] == "--json" {
+		if asJSON {
 			enc := json.NewEncoder(e.stdout)
 			enc.SetIndent("", "  ")
 			return enc.Encode(st)

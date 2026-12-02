@@ -3,11 +3,11 @@ import { api, ApiError, enc, errorText, invalidateInFlightGets } from "../../lib
 import { extRoot } from "../../lib/extension-api";
 import {
   providerAgent, providerName, modelProviderTitle, modelPurpose, runtimeLabel, usageTokens,
-  type ModelBinding, type ModelConfigurationBody, type ModelDraft, type ModelProvider, type ModelPurpose, type ModelPurposeBody,
+  type ModelBinding, type ModelConfigurationBody, type ModelDraft, type ModelProvider, type ModelPurpose, type ModelPurposeBody, type PurposeModelHealth,
 } from "../../lib/model-config";
 import {
-  agentsOverride, catalogLists, chooseProvider, claudeCodeOnly, clearPurposeOverride, configDirChoices, configDirLabel, draftFor, effectiveOverviewItems, effortOffered, executionForm, followedCategory, hasChildOverride, isModelRunLauncher, modelConfiguration, overridden, modelPatch,
-  ownRecord, parentCategory, parseJumpTarget, providersFor, purposeDescription, purposeGroups, purposeLaunch, resetPatch, resolvedEffortFallback, resolvedModelDisplay, resolvedProviderDisplay, resolvedPurposeRowSummary, runtimeChoices, saveModelPurpose, supportsField, withPurposeAfter,
+  agentsOverride, catalogLists, chooseProvider, claudeCodeOnly, clearPurposeOverride, configDirChoices, configDirLabel, draftFor, effectiveOverviewItems, effortOffered, executionForm, followedCategory, followTargetInfo, hasChildOverride, isModelRunLauncher, modelConfiguration, overridden, modelPatch,
+  ownRecord, parentCategory, parseJumpTarget, providersFor, purposeDescription, purposeGroups, purposeLaunch, resetPatch, resolvedEffortFallback, resolvedModelDisplay, resolvedProviderDisplay, resolvedPurposeRowSummary, restorePurposeOverride, runtimeChoices, saveModelPurpose, supportsField, withPurposeAfter,
   withUsesAfterCategories,
 } from "../../lib/model-config-execution";
 import { CODEX_EFFORTS, effortTitle } from "../../lib/session-actions";
@@ -18,6 +18,7 @@ import { launcherBindingState } from "../../lib/launcher-model-binding";
 import { ALL_EFFORTS } from "../../lib/launcher-models";
 import { useStore } from "../../lib/store";
 import { formatTokens } from "../../lib/tokens";
+import { FAILURE_TONE_CLASS, failureRateText, failureTone, hidesUnverified, liveHealth, suggestsLowerEffort } from "../../lib/model-purpose-health";
 import { formatNumber, t } from "../../i18n";
 import { Button, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Segmented } from "../assistant/parts";
@@ -26,9 +27,9 @@ import { LauncherEffortSelect } from "../../ui/LauncherEffortSelect";
 import { Group, Pill, Row } from "./SettingsParts";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { ConfigurationManager } from "./ConfigurationManager";
-import { ModelIdValidation } from "./ApiModelSelect";
+import { ApiModelSelect, ModelIdValidation } from "./ApiModelSelect";
 import { DirectAPIEditor, DirectEffortSelect, directEffortState } from "./DirectAPIEditor";
-import { ModelPicker, useLauncherModels } from "./ModelBindingPickers";
+import { ModelPicker, useDiscoveredApiModels, useLauncherModels } from "./ModelBindingPickers";
 import { ModelProfiles } from "./ModelProfiles";
 import { OrchestratorPickers } from "./OrchestratorPickers";
 import { isOrchestratorModelId, resolveOrchestratorRoleDefaults, roleDisplayName, validateRoleModelInput } from "../../lib/orchestrator-models";
@@ -72,6 +73,8 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   const [query, setQuery] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [resettingId, setResettingId] = useState<string | null>(null);
+  const resettingRef = useRef(false);
+  const [activeProfileName, setActiveProfileName] = useState<string | undefined>(undefined);
   // Each load's number: only the latest one's answer is shown, so an older GET still on its way (the first one, a
   // Refresh) cannot put back what a save's reload has just replaced.
   const loads = useRef(0);
@@ -108,16 +111,57 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   useEffect(() => {
     if (data && open && !primaryPurposeIds.has(open)) setAdvancedOpen(true);
   }, [data, open, primaryPurposeIds]);
+  const followMeta = (purpose: ModelPurpose) => {
+    const info = data ? followTargetInfo(purpose, data.purposes, data.providers, activeProfileName, effortTitle) : null;
+    const label = !info
+      ? t("settings-modelconfiguration.follow_default")
+      : info.profileName
+        ? t("settings-modelconfiguration.follow_target_with_scheme", { target: info.targetName, scheme: info.profileName })
+        : t("settings-modelconfiguration.follow_target", { target: info.targetName });
+    const title = info?.targetSummary ? t("settings-modelconfiguration.follow_target_preview", { summary: info.targetSummary }) : undefined;
+    return { info, label, title };
+  };
   const resetPinnedPurpose = async (purpose: ModelPurpose) => {
-    if (resettingId) return;
+    if (resettingRef.current) return;
+    resettingRef.current = true;
     setResettingId(purpose.id);
+    const previousOverride = { ...purpose.override };
+    const { info } = followMeta(purpose);
+    let undone = false;
     try {
       await clearPurposeOverride(purpose, manager);
-      toast(t("settings-modelconfiguration.pinned_reset_done", { name: purpose.name }), "ok");
       await load(true);
+      resettingRef.current = false;
+      setResettingId(null);
+      toast(
+        info
+          ? t("settings-modelconfiguration.pinned_reset_done_target", { name: purpose.name, target: info.targetName })
+          : t("settings-modelconfiguration.pinned_reset_done", { name: purpose.name }),
+        "ok",
+        {
+          label: t("settings-modelconfiguration.undo"),
+          run: () => {
+            if (undone || resettingRef.current) return;
+            undone = true;
+            resettingRef.current = true;
+            setResettingId(purpose.id);
+            void restorePurposeOverride(purpose, previousOverride, manager)
+              .then(() => load(true))
+              .catch((e) => {
+                undone = false;
+                toast(errorText(e), "error");
+              })
+              .finally(() => {
+                resettingRef.current = false;
+                setResettingId(null);
+              });
+          },
+        },
+      );
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
+      resettingRef.current = false;
       setResettingId(null);
     }
   };
@@ -127,13 +171,6 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   return (
     <>
       <h2 className="mb-3 px-1 text-[15px] font-semibold text-ink">{t("settings-nav.tab_model_config")}</h2>
-      <ModelProfiles
-        manager={manager}
-        providers={data?.providers}
-        purposes={data?.purposes}
-        onChanged={() => void load()}
-        onJump={onJump}
-      />
       {data && (
         <div data-testid="model-effective-overview" className="mb-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
           <h3 className="mb-2 text-label font-semibold text-ink">{t("settings-modelconfiguration.overview_title")}</h3>
@@ -141,6 +178,7 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
             {overview.map((entry) => {
               const purpose = entry.purpose;
               const pinnedPurpose = entry.pinned ? purpose : undefined;
+              const resetMeta = pinnedPurpose ? followMeta(pinnedPurpose) : null;
               const body = <>
                 <div className="flex flex-wrap items-center gap-1.5 text-label font-medium text-ink">
                   <span className="whitespace-nowrap">{t(`settings-modelconfiguration.overview_${entry.slot}`)}</span>
@@ -149,6 +187,9 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
                       {t("settings-modelconfiguration.pinned_badge")}
                     </span>
                   )}
+                </div>
+                <div className="truncate text-submeta text-ink-3">
+                  {t(`settings-modelconfiguration.overview_${entry.slot}_hint`)}
                 </div>
                 <div className="truncate text-submeta text-ink-2">
                   {entry.resolvedText || t("settings-modelconfiguration.not_configured")}
@@ -168,11 +209,12 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
                       tone="quiet"
                       size="sm"
                       testId={`reset-pinned-${pinnedPurpose.id}`}
+                      title={resetMeta?.title}
                       busy={resettingId === pinnedPurpose.id}
                       disabled={Boolean(resettingId)}
                       onClick={() => void resetPinnedPurpose(pinnedPurpose)}
                     >
-                      {t("settings-modelconfiguration.follow_scheme")}
+                      {resetMeta?.label}
                     </Button>
                   )}
                 </div>
@@ -181,6 +223,14 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
           </div>
         </div>
       )}
+      <ModelProfiles
+        manager={manager}
+        providers={data?.providers}
+        purposes={data?.purposes}
+        onActiveProfileChange={(profile) => setActiveProfileName(profile?.name || profile?.id)}
+        onChanged={() => void load()}
+        onJump={onJump}
+      />
       <div className="mb-4 flex items-center gap-2">
         <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-3 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="text-ink-3" />
@@ -224,6 +274,8 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
                     category={categoryOf(p)}
                     onOpen={() => onOpen(p.id)}
                     resetting={resettingId === p.id}
+                    followLabel={followMeta(p).label}
+                    followTitle={followMeta(p).title}
                     onResetPinned={hasChildOverride(p) ? (target) => void resetPinnedPurpose(target) : undefined}
                   />
                 ))}
@@ -248,12 +300,16 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
 
 /** A sibling help button keeps the editing row a single, unnested button.
  * Details expand inside the card so they stay reachable on narrow screens and at larger text sizes. */
-function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onResetPinned, resetting }: { purpose: ModelPurpose; providers: ModelProvider[]; sourceName: (id?: string) => string | undefined; category?: ModelPurpose; onOpen: () => void; onResetPinned?: (purpose: ModelPurpose) => void; resetting?: boolean }) {
+function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onResetPinned, resetting, followLabel, followTitle }: { purpose: ModelPurpose; providers: ModelProvider[]; sourceName: (id?: string) => string | undefined; category?: ModelPurpose; onOpen: () => void; onResetPinned?: (purpose: ModelPurpose) => void; resetting?: boolean; followLabel?: string; followTitle?: string }) {
   const machines = useStore((s) => s.machines);
   const form = executionForm(p, providers, machines);
-  const directAPI = p.kind === "api" && !ownRecord(p) && providers.find((v) => v.id === p.effective.provider)?.kind === "api";
-  const status = directAPI && p.status === UNVERIFIED_STATUS ? "" : p.status;
+  // "unverified" says nothing on a purpose that calls a model API directly or whose calls went through (#20353)
+  const status = p.status === UNVERIFIED_STATUS && hidesUnverified(p, providers.find((v) => v.id === p.effective.provider)) ? "" : p.status;
   const incompatibleStatus = Boolean(p.provider_incompatible && status && status !== UNVERIFIED_STATUS);
+  // the live circuit (#20353): a tripped one's status is the hub's, toned; failures in a closed one are said apart
+  const circuit = p.circuit;
+  const live = liveHealth(circuit);
+  const statusTone = incompatibleStatus || circuit?.state === "open" ? "text-red" : circuit?.state === "half_open" ? "text-orange" : undefined;
   const [help, setHelp] = useState(false);
   const [pinned, setPinned] = useState(false);
   const row = useRef<HTMLDivElement>(null);
@@ -293,23 +349,30 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
             {p.effective_resolved?.origin_label && p.effective_resolved.origin_label !== p.inherited_from && (
               <span data-testid="purpose-origin" className="whitespace-normal">{p.effective_resolved.origin_label}</span>
             )}
-            {status && <span className={incompatibleStatus ? "whitespace-normal text-red" : undefined}>{status}</span>}
+            {status && <span className={incompatibleStatus ? "whitespace-normal text-red" : statusTone}>{status}</span>}
+            {live === "failing" && circuit && <span data-testid="purpose-recent-health" className={FAILURE_TONE_CLASS[failureTone(circuit.window_failures, circuit.window_calls)]}>
+              {t("settings-modelconfiguration.recent_failures", { failures: formatNumber(circuit.window_failures), calls: formatNumber(circuit.window_calls) })}
+            </span>}
           </div>
           {p.effective_resolved?.warning && (
             <div data-testid="purpose-warning" className="mt-1 whitespace-normal text-red">{p.effective_resolved.warning}</div>
           )}
           {usage && <div data-testid="purpose-usage" className="mt-1 truncate" title={usageDetail}>
             {t("settings-modelconfiguration.usage", { count: usage.calls, calls: formatNumber(usage.calls), tokens: formatTokens(usageTokens(usage)) })}
-            {/* failed calls on the line itself, not only in its tooltip: a purpose whose every call fails otherwise reads as busy */}
-            {usage.failures > 0 && <span data-testid="purpose-usage-failures" className="text-red">
-              {" · "}{t("settings-modelconfiguration.usage_failures", { count: usage.failures, failures: formatNumber(usage.failures) })}
+            {/* failed calls on the line itself, not only in its tooltip: a purpose whose every call fails otherwise reads as busy.
+                Their rate sets the tone (#20353), unless the live window is clean: then they are past. */}
+            {usage.failures > 0 && <span data-testid="purpose-usage-failures" className={live === "clean" ? undefined : FAILURE_TONE_CLASS[failureTone(usage.failures, usage.calls)]}>
+              {" · "}{t("settings-modelconfiguration.usage_failure_rate", { rate: failureRateText(usage.failures, usage.calls), failures: formatNumber(usage.failures) })}
+              {live === "clean" && circuit && <span data-testid="purpose-usage-recent-clean">
+                {" · "}{t("settings-modelconfiguration.usage_recent_clean", { count: circuit.window_calls, calls: formatNumber(circuit.window_calls) })}
+              </span>}
             </span>}
           </div>}
         </>} />
       </div>
       {isPinnedChild && onResetPinned && (
-        <Button tone="quiet" size="sm" testId={`purpose-reset-pinned-${p.id}`} busy={resetting} disabled={resetting} onClick={() => onResetPinned(p)}>
-          {t("settings-modelconfiguration.follow_scheme")}
+        <Button tone="quiet" size="sm" testId={`purpose-reset-pinned-${p.id}`} title={followTitle} busy={resetting} disabled={resetting} onClick={() => onResetPinned(p)}>
+          {followLabel ?? t("settings-modelconfiguration.follow_scheme")}
         </Button>
       )}
       <button type="button" className="flex size-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover focus-visible:outline-accent"
@@ -326,11 +389,35 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
       <p className="mt-2 font-medium">{t("settings-modelconfiguration.execution_current", { backend: form.backend, provider: providerName(p.effective?.provider, providers) ?? t("settings-modelconfiguration.not_configured") })}</p>
       {p.kind === "launcher" && <p className="mt-2 text-ink-3">{t("settings-modelconfiguration.execution_unverified")}</p>}
       {usage && <p className="mt-2">{usageDetail}</p>}
+      <LastFailure circuit={circuit} effort={p.effective_resolved?.effort || p.effective?.effort} className="mt-2" />
     </div>}
   </div>;
 }
 
+/** A purpose's last failed call (#20353): what it ran into, as the hub tells it, the hub's one-line reason, and a lower
+ *  effort when the highest one ran out of time or output. Nothing without a failure since the hub started. */
+function LastFailure({ circuit, effort, className }: { circuit?: PurposeModelHealth; effort?: string; className?: string }) {
+  const reason = circuit?.last_failure?.trim();
+  if (!reason) return null;
+  const kind = circuit?.last_failure_kind;
+  return <div data-testid="purpose-last-failure" className={`text-[12px] leading-relaxed text-ink-2 ${className ?? ""}`}>
+    <p className="font-medium">{t("settings-modelconfiguration.last_failure")}</p>
+    {kind && <p data-testid="purpose-last-failure-kind">{t(`settings-modelconfiguration.failure_${kind}`)}</p>}
+    <p className="break-all font-mono text-ink-3">{reason}</p>
+    {suggestsLowerEffort(kind, effort) && <p data-testid="purpose-last-failure-hint" className="mt-1">{t("settings-modelconfiguration.failure_effort_hint")}</p>}
+  </div>;
+}
+
 const inputClass = "h-9 w-full rounded-control bg-field px-3 text-[13px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+
+function PurposeApiModelSelect({ manager, provider, ...props }: {
+  manager: string; provider: ModelProvider; value: string; emptyLabel: string; placeholder?: string;
+  disabled: boolean; onChange: (model: string) => void;
+}) {
+  const { models, listing, error, reload } = useDiscoveredApiModels(provider, manager);
+  return <ApiModelSelect {...props} models={models} listing={listing} error={error} onReload={reload}
+    hint={t("settings-modelconfiguration.api_model_hint")} />;
+}
 
 function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, onJump, onClose, onSaved }: {
   manager: string; id: string | null; sourceName: (id?: string) => string | undefined;
@@ -450,7 +537,9 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
         })
         : "";
   const blockIncompatibleSave = unavailableHeadlessProvider && !clearingOverride;
-  const listProvider = p?.kind !== "plugin" && chosen?.kind === "launcher" && !unavailableHeadlessProvider && supportsField(p!, "model") ? chosen.id : "";
+  const editableModel = !!p && !directAPI && !unavailableHeadlessProvider && supportsField(p, "model");
+  const apiModelProvider = p?.kind !== "plugin" && chosen?.kind === "api" ? chosen : undefined;
+  const listProvider = editableModel && p.kind !== "plugin" && chosen?.kind === "launcher" ? chosen.id : "";
   const { list: launcherList, reload: reloadList, hasPicker: picker } = useLauncherModels(listProvider, {
     manager,
     machine: p?.machine_id,
@@ -471,6 +560,10 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   const inheritedModel = following
     ? sameParentProvider ? parent?.effective?.model : undefined
     : sameEffectiveProvider && !p?.override?.model ? p?.effective?.model : undefined;
+  const changeModel = (model: string) => {
+    const nextIsOrch = isOrchestratorModelId(model || (!draft.provider ? inheritedModel : ""));
+    setDraft((d) => ({ ...d, model, ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }) }));
+  };
   const effortModel = draft.model.trim() || inheritedModel || chosen?.model || p?.effective?.model || "";
   const inheritedEffort = following
     ? sameParentProvider ? parent?.effective?.effort : undefined
@@ -646,8 +739,9 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           )}
           {runtimes.length > 0 && <Row label={t("settings-modelconfiguration.runtime")}><span>{runtimeLabel(p.effective?.runtime, effectiveAgent)}</span></Row>}
           {configDirChoices(p, effectiveAgent).length > 0 && <Row label={t("settings-modelconfiguration.config_dir")}><span>{configDirLabel(p.effective?.config_dir)}</span></Row>}
-          {p.status && !(directAPI && p.status === UNVERIFIED_STATUS) && <Row label={t("settings-modelconfiguration.status")} stackOnNarrow={Boolean(p.provider_incompatible)}><span className={p.provider_incompatible ? "min-w-0 max-w-[220px]" : undefined}><Pill wrap={Boolean(p.provider_incompatible)} tone={p.provider_incompatible ? "red" : undefined}>{p.status}</Pill></span></Row>}
+          {p.status && !(p.status === UNVERIFIED_STATUS && (directAPI || hidesUnverified(p, effectiveProvider))) && <Row label={t("settings-modelconfiguration.status")} stackOnNarrow={Boolean(p.provider_incompatible)}><span className={p.provider_incompatible ? "min-w-0 max-w-[220px]" : undefined}><Pill wrap={Boolean(p.provider_incompatible)} tone={p.provider_incompatible || p.circuit?.state === "open" ? "red" : p.circuit?.state === "half_open" ? "orange" : undefined}>{p.status}</Pill></span></Row>}
         </Group>
+        <LastFailure circuit={p.circuit} effort={resolved?.effort || p.effective?.effort} className="rounded-control bg-inset px-3 py-2.5" />
         {activeWarning && (
           <div role="alert" data-testid="purpose-local-warning" className="flex flex-col gap-2 rounded-control bg-inset px-3 py-2.5 text-label">
             <div className="font-medium text-red">{t("settings-modelconfiguration.local_config_warning_title")}</div>
@@ -677,7 +771,10 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
         {previewForm && <div data-execution-preview><Pill wrap>{previewForm.label} · {previewForm.backend}</Pill></div>}
         {directAPI && <DirectAPIEditor key={`${manager}:${chosen.id}:${draft.provider}`} manager={manager} purpose={p} provider={chosen} draft={draft}
           disabled={busy} effortAllowed={effortAllowed} onChange={(patch) => setDraft((value) => ({ ...value, ...patch }))} />}
-        {!directAPI && !unavailableHeadlessProvider && supportsField(p, "model") && <div className="block">
+        {editableModel && apiModelProvider && <PurposeApiModelSelect key={apiModelProvider.id} manager={manager} provider={apiModelProvider}
+          value={draft.model} disabled={busy} emptyLabel={inheritsModelFromParent ? modelDefaultLabel : t("settings-modelconfiguration.provider_default")}
+          placeholder={inheritedModel || apiModelProvider.model} onChange={changeModel} />}
+        {editableModel && !apiModelProvider && <div className="block">
           <span className="mb-1 block text-[12px] font-medium text-ink-2">{t("settings-modelconfiguration.specific_model")}</span>
           {p.kind === "plugin" ? <select aria-label={t("settings-modelconfiguration.specific_model")} className={inputClass} value={draft.model} disabled={busy || (!!modelsError && models.length === 0)} onChange={(e) => setDraft((d) => ({ ...d, model: e.target.value }))}>
             <option value="">{t("settings-modelconfiguration.follow_extension_default")}</option>
@@ -712,23 +809,8 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           /></Suspense></div> : <>
             <input aria-label={t("settings-modelconfiguration.specific_model")} className={`${inputClass} font-mono`} value={draft.model} disabled={busy}
               placeholder={(!draft.provider && resolvedModelDisplay(resolved)) || (following && inherited.model) || chosen?.model || p.effective?.model || modelDefaultLabel}
-              spellCheck={false} autoComplete="off" onChange={(e) => {
-                const next = e.target.value;
-                const nextIsOrch = isOrchestratorModelId(next || (!draft.provider ? inheritedModel : ""));
-                setDraft((d) => ({
-                  ...d,
-                  model: next,
-                  ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
-                }));
-              }} />
-            <ModelIdValidation value={draft.model} disabled={busy} onFix={(model) => {
-              const nextIsOrch = isOrchestratorModelId(model || (!draft.provider ? inheritedModel : ""));
-              setDraft((d) => ({
-                ...d,
-                model,
-                ...(nextIsOrch ? { effort: "" } : { orchestrator: undefined }),
-              }));
-            }} />
+              spellCheck={false} autoComplete="off" onChange={(e) => changeModel(e.target.value)} />
+            <ModelIdValidation value={draft.model} disabled={busy} onFix={changeModel} />
           </>}
           <span className="mt-1 block text-[11px] text-ink-3">
             {!picker ? t("settings-modelconfiguration.field_hint")

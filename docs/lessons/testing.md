@@ -503,6 +503,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `TRUNCATE` gives every table it names new files, whether it had a row or not, so clearing two dozen mostly empty tables before each test cost more than many of the tests. Check the tables the cascade reaches in one statement and truncate only those with a row (`db.truncateNonEmpty`). Don't replace it with `DELETE`: it does not cascade, and `devices` has a `BEFORE DELETE` trigger (`devices_guarded_delete`, hub 0435) that refuses an unguarded delete with "push retirement requires a guarded writer".
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
+- pgx cancels a statement whose context ends: it sends Postgres a cancel request over a new connection, then closes the old one. A cleanup that must return by a deadline should stop waiting there, not cancel. A cancelled `DROP DATABASE` that was waiting on a checkpoint is lost, while Postgres finishes a statement whose client has gone (`client_connection_check_interval` 0). Until #20956, 9 of 11 run databases a hub deploy left behind were drops cancelled at the 30 s deadline (`dbtest.dropAll`).
 
 ## An edit a watcher must see once is written whole (2026-11-13, #2174)
 
@@ -621,6 +622,15 @@ Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helpe
 
 - Server test children must not inherit service proxy routing (#1175). An ambient HTTPS proxy redirected a local Git clone and synthetic voice DNS fixtures, and remained visible outside an extension sandbox. A local rejecting proxy reproduced all four failures; isolating only the test child's upper/lowercase HTTP, HTTPS, ALL and NO proxy variables made the unchanged fixtures pass. `server_test_env.clean_environment` removes that routing at launch; explicit fixture proxy setup still works. Preserve the parent's route for toolchain resolution, dependency preparation and publishing, rather than changing production proxy settings or increasing test deadlines.
 
+## Keep the Manager's cutover declaration in the package manifest (#21005)
+
+The Hub's local package index records the verified program identities and hashes. It omits the release's
+`hub_preflight` declaration. A standalone Manager that reads that index can stage the new executable without
+learning its predecessor generation, then fail its database compatibility check. The
+[isolated cutover drill](../operations/testing.md#controlled-upgrade-cutover-drill) uses the immutable package
+directory supported by the private release publisher. It makes the complete release manifest and the matching
+program visible through that directory after the Hub confirms.
+
 ## A shell proxy sends the mock suites' loopback calls away (2026-11-18, #10465)
 
 - With `http_proxy` (or `HTTPS_PROXY`, `ALL_PROXY`) set in the shell, about 30 suites under `scripts/mock/` run by hand failed with socket timeouts: their `urlopen` calls to the mock on `127.0.0.1` went to the proxy. CI never sees it, since `scripts/ci/python-tests.py` starts every suite with the environment `server_test_env.clean_environment` cleans. By hand, unset the proxy variables or go through `python3 scripts/ci/python-tests.py`; a new suite opens loopback URLs with `build_opener(ProxyHandler({}))` (as `scripts/mock/test_todo_view_mock.py` does) and needs neither.
@@ -636,6 +646,22 @@ the call weighs before it sends it on), then trigger what it races with. A longe
 seeded their agent (which lists the sessions, and listing scans for the pane's data directory) and only then stubbed
 the clock and the scan, so the real scan recorded the real time and the earlier stubbed time never passed the rescan
 limit; both failed on every run (#17724, fixed by #17739).
+
+## Take a baseline after the background work already scheduled (2026-12-01, #19497, #19483, #19484)
+
+- `TestTerminalResumeTextAnswerKeepsDecisionOpen` counts every device call after raising a decision, to prove a refused
+text answer reaches no device. Raising the decision also schedules a direction tree rebuild a second later (`askChanged`
+→ `directionTreeSoon`), and the rebuild lists the task machine's sessions. Alone the test ends within that second; on
+the loaded deploy gate its loop took longer, the rebuild's `sessions.list` was counted, and the deploy stopped. Wait for
+the work already scheduled before taking the baseline (`s.dtree.runs.Wait()`) and keep counting every call: leaving
+`sessions.list` out of the count would let a real stray call through too. To name such a call, run the one test binary
+pinned to a CPU shared with a few busy loops (`taskset -c 0`, `-test.cpu 1`: 11 failures in 30 runs, none in 10 alone)
+with a fake that records `debug.Stack()` for each call it gets.
+- A wait's condition is the same kind of baseline. A Codex join marks the thread joined before its `thread/resume` goes
+out, on purpose, so a test that waited for the joined route and then read the app-server's calls sometimes found none
+(#19483): wait for the effect the test reads. A deadline that holds a wall-clock delay leaves only the rest for the
+work: the Lark CLI recovery's 5 s cooldown ran on the real clock inside an 8 s wait (#19484), and now reads the clock
+the test world already advances.
 
 ## A moved file or block needs a test that fails when the old copy comes back (2026-11-20, #11476, #11543)
 
@@ -1474,3 +1500,22 @@ A reconnect handler can run before the deployment worker resumes. Never send an 
 confirmation before reading the persisted hot-update intent: a replacement that omits its capability
 must not fall through to legacy confirmation. Let the active worker own confirmation; after a hub
 restart, resume the saved transaction and check its instance and complete Runner counts first.
+
+## A page opened by a launch argument comes back over Persona's page (2026-12-01, #19500)
+
+`-openShellPage <page>` and `-openAssistantPage <page>` are read by a debug `.task` on the Persona page's root, which
+runs again each time that root appears: a page sent back to the root (a first message from Health or a space starts
+there) is pushed back over it a moment later, over whatever the test waits for on the root. A test that has to see the
+root after leaving the page opens the page from the sidebar, as a person does (`FirstMessageFailedTests`); a launch
+argument is fine for a page the test never leaves. In the phone's sidebar drawer, New Chat and Settings float over the
+list's last rows and the list cannot scroll them clear: pick a row higher up, and scroll by one of the list's rows, since
+those foot buttons carry the sidebar's `assistant-sidebar` identifier too.
+
+## A `.combine` element's text is listed twice (2026-12-01, #19633)
+
+XCUITest (iOS 27.2) lists BeautifulUI's start error line over Persona's composer (`ShellErrorNote`: an icon and a `Text`
+in an `HStack` with `.accessibilityElement(children: .combine)`) as one static text labeled with the line's words. Its
+parts are still listed under it: the icon's image, and the `Text` as a static text with the same label. A query for
+that label finds two elements for one line, so a count of the matches said the words twice where the page draws them
+once (`FirstMessageFailedTests`, which checks that Persona's page says why once). To count the places a text is drawn,
+count the matches that have no match inside them (`places(saying:)`); to find one, any match does.

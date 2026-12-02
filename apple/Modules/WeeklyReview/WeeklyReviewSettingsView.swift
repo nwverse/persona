@@ -16,6 +16,7 @@ struct WeeklyReviewSettingsView: View {
             }
             if let settings = model.settings {
                 WeeklyReviewScheduleSection(settings: settings, saving: model.saving) { next in Task { await model.save(next) } }
+                WeeklyReviewCallSection(settings: settings, saving: model.saving) { next in Task { await model.save(next) } }
                 WeeklyReviewSourcesSection(settings: settings, saving: model.saving) { next in Task { await model.save(next) } }
             } else if let error = model.loadError {
                 Section {
@@ -58,6 +59,13 @@ struct WeeklyReviewSettingsView: View {
             }
             #endif
         }
+        .task(id: WeeklyReviewLinks.shared.pending) {
+            // A push's review (#19126): presented once the page is on screen (Settings may still be sliding in).
+            guard let id = WeeklyReviewLinks.shared.pending else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            WeeklyReviewLinks.shared.pending = nil
+            opened = id
+        }
         .fullScreenCover(item: $opened) { id in
             WeeklyReviewPresenter(id: id) { opened = nil }
         }
@@ -99,6 +107,36 @@ private struct WeeklyReviewScheduleSection: View {
         var next = settings
         change(&next)
         return next
+    }
+}
+
+/// What happens at a booked meeting's time (#19127): Persona calls the iPhone, or only sends a notification. Shown only
+/// while the hub says (`call`): a hub from before refuses settings that carry it.
+private struct WeeklyReviewCallSection: View {
+    let settings: WeeklyReviewSettings
+    let saving: Bool
+    let save: (WeeklyReviewSettings) -> Void
+
+    var body: some View {
+        if let call = settings.call, WeeklyReviewCallMode.all.contains(call) {
+            Section {
+                Picker(String(localized: "At the Meeting Time"),
+                       selection: Binding(get: { call }, set: { c in
+                           var next = settings
+                           next.call = c
+                           save(next)
+                       })) {
+                    Text("Persona Calls You").tag(WeeklyReviewCallMode.ring)
+                    Text("Notification Only").tag(WeeklyReviewCallMode.notify)
+                }
+                .disabled(saving)
+                .accessibilityIdentifier("weekly-review-call-mode")
+            } header: {
+                Text("Review Meeting")
+            } footer: {
+                Text("When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again.")
+            }
+        }
     }
 }
 

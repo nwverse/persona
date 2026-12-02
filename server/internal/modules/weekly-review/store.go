@@ -1,6 +1,7 @@
 package weeklyreview
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -11,10 +12,13 @@ import (
 )
 
 // The module's records, kept through the port (WeeklyReviewPort.Load and Save): an index of the reviews, newest
-// first; each review whole under its own key; and the week the schedule last prepared one for.
+// first; each review whole under its own key; the week the schedule last prepared one for; the week the owner was last
+// pushed about; and what the meeting's clock did about the newest booked meeting (call.go).
 const (
 	indexKey    = "index"
 	scheduleKey = "schedule"
+	pushedKey   = "pushed"
+	meetingKey  = "meeting"
 	reviewKey   = "review."
 	// keptReviews is how many reviews the index keeps; an older one's record is cleared when it leaves.
 	keptReviews = 26
@@ -27,6 +31,7 @@ type records struct{ port modapi.WeeklyReviewPort }
 func (s records) review(ctx context.Context, id assistantwire.WeeklyReviewID) (assistantwire.WeeklyReview, bool, error) {
 	var r assistantwire.WeeklyReview
 	raw, err := s.port.Load(ctx, reviewKey+string(id))
+	raw = bytes.TrimSpace(raw)
 	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return r, false, err
 	}
@@ -40,7 +45,8 @@ func (s records) review(ctx context.Context, id assistantwire.WeeklyReviewID) (a
 func (s records) list(ctx context.Context) (assistantwire.WeeklyReviewList, error) {
 	out := assistantwire.WeeklyReviewList{Reviews: []assistantwire.WeeklyReviewSummary{}}
 	raw, err := s.port.Load(ctx, indexKey)
-	if err != nil || len(raw) == 0 {
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return out, err
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -93,11 +99,29 @@ func (s records) put(ctx context.Context, r assistantwire.WeeklyReview) error {
 
 // scheduled is the week the schedule last prepared a review for ("" for none).
 func (s records) scheduled(ctx context.Context) (assistantwire.WeeklyReviewID, error) {
+	return s.week(ctx, scheduleKey)
+}
+
+func (s records) markScheduled(ctx context.Context, id assistantwire.WeeklyReviewID) error {
+	return s.markWeek(ctx, scheduleKey, id)
+}
+
+// pushed is the week whose ready review the owner was last pushed about (announce), so it is pushed once.
+func (s records) pushed(ctx context.Context) (assistantwire.WeeklyReviewID, error) {
+	return s.week(ctx, pushedKey)
+}
+
+func (s records) markPushed(ctx context.Context, id assistantwire.WeeklyReviewID) error {
+	return s.markWeek(ctx, pushedKey, id)
+}
+
+func (s records) week(ctx context.Context, key string) (assistantwire.WeeklyReviewID, error) {
 	var v struct {
 		Week assistantwire.WeeklyReviewID `json:"week"`
 	}
-	raw, err := s.port.Load(ctx, scheduleKey)
-	if err != nil || len(raw) == 0 {
+	raw, err := s.port.Load(ctx, key)
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return "", err
 	}
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -106,11 +130,30 @@ func (s records) scheduled(ctx context.Context) (assistantwire.WeeklyReviewID, e
 	return v.Week, nil
 }
 
-func (s records) markScheduled(ctx context.Context, id assistantwire.WeeklyReviewID) error {
+func (s records) markWeek(ctx context.Context, key string, id assistantwire.WeeklyReviewID) error {
 	raw, _ := json.Marshal(struct {
 		Week assistantwire.WeeklyReviewID `json:"week"`
 	}{id})
-	return s.port.Save(ctx, scheduleKey, raw)
+	return s.port.Save(ctx, key, raw)
+}
+
+// meeting is what the meeting's clock last did (a zero record when it never did anything).
+func (s records) meeting(ctx context.Context) (meetingRecord, error) {
+	var rec meetingRecord
+	raw, err := s.port.Load(ctx, meetingKey)
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return rec, err
+	}
+	return rec, json.Unmarshal(raw, &rec)
+}
+
+func (s records) putMeeting(ctx context.Context, rec meetingRecord) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return s.port.Save(ctx, meetingKey, raw)
 }
 
 func summaryOf(r assistantwire.WeeklyReview) assistantwire.WeeklyReviewSummary {

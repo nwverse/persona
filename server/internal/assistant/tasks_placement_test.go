@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"regexp"
 	"strings"
@@ -403,8 +404,9 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 func TestStartTakesASavedWritablePlanWithoutPermission(t *testing.T) {
 	s, f := newTaskService(t)
 	ctx := context.Background()
-	for _, saved := range []string{"", "default", "acceptEdits"} {
-		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(`{"tasks":[{"title":"Fix","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`))
+	for i, saved := range []string{"", "default", "acceptEdits"} {
+		// Each round is its own task: one title for all of them would be one task planned again (#20861).
+		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(fmt.Sprintf(`{"tasks":[{"title":"Fix %d","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`, i)))
 		if err != nil {
 			t.Fatal(err)
 		}

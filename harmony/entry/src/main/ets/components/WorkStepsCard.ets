@@ -44,6 +44,17 @@ export struct WorkStepTimeline {
   @Event onOpenFile: (path: string) => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private openedStepIds: string[] = [];
+  private lastStepsSignature: string = '';
+
+  @Monitor('steps') stepsChanged(): void {
+    const signature = this.steps.map((step: WorkStepView) => step.id).join('\u0000');
+    if (signature === this.lastStepsSignature) return;
+    this.lastStepsSignature = signature;
+    if (this.openedStepIds.length > 0) {
+      const validIds = new Set(this.steps.map((step: WorkStepView) => step.id));
+      this.openedStepIds = this.openedStepIds.filter((id: string) => validIds.has(id));
+    }
+  }
 
   private isOpen(id: string): boolean {
     return this.openedStepIds.includes(id);
@@ -84,8 +95,10 @@ export struct WorkStepTimeline {
       Row({ space: 4 }) {
         if (add > 0) {
           Text('+' + String(add))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontFamily('monospace')
             .fontColor(Colors.diffAdded)
@@ -95,8 +108,10 @@ export struct WorkStepTimeline {
         }
         if (del > 0) {
           Text('−' + String(del))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontFamily('monospace')
             .fontColor(Colors.diffRemoved)
@@ -113,9 +128,11 @@ export struct WorkStepTimeline {
       if (this.steps.length === 0) {
         Text(this.fallbackText)
           .fontFamily('monospace')
-          .fontSize(13)
+          .fontSize(Tokens.typeSize('codeBlock', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('codeBlock'))
+          .maxFontScale(Tokens.typeMaxScale('codeBlock'))
           .fontColor(Colors.secondary)
-          .lineHeight(20)
+          .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.env.isCompactSlab))
           .copyOption(CopyOptions.LocalDevice)
           .width('100%')
       } else {
@@ -124,15 +141,18 @@ export struct WorkStepTimeline {
             .fontSize('12.5vp')
             .fontColor([Colors.secondary])
           Text(tr('work_summary'))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .maxLines(1)
           Blank().layoutWeight(1)
           Text(String(this.steps.length))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Bold)
             .fontFamily('monospace')
             .fontColor(Colors.link)
@@ -153,15 +173,17 @@ export struct WorkStepTimeline {
                 Column({ space: 1 }) {
                   Row({ space: Tokens.spaceSm }) {
                     Text(step.verb)
-                      .fontSize(Tokens.typeCaption)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontWeight(FontWeight.Medium)
                       .fontColor(step.failed ? Colors.danger : Colors.ink)
                       .maxLines(1)
                     if (step.subject) {
                       Text(step.subject)
-                        .fontSize(Tokens.typeCaption)
-                        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('caption'))
+                        .maxFontScale(Tokens.typeMaxScale('caption'))
                         .fontColor(Colors.secondary)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -196,8 +218,10 @@ export struct WorkStepTimeline {
                 if (step.inputPreview) {
                   Text(step.inputPreview)
                     .fontFamily('monospace')
-                    .fontSize(Tokens.typeLabel)
-                    .lineHeight(Tokens.lineHeightCaption)
+                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .lineHeight(Tokens.typeLineHeightVp('label', this.env.fontScale, this.env.isCompactSlab))
                     .fontColor(Colors.ink)
                     .copyOption(CopyOptions.LocalDevice)
                     .width('100%')
@@ -206,8 +230,10 @@ export struct WorkStepTimeline {
                   if (step.inputPreview) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
                   Text(step.outputPreview)
                     .fontFamily('monospace')
-                    .fontSize(Tokens.typeLabel)
-                    .lineHeight(Tokens.lineHeightCaption)
+                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .lineHeight(Tokens.typeLineHeightVp('label', this.env.fontScale, this.env.isCompactSlab))
                     .fontColor(step.failed ? Colors.danger : Colors.secondary)
                     .copyOption(CopyOptions.LocalDevice)
                     .width('100%')
@@ -215,20 +241,24 @@ export struct WorkStepTimeline {
                 Row({ space: Tokens.spaceS }) {
                   if (step.filePath) {
                     Button(tr('open'), { type: ButtonType.Capsule })
-                      .height(28)
-                      .padding({ left: 10, right: 10 })
-                      .fontSize(Tokens.typeLabel)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                      .constraintSize({ minHeight: 28 })
+                      .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                      .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
+                      .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
                       .fontColor(Colors.link)
                       .backgroundColor(Colors.selection)
                       .onClick(() => { Haptics.tap(); this.onOpenFile(step.filePath); })
                   }
                   Blank().layoutWeight(1)
                   Button(tr('copy'), { type: ButtonType.Capsule })
-                    .height(28)
-                    .padding({ left: 10, right: 10 })
-                    .fontSize(Tokens.typeLabel)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .constraintSize({ minHeight: 28 })
+                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
+                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontColor(Colors.secondary)
                     .backgroundColor(Colors.control)
                     .onClick(() => this.copySnippet([step.inputPreview, step.outputPreview].filter((v: string) => !!v).join('\n\n')))
@@ -264,6 +294,23 @@ export struct TurnChangesCard {
   @Event onOpenFile: (path: string) => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private expanded: boolean = false;
+  private lastChangesSignature: string = '';
+
+  private changesSignature(): string {
+    return String(this.changes.files.length) + ':' + this.changes.files.map((f: TurnChangedFile) => f.path).join('|');
+  }
+
+  aboutToAppear(): void {
+    this.lastChangesSignature = this.changesSignature();
+  }
+
+  @Monitor('changes') changesChanged(): void {
+    const sig = this.changesSignature();
+    if (sig !== this.lastChangesSignature) {
+      this.lastChangesSignature = sig;
+      this.expanded = false;
+    }
+  }
 
   private visibleFiles(): TurnChangedFile[] {
     if (this.expanded || this.changes.files.length <= TURN_CHANGES_INITIAL_VISIBLE) {
@@ -291,8 +338,10 @@ export struct TurnChangesCard {
         .backgroundColor(Colors.selection)
         Column({ space: Tokens.spaceXxs }) {
           Text(this.headerLabel())
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
@@ -300,16 +349,20 @@ export struct TurnChangesCard {
             Row({ space: Tokens.spaceSm }) {
               if (this.changes.totalAdditions > 0) {
                 Text('+' + String(this.changes.totalAdditions))
-                  .fontSize(Tokens.typeLabel)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontFeature(Tokens.tabularNumerals)
                   .fontFamily('monospace')
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Colors.diffAdded)
               }
               if (this.changes.totalDeletions > 0) {
                 Text('-' + String(this.changes.totalDeletions))
-                  .fontSize(Tokens.typeLabel)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontFeature(Tokens.tabularNumerals)
                   .fontFamily('monospace')
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Colors.diffRemoved)
@@ -319,10 +372,12 @@ export struct TurnChangesCard {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (this.changes.files.length > 0) {
           Button(tr('turn_changes_review'), { type: ButtonType.Capsule })
-            .height(30)
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .constraintSize({ minHeight: 30 })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 4, bottom: 4 })
+            .responseRegion({ x: 0, y: -7, width: '100%', height: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link)
             .backgroundColor(Colors.selection)
@@ -342,8 +397,9 @@ export struct TurnChangesCard {
             Row({ space: Tokens.spaceS }) {
               SymbolGlyph(Symbols.document).fontSize('14vp').fontColor([Colors.secondary])
               Text(file.shown)
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontFamily('monospace')
                 .fontColor(Colors.ink)
                 .maxLines(1)
@@ -354,15 +410,19 @@ export struct TurnChangesCard {
                 Row({ space: Tokens.spaceXs }) {
                   if (file.additions > 0) {
                     Text('+' + String(file.additions))
-                      .fontSize(Tokens.typeLabel)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                      .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontFeature(Tokens.tabularNumerals)
                       .fontFamily('monospace')
                       .fontColor(Colors.diffAdded)
                   }
                   if (file.deletions > 0) {
                     Text('-' + String(file.deletions))
-                      .fontSize(Tokens.typeLabel)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                      .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontFeature(Tokens.tabularNumerals)
                       .fontFamily('monospace')
                       .fontColor(Colors.diffRemoved)
                   }
@@ -386,8 +446,10 @@ export struct TurnChangesCard {
               Text(this.expanded
                 ? tr('bubble_show_less')
                 : tr('turn_changes_more').replace('{count}', String(this.changes.files.length - TURN_CHANGES_INITIAL_VISIBLE)))
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
                 .fontColor(Colors.link)
               SymbolGlyph(Symbols.down)
                 .fontSize('11vp')

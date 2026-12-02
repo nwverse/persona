@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func setMergeTrainTodosV2Flag(t *testing.T, s *Service, want, expected bool) {
@@ -58,6 +59,7 @@ func observeMergeTrainPR(t *testing.T, s *Service, task Todo, status TodoPRStatu
 
 func TestTodosV2MergeTrainOffBypassAndRestore(t *testing.T) {
 	s, _ := newQuietServiceTimed(t, newMemBlockerStore(), heldSuperviseTimings())
+	setTodosV2Enabled(t, s, false)
 	task := newMergeTrainTask(t, s, "Conflicting PR", "https://github.com/example/repo/pull/10")
 	open := TodoPRStatus{State: "open", HeadOID: "head-one", Conflicts: true}
 	observeMergeTrainPR(t, s, task, open)
@@ -82,14 +84,13 @@ func TestTodosV2MergeTrainOffBypassAndRestore(t *testing.T) {
 
 func TestTodosV2MergeTrainSnapshotTracksSiblingPRs(t *testing.T) {
 	s, _ := newQuietServiceTimed(t, newMemBlockerStore(), heldSuperviseTimings())
-	setMergeTrainTodosV2Flag(t, s, true, false)
 	const first, second = "https://github.com/example/repo/pull/15", "https://github.com/example/repo/pull/16"
 	task := newMergeTrainTask(t, s, "Two PRs for one task", first)
 	observeMergeTrainPR(t, s, task, TodoPRStatus{URL: first, State: "open"})
 	s.setTaskStage(t.Context(), task.ID, "review", second)
 	observeMergeTrainPR(t, s, task, TodoPRStatus{URL: second, State: "open"})
 	snap := buildMergeTrainSnapshotResponse(readMergeTrainSnapshot(t, s), nil)
-	if b := snap.ByTodo[task.ID]; b.Position != 1 {
+	if b := snap.ByTodo[assistantwire.TaskID(task.ID)]; b.Position != 1 {
 		t.Fatalf("sibling PR overwrote the head badge: %+v", b)
 	}
 	observeMergeTrainPR(t, s, task, TodoPRStatus{URL: first, State: "merged"})

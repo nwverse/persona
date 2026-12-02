@@ -45,6 +45,8 @@ module code-viewer
 module alarms
 module briefing
 module weekly-review
+module personal-todos
+module task-workspace
 
 # Module roots: each directory below them is the module of that name.
 go server/internal/modules/*/... *
@@ -111,6 +113,12 @@ go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
+go server/internal/assistant/task core
+go server/internal/assistant/task/events core
+go server/internal/assistant/task/events/eventsadapt core
+go server/internal/assistant/task/projection core
+# The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
+go server/internal/assistant/task/routes core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/projection core
@@ -138,6 +146,8 @@ go server/internal/cliwire core
 go server/internal/claudeplugin core
 go server/internal/clitext core
 go server/internal/closeout core
+go server/internal/collabwire core
+go server/internal/collab core
 go server/internal/compat core
 go server/internal/compatprobe core
 go server/internal/configuration core
@@ -165,6 +175,7 @@ go server/internal/domainkit/outcome core
 go server/internal/domainkit/slot core
 go server/internal/errreport core
 go server/internal/exportfile core
+go server/internal/execpoolhost core
 go server/internal/extension core
 go server/internal/extension/conformance core
 go server/internal/extension/denohost core
@@ -228,6 +239,7 @@ go server/internal/netshape core
 go server/internal/node core
 go server/internal/node/clipshare core
 go server/internal/node/diskmap core
+go server/internal/node/engineport core
 go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgateport core
@@ -299,6 +311,8 @@ go server/internal/textfmt core
 go server/internal/tmux core
 go server/internal/tokenuse core
 go server/internal/toolcli core
+go server/internal/toolrisk core
+go server/internal/toolrisk/toolriskadapt core
 go server/internal/toolschema core
 go server/internal/transcribejob core
 go server/internal/transcript core
@@ -306,6 +320,7 @@ go server/internal/tunnel core
 go server/internal/tzguard core
 go server/internal/update core
 go server/internal/update/updatetest core
+go server/internal/upgrade core
 go server/internal/usagesource core
 go server/internal/webasset core
 go server/internal/webasset/precompress core
@@ -324,8 +339,6 @@ go server/internal/lark lark
 go server/internal/screen core
 go server/internal/protectedapps computer-use
 go server/internal/orcart/... engines-extra
-go server/internal/terncli engines-extra
-go server/internal/rexcli engines-extra
 
 # --- Apple ------------------------------------------------------------------------------------------------------
 apple apple/AboutVersionAccessibilityHost core
@@ -462,6 +475,7 @@ web web/src/views/knowledge/fixtures knowledge-ui
 web web/src/views/link core
 web web/src/views/machines core
 web web/src/views/messages core
+web web/src/views/overview core
 web web/src/views/palette core
 web web/src/views/session core
 web web/src/views/session/files core
@@ -472,4 +486,5 @@ web web/src/views/settings/integrations core
 web web/src/views/spaces core
 web web/src/views/subscriptions core
 web web/src/views/terminal core
+web web/src/views/todos core
 web web/src/views/workspace-board core

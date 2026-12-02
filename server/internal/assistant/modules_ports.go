@@ -143,6 +143,10 @@ func (p briefTaskPort) Confirmations(ctx context.Context, now time.Time, loc *ti
 			UserNotified: row.UserNotified, AutoAuthorized: row.AutoAuthorized,
 		}
 	}
+	lines := p.s.confirmationLines(l, c)
+	if extra := p.s.selfCheckBriefLines(ctx, l, now, loc); len(extra) > 0 {
+		lines = append(lines, extra...)
+	}
 	return modapi.BriefConfirmations{
 		Unknown:        c.Unknown,
 		Since:          c.Since,
@@ -150,7 +154,7 @@ func (p briefTaskPort) Confirmations(ctx context.Context, now time.Time, loc *ti
 		AutoAuthorized: c.AutoAuthorized,
 		Sources:        sources,
 		Summary:        c.summary(l),
-		Lines:          p.s.confirmationLines(l, c),
+		Lines:          lines,
 	}
 }
 
@@ -217,6 +221,14 @@ func fromBriefSetup(b *modapi.BriefSetup) *setupBlock {
 // ---- TodoPort ----
 
 type briefTodoPort struct{ s *Service }
+
+func (p briefTodoPort) InventoryLoaded() bool { return p.s.todosLoaded() }
+
+func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
+
+func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
+	return workspaceConfigPort{s: p.s}
+}
 
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
@@ -554,6 +566,19 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 		Title:     req.Label,
 		Body:      plain,
 	})
+	s.recordNotification(ctx, notificationEntry{
+		id:        "ntf_brief_fallback_" + req.ID,
+		kind:      assistantwire.NotificationKindRoutinePush,
+		source:    cardBriefFallback,
+		title:     req.Label,
+		body:      plain,
+		machineID: req.Device.ID,
+		sessionID: req.Run.SessionID,
+		taskID:    req.Run.RefID,
+		taskTitle: req.Label,
+		runID:     req.Run.ID,
+		runStatus: assistantwire.NotificationRunStatusFailed,
+	})
 	s.briefListed(req.Facts)
 }
 
@@ -564,6 +589,11 @@ func (p briefDeliveryPort) MarkListed(f *modapi.BriefSnapshot) {
 // ---- PromptPort ----
 
 type briefPromptPort struct{}
+
+func (briefPromptPort) ToolPrompt(name string) (string, modapi.ToolSchema) {
+	tool := prompts.Tool(name)
+	return tool.Description, modapi.ToolSchema(tool.InputSchema)
+}
 
 func (briefPromptPort) RenderBriefFacts(b modapi.BriefFacts) string {
 	return prompts.RenderBriefFacts(b)

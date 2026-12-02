@@ -158,6 +158,9 @@ func (a startAgent) supportsPermissionMode(mode string) bool {
 func (s *Service) fitNewLauncher(ctx context.Context, m Device, own startPick, params map[string]any) (string, startAgent, error) {
 	note, agent, err := s.fitLauncher(ctx, m, own, params)
 	if err == nil {
+		err = s.fitStartModel(ctx, m, own, params) // the caller's model on the launcher it starts with (launcher_model_fit.go)
+	}
+	if err == nil {
 		err = s.applyOmpStartDefaults(ctx, m, own, agent, params)
 	}
 	return note, agent, err
@@ -317,7 +320,7 @@ func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, para
 			"machine": firstNonEmpty(m.Name, m.ID), "launcher": name, "launchers": strings.Join(launcherNamesOn(m, list), ", "),
 		})
 	}
-	to := launcherInstead(m, list)
+	to := launcherInsteadForFamily(m, list, s.preferredReplacementKind(ctx, m.ID, name))
 	for _, k := range []string{"model", "effort", "model_fingerprint", "proc_fingerprint", "speed", "permission_mode"} {
 		delete(params, k)
 	}
@@ -449,11 +452,51 @@ func (s *Service) launchersWithinScope(ctx context.Context, machine string, list
 	})
 }
 
+// preferredReplacementKind resolves the explicit agent family ("claude", "agy", "codex", ...) of a default launcher
+// from managed metadata, hub launcher overrides, persisted last-seen launcher snapshots, or canonical built-in names.
+// Unknown custom wrappers without agent metadata return "" so launcherInsteadForFamily keeps generic replacement order
+// instead of assuming Claude.
+func (s *Service) preferredReplacementKind(ctx context.Context, machine, name string) string {
+	if name == "" {
+		return ""
+	}
+	if name == claudeDesktopLauncher {
+		return "claude"
+	}
+	if managed, ok := s.managedNamed(ctx, name); ok {
+		return replacementAgentKind(name, managed.AgentType())
+	}
+	for _, l := range s.hello(ctx).Models.Launchers[machine] {
+		if l.Name == name && l.AgentType != "" && l.Source != proto.ExternalLauncherSource && !proto.IsExternalLauncher(l.Name) {
+			return replacementAgentKind(name, l.AgentType)
+		}
+	}
+	if last := s.lastSeenAgent(ctx, machine, name); last.snapshot != "" {
+		return replacementAgentKind(name, last.snapshot)
+	}
+	if seen, _ := s.zshrcLaunchersLastSeen(ctx); len(seen) > 0 {
+		for _, z := range seen {
+			for _, l := range z.Launchers {
+				if l.Name == name && l.Agent != "" {
+					return replacementAgentKind(name, l.Agent)
+				}
+			}
+		}
+	}
+	return replacementAgentKind(name, "")
+}
+
 // launcherInstead is the launcher a default m does not have gives way to:
 // Antigravity (agy) first when m offers it, then Claude Code (plain claude first
 // when m has it), then other non-Codex startable launchers, with Codex as a last-resort
 // fallback, and plain claude when none is listed.
 func launcherInstead(m Device, list []proto.Launcher) string {
+	return launcherInsteadForFamily(m, list, "")
+}
+
+// launcherInsteadForFamily prefers a startable launcher of preferredKind (when known and present on m) before falling
+// back to the generic launcherInstead order (agy > Claude family > other non-Codex > Codex).
+func launcherInsteadForFamily(m Device, list []proto.Launcher, preferredKind string) string {
 	var candidates []proto.Launcher
 	hasPlainClaude := m.ClaudeVersion != "" || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "claude" })
 	if hasPlainClaude {
@@ -470,6 +513,13 @@ func launcherInstead(m Device, list []proto.Launcher) string {
 	}
 	if len(candidates) == 0 {
 		return "claude"
+	}
+	if preferredKind != "" {
+		for _, c := range candidates {
+			if replacementAgentKind(c.Name, c.Agent) == preferredKind {
+				return c.Name
+			}
+		}
 	}
 	ordered := selectReplacementCandidates(candidates, func(l proto.Launcher) (string, string) {
 		return l.Name, l.Agent
