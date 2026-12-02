@@ -1121,6 +1121,32 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 10. **History**: one record per update (automatic or manual): from/to versions, start and end times, result (updated / rolled back with reason / failed with reason), automatic or manual.
     Stored in Postgres (`hub_update_history` in settings, most recent 50 records kept).
 
+### Controlled switch journal
+
+This journal is for operators and installers recovering a Hub or Manager before the database can be opened. The Hub and
+its built-in Manager use one journal under the Hub runtime home. A standalone Manager uses its own installation home.
+The installer records the switch after preserving the backup and previous programs.
+
+| Record | Meaning for the installation entry point |
+| --- | --- |
+| No active attempt | Use the ordinary update flow. A resolved record serves as evidence of a previous attempt. |
+| `prepared` | The switch intent and recovery material are durable. Claim the rollback before restoring the previous programs. |
+| `rolling_back` | The same attempt can resume its rollback. Commit permission is fenced out. |
+| `may_commit`, `committed`, `commit_unknown` | Block automatic rollback. The candidate may have changed the data generation. |
+| Unreadable or unknown attempt | Block startup of the previous programs. Preserve the attempt and inspect the local checklist. |
+
+`controlled-upgrade/attempt.json` is the versioned authority. Each transition checks the attempt ID and takes the
+same directory lock. Publishing a record syncs a temporary file, renames it and syncs its directory before granting
+permission. A process must acquire `may_commit` once before issuing controlled SQL. Reopen the journal after a restart.
+To retire an attempt, first confirm a compatible candidate or the completed pre-commit rollback and retire the matching
+supervisor instructions. A stale caller presenting a retired attempt ID receives no permission.
+
+`controlled-upgrade/recovery.json` is the private checklist. It holds the backup location, the affected databases,
+the saved program paths and instructions for the operator or their Agent. It is written before the attempt starts so
+that an unreadable attempt can still be diagnosed. If startup is blocked, keep the writers stopped, preserve the two
+files, and verify all affected database generations or restore the complete matching backup before starting a program.
+The journal stays on the installation when an upgrade snapshot is restored.
+
 ## 9. Three ways to run
 
 | | Release (our hub, installed with install.sh) | Docker | dev |
