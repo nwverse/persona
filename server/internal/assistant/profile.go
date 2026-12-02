@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1034,9 +1035,9 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 	}
 	b := &s.directions
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	loaded := s.directionsLocked(ctx)
 	out := make([]SessionRef, 0, len(v.Leaders))
+	var resolveIdx []int
 	for _, id := range v.Leaders {
 		if id == "" || id == v.Main {
 			continue
@@ -1047,11 +1048,18 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 			}
 			continue // never keep a synthetic direction id as though it were a conversation
 		}
-		machine := v.MachineID
+		machine := ""
 		if d := b.m[id]; loaded && d != nil && d.MachineID != "" {
 			machine = d.MachineID
 		}
+		if machine == "" {
+			resolveIdx = append(resolveIdx, len(out))
+		}
 		out = append(out, SessionRef{MachineID: machine, SessionID: id})
+	}
+	b.mu.Unlock()
+	for _, idx := range resolveIdx {
+		out[idx].MachineID = cmp.Or(s.conversationMachine(ctx, out[idx].SessionID, ""), v.MachineID)
 	}
 	return out
 }
@@ -1299,15 +1307,9 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		NextSuggestions:              v.NextSuggestions != nil && *v.NextSuggestions}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
-		var list []proto.Session
-		if s.fleetOn() {
-			// Select the headless conversations before copying, decorating or serializing the inventory: coding
-			// sessions can outnumber them by thousands.
-			if m, found := s.fleetMachine(d.ID); found {
-				list = s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false)
-			}
-		} else {
-			list, _ = s.sessions(ctx, d.ID)
+		list := s.viewMachineConversations(ctx, d)
+		if s.fleetOn() && len(list) > 0 {
+			out.Conversations = make([]proto.Session, 0, len(list))
 		}
 		for _, c := range list {
 			if !c.Assistant || c.IsDeleted() || !(withArchived || !c.Archived) {
@@ -1321,15 +1323,79 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 			out.Conversations = append(out.Conversations, c)
 		}
 	}
-	if sp == "" && v.MainMachineID != "" && v.MainMachineID != v.MachineID {
+	if sp == "" && ((v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID)) || len(v.Leaders) > 0) {
+		out.Conversations = s.appendExtraViewConversations(ctx, v, withArchived, out.Conversations)
+	}
+	return out
+}
+
+func (s *Service) viewMachineConversations(ctx context.Context, d Device) []proto.Session {
+	if s.fleetOn() {
+		// Select the headless conversations before copying, decorating or serializing the inventory: coding
+		// sessions can outnumber them by thousands.
+		if m, found := s.fleetMachine(d.ID); found {
+			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false)
+		}
+		return nil
+	}
+	list, _ := s.sessions(ctx, d.ID)
+	return list
+}
+
+func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, withArchived bool, convs []proto.Session) []proto.Session {
+	var seen map[[2]string]bool
+	appendConv := func(machine string, c proto.Session) {
+		if !c.Assistant || c.IsDeleted() || !(withArchived || !c.Archived) {
+			return
+		}
+		rowSpace, known := s.conversationRowSpace(ctx, c)
+		if !known || rowSpace != "" {
+			return
+		}
+		mid := cmp.Or(c.MachineID, machine)
+		if seen == nil {
+			seen = make(map[[2]string]bool, len(convs)+4)
+			for _, prev := range convs {
+				seen[[2]string{s.canonical(cmp.Or(prev.MachineID, v.MachineID)), prev.SessionID}] = true
+			}
+		}
+		key := [2]string{s.canonical(mid), c.SessionID}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		c.MachineID = mid
+		c.Space = rowSpace
+		convs = append(convs, c)
+	}
+	if v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID) {
 		if c, ok := s.session(ctx, v.MainMachineID, v.Main); ok && c.Assistant {
-			if rowSpace, known := s.conversationRowSpace(ctx, c); known && rowSpace == "" {
-				c.Space = rowSpace
-				out.Conversations = append(out.Conversations, c)
+			appendConv(v.MainMachineID, c)
+		}
+	}
+	if len(v.Leaders) > 0 {
+		primaryCanon := s.canonical(v.MachineID)
+		listedMachines := map[string]bool{primaryCanon: true}
+		for _, ref := range s.leadSessions(ctx, v) {
+			if ref.MachineID == "" {
+				continue
+			}
+			if d := s.directionOf(ref.SessionID); d != nil && d.Outside != nil {
+				continue
+			}
+			canon := s.canonical(ref.MachineID)
+			if listedMachines[canon] {
+				continue
+			}
+			listedMachines[canon] = true
+			if d, ok := s.device(ctx, ref.MachineID); ok {
+				for _, c := range s.viewMachineConversations(ctx, d) {
+					appendConv(d.ID, c)
+				}
 			}
 		}
 	}
-	return out
+	return convs
 }
 
 func (s *Service) profileRoutes() {

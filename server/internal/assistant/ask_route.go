@@ -71,7 +71,8 @@ var askRemindMax = 3
 // task's leader, then the main conversation), the one it is with (step; past the last: the user's), and since when.
 type askRoute struct {
 	todo     string
-	machine  string // where its rungs are: the assistant's conversations, on the assistant's machine
+	machine  string   // where its initial rung is (fallback when machines is empty)
+	machines []string // per-rung canonical computer, parallel to ladder
 	ladder   []string
 	step     int
 	routedAt time.Time // when this route began
@@ -94,6 +95,29 @@ func (r *askRoute) at() string {
 		return ""
 	}
 	return r.ladder[r.step]
+}
+
+func (r *askRoute) machineAt() string {
+	if r == nil {
+		return ""
+	}
+	if r.step >= 0 && r.step < len(r.machines) && r.machines[r.step] != "" {
+		return r.machines[r.step]
+	}
+	return r.machine
+}
+
+func (s *Service) askLadderMachines(ctx context.Context, ladder []string, fallback string) []string {
+	cfg := s.settings(ctx)
+	out := make([]string, len(ladder))
+	for i, rung := range ladder {
+		m := s.directionMachine(ctx, cfg, rung)
+		if m == "" {
+			m = fallback
+		}
+		out[i] = s.canonical(m)
+	}
+	return out
 }
 
 // escalationBook keeps which cards the user got through an escalation, so their answers become the task's decisions
@@ -636,10 +660,8 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if len(cfg.Leaders) == 0 && !s.noLeaderAskRoutable(ix) {
 		return nil, "", "", false
 	}
-	home = cfg.MachineID
 	if s.devs != nil {
 		machine = s.devs.Canonical(machine) // as the task's agents are kept
-		home = s.devs.Canonical(home)       // and as the session lists the apps see are (busyLocked reads stateSince)
 	}
 	t, found := s.taskOf(ctx, machine, sid)
 	if !found || t.Supervision == nil {
@@ -651,6 +673,13 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	}
 	if t.Supervision.state(t) == reviewNeedsUser && !t.Supervision.assigned() {
 		return nil, "", "", false
+	}
+	homeFor := func(id string) string {
+		m := s.directionMachine(ctx, cfg, id)
+		if s.devs != nil {
+			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads stateSince)
+		}
+		return m
 	}
 	lead := s.effectiveSupervisor(ctx, cfg, t)
 	if s.agentSupervised(t) {
@@ -669,15 +698,16 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		// Side conversations supervise their own work too. Resolve the same
 		// destination as a supervision message when a runtime cannot receive it.
 		to := s.digestTarget(ctx, cfg, superviseSignal{Todo: t.ID, Kind: sigAsk, To: lead})
-		return []string{to}, t.ID, home, to != ""
+		return []string{to}, t.ID, homeFor(to), to != ""
 	}
 	if lead != cfg.Main && slices.Contains(cfg.Leaders, lead) {
 		if t.Supervision.assigned() {
-			return []string{lead}, t.ID, home, true // only owner-decision escalations go to main
+			return []string{lead}, t.ID, homeFor(lead), true // only owner-decision escalations go to main
 		}
-		return []string{lead, cfg.Main}, t.ID, home, true
+		return []string{lead, cfg.Main}, t.ID, homeFor(lead), true
 	}
-	return []string{s.ownSupervisor(cfg)}, t.ID, home, true
+	own := s.ownSupervisor(cfg)
+	return []string{own}, t.ID, homeFor(own), true
 }
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.
@@ -699,6 +729,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if !ok {
 		return false
 	}
+	machines := s.askLadderMachines(ctx, ladder, home)
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[ix.ID]
 	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
@@ -706,7 +737,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 		return true
 	}
 	now := time.Now()
-	p.route = &askRoute{todo: todo, machine: home, ladder: ladder, routedAt: now, since: now, held: now}
+	p.route = &askRoute{todo: todo, machine: home, machines: machines, ladder: ladder, routedAt: now, since: now, held: now}
 	p.ix.Delegating = true
 	s.fleet.mu.Unlock()
 	shown := ix
@@ -917,10 +948,11 @@ func (s *Service) askTick(now time.Time) {
 // s.fleet.mu is held.
 func (r *askRoute) needsYouLocked(s *Service) bool {
 	to := r.at()
-	if to == "" || r.machine == "" {
+	machine := r.machineAt()
+	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{r.machine, to}]
+	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
 	return ok && mk.state == proto.StateNeedsYou
 }
 
@@ -928,10 +960,11 @@ func (r *askRoute) needsYouLocked(s *Service) bool {
 // through the card (or whatever else), so its hold does not run out meanwhile. s.fleet.mu is held.
 func (r *askRoute) busyLocked(s *Service) bool {
 	to := r.at()
-	if to == "" || r.machine == "" {
+	machine := r.machineAt()
+	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{r.machine, to}]
+	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
 	return ok && mk.state == proto.StateWorking
 }
 

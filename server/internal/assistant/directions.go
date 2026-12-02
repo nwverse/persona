@@ -240,6 +240,54 @@ func (s *Service) directionsSoon() {
 	time.AfterFunc(directionsSettle, f)
 }
 
+// directionMachine is the authoritative computer hosting conversation id: the main conversation's
+// routed machine, the background supervisor's machine, the persisted direction record's machine for a
+// conversation-backed direction, else the computer listing id as an assistant conversation, else cfg.MachineID.
+func (s *Service) directionMachine(ctx context.Context, cfg Settings, id string) string {
+	if id == "" {
+		return cfg.MachineID
+	}
+	if cfg.Main != "" && id == cfg.Main {
+		return cfg.mainRouteMachine()
+	}
+	if cfg.BackgroundSupervisor != "" && id == cfg.BackgroundSupervisor {
+		return cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)
+	}
+	if d := s.directionOf(id); d != nil && d.Outside == nil && d.MachineID != "" {
+		return d.MachineID
+	}
+	if m := s.conversationMachine(ctx, id, ""); m != "" {
+		return m
+	}
+	return cfg.MachineID
+}
+
+// activeLeaderMachines returns distinct computers hosting active conversation-backed direction leaders
+// (excluding outside directions and the main conversation).
+func (s *Service) activeLeaderMachines(ctx context.Context, cfg Settings) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, id := range cfg.Leaders {
+		if id == "" || id == cfg.Main {
+			continue
+		}
+		if d := s.directionOf(id); d != nil && d.Outside != nil {
+			continue
+		}
+		m := s.directionMachine(ctx, cfg, id)
+		if m == "" {
+			continue
+		}
+		canon := s.canonical(m)
+		if seen[canon] {
+			continue
+		}
+		seen[canon] = true
+		out = append(out, m)
+	}
+	return out
+}
+
 // directionsSync brings the records up to assistant.leaders and tells the extensions what changed: a leader without a
 // record gets one; one that left the list is ended; one made a leader again is no longer ended. Each leader's title and
 // project are compared with what was last told; a difference is told once and remembered.
@@ -260,6 +308,13 @@ func (s *Service) directionsSync(ctx context.Context) {
 	pnames, pok := s.projectNames(ctx)
 	now := time.Now().UTC()
 	tell := s.todoEventsOn()
+	leaderMachines := make(map[string]string, len(cfg.Leaders))
+	for _, id := range cfg.Leaders {
+		if id == "" || id == cfg.Main {
+			continue
+		}
+		leaderMachines[id] = s.directionMachine(ctx, cfg, id)
+	}
 
 	b.mu.Lock()
 	if !s.directionsLocked(ctx) {
@@ -276,8 +331,12 @@ func (s *Service) directionsSync(ctx context.Context) {
 		leaders[id] = true
 		d := b.m[id]
 		if d == nil {
-			d = &direction{MachineID: cfg.MachineID, By: directionByAssistant, At: now}
+			d = &direction{MachineID: leaderMachines[id], By: directionByAssistant, At: now}
 			b.m[id], changed = d, true
+		} else if d.Outside == nil && d.MachineID == "" {
+			if m := leaderMachines[id]; m != "" {
+				d.MachineID, changed = m, true
+			}
 		}
 		if d.EndedAt != nil {
 			d.EndedAt, changed = nil, true
@@ -424,6 +483,8 @@ func directionLeaderView(id string, d *direction, title string, pnames map[strin
 		By: d.By, At: d.At, EndedAt: d.EndedAt}
 	if d.Outside != nil {
 		v.External, v.MachineID, v.SessionID = true, d.Outside.MachineID, d.Outside.SessionID
+	} else if d.MachineID != "" {
+		v.MachineID = d.MachineID
 	}
 	return v
 }
