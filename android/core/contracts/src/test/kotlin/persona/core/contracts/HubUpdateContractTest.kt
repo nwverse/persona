@@ -40,7 +40,14 @@ class HubUpdateContractTest {
             val update = (ServerEvent.decode(event.toString()) as HubUpdateEvent).update
             assertEquals(row.getValue("state").jsonPrimitive.content, update.state)
             assertEquals(row.getValue("working").jsonPrimitive.boolean, update.working)
-            assertTrue(update.canUpdate && update.latest?.held?.isNotEmpty() == true)
+            if (row.getValue("name").jsonPrimitive.content == "pinned Docker") {
+                assertFalse(update.canUpdate)
+                assertEquals("ghcr.io/nwverse/persona", update.image?.name)
+                assertEquals("1.0.0", update.image?.tag)
+                assertTrue(update.image?.pinned == true)
+            } else {
+                assertTrue(update.canUpdate && update.latest?.held?.isNotEmpty() == true)
+            }
             assertEquals(update, JsonCodec.decodeFromJsonElement(HubUpdateStatus.serializer(), wire))
             assertEquals(update, JsonCodec.decodeFromJsonElement(HubUpdateStatus.serializer(), JsonObject(wire - "upgrade")))
         }

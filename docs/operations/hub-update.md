@@ -1250,7 +1250,8 @@ first controlled result, and on older hubs, `upgrade` is absent.
 an update is held from automatic installation. An update check can report blockers independently of both fields.
 The phase mapping lets existing clients keep their progress and failure behavior.
 
-The shared event carries known states, version identifiers, counts and approved action keys. It gives generic
+The shared event carries known states, version identifiers, counts and approved action keys. On Docker it also
+carries validated image references so pinned installations can follow the tag change instructions. It gives generic
 messages for errors and holds. Fetch the authorized HTTP response for private source and backup settings, release
 notes and error details. Replay uses the same projection for events persisted by earlier hubs.
 

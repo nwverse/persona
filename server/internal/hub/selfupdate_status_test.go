@@ -86,6 +86,7 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		Busy:        []busyItem{{MachineID: key, Machine: dsn, SessionID: privatePath, Title: output}},
 		Latest:      &latestView{Build: 2, Version: "v2.0.0", Newer: true, Held: output, Notes: privatePath, Commit: key, BackupID: privatePath, Branch: key},
 		Backup:      &update.DevelopmentBackup{ID: privatePath},
+		Image:       &imageView{Name: dsn, Tag: key, Pinned: true},
 		Development: &developmentView{Configured: true, BackupDirectory: privatePath, BackupDefaultDirectory: privatePath, Why: dsn},
 		Upgrade: &proto.HubUpgradeStatus{Epoch: fixtureEpoch, Revision: 1, CandidateID: fixtureCandidate,
 			Checks: []proto.HubUpgradeCheck{{
@@ -144,6 +145,11 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 			t.Fatal(err)
 		}
 		old.add(raw, false, now)
+		docker, err := json.Marshal(newHubUpdateEvent(pinnedDockerUpdateFixture()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.add(docker, false, now)
 		saved := savedEventLog{Stream: old.stream, Seq: old.seq, Events: old.events, SavedAt: now}
 		if err := h.store.PutSetting(t.Context(), eventLogKey, saved); err != nil {
 			t.Fatal(err)
@@ -165,7 +171,44 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		if seq := topLevel(t, replayed, "event_seq"); len(seq) != 1 || seq[0] != "2" {
 			t.Fatalf("redaction changed the replay cursor: %v", seq)
 		}
+		assertPinnedDockerUpdate(t, testUpdateEvent(t, nextTyped(t, c, "hub_update")))
 	})
+}
+
+func pinnedDockerUpdateFixture() updateView {
+	return updateView{Channel: "docker", Source: "release", Version: "1.0.0", State: "available", Confirmed: true,
+		Image:  &imageView{Name: "ghcr.io/nwverse/persona", Tag: "1.0.0", Pinned: true},
+		Latest: &latestView{Version: "2.0.0", Newer: true}}
+}
+
+func assertPinnedDockerUpdate(t *testing.T, v updateView) {
+	t.Helper()
+	want := pinnedDockerUpdateFixture()
+	if v.Image == nil || *v.Image != *want.Image || v.CanUpdate || v.Latest == nil || !v.Latest.Newer {
+		t.Fatalf("Docker update lost its pinned image on the wire: %+v, image %+v", v, v.Image)
+	}
+}
+
+func TestDockerUpdateProjectionValidatesImageReference(t *testing.T) {
+	for _, name := range []string{"example/persona", "registry.example:5000/team/persona", "[2001:db8::1]:5000/team/persona"} {
+		view := pinnedDockerUpdateFixture()
+		view.Image.Name = name
+		if got := publicUpdateView(view, i18n.En).Image; got == nil || *got != *view.Image {
+			t.Errorf("custom image %q was lost or changed: %+v", name, got)
+		}
+	}
+	for _, image := range []imageView{
+		{Name: "/var/lib/path-sentinel", Tag: "1.0.0"},
+		{Name: "postgres://example.com/dsn-sentinel", Tag: "1.0.0"},
+		{Name: "key-id-sentinel@registry.example.com/team/persona", Tag: "1.0.0"},
+		{Name: "ghcr.io/nwverse/persona", Tag: "output-sentinel: child failed"},
+	} {
+		view := pinnedDockerUpdateFixture()
+		view.Image = &image
+		if got := publicUpdateView(view, i18n.En).Image; got != nil {
+			t.Errorf("accepted a non-image reference: %+v", got)
+		}
+	}
 }
 
 func testUpdateEvent(t *testing.T, event []byte) updateView {
@@ -214,11 +257,15 @@ func TestHubUpgradeWireFixture(t *testing.T) {
 		{"commit boundary", "confirming", true, proto.HubUpgradePhaseMayCommit},
 		{"confirmation", "confirming", true, proto.HubUpgradePhaseConfirming},
 		{"recovery", "failed", false, proto.HubUpgradePhaseRecoveryBlocked},
+		{"pinned Docker", "available", false, ""},
 	} {
 		view := updateView{State: "available", Channel: "release", Version: "v1.0.0", Build: 100, Source: "release",
 			CanUpdate: true, SupportsPreview: true, Auto: true, Confirmed: true, Latest: &latestView{Version: "v2.0.0", Build: 200, Newer: true, Held: "held"},
 			Process: processView{StartedAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), ErrorsHours: 24}}
-		if i > 0 {
+		docker := c.name == "pinned Docker"
+		if docker {
+			view = pinnedDockerUpdateFixture()
+		} else if i > 0 {
 			view.Upgrade = &proto.HubUpgradeStatus{Epoch: fixtureEpoch, Revision: i, CandidateID: fixtureCandidate, Checks: wireFixtureChecks()}
 		}
 		if c.phase != "" {
@@ -229,8 +276,12 @@ func TestHubUpgradeWireFixture(t *testing.T) {
 		}
 		h.broadcast(newHubUpdateEvent(view))
 		event := nextTyped(t, app, "hub_update")
-		if update := testUpdateEvent(t, event); update.State != c.state {
-			t.Fatalf("%s: legacy state %q, want %q", c.name, update.State, c.state)
+		got := testUpdateEvent(t, event)
+		if got.State != c.state {
+			t.Fatalf("%s: legacy state %q, want %q", c.name, got.State, c.state)
+		}
+		if docker {
+			assertPinnedDockerUpdate(t, got)
 		}
 		fixture.Cases = append(fixture.Cases, sample{c.name, c.state, c.working, event})
 	}

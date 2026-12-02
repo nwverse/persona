@@ -101,6 +101,9 @@ var (
 	updatePublicVersion = lazyre.New(`^(v?[0-9]+(\.[0-9]+){0,2}([-+][0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?|web-dev-[a-f0-9]{12}-[0-9]{12}|(dev|[a-f0-9]{7,40})(-dirty)?(-[0-9]{12})?|latest)$`)
 	updatePublicCommit  = lazyre.New(`^[a-f0-9]{40}(-dirty)?$`)
 	updatePublicBackup  = lazyre.New(`^snapshot-[0-9]{20}-[a-f0-9]{12}$`)
+	updateImageRegistry = lazyre.New(`^(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[a-fA-F0-9:]+\])(?::[0-9]+)?$`)
+	updateImageRepo     = lazyre.New(`^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*$`)
+	updateImageTag      = lazyre.New(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$`)
 )
 
 func publicUpdateVersion(version string) string {
@@ -115,6 +118,20 @@ func publicUpdateTimestamp(s string) string {
 		return timestamp.Format(time.RFC3339Nano)
 	}
 	return ""
+}
+
+// Pinned installations need the image reference to change the tag in compose. Admit only the canonical
+// registry, repository and tag spelling that forms an image reference.
+func publicUpdateImage(view *imageView) *imageView {
+	if view == nil || !updateImageTag.MatchString(view.Tag) {
+		return nil
+	}
+	im, err := update.ParseImage(view.Name + ":" + view.Tag)
+	if err != nil || im.Name() != view.Name || im.Tag != view.Tag ||
+		!updateImageRegistry.MatchString(im.Registry) || !updateImageRepo.MatchString(im.Repo) {
+		return nil
+	}
+	return &imageView{Name: im.Name(), Tag: im.Tag, Pinned: im.Pinned()}
 }
 
 // publicUpdateView is the broadcast allowlist. Errors, descriptions, paths, URLs and arbitrary subprocess
@@ -132,6 +149,9 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 		out.Channel = v.Channel
 	default:
 		out.Channel = update.Dev
+	}
+	if out.Channel == update.Docker {
+		out.Image = publicUpdateImage(v.Image)
 	}
 	switch v.Source {
 	case "release", "beta", "web-dev":

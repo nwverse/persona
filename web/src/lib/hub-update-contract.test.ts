@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/hub-upgrade/events.json";
 import { compatibleEnvelope } from "./compatibility";
 import { hubNotice, type HubUpdateEvent } from "./hub-update";
-import { updateView, updateWorking } from "./hub-update-settings";
+import { DOCKER_COMMAND, dockerSteps, updateView, updateWorking } from "./hub-update-settings";
 
 describe("the existing Hub update decoder", () => {
   for (const sample of fixture.cases) {
@@ -11,9 +11,14 @@ describe("the existing Hub update decoder", () => {
       const event = compatibleEnvelope<HubUpdateEvent>(JSON.parse(JSON.stringify(sample.event)));
       expect(event.type).toBe("hub_update");
       expect(event.update.state).toBe(sample.state);
+      expect(updateWorking(event.update)).toBe(sample.working);
+      if (sample.name === "pinned Docker") {
+        expect(event.update.can_update).toBe(false);
+        expect(dockerSteps(event.update).steps.map(step => step.copy)).toEqual(["ghcr.io/nwverse/persona:2.0.0", DOCKER_COMMAND]);
+        return;
+      }
       expect(event.update.can_update).toBe(true);
       expect(event.update.latest?.held).toBeTruthy();
-      expect(updateWorking(event.update)).toBe(sample.working);
       const { upgrade, ...legacy } = event.update;
       expect(updateView(event.update)).toEqual(updateView(legacy));
       expect(hubNotice(event.update)).toEqual(hubNotice(legacy));

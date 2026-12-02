@@ -485,6 +485,47 @@
           }
         }
       }
+    },
+    {
+      "name": "pinned Docker",
+      "state": "available",
+      "working": false,
+      "event": {
+        "event_seq": 8,
+        "type": "hub_update",
+        "update": {
+          "can_cancel": false,
+          "cancelling": false,
+          "supports_preview": false,
+          "source": "release",
+          "version": "1.0.0",
+          "build": 0,
+          "channel": "docker",
+          "can_update": false,
+          "latest": {
+            "version": "2.0.0",
+            "build": 0,
+            "newer": true,
+            "bad": false
+          },
+          "state": "available",
+          "busy": [],
+          "auto": false,
+          "auto_update_nodes": false,
+          "auto_notice": false,
+          "confirmed": true,
+          "image": {
+            "name": "ghcr.io/nwverse/persona",
+            "tag": "1.0.0",
+            "pinned": true
+          },
+          "process": {
+            "started_at": "0001-01-01T00:00:00Z",
+            "errors": 0,
+            "errors_hours": 0
+          }
+        }
+      }
     }
   ]
 }

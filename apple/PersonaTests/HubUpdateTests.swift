@@ -38,7 +38,13 @@ struct HubUpdateTests {
             }
             #expect(status.state == sample["state"] as? String)
             #expect(status.working == sample["working"] as? Bool)
-            #expect(status.canUpdate && status.latest?.held?.isEmpty == false)
+            if sample["name"] as? String == "pinned Docker" {
+                #expect(!status.canUpdate && status.image?.pinned == true)
+                #expect(status.image?.name == "ghcr.io/nwverse/persona")
+                #expect(status.image?.tag == "1.0.0")
+            } else {
+                #expect(status.canUpdate && status.latest?.held?.isEmpty == false)
+            }
             #expect(status.stateTitle != String(localized: "Up to Date"))
             var wire = try #require(event["update"] as? [String: Any])
             let http = try JSON.decoder.decode(HubUpdateStatus.self, from: JSONSerialization.data(withJSONObject: wire))
