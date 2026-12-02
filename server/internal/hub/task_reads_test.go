@@ -216,6 +216,12 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(string(body), `"manager":"`+team+`","role":"extension"`) || personalCalls.Load() != before {
 		t.Fatalf("extension was not limited to its manager: %d %s", code, body)
 	}
+	for _, path := range []string{"/api/v1/tasks?limit=1", "/api/v1/tasks/same/timeline"} {
+		if code, _, raw := req(http.MethodGet, path, extensionToken, ""); code != http.StatusOK ||
+			!strings.Contains(string(raw), `"manager":"`+team+`"`) || personalCalls.Load() != before {
+			t.Fatalf("extension read reached the wrong manager for %s: %d %s", path, code, raw)
+		}
+	}
 	for _, path := range []string{
 		"/api/v1/tasks?manager=" + personal, "/api/v1/tasks/revision", "/api/v1/tasks/same/images/photo",
 	} {

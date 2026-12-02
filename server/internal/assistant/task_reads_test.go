@@ -178,8 +178,17 @@ func TestCoreTaskReadsOpenOlderClosedTasksWithoutAListRead(t *testing.T) {
 		t.Fatalf("cold detail: %d %+v (%v)", resp.Code, detail.Task, err)
 	}
 	for _, path := range []string{"/api/v1/tasks", "/api/v1/todos?closed_limit=50"} {
-		if resp := serve(s, http.MethodGet, path, ""); resp.Code != http.StatusOK || strings.Contains(resp.Body.String(), id) {
-			t.Fatalf("old task appeared in the bounded list %s: %d", path, resp.Code)
+		resp := serve(s, http.MethodGet, path, "")
+		var page struct {
+			Tasks, Todos []struct{ ID assistantwire.TaskID }
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &page); resp.Code != http.StatusOK || err != nil {
+			t.Fatalf("bounded list %s: %d, %v", path, resp.Code, err)
+		}
+		for _, item := range slices.Concat(page.Tasks, page.Todos) {
+			if item.ID == id {
+				t.Fatalf("old task appeared in the bounded list %s", path)
+			}
 		}
 	}
 }
