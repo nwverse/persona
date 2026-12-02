@@ -37,7 +37,7 @@ func TestAdoptResumesAfterAppliedSequence(t *testing.T) {
 	gap := dial(t, m, 2)
 	send(t, gap, runnerproto.Request{Type: runnerproto.RequestInput, Data: []byte("three\n")})
 	gap.Close()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // sleep-ok: bounded wait for detached gap output to flush into the journal before Adopt
 	c, adopted, err := Adopt(ctx, dir, "conv-a", m.PID, m.StartTime, 1)
 	if err != nil {
 		t.Fatal(err)

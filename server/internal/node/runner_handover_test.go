@@ -183,7 +183,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	waitWithin(t, 10*time.Second, "turn answered in the gap", func() bool {
 		return strings.Count(fileText(t, filepath.Join(cliDir, "stdin.jsonl")), `"type":"user"`) >= 2
 	})
-	time.Sleep(200 * time.Millisecond) // its answer reaches the journal
+	time.Sleep(200 * time.Millisecond) // sleep-ok: bounded wait for the gap turn answer to flush into the journal before close and adoption
 	gap.Close()
 
 	// The new image starts: B.
@@ -258,7 +258,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatalf("no transaction for the restored version, yet: %v", err)
 	}
 	r := again[0]
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond) // sleep-ok: settle the rolled-back image's replay stream before asserting no prior answers replay
 	if got := deltaHellos(cf); got != 0 {
 		t.Fatalf("C replayed what B had applied: %d answers", got)
 	}
@@ -601,7 +601,7 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 		t.Fatal("node B did not take the runner over")
 	}
 	q := adopted[0]
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond) // sleep-ok: settle node B's adopted runner before asserting no applied answers replay
 	if got := deltaHellos(bf); got != 0 {
 		t.Fatalf("node B replayed what node A applied: %d answers", got)
 	}
