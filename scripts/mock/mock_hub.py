@@ -8029,7 +8029,7 @@ def recordings_route_locked(h, method, p):
     if not isinstance(body, dict): return h.send_json({"error": "invalid recording"}, 400) or True
     kind = recording_kind(body)  # unknown is a 400, as the hub's clean()
     if type(body.get("revision")) is not int or body["revision"] <= 0 or not body.get("started_at") \
-            or body.get("device") not in ("phone", "watch") or kind is None:
+            or body.get("device") not in ("phone", "watch", "computer") or kind is None:
         return h.send_json({"error": "参数不对"}, 400) or True
     have = RECORDINGS.get(rid)
     if have and (have.get("kind") == "day") != (kind == "day"):
