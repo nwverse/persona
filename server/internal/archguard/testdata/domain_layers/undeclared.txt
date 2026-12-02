@@ -23,6 +23,7 @@ internal/approval
 internal/archguard
 internal/assistant
 internal/assistant/archiverecovery
+internal/assistant/kbsent
 internal/assistant/kernel
 internal/assistant/repository
 internal/assistant/repositorystore
@@ -120,7 +121,6 @@ internal/modules/health
 internal/modules/imessage
 internal/modules/knowledge-ui
 internal/modules/knowledge-ui/kbhistory
-internal/modules/knowledge-ui/kbsent
 internal/modules/lark
 internal/modules/lark/connector/larkcli
 internal/modules/lark/feishubot

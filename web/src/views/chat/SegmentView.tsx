@@ -14,7 +14,7 @@ import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
 import { ENGINE_SWITCH_KIND } from "../../lib/engine-switch";
 import { isApprovalResult } from "../../lib/injected";
-import { planCardStep, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
+import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
 import { NO_WORKFLOW_CALLS } from "../../lib/workflows";
 import { channelOf, useChannels } from "../../lib/channel-source";
 import { splitQuotes } from "../../lib/drafts";
@@ -56,6 +56,7 @@ import { t } from "../../i18n";
 import { useMessageFeedback } from "../../lib/message-send";
 import { segmentItemIds } from "../../lib/chat-search";
 import { useReveal } from "./search-reveal";
+import { inOpenedFold, useWorkGroupExpansion } from "./expanded";
 
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
@@ -475,16 +476,17 @@ export const SegmentView = memo(function SegmentView({
     return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, hideClock: dockTurnClock, liveLabel: live ? liveLabel : undefined };
   }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, dockTurnClock, liveLabel]);
   const identity = segmentIdentity(seg);
+  const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
   const last = steps.at(-1);
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
-    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity }),
-    [steps, live, turnStart, newWords, identity],
+    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
+    [steps, live, turnStart, newWords, identity, seg.cut, workOpen, scope],
   );
   useCallSeeker(scope, nodes);
   // the pictures the agent looked at this turn, between its work and its last words
   const images = useMemo(() => turnImages(seg, getState().machines.find((m) => m.id === mid)?.name), [seg, mid]);
-  // The text slot is fixed during the run and after completion. Streamed text replaces persisted narration.
+  // The text slot holds the collapsed preview, streamed words, and the final reply.
   let cut = nodes.length;
   const tail = nodes[cut - 1];
   if (tail?.kind === "step" && tail.step.kind === "text") cut--;

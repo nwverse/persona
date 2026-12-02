@@ -252,6 +252,12 @@ describe("ChatView scroll FSM regression guards", () => {
         await vi.advanceTimersByTimeAsync(32);
       });
     }
+    // Cold worker dynamic import("./glide") can consume 1-2 frame ticks before glide starts.
+    for (let extra = 0; extra < 8 && host.querySelector("[data-jump-pill]"); extra++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(32);
+      });
+    }
 
     // Never reversed upward mid-glide and never fired loadEarlier on departure from top.
     expect(scrollWrites.length).toBeGreaterThanOrEqual(2);

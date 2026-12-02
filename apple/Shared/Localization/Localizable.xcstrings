@@ -427,6 +427,30 @@
         }
       }
     },
+    "Fill Passwords Into a Website?": {
+      "comment": "The hand-off card's title when it fills a sign-in into a website in the browser (#20352).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fill Passwords Into a Website?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスワードを Web サイトに入力しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把密码填进网站？"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Let me check.": {
       "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
       "extractionState": "manual",
@@ -595,6 +619,126 @@
         }
       }
     },
+    "Starts: %@": {
+      "comment": "What an Agent's hand-off starts through: a launcher script's path or a provider's name (#20563).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动：%@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Starts: %@ from the shell": {
+      "comment": "What an Agent's hand-off starts through: a launcher of the computer's shell (function or alias, not said).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts: %@ from the shell"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動：シェルの %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动：shell 里的 %@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Starts: claude": {
+      "comment": "What an Agent's hand-off starts through: plain claude (#20563).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts: claude"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動：claude"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动：claude"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Starts: shell alias %@": {
+      "comment": "What an Agent's hand-off starts through: an alias of the computer's shell (#20563).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts: shell alias %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動：シェルエイリアス %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动：shell 别名 %@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Starts: shell function %@": {
+      "comment": "What an Agent's hand-off starts through: a function of the computer's shell (#20563).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts: shell function %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動：シェル関数 %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动：shell 函数 %@"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Thanks, that's the review. Talk next week. Goodbye.": {
       "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
       "extractionState": "manual",
@@ -690,6 +834,54 @@
           }
         }
       }
+    },
+    "The browser fills these into %@:": {
+      "comment": "A browser fill card's lead without a computer name: the website.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The browser fills these into %@:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザがこれらを %@ に入力します："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器要把这些填进 %@："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The browser on %@ fills these into %@:": {
+      "comment": "A browser fill card's lead: the computer, then the website.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The browser on %1$@ fills these into %2$@:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ のブラウザがこれらを %2$@ に入力します："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 上的浏览器要把这些填进 %2$@："
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "This is Persona, for your weekly review meeting: %@. I'll go a page at a time and pause after each. Say “next”, “back”, “again” or “stop”, or just ask me something.": {
       "comment": "Weekly review meeting call: the first thing Persona says; the review's title. The quoted words are the ones the call understands (next, back, again, stop).",
@@ -199423,6 +199615,78 @@
         }
       }
     },
+    "Original and Translation": {
+      "comment": "How a reply's translation shows: each paragraph's translation under it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original and Translation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文と訳文"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文和译文"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Show Translation As": {
+      "comment": "The menu beside Translate under a reply, and its setting",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Translation As"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訳文の表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "译文显示方式"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Stop Translating [Reply]": {
+      "comment": "Translate's button while a reply's translation comes in: stops it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Translating"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻訳を停止"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止翻译"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "The hub's address and HTTP port in the network on the other side of the tunnel. Change them in this extension's settings on the hub.": {
       "localizations": {
         "en": {
@@ -204545,6 +204809,147 @@
           "stringUnit": {
             "state": "translated",
             "value": "电脑上的输入框里有字"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "This reply is already in your language.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This reply is already in your language."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この返信はすでに表示言語で書かれています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条回复已经是当前语言，不用翻译。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translate [Reply]": {
+      "comment": "The button under a reply that translates it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translate"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻訳"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translate under a reply shows each paragraph's translation under it, or only the translation. The menu beside Translate switches it on any reply.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translate under a reply shows each paragraph's translation under it, or only the translation. The menu beside Translate switches it on any reply."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信の下の「翻訳」で、段落ごとに原文の下へ訳文を表示するか、訳文だけを表示するかを選べます。翻訳ボタンの横のメニューでいつでも切り替えられます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点回复下的“翻译”后，可以在每段原文下面显示译文，也可以只显示译文。翻译按钮旁的菜单随时切换。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translating Replies": {
+      "comment": "Settings › Translation: the section about Translate under a reply",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translating Replies"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信の翻訳"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译回复"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translation failed. Try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translation failed. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻訳に失敗しました。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译失败，请重试。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translation Only": {
+      "comment": "How a reply's translation shows: the translation in place of the reply",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translation Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訳文のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只看译文"
           }
         }
       },
@@ -244554,19 +244959,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "translation translate language"
+            "value": "translation translate language reply bilingual original"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻译 译文 语言"
+            "value": "翻译 译文 语言 回复 双语 原文"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻訳 言語"
+            "value": "翻訳 言語 返信 原文 訳文"
           }
         }
       }

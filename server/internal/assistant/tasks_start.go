@@ -1627,6 +1627,8 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if saveErr := s.patchPlanTask(linkCtx, planID, i, func(pt *PlanTask) {
 			if pt.TodoID == t.TodoID {
 				pt.Dispatch = t.Dispatch // the latest start's: a start on no tier clears an earlier one
+				pt.WorkspaceError = nil
+				pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 			}
 		}); saveErr != nil {
 			s.logf("task %s: record dispatch: %v", t.TodoID, saveErr)

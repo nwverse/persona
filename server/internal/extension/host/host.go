@@ -944,9 +944,11 @@ func (p *Proc) waitWanted(ctx context.Context) bool {
 
 // child is a run's program, or a remote plugin's connection.
 type child struct {
-	cmd   *exec.Cmd
-	stdin io.Closer
-	conn  net.Conn
+	cmd    *exec.Cmd
+	stdin  io.Closer
+	stdout io.Closer
+	served chan struct{}
+	conn   net.Conn
 	// exited is closed once the program has ended, with why in waitErr (never, for a plugin elsewhere). Closed, not
 	// sent on: the run and then end both wait for it, and a value taken by the first left end waiting forever (#2277).
 	exited  chan struct{}
@@ -1041,7 +1043,19 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 			}
 		}
 		peer.OnEvent = p.spec.OnEvent
-		go func() { _ = peer.Serve(context.Background(), out) }()
+		if stdout := ch.stdout; stdout != nil {
+			served := make(chan struct{})
+			ch.served = served
+			go func() {
+				defer func() {
+					_ = stdout.Close()
+					close(served)
+				}()
+				_ = peer.Serve(context.Background(), out)
+			}()
+		} else {
+			go func() { _ = peer.Serve(context.Background(), out) }()
+		}
 		s = &session{peer: peer, run: InvocationRun(runCtx)}
 		if err := p.initialize(runCtx, s); err != nil {
 			wasCanceled := runCtx.Err() != nil
@@ -1378,37 +1392,53 @@ func (p *Proc) spawn(ctx context.Context) (*child, io.Reader, error) {
 	cmd.Env = identity.Environment(base, env...)
 	cmd.SysProcAttr = osproc.GroupAttr() // so stopping it takes its children too
 	ch := &child{cmd: cmd, exited: make(chan struct{})}
-	// The log pipe is ours, not cmd.StderrPipe: Wait closes those once the program exits, dropping whatever is
-	// still in them, which is usually why it died. Ours is read to EOF, which comes when the program and its
-	// children have all closed their end.
+	// The log and RPC pipes are ours, not cmd.StderrPipe/StdinPipe/StdoutPipe: Wait closes those once the program
+	// exits, dropping whatever is still buffered in them (crash logs, final RPC replies/events, or initialize
+	// refusals) and racing with active readers/writers. Ours stay open until read to EOF or closed by end().
 	logs, logsW, err := os.Pipe()
 	if err != nil {
 		return nil, nil, err
 	}
 	cmd.Stderr = logsW
 	var out io.Reader
+	var inR, inW, outR, outW *os.File
 	if p.spec.RPC {
-		stdin, err := cmd.StdinPipe()
+		inR, inW, err = os.Pipe()
 		if err != nil {
 			logs.Close()
 			logsW.Close()
 			return nil, nil, err
 		}
-		stdout, err := cmd.StdoutPipe()
+		outR, outW, err = os.Pipe()
 		if err != nil {
 			logs.Close()
 			logsW.Close()
-			stdin.Close()
+			inR.Close()
+			inW.Close()
 			return nil, nil, err
 		}
-		ch.stdin, out = stdin, stdout
+		cmd.Stdin = inR
+		cmd.Stdout = outW
+		ch.stdin, ch.stdout, out = inW, outR, outR
 	} else {
 		cmd.Stdout = logsW
 	}
 	err = cmd.Start()
 	logsW.Close() // the program holds its own copy now; with ours open the reader never sees EOF
+	if inR != nil {
+		inR.Close()
+	}
+	if outW != nil {
+		outW.Close()
+	}
 	if err != nil {
 		logs.Close()
+		if inW != nil {
+			inW.Close()
+		}
+		if outR != nil {
+			outR.Close()
+		}
 		return nil, nil, i18n.Err("extension-status.program_start", i18n.Args{"name": p.spec.Name, "err": err.Error()})
 	}
 	started = true
@@ -1441,34 +1471,85 @@ func writerOf(ch *child) io.Writer {
 // end stops a run: closes stdin (a program exits when the hub goes away), then SIGTERM, then SIGKILL, to its whole
 // process group. A program that does not speak the protocol gets SIGTERM right away.
 func (p *Proc) end(ch *child, peer *rpc.Peer) {
-	if peer != nil {
-		peer.Close(rpc.ErrClosed)
-	}
 	if ch.conn != nil {
+		if peer != nil {
+			peer.Close(rpc.ErrClosed)
+		}
 		_ = ch.conn.Close()
 	}
 	if ch.cmd == nil || ch.cmd.Process == nil {
+		if peer != nil {
+			peer.Close(rpc.ErrClosed)
+		}
 		return // a plugin elsewhere owns its socket
 	}
 	if p.spec.HTTP && p.spec.Socket != "" {
 		defer p.removeSocket() // once the program is gone: a killed one leaves its socket file behind
 	}
 	pid := ch.cmd.Process.Pid
+	exited := false
+	select {
+	case <-ch.exited:
+		exited = true
+	default:
+	}
+	if exited {
+		if ch.stdin != nil {
+			_ = ch.stdin.Close()
+		}
+		_ = osproc.StopGroup(pid, false) // its children, if it left any
+		p.drainStdout(ch, peer)
+		return
+	}
+	if peer != nil {
+		peer.Close(rpc.ErrClosed)
+	}
 	if ch.stdin != nil {
 		_ = ch.stdin.Close()
+		timer := time.NewTimer(StopGrace)
 		select {
 		case <-ch.exited:
+			timer.Stop()
 			_ = osproc.StopGroup(pid, false) // its children, if it left any
+			p.drainStdout(ch, peer)
 			return
-		case <-time.After(StopGrace):
+		case <-timer.C:
 		}
 	}
 	_ = osproc.StopGroup(pid, false)
+	timer := time.NewTimer(StopGrace)
 	select {
 	case <-ch.exited:
-	case <-time.After(StopGrace):
+		timer.Stop()
+	case <-timer.C:
 		_ = osproc.StopGroup(pid, true)
 		<-ch.exited
+	}
+	p.drainStdout(ch, peer)
+}
+
+// drainStdout lets peer.Serve finish reading any replies or events already buffered in the exited child's stdout pipe
+// before closing the peer or forcing the read end shut if a descendant kept the write end open.
+func (p *Proc) drainStdout(ch *child, peer *rpc.Peer) {
+	if ch.served != nil {
+		timer := time.NewTimer(StopGrace)
+		defer timer.Stop()
+		select {
+		case <-ch.served:
+		case <-timer.C:
+			if ch.stdout != nil {
+				_ = ch.stdout.Close()
+			}
+			if peer != nil {
+				peer.Close(rpc.ErrClosed)
+			}
+			<-ch.served
+		}
+	} else if ch.stdout != nil {
+		_ = ch.stdout.Close()
+	}
+	if peer != nil {
+		peer.Close(rpc.ErrClosed)
 	}
 }
 

@@ -1154,3 +1154,38 @@ func (s *Service) channelPoolModel(ctx context.Context, launcher, model string) 
 	}
 	return model
 }
+
+// channelAliasTitle is what a picker that lists launchers one row each (the iPhone's native picker, the web's provider
+// rows) calls one of a channel's aliases: "<runtime> · <channel>", so every row says which engine runs on which channel
+// without its launcher ID ("<channel>-<runtime>"); a direct API is the channel's own name. The channel's display name
+// is used, else its name. Only the shown name changes: selection, presets and defaults keep the alias's ID.
+func channelAliasTitle(l storedLauncher) string {
+	channel := strings.TrimSpace(l.DisplayName)
+	if channel == "" {
+		channel = l.channelAlias
+	}
+	if l.Kind == "api" {
+		return channel
+	}
+	return channelRuntimeTitle(l.AgentType()) + " · " + channel
+}
+
+// channelRuntimeTitle is a runtime's product name, as the apps' built-in titles name it; an unknown runtime keeps its
+// own name.
+func channelRuntimeTitle(runtime string) string {
+	switch runtime {
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	case "agy":
+		return "Antigravity CLI"
+	case "omp":
+		return "Oh My Pi"
+	case "cursor":
+		return "Cursor"
+	case "gemini":
+		return "Gemini CLI"
+	}
+	return runtime
+}

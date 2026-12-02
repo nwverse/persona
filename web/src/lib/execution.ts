@@ -5,10 +5,12 @@
 import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, enc } from "./api";
+import { executionProviderId } from "./execution-id";
 import { modelName } from "./launcher-models";
 import type { LauncherHealthRecord } from "./machine-alerts";
 import type { PanelProvider } from "./model-panel";
 import type { ModelPick, Session } from "./types";
+export { EXECUTION_PROVIDER_PREFIX, executionProviderId, isExecutionProviderId, parseExecutionProviderId } from "./execution-id";
 
 // ── wire types (server/internal/proto/execspec.go) ───────────────────────────
 
@@ -496,7 +498,7 @@ export const channelAllowsModelID = (channel: ChannelSupply | undefined): boolea
 export function passthroughModelProviders(catalog: ExecutionCatalog | null | undefined, machine?: string): PanelProvider[] {
   return channelOptions(catalog, machine, undefined).filter((c) => c.kind === "managed" && channelAllowsModelID(c)).flatMap((c) =>
     (c.runtimes ?? []).map((runtime): PanelProvider => ({
-      id: `execution:${encodeURIComponent(c.name)}:${encodeURIComponent(runtime)}`,
+      id: executionProviderId(c.name, runtime),
       name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
       engine: runtime,
       runtime,
