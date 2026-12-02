@@ -1,5 +1,13 @@
 # Lessons: web UI and interactions
 
+## Worktree creation must not require a secure context (#21315)
+
+LAN HTTP pages have `crypto.getRandomValues` but may not have `crypto.subtle`.
+Credential-partitioned worktree receipts must use the same SHA-256 bytes on HTTP and HTTPS;
+a weaker hash or a shared fallback partition breaks recovery or credential isolation.
+Test creation with SubtleCrypto absent, then reload under HTTPS and recover the same receipt.
+Verify the fallback against standard SHA-256 across UTF-8 input and block-padding boundaries.
+
 ## Inbox handoff previews need their item identity across a reload (#20746)
 
 A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
