@@ -410,6 +410,7 @@ type Service struct {
 	delayedRecoveryMu        sync.Mutex   // one restore pass; tracks entries already armed by this incarnation
 	delayedReceiptsRecovered bool         // initial receipt-claim requeue has completed for this incarnation
 	delayedRestored          map[string]bool
+	delayedRestoredDone      atomic.Bool   // true once restoreDelayedWaits succeeded for this incarnation
 	tasks                    tasksState    // tasks.go
 	taskSpaces               taskSpaceBook // task_space.go: herdr leader-task placement and ownership
 	questions                questions     // tools.go (ask_user)
