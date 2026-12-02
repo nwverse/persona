@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 // Object is a JSON object that keeps its keys in order and every value as it was: an edit of manager.json changes the
@@ -190,7 +192,7 @@ func editIf(path string, edit func(o *Object) (bool, error)) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	unlock, err := LockDir(dir)
+	unlock, err := fslock.LockDir(dir, "")
 	if err != nil {
 		return err
 	}

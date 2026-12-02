@@ -3,12 +3,10 @@ package hub
 import (
 	"errors"
 	"net/http"
-	"strings"
-
-	"rsc.io/qr"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/qrtext"
 )
 
 // The devices page: the credentials the hub has handed out, revoking one, and a QR code to pair a phone.
@@ -60,7 +58,7 @@ func (h *Hub) adminDeviceRoutes(mux *http.ServeMux) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		rows, size, err := qrRows(p.PairURL)
+		rows, size, err := qrtext.Rows(p.PairURL)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -69,29 +67,6 @@ func (h *Hub) adminDeviceRoutes(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"pair_url": p.PairURL, "url": p.URL, "expires_at": p.ExpiresAt, "fp": p.FP,
 			"qr": map[string]any{"size": size, "rows": rows}})
 	})
-}
-
-// qrRows is text's QR code (level L, like `personad hub pair`), one string of 0 / 1 per row, without the quiet zone:
-// the page draws it with its own colors.
-func qrRows(text string) ([]string, int, error) {
-	code, err := qr.Encode(text, qr.L)
-	if err != nil {
-		return nil, 0, err
-	}
-	rows := make([]string, code.Size)
-	var b strings.Builder
-	for y := range code.Size {
-		b.Reset()
-		for x := range code.Size {
-			if code.Black(x, y) {
-				b.WriteByte('1')
-			} else {
-				b.WriteByte('0')
-			}
-		}
-		rows[y] = b.String()
-	}
-	return rows, code.Size, nil
 }
 
 // memberRefuses answers 409 member_hub for what the center manages for the whole group (devices): a member's admin

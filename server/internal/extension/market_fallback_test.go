@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/filehash"
 )
 
 // rateLimitedAPI answers every request with GitHub's 403 for an hour used up.
@@ -220,7 +222,7 @@ func TestGitHubRepositoryArchiveDistribution(t *testing.T) {
 			if err != nil || name != pkg.URL {
 				t.Fatalf("repository archive: name=%q, error=%v", name, err)
 			}
-			if got, err := fileSum(file); err != nil || got != pkg.SHA256 || catalogs.Load() != 1 || archives.Load() != 1 {
+			if got, err := filehash.SHA256(file); err != nil || got != pkg.SHA256 || catalogs.Load() != 1 || archives.Load() != 1 {
 				t.Fatal("archive was not read and checksum-verified through the API")
 			}
 		})

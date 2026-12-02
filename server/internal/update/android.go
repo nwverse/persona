@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -112,7 +113,7 @@ func SyncAndroid(ctx context.Context, client *http.Client, base, dir string) (An
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return AndroidNone, &r, err
 	}
-	unlock, err := lockAndroidDir(filepath.Join(dir, androidLockName))
+	unlock, err := fslock.LockFile(filepath.Join(dir, androidLockName))
 	if err != nil {
 		return AndroidNone, &r, err
 	}

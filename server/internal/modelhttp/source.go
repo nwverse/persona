@@ -109,12 +109,6 @@ func (s Source) ApplyForURL(h http.Header, base string) {
 	}
 }
 
-// MergeClaude preserves unrelated newline-separated Name: Value fields, including credentials.
-// Reserved fields are replaced case-insensitively, including absent optional IDs.
-func (s Source) MergeClaude(raw string) string {
-	return s.mergeClaude(raw, true)
-}
-
 func (s Source) MergeClaudeForURL(raw, base string) string {
 	return s.mergeClaude(raw, SourceAllowed(base))
 }

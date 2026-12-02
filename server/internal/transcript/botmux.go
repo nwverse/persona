@@ -111,12 +111,6 @@ func BotmuxMessage(s string) *proto.Botmux {
 	return b
 }
 
-// botmuxOnlyBlocks: s has nothing but blocks (and blank space) outside them, as BotMux writes around the words.
-func botmuxOnlyBlocks(s string) bool {
-	_, ok := botmuxBlocks(s)
-	return ok
-}
-
 // botmuxBlocks splits s into its top-level blocks, <tag …>…</tag> or <tag … />, keyed by tag name; ok is false when
 // anything else is outside them. A block ends at the closing tag of its own name, so children such as <identity>'s
 // <name> and <open_id> stay inside it.

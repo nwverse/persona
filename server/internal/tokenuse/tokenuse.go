@@ -46,12 +46,6 @@ func (t Tokens) Zero() bool {
 	return t.Input == 0 && t.Output == 0 && t.CacheRead == 0 && t.CacheWrite == 0 && t.CacheWrite1h == 0
 }
 
-// Plus is t and u added.
-func (t Tokens) Plus(u Tokens) Tokens {
-	return Tokens{Input: t.Input + u.Input, Output: t.Output + u.Output, CacheRead: t.CacheRead + u.CacheRead,
-		CacheWrite: t.CacheWrite + u.CacheWrite, CacheWrite1h: t.CacheWrite1h + u.CacheWrite1h, Reasoning: t.Reasoning + u.Reasoning}
-}
-
 // Record is one request's usage, as an agent's record says it.
 type Record struct {
 	Time  time.Time

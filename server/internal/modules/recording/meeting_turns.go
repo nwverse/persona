@@ -357,9 +357,3 @@ func (s *Recordings) meetingRefuses(ctx context.Context, machine, session, name 
 	}
 	return proto.TextResult(i18n.T(s.lang(ctx), "assistant-meeting_feed.tool_needs_user", i18n.Args{"tool": name}), true), true
 }
-
-// meetingSource: a send's params carry a meeting's batch (message source meeting).
-func meetingSource(p map[string]any) bool {
-	src, _ := p["message_source"].(*proto.MessageSource)
-	return src != nil && src.Kind == proto.SourceMeeting
-}

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -133,7 +134,7 @@ func receive(t *testing.T, m *Manager, data []byte, p proto.NodeUpdateBeginParam
 }
 func hash(t *testing.T, path string) string {
 	t.Helper()
-	s, err := fileHash(path)
+	s, err := filehash.SHA256(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +639,7 @@ func TestRealIndependentWatchdogSurvivesNodeStartupCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, func() bool { sum, _ := fileHash(m.exe); return sum == before })
+	waitFor(t, 5*time.Second, func() bool { sum, _ := filehash.SHA256(m.exe); return sum == before })
 	if _, err := os.Stat(markerPath(m.exe)); err != nil {
 		t.Fatal("watchdog discarded rollback startup barrier", err)
 	}
@@ -976,7 +977,7 @@ func TestNewProcessCrashAndMissingConfirmationRollbackWithoutHub(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("watchdog did not terminate unconfirmed process")
 			}
-			waitFor(t, 5*time.Second, func() bool { sum, _ := fileHash(exe); return sum == oldHash })
+			waitFor(t, 5*time.Second, func() bool { sum, _ := filehash.SHA256(exe); return sum == oldHash })
 			if hash(t, exe) != oldHash {
 				t.Fatal("old executable was not restored")
 			}

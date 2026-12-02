@@ -466,6 +466,41 @@ func (h *Manager) toolPersonaSettings(ctx context.Context, machineID, sessionID 
 	return out, err
 }
 
+func findSelfSetting(all []selfSetting, key string) *selfSetting {
+	for i := range all {
+		if all[i].key == key {
+			return &all[i]
+		}
+	}
+	return nil
+}
+
+func (s selfSetting) supportsAction(action string) bool {
+	switch action {
+	case "set":
+		return s.set != nil
+	case "add":
+		return s.add != nil
+	case "remove":
+		return s.remove != nil
+	default:
+		return false
+	}
+}
+
+func (s selfSetting) build(ctx context.Context, action string, value json.RawMessage, id string) (*selfChange, error) {
+	switch {
+	case action == "set" && s.set != nil:
+		return s.set(ctx, value)
+	case action == "add" && s.add != nil:
+		return s.add(ctx, value)
+	case action == "remove" && s.remove != nil:
+		return s.remove(ctx, id)
+	default:
+		return nil, fmt.Errorf("%s does not take %q (it takes %s)", s.key, action, strings.Join(s.actions(), ", "))
+	}
+}
+
 func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID string, args json.RawMessage) (string, error) {
 	var a struct {
 		Action string          `json:"action"`
@@ -476,30 +511,14 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
-	all := h.selfSettings()
-	var s *selfSetting
-	for i := range all {
-		if all[i].key == a.Key {
-			s = &all[i]
-		}
-	}
+	s := findSelfSetting(h.selfSettings(), a.Key)
 	if s == nil {
 		return "", fmt.Errorf("no setting %q (action list shows them)", a.Key)
 	}
-	var change *selfChange
-	var err error
-	switch {
-	case a.Action == "get":
+	if a.Action == "get" {
 		return s.get(ctx)
-	case a.Action == "set" && s.set != nil:
-		change, err = s.set(ctx, a.Value)
-	case a.Action == "add" && s.add != nil:
-		change, err = s.add(ctx, a.Value)
-	case a.Action == "remove" && s.remove != nil:
-		change, err = s.remove(ctx, a.ID)
-	default:
-		return "", fmt.Errorf("%s does not take %q (it takes %s)", s.key, a.Action, strings.Join(s.actions(), ", "))
 	}
+	change, err := s.build(ctx, a.Action, a.Value, a.ID)
 	if err != nil {
 		return "", err
 	}
@@ -528,29 +547,11 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 			}
 			// Rebuild the operation from the registry and current state. Only the
 			// exact visible proposal on the card may execute.
-			var current *selfSetting
-			for _, candidate := range h.selfSettings() {
-				if candidate.key == a.Key {
-					candidate := candidate
-					current = &candidate
-					break
-				}
-			}
-			if current == nil {
+			current := findSelfSetting(h.selfSettings(), a.Key)
+			if current == nil || !current.supportsAction(a.Action) {
 				return "", approval.ErrStale
 			}
-			var fresh *selfChange
-			var err error
-			switch {
-			case a.Action == "set" && current.set != nil:
-				fresh, err = current.set(ctx, a.Value)
-			case a.Action == "add" && current.add != nil:
-				fresh, err = current.add(ctx, a.Value)
-			case a.Action == "remove" && current.remove != nil:
-				fresh, err = current.remove(ctx, a.ID)
-			default:
-				return "", approval.ErrStale
-			}
+			fresh, err := current.build(ctx, a.Action, a.Value, a.ID)
 			if err != nil {
 				return "", err
 			}

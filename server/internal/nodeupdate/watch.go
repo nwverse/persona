@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -137,7 +138,7 @@ func (m *Manager) recover() error {
 		if err != nil {
 			return err
 		}
-		sum, err := fileHash(m.exe)
+		sum, err := filehash.SHA256(m.exe)
 		if err != nil {
 			return err
 		}
@@ -447,7 +448,7 @@ func Watch(ctx context.Context, path, id string, ready io.Writer) error {
 			if time.Now().Before(p.Deadline) {
 				return nil
 			}
-			sum, err := fileHash(p.Exe)
+			sum, err := filehash.SHA256(p.Exe)
 			if err != nil {
 				return err
 			}
@@ -503,7 +504,7 @@ func restore(p pending) error {
 	if p.Adopted {
 		return errSuperseded
 	}
-	sum, err := fileHash(p.Backup)
+	sum, err := filehash.SHA256(p.Backup)
 	if err != nil {
 		return fmt.Errorf("node rollback backup: %w", err)
 	}

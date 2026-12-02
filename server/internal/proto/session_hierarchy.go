@@ -497,32 +497,12 @@ func (s *Session) A2ATaskID() string {
 	return s.Hierarchy.A2ATaskID
 }
 
-// SetA2ATaskID sets the A2A task ID that launched this subagent ("" for none).
-func (s *Session) SetA2ATaskID(id string) {
-	if s.A2ATaskID() == id {
-		return
-	}
-	h := s.hierarchy()
-	h.A2ATaskID = id
-	s.setHierarchy(h)
-}
-
 // SubagentOrigin is how this subagent session was created (SessionHierarchy.SubagentOrigin); "" when unset.
 func (s *Session) SubagentOrigin() string {
 	if s.Hierarchy == nil {
 		return ""
 	}
 	return s.Hierarchy.SubagentOrigin
-}
-
-// SetSubagentOrigin sets the subagent origin ("" for unset).
-func (s *Session) SetSubagentOrigin(origin string) {
-	if s.SubagentOrigin() == origin {
-		return
-	}
-	h := s.hierarchy()
-	h.SubagentOrigin = origin
-	s.setHierarchy(h)
 }
 
 // SetSubagentProvenance updates parent_machine_id, a2a_task_id and subagent_origin in one copy-on-write step.

@@ -175,30 +175,13 @@ func (n *Node) gates() *gateProxy {
 	return p
 }
 
-// gateProxyIfInit returns the active gateProxy without lazily initializing one.
-func (n *Node) gateProxyIfInit() *gateProxy {
-	if n == nil {
-		return nil
-	}
-	if k := n.keeper; k != nil {
-		k.mu.Lock()
-		gp := k.gp
-		k.mu.Unlock()
-		return gp
-	}
-	n.mu.Lock()
-	gp := n.gp
-	n.mu.Unlock()
-	return gp
-}
-
 // isSpaceSession reports whether the gate proxy already latched session as belonging to a space,
 // without lazily initializing a gate proxy listener when none exists yet.
 func (n *Node) isSpaceSession(session string) bool {
 	if session == "" {
 		return false
 	}
-	gp := n.gateProxyIfInit()
+	gp := n.existingGates()
 	return gp != nil && gp.spaceSession(session)
 }
 
@@ -212,7 +195,7 @@ func (n *Node) isRemoteSession(session string) bool {
 	if parent, _, ok := splitRuntimeChild(session); ok {
 		id = parent
 	}
-	if gp := n.gateProxyIfInit(); gp != nil && (gp.remoteSession(id) || (id != session && gp.remoteSession(session))) {
+	if gp := n.existingGates(); gp != nil && (gp.remoteSession(id) || (id != session && gp.remoteSession(session))) {
 		return true
 	}
 	if n.state != nil {

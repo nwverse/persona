@@ -297,12 +297,6 @@ func (s *Service) checkTodoAfterReadyRound(ctx context.Context, candidate Todo) 
 	return result.prerequisites, s.todoReadyRound(candidate, result.blockerRound), nil
 }
 
-// todoAfterReadyState is checkTodoAfterReady when callers only need a boolean readiness verdict.
-func (s *Service) todoAfterReadyState(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, bool) {
-	prereqs, ready, err := s.checkTodoAfterReady(ctx, candidate)
-	return prereqs, ready && err == nil
-}
-
 // clearSentTodoReady removes in-memory sent markers for sigTodoReady signals that were dropped before delivery, so a
 // later recovery or re-completion is never permanently suppressed until restart. Delivered wakes remain deduplicated
 // by assistant.todo_ready_wakes and assistant.supervision_dedup.

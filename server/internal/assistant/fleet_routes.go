@@ -24,16 +24,6 @@ import (
 // assistant_offline. The hub keeps checking what a device may do (an answer-only device's answers) before it relays,
 // and answers the lists itself from what the manager told it (GET /api/v1/interactions, GET /api/v1/sessions).
 
-// FleetRoutes are those routes.
-var FleetRoutes = []string{
-	"POST /api/v1/interactions/{id}/resolve",
-	"POST /api/v1/interactions/{id}/clarify",
-	"POST /api/v1/interactions/{id}/reanswer",
-	"POST /api/v1/interactions/{id}/seen",
-	"GET /api/v1/interactions/history",
-	"POST /api/v1/sessions/{mid}/{sid}/seen",
-}
-
 func requestedInteractionOccurrence(r *http.Request) (*time.Time, error) {
 	raw := r.Header.Get(assistantwire.InteractionCreatedAtHeader)
 	if raw == "" {
@@ -46,7 +36,7 @@ func requestedInteractionOccurrence(r *http.Request) (*time.Time, error) {
 	return &at, nil
 }
 
-// fleetHandler serves FleetRoutes, the rest going to next.
+// fleetHandler serves the manager's relayed interaction and session-seen routes, the rest going to next.
 func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/interactions/{id}/resolve", func(w http.ResponseWriter, r *http.Request) {

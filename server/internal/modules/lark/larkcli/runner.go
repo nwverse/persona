@@ -79,12 +79,6 @@ func (r *Runner) Run(ctx context.Context, args ...string) ([]byte, error) {
 	return r.execute(ctx, args, outputJSON)
 }
 
-// RunJSON is an explicit alias for Run for callers that want to document the
-// output contract at the call site.
-func (r *Runner) RunJSON(ctx context.Context, args ...string) ([]byte, error) {
-	return r.Run(ctx, args...)
-}
-
 // RunAs executes a read or write command with an explicit lark-cli identity.
 // Reads in this adapter use user by default; Inbox replies deliberately use bot
 // because the default Lark app cannot send as the user.
@@ -1025,11 +1019,6 @@ func (r *Runner) ListReplies(ctx context.Context, link, commentID, pageToken str
 		raw.Items = raw.Replies
 	}
 	return ReplyPage{Replies: raw.Items, HasMore: raw.HasMore, PageToken: raw.PageToken}, nil
-}
-
-// ListDocumentComments is a descriptive alias used by the connector.
-func (r *Runner) ListDocumentComments(ctx context.Context, link, pageToken string, limit int) (CommentPage, error) {
-	return r.ListComments(ctx, link, pageToken, limit)
 }
 
 func (r *Runner) ListWikiSpaces(ctx context.Context, pageToken string, limit int) (WikiSpaceList, error) {

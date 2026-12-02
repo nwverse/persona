@@ -21,10 +21,8 @@ func progName(argv0 string) string { return filepath.Base(argv0) }
 // msysCmdLine: only Windows passes a command line to a program as one string (shell_windows.go).
 func msysCmdLine(*exec.Cmd) {}
 
-// scanOrcaProcsOS and scanClaudeProcessesOS are Windows' scans; macOS and Linux use ps and /proc.
+// scanOrcaProcsOS and scanClaudeProcessesOSChecked are Windows' scans; macOS and Linux use ps and /proc.
 func scanOrcaProcsOS() (map[string][]orcaProc, error) { return nil, errors.New("no process scan here") }
-
-func scanClaudeProcessesOS() map[int]procEnv { return map[int]procEnv{} }
 
 func scanClaudeProcessesOSChecked() (map[int]procEnv, bool) { return map[int]procEnv{}, false }
 

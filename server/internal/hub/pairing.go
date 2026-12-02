@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/qrtext"
 )
 
 const (
@@ -98,7 +99,7 @@ type qrImage struct {
 }
 
 func newQRImage(text string) (*qrImage, error) {
-	rows, size, err := qrRows(text)
+	rows, size, err := qrtext.Rows(text)
 	if err != nil {
 		return nil, err
 	}

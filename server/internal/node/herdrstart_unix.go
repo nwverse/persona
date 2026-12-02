@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -346,16 +347,5 @@ func logTail(path string, n int) string {
 
 // lockHerdrDir locks herdr's config directory for one start (flock on the directory: no lock file left behind).
 func lockHerdrDir(dir string) (func(), error) {
-	f, err := os.Open(dir)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, nil
+	return fslock.LockDir(dir, "")
 }

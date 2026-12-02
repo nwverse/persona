@@ -285,11 +285,6 @@ func (d *DB) ReviewDoneTodo(ctx context.Context, id, reason string, accepted boo
 	return d.ReviewTodo(ctx, id, reason, accepted, at, nil, nil, TodoReviewGuard{}, nil)
 }
 
-// ReviewDoneTodoTx stages the same closure in a caller's transaction.
-func ReviewDoneTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time, machine TodoStateMachine) (*TodoRow, bool, error) {
-	return reviewDoneTodo(ctx, tx, id, reason, accepted, at, nil, TodoReviewGuard{}, machine)
-}
-
 // ReviewTodo checks the repository revision used to verify delivery, then commits the ledger, closure and result
 // notice together. The final guard runs after the tentative writes, so a refusal also rolls back the notice.
 func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, notice *FeedRow, expected TodoReviewGuard, guard func() error) (row *TodoRow, closed bool, err error) {

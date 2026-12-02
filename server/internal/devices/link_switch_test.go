@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -969,7 +970,7 @@ func TestLinkSwitchNotAvailable(t *testing.T) {
 // (its staged build removed, the hub not asked); one that did succeeds when the link is online, or rolls back.
 func TestLinkSwitchResumesAfterARestart(t *testing.T) {
 	rec := func(h *lsHarness, phase string, begun bool) linkSwitchRecord {
-		sum, _ := fileSHA256(h.pkg)
+		sum, _ := filehash.SHA256(h.pkg)
 		r := linkSwitchRecord{Operation: "ls_00112233aabbccdd", MachineID: "box", By: "device", Phase: phase,
 			StartedAt: time.Now().Add(-time.Minute), At: time.Now(), Deadline: time.Now().Add(-time.Second), SSHHost: "box.example",
 			Arch: "amd64", SHA256: sum, BeginIntended: begun}
@@ -1404,7 +1405,7 @@ func TestLinkSwitchRollbackWaitsForTheHub(t *testing.T) {
 	})
 	t.Run("resumed after a restart", func(t *testing.T) {
 		h := newLSHarness(t, lsOptions{kind: kindLink, setup: func(h *lsHarness) { h.installed() }})
-		sum, _ := fileSHA256(h.pkg)
+		sum, _ := filehash.SHA256(h.pkg)
 		h.hub.endHeld.Store(true)
 		_ = h.store.PutSetting(context.Background(), linkSwitchKey("box"), linkSwitchRecord{Operation: "ls_1", MachineID: "box",
 			Phase: proto.LinkSwitchPhaseRollingBack, Error: proto.LinkSwitchReasonInstallFailed, Deadline: time.Now(),
@@ -1417,7 +1418,7 @@ func TestLinkSwitchRollbackWaitsForTheHub(t *testing.T) {
 	})
 	t.Run("ended before the restart", func(t *testing.T) {
 		h := newLSHarness(t, lsOptions{kind: kindLink, setup: func(h *lsHarness) { h.installed() }})
-		sum, _ := fileSHA256(h.pkg)
+		sum, _ := filehash.SHA256(h.pkg)
 		_ = h.store.PutSetting(context.Background(), linkSwitchKey("box"), linkSwitchRecord{Operation: "ls_1", MachineID: "box",
 			Phase: proto.LinkSwitchPhaseRollingBack, Error: proto.LinkSwitchReasonInstallFailed, Deadline: time.Now(),
 			SSHHost: "box.example", SHA256: sum, BeginIntended: true, PairHash: lsTestHash, Install: lsInstallPlaced,
@@ -1743,7 +1744,7 @@ func TestLinkSwitchRollbackKeepsANodeServiceThatWasThere(t *testing.T) {
 	}
 	t.Run("marked on the computer, lost by the record", func(t *testing.T) {
 		h := newLSHarness(t, lsOptions{kind: kindLink})
-		sum, _ := fileSHA256(h.pkg)
+		sum, _ := filehash.SHA256(h.pkg)
 		op := "ls_00112233aabbccdd"
 		b, _ := os.ReadFile(h.pkg)
 		mustWrite(t, filepath.Join(h.binOf, "persona-link"), string(b), 0o755)
@@ -1793,7 +1794,7 @@ func TestLinkSwitchNeverRollsBackASuccess(t *testing.T) {
 		b, _ := os.ReadFile(h.pkg)
 		mustWrite(t, filepath.Join(h.binOf, "persona-link"), string(b), 0o755)
 		mustWrite(t, filepath.Join(h.persona, "link.json"), "{}", 0o600)
-		sum, _ := fileSHA256(h.pkg)
+		sum, _ := filehash.SHA256(h.pkg)
 		_ = h.store.PutSetting(context.Background(), linkSwitchKey("box"), linkSwitchRecord{Operation: "ls_1", MachineID: "box",
 			Phase: proto.LinkSwitchPhaseConnecting, Deadline: time.Now(), SSHHost: "box.example", SHA256: sum, BeginIntended: true,
 			PairHash: lsTestHash, Install: lsInstallPlaced})

@@ -403,12 +403,3 @@ func (s core) handoffDue(now time.Time) []*handoffRecord {
 	}
 	return out
 }
-
-// handoffByDecision is the handoff a decision card belongs to.
-func (s core) handoffByDecision(decision string) string {
-	b := s.t.handoffs()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_ = s.handoffLoad(context.Background())
-	return b.deciding[decision]
-}

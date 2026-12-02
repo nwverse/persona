@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+
+	"github.com/nwverse/persona/server/internal/filehash"
 )
 
 // Signing a build before it runs (Options.Signer; docs/operations/mac-node-signing.md). macOS privacy permissions
@@ -35,7 +37,7 @@ func (m *Manager) signedStage(ctx context.Context, u *upload) (string, string) {
 		path, err := m.signedCopy(ctx, u.Path, adhoc, check)
 		var sum string
 		if err == nil {
-			if sum, err = fileHash(path); err != nil {
+			if sum, err = filehash.SHA256(path); err != nil {
 				_ = os.Remove(path)
 			}
 		}
@@ -77,7 +79,7 @@ func (m *Manager) SignInstalled(ctx context.Context) bool {
 }
 
 func (m *Manager) signInstalledLocked(ctx context.Context) (string, error) {
-	sum, err := fileHash(m.exe)
+	sum, err := filehash.SHA256(m.exe)
 	if err != nil {
 		return "", err
 	}
@@ -95,7 +97,7 @@ func (m *Manager) signInstalledLocked(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	newSum, err := fileHash(signed)
+	newSum, err := filehash.SHA256(signed)
 	if err == nil {
 		err = locked(m.exe, func() error {
 			if updatePending(m.exe) {

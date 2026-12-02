@@ -614,12 +614,6 @@ func rolloutPathIn(home, id string, pass *codexListPass) string {
 	return newestFirst(matches)[0]
 }
 
-// rolloutMatches revalidates cached paths without holding rolloutCaches' lock: rolloutThreadID's metadata cache takes
-// that lock itself. A vanished file or a header that no longer names id is not a hit, and forces a fresh glob.
-func rolloutMatches(home, id string, paths []string) []string {
-	return rolloutMatchesIn(home, id, paths, nil)
-}
-
 func rolloutMatchesIn(home, id string, paths []string, pass *codexListPass) []string {
 	matches := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -678,12 +672,6 @@ func newMissLookIn(home string, pass *codexListPass) *missLook {
 // settled: no directory changed in the second before the look. One changed within it may change again within its
 // mtime's granularity (a coarse clock tick) without its mtime moving, so nothing seen then is kept for later looks.
 func (l *missLook) settled() bool { return slices.Max(l.stamp) < l.at.Add(-time.Second).UnixNano() }
-
-// relistedSince: a listing of every directory of home (relistMisses) began after at.
-func relistedSince(home string, at time.Time) bool {
-	relisted, _ := relistedSinceIn(home, at, nil)
-	return relisted
-}
 
 func relistedSinceIn(home string, at time.Time, pass *codexListPass) (bool, bool) {
 	c, ok := tryLockRolloutCache(home, pass)

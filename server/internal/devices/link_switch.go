@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -23,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -521,7 +520,7 @@ func (r *linkSwitchRun) run(ctx context.Context) {
 	}
 	path, version, err := pkgOf(ctx, "linux", r.rec.Arch)
 	if err == nil {
-		r.rec.SHA256, err = fileSHA256(path)
+		r.rec.SHA256, err = filehash.SHA256(path)
 	}
 	if ctx.Err() != nil {
 		return
@@ -739,20 +738,6 @@ func (r *linkSwitchRun) probe(ctx context.Context) string {
 		return proto.LinkSwitchReasonNoNode
 	}
 	return ""
-}
-
-// fileSHA256 is the hex sha-256 of the file at path.
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // stage sends the build at path, gzipped, to the staged file and has it checked there.
