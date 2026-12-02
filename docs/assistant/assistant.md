@@ -1373,8 +1373,9 @@ New-chat confirmation is a form sheet, "Carry the old chat's summary" on by defa
 **Settings › Persona › Auto-rotate main chat** serves people who keep one main chat for a long time. It defaults to off.
 The manager checks every minute while running. A known main chat must be idle for at least the configured time and have
 reached either the input count or the age limit. Active turns, compaction, pending questions and approvals, and queued
-or undelivered input defer rotation. Age starts when the chat starts. The manager counts the user's inputs from the
-chat's navigation index and reuses that count for an unchanged idle transcript.
+or undelivered input defer rotation. Age starts when the chat starts. If the runtime leaves out the creation time,
+the manager uses activity near the start of the transcript as a lower bound. The manager counts the user's inputs
+from the chat's navigation index and reuses that count for an unchanged idle transcript.
 
 The manager reads the existing summary and recent messages with the same handoff as **New main chat**. A concurrent
 write during that read takes precedence. The final archive, handoff and main pointer are saved together so a failed
