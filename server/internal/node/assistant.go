@@ -1552,6 +1552,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			awaitList(n.notifySessionsSoon())
 			return id, nil
 		}
+		if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
+			return "", externalAdapterError(ctx, ctx.Err())
+		}
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
@@ -1572,9 +1575,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		var timeout *assistantControlTimeoutError
 		retryControl := errors.As(controlErr, &timeout)
 		werr := controlErr
-		if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
-			return "", externalAdapterError(ctx, ctx.Err())
-		}
 		if werr == nil {
 			sentAt := time.Now()
 			werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
