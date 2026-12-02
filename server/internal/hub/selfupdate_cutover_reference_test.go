@@ -2,7 +2,6 @@ package hub
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -37,6 +36,7 @@ const (
 	cutoverPrevious = "persona-cutover-drill-build-1"
 	cutoverNext     = "persona-cutover-drill-build-2"
 	cutoverToken    = "cutover-drill-access"
+	cutoverFixture  = "PERSONA_CUTOVER_DRILL_CANDIDATE"
 )
 
 func referenceBuild(stamp string) update.Build {
@@ -50,27 +50,18 @@ func referenceBuild(stamp string) update.Build {
 	return b
 }
 
-// runCutoverFixture dispatches only copies of the test binary stamped for this drill. The Hub and Edge use their
-// actual entry points. The child consumes the same database compatibility and installation gates as a real Manager.
+// runCutoverFixture dispatches the stamped previous program and the candidate's launcher. Both run the actual Hub
+// and Edge entry points. The child uses the database compatibility and installation gates of a built-in Manager.
 func runCutoverFixture() (int, bool) {
 	if len(os.Args) < 2 {
 		return 0, false
 	}
-	var stamp [len(cutoverPrevious)]byte
-	program, err := os.Open(os.Args[0])
-	if err != nil {
-		return 0, false
-	}
-	_, err = program.Seek(-int64(len(stamp)), io.SeekEnd)
-	if err == nil {
-		_, err = io.ReadFull(program, stamp[:])
-	}
-	program.Close()
-	version := string(stamp[:])
-	if err != nil || (version != cutoverPrevious && version != cutoverNext) {
+	version := os.Getenv(cutoverFixture)
+	if version != cutoverNext && !isDrillPreviousProgram() {
 		return 0, false
 	}
 	build := referenceBuild(version)
+	var err error
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	hubCutoverRegistry = referenceSplitRegistry
@@ -118,6 +109,20 @@ func runCutoverFixture() (int, bool) {
 		return 1, true
 	}
 	return 0, true
+}
+
+func isDrillPreviousProgram() bool {
+	program, err := os.Open(os.Args[0])
+	if err != nil {
+		return false
+	}
+	defer program.Close()
+	var stamp [len(cutoverPrevious)]byte
+	if _, err := program.Seek(-int64(len(stamp)), io.SeekEnd); err != nil {
+		return false
+	}
+	_, err = io.ReadFull(program, stamp[:])
+	return err == nil && string(stamp[:]) == cutoverPrevious
 }
 
 // A breaking consumer declares an additive prerequisite, the transform, and an assertion. All three tables and
@@ -241,16 +246,11 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var compressed bytes.Buffer
-	zw, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
-	_, _ = zw.Write(binary)
-	_, _ = io.WriteString(zw, cutoverNext)
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	hash := sha256.New()
-	hash.Write(binary)
-	io.WriteString(hash, cutoverNext)
+	// Publishing a launcher keeps the release fixture small even when the test program has race instrumentation.
+	// The launcher execs the candidate Hub in the same process that the real Edge or Watchdog starts.
+	launcher := []byte("#!/bin/sh\nexport " + cutoverFixture + "=" + cutoverNext + " GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
+	compressed := gz(launcher)
+	digest := fmt.Sprintf("%x", sha256.Sum256(launcher))
 	previous := append(binary, cutoverPrevious...)
 
 	for _, tc := range []struct {
@@ -264,7 +264,7 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 		{name: "committed_restore_starts_previous_program", hub: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runSplitTableDrill(t, base, previous, compressed.Bytes(), fmt.Sprintf("%x", hash.Sum(nil)), tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
+			runSplitTableDrill(t, base, previous, compressed, digest, tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
 		})
 	}
 }
@@ -329,7 +329,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	if err := managerconf.WriteOwnDatabase(root, managerconf.OwnDatabase{Name: db.DatabaseName(managerURL), Moved: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"HOME=" + root, "PERSONA_HOME=" + root, "PATH=" + os.Getenv("PATH")}
+	env := []string{"HOME=" + root, "PERSONA_HOME=" + root, "PATH=" + os.Getenv("PATH"), "GORACE=atexit_sleep_ms=0"}
 	if noEdge {
 		env = append(env, "PERSONA_HUB_EDGE=0")
 	}
@@ -640,10 +640,15 @@ type drillProgram struct {
 
 func startDrillProgram(t *testing.T, program string, env []string) drillProgram {
 	t.Helper()
-	var output bytes.Buffer
+	output, err := os.CreateTemp(t.TempDir(), "reference-hub-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(program, "hub", "run")
-	cmd.Env, cmd.Stdout, cmd.Stderr = env, &output, &output
-	if err := cmd.Start(); err != nil {
+	cmd.Env, cmd.Stdout, cmd.Stderr = env, output, output
+	err = cmd.Start()
+	output.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -657,7 +662,8 @@ func startDrillProgram(t *testing.T, program string, env []string) drillProgram 
 			<-done
 		}
 		if t.Failed() {
-			t.Logf("reference Hub log:\n%s", output.String())
+			log, _ := os.ReadFile(output.Name())
+			t.Logf("reference Hub log:\n%s", log)
 		}
 	})
 	return drillProgram{done}
