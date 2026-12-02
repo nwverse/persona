@@ -446,7 +446,7 @@ export const SegmentView = memo(function SegmentView({
   /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
   liveLabel?: string;
 }) {
-  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, closeoutSegment, children, windowHistory, windowDrawn } = useChatContext();
+  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
   const own = useMemo(() => exchangeSteps(seg), [seg]);
   // A long chat creates every section and its estimate up front, but not every rich body. Once drawn (including while it
   // was live or among the final two) an exchange stays mounted: scrolling cannot throw away a menu, focus or selection.
@@ -509,17 +509,50 @@ export const SegmentView = memo(function SegmentView({
   useLayoutEffect(() => {
     const el = box.current;
     if (!defer || mounted || !el) return;
-    const nearView = new IntersectionObserver((entries) => {
-      if (!entries[0]?.isIntersecting) return;
+    const scrollerEl = el.closest<HTMLElement>("[data-chat-scroll]");
+    let skippedWhileJumping = false;
+    const mountNow = () => {
       const was = el.getBoundingClientRect().height;
       // Commit and compensate with the observer's frame: a deferred update would move the rows below first and let
       // ResizeObserver correct them a frame later. ChatView advances its baseline, so this is not applied twice.
       flushSync(() => setNear(true));
       windowDrawn?.(el, was);
-    }, { root: el.closest<HTMLElement>("[data-chat-scroll]"), rootMargin: "100% 0px" });
+    };
+    const nearView = new IntersectionObserver((entries) => {
+      if (!entries.at(-1)?.isIntersecting) {
+        skippedWhileJumping = false;
+        return;
+      }
+      if (suppressWindowMount?.current) {
+        skippedWhileJumping = true;
+        return;
+      }
+      skippedWhileJumping = false;
+      mountNow();
+    }, { root: scrollerEl, rootMargin: "100% 0px" });
     nearView.observe(el);
-    return () => nearView.disconnect();
-  }, [defer, mounted, windowDrawn]);
+    const unreg = registerJumpSettled?.(() => {
+      if (!skippedWhileJumping || !el.isConnected) return;
+      skippedWhileJumping = false;
+      if (!scrollerEl) {
+        mountNow();
+        return;
+      }
+      const scRect = scrollerEl.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const margin = scrollerEl.clientHeight;
+      if (elRect.bottom >= scRect.top - margin && elRect.top <= scRect.bottom + margin) {
+        mountNow();
+      } else {
+        nearView.unobserve(el);
+        nearView.observe(el);
+      }
+    });
+    return () => {
+      nearView.disconnect();
+      unreg?.();
+    };
+  }, [defer, mounted, windowDrawn, suppressWindowMount, registerJumpSettled]);
   useLayoutEffect(() => {
     const el = box.current;
     return offscreen && el ? offscreen(el) : undefined;

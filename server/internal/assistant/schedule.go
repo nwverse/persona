@@ -81,6 +81,11 @@ type Task struct {
 	// A one-off ignores it: checkTask clears it, and the scheduler does not expire a one-off that still has one.
 	Until   time.Time `json:"until,omitempty"`
 	Enabled bool      `json:"enabled"`
+	// WakeOn: a one-off that also runs as soon as someone else writes in a chat (schedule_followup's wake_on,
+	// schedule_wake_on.go). Set by the tool only (an app's edit keeps it); checkTask drops it from a repeating task.
+	WakeOn *taskWakeOn `json:"wake_on,omitempty"`
+	// wakeText is the run's wake_on block (taskWakeText); set on the copy a run is made from, never stored.
+	wakeText string
 	// Push is what of a run reaches the phone (schedule_push.go): "" every run's answer, "asked" only what the run
 	// pushes itself (notify_user). Set where the request has it; a client that leaves it out keeps it (PUT, the old
 	// app's routines PUT, the tools without push).
@@ -912,6 +917,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
 		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
+		WakeOn   json.RawMessage `json:"wake_on"` // a one-off's: also run on a reply in a chat (schedule_wake_on.go)
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
@@ -930,6 +936,13 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
 		return "", err
+	}
+	wakeOn, err := wakeOnArg(a.WakeOn)
+	if err != nil {
+		return "", err
+	}
+	if wakeOn != nil && (a.Every != "" || strings.TrimSpace(a.Cron) != "") {
+		return "", errWakeOnRepeats
 	}
 	if err := s.validateScheduleTodo(ctx, sessionID, a.TodoID); err != nil {
 		return "", err
@@ -991,10 +1004,15 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	if at.Before(now.Add(-time.Minute)) {
 		return "", fmt.Errorf("%s is in the past", at.In(loc).Format("2006-01-02 15:04"))
 	}
+	if wakeOn != nil {
+		if err := s.prepareWakeOn(ctx, wakeOn, now); err != nil {
+			return "", err
+		}
+	}
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort)
 	// A one-off ignores until, even a bad one. An interval task takes it; scheduleOwn applies it when this run is
 	// rescheduling its own task (including a one-off this call turns into an interval).
-	if out, id, ok, err := s.scheduleOwn(ctx, sessionID, a.Title, a.Prompt, prompt, a.At, at, every, rule, push, inbox, a.FreshEachRun, a.Until, a.Launcher, a.Model, a.Effort, a.TodoID, delivery, hasDelivery); ok || err != nil {
+	if out, id, ok, err := s.scheduleOwn(ctx, sessionID, a.Title, a.Prompt, prompt, a.At, at, every, rule, push, inbox, a.FreshEachRun, a.Until, a.Launcher, a.Model, a.Effort, a.TodoID, delivery, hasDelivery, wakeOn); ok || err != nil {
 		if err == nil && id != "" {
 			err = s.setTaskModel(ctx, id, a.Launcher, a.Model, a.Effort)
 		}
@@ -1002,7 +1020,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	}
 	space, _ := s.selfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Prompt: prompt, Repeat: repeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", CreatedAt: now.UTC()}
+		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", CreatedAt: now.UTC(), WakeOn: wakeOn}
 	if every > 0 || rule.spec != nil {
 		if rule.spec != nil {
 			t.Repeat, t.Cron, t.At = repeatCron, rule.expr, time.Time{}
@@ -1067,7 +1085,10 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		return fmt.Sprintf("Scheduled %s every %s, first at %s (%s); %s. It repeats by itself: don't schedule the next run from a run.",
 			t.ID, everyText(every), first.In(loc).Format("01-02 15:04 Mon"), until(first), pushText(t)) + stopsAt(t, loc), nil
 	}
-	return fmt.Sprintf("Scheduled %s for %s (%s); %s.", t.ID, at.In(loc).Format("01-02 15:04 Mon"), until(at), pushText(t)), nil
+	if t.WakeOn != nil {
+		s.wakeOns.kick() // its chat is watched from now on
+	}
+	return fmt.Sprintf("Scheduled %s for %s (%s); %s.", t.ID, at.In(loc).Format("01-02 15:04 Mon"), until(at), pushText(t)) + wakeOnReply(t), nil
 }
 
 // scheduleOwn handles a run scheduling its own next run ("finally use schedule_followup (at=30m, same prompt as this one)
@@ -1075,8 +1096,9 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 // follow-up per run. A one-off rescheduled by a relative time becomes a task every that long; one that already
 // repeats stays as it is (a changed prompt is taken). A task deleted while its run was going stays deleted: the run is
 // told so, nothing is scheduled (#4792), unless this conversation deleted it itself (#9090). A one-off given a cron rule (`cron`, zero spec for none) runs on it from now on. ok is false when this conversation's latest run isn't one of the task's
-// (rawPrompt is what was asked, before stripScheduleHeader), or the title and prompt are another task's.
-func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronRule, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, todoID *string, delivery *TaskDelivery, hasDelivery bool) (string, string, bool, error) {
+// (rawPrompt is what was asked, before stripScheduleHeader), or the title and prompt are another task's. A one-off
+// given wakeOn waits for a reply again and stays a one-off; one asked without it no longer waits (schedule_wake_on.go).
+func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronRule, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, todoID *string, delivery *TaskDelivery, hasDelivery bool, wakeOn *taskWakeOn) (string, string, bool, error) {
 	if sessionID == "" {
 		return "", "", false, nil
 	}
@@ -1157,8 +1179,8 @@ func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, 
 		out = fmt.Sprintf("%s「%s」 already repeats (%s); next run %s (%s). Kept its prompt up to date. Don't schedule its next run yourself.",
 			t.ID, t.label(), ruleText(*t, loc), next.In(loc).Format("01-02 15:04 Mon"), until(next))
 	default:
-		// Only within the app's range (checkTask); a longer one stays a one-off.
-		if d, ok := relative(atArg); every == 0 && cron.spec == nil && ok && d >= minEvery*time.Minute && d <= maxEvery*time.Minute {
+		// Only within the app's range (checkTask); a longer one stays a one-off, and so does one waiting for a reply.
+		if d, ok := relative(atArg); every == 0 && cron.spec == nil && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= maxEvery*time.Minute {
 			every = int(d.Minutes())
 		}
 		t.At, t.Enabled = at.UTC(), true
@@ -1180,6 +1202,12 @@ func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, 
 	if freshEachRun != nil && t.Repeat != repeatOnce {
 		t.FreshEachRun = *freshEachRun
 	}
+	if wakeOn != nil && t.Repeat != repeatOnce {
+		sc.mu.Unlock()
+		return "", t.ID, true, errWakeOnRepeats
+	}
+	t.WakeOn = wakeOn.after(previous.WakeOn)
+	out += wakeOnReply(*t)
 	if err := bindScheduleTodo(t, todoID); err != nil {
 		sc.mu.Unlock()
 		return "", t.ID, true, err
@@ -1219,6 +1247,9 @@ func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, 
 		return "", t.ID, true, err
 	}
 	s.broadcastSchedule()
+	if wakeOn != nil {
+		s.wakeOns.kick()
+	}
 	return out, t.ID, true, nil
 }
 
@@ -1362,6 +1393,9 @@ func (s *Service) describeSchedule(ctx context.Context, space string) string {
 		}
 		if t.PageID != "" {
 			b.WriteString(", dashboard " + t.PageID)
+		}
+		if t.waitsForReply(now) {
+			b.WriteString(", or earlier on a reply in " + t.WakeOn.label())
 		}
 		if t.LastStatus != "" {
 			fmt.Fprintf(&b, ", last run %s %s", t.lastShown().In(loc).Format("01-02 15:04"), t.LastStatus)
@@ -1764,6 +1798,9 @@ func checkTask(t *Task, now time.Time) error {
 	if t.Repeat != repeatCron {
 		t.Cron = ""
 	}
+	if t.Repeat != repeatOnce {
+		t.WakeOn = nil // only a one-off waits for a reply (schedule_wake_on.go)
+	}
 	switch t.Repeat {
 	case repeatDaily:
 		if !hhmm.MatchString(t.Time) {
@@ -1957,6 +1994,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
+	go s.wakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	s.scheduleLoop(ctx)
 	s.todoViewsStop() // the To-dos view's timers (todo_view_push.go)
 	s.stopIdleArchiveAuditRetry()
@@ -2519,6 +2557,7 @@ func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried boo
 		t.kbDir = s.kb.dir // the hint names where the knowledge base is, not the default
 	}
 	s.prepareRoutineFacts(ctx, &t, time.Now()) // the run's facts, worked out once (north_star.go)
+	t.wakeText = s.taskWakeText(ctx, t)        // what answered in the chat it waited on (schedule_wake_on.go)
 	t, trainingDay := s.workoutPromptNow(ctx, t)
 	if trainingDay != "" {
 		if ref, ok := s.trainingChat(ctx, trainingDay); ok {
@@ -3590,7 +3629,7 @@ func taskPrompt(t Task, due, now time.Time, loc *time.Location, manual, kb, cont
 	r := prompts.TaskRun{Label: t.label(), TodoID: t.TodoID, Once: t.Repeat == repeatOnce, Interval: t.Repeat == repeatInterval, Due: due.In(loc),
 		Prompt: body, KBHint: kb && t.calendar() && t.PageID == "", KnowledgeDir: t.kbDir, Continued: continued,
 		PushAsked: t.pushesOnlyAsked() && t.PageID == "", QuietOK: t.quietOK, InboxWorthy: t.inboxWorthy(), InboxEvery: t.inboxEvery(),
-		Facts: t.factsText, DirectionTodos: t.directionTodos, State: taskStatePrompt(t), PageHeader: t.pageHeader}
+		Facts: t.factsText, DirectionTodos: t.directionTodos, State: taskStatePrompt(t), PageHeader: t.pageHeader, Wake: t.wakeText}
 	if r.Interval {
 		r.Every = everyText(t.EveryMinutes)
 	}
