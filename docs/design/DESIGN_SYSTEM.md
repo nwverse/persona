@@ -491,7 +491,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   to text paste. Android: the video row and the Paste chip in every style (`ComposerPaste.kt`).
 - Web selection comments (#11585, #14518): selecting chat text opens a floating comment bar by the passage, or
   above the keyboard on a narrow or touch screen. Save leaves a numbered pin beside the passage. One compact
-  chip above the composer lists draft comments and opens the same editor as the pin. Paste a picture into the
+  chip above the composer lists draft comments and opens the same editor as the pin. A sent bubble folds its
+  comments into the same kind of chip; pointing at it or clicking it opens a read-only card of every comment. Paste a picture into the
   comment field or use its labeled image button. The editor reuses the composer's removable attachment tiles.
   Saving and reopening a note keeps its pictures. Escape discards a new comment or restores the note and pictures
   from before the edit. All pictures in the draft share the message's limits. The editor starts loading when a
