@@ -83,9 +83,11 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 	b.mu.Lock()
 	b.externalCapture = s.externalInboxDB() != nil
 	b.batch = newInboxBatch()
+	// This hub-generated, already-tiered activity is admitted immediately even
+	// when the forge connector is an extension. Never strand it in batch.items.
+	b.batch.only = map[string]bool{}
 	changed := b.applyConnector(source, name, []connector.InboxThing{thing}, at)
 	// Keep the ordinary mute and rollback rules, scoped to this new activity.
-	b.batch.only = map[string]bool{}
 	for _, it := range changed {
 		b.batch.only[it.ID] = true
 	}

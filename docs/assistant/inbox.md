@@ -502,6 +502,10 @@ the item. Otherwise a captured event stays pending admission and is excluded fro
 in the `inbox_items` database table, with its own review-conflict thread; it does not append a GitHub chat transcript
 under the knowledge-base data directory. A synthesized-event log proves ingestion, not delivery to an Agent.
 
+The scoped round starts before applying the synthetic connector activity. The hub has already tiered this action,
+so an extension-provided forge must admit it immediately instead of holding it in the plugin triage batch. Otherwise
+discarding that batch can leave no stored item even though the notification's head receipt was recorded.
+
 The sweep's minute tick does not refresh every PR every minute: the existing `deployRecheck` freshness window is
 ten minutes for both linked delivery discovery and PR observations. A live deduplication check must include fresh
 observations after that window, rather than infer repeated provider reads from several minute ticks.

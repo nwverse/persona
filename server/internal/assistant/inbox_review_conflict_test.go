@@ -20,8 +20,11 @@ import (
 // The production store captures scoped events, unlike the in-memory Inbox fixture.
 // A conflict must finish source admission before either forwarding path can own it.
 func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
-	for _, tc := range []struct{ scoped, collected bool }{{false, true}, {true, true}, {true, false}} {
-		t.Run(fmt.Sprintf("scoped=%t/collected=%t", tc.scoped, tc.collected), func(t *testing.T) {
+	for _, tc := range []struct{ scoped, collected, extension bool }{
+		{false, true, false}, {true, true, false}, {true, false, false},
+		{false, true, true}, {true, true, true},
+	} {
+		t.Run(fmt.Sprintf("scoped=%t/collected=%t/extension=%t", tc.scoped, tc.collected, tc.extension), func(t *testing.T) {
 			ctx := t.Context()
 			f := newExternalRoutingFixture(t)
 			target := f.todo(t, "todo_conflict", "conflict_agent")
@@ -35,7 +38,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			turnInboxTodoForwardOn(t, f.Service)
 			// An ordinary collection enables production external-source capture.
 			if tc.collected {
-				f.collect(t, w.InboxSource{ID: "github"})
+				f.collect(t, w.InboxSource{ID: "github", Extension: tc.extension})
 			}
 			if tc.scoped {
 				path, err := externalbindingadapt.Path(githubExternalRef(connector.InboxThing{URL: url}))
@@ -51,7 +54,11 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			f.inbox.forwarding.Lock()
 			f.inbox.forwarding.Unlock()
 			f.inbox.mu.Lock()
+			admitted := 0
 			for _, it := range f.inbox.items {
+				if it.Kind == "review_conflict" {
+					admitted++
+				}
 				if it.Kind == "review_conflict" && it.externalChecking {
 					f.inbox.mu.Unlock()
 					t.Fatal("synthetic conflict is stuck awaiting source admission")
@@ -62,6 +69,9 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				}
 			}
 			f.inbox.mu.Unlock()
+			if admitted != 1 {
+				t.Fatalf("synthetic conflict admitted %d Inbox items, want 1", admitted)
+			}
 			f.forwardInboxToTodos(ctx)
 			f.sweep(t, time.Now())
 			// A collection-triggered pass may already own the durable delivery
