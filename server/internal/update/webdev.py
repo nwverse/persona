@@ -124,7 +124,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("logs/", "excluded", False, False, "runtime_logs", "Local service diagnostics have their own lifecycle."),
     RuntimePathSpec("run/", "excluded", False, False, "runtime_processes", "Runtime sockets and live process coordination are recreated on restart."),
     RuntimePathSpec("update/", "excluded", False, True, "hub_update_files", "Hub updater staging, journals, and earlier development snapshots."),
-    RuntimePathSpec("controlled-upgrade/", "excluded", False, True, "controlled_upgrade", "The installation's local controlled-upgrade journal and recovery checklist."),
+    RuntimePathSpec("controlled-upgrade/", "excluded", False, True, "controlled_upgrade", "The installation's controlled-upgrade journal, recovery checklist, and private database backups."),
     RuntimePathSpec("backups/", "excluded", False, False, "prior_backups", "Previous backups and database exports have their own retention."),
     RuntimePathSpec("releases/", "excluded", False, True, "release_artifacts", "Retained release artifacts have their own distribution lifecycle."),
     RuntimePathSpec(PREVIOUS_WEB, "excluded", False, True, "previous_web", "Previous Web override. Only an active Web target or an explicitly configured source here is collected."),

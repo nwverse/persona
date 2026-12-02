@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createRuntime, interactionId, page, RpcError, summaryOf } from '../../runtime-sdk/index.js'
 import { isAssistantDir, stateDir } from '../../runtime-sdk/lib/identity.js'
 import { contextWrapped } from '../../runtime-sdk/lib/compat.js'
 import { GrokAcp } from './acp.js'
 import { createMcpProxy } from './mcp.js'
+import { isMemoryWriteToolCall } from './memory-write.js'
 import { addItem, blankItems, modelOptions, parseTranscript, toolName, updateItems, visibleText } from './map.js'
 
 const PREFIX = 'grok-chat-'
@@ -416,16 +417,25 @@ export function createGrokRuntime(options = {}) {
   async function send(params) {
     const s = await requireWritable(params.session_id)
     if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
-    if (params.client_msg_id && s.seen.has(params.client_msg_id)) return { queued: s.running || s.queued > 0 }
-    await loaded(s)
+    const msgId = params.client_msg_id
+    if (msgId && s.seen.has(msgId)) return { queued: s.running || s.queued > 0 }
+    if (msgId) {
+      s.seen.add(msgId)
+      while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
+    }
+    try {
+      await loaded(s)
+      if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+    } catch (error) {
+      if (msgId) s.seen.delete(msgId)
+      throw error
+    }
     const wasBusy = s.running || s.queued > 0
-    if (params.client_msg_id) s.seen.add(params.client_msg_id)
-    while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
     const epoch = s.epoch
     s.queued++
     s.tail = s.tail.catch(() => {}).then(async () => {
       s.queued--
-      if (epoch !== s.epoch) { if (params.client_msg_id) s.seen.delete(params.client_msg_id); return }
+      if (epoch !== s.epoch || s.closed) { if (msgId) s.seen.delete(msgId); return }
       s.running = true
       s.abort = new AbortController()
       s.memoryDir = params.memory_dir
@@ -535,12 +545,11 @@ export function createGrokRuntime(options = {}) {
       const details = s.tools.get(params.toolUseId)?._meta?.['x.ai/tool']
       const readOnly = details?.read_only === true || READ_TOOLS.has(name)
       if (s.mode === 'plan' && !readOnly) return { decision: 'deny', reason: 'This conversation is read-only.' }
-      const target = input.file_path || input.path || input.target_file
-      const memoryWrite = WRITE_TOOLS.has(name) && s.memoryDir && typeof target === 'string' && resolve(s.cwd, target).startsWith(resolve(s.memoryDir) + sep)
+      const memoryWrite = s.assistant && isMemoryWriteToolCall(name, input, s.memoryDir, s.cwd)
       const ownTool = name.startsWith('persona__') || name.startsWith('mcp__persona__')
       const allowed = readOnly || ownTool || memoryWrite || s.mode === 'bypassPermissions' ||
         (s.mode === 'acceptEdits' && WRITE_TOOLS.has(name)) || await ask(s, name, input, params.toolUseId || name)
-      if (allowed) { s.approved.add(params.toolUseId); return {} }
+      if (allowed) { if (params.toolUseId) s.approved.add(params.toolUseId); return {} }
       return deny
     }
     if (method === 'session/request_permission') {
@@ -567,7 +576,7 @@ export function createGrokRuntime(options = {}) {
         } catch { return { outcome: { outcome: 'cancelled' } } } finally { clearTimeout(timer); s.asks.delete(abort) }
       }
       const allow = options.find((o) => o.kind === 'allow_once')
-      const accepted = s.approved.has(call.toolCallId) || (s.mode === 'bypassPermissions') || await ask(s, call.title || 'Tool', call.rawInput || {}, call.toolCallId || 'permission')
+      const accepted = Boolean(call.toolCallId && s.approved.has(call.toolCallId)) || (s.mode === 'bypassPermissions') || await ask(s, call.title || 'Tool', call.rawInput || {}, call.toolCallId || 'permission')
       return accepted && allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : { outcome: { outcome: 'cancelled' } }
     }
     throw new Error(`Unsupported Grok request: ${method}`)
