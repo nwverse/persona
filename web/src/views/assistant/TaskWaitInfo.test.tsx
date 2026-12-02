@@ -3,13 +3,14 @@ import fixtures from "../../../../spec/fixtures/todo-wait/todo_wait.json";
 import type { TodoWait } from "../../lib/todo-wait-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDate, initI18n, t } from "../../i18n";
 import { reset } from "../../lib/store";
 import { assistantEntries } from "../../lib/assistant-entries";
 import { todoStatusLabel, TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import { ParkedTaskRows } from "./ParkedTaskRow";
 import { TaskWaitInfo } from "./TaskWaitInfo";
+import { loadPages } from "../../lib/lazy-page";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -30,6 +31,8 @@ let root: Root;
 let fetchMock: ReturnType<typeof vi.fn>;
 const render = async (todo: Todo) => act(async () => { root.render(<TaskWaitInfo todo={todo} expanded />); });
 const text = (selector: string) => host.querySelector<HTMLElement>(selector)?.textContent ?? "";
+
+beforeAll(() => loadPages(), 60_000);
 
 beforeEach(async () => {
   await initI18n("en");

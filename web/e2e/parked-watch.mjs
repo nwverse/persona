@@ -79,12 +79,18 @@ try {
       ws.onMessage(raw => { if (JSON.parse(String(raw)).type === "app_ping") ws.send(JSON.stringify({ type: "pong" })); });
     });
     const page = await context.newPage(); const errors = [];
+    const watchRequests = [];
+    page.on("request", request => { if (/\/TaskWatchInfo-[^/]+\.js$/.test(new URL(request.url()).pathname)) watchRequests.push(request.url()); });
     page.on("pageerror", error => errors.push(String(error)));
     page.setDefaultTimeout(15000);
     const openCard = async () => {
+      const before = watchRequests.length;
       await page.goto(base);
+      await page.locator('[data-tray-entry="parked"]').waitFor();
+      await page.waitForLoadState("networkidle");
+      assert.equal(watchRequests.length, before, "watch controls must not load at startup or idle");
       await page.locator('[data-tray-entry="parked"]').click();
-      await page.locator('[data-task-wait-info="watch-task"]').waitFor();
+      await page.locator('[data-task-wait-info="watch-task"] [data-watch-summary]').waitFor();
     };
     await openCard();
     const card = page.locator('[data-task-wait-info="watch-task"]');

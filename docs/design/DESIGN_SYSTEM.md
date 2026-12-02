@@ -5444,7 +5444,9 @@ rows, details and conversation task cards. A recorded watch shows its wake condi
 plain language. The generated optional `TodoWait.watch` payload is authoritative, including the current observation and the latest
 review identity (`park_at`). The condition, computer and interval, latest check, deadline and risk remain visible.
 The existing waiting-details disclosure retains source evidence; a nested native **Check details** disclosure
-contains the command, timeout, trigger, exit status, output fingerprint and failure count. Technical details stay
+contains the command, timeout, trigger, exit status, output fingerprint and failure count. Watch commands, controls
+and observations load only when a watch card is rendered, never in the startup or idle preload tier; the waiting
+condition remains visible while that chunk loads. Technical details stay
 collapsed even in the to-do detail view. Commands are inert text. **Check now** and **Stop watching** post the
 unchanged projected review identity to the manager. Both actions disable immediately while a request is pending,
 show acceptance without claiming execution finished, and keep failures visible with retry available. A newer wait
