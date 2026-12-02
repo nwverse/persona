@@ -238,6 +238,7 @@ export struct NativeImageInspectorSheet {
               Flex({
                 wrap: FlexWrap.Wrap,
                 alignItems: ItemAlign.Center,
+                alignContent: FlexAlign.Center,
                 space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
               }) {
                 Button(tr('knowledge_ask_persona'), { type: ButtonType.Capsule })

@@ -74,8 +74,8 @@ export struct ConversationTopicsHeaderBadge {
           }
         }
       }
-      .height(32)
-      .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+      .constraintSize({ minHeight: 32 })
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
       .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
       .backgroundColor(this.cell.badge.needsAction > 0 ? Colors.needsWash : Colors.elevatedGlass)
       .border({
@@ -312,8 +312,8 @@ export struct ConversationTopicsSection {
                   .fontColor(Colors.link)
                   .maxLines(1)
               }
-              .height(28)
-              .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+              .constraintSize({ minHeight: 28 })
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
               .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
               .backgroundColor(Colors.selection)
               .onClick(() => {
@@ -332,8 +332,8 @@ export struct ConversationTopicsSection {
                   .fontColor(Colors.ink)
                   .maxLines(1)
               }
-              .height(28)
-              .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+              .constraintSize({ minHeight: 28 })
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
               .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
               .backgroundColor(Colors.control)
               .onClick(() => {
@@ -404,6 +404,8 @@ export struct ConversationTopicsSection {
       Column({ space: Tokens.spaceM }) {
         TextInput({ text: this.addTitle, placeholder: tr('topics_add_placeholder') })
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .constraintSize({ minHeight: Tokens.controlTouch })
           .onChange((v: string) => this.addTitle = v)
           .id('overview.topics.add.title')
@@ -435,6 +437,8 @@ export struct ConversationTopicsSection {
         if (this.addResolved) {
           TextInput({ text: this.addResolution, placeholder: tr('topics_outcome_placeholder') })
             .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .constraintSize({ minHeight: Tokens.controlTouch })
             .onChange((v: string) => this.addResolution = v)
             .id('overview.topics.add.outcome')
@@ -507,6 +511,8 @@ export struct ConversationTopicsSection {
 
         TextInput({ text: this.resolveResolution, placeholder: tr('topics_outcome_placeholder') })
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .constraintSize({ minHeight: Tokens.controlTouch })
           .onChange((v: string) => this.resolveResolution = v)
           .id('overview.topics.resolve.outcome')

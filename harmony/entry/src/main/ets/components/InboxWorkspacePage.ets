@@ -616,6 +616,7 @@ export struct InboxWorkspacePage {
     Search({ value: this.workspace.search, placeholder: tr('phone_inbox_search') })
       .textFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
       .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
       .maxFontScale(Tokens.typeMaxScale('bodyUi'))
       .onChange((value: string) => this.workspace.setSearch(value)).id('inbox.search').width('100%').layoutWeight(weighted ? 1 : 0)
   }

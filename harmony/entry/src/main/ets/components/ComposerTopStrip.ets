@@ -193,8 +193,8 @@ export struct ComposerTopStrip {
                 .maxLines(1)
             }
           }
-          .height(26)
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: 26 })
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .responseRegion({ x: 0, y: -9, width: '100%', height: Tokens.controlBar })
           .backgroundColor(Colors.needsWash)
           .border({

@@ -138,9 +138,9 @@ export struct PhoneSectionTitle {
   @Param trailing: string = '';
   build() {
     Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
-      Text(this.text).fontSize(15).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium)
+      Text(this.text).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
         .fontColor(Colors.secondary).flexGrow(1).margin({right:6})
-      if (this.trailing) Text(this.trailing).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+      if (this.trailing) Text(this.trailing).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
     }.width('100%').padding({ left: 6, right: 6, top: 14, bottom: 7 })
   }
 }
@@ -173,7 +173,7 @@ export struct PhoneSettingsRow {
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
           Text(this.label).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
             .flexGrow(1).margin({right:4})
-          if (this.detail) Text(this.detail).fontSize(14).minFontScale(Tokens.typeMinScaleFor(14)).maxFontScale(Tokens.interfaceScaleFor(14)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+          if (this.detail) Text(this.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         }.layoutWeight(1)
         if (this.insetGrouped) {
           PhoneOutlineIcon({name:'forward',color:Colors.tertiary})

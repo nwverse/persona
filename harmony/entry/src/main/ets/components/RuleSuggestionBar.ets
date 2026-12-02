@@ -166,6 +166,7 @@ export struct RuleSuggestionBar {
           wrap: FlexWrap.Wrap,
           justifyContent: FlexAlign.End,
           alignItems: ItemAlign.Center,
+          alignContent: FlexAlign.Center,
           space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
         }) {
           Button(tr('rule_suggestion_not_now'), { type: ButtonType.Capsule })
