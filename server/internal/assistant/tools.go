@@ -60,6 +60,9 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.storeFn.Load() != nil && s.settings(ctx).todosV2On() {
 		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run"})...)
 	}
+	if s.tasksKernelEnabled(ctx) {
+		tools = append(tools, toolsNamed(taskKernelToolNames)...)
+	}
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
 	}
@@ -353,6 +356,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			copies = s.channelsCopied(machine, self, a.Title, a.Body)
 		}
 		s.recordNotify(ctx, machine, self, notifyMissed(res)) // an interruption when a device took it (north_star.go)
+		s.recordNotification(ctx, notificationEntry{
+			kind:       assistantwire.NotificationKindNotifyUser,
+			source:     cardNotifyUser,
+			title:      a.Title,
+			body:       a.Body,
+			machineID:  machine,
+			sessionID:  self,
+			space:      space,
+			held:       res.Held,
+			heldReason: res.Reason,
+		})
 		return notifyAnswerText(s.lang(ctx), res, copies.wait(notifyCopyWait)), nil
 	case "urgent_call":
 		return s.toolUrgentCall(ctx, machine, self, args) // urgent_call_tool.go
@@ -1340,6 +1354,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
 			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning), nil
+	}
+	if slices.Contains(taskKernelToolNames, name) && s.tasksKernelEnabled(ctx) {
+		return s.toolKernelTask(ctx, machine, self, name, args)
 	}
 	if out, err, ok := s.runModuleTool(ctx, machine, self, name, args); ok {
 		return out, err

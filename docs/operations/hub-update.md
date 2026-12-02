@@ -1121,6 +1121,32 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 10. **History**: one record per update (automatic or manual): from/to versions, start and end times, result (updated / rolled back with reason / failed with reason), automatic or manual.
     Stored in Postgres (`hub_update_history` in settings, most recent 50 records kept).
 
+### Controlled switch journal
+
+This journal is for operators and installers recovering a Hub or Manager before the database can be opened. The Hub and
+its built-in Manager use one journal under the Hub runtime home. A standalone Manager uses its own installation home.
+The installer records the switch after preserving the backup and previous programs.
+
+| Record | Meaning for the installation entry point |
+| --- | --- |
+| No active attempt | Use the ordinary update flow. A resolved record serves as evidence of a previous attempt. |
+| `prepared` | The switch intent and recovery material are durable. Claim the rollback before restoring the previous programs. |
+| `rolling_back` | The same attempt can resume its rollback. Commit permission is fenced out. |
+| `may_commit`, `committed`, `commit_unknown` | Block automatic rollback. The candidate may have changed the data generation. |
+| Unreadable or unknown attempt | Block startup of the previous programs. Preserve the attempt and inspect the local checklist. |
+
+`controlled-upgrade/attempt.json` is the versioned authority. Each transition checks the attempt ID and takes the
+same directory lock. Publishing a record syncs a temporary file, renames it and syncs its directory before granting
+permission. A process must acquire `may_commit` once before issuing controlled SQL. Reopen the journal after a restart.
+To retire an attempt, first confirm a compatible candidate or the completed pre-commit rollback and retire the matching
+supervisor instructions. A stale caller presenting a retired attempt ID receives no permission.
+
+`controlled-upgrade/recovery.json` is the private checklist. It holds the backup location, the affected databases,
+the saved program paths and instructions for the operator or their Agent. It is written before the attempt starts so
+that an unreadable attempt can still be diagnosed. If startup is blocked, keep the writers stopped, preserve the two
+files, and verify all affected database generations or restore the complete matching backup before starting a program.
+The journal stays on the installation when an upgrade snapshot is restored.
+
 ## 9. Three ways to run
 
 | | Release (our hub, installed with install.sh) | Docker | dev |
@@ -1178,11 +1204,51 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 
 ## 11. Compatibility
 
-- `protocol`: the App ↔ hub major version (`proto.Protocol`), incremented only for incompatible changes; fine-grained capabilities still use `features`.
-  The hub reports `protocol` and `min_app_build` in `/api/v1/health` and `hello`; the App records its minimum required `protocol`.
-- Old Apps ignore these fields and keep working; they just do not show update-related features.
-- Old hubs lack these APIs: the App shows the version, and **Check for Updates** says, "This hub is too old to support updates in the App."
-  Publicly installed old hubs need one manual install.sh run to get an update-capable version; our hub gets one final ssh deploy from the main session.
+- The Hub checks the migration ledger before any schema write. The standby slot reads the same ledger before
+  it can take over. An up-to-date Hub reuses the catalog and ledger reads it already needed for migration.
+- A prepared controlled attempt can roll back its programs after the Edge, Hub or Watchdog claims rollback.
+  From `may_commit` onward, or when the attempt cannot be read, automatic fallback stops. The private
+  recovery checklist is `controlled-upgrade/recovery.json` on the Hub machine. Use the checklist to identify
+  the retained backup and previous programs before taking a recovery action. An update check or backup apply
+  cannot clear this condition.
+- The Hub reports `protocol` and `min_app_build` in `/api/v1/health` and `hello`. The protocol major version
+  changes for incompatible changes. Fine-grained capabilities use `features`. Apps record the minimum Hub
+  protocol they support. Old apps ignore the added fields and keep working.
+- When an old Hub lacks the update APIs, the app shows its version and explains that the Hub must be updated
+  on the Hub machine.
+
+### Opt-in Hub preflight
+
+These checks serve Hub operators and release contributors who are planning an incompatible change. An ordinary
+release keeps the declaration empty and uses the normal update and rollback paths.
+
+Release contributors declare checks in `server/internal/upgrade/hub-preflight.json`. The release manifest
+carries the declaration, and Web development takes it from the pinned checkout. After verifying the candidate
+files, the updater runs the candidate Hub program with a bounded, read-only snapshot on stdin. The command
+receives no database URLs, paths, configuration values or device identities. The update status and
+`hub_update` carry only the shared categories, reasons, affected objects and action keys. The authorized
+status read includes guidance specific to the failed installation check.
+
+| Declaration | Checks |
+| --- | --- |
+| `extensions: true` | Compare installed extensions' `engines.persona` build ranges and runtime protocol requirements against the candidate. Enabled conflicts block. Disabled conflicts warn. |
+| `extension_capabilities` | Map installed extension IDs to the candidate Hub capabilities they need. Missing capabilities use the same enabled and disabled verdicts. |
+| `client` | An explicit `min_app_build`, `min_client_protocol`, or `check_client_hub_floor` checks both directions of compatibility for native apps. A release manifest can also explicitly raise a floor. The initiating or online incompatible app blocks. An offline device warns. Hello and update requests continue to work. Older apps that do not announce a protocol have unknown support, which cannot satisfy an explicit positive protocol floor. |
+| `retired` | Name an `api` path or `mcp` tool and a dot-separated `config_path`. The check matches the exact string or a member of a string list. An optional `extension` selects the settings of that enabled extension. A match blocks unless `warning` is true. |
+| `config` | Name a dot-separated Hub configuration `path`. A present key blocks by default. Set `min_version` to permit that numeric version and later ones, or `warning` to report without blocking. |
+
+The declaration version is `"format": 1`. The [reference consumer tests](../../server/internal/upgrade/hub_checks_test.go)
+show a declaration and representative input for each check. A Web development preview can only use declarations
+already known to the running Hub. A newly resolved candidate supplies its declaration with its pinned build
+and must pass preflight before the switch. Applying a retained program backup checks its saved declaration
+against the live installation.
+
+A transition can declare `hub_from_generation` or `manager_from_generation`. When the active database matches,
+the Hub refuses a legacy shared database, an Edge without recovery support, a local Node sharing the Hub's
+program, a missing PostgreSQL dump tool, or unverified backup space or restore permissions. The existing
+[built-in manager database move](../server/server.md#the-default-managers-own-database) is the way to split the
+legacy database. A matching transition also needs the installer that stops writers and takes a verified backup.
+These checks alone confer no permission to run the migration.
 
 ## 12. API (draft)
 
@@ -1194,9 +1260,43 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
 | GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin}]` |
-| WS event | `hub_update` | Push to open Apps when state or progress changes |
+| WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
 
 `state`: `idle` / `checking` / `resolving` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`.
+
+### Shared controlled update status
+
+The optional `upgrade` object in the authorized status response and in `hub_update.update` carries the candidate
+findings and controlled install progress. The [wire schema](../../schema/wire/hub-upgrade.schema.json) owns the
+contract. Clients can show a category, severity, stable code, affected object kinds and a localized next step.
+Unknown code or action keys should be shown as a generic check or action.
+
+The Hub allocates a status `epoch` and increases `revision` within that epoch for each snapshot. The
+`candidate_id` identifies a particular artifact and source selection. On a source change, a new revision clears the
+old candidate and findings and retains any active attempt. `attempt.id` identifies the installation attempt across
+processes. A damaged local record can produce a recovery status with no readable ID. On reconnect, readers can
+establish the current epoch with the authorized HTTP response and discard earlier revisions in that epoch, or
+replayed snapshots from other epochs. An authoritative read with no `upgrade` clears cached details. Before the
+first controlled result, and on older hubs, `upgrade` is absent.
+
+| `upgrade.attempt.phase` | Legacy top-level `state` |
+| --- | --- |
+| `backing_up` | `downloading` |
+| `switching` | `restarting` |
+| `may_commit`, `confirming` | `confirming` |
+| `recovery_blocked` | `failed` |
+
+`can_update` continues to report whether the install channel supports self-update. `latest.held` remains a reason
+an update is held from automatic installation. An update check can report blockers independently of both fields.
+The phase mapping lets existing clients keep their progress and failure behavior.
+
+The shared event carries known states, version identifiers, counts and approved action keys. On Docker it also
+carries validated image references so pinned installations can follow the tag change instructions. It gives generic
+messages for errors and holds. Fetch the authorized HTTP response for private source and backup settings, release
+notes and error details. Replay uses the same projection for events persisted by earlier hubs.
+Live and replayed events with this projection carry `redacted: true`. Web Settings applies their shared state
+immediately, keeps matching authorized details and refreshes those details through the authorized response.
+An event without the marker carries the older Hub's full view.
 
 ### Running since and errors
 

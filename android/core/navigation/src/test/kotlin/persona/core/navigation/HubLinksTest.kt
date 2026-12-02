@@ -81,6 +81,10 @@ class HubLinksTest {
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.General)), page("$hub/settings?tab=general"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance)), page("$hub/settings?tab=appearance"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced)), page("$hub/settings?tab=advanced"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("$hub/settings?tab=labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("$hub/settings/labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("persona://open/settings/labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("persona://settings/labs"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Managers)), page("$hub/settings?tab=managers"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Devices)), page("$hub/settings?tab=devices"))
     }

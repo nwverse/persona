@@ -845,6 +845,11 @@ nonisolated struct APIClient: Sendable {
     }
 
     /// What the machine has of Cua Driver now (its node is asked); 404 while the hub's plugin cua is off.
+    /// A Linux computer's own desktop over VNC (#18142): its node is asked again, so a server started since it connected
+    /// shows up; 404 while the hub's screen-share module is off or it is not Linux.
+    func desktop(machine: String) async throws -> MachineDesktop {
+        try JSON.decoder.decode(MachineDesktop.self, from: await request("GET", "/api/v1/machines/\(machine)/desktop"))
+    }
     func computer(machine: String) async throws -> MachineComputer {
         try JSON.decoder.decode(MachineComputer.self, from: await request("GET", "/api/v1/machines/\(machine)/computer"))
     }

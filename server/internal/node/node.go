@@ -1688,7 +1688,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.setExtraPath(*c.ExtraPath)
 		}
 		if c.HubFeatures != nil { // the modules the hub's manager switched off (modules.go); a partial update says nothing of them
-			setHubModules(*c.HubFeatures)
+			n.applyHubModules(*c.HubFeatures) // Tern/Rex hosts follow the engines-extra switch at once (engine.go)
 		}
 		if c.HubFeatures != nil || c.MachineID != "" {
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
@@ -2310,6 +2310,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			if n.knowsConversation(p.NewSessionID) {
 				return map[string]any{"session_id": p.NewSessionID, "existed": true}, nil
+			}
+			if existing := n.findGuestRoomSession(p.NewSessionID); existing != "" {
+				return map[string]any{"session_id": existing, "existed": true, "guest_runtime": true}, nil
 			}
 			sctx = withNewID(sctx, p.NewSessionID)
 		}

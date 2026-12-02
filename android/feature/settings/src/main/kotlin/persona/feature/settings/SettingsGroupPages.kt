@@ -1,8 +1,6 @@
 package persona.feature.settings
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.res.stringResource
 import androidx.navigation3.runtime.NavKey
 import persona.core.designsystem.*
@@ -76,7 +74,7 @@ internal fun GeneralSettingsPage(
 
 /**
  * Settings › Advanced: hub management consolidated off Settings home (aligned with Web ADVANCED_HUB_TABS:
- * Assistants and Devices) plus advanced device-local switches.
+ * Assistants and Devices). Experimental device toggles live in Settings › Labs.
  */
 @Composable
 internal fun AdvancedSettingsPage(
@@ -86,7 +84,6 @@ internal fun AdvancedSettingsPage(
     onBack: () -> Unit,
     footer: @Composable () -> Unit = {},
 ) {
-    val styleStore = LocalAppStyleStore.current
     val hubRows = listOfNotNull(
         services.managers?.takeUnless { services.demo }?.let {
             GroupPageRow(SettingsPage.Managers, R.string.settings_managers_title, PersonaIcons.person, R.string.settings_managers_hint)
@@ -104,20 +101,6 @@ internal fun AdvancedSettingsPage(
                         subtitle = row.subtitle?.let { stringResource(it) },
                         selected = selected == SettingsPageRoute(row.page),
                         onClick = { onOpen(row.page) },
-                    )
-                }
-            }
-        }
-        if (styleStore != null) {
-            item("advanced-device-head") { JSectionHeader(stringResource(R.string.settings_group_device)) }
-            item("native-inbox-chats") {
-                JGroupItem(GroupPosition.Single) {
-                    val native by styleStore.nativeInboxChats.collectAsState()
-                    JSwitchRow(
-                        stringResource(R.string.settings_update_v7_native_title),
-                        native,
-                        styleStore::setNativeInboxChats,
-                        subtitle = stringResource(R.string.settings_update_v7_native_subtitle),
                     )
                 }
             }

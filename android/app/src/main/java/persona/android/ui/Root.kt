@@ -416,8 +416,10 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val todos by (session.tasks?.todos ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsStateWithLifecycle()
     val todosSupported by (session.tasks?.todosSupported ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
     // Every page shows the current assistant (docs/assistant/managers.md "Clients"): the counts beside them are its too.
+    val hubFeatures by session.features.collectAsStateWithLifecycle()
+    val managerRoster = persona.core.designsystem.LocalManagerRoster.current
     val currentAssistant = persona.core.designsystem.currentAssistant()
-    val counts = remember(currentAssistant, sessions, preferences.mutes) { ShellCounts(currentAssistant, sessions, preferences.mutes) }
+    val counts = shellCounts(currentAssistant, sessions, preferences.mutes, session.countsViews, hubFeatures, managerRoster, hubGroups.size <= 1)
     val uncompletedTodosCount = remember(todos, counts) { counts.todos(todos) }
     fun kind(key: SessionKey): ConversationKind? = when {
         key == assistant.mainSession || assistant.conversations.any { it.key == key } -> ConversationKind.Assistant
@@ -704,10 +706,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val agentRequests = shownPending - assistantRequests.toSet()
     // The Agents tab counts its waiting agents, one per session (ShellCounts.agentsWaiting), as iOS and the web do.
     val agentRows = counts.agentRows(agentRequests)
-    val agentNeeds = agentRows.size
+    val agentNeeds = counts.agentsBadgeCount(agentRows.size)
     // What waits at each assistant, for the switcher's badges and the dot on the sidebar's button: its agents waiting
-    // (each once), counted here, and its inbox's "Needs you" from the roster.
-    val managerRoster = persona.core.designsystem.LocalManagerRoster.current
+    // (each once), counted here (or from canonical counts_view), and its inbox's "Needs you" from the roster.
     val waiting = remember(managerRoster, aggregatePending, counts) { counts.waiting(managerRoster, aggregatePending) }
     val othersWaiting = currentAssistant.othersWaiting(waiting)
     // Only when what the count reads changed: the shell recomposes on every push, and the whole list is built to count
@@ -727,7 +728,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val inboxUnread = remember(shownRecords, inboxConversationList) {
         inboxUnreadCount(shownRecords, inboxConversationList)
     }
-    val badges = mapOf(AppTab.Agents to agentNeeds, AppTab.Persona to assistantRequests.size)
+    val badges = mapOf(AppTab.Agents to agentNeeds, AppTab.Persona to counts.personaCards(assistantRequests))
     // "Needs you now" on the Persona home: the agents waiting (not Persona's own, not muted), then the inbox's "Needs you".
     val needsMessages = remember(shownRecords) {
         shownRecords.map { persona.feature.assistant.NeedsYouMessage(it.item, lark = it.feedId != null, working = it.agentWorking) }
@@ -740,7 +741,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         persona.feature.assistant.needsYouBySession(agentRows, sessions, needsMessages)
     }
     // The modules on for this hub (Modules.kt): carried by the build, and offered by the hub when they need a feature.
-    val hubFeatures by session.features.collectAsStateWithLifecycle()
     val modules = remember(hubFeatures) { persona.android.Modules.carried.active(hubFeatures) }
     // The modules' items in the assistant's title menu, asked each time the Persona tab shows while connected.
     val moduleUi = { id: String -> persona.core.moduleapi.ModuleUiContext(navigator, session.modules[id],

@@ -13,6 +13,9 @@ import (
 // TaskLinkRole describes why a task is associated with an external reference. Its zero value is invalid.
 type TaskLinkRole struct{ name string }
 
+// String returns the stored role name.
+func (role TaskLinkRole) String() string { return role.name }
+
 // TaskLinkDelivery is the only role that can participate in delivery acceptance.
 func TaskLinkDelivery() TaskLinkRole { return TaskLinkRole{name: "delivery"} }
 
@@ -88,20 +91,21 @@ func (s TaskLinkStore) GetLink(ctx context.Context, id string) (TaskLinkRow, err
 	return scanTaskLink(s.queries.QueryRow(ctx, `SELECT `+taskLinkColumns+` FROM task_links WHERE id = $1`, id))
 }
 
-// UpdateLink replaces a link's attributes and update time. A missing link returns pgx.ErrNoRows.
-func (s TaskLinkStore) UpdateLink(ctx context.Context, id string, attributes TaskLinkAttributes, at time.Time) (TaskLinkRow, error) {
+// UpdateLink replaces a link's attributes and update time within its owning task.
+// A missing link returns pgx.ErrNoRows.
+func (s TaskLinkStore) UpdateLink(ctx context.Context, taskID, id string, attributes TaskLinkAttributes, at time.Time) (TaskLinkRow, error) {
 	if err := attributes.Role.validate(); err != nil {
 		return TaskLinkRow{}, err
 	}
 	return scanTaskLink(s.queries.QueryRow(ctx, `UPDATE task_links SET source_extension = $2, role = $3,
 		delivery_state = $4, label = $5, url = $6, meta_json = COALESCE($7, '{}'::jsonb), updated_at = $8
-		WHERE id = $1 RETURNING `+taskLinkColumns, id, attributes.SourceExtension, attributes.Role.name,
-		attributes.DeliveryState, attributes.Label, attributes.URL, attributes.MetaJSON, at))
+		WHERE id = $1 AND task_id = $9 RETURNING `+taskLinkColumns, id, attributes.SourceExtension, attributes.Role.name,
+		attributes.DeliveryState, attributes.Label, attributes.URL, attributes.MetaJSON, at, taskID))
 }
 
-// DeleteLink removes a link by ID. A missing link returns pgx.ErrNoRows.
-func (s TaskLinkStore) DeleteLink(ctx context.Context, id string) error {
-	return s.queries.QueryRow(ctx, `DELETE FROM task_links WHERE id = $1 RETURNING id`, id).Scan(&id)
+// DeleteLink removes a link within its owning task. A missing link returns pgx.ErrNoRows.
+func (s TaskLinkStore) DeleteLink(ctx context.Context, taskID, id string) error {
+	return s.queries.QueryRow(ctx, `DELETE FROM task_links WHERE task_id = $1 AND id = $2 RETURNING id`, taskID, id).Scan(&id)
 }
 
 // ListForTask reads a task's links by ID order. A nil role includes every role.

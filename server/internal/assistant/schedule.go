@@ -1800,7 +1800,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.replyLoop(ctx)                    // questions the user looked at and left unanswered (agents_reply.go)
 	go s.nudgeLoop(ctx)                    // the Lark bot's cards left unanswered (the lark module's nudge.go)
 	go s.sourceReportLoop(ctx)             // the reports back to where a todo was asked (todo_source.go)
-	go s.remindLoop(ctx)                   // the todos' reminders (todo_plan.go)
+	s.startTodoReminders(ctx)              // the shared reminder loop (todo_plan.go)
 	go s.urgentLoop(ctx)                   // urgent calls' retries and reminders (urgent_call_loop.go)
 	go s.attentionLoop(ctx)                // the attention mode's end (attention.go)
 	go s.channelLoop(ctx)                  // the channels' runs that lost their watcher (channels.go)
@@ -1810,6 +1810,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
 	go s.viewActionLoop(ctx)               // durable card reply outbox
 	go s.pagesLoop(ctx)                    // the taps on pages and the pages' upkeep (pages_actions.go)
+	go s.rulebookViewLoop(ctx)             // the managed rulebooks' copies on computers (rulebook_materialize.go)
 	go s.acceptLoop(ctx)                   // "Please verify" cards that did not go out, and reminders each morning (acceptance.go)
 	go s.admissionQueueLoop(ctx)           // plan tasks the admission gate parked: timed retries until they start or time out (task_queue.go)
 	go s.placementFallbackLoop(ctx)        // plan tasks waiting for automatic machine placement (placement_queue.go)
@@ -2608,7 +2609,24 @@ func (s *Service) deliverScheduleFailure(ctx context.Context, t Task, run Schedu
 	default:
 		n.Title = title
 	}
-	_, err := s.pushResult(withCard(ctx, src), n)
+	res, err := s.pushResult(withCard(ctx, src), n)
+	if err == nil {
+		s.recordNotification(ctx, notificationEntry{
+			kind:       assistantwire.NotificationKindRoutinePush,
+			source:     src,
+			title:      n.Title,
+			body:       n.Body,
+			machineID:  n.DeviceID,
+			sessionID:  n.SessionID,
+			taskID:     t.ID,
+			taskTitle:  name,
+			runID:      run.ID,
+			runStatus:  assistantwire.NotificationRunStatus(run.Status),
+			space:      t.Space,
+			held:       res.Held,
+			heldReason: res.Reason,
+		})
+	}
 	return err == nil, err
 }
 
@@ -2700,8 +2718,22 @@ func (s *Service) tellWaitingSkip(ctx context.Context, t Task, m Device) {
 	if s.exitPolicy(ctx, name, t.RunSessionID, t.Space).Redact {
 		name, _ = s.redactedNotice(ctx, l, t.Space)
 	}
+	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
+	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
 	s.push(withCard(ctx, cardScheduleSkipped), Notification{Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
-		Title: i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name}), Body: i18n.T(l, "assistant-schedule.waiting_skipped_body")})
+		Title: skipTitle, Body: skipBody})
+	s.recordNotification(ctx, notificationEntry{
+		kind:      assistantwire.NotificationKindRoutinePush,
+		source:    cardScheduleSkipped,
+		title:     skipTitle,
+		body:      skipBody,
+		machineID: m.ID,
+		sessionID: t.RunSessionID,
+		taskID:    t.ID,
+		taskTitle: name,
+		runStatus: assistantwire.NotificationRunStatusSkipped,
+		space:     t.Space,
+	})
 }
 
 // waitKey names the wait session is in: the cards it waits on (their ids), else when it entered the state it is in.

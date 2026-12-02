@@ -129,6 +129,7 @@ import { StorageUsageSheet } from '../components/StorageUsageSheet';
 import { nativeLiveView } from '../platform/NativeLiveView';
 import { FloatingToastOverlay } from '../components/FloatingToastOverlay';
 import { ConversationTopicsHeaderBadge, ConversationTopicsSection } from '../components/ConversationTopicsSection';
+import { conversationTopicsStore } from '../models/ConversationTopicsStore';
 import { toastCenter } from '../models/ToastCenter';
 import { isHubStateKey } from '../core/StorageOwnership';
 import { sessionDisplayTitle } from '../core/SessionNaming';
@@ -370,7 +371,7 @@ struct Index {
       this.model.target() === this.model.target(row) && visible >= 0.99;
   }
   @Builder peerTitle(_main: boolean = false) {
-    Row({ space: Tokens.gap }) {
+    Row({ space: this.foldLayout.supportsInspector ? 0 : Tokens.gap }) {
       CapsuleSegmentButtonV2({ items: new SegmentButtonV2Items([
         { symbol: Symbols.persona, accessibilityText: tr('persona') },
         { symbol: Symbols.agents, accessibilityText: tr('agents') }]),
@@ -381,10 +382,16 @@ struct Index {
         itemSymbolFontSize: LengthMetrics.vp(Tokens.symbol),
         buttonBackgroundColor: ColorMetrics.resourceColor(Colors.control),
         itemMinHeight: LengthMetrics.vp(Tokens.touch), buttonMinHeight: LengthMetrics.vp(Tokens.touch) })
-        .width(Tokens.headerPeerIcons).id('shell.peer')
-      Blank().layoutWeight(1)
+        .width(this.foldLayout.supportsInspector && this.foldLayout.masterWidth < 290 ? Tokens.touch * 2 : Tokens.headerPeerIcons)
+        .flexShrink(0)
+        .id('shell.peer')
+      if (!this.foldLayout.supportsInspector) {
+        Blank().layoutWeight(1)
+      }
       this.shellMenu()
-    }.width('100%').height(this.headerHeight()).padding({ left: Tokens.page }).alignItems(VerticalAlign.Center)
+    }.width('100%').constraintSize({ minHeight: this.headerHeight() })
+      .justifyContent(this.foldLayout.supportsInspector ? FlexAlign.SpaceBetween : FlexAlign.Start)
+      .padding({ left: this.foldLayout.supportsInspector ? Tokens.spaceS : Tokens.page }).alignItems(VerticalAlign.Center)
   }
   private projectPlace(): boolean {
     return this.model.section === 4;
@@ -453,7 +460,7 @@ struct Index {
       PhoneSessionHeading({ model: this.detailModel, space: this.phoneSessionSpace, heading: this.phonePageName(), slim: true,
         expand: () => this.agentReadingHeader.reveal(this.readingHeaderOwner) }).layoutWeight(1)
       this.sessionMoreButton(true)
-    }.width('100%').height(AgentReadingHeader.slimHeight).padding({ left: Tokens.spaceM, right: Tokens.spaceM }).alignItems(VerticalAlign.Center)
+    }.width('100%').constraintSize({ minHeight: AgentReadingHeader.slimHeight }).padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 2, bottom: 2 }).alignItems(VerticalAlign.Center)
   }
   @Computed get floatingDraftHeader(): boolean {
     return this.fullHeightPhone() && this.phoneTop === 'session' && !!this.longDraftIdentity &&
@@ -563,28 +570,43 @@ struct Index {
   }
   @Builder placeButton(label:string,index:number,identity:string,action:() => void) {
     if (index === this.compactPeerIndex()) {
-      Button(tr(label),{type:ButtonType.Capsule}).width(this.peerSegmentWidth()).height(this.peerSegmentHeight()).padding({left:3,right:3})
-        .fontSize(Tokens.body).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Bold)
+      Button(tr(label),{type:ButtonType.Capsule}).width(this.peerSegmentWidth()).constraintSize({minHeight:this.peerSegmentHeight()}).padding({left:3,right:3})
+        .fontSize(Tokens.typeSize('buttonPrimary',this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+        .fontWeight(FontWeight.Bold)
         .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
         .fontColor(Colors.ink).backgroundColor(Color.Transparent).responseRegion({x:0,y:-4,width:'100%',height:this.peerSegmentHeight()+8})
         .accessibilitySelected(true).accessibilityDescription(index===1 && this.waitingAgentCount ? tr('needs_you')+' '+this.waitingAgentCount : '')
         .bindMenu(this.selectedPeerMenu(index)).id(identity)
     } else {
-      Button(tr(label),{type:ButtonType.Capsule}).width(this.peerSegmentWidth()).height(this.peerSegmentHeight()).padding({left:3,right:3})
-        .fontSize(Tokens.body).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Regular)
+      Button(tr(label),{type:ButtonType.Capsule}).width(this.peerSegmentWidth()).constraintSize({minHeight:this.peerSegmentHeight()}).padding({left:3,right:3})
+        .fontSize(Tokens.typeSize('buttonPrimary',this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+        .fontWeight(FontWeight.Regular)
         .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
         .fontColor(Colors.secondary).backgroundColor(Color.Transparent).responseRegion({x:0,y:-4,width:'100%',height:this.peerSegmentHeight()+8})
         .accessibilitySelected(false).accessibilityDescription(index===1 && this.waitingAgentCount ? tr('needs_you')+' '+this.waitingAgentCount : '')
         .onClick(action).id(identity)
     }
   }
-  private peerActionSize(): number { return PhoneStyle.formSize(Tokens.controlBar,57.7,this.environment.fontScale); }
+  private peerActionSize(): number { return PhoneStyle.formSize(Tokens.controlBar,this.environment.isCompactSlab ? 48 : 57.7,this.environment.fontScale); }
   private sessionActionSize(): number { return PhoneStyle.formSize(44,57.7,this.environment.fontScale); }
   private peerSegmentHeight(): number { return PhoneStyle.formSize(39.7,47.3,this.environment.fontScale); }
+  private hasCompactTopicsBadge(): boolean {
+    if (this.detailModel.selected.kind !== 'conversation') return false;
+    const convId = this.detailModel.selected.session || this.detailModel.selected.id;
+    if (!convId) return false;
+    if (!(this.phonePeer() && this.compactPeerIndex() === 0 || this.phoneTop === 'conversation')) return false;
+    const groupId = this.detailModel.profile.id || (this.detailModel.demo ? 'demo' : '');
+    return conversationTopicsStore.cell(groupId, convId).badge.shown;
+  }
   private peerSegmentWidth(): number {
     const paletteReserve = this.phonePeer() && this.model.profile.id ? this.peerActionSize() + 6 : 0;
-    const room = (this.phoneWidth - 2 * this.peerActionSize() - 64 - paletteReserve) / 2;
-    return Math.max(48, Math.min(PhoneStyle.formSize(98,114,this.environment.fontScale), room));
+    const topicsReserve = this.hasCompactTopicsBadge() ? 52 : 0;
+    const room = (this.phoneWidth - 2 * this.peerActionSize() - 64 - paletteReserve - topicsReserve) / 2;
+    return Math.max(44, Math.min(PhoneStyle.formSize(98,114,this.environment.fontScale), room));
   }
   private drawerWidth(): number { return Math.min(380, Math.max(1,this.phoneWidth * 0.82)); }
   @Monitor('spacesShown') drawerStateChanged(): void {
@@ -890,7 +912,7 @@ struct Index {
   }
   @Builder compactPlaces() {
     Column() {
-      Row({space: 6}) {
+      Row({space: this.environment.isCompactSlab ? 4 : 6}) {
         ForEach([this.phoneAtRoot ? 'root' : 'back'],(role:string) => {
           if (role === 'root') {
             if (this.phonePeer()) {
@@ -901,7 +923,7 @@ struct Index {
                   if (this.shellHasInboxAction) Circle().width(12).height(12).fill(Colors.needs)
                     .stroke(Colors.canvas).strokeWidth(2).offset({x:-4,y:-4}).accessibilityLevel('no')
                 }
-              }.width(this.peerActionSize()).height(this.peerActionSize()).padding(0).backgroundColor(Color.Transparent)
+              }.width(this.peerActionSize()).height(this.peerActionSize()).padding(0).backgroundColor(Color.Transparent).flexShrink(0)
                 .accessibilityText(tr('conversation_spaces'))
                 .onClick(() => { this.drawerSearching = false; this.spacesShown = true; }).id('shell.spaces')
             } else {
@@ -930,7 +952,12 @@ struct Index {
             Stack({alignContent: Alignment.TopEnd}) {
               this.placeButton('agents', 1, 'shell.agents', () => this.browsePeer(1))
               if (this.waitingAgentCount>0) {
-                Text(this.waitingAgentCount>99 ? '99+' : String(this.waitingAgentCount)).fontSize(10.5).maxFontScale(1.2)
+                Text(this.waitingAgentCount>99 ? '99+' : String(this.waitingAgentCount))
+                  .fontSize(Tokens.typeSize('badge',this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('badge'))
+                  .maxFontScale(Tokens.typeMaxScale('badge'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .maxLines(1)
                   .fontWeight(FontWeight.Bold).fontColor(Colors.onAction).textAlign(TextAlign.Center)
                   .constraintSize({minWidth:16,minHeight:16}).padding({left:4,right:4}).borderRadius(9)
                   .backgroundColor(Colors.action).border({width:1.5,color:Colors.canvas,radius:9})
@@ -939,7 +966,7 @@ struct Index {
               }
             }
             }
-          }.padding(4).borderRadius((this.peerSegmentHeight()+8)/2)
+          }.padding(4).borderRadius((this.peerSegmentHeight()+8)/2).flexShrink(1)
             .backgroundColor(Colors.styleID==='beautiful' ? Colors.beautifulSegmentSurface : Colors.surface)
             .border({width:PhoneStyle.surfaceEdgeWidth(.5),color:Colors.styleID==='beautiful' ? Colors.beautifulSegmentRim : Colors.styleEdge || Colors.divider,radius:(this.peerSegmentHeight()+8)/2})
             .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -948,11 +975,15 @@ struct Index {
           PhoneSessionHeading({model:this.detailModel,space:this.phoneSessionSpace,heading:this.phonePageName(),
             onSheetChange:(shown:boolean) => this.agentReadingHeader.overlay(this.readingHeaderOwner,'info',shown)}).layoutWeight(1)
         } else if (this.phoneTop && !this.phoneLargeTitle()) {
-          Text(this.phonePageName()).layoutWeight(1).fontSize(17).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+          Text(this.phonePageName()).layoutWeight(1).flexShrink(1)
+            .fontSize(Tokens.typeSize('navTitle',this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('navTitle'))
+            .maxFontScale(Tokens.typeMaxScale('navTitle'))
+            .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
             .textAlign(TextAlign.Center).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         } else Blank().layoutWeight(1)
         if (this.compactPaletteOnRight()) {
-          Row({ space: 6 }) {
+          Row({ space: this.environment.isCompactSlab ? 4 : 6 }) {
             if (this.detailModel.selected.kind === 'conversation' && (this.detailModel.selected.session || this.detailModel.selected.id) &&
               (this.phonePeer() && this.compactPeerIndex() === 0 || this.phoneTop === 'conversation')) {
               ConversationTopicsHeaderBadge({
@@ -968,9 +999,9 @@ struct Index {
               this.quickPaletteButton(this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar)
             }
             PhoneIconButton({symbol: this.phonePeer() || this.model.section === 0 ? Symbols.edit : Symbols.plus, label: tr(this.model.section === 0 ? 'new_chat' : 'new_agent'), identity:'shell.new', controlDiameter:this.phonePeer() ? this.peerActionSize() : PhoneStyle.bar, action:() => this.startFromPlace()})
-          }.alignItems(VerticalAlign.Center)
+          }.alignItems(VerticalAlign.Center).flexShrink(0)
         } else if (this.compactChatMenu(this.phoneTop) && !this.mainDestination(this.phoneTop,this.phoneParam)) {
-          Row({ space: 6 }) {
+          Row({ space: this.environment.isCompactSlab ? 4 : 6 }) {
             if (this.detailModel.selected.kind === 'conversation' && (this.detailModel.selected.session || this.detailModel.selected.id)) {
               ConversationTopicsHeaderBadge({
                 model: this.detailModel,
@@ -982,7 +1013,7 @@ struct Index {
               })
             }
             this.compactSessionMore()
-          }.alignItems(VerticalAlign.Center)
+          }.alignItems(VerticalAlign.Center).flexShrink(0)
         } else if (this.phoneTop === 'resources' && this.phoneParam === 'todo') {
           PhoneIconButton({symbol:Symbols.plus, label:tr('phone_todo_new'), tint:Colors.link, identity:'todos.add',
             action:() => { if (this.activeChild===this.childKey('resources','todo')) this.todoCreateRevision++; }})
@@ -993,13 +1024,17 @@ struct Index {
         } else if (this.activeChild && this.destinationMenuItems(this.shownName, this.shownParam).length) {
           this.destinationMenus(this.shownName, this.shownParam)
         } else if (this.phoneTop && !this.phoneLargeTitle()) Blank().width(PhoneStyle.bar)
-      }.width('100%').constraintSize({minHeight:50}).padding({left:16,right:16,top:this.phonePeer() || this.phoneTop === 'session' || this.phoneToolParent ? 2 : 3,
+      }.width('100%').constraintSize({minHeight:50}).padding({left:this.environment.isCompactSlab ? 12 : 16,right:this.environment.isCompactSlab ? 12 : 16,top:this.phonePeer() || this.phoneTop === 'session' || this.phoneToolParent ? 2 : 3,
         bottom:this.phoneTop === 'session' || this.phoneToolParent ? 6 : 3}).alignItems(VerticalAlign.Center)
       if ((this.phoneTop === 'session' || this.phoneToolParent) && this.activeChild && this.targetReady(this.phoneTop,this.phoneParam) && this.detailModel.selected.machine) {
         SessionSpaceTabs({space:this.phoneSessionSpace,model:this.detailModel,
           onSheetChange:(shown:boolean) => this.agentReadingHeader.overlay(this.readingHeaderOwner,'siblings',shown),onOpenSpace:(key:string) => this.openSessionSpace(key),onPick:(key:string,from:string,id:string) => this.switchSessionTab(key,from,id)})
       }
-      if (this.phoneLargeTitle()) Text(this.phonePageName()).fontSize(PhoneStyle.title).maxFontScale(Tokens.chromeFontMaxScale).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+      if (this.phoneLargeTitle()) Text(this.phonePageName())
+        .fontSize(Tokens.typeSize('largeTitle',this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('largeTitle'))
+        .maxFontScale(Tokens.typeMaxScale('largeTitle'))
+        .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
         .width('100%').maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).padding({left:PhoneStyle.page,right:PhoneStyle.page,top:4,bottom:8}).id('shell.page_title')
     }.width('100%').backgroundColor(this.floatingProjectHeader || this.floatingDraftHeader ? Color.Transparent :
       this.compactHeaderUsesCanvas() ? Colors.canvas : Colors.grouped)
@@ -1389,6 +1424,7 @@ struct Index {
     .width(diameter)
     .height(diameter)
     .padding(0)
+    .flexShrink(0)
     .responseRegion({
       x: diameter < 44 ? (diameter - 44) / 2 : 0,
       y: diameter < 44 ? (diameter - 44) / 2 : 0,
@@ -2530,13 +2566,13 @@ struct Index {
     ];
   }
   @Builder shellMenu() {
-    Row({ space: this.foldLayout.supportsInspector ? Tokens.spaceSm : Tokens.spaceS }) {
+    Row({ space: this.foldLayout.supportsInspector ? Tokens.spaceXs : Tokens.spaceS }) {
       if (!this.rail() && this.model.profile.id) {
         this.quickPaletteButton(this.foldLayout.supportsInspector ? 32 : 36, true)
       }
       if (!this.rail()) ForEach(this.menus(), (item: NavigationMenuItem, index: number) => {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(index === 0 ? Symbols.plus : Symbols.spaces).fontSize(Tokens.symbolFont).fontColor([Colors.ink]) }
-          .width(this.foldLayout.supportsInspector ? 32 : 36).height(this.foldLayout.supportsInspector ? 32 : 36).padding(0)
+          .width(this.foldLayout.supportsInspector ? 32 : 36).height(this.foldLayout.supportsInspector ? 32 : 36).padding(0).flexShrink(0)
           .backgroundColor(Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface)
           .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.styleEdge || Colors.hairlineGlass, radius: (this.foldLayout.supportsInspector ? 32 : 36) / 2 })
@@ -2547,7 +2583,7 @@ struct Index {
       if (!this.rail() && this.wide() && this.foldLayout.supportsInspector) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.info_circle')).fontSize(Tokens.symbolFont).fontColor([this.showFoldInspector() ? Colors.link : Colors.ink])
-        }.width(32).height(32).padding(0)
+        }.width(32).height(32).padding(0).flexShrink(0)
           .responseRegion(ButtonStyles.touchRegion(32))
           .backgroundColor(this.showFoldInspector() ? Colors.selection : (Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface))
           .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
@@ -2557,7 +2593,7 @@ struct Index {
           .onClick(() => this.toggleFoldInspector())
           .id('shell.fold.inspector')
       }
-    }.height(this.headerHeight()).alignItems(VerticalAlign.Center).padding({ right: this.foldLayout.supportsInspector ? 10 : Tokens.page })
+    }.constraintSize({ minHeight: this.headerHeight() }).alignItems(VerticalAlign.Center).padding({ right: this.foldLayout.supportsInspector ? Tokens.spaceS : Tokens.page }).flexShrink(0)
   }
   @Builder navigationMenus(name: string, param: Object) {
     if (this.wide()) this.destinationMenus(name, param)
@@ -2811,13 +2847,19 @@ struct Index {
         }
         Column({space:2}) {
           Row({space:4}) {
-            Text(row.title || row.id).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale)).fontWeight(600).fontColor($r('app.color.persona_switcher_ink'))
+            Text(row.title || row.id).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale))
+              .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontWeight(600).fontColor($r('app.color.persona_switcher_ink'))
               .lineHeight(String(PhoneStyle.formSize(20.33,27.67,this.environment.fontScale))+'vp').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
             if (row.id === this.model.rosterDefaultId && this.drawerHasMultipleInstalled && !row.isInstallingManager())
-              Text(tr('admin_default')).fontSize(Tokens.interfaceFontVp(11,this.environment.fontScale)).fontColor(this.assistantMenuTint())
+              Text(tr('admin_default')).fontSize(Tokens.interfaceFontVp(11,this.environment.fontScale))
+                .minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
+                .fontColor(this.assistantMenuTint())
                 .maxLines(1).padding({left:4,right:4}).borderRadius(4).backgroundColor(Colors.control)
           }
-          if (this.managerLine(row)) Text(this.managerLine(row)).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontColor(Colors.secondary)
+          if (this.managerLine(row)) Text(this.managerLine(row)).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale))
+            .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             .lineHeight(String(PhoneStyle.formSize(14.33,21.67,this.environment.fontScale))+'vp').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (row.id === this.model.profile.manager) SymbolGlyph(Symbols.check).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale))
@@ -2838,9 +2880,10 @@ struct Index {
             .fontColor([create ? this.assistantMenuTint() : $r('app.color.persona_switcher_ink')])
         }
         Text(tr(create ? 'phone_new_assistant' : 'phone_manage_assistants') + (create ? '' : '…')).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale))
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .fontWeight(create ? 600 : FontWeight.Normal).fontColor(create ? this.assistantMenuTint() : $r('app.color.persona_switcher_ink'))
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      }.width('100%').padding({left:8,right:8}).height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
+      }.width('100%').padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.sidebarMetric(44,this.environment.fontScale)})
     }.width('100%').padding(0).backgroundColor(Color.Transparent)
       .onClick(() => this.assistantMenuAction(scope,create ? 'phone_new_assistant' : 'managers'))
       .id(create ? 'spaces.new_assistant' : 'spaces.manage_assistants')
@@ -2878,11 +2921,11 @@ struct Index {
           }
           Column({ space: 1 }) {
             Row({ space: 4 }) {
-              Text(row.title || row.id).fontSize(18).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+              Text(row.title || row.id).fontSize(18).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
               SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%')
-            if (this.managerLine(row)) Text(this.managerLine(row)).fontSize(13).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.secondary)
+            if (this.managerLine(row)) Text(this.managerLine(row)).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) })
@@ -2925,10 +2968,20 @@ struct Index {
     if (this.matchesDrawer(this.spaceTitle(kind))) ListItem() {
       Row({ space: 16 }) {
         SymbolGlyph(this.spaceSymbol(kind)).fontSize(String(this.drawerMetric(this.wide() ? 20 : 22))+'vp').fontColor([Colors.ink]).width(this.drawerMetric(24))
-        Text(this.spaceTitle(kind)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+        Text(this.spaceTitle(kind))
+          .fontSize(Tokens.typeSize('bodyUi',this.wide() ? Tokens.isCompactWidth(this.foldLayout.masterWidth) : this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
         if ((kind === 'inbox' || kind === 'todo') && this.placeCount(kind) > 0) {
-          Text(this.placeCount(kind)>99 ? '99+' : String(this.placeCount(kind))).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium)
+          Text(this.placeCount(kind)>99 ? '99+' : String(this.placeCount(kind)))
+            .fontSize(Tokens.typeSize('caption',this.wide() ? Tokens.isCompactWidth(this.foldLayout.masterWidth) : this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link).padding({left:6,right:6,top:2,bottom:2}).backgroundColor(Colors.control).borderRadius(16)
+            .maxLines(1)
             .accessibilityText(String(this.placeCount(kind))).id('spaces.count.' + kind)
         }
       }.padding({left:12,right:12,top:4,bottom:4}).constraintSize({minHeight:this.drawerMetric(44)}).width('100%')
@@ -2942,7 +2995,7 @@ struct Index {
       if (!this.wide() && !this.drawerSearching) {
         Row({ space: 8 }) {
           if (this.drawerManager) this.assistantHeading(this.drawerManager)
-          else Text(tr('persona')).fontSize(27).maxFontScale(Tokens.interfaceScaleFor(27)).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+          else Text(tr('persona')).fontSize(27).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.interfaceScaleFor(27)).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
           PhoneIconButton({symbol: $r('sys.symbol.magnifyingglass'), label:tr('search'), identity:'spaces.search_toggle', controlDiameter:this.drawerMetric(46),
             action:() => { if (this.drawerAcceptsTap()) { this.drawerSearch = ''; this.drawerSearching = true; } }})
         }.width('100%').padding({left:24,right:24,top:8,bottom:8})
@@ -2970,7 +3023,7 @@ struct Index {
         if (!this.wide()) this.drawerDivider()
         if (this.wide()) this.spaceRow('settings')
         if (this.directionRowBindings.length) ListItem() {
-          Text(tr('phone_sidebar_directions')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium)
+          Text(tr('phone_sidebar_directions')).fontSize(13).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary).width('100%').padding({left:13,top:12,bottom:4}).id('spaces.directions')
         }
         ForEach(this.directionRowBindings, (binding: BoundRow<ResourceRow>) => {
@@ -2978,7 +3031,7 @@ struct Index {
         }, (binding: BoundRow<ResourceRow>) => binding.key)
         if (this.conversationRowBindings.length) ListItem() {
           Row() {
-            Text(tr('phone_drawer_recent')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary).layoutWeight(1)
+            Text(tr('phone_drawer_recent')).fontSize(13).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(FontWeight.Medium).fontColor(Colors.secondary).layoutWeight(1)
             SymbolGlyph(this.recentExpanded ? Symbols.down : Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
           }.width('100%').constraintSize({minHeight:this.wide() ? 44 : PhoneStyle.formSize(35.7,43,this.environment.fontScale)}).padding({left:12,right:12,top:this.wide() ? 6 : 16,bottom:4}).onClick(() => { if (this.drawerAcceptsTap()) this.recentExpanded = !this.recentExpanded; }).id('spaces.recent')
         }
@@ -2986,35 +3039,35 @@ struct Index {
           this.drawerChat(binding,'spaces.recent.')
         }, (binding: BoundRow<ResourceRow>) => binding.key)
         ListItem() {
-          Row() { Text(tr('flow_all_chats')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1); SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary]) }
+          Row() { Text(tr('flow_all_chats')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1); SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary]) }
             .width('100%').constraintSize({minHeight:this.drawerMetric(44)}).padding({left:12,right:12})
         }.onClick(() => { if (this.drawerAcceptsTap()) { this.spacesShown = false; this.autoChatsSheetShown = true; } }).id('spaces.all_chats')
         if (this.model.connected) {
           ListItem() {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.square_stack_3d')).fontSize('16vp').fontColor([Colors.link])
-              Text(tr('spaces_title')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+              Text(tr('spaces_title')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) }).padding({ left: 12, right: 12 })
           }.onClick(() => { if (this.drawerAcceptsTap()) { this.spacesShown = false; this.spacesSheetShown = true; } }).id('spaces.domain_spaces')
           ListItem() {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.pin')).fontSize('16vp').fontColor([Colors.working])
-              Text(tr('directions_title')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+              Text(tr('directions_title')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) }).padding({ left: 12, right: 12 })
           }.onClick(() => { if (this.drawerAcceptsTap()) { this.spacesShown = false; this.directionsSheetShown = true; } }).id('spaces.directions_sheet')
           ListItem() {
             Row({ space: 10 }) {
               SymbolGlyph(Symbols.search).fontSize('16vp').fontColor([Colors.link])
-              Text(tr('assistant_full_search_title')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+              Text(tr('assistant_full_search_title')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) }).padding({ left: 12, right: 12 })
           }.onClick(() => { if (this.drawerAcceptsTap()) { this.spacesShown = false; this.fullSearchSheetShown = true; } }).id('spaces.full_search')
           ListItem() {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.checkmark_shield')).fontSize('16vp').fontColor([Colors.ai])
-              Text(tr('standing_auth_title')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+              Text(tr('standing_auth_title')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) }).padding({ left: 12, right: 12 })
           }.onClick(() => { if (this.drawerAcceptsTap()) { this.spacesShown = false; this.standingAuthSheetShown = true; } }).id('spaces.standing_auth')
@@ -3023,7 +3076,7 @@ struct Index {
           ListItem() {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.star')).fontSize('16vp').fontColor([Colors.working])
-              Text(tr('starred_messages')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+              Text(tr('starred_messages')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) }).padding({ left: 12, right: 12 })
           }.onClick(() => { if (this.drawerAcceptsTap()) { this.spacesShown = false; this.starredSheetShown = true; } }).id('spaces.starred')
@@ -3032,10 +3085,10 @@ struct Index {
           ListItem() {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.archivebox')).fontSize('16vp').fontColor([Colors.secondary])
-              Text(tr('archived_chats')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
+              Text(tr('archived_chats')).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
               if (this.model.conversations.filter((row: ResourceRow) => Wire.bool(row.data(), 'archived')).length > 0) {
                 Text(String(this.model.conversations.filter((row: ResourceRow) => Wire.bool(row.data(), 'archived')).length))
-                  .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+                  .fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
               }
               SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({ minHeight: this.drawerMetric(44) }).padding({ left: 12, right: 12 })
@@ -3044,8 +3097,8 @@ struct Index {
         if (this.mergedPhone() && this.drawerAgentRows.length) {
           ListItem() {
             Row() {
-              Text(tr('agents')).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontWeight(FontWeight.Bold).fontColor(Colors.secondary).layoutWeight(1)
-              Text(String(this.drawerAgentRows.length)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+              Text(tr('agents')).fontSize(14).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Bold).fontColor(Colors.secondary).layoutWeight(1)
+              Text(String(this.drawerAgentRows.length)).fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
               SymbolGlyph(this.drawerAgentsExpanded ? Symbols.down : Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.width('100%').constraintSize({minHeight:44}).padding({left:13,right:14}).onClick(() => { if (this.drawerAcceptsTap()) this.drawerAgentsExpanded = !this.drawerAgentsExpanded; }).id('spaces.agent_group')
           }
@@ -3054,8 +3107,8 @@ struct Index {
               Row({space:8}) {
                 SymbolGlyph(Symbols.agent).fontSize('16vp').fontColor([Colors.secondary])
                 Column({space:2}) {
-                  Text(r.title || tr('agents')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-                  Text(Wire.text(r.data(),'last_text') || r.path).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                  Text(r.title || tr('agents')).fontSize(15).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                  Text(Wire.text(r.data(),'last_text') || r.path).fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               }.padding({left:15,right:12,top:5,bottom:5}).width('100%').constraintSize({minHeight:42})
             }.onClick(() => { if (this.drawerAcceptsTap()) this.openPickedChat(r); }).accessibilityGroup(true).id('spaces.agent')
@@ -3070,9 +3123,13 @@ struct Index {
           Button({type:ButtonType.Capsule}) {
             Row({space:6}) {
               SymbolGlyph(Symbols.edit).fontSize('16vp').fontColor([Colors.onAction])
-              Text(tr('phone_new_chat_title')).fontSize(15).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+              Text(tr('phone_new_chat_title')).fontSize(15)
+                .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                .maxFontScale(Tokens.navigationTextMaxScale)
+                .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                .fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
             }
-          }.height(this.drawerMetric(46)).padding({left:24,right:24}).backgroundColor(Colors.action).accessibilityText(tr('phone_new_chat_title'))
+          }.constraintSize({minHeight:this.drawerMetric(46)}).padding({left:24,right:24,top:8,bottom:8}).backgroundColor(Colors.action).accessibilityText(tr('phone_new_chat_title'))
             .onClick(() => { if (!this.drawerAcceptsTap()) return; this.spacesShown = false; if (this.model.section !== 0) this.changeSection(0); this.newConversation(); }).id('spaces.new')
           Blank().layoutWeight(1)
           PhoneIconButton({symbol:Symbols.gear,label:tr('settings'),identity:'spaces.settings',controlDiameter:this.drawerMetric(46),action:() => { if (this.drawerAcceptsTap()) this.openSpace('settings'); }})
@@ -3275,15 +3332,24 @@ struct Index {
     Row({ space: Tokens.inset }) {
       SymbolGlyph(Symbols.spaces).fontSize(Tokens.symbolFont).fontColor([Colors.secondary]).width(Tokens.symbol)
       Column({ space: Tokens.fine }) {
-        Text(binding.value.title || binding.value.id).fontSize(Tokens.body).fontColor(Colors.ink).width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (showDetail && this.conversationDetail(binding.value)) Text(this.conversationDetail(binding.value)).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(binding.value.title || binding.value.id)
+          .fontSize(Tokens.typeSize('bodyUi',Tokens.isCompactWidth(this.foldLayout.masterWidth)))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.ink).width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (showDetail && this.conversationDetail(binding.value)) Text(this.conversationDetail(binding.value))
+          .fontSize(Tokens.typeSize('secondary',Tokens.isCompactWidth(this.foldLayout.masterWidth)))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontColor(Colors.secondary).width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset }).constraintSize({ minHeight: Tokens.touch }).width('100%')
   }
   @Builder state() {
     if (this.model.busy) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
     if (this.model.error) {
-      ListItem() { Text(trError(this.model.error)).fontSize(Tokens.meta).padding(Tokens.page) }
+      ListItem() { Text(trError(this.model.error)).fontSize(Tokens.typeSize('secondary',Tokens.isCompactWidth(this.foldLayout.masterWidth))).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).padding(Tokens.page) }
     }
   }
   private retryRoot(): void {
@@ -3292,7 +3358,7 @@ struct Index {
     else this.model.foregrounded();
   }
   @Builder connectionState() {
-    Row({ space: Tokens.gap }) { Text(trError(this.model.error)).fontSize(Tokens.meta).layoutWeight(1)
+    Row({ space: Tokens.gap }) { Text(trError(this.model.error)).fontSize(Tokens.typeSize('secondary',Tokens.isCompactWidth(this.foldLayout.masterWidth))).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).layoutWeight(1)
       Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.retryRoot())
     }.padding(Tokens.inset)
   }
@@ -3300,7 +3366,7 @@ struct Index {
     List({ space: Tokens.section }) {
       if (this.model.error) ListItem() { this.connectionState() }
       ListItemGroup() {
-      ListItem() { Row({ space: Tokens.inset }) { Image(this.look.avatarUri || $r('app.media.foreground')).width(Tokens.symbol).height(Tokens.symbol).objectFit(ImageFit.Contain); Text(tr('main_chat')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1) }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset }).constraintSize({ minHeight: Tokens.header }).width('100%') }.selectable(true).selected(this.chatSelectionShown('conversation') && this.detailModel === this.model && this.detailModel.selected.id === this.model.mainId && this.detailModel.selected.kind === 'conversation' && (!this.model.mainMachineId || this.detailModel.selected.machine === this.model.mainMachineId))
+      ListItem() { Row({ space: Tokens.inset }) { Image(this.look.avatarUri || $r('app.media.foreground')).width(Tokens.symbol).height(Tokens.symbol).objectFit(ImageFit.Contain); Text(tr('main_chat')).fontSize(Tokens.typeSize('bodyUi',Tokens.isCompactWidth(this.foldLayout.masterWidth))).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1) }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset }).constraintSize({ minHeight: Tokens.header }).width('100%') }.selectable(true).selected(this.chatSelectionShown('conversation') && this.detailModel === this.model && this.detailModel.selected.id === this.model.mainId && this.detailModel.selected.kind === 'conversation' && (!this.model.mainMachineId || this.detailModel.selected.machine === this.model.mainMachineId))
         .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => { this.mainRowVisible = visible ? ratio : 0; const row = new ResourceRow(this.model.mainId, '', 'conversation'); row.manager = this.model.profile.manager; row.machine = this.model.mainMachineId; row.session = row.id; if (row.id && row.machine) { this.rowVisibility.set(this.model.scope() + this.model.target(row), visible ? ratio : 0); this.visibilityEpoch++; } })
         .onDisAppear(() => this.mainRowVisible = 0).onClick(() => this.openMain()).id('persona.main')
       ForEach(this.conversationRowBindings, (binding: BoundRow<ResourceRow>) => {
@@ -3518,7 +3584,12 @@ struct Index {
         Text(this.phoneSettingsPage === 'machines' ? this.phoneSettingsMachineTitle :
           this.phoneSettingsPage==='phone_inbox_sources' ? this.inboxSourcesNav.title || tr('phone_inbox_sources') :
           this.phoneSettingsPage === 'appearance' ? '' : this.phoneSettingsPage === 'phone_language_options' ? tr('language') : this.phoneSettingsPage ? tr(this.settingsLabel(this.phoneSettingsPage)) : tr('settings'))
-          .layoutWeight(1).textAlign(TextAlign.Center).fontSize(18).maxFontScale(Tokens.interfaceScaleFor(18)).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+          .layoutWeight(1).textAlign(TextAlign.Center)
+          .fontSize(Tokens.typeSize('navTitle',this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('navTitle'))
+          .maxFontScale(Tokens.typeMaxScale('navTitle'))
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+          .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
         Blank().width(PhoneStyle.bar)
       }.width('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page,top:16,bottom:10})
       if (this.phoneSettingsPage === 'machines') {
@@ -3794,9 +3865,9 @@ struct Index {
   }
   @Builder workspaceSheet() {
     List() {
-      ForEach(this.model.profiles, (profile: HubProfile) => { ListItem() { Text(profile.name).padding(Tokens.page) }
+      ForEach(this.model.profiles, (profile: HubProfile) => { ListItem() { Text(profile.name).fontSize(Tokens.typeSize('bodyUi',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).padding(Tokens.page) }
         .onClick(() => { this.model.selectProfile(profile); this.showSheet = false; }) }, (profile: HubProfile) => profile.id)
-      ForEach(this.model.managers, (manager: ResourceRow) => { ListItem() { Text(manager.title).padding(Tokens.page) }
+      ForEach(this.model.managers, (manager: ResourceRow) => { ListItem() { Text(manager.title).fontSize(Tokens.typeSize('bodyUi',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).padding(Tokens.page) }
         .onClick(() => { this.model.selectManager(manager.id); this.showSheet = false; }) }, (manager: ResourceRow) => manager.id)
       ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('connect')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('connect', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('connect')).bindTips(tr('connect')).onClick(() => { this.showSheet = false; this.openSheet('connect'); }) }
     }.width('100%')
@@ -3822,7 +3893,7 @@ struct Index {
         }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('scan_qr')).enabled(!this.scanning && !this.model.busy).onClick(() => this.scanPairing()).id('pair.scan')
       }.width('100%')
       TextInput({ text: this.pairCode, placeholder: tr('pair_code') }).type(InputType.Password).onChange((value: string) => this.pairCode = value).id('pair.code')
-      if (this.model.error) Text(trError(this.model.error)).fontColor($r('app.color.persona_danger'))
+      if (this.model.error) Text(trError(this.model.error)).fontSize(Tokens.typeSize('secondary',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('app.color.persona_danger'))
       Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('verify')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('verify', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('verify')).bindTips(tr('verify')).enabled(!!this.address.trim() && (!!this.pairCode.trim() || isPairingAddress(this.address.trim())) && !this.model.busy).onClick(() => this.connect()).id('pair.verify').alignSelf(ItemAlign.End)
     }.padding(Tokens.page).width('100%')
   }
@@ -3995,16 +4066,16 @@ struct Index {
   }
   @Builder agentSectionTitle(key: string, followsGroup: boolean) {
     Row() {
-      Text(tr(key)).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontWeight(600).fontColor(Colors.secondary)
+      Text(tr(key)).fontSize(16).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.interfaceScaleFor(16)).fontWeight(600).fontColor(Colors.secondary)
         .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-    }.width('100%').height(this.agentSize(40.33,47.67)).padding({left:20,right:20,top:10})
+    }.width('100%').constraintSize({minHeight:this.agentSize(40.33,47.67)}).padding({left:20,right:20,top:10,bottom:4})
       .margin({top:followsGroup ? 17.67 : 0}).id('agent.section.'+key)
   }
   @Builder workspaceOption() {
     Row({space:12}) {
-      Text(tr('workspace')).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
+      Text(tr('workspace')).fontSize(17).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
         .layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-      Text(this.launchRowDetail('workspace')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
+      Text(this.launchRowDetail('workspace')).fontSize(15).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
         .constraintSize({maxWidth:'60%'}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
       if (!this.agentWorktree) PhoneOutlineIcon({name:'forward',iconScale:this.agentSize(1,1.35),color:Colors.secondary}).opacity(0.55).id('agent.chevron.workspace')
     }.width('100%').constraintSize({minHeight:this.agentSize(52.33,59.33)}).padding({left:20,right:20})
@@ -4027,9 +4098,9 @@ struct Index {
         }
       }.width(this.agentSize(key==='preset' ? 30 : 21,key==='preset' ? 38 : 29)).id('agent.row_icon.'+key)
       Column({space:2}) {
-        Text(this.launchRowTitle(key)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17))
+        Text(this.launchRowTitle(key)).fontSize(17).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.interfaceScaleFor(17))
           .fontWeight(key==='folder' ? 600 : 400).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-        if (this.launchRowDetail(key)) Text(this.launchRowDetail(key)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+        if (this.launchRowDetail(key)) Text(this.launchRowDetail(key)).fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).ellipsisMode(key==='folder' ? EllipsisMode.START : EllipsisMode.END)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (key === 'model' && this.launchChoices.locked) {
@@ -4060,13 +4131,13 @@ struct Index {
         .fontSize(Tokens.interfaceFontVp(18,this.environment.fontScale)).fontColor([this.directory === choice.id ? Colors.link : Colors.secondary])
         .width(this.agentSize(20,27))
       Column({space:2}) {
-        Text(choice.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
+        Text(choice.title).fontSize(17).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Text(this.agentPathLabel(choice.id.substring(0,choice.id.lastIndexOf('/')) || '/')).fontSize(12)
-          .maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1)
+          .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1)
           .textOverflow({overflow:TextOverflow.Ellipsis}).ellipsisMode(EllipsisMode.START)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      if (this.recentUsed(choice)) Text(this.recentUsed(choice)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+      if (this.recentUsed(choice)) Text(this.recentUsed(choice)).fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).constraintSize({maxWidth:'40%'}).id('agent.recent_directory.time')
     }.width('100%').constraintSize({minHeight:this.agentSize(66.67,81.33)}).padding({left:20,right:20,top:12,bottom:12})
       .accessibilityGroup(true).accessibilitySelected(this.directory === choice.id)
@@ -4152,8 +4223,8 @@ struct Index {
           Blank().layoutWeight(1)
           Circle().width(7).height(7).fill(this.agentMachineOnline(row) ? Colors.positive : Colors.secondary)
         }.width('100%')
-        Text(row.title || row.id).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-        Text(this.machineChoiceDetail(row)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).id('agent.machine_detail.'+row.id)
+        Text(row.title || row.id).fontSize(15).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        Text(this.machineChoiceDetail(row)).fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).id('agent.machine_detail.'+row.id)
       }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
     }.width(this.agentSize(144,181.67)).height(this.machineCardHeight(row)).padding(0).borderRadius(14)
       .backgroundColor(this.sameMachine(row,this.chosenAgentMachine()) ? Colors.selection : Colors.subtle)
@@ -4171,16 +4242,17 @@ struct Index {
   }
   @Builder agentStartFooter() {
     Column({space:Tokens.gap}) {
-      if (this.startFailure) Text(trError(this.startFailure)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14))
+      if (this.startFailure) Text(trError(this.startFailure)).fontSize(14).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(14))
         .fontColor(Colors.danger).width('100%').padding(8).backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius).id('agent.error')
         .onAreaChange((_old:Area,current:Area) => {
           const height=Number(current.height);
           if (Number.isFinite(height) && height >= 0) this.agentErrorHeight=height;
         })
       Button(tr(this.creatingAgent || this.agentModel.operationBlocked('/api/v1/sessions') ? this.createAgentKey() : 'flow_start_chat'),{type:ButtonType.Capsule})
-        .height(this.agentStartButtonHeight()).width('100%').backgroundColor(Colors.action).fontColor(Colors.onAction)
+        .constraintSize({minHeight:this.agentStartButtonHeight()}).width('100%').backgroundColor(Colors.action).fontColor(Colors.onAction)
         .borderWidth(Colors.systemControls ? 0.67 : 0).borderColor(Colors.prominentRim)
-        .fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(FontWeight.Medium)
+        .fontSize(17).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(FontWeight.Medium)
+        .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
         .hitTestBehavior(HitTestMode.Block).enabled(this.canStartAgent()).onClick(() => this.createAgent()).id('agent.create')
     }.width('100%').height('100%').justifyContent(FlexAlign.End)
       .padding({left:24,right:24,top:7,bottom:this.agentActionBottom()}).hitTestBehavior(HitTestMode.Transparent)
@@ -4199,7 +4271,7 @@ struct Index {
             .width(PhoneStyle.bar).height(PhoneStyle.bar).padding(0).backgroundColor(Colors.sheetCard)
             .border({width:0.5,color:Colors.divider,radius:PhoneStyle.bar/2})
             .accessibilityText(tr('cancel')).onClick(() => { this.chatForward.clearNew(); this.showSheet=false; }).enabled(!this.creatingAgent).id('agent.cancel')
-          Text(tr('phone_new_chat_title')).fontSize(17).maxFontScale(Tokens.chromeFontMaxScale).maxLines(2).fontWeight(600).fontColor(Colors.ink).textAlign(TextAlign.Center).layoutWeight(1)
+          Text(tr('phone_new_chat_title')).fontSize(17).maxFontScale(Tokens.chromeFontMaxScale).maxLines(2).fontWeight(600).minFontScale(Tokens.typeMinScale('navTitle')).fontColor(Colors.ink).textAlign(TextAlign.Center).layoutWeight(1)
           Blank().width(PhoneStyle.bar)
         }.width('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page,top:16,bottom:10})
         Stack({alignContent:Alignment.Bottom}) {
@@ -4225,8 +4297,8 @@ struct Index {
                 Text() {
                   Span(this.recentFolderTitle(r)).fontWeight(600).fontColor(Colors.ink)
                   Span(' · '+this.recentMachineTitle(r)).fontColor(Colors.secondary)
-                }.fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-                Text([r.launcher,r.model,r.preset,r.effort].filter((v:string) => !!v).join(' · ')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                }.fontSize(17).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.interfaceScaleFor(17)).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                Text([r.launcher,r.model,r.preset,r.effort].filter((v:string) => !!v).join(' · ')).fontSize(12).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               if (this.agentMachineKey === r.machine && this.directory === r.cwd && this.launcher === r.launcher && this.agentModelId === r.model && this.agentEffort === r.effort)
                 SymbolGlyph(Symbols.check).fontSize('16vp').fontColor([Colors.link])
@@ -4246,14 +4318,14 @@ struct Index {
           Column() {
             Row({space:12}) {
               SymbolGlyph(Symbols.spaces).fontSize('18vp').fontColor([Colors.link])
-              Text(this.agentWorktree.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
+              Text(this.agentWorktree.title).fontSize(17).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink)
                 .layoutWeight(1).id('agent.workspace')
             }.width('100%').padding({left:20,right:20,top:12,bottom:12})
             this.launchDivider()
-            Text(this.agentPathLabel(this.agentWorktree.cwd)).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontFamily('monospace')
+            Text(this.agentPathLabel(this.agentWorktree.cwd)).fontSize(15).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(15)).fontFamily('monospace')
               .fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:12,bottom:12}).id('agent.worktree')
           }.width('100%').backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius)
-          Text(tr('project_join_help')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+          Text(tr('project_join_help')).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
             .width('100%').padding({left:20,right:20,top:6})
         } else if (this.selectedAgentTree() || this.availableAgentTrees().some((t:ProjectWorktree) => t.pickerWorkspace)) {
           Column() {
@@ -4261,16 +4333,16 @@ struct Index {
             if (this.selectedAgentTree()) {
               if (this.selectedAgentTree()!.permits('create')) {
                 this.launchDivider()
-                Button(tr('tree_create'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.link).onClick(() => this.makeChildFromAgent()).id('agent.child')
+                Button(tr('tree_create'),{buttonStyle:ButtonStyleMode.TEXTUAL}).constraintSize({minHeight:Tokens.touch}).fontSize(15).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.link).onClick(() => this.makeChildFromAgent()).id('agent.child')
               }
             }
           }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius)
             .margin({top:35})
           if (this.selectedAgentTree()) {
             Column() {
-              Text(this.selectedTreeKind(this.selectedAgentTree()!)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+              Text(this.selectedTreeKind(this.selectedAgentTree()!)).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13))
                 .fontColor(Colors.secondary).id('agent.worktree.kind')
-              Text(this.agentPathLabel(this.selectedAgentTree()!.cwd)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+              Text(this.agentPathLabel(this.selectedAgentTree()!.cwd)).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13))
                 .fontColor(Colors.secondary).id('agent.worktree')
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:6})
           }
@@ -4304,7 +4376,7 @@ struct Index {
             this.agentOptionRow('effort')
           }
         }.width('100%').backgroundColor(Colors.sheetCard).borderRadius(14)
-        Text(this.agentModelHelp()).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+        Text(this.agentModelHelp()).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
           .width('100%').padding({left:12,right:12,top:6}).id('agent.model.help')
         this.agentSectionTitle('flow_first_message',true)
         if (this.chatForward.newFor(this.agentModel)) PhoneForwardNewTray({model:this.agentModel,state:this.chatForward})
@@ -4321,16 +4393,17 @@ struct Index {
         TextInput({text:this.agentTabName,placeholder:tr('flow_start_tab_name_placeholder')})
           .keyboardAppearance(this.environment.dark ? KeyboardAppearance.DARK_IMMERSIVE : KeyboardAppearance.LIGHT_IMMERSIVE)
           .fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale))
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)})
           .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius)
-          .height(this.agentSize(52.33,59.33)).width('100%').padding({left:20,right:20})
+          .constraintSize({minHeight:this.agentSize(52.33,59.33)}).width('100%').padding({left:20,right:20})
           .enterKeyType(EnterKeyType.Done).accessibilityText(tr('flow_start_tab_name'))
           .onFocus(() => this.focusAgentDraft('agent.tab_name'))
           .onBlur(() => { if (this.focusedAgentField === 'agent.tab_name') this.focusedAgentField = ''; })
           .onChange((value:string) => { this.agentTabName = value; }).id('agent.tab_name')
-        Text(tr('flow_start_tab_name_help')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+        Text(tr('flow_start_tab_name_help')).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13))
           .fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:6}).id('agent.tab_name.help')
-        if ((this.agentWorktree || this.pickedAgentTree) && !this.selectedAgentTree()) Text(tr('project_gone')).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.danger).padding(8)
+        if ((this.agentWorktree || this.pickedAgentTree) && !this.selectedAgentTree()) Text(tr('project_gone')).fontSize(14).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.danger).padding(8)
       }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,bottom:this.agentScrollClearance()}).id('agent.fields.content')
         .onAreaChange((before:Area,after:Area) => this.agentDraftAreaChanged(before,after))
     }.width('100%').height('100%').align(Alignment.TopStart).id('agent.fields')
@@ -4598,14 +4671,19 @@ struct Index {
   @Builder targetLoading(name: string, param: Object) {
     Column({ space: Tokens.gap }) {
       if (this.model.error) {
-        Text(trError(this.model.error)).fontSize(Tokens.meta)
+        Text(trError(this.model.error)).fontSize(Tokens.typeSize('secondary',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.restoreTarget(name, param))
       } else LoadingProgress().width(Tokens.touch).height(Tokens.touch)
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
   @Builder destinationTitle(name: string, param: Object) {
     if (this.mainDestination(name, param) && !this.wide()) this.peerTitle(true)
-    else Text(this.destinationTitleText(name, param)).height(this.headerHeight()).fontSize(Tokens.title).fontWeight(FontWeight.Medium).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    else Text(this.destinationTitleText(name, param))
+      .constraintSize({ minHeight: this.headerHeight() })
+      .fontSize(Tokens.typeSize('navTitle', Tokens.isCompactWidth(this.foldLayout.masterWidth)))
+      .minFontScale(Tokens.typeMinScale('navTitle'))
+      .maxFontScale(Tokens.typeMaxScale('navTitle'))
+      .fontWeight(FontWeight.Medium).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       .padding({ left: this.destinationBackHidden(name, param) ? Tokens.page : 0 })
   }
   private destinationBackHidden(name: string, param: Object): boolean {
@@ -4651,7 +4729,7 @@ struct Index {
       } else if (name === 'extension') {
         Column() {
           if (!this.applicationAllowed(param)) Row({ space: Tokens.gap }) {
-            Text(tr('application_unavailable')).fontSize(Tokens.meta).layoutWeight(1)
+            Text(tr('application_unavailable')).fontSize(Tokens.typeSize('secondary',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).layoutWeight(1)
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).enabled(!this.applications.loading).onClick(() => this.applications.refresh())
           }.width('100%').padding(Tokens.page)
           Column() {
@@ -4775,9 +4853,12 @@ struct Index {
   }
   @Builder hoverDeckPill(label: string, tint: ResourceColor, identity: string, action: () => void) {
     Button(label, { type: ButtonType.Capsule })
-      .height(34)
-      .padding({ left: 12, right: 12 })
-      .fontSize(Tokens.interfaceFontVp(12, this.environment.fontScale))
+      .constraintSize({ minHeight: 34 })
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('badge'))
+      .maxFontScale(Tokens.typeMaxScale('badge'))
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .fontWeight(FontWeight.Medium)
       .backgroundColor(Colors.surface)
       .fontColor(tint)
@@ -4794,16 +4875,23 @@ struct Index {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
         Text(tr('fold_posture_hover'))
-          .fontSize(Tokens.interfaceFontVp(12, this.environment.fontScale))
+          .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('badge'))
+          .maxFontScale(Tokens.typeMaxScale('badge'))
           .fontWeight(FontWeight.Bold)
           .fontColor(Colors.link)
+          .maxLines(1)
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .backgroundColor(Colors.selection)
           .borderRadius(Tokens.capsule)
         Text(tr('fold_hover_deck_title'))
-          .fontSize(Tokens.interfaceFontVp(14, this.environment.fontScale))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontWeight(FontWeight.Bold)
           .fontColor(Colors.ink)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         this.hoverDeckPill(tr('fold_relay_prev'), Colors.ink, 'fold.hover.prev', () => this.stepFoldRelay(-1))
         this.hoverDeckPill(tr('fold_relay_next'), Colors.link, 'fold.hover.next', () => this.stepFoldRelay(1))
@@ -4863,12 +4951,36 @@ struct Index {
           else Column() {
             Column({ space: 12 }) {
               Image($r('app.media.foreground')).width(72).height(72).objectFit(ImageFit.Contain).borderRadius(18)
-              Text(tr('persona')).fontSize(34).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
-              Text(tr('phone_welcome_intro')).fontSize(16).fontColor(Colors.secondary).textAlign(TextAlign.Center).margin({bottom:24})
-              if (this.model.error) Text(trError(this.model.error)).fontSize(14).fontColor(Colors.danger)
-              Button(tr('phone_connect_hub')).width('100%').height(48).fontSize(17).backgroundColor(Colors.action).fontColor(Colors.onAction)
+              Text(tr('persona'))
+                .fontSize(Tokens.typeSize('largeTitle', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('largeTitle'))
+                .maxFontScale(Tokens.typeMaxScale('largeTitle'))
+                .lineHeight(Tokens.typeLineHeightVp('largeTitle', this.environment.fontScale, this.environment.isCompactSlab))
+                .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+              Text(tr('phone_welcome_intro'))
+                .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.environment.fontScale, this.environment.isCompactSlab))
+                .fontColor(Colors.secondary).textAlign(TextAlign.Center).margin({bottom:24})
+              if (this.model.error) Text(trError(this.model.error))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.danger)
+              Button(tr('phone_connect_hub')).width('100%').constraintSize({ minHeight: Tokens.touch })
+                .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .backgroundColor(Colors.action).fontColor(Colors.onAction)
                 .onClick(() => this.openSheet('connect')).id('welcome.connect')
-              Button(tr('phone_local_demo')).width('100%').height(46).fontSize(16).backgroundColor(Colors.surface).fontColor(Colors.link)
+              Button(tr('phone_local_demo')).width('100%').constraintSize({ minHeight: 46 })
+                .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .backgroundColor(Colors.surface).fontColor(Colors.link)
                 .onClick(() => this.model.useDemo()).id('welcome.demo')
               if (this.model.pendingCleanupCount > 0) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry_cleanup')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry_cleanup', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry_cleanup')).bindTips(tr('retry_cleanup')).onClick(() => this.model.retryCleanup())
             }.width('100%').constraintSize({ maxWidth: 440 }).alignItems(HorizontalAlign.Center)

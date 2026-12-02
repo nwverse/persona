@@ -689,6 +689,7 @@ private fun SettingsPageContent(
         "diag" -> DiagnosticsScreen(services, onBack = back, onPairing = { open(SettingsPage.Pairing) }, footer = deviceFeedback)
         "general" -> GeneralSettingsPage(services, translationValue, updateValue, detailKey, ::open, back, deviceFeedback)
         "advanced" -> AdvancedSettingsPage(services, detailKey, ::open, back, deviceFeedback)
+        "labs" -> LabsPage(services, assistant, connection, onBack = back, footer = deviceFeedback)
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             item { deviceFeedback() }

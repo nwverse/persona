@@ -94,11 +94,11 @@ test("X-Forwarded-For is not believed without the right edge secret", async () =
 });
 
 // A fake R2 bucket: objects by key, with the parts of R2's API serveDownload uses.
-function bucket(objects) {
+function bucket(objects, uploaded = new Date("2026-12-01T12:00:00Z")) {
   const meta = (key) => {
     const data = objects[key];
     return {
-      key, size: data.length, httpEtag: `"${key}"`,
+      key, size: data.length, httpEtag: `"${key}"`, uploaded,
       writeHttpMetadata(h) { h.set("content-type", "application/gzip"); },
     };
   };
@@ -109,8 +109,23 @@ function bucket(objects) {
       this.calls.push(["get", key, opts]);
       if (!(key in objects)) return null;
       const m = meta(key);
-      const inm = opts.onlyIf?.get?.("if-none-match");
-      if (inm && inm === m.httpEtag) return m; // no body: the condition did not hold
+      const onlyIf = opts.onlyIf;
+      if (onlyIf?.get) {
+        const im = onlyIf.get("if-match");
+        if (im !== null) {
+          if (im !== "*" && im !== m.httpEtag) return m;
+        } else {
+          const ius = onlyIf.get("if-unmodified-since");
+          if (ius !== null && m.uploaded.getTime() > Date.parse(ius)) return m;
+        }
+        const inm = onlyIf.get("if-none-match");
+        if (inm !== null) {
+          if (inm === "*" || inm === m.httpEtag) return m;
+        } else {
+          const ims = onlyIf.get("if-modified-since");
+          if (ims !== null && m.uploaded.getTime() <= Date.parse(ims)) return m;
+        }
+      }
       let data = objects[key];
       const header = opts.range?.get?.("range");
       if (header) {
@@ -175,8 +190,46 @@ test("/dl/*.gz serves a range so a cut download resumes", async () => {
 
 test("/dl/*.gz answers 304 when the client has it", async () => {
   const DL = bucket({ "a/x.gz": "0123456789" });
-  const r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { "if-none-match": '"a/x.gz"' } }), { ASSETS: dlAssets("a"), DL });
+  const env = { ASSETS: dlAssets("a"), DL };
+  let r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { "if-none-match": '"a/x.gz"' } }), env);
   assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" },
+  }), env);
+  assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-match": '"a/x.gz"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" },
+  }), env);
+  assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-match": '"wrong"', "if-none-match": '"a/x.gz"' },
+  }), env);
+  assert.equal(r.status, 412);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-unmodified-since": "Mon, 30 Nov 2026 00:00:00 GMT", "if-none-match": '"other"' },
+  }), env);
+  assert.equal(r.status, 412);
+});
+
+test("/relay/* returns 503 on invalid RELAY_ORIGIN and 502 on upstream fetch failure", async () => {
+  for (const origin of ["not a url", "javascript:alert(1)"]) {
+    const r = await worker.fetch(new Request("https://site.example/relay/v1/health"), {
+      ASSETS: assets, RELAY_ORIGIN: origin, RELAY_PROXY_SECRET: "s3cret",
+    });
+    assert.equal(r.status, 503, origin);
+    assert.deepEqual(await r.json(), { error: "push relay not configured" });
+  }
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => { throw new TypeError("fetch failed"); };
+    const r = await worker.fetch(new Request("https://site.example/relay/v1/push", { method: "POST", body: "{}" }), {
+      ASSETS: assets, RELAY_ORIGIN: "https://origin.example", RELAY_PROXY_SECRET: "s3cret",
+    });
+    assert.equal(r.status, 502);
+    assert.deepEqual(await r.json(), { error: "push relay unavailable" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("/dl/*.gz is 404 for a missing file or no slot, 405 for other methods", async () => {
@@ -330,10 +383,22 @@ test("the catalog is fetched once while fresh, and a stale copy outlives GitHub"
   fail = true;
   const s = await catalog();
   assert.equal(s.status, 200);
+  assert.equal(s.headers.get("x-content-type-options"), "nosniff");
   const d = await s.json();
   assert.equal(d.stale, true);
   assert.deepEqual(d.extensions.map((e) => e.id), ["github"]);
   assert.equal(calls.length, 2);
+
+  // Past KEEP_SECONDS (30 days), or with a malformed cached entry, upstream failure answers 503 instead of serving stale data.
+  store.set(key, Response.json({ ...old, fetched_at: new Date(Date.now() - 31 * 24 * 3600_000).toISOString() }));
+  const expired = await catalog();
+  assert.equal(expired.status, 503);
+  assert.equal(expired.headers.get("cache-control"), "no-store");
+
+  store.set(key, Response.json({ fetched_at: new Date().toISOString() }));
+  assert.equal((await catalog()).status, 503);
+  const iconRes = await worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+  assert.equal(iconRes.status, 404);
 });
 
 test("a failed catalog cache read still tries the official upstream", async () => {
@@ -449,6 +514,71 @@ test("/extensions/icons/<id> proxies only the catalog's icon, and only images", 
   assert.equal((await icon("nope")).status, 404);
   iconType = "text/html";
   assert.equal((await icon("github")).status, 502, "not an image");
+});
+
+test("/extensions/icons/<id> returns 502 on mid-stream body failure and rejects oversized Content-Length before reading", async () => {
+  edge();
+  let mode = "abort";
+  let pulled = 0;
+  let cancelled = 0;
+  upstream((url) => {
+    if (url.endsWith("persona-extensions.json")) {
+      return Response.json(index([entry("github", "GitHub", { icon_url: "https://icons.example/gh.png" })]));
+    }
+    if (mode === "abort") {
+      const body = new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+          controller.error(new DOMException("stream timed out", "TimeoutError"));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    }
+    if (mode === "declared-large") {
+      const body = new ReadableStream({
+        pull(controller) {
+          pulled++;
+          controller.enqueue(new Uint8Array(600 * 1024));
+          controller.close();
+        },
+        cancel() {
+          cancelled++;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "image/png", "content-length": String(600 * 1024) } });
+    }
+    if (mode === "bad-type") {
+      const body = new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(new Uint8Array(600 * 1024), { headers: { "content-type": "image/png" } });
+  });
+  const icon = () => worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+
+  const aborted = await icon();
+  assert.equal(aborted.status, 502);
+  assert.equal(await aborted.text(), "icon unavailable");
+
+  mode = "declared-large";
+  const declaredLarge = await icon();
+  assert.equal(declaredLarge.status, 502);
+  assert.equal(await declaredLarge.text(), "icon too large");
+  assert.equal(pulled, 0, "oversized Content-Length must not buffer the body");
+  assert.equal(cancelled, 1, "rejected upstream body is cancelled");
+
+  mode = "bad-type";
+  const badType = await icon();
+  assert.equal(badType.status, 502);
+  assert.equal(cancelled, 2, "non-image upstream body is cancelled");
+
+  mode = "chunked-large";
+  const chunkedLarge = await icon();
+  assert.equal(chunkedLarge.status, 502);
+  assert.equal(await chunkedLarge.text(), "icon too large");
 });
 
 test("the page itself and other /extensions paths are static files", async () => {

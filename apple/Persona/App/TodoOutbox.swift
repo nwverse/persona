@@ -475,15 +475,12 @@ final class TodoOutbox {
     func sendAllNow() {
         guard !entries.isEmpty || !sending.isEmpty else { return }
         #if os(iOS)
-        let app = UIApplication.shared
-        var task = UIBackgroundTaskIdentifier.invalid
-        task = app.beginBackgroundTask(withName: "todo-outbox") {
-            app.endBackgroundTask(task)
-            task = .invalid
-        }
-        sendPicked({ !$0.answered && !$0.unsure && !$0.undone }) { [weak self] in
-            self?.whenIdle {
-                if task != .invalid { app.endBackgroundTask(task) }
+        let lease = BackgroundTaskLease.begin(named: "todo-outbox")
+        sendPicked({ !$0.answered && !$0.unsure && !$0.undone }) { [weak self, lease] in
+            if let self {
+                self.whenIdle { lease.end() }
+            } else {
+                lease.end()
             }
         }
         #else

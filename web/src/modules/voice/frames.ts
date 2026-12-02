@@ -12,15 +12,19 @@ const nonEmpty = (v: unknown): string | undefined => {
   const s = str(v);
   return s ? s : undefined;
 };
+const nonBlank = (v: unknown): string | undefined => {
+  const s = str(v)?.trim();
+  return s ? s : undefined;
+};
 /** A whole number; anything else (a fraction, a string, too large) takes the default. */
 const whole = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) ? v : undefined);
 /** A rate must be a positive number below a million. */
-const rate = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v > 0 && v < 1_000_000 ? Math.floor(v) : undefined);
+const rate = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 1 && v < 1_000_000 ? Math.floor(v) : undefined);
 
 function target(v: unknown): VoiceTargetInfo | undefined {
-  if (!v || typeof v !== "object") return undefined;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
   const t = v as Record<string, unknown>;
-  const machineID = str(t.machine_id), sessionID = str(t.session_id);
+  const machineID = nonBlank(t.machine_id), sessionID = nonBlank(t.session_id);
   if (machineID === undefined || sessionID === undefined) return undefined;
   return { machineID, sessionID, kind: str(t.kind), title: str(t.title), agentLabel: str(t.agent_label), machineName: str(t.machine_name) };
 }
@@ -57,13 +61,14 @@ export function parseFrame(text: string): VoiceFrame | null {
     case "clear":
       return { type };
     case "transcript":
-      return { type, transcript: { id: str(o.id) ?? "", role: str(o.role) ?? "", text: str(o.text) ?? "", final: o.final === true, before: nonEmpty(o.before) } };
+      return { type, transcript: { id: str(o.id) ?? "", role: str(o.role) ?? "", text: str(o.text) ?? "", final: o.final === true, before: nonBlank(o.before) } };
     case "tool":
       return { type, id: str(o.id) ?? "", label: str(o.label) ?? "", done: o.done === true };
     case "run": {
-      const id = nonEmpty(o.id);
+      const id = nonBlank(o.id);
       if (!id) return { type: "other", name: type };
       const started = o.started_at;
+      const seq = whole(o.base_seq);
       return {
         type,
         run: {
@@ -71,7 +76,7 @@ export function parseFrame(text: string): VoiceFrame | null {
           task: str(o.task) ?? "",
           state: str(o.state) ?? "",
           msgIDs: Array.isArray(o.msg_ids) ? o.msg_ids.filter((m): m is string => typeof m === "string") : [],
-          baseSeq: whole(o.base_seq) ?? 0,
+          baseSeq: seq !== undefined && seq >= 0 ? seq : 0,
           startedAt: (typeof started === "string" && started) || (typeof started === "number" && Number.isFinite(started)) ? started : undefined,
           code: str(o.code),
           message: str(o.message),
@@ -82,7 +87,7 @@ export function parseFrame(text: string): VoiceFrame | null {
       };
     }
     case "ask": {
-      const id = nonEmpty(o.interaction_id);
+      const id = nonBlank(o.interaction_id);
       if (!id) return { type: "other", name: type };
       return { type, ask: { interactionID: id, state: str(o.state) ?? "", by: str(o.by) } };
     }
@@ -93,7 +98,7 @@ export function parseFrame(text: string): VoiceFrame | null {
       return state === "start" || state === "end" ? { type, state } : { type: "other", name: type };
     }
     case "error":
-      return { type, failure: { code: nonEmpty(o.code), message: str(o.message) ?? "", fatal: o.fatal === true } };
+      return { type, failure: { code: nonBlank(o.code), message: str(o.message) ?? "", fatal: o.fatal === true } };
     default:
       return { type: "other", name: type };
   }
@@ -136,10 +141,15 @@ export function resendFrame(id: string, clearDraft?: string): string {
   return JSON.stringify(clearDraft ? { type: "resend", id, clear_draft: clearDraft } : { type: "resend", id });
 }
 
+function cleanPrefix(raw: string): string {
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, "");
+  return trimmed ? `/${trimmed}` : "";
+}
+
 /** The call's socket: the extension's `/ws` under the hub's extension routes, on this page's own origin and sub-path,
  *  with the browser's token in the query (a browser cannot set a header on a WebSocket; the hub takes `?token=` and
  *  strips it before forwarding, as it does for /api/v1/ws). */
 export function voiceSocketURL(loc: { protocol: string; host: string }, base: string, root: string, extensionID: string, token: string): string {
   const scheme = loc.protocol === "https:" ? "wss:" : "ws:";
-  return `${scheme}//${loc.host}${base}/api/v1${root}/${encodeURIComponent(extensionID)}/ws?token=${encodeURIComponent(token)}`;
+  return `${scheme}//${loc.host}${cleanPrefix(base)}/api/v1${cleanPrefix(root)}/${encodeURIComponent(extensionID)}/ws?token=${encodeURIComponent(token)}`;
 }

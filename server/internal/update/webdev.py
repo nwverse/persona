@@ -57,7 +57,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 1
+BACKUP_POLICY_VERSION = 2
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -105,6 +105,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/.lock", "excluded", False, False, "manager_config_lock", "The Manager configuration lock file on Windows."),
     RuntimePathSpec("managers/*/.manager-update.lock", "excluded", False, False, "manager_update_lock", "Process lock used by the Manager updater."),
     RuntimePathSpec("managers/*/.manager-updates/", "excluded", False, True, "manager_update_transactions", "Independent Manager update transactions and their retained preimages."),
+    RuntimePathSpec("managers/*/controlled-upgrade/", "excluded", False, True, "manager_controlled_upgrade", "The Manager's local controlled-upgrade journal and recovery checklist."),
     RuntimePathSpec("managers/*/update/development-manager/run.lock", "excluded", False, False, "manager_worker_lock", "Supervisor process lock for the Manager's development worker."),
     RuntimePathSpec("managers/*/update/development-manager/worker-*", "excluded", False, False, "manager_workers", "Per-process Manager worker coordination and staging."),
     RuntimePathSpec("managers/*/extensions/cache/", "excluded", False, False, "manager_extension_cache", "Download cache for a local Manager's extensions."),
@@ -123,6 +124,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("logs/", "excluded", False, False, "runtime_logs", "Local service diagnostics have their own lifecycle."),
     RuntimePathSpec("run/", "excluded", False, False, "runtime_processes", "Runtime sockets and live process coordination are recreated on restart."),
     RuntimePathSpec("update/", "excluded", False, True, "hub_update_files", "Hub updater staging, journals, and earlier development snapshots."),
+    RuntimePathSpec("controlled-upgrade/", "excluded", False, True, "controlled_upgrade", "The installation's local controlled-upgrade journal and recovery checklist."),
     RuntimePathSpec("backups/", "excluded", False, False, "prior_backups", "Previous backups and database exports have their own retention."),
     RuntimePathSpec("releases/", "excluded", False, True, "release_artifacts", "Retained release artifacts have their own distribution lifecycle."),
     RuntimePathSpec(PREVIOUS_WEB, "excluded", False, True, "previous_web", "Previous Web override. Only an active Web target or an explicitly configured source here is collected."),
@@ -484,6 +486,11 @@ def build(request, progress=None):
     tags = (server / "build-tags.txt").read_text().strip()
     manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
                 "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
+    declaration = server / "internal" / "upgrade" / "hub-preflight.json"
+    if declaration.is_file():
+        policy = json.loads(declaration.read_text())
+        if policy != {}:
+            manifest["hub_preflight"] = policy
     progress.step("go_build")
     # Only targets from the Go toolchain may become paths, env values or labels.
     if request["platform"] not in PLATFORMS:
@@ -563,9 +570,11 @@ def read_manifest(path, *, directory=None):
     keys = {"owner", "id", "commit", "from_version", "from_commit", "from_build", "from_updated_at",
             "created_at", "platform", "roots", "databases", "programs", "nodes", "files"}
     policy_keys = {"backup_policy_version", "backup_scope"}
-    if (not isinstance(m, dict) or set(m) not in (keys, keys | policy_keys) or
+    if (not isinstance(m, dict) or set(m) - {"hub_preflight"} not in (keys, keys | policy_keys) or
             m["owner"] != OWNER or m["id"] != path.name):
         raise ValueError("invalid snapshot recovery schema")
+    if "hub_preflight" in m and not isinstance(m["hub_preflight"], dict):
+        raise ValueError("invalid snapshot Hub preflight declaration")
     if "backup_policy_version" in m:
         validate_backup_scope(m["backup_policy_version"], m["backup_scope"])
     for key in ("commit", "from_commit"):
@@ -868,7 +877,10 @@ def prepare_backup(request, progress=None):
                 raise ValueError("staged native program checksum mismatch")
             progress.update(item_done=i)
         progress.emit(force=True)
-        return {"artifacts": str(artifacts)}
+        result = {"artifacts": str(artifacts)}
+        if "hub_preflight" in m:
+            result["hub_preflight"] = m["hub_preflight"]
+        return result
 
 
 class HistoryScope(NamedTuple):
@@ -1680,6 +1692,8 @@ def snapshot(request, progress=None):
                     "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "platform": request.get("platform", ""),
                     "roots": [str(p) for p in scope.roots], "databases": len(databases), "programs": {}, "nodes": {}, "files": {},
                     "backup_policy_version": BACKUP_POLICY_VERSION, "backup_scope": declared_backup_scope()}
+        if request.get("from_hub_preflight"):
+            manifest["hub_preflight"] = request["from_hub_preflight"]
         with tempfile.TemporaryDirectory(prefix=".incomplete-", dir=store) as staging, contextlib.ExitStack() as handles:
             temporary = Path(staging) / ident
             temporary.mkdir(mode=0o700)

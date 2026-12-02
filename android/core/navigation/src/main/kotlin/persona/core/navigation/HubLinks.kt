@@ -76,6 +76,7 @@ object HubLinks {
                 HubPage.KnowledgeEntry(parts[0], parts.drop(1).joinToString("/")) else null
             "settings" -> when (parts) {
                 listOf("sent") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
+                listOf("labs") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
                 else -> if (parts.size == 2 && parts[0] == "extensions")
                     HubPage.Screen(ExtensionRoute(parts[1])) else null
             }
@@ -181,6 +182,7 @@ object HubLinks {
             }
             "settings" -> when {
                 p == listOf("settings", "sent") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Sent))
+                p == listOf("settings", "labs") -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
                 p == listOf("settings", "integrations") -> integrationSetting(query.value("integration"), query, fromPath = false)
                 p.size >= 3 && p[1] == "integrations" -> integrationSetting(p.drop(2).joinToString("/"), query, fromPath = true)
                 p == listOf("settings", "sources") -> HubPage.Screen(ExtensionUiRoute(SUBSCRIPTIONS_UI, "pages", "", state = query.value("state"), manager = query.value("manager")))
@@ -209,6 +211,7 @@ object HubLinks {
             "general" -> HubPage.Screen(SettingsPageRoute(SettingsPage.General))
             "appearance" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance))
             "advanced" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced))
+            "labs" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Labs))
             "integrations" -> integrationSetting(query.value("integration"), query, fromPath = false)
             "sources" -> HubPage.Screen(ExtensionUiRoute(SUBSCRIPTIONS_UI, "pages", "", state = query.value("state"), manager = manager))
             "extensions" -> HubPage.Screen(query.value("extension")?.let { ExtensionRoute(it, manager = manager) }

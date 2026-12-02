@@ -68,6 +68,7 @@ export class AgentWorkspaceGroup {
   spoken: string = '';
   totalRowCount: number = 0;
   memberIds: string[] = [];
+  heldSeenIds: string[] = [];
   rows: ResourceRow[] = [];
   presentation: string = '';
   titleKey: string = '';
@@ -145,12 +146,15 @@ export class AgentWorkspace {
   @Trace mutesAllowed: string[] = [];
   @Trace keepSeenUnread: boolean = false;
   @Trace keptSeenCount: number = 0;
+  @Trace heldSeenCount: number = 0;
   /**
    * Mirrors iOS `ChatsView.kept` and Web `keep_seen_unread` (#19622): under a quick filter (e.g. Unread),
    * sessions that matched when entering the filter stay in place after being opened/read so the reader can step through sequentially.
    */
   private filterKept: string[] = [];
   private retainedKeptByScope: Map<string, string[]> = new Map();
+  private seenThisVisit: Map<string, string> = new Map();
+  private shownUnseenThisVisit: Map<string, string> = new Map();
 
   private client: ClientModel | undefined;
   @Trace private preferences: Map<string, AgentPreferences> = new Map();
@@ -243,6 +247,7 @@ export class AgentWorkspace {
     this.keepSeenUnread = client.keepSeenUnread === true;
     this.filterKept = this.keepSeenUnread ? (this.retainedKeptByScope.get(this.viewScope) || []).slice() : [];
     this.keptSeenCount = 0;
+    this.resetVisitSeen();
     this.preferredGrouping = this.defaultGrouping; this.groupingMode = this.defaultGrouping;
     this.supportsTodos = false; this.supportsDirections = false;
     this.machineFilter = ''; this.search = ''; this.history = false; this.selectedKey = '';
@@ -293,7 +298,7 @@ export class AgentWorkspace {
     }
     this.supervisorQueue = undefined;
     this.projectRows = undefined;
-    this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.agentIntroducedUnreadCount = 0; this.filterKept = []; this.keptSeenCount = 0;
+    this.filterCounts = {}; this.unpinnedRows = []; this.unreadShownRows = []; this.agentIntroducedUnreadCount = 0; this.filterKept = []; this.keptSeenCount = 0; this.resetVisitSeen();
     this.revision++; this.openingView = false; this.client = undefined; this.groups = []; this.sourceRows = []; this.latestSourceRows = []; this.historyRows = []; this.historyLoaded = false;
     this.frozenGroups = undefined; this.readingDetail = false;
     if (this.persistTimer !== -1) clearTimeout(this.persistTimer);
@@ -312,6 +317,7 @@ export class AgentWorkspace {
       if (!nextKeep) {
         this.filterKept = [];
         this.keptSeenCount = 0;
+        this.resetVisitSeen();
         if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
       }
     }
@@ -327,6 +333,9 @@ export class AgentWorkspace {
   async refresh(client: ClientModel): Promise<void> {
     const nextScope = JSON.stringify([client.scope(), client.profile.manager]);
     if (this.client !== client || this.viewScope !== nextScope) { await this.open(client, this.readingDetail); return; }
+    this.resetVisitSeen();
+    this.filterKept = []; this.keptSeenCount = 0;
+    if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
     this.update(client, this.readingDetail);
     const snapshot = this.capture(client);
     if (!snapshot) return;
@@ -343,7 +352,7 @@ export class AgentWorkspace {
     if (value === this.readingDetail) return;
     if (value) {
       if (this.readingDetail) return;
-      this.heldSession = ''; this.rebuild();
+      this.rebuild();
       this.readingDetail = true;
       this.freezeSuppressed = false;
       if (this.sourceReady() || this.groups.length > 0) {
@@ -368,19 +377,57 @@ export class AgentWorkspace {
     this.compactDisplay=value;this.rebuild();
   }
 
-  /** Resets quick-filter kept rows (e.g. pull-to-refresh, Clear seen, or reselecting active chip). */
+  clearSeenCount(): number {
+    return this.quickFilter === 'unread' ? Math.max(this.keptSeenCount, this.heldSeenCount) : this.heldSeenCount;
+  }
+
+  releaseSeen(): void { this.clearFilterKept(); }
+
+  private resetVisitSeen(): void {
+    this.seenThisVisit.clear();
+    this.shownUnseenThisVisit.clear();
+    this.heldSession = '';
+    this.heldSeenCount = 0;
+  }
+
+  private rowUnseenPlace(row: ResourceRow): string {
+    const v = rowView(row);
+    if (v) {
+      if (v.phase === 'done') {
+        if (v.reason?.kind === 'unseen') return 'unread';
+        if (v.reason?.kind === 'asks' && v.reason.unseen === true) return 'unread';
+        if (v.reason?.kind === 'just_finished') return 'just_finished';
+      }
+      return '';
+    }
+    if (row.state === 'unread') return 'unread';
+    const data = row.data();
+    if (row.state === 'idle' && Wire.bool(Wire.object(data, 'work'), 'just_finished')) return 'just_finished';
+    return '';
+  }
+
+  private heldSeenPayload(): Record<string, string> {
+    const out: Record<string, string> = {};
+    this.seenThisVisit.forEach((place: string, id: string) => { out[id] = place; });
+    if (this.heldSession && !out[this.heldSession]) out[this.heldSession] = 'unread';
+    return out;
+  }
+
+  /** Resets quick-filter kept rows and visit-held seen rows (e.g. pull-to-refresh, Clear seen, or reselecting active chip). */
   clearFilterKept(): void {
     if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
-    if (!this.filterKept.length) return;
+    const hadAny = this.filterKept.length > 0 || this.seenThisVisit.size > 0 || !!this.heldSession || this.heldSeenCount > 0;
+    if (!hadAny) return;
     this.filterKept = [];
     this.keptSeenCount = 0;
+    this.resetVisitSeen();
     this.rebuild();
   }
 
   setQuickFilter(value: string): void {
     if (!['all', 'needsYou', 'working', 'unread', 'backgroundWaiting', 'feishu', 'terminal'].includes(value)) return;
     if (value !== 'unread') this.revealAgentIntroducedUnread = false;
-    this.releaseFreeze(); this.filterKept = []; this.keptSeenCount = 0;
+    this.releaseFreeze(); this.filterKept = []; this.keptSeenCount = 0; this.resetVisitSeen();
     if (this.viewScope) this.retainedKeptByScope.delete(this.viewScope);
     this.quickFilter = value; this.rebuild(); this.refreezeAfterFilter(); this.saveViewLater();
   }
@@ -444,7 +491,7 @@ export class AgentWorkspace {
   }
 
   async setMachineFilter(value: string): Promise<void> {
-    this.releaseFreeze(); this.filterKept = []; this.machineFilter = this.machineForShownHub(value); this.rebuild(); this.saveViewLater();
+    this.releaseFreeze(); this.filterKept = []; this.resetVisitSeen(); this.machineFilter = this.machineForShownHub(value); this.rebuild(); this.saveViewLater();
     if (this.history) {
       const client = this.client;
       if (client) await this.loadHistory(client, this.revision, true);
@@ -472,7 +519,7 @@ export class AgentWorkspace {
   async setCurrentHubOnly(value: boolean): Promise<void> {
     const client = this.client;
     if (!client || this.currentHubOnly === value) return;
-    this.hubModeLoaded = true; this.currentHubOnly = value; this.releaseFreeze(); this.filterKept = [];
+    this.hubModeLoaded = true; this.currentHubOnly = value; this.releaseFreeze(); this.filterKept = []; this.resetVisitSeen();
     this.historyRequest++; this.historyRows = []; this.historyLoaded = false; this.loading = false;
     this.machineFilter = this.machineForShownHub(this.machineFilter);
     if (this.history && !this.historySupported()) this.history = false;
@@ -503,7 +550,7 @@ export class AgentWorkspace {
     this.latestSourceRows = this.sourceRows.filter(keep); this.historyRows = this.historyRows.filter(keep);
     if (this.externalSelection?.group === group) { this.externalSelection = undefined; this.selectedKey = ''; }
     if (this.frozenGroups) this.frozenGroups = this.frozenGroups.map((source: AgentWorkspaceGroup) => { const copy = this.copyGroup(source); copy.rows = copy.rows.filter(keep); return copy; }).filter((source: AgentWorkspaceGroup) => source.rows.length > 0);
-    this.filterKept = [];
+    this.filterKept = []; this.resetVisitSeen();
     this.preferences = new Map<string, AgentPreferences>(); this.rebuild();
   }
   selectExternal(row: ResourceRow): void { this.externalSelection = row; if (this.client) this.syncSelected(this.client); }
@@ -512,8 +559,12 @@ export class AgentWorkspace {
     if (row.kind !== 'session' || !this.groups.some((group: AgentWorkspaceGroup) =>
       group.rows.some((item: ResourceRow) => rowKey(item) === rowKey(row)))) return;
     this.externalSelection = row; this.selectedKey = rowKey(row);
-    this.heldSession = row.state === 'unread' ? (row.group ? row.group + '|' : '') + (row.manager ? row.manager + '|' : '') +
-      rowMachine(row) + '|' + rowSession(row) : '';
+    const id = coreRowId(row), place = this.rowUnseenPlace(row);
+    this.heldSession = place === 'unread' ? id : '';
+    if (place) {
+      this.seenThisVisit.set(id, place);
+      if (this.quickFilter !== 'all' && !this.filterKept.includes(id)) this.filterKept = this.filterKept.concat([id]);
+    }
     this.saveViewLater();
   }
 
@@ -755,11 +806,18 @@ export class AgentWorkspace {
     if (!this.canMarkSeen(row) || this.busy) return false;
     const path = this.sessionPath(row) + '/seen', snapshot = this.captureRow(row, path);
     if (!snapshot || this.blocked(snapshot, path)) return false;
+    const id = coreRowId(row), place = this.rowUnseenPlace(row);
     this.busy = true; this.error = '';
     try {
       await snapshot.repo.call(path, 'POST', Wire.payload([], []), '', (): boolean => this.active(snapshot));
       if (!this.ownerActive(snapshot)) return false;
-      this.filterKept = removeKey(this.filterKept, coreRowId(row));
+      if (this.keepSeenUnread && place) {
+        this.seenThisVisit.set(id, place);
+      } else {
+        this.seenThisVisit.delete(id);
+        this.shownUnseenThisVisit.delete(id);
+        this.filterKept = removeKey(this.filterKept, id);
+      }
       this.patchState(row, 'idle');
       return true;
     } catch (failure) { if (this.active(snapshot)) this.fail(failure as Error); return false; }
@@ -784,6 +842,11 @@ export class AgentWorkspace {
         marked++;
       }
       if (doneRows.length) {
+        doneRows.forEach((row: ResourceRow) => {
+          const id = coreRowId(row);
+          this.seenThisVisit.delete(id);
+          this.shownUnseenThisVisit.delete(id);
+        });
         this.filterKept = [];
         this.patchStates(doneRows, 'idle');
       }
@@ -1055,6 +1118,17 @@ export class AgentWorkspace {
   }
 
   rebuild(): void {
+    const latestById = new Map<string, ResourceRow>();
+    this.latestSourceRows.forEach((row: ResourceRow) => latestById.set(coreRowId(row), row));
+    if (this.keepSeenUnread && this.shownUnseenThisVisit.size > 0) {
+      this.shownUnseenThisVisit.forEach((place: string, id: string) => {
+        const row = latestById.get(id);
+        if (row && !this.rowUnseenPlace(row)) this.seenThisVisit.set(id, place);
+      });
+    }
+    Array.from(this.seenThisVisit.keys()).forEach((id: string) => {
+      if (!latestById.has(id)) this.seenThisVisit.delete(id);
+    });
     let groups: CoreAgentListGroup[];
     let unpinned: string[];
     let unreadIds: string[];
@@ -1075,6 +1149,15 @@ export class AgentWorkspace {
     if (this.client) this.syncSelected(this.client);
     const byId = new Map<string, ResourceRow>();
     this.sourceRows.forEach((row) => byId.set(coreRowId(row), row));
+    const nextShownUnseen = new Map<string, string>();
+    this.sourceRows.forEach((row: ResourceRow) => {
+      const place = this.rowUnseenPlace(row);
+      if (place) nextShownUnseen.set(coreRowId(row), place);
+    });
+    this.shownUnseenThisVisit = nextShownUnseen;
+    const heldSeenSet = new Set<string>();
+    groups.forEach((group) => (group.held_seen || []).forEach((id: string) => heldSeenSet.add(id)));
+    this.heldSeenCount = heldSeenSet.size;
     this.unreadShownRows = unreadIds.flatMap((id: string): ResourceRow[] => {
       const row = byId.get(id);
       return row ? [row] : [];
@@ -1092,7 +1175,7 @@ export class AgentWorkspace {
       groups.forEach((group) => group.rows.forEach((id: string) => { if (byId.has(id)) nextKept.add(id); }));
       this.filterKept = Array.from(nextKept);
       this.keptSeenCount = this.quickFilter === 'unread'
-        ? this.filterKept.filter((id: string) => !activeUnreadSet.has(id)).length
+        ? Math.max(this.filterKept.filter((id: string) => !activeUnreadSet.has(id)).length, this.heldSeenCount)
         : 0;
       if (this.keepSeenUnread && this.viewScope) this.retainedKeptByScope.set(this.viewScope, this.filterKept.slice());
     } else if (this.quickFilter === 'all' && this.filterKept.length) {
@@ -1112,7 +1195,10 @@ export class AgentWorkspace {
       this.groups = this.frozenGroups.map((group) => {
         const copy = this.copyGroup(group);
         const projected = groups.find((entry) => entry.id === group.id);
-        if (projected) copy.folded = projected.folded;
+        if (projected) {
+          copy.folded = projected.folded;
+          copy.heldSeenIds = Array.isArray(projected.held_seen) ? projected.held_seen.slice() : copy.heldSeenIds;
+        }
         copy.rows = [];
         if (group.presentation !== 'app-parent' && !copy.folded) {
           const previous = group.presentation ? group.rows.map((row:ResourceRow)=>coreRowId(row)) : group.memberIds;
@@ -1127,6 +1213,7 @@ export class AgentWorkspace {
       const native = new AgentWorkspaceGroup(group.id, '', group.title, '', '', '', '', '');
       native.folded = group.folded; native.parent = group.parent || ''; native.stateCounts = group.state_counts || {};      native.spoken = group.spoken || ''; native.totalRowCount = group.rows.length;
       native.memberIds = group.rows.slice();
+      native.heldSeenIds = Array.isArray(group.held_seen) ? group.held_seen.slice() : [];
       native.presentation = group.presentation || ''; native.titleKey = group.titleKey || ''; native.capped = !!group.capped; native.subtitle=group.subtitle || '';
       native.firstProject=!!group.firstProject; native.lastProject=!!group.lastProject;
       native.showMachine = group.id.startsWith('machine/');
@@ -1203,6 +1290,7 @@ export class AgentWorkspace {
       }),
       coreSettings: { 'sort': 'state', 'folded': this.quickFilter !== 'all' && this.filterKept.length > 0 && !this.folded.includes('state/idle') && !this.folded.includes('!state/idle') ? this.folded.concat(['!state/idle']) : this.folded, 'expanded_idle': this.expandedIdle, 'expanded_quiet': this.expandedQuiet,
         'compact': this.compactDisplay, 'history': this.history, 'include_filter_counts': true, 'now': new Date().toISOString(), 'held': this.heldSession,
+        'held_seen': this.heldSeenPayload(),
         'hide_agent_introduced_unread': this.hidesAgentIntroducedUnread(),
         'agent_view': true },
       interactions: this.viewCards(),
@@ -1222,7 +1310,7 @@ export class AgentWorkspace {
     copy.presentation = group.presentation; copy.titleKey = group.titleKey; copy.capped = group.capped; copy.subtitle=group.subtitle;
     copy.firstProject=group.firstProject; copy.lastProject=group.lastProject;
     copy.folded = group.folded; copy.parent = group.parent; copy.stateCounts = group.stateCounts;
-    copy.spoken = group.spoken; copy.totalRowCount = group.totalRowCount; copy.memberIds = group.memberIds.slice(); return copy;
+    copy.spoken = group.spoken; copy.totalRowCount = group.totalRowCount; copy.memberIds = group.memberIds.slice(); copy.heldSeenIds = group.heldSeenIds.slice(); return copy;
   }
 
   private copyGroups(groups: AgentWorkspaceGroup[]): AgentWorkspaceGroup[] { return groups.map((group: AgentWorkspaceGroup) => this.copyGroup(group)); }
