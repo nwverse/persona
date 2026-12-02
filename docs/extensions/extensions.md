@@ -2860,7 +2860,9 @@ skills; nothing else changes for them.
   and the store keeps the set it had until a call leaves the node lacking nothing; then the waiting copies replace the
   store's, the skills no longer listed leave it, and the node writes one plugin version. A round that stops halfway (a
   call that failed, files the manager could not read, no answer in time) leaves the Agents on the set they had, with
-  what came waiting, and is tried again after a minute; the round tried again does not send what waits. Everything that
+  what came waiting, and is tried again after a minute, twice as long after each round in a row that did not finish
+  (up to 30 minutes); the round tried again does not send what waits. A skill whose files a computer refuses three
+  rounds in a row is left out of its set (logged), so it does not hold back the others. Everything that
   writes `agent-plugin` holds the lock file `agent-plugin/.persona-plugin-lock`, so a `personad node doctor --fix`
   beside the node cannot prune what the node just wrote, and builds only from the store, never from half a round.
 - **A skill a computer will not take**: a skill whose files that computer would refuse (a path it cannot write, two

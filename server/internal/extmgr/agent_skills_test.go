@@ -287,6 +287,7 @@ func agentSkillsHubOn(t *testing.T, store Store) (*Manager, *agentSkillsLog) {
 	h.store = store
 	startTestExtensions(t, h)
 	t.Cleanup(h.extensions.agentSkillsState.stop) // no retry outlives the test
+	h.extensions.agentSkillsState.retryFirst = testRetryFirst
 	return h, l
 }
 
@@ -755,11 +756,14 @@ func (d *pendingDevices) set(pending []string, err error) {
 	d.pending, d.err = pending, err
 }
 
+// testRetryFirst is the first wait before a retry for the managers agentSkillsHubOn makes next (0: the default);
+// set only by shortAgentSkillsRetry, on the test's own goroutine, before the manager exists.
+var testRetryFirst time.Duration
+
 // shortAgentSkillsRetry makes the rounds that could not tell what to send try again after d, for this test.
 func shortAgentSkillsRetry(t *testing.T, d time.Duration) {
-	was := agentSkillsRetry
-	agentSkillsRetry = d
-	t.Cleanup(func() { agentSkillsRetry = was })
+	testRetryFirst = d
+	t.Cleanup(func() { testRetryFirst = 0 })
 }
 
 // helloWith is manager.hello's answer listing machines as the hub's computers.
@@ -1020,5 +1024,76 @@ func TestAgentSkillsOneVersionPerRound(t *testing.T) {
 	node.waitCalls(t, 7) // the change hook's round: the digests, then the two new skills' files
 	if got := node.wrote(); got != 2 {
 		t.Fatalf("two rounds wrote %d versions, want 2", got)
+	}
+}
+
+// A skill the computer refuses round after round does not hold back the rest of the set for ever: the rounds are tried
+// again, each waiting longer, the refusal is logged once, and after agentSkillsRefusals rounds the skill is left out,
+// so the computer takes the others in one version.
+func TestAgentSkillsRefusedForGoodIsLeftOut(t *testing.T) {
+	shortAgentSkillsRetry(t, 5*time.Millisecond)
+	h, logs := agentSkillsHub(t)
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "two-dev", "alpha", "beta"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+	node.refuseFiles("alpha", errors.New("disk full"))
+
+	h.syncAgentSkills(context.Background(), m, true)
+	if !waitUntil(&node.called, func() bool { return len(node.kept()) == 1 }) {
+		t.Fatalf("beta never went: %v after %+v", node.kept(), node.sent())
+	}
+	if got := node.kept(); got["beta"] == "" || node.wrote() != 1 {
+		t.Fatalf("the computer takes beta alone, in one version: %v, %d", got, node.wrote())
+	}
+	withAlpha := 0
+	for _, c := range node.sent() {
+		if slices.Contains(agentSkillsWithFiles(c), "alpha") {
+			withAlpha++
+		}
+	}
+	if withAlpha != agentSkillsRefusals {
+		t.Fatalf("alpha's files went %d times, want %d rounds", withAlpha, agentSkillsRefusals)
+	}
+	if got := logs.with("disk full"); len(got) != 1 {
+		t.Fatalf("the refusal is logged once: %v", got)
+	}
+	if got := logs.with("left out after"); len(got) != 1 || !strings.Contains(got[0], "alpha") {
+		t.Fatalf("leaving it out is logged: %v", got)
+	}
+}
+
+// A round waiting to be tried again for a computer that is removed meanwhile calls nothing: the retry looks the
+// computer up again, finds none, and neither asks the devices nor calls the node.
+func TestAgentSkillsRetryForgetsARemovedComputer(t *testing.T) {
+	shortAgentSkillsRetry(t, 20*time.Millisecond)
+	var ran wakeup
+	retried := 0
+	var mu sync.Mutex
+	h, _ := agentSkillsHub(t)
+	h.extensions.agentSkillsState.retried = func(string) { mu.Lock(); retried++; mu.Unlock(); ran.fire() }
+	devs := &pendingDevices{err: errors.New("the hub is restarting")}
+	h.opts.Devices = devs
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackage(t, "helper-dev"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+	h.fleetMu.Lock() // removed before its first round's retry
+	delete(h.byID, "m1")
+	h.machines = slices.DeleteFunc(h.machines, func(x *Machine) bool { return x == m })
+	h.fleetMu.Unlock()
+	h.syncAgentSkills(context.Background(), m, true) // the devices cannot say who waits: tried again later
+	devs.set([]string{}, nil)
+	if !waitUntil(&ran, func() bool { mu.Lock(); defer mu.Unlock(); return retried >= 1 }) {
+		t.Fatal("the retry never ran")
+	}
+	if got := node.sent(); len(got) != 0 {
+		t.Fatalf("a removed computer was called: %+v", got)
+	}
+	devs.mu.Lock()
+	asked := devs.asked
+	devs.mu.Unlock()
+	if asked != 1 {
+		t.Fatalf("the retry asked the devices about a removed computer: %d times in all", asked)
 	}
 }

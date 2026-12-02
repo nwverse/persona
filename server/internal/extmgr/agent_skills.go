@@ -54,6 +54,66 @@ type agentSkillsState struct {
 	// retries are the rounds waiting to be tried again (retry), one per computer; none once stopped.
 	retries map[string]*time.Timer
 	stopped bool
+	// unfinished counts each computer's rounds in a row that did not finish: each waits twice as long as the one
+	// before, up to agentSkillsRetryMost.
+	unfinished map[string]int
+	// refused counts, per computer and skill at one digest, the rounds in a row whose call with its files failed;
+	// at agentSkillsRefusals the skill is left out of that computer's set like one it would not take.
+	refused map[string]int
+	// retryFirst is the first wait before a retry (agentSkillsRetry when zero), and retried is told after each retry
+	// ran: both for tests.
+	retryFirst time.Duration
+	retried    func(machine string)
+}
+
+// agentSkillsRetryMost is the longest a round waits to be tried again.
+const agentSkillsRetryMost = 30 * time.Minute
+
+// agentSkillsRefusals is how many rounds in a row a computer may refuse a skill's files before it is left out.
+const agentSkillsRefusals = 3
+
+// backoff is how long machine's next retry waits: agentSkillsRetry, doubled for each round in a row that did not
+// finish, up to agentSkillsRetryMost. It counts this round as one more.
+func (st *agentSkillsState) backoff(machine string) time.Duration {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.unfinished == nil {
+		st.unfinished = map[string]int{}
+	}
+	d := agentSkillsRetry
+	if st.retryFirst > 0 {
+		d = st.retryFirst
+	}
+	for i := 0; i < st.unfinished[machine] && d < agentSkillsRetryMost; i++ {
+		d *= 2
+	}
+	st.unfinished[machine]++
+	return min(d, agentSkillsRetryMost)
+}
+
+// refusedAgain counts one more round in which machine refused the files of skill at digest, and says whether it has
+// refused them agentSkillsRefusals rounds in a row.
+func (st *agentSkillsState) refusedAgain(machine, skill, digest string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.refused == nil {
+		st.refused = map[string]int{}
+	}
+	key := machine + "\x00" + skill + "\x00" + digest
+	st.refused[key]++
+	return st.refused[key] >= agentSkillsRefusals
+}
+
+// finished forgets machine's unfinished rounds and refusals: its round finished.
+func (st *agentSkillsState) finished(machine string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	delete(st.unfinished, machine)
+	for key := range st.refused {
+		if strings.HasPrefix(key, machine+"\x00") {
+			delete(st.refused, key)
+		}
+	}
 }
 
 // stop cancels the rounds waiting to be tried again, and any later retry.
@@ -82,6 +142,12 @@ func (st *agentSkillsState) retry(machine string, d time.Duration, f func()) {
 		delete(st.retries, machine)
 		st.mu.Unlock()
 		f()
+		st.mu.Lock()
+		told := st.retried
+		st.mu.Unlock()
+		if told != nil {
+			told(machine)
+		}
 	})
 }
 
@@ -242,7 +308,7 @@ func goneAgentSkillsError(err error) bool {
 }
 
 // agentSkillsRetry is how long after a round that could not tell what to send it is tried again.
-var agentSkillsRetry = time.Minute
+const agentSkillsRetry = time.Minute
 
 // pendingMachines are the computers waiting for the owner to confirm them; false while the hub has not said
 // (devices.PendingMachineIDs). Devices that cannot say (tests) have none.
@@ -269,7 +335,9 @@ func (h *Manager) pendingMachines(ctx context.Context) ([]string, bool) {
 // The computer changes what its Agents load only when a call leaves it lacking nothing (assistantskills.ApplyAgentSkills
 // keeps the files of a round waiting until then). So a round that cannot finish (a call that failed, files that could
 // not be read, no answer in time) leaves the computer on the set it had, with what it took waiting, and is tried again
-// after agentSkillsRetry; so is one that could not tell what to send. A skill whose files the computer would not take
+// after agentSkillsRetry, twice as long after each round in a row that did not finish (up to agentSkillsRetryMost);
+// so is one that could not tell what to send. A skill whose files the computer refused agentSkillsRefusals rounds in
+// a row is left out, so it does not hold back the rest of the set. A skill whose files the computer would not take
 // (CheckPluginSkillFiles), or did not keep, is left out of the set and logged: the last call lists the set without it,
 // and the computer writes the version.
 func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected bool) {
@@ -287,7 +355,11 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentSkillsWait)
 	defer cancel()
 	later := func() {
-		ps.agentSkillsState.retry(id, agentSkillsRetry, func() { h.syncAgentSkills(context.WithoutCancel(ctx), m, false) })
+		ps.agentSkillsState.retry(id, ps.agentSkillsState.backoff(id), func() {
+			if m := h.machineByID(id); m != nil { // the computer as it is then: gone, it is not called
+				h.syncAgentSkills(context.WithoutCancel(ctx), m, false)
+			}
+		})
 	}
 	if pending, known := h.pendingMachines(ctx); !known {
 		later()
@@ -314,11 +386,8 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 	apply := func(list []nodeproto.AgentSkill) ([]string, error) {
 		var out nodeproto.AgentSkillsApplied
 		err := m.call(ctx, nodeproto.MethodAgentSkillsApply, nodeproto.AgentSkillsApply{Skills: list}, &out)
-		switch {
-		case err == nil:
-			ps.dataLogged.Delete(logKey)
-		case !goneAgentSkillsError(err) && !errors.Is(err, context.DeadlineExceeded):
-			ps.dataLog(logKey, fmt.Sprintf("[%s] skills for Agents: %v", id, err)) // once while it lasts: retried
+		if err != nil && !goneAgentSkillsError(err) && !errors.Is(err, context.DeadlineExceeded) {
+			ps.dataLog(logKey, fmt.Sprintf("[%s] skills for Agents: %v", id, err)) // once until a round finishes: retried
 		}
 		return out.Need, err
 	}
@@ -360,6 +429,13 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 			if goneAgentSkillsError(err) {
 				return
 			}
+			if ps.agentSkillsState.refusedAgain(id, name, s.wire.Digest) {
+				// Refused round after round: left out like files the computer would not take, so it does not hold
+				// back the rest of the set; the next change of the skill, or of the set, tries it again.
+				h.logf("[%s] skills for Agents: %s left out after %d rounds refused", id, name, agentSkillsRefusals)
+				left[name] = true
+				continue
+			}
 			complete = false // what the computer took waits there; the others go all the same
 			continue
 		}
@@ -382,6 +458,8 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 		}
 	}
 	ps.agentSkillsState.remember(id, key)
+	ps.agentSkillsState.finished(id)
+	ps.dataLogged.Delete(logKey)
 }
 
 // syncAgentSkillsEverywhere hands every computer online its set (syncAgentSkills); those away get it when they connect.
