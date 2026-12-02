@@ -454,3 +454,95 @@ describe("TodoWait wire fixtures", () => {
     expect(text("[data-wait-target]")).toContain("Earlier target");
   });
 });
+
+describe("watch evidence", () => {
+  it("shows the current result and discloses technical details with command details collapsed", async () => {
+    const todo = makeTodo(undefined, { wait: { kind: "external_event", wake_condition: "The build completes", watch: {
+      park_at: new Date(NOW).toISOString(), machine: "computer", command: "check-build", interval_s: 60, timeout_s: 10, trigger: "exit_code", exit_code: 0, risk: "low",
+      observation: { checked_at: new Date(NOW).toISOString(), result: { exit_code: 1, output_hash: "abc", summary: "Still building" }, failures: 2, hit: false },
+    } } });
+    await render(todo);
+    expect(text("[data-watch-summary]")).toContain("Still building");
+    expect(text("[data-watch-summary]")).toContain("The build completes");
+    expect(text("[data-watch-details]")).toContain("check-build");
+    expect(text("[data-watch-details]")).toContain("computer");
+    expect(host.querySelector("[data-watch-details]")?.hasAttribute("open")).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("watch controls", () => {
+  const watch = { park_at: "2026-11-17T11:00:00Z", machine: "computer", command: "check-build", interval_s: 60, timeout_s: 10, trigger: "changed", exit_code: 0, risk: "low" };
+  it("uses the projected review identity, prevents duplicates, and accepts an empty 202", async () => {
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    await render(makeTodo(undefined, { wait: { kind: "external_event", watch } }));
+    const check = host.querySelector<HTMLButtonElement>('[data-testid="watch-check"]')!;
+    await act(async () => { check.click(); check.click(); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain("/api/v1/todos/wait-1/watch/check");
+    expect(JSON.parse(options.body)).toEqual({ park_at: watch.park_at });
+    expect(check.disabled).toBe(true);
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="watch-stop"]')!.disabled).toBe(true);
+    await act(async () => finish(new Response(null, { status: 202 })));
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Check requested");
+    expect(check.disabled).toBe(false);
+  });
+  it("restores a stopped watch from the hub after remount and keeps its condition and command", async () => {
+    const todo = makeTodo(undefined, { wait: { kind: "external_event", wake_condition: "The build completes", watch } });
+    todo.supervision!.parked!.watch_stopped = true;
+    await render(todo);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Watch stopped");
+    expect(host.querySelector('[data-testid="watch-check"]')).toBeNull();
+    expect(host.querySelector('[data-testid="watch-stop"]')).toBeNull();
+    expect(text("[data-watch-summary]")).toContain("The build completes");
+    expect(text("[data-watch-details]")).toContain(watch.command);
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render(JSON.parse(JSON.stringify(todo)));
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Watch stopped");
+    expect(host.querySelector('[data-testid="watch-check"]')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it("does not carry an accepted stop into a newer parked review", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    await render(makeTodo(undefined, { wait: { kind: "external_event", watch } }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="watch-stop"]')!.click());
+    expect(host.querySelector('[data-testid="watch-check"]')).toBeNull();
+    await render(makeTodo(undefined, { wait: { kind: "external_event", watch: { ...watch, park_at: "2026-11-18T11:00:00Z" } } }));
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="watch-check"]')?.disabled).toBe(false);
+    expect(host.textContent).not.toContain("Watch stopped");
+  });
+  it("shows stop failures and allows retry, then accepts 204", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("Review changed", { status: 409 })).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await render(makeTodo(undefined, { wait: { kind: "external_event", watch } }));
+    const stop = host.querySelector<HTMLButtonElement>('[data-testid="watch-stop"]')!;
+    await act(async () => stop.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Review changed");
+    expect(stop.disabled).toBe(false);
+    await act(async () => stop.click());
+    expect(String(fetchMock.mock.calls[1][0])).toContain("/watch/stop");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Watch stopped");
+    expect(host.querySelector('[data-testid="watch-check"]')).toBeNull();
+    expect(host.querySelector('[data-testid="watch-stop"]')).toBeNull();
+  });
+});
+
+describe("existing waiting conditions", () => {
+  it.each([
+    ["pr_event", "merge_review", "The pull request merges"],
+    ["deploy_contains", "external_event", "The hub runs the approved revision"],
+    ["person_reply", "person_reply", "The recipient replies"],
+    ["date", "date", "The scheduled date arrives"],
+  ] as const)("keeps %s visible without borrowing a stale watch", async (_binding, kind, condition) => {
+    await render(makeTodo({ kind: "watch", wake: "Old watch", watch: { command: "old-command" } }, {
+      wait: { kind, waiting_on: "Current target", wake_condition: condition },
+    }));
+    expect(text("[data-wait-wake]")).toContain(condition);
+    expect(host.querySelector("[data-watch-summary]")).toBeNull();
+    expect(host.textContent).not.toContain("old-command");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

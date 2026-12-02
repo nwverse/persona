@@ -1,4 +1,5 @@
-import { useId, useState } from "react";
+import { api, errorText } from "../../lib/api";
+import { useId, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { waitSummary } from "../../lib/state-labels";
 import { parseTodoWaitPRBlocker } from "../../lib/todo-wait-wire";
@@ -43,10 +44,39 @@ export function TaskWaitInfo({ todo, merges: legacyMerges = [], expanded = false
   const info = taskWait(todo, now, merges);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string>();
+  const [busy, setBusy] = useState<"check" | "stop">();
+  const pending = useRef(false);
+  const watchIdentity = useRef("");
+  watchIdentity.current = `${todo.id}:${todo.wait?.watch?.park_at ?? ""}`;
+  const [watchError, setWatchError] = useState("");
+  const [watchNotice, setWatchNotice] = useState("");
+  const [stoppedIdentity, setStoppedIdentity] = useState("");
+  const [noticeIdentity, setNoticeIdentity] = useState("");
   const draftId = useId();
   const detailsId = useId();
   if (!info) return null;
   const isExpanded = expanded || open;
+  const watch = todo.wait?.watch;
+  const observation = watch?.observation;
+  const watchStopped = !!todo.supervision?.parked?.watch_stopped || stoppedIdentity === watchIdentity.current;
+  const condition = info.wake;
+  const controlWatch = async (action: "check" | "stop") => {
+    if (!watch?.park_at || pending.current || watchStopped) return;
+    const identity = watchIdentity.current;
+    pending.current = true;
+    setNoticeIdentity(identity);
+    setBusy(action); setWatchError(""); setWatchNotice("");
+    try {
+      await api(`/todos/${encodeURIComponent(todo.id)}/watch/${action}`, { method: "POST", body: JSON.stringify({ park_at: watch.park_at }) });
+      if (watchIdentity.current === identity) {
+        if (action === "stop") setStoppedIdentity(identity);
+        setWatchNotice(t(action === "check" ? "task-wait.watch_queued" : "task-wait.watch_stopped"));
+      }
+    } catch (error) { if (watchIdentity.current === identity) setWatchError(errorText(error)); }
+    finally { pending.current = false; setBusy(undefined); }
+  };
+  const watchCondition = watch && (watch.trigger === "exit_code" ? t("task-wait.watch_exit", { code: watch.exit_code ?? "—" }) :
+    watch.trigger === "changed" ? t("task-wait.watch_changed") : watch.trigger === "match" ? t("task-wait.watch_match", { match: watch.match ?? "" }) : watch.trigger);
   const contact = info.contact;
   const contactTime = contact?.sent_at && formatDate(contact.sent_at, { dateStyle: "medium", timeStyle: "short" });
   const age = elapsed(info.since, now, info.sinceRequest);
@@ -102,12 +132,40 @@ export function TaskWaitInfo({ todo, merges: legacyMerges = [], expanded = false
       )}
       {toggleButton}
     </div>
+    {watch && <div data-watch-summary className="space-y-1 break-words">
+      <p>{t("task-wait.wake", { wake: condition || watchCondition || "" })}</p>
+      <p>{t("task-wait.watch_machine", { machine: watch.machine, seconds: watch.interval_s })}</p>
+      <p>{t("task-wait.watch_risk", { risk: t(`task-wait.watch_risk_${watch.risk}`, { defaultValue: watch.risk }) })}</p>
+      {info.until !== undefined && <p>{t("task-wait.deadline", { time: formatDate(info.until, { dateStyle: "medium", timeStyle: "short" }) })}</p>}
+      <p data-watch-result>{observation?.checked_at ? <>
+        {t("task-wait.watch_checked", { time: formatDate(observation.checked_at, { dateStyle: "medium", timeStyle: "short" }) })}
+        {" · "}{observation.error || observation.result?.summary || t("task-wait.watch_no_summary")}
+        {observation.hit && <> · {t("task-wait.watch_hit")}</>}
+      </> : t("task-wait.watch_pending")}</p>
+      {watchStopped ? <p role="status">{t("task-wait.watch_stopped")}</p> : <div className="flex flex-wrap gap-2" aria-busy={!!busy}>
+        <Button className="pointer-coarse:min-h-11" testId="watch-check" disabled={!!busy || !watch.park_at} onClick={() => void controlWatch("check")}>{t(busy === "check" ? "task-wait.watch_checking" : "task-wait.watch_check")}</Button>
+        <Button className="pointer-coarse:min-h-11" testId="watch-stop" disabled={!!busy || !watch.park_at} onClick={() => void controlWatch("stop")}>{t(busy === "stop" ? "task-wait.watch_stopping" : "task-wait.watch_stop")}</Button>
+      </div>}
+      {watchError && noticeIdentity === watchIdentity.current && <p role="alert" className="text-red">{watchError}</p>}
+      {watchNotice && noticeIdentity === watchIdentity.current && !watchStopped && <p role="status">{watchNotice}</p>}
+    </div>}
     {isExpanded && (
       <div id={detailsId} data-wait-details className="space-y-1 break-words">
+        {watch && <details data-watch-details className="space-y-1">
+          <summary className="touch-hit cursor-pointer text-ink-3">{t("task-wait.watch_details")}</summary>
+          <p>{t("task-wait.watch_machine", { machine: watch.machine, seconds: watch.interval_s ?? "—" })}</p>
+          <pre className="whitespace-pre-wrap break-all font-mono text-xs">{watch.command}</pre>
+          <p>{watchCondition}</p>
+          <p>{t("task-wait.watch_timeout", { seconds: watch.timeout_s ?? "—" })}</p>
+          <p>{t("task-wait.watch_risk", { risk: watch.risk ? t(`task-wait.watch_risk_${watch.risk}`, { defaultValue: watch.risk }) : t("task-wait.watch_unknown") })}</p>
+          {observation?.result && <p>{t("task-wait.watch_exit", { code: observation.result.exit_code })}</p>}
+          {observation?.result?.output_hash && <p className="break-all font-mono">{t("task-wait.watch_hash", { hash: observation.result.output_hash })}</p>}
+          {!!observation?.failures && <p>{t("task-wait.watch_failures", { count: observation.failures })}</p>}
+        </details>}
         {contactURL ? <a data-wait-contact href={contactURL} target="_blank" rel="noreferrer noopener" className="block break-words text-accent-ink hover:underline pointer-coarse:min-h-11">
           {contactLabel}
         </a> : contact ? <p data-wait-contact>{contactLabel}</p> : info.contactExpected && <p data-wait-contact-missing className="text-ink-3">{t("task-wait.contact_unknown")}</p>}
-        {handoff ? <p data-wait-wake>{handoff.check}</p> : (info.wake || todo.wait == null) && <p data-wait-wake>{info.wake ? t("task-wait.wake", { wake: info.wake }) : t("task-wait.wake_unknown")}</p>}
+        {handoff ? <p data-wait-wake>{handoff.check}</p> : !watch && (info.wake || todo.wait == null) && <p data-wait-wake>{info.wake ? t("task-wait.wake", { wake: info.wake }) : t("task-wait.wake_unknown")}</p>}
         {info.wakeAt !== undefined && <p>{t(info.kind === "usage_limit" ? "lib-usage-limit.resets" : "task-wait.recheck", { time: formatDate(info.wakeAt, { dateStyle: "medium", timeStyle: "short" }) })}</p>}
         {blockers?.length ? <p>{blockers.join(" · ")}</p> : null}
         {todo.wait?.step && <p>{todo.wait.step}</p>}
@@ -120,8 +178,8 @@ export function TaskWaitInfo({ todo, merges: legacyMerges = [], expanded = false
         })}</div>}
         {info.reason && <p data-wait-reason>{info.reason}</p>}
         {contact?.request && <p className="whitespace-pre-wrap" data-wait-request>{t("task-wait.request", { request: contact.request })}</p>}
-        {info.until !== undefined && <p>{t(handoff ? "task-wait.handoff_deadline" : todo.wait != null ? "task-wait.deadline" : "task-wait.fallback", { time: formatDate(info.until, { dateStyle: "medium", timeStyle: "short" }) })}</p>}
-        {todo.wait == null && !handoff && <p className="text-ink-3">{t(todo.supervision?.parked?.evidence ? "task-wait.evidence_note" : "task-wait.missing_evidence_note")}</p>}
+        {!watch && info.until !== undefined && <p>{t(handoff ? "task-wait.handoff_deadline" : todo.wait != null ? "task-wait.deadline" : "task-wait.fallback", { time: formatDate(info.until, { dateStyle: "medium", timeStyle: "short" }) })}</p>}
+        {todo.wait == null && !handoff && !watch && <p className="text-ink-3">{t(todo.supervision?.parked?.evidence ? "task-wait.evidence_note" : "task-wait.missing_evidence_note")}</p>}
         {info.canRemind && <Button testId="wait-reminder" className="pointer-coarse:min-h-11" onClick={() => setDraft((previous) => previous ?? t("task-wait.reminder", { target, title: todo.title, request: contact?.request ?? "" }))}>{t("task-wait.draft_reminder")}</Button>}
       </div>
     )}
