@@ -46,6 +46,7 @@ module alarms
 module briefing
 module weekly-review
 module personal-todos
+module task-workspace
 
 # Module roots: each directory below them is the module of that name.
 go server/internal/modules/*/... *
@@ -114,6 +115,9 @@ go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
+go server/internal/assistant/task/events/eventsadapt core
+go server/internal/assistant/task/projection core
+go server/internal/assistant/task/routes core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/projection core
@@ -234,6 +238,7 @@ go server/internal/netshape core
 go server/internal/node core
 go server/internal/node/clipshare core
 go server/internal/node/diskmap core
+go server/internal/node/engineport core
 go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgateport core
@@ -331,8 +336,6 @@ go server/internal/lark lark
 go server/internal/screen core
 go server/internal/protectedapps computer-use
 go server/internal/orcart/... engines-extra
-go server/internal/terncli engines-extra
-go server/internal/rexcli engines-extra
 
 # --- Apple ------------------------------------------------------------------------------------------------------
 apple apple/AboutVersionAccessibilityHost core

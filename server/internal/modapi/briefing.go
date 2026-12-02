@@ -50,6 +50,8 @@ type TaskPort interface {
 
 // TodoPort is the module boundary of the shared to-do ledger.
 type TodoPort interface {
+	// InventoryLoaded reports whether the manager has loaded its to-dos, including an empty inventory.
+	InventoryLoaded() bool
 	Personal() PersonalTodoPort
 	OpenProgressTodos(ctx context.Context) []BriefTodoProgress
 	TodoTitle(id string) (string, bool)
