@@ -125,7 +125,8 @@ type sessionState struct {
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
 	Compaction *proto.Compaction `json:"compaction,omitempty"`
 	// AutomaticCompacts binds Persona requests to exact transcript boundary IDs.
-	AutomaticCompacts []automaticCompact `json:"automatic_compacts,omitempty"`
+	// Emit null when cleared; omission belongs to older nodes and preserves persisted provenance.
+	AutomaticCompacts []automaticCompact `json:"automatic_compacts"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`

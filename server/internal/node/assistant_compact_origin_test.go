@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -72,6 +73,16 @@ func TestAssistantCompactOriginRPCAndHistory(t *testing.T) {
 			n.state.put(id, sessionState{Launcher: "claude"})
 			st, _ := n.state.get(id)
 			raw, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The hub decodes state.put through its database adapter before state.load.
+			// A direct node-only round trip hides adapter fields lost during restart.
+			var stored db.NodeSession
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				t.Fatal(err)
+			}
+			raw, err = json.Marshal(stored)
 			if err != nil {
 				t.Fatal(err)
 			}

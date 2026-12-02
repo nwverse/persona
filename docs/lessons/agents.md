@@ -2096,6 +2096,8 @@ requests can report the same input token count. Neither a changed revision nor a
 context. Preserve request sampling time from the transcript and compare it with accepted input and compaction
 boundaries. A valid below-threshold sample must suppress every output, step, and byte fallback.
 
+Automatic origin must cross the real `state.put` database adapter, SQL storage, and `state.load` boundary. A node-only JSON round trip can pass while the adapter drops the provenance on every restart. Test both the database round trip and historical display after reload; keep omitted older-peer fields distinct from explicit clearing.
+
 ## Fork delivery association (#19603)
 
 An explicit delivery PR URL must reach the node ownership lookup unchanged. Resolving the local branch again with

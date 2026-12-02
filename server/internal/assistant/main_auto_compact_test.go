@@ -279,7 +279,7 @@ func TestMainAutoCompactFallbackStepsBytesAndCompactionBoundary(t *testing.T) {
 
 	t.Run("stale frozen tokens fall back to step count while fresh tokens stay authoritative", func(t *testing.T) {
 		mainID := "agy-55555555-2222-3333-4444-555555555555"
-		s, f, _, _ := newMainAutoCompactTestFixture(t, mainID)
+		s, f, _, advance := newMainAutoCompactTestFixture(t, mainID)
 		var compacts atomic.Int32
 		f.answerNode(DeviceAssistantCompact, func(string, json.RawMessage) (any, error) {
 			compacts.Add(1)
@@ -300,10 +300,17 @@ func TestMainAutoCompactFallbackStepsBytesAndCompactionBoundary(t *testing.T) {
 			t.Fatalf("fresh below-threshold tokens falsely triggered fallback: %d", compacts.Load())
 		}
 
-		// Now tokens stay frozen at 120k while 170 real transcript steps accumulate -> stale fallback triggers.
+		// A request sample predating accepted input proves staleness; Rev alone does not.
+		row.SetContextSampleTime(time.Date(2026, 11, 24, 11, 59, 0, 0, time.UTC))
+		s.noteMainAutoCompactInput("server", mainID)
+		advance(6 * time.Second)
 		row.Rev = 350
 		f.setSessions("server", row)
 		f.setItems(makeMainAutoCompactStepItems(181, 350, time.Time{})...)
+		read, ok := s.readMainSession(ctx, "server", mainID)
+		if !ok || !read.ContextSampleTime().Equal(row.ContextSampleTime()) {
+			t.Fatalf("sample readback: ok=%v got=%v want=%v", ok, read.ContextSampleTime(), row.ContextSampleTime())
+		}
 		s.noteMainAutoCompactTurnEnded(ctx, "server", mainID)
 		s.mainAutoCompactTurnSettled(ctx, "server", mainID)
 		if compacts.Load() != 1 {
@@ -969,7 +976,7 @@ func TestMainAutoCompactByteSizedRevDoesNotFalseTrigger(t *testing.T) {
 			t.Fatalf("frozen tokens with 2 new items and byte-sized Rev (4096->6500) false-triggered: %d", compacts.Load())
 		}
 
-		// Once 165 genuine post-freeze items accumulate while tokens stay frozen at 90k -> triggers.
+		// Even 165 more items do not prove a request sample stale without request-time evidence.
 		postFreeze := makeMainAutoCompactStepItems(171, 335, t0.Add(5*time.Minute))
 		f.setItems(postFreeze...)
 		f.setSessions("server", proto.Session{
@@ -978,8 +985,8 @@ func TestMainAutoCompactByteSizedRevDoesNotFalseTrigger(t *testing.T) {
 		})
 		s.noteMainAutoCompactTurnEnded(ctx, "server", mainID)
 		s.mainAutoCompactTurnSettled(ctx, "server", mainID)
-		if compacts.Load() != 1 {
-			t.Fatalf("compacts = %d, want 1 after 165 genuine post-freeze steps", compacts.Load())
+		if compacts.Load() != 0 {
+			t.Fatalf("compacts = %d, valid context must suppress post-freeze step fallback", compacts.Load())
 		}
 	})
 
