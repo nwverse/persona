@@ -61,8 +61,10 @@ func (c Class) Accept(v ClassVisitor) {
 		v.VisitMoney()
 	case 6:
 		v.VisitIrreversible()
-	default:
+	case 7:
 		v.VisitIdentityOnly()
+	default:
+		defect.Raise("toolrisk.Class.Accept", "a Class no constructor makes")
 	}
 }
 
