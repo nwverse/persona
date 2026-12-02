@@ -3665,18 +3665,35 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   `…/audio` (start, then 100 ms frames from `ready.from`, then `end` with the last second) and the hub's captions
   (`interim`) and sentences (`line`) show as it speaks; the last 60 seconds stay in memory and are sent again after a
   reconnect (1, 4, 10, 30 s), from the hub's own sample, with a `seek` to the oldest sound kept when the hub's end is
-  older than that (as the phone's `MeetingAudioRing.ready`: the hub writes each frame where the last ended). The page shows the clock, the source with what the microphone hears beside it (the
-  dictation bar's wave, never a bar that could pass for progress), what was said, **Bookmark**, **Pause** and **End**
-  (asked first); a dropped link or a transcription problem shows as an orange chip. Closing the tab asks first, and ends
-  it. The level stays out of the recording's state (`meterLevel`, read by the wave every frame): the page and the
+  older than that (as the phone's `MeetingAudioRing.ready`: the hub writes each frame where the last ended). The page
+  shows the clock, the source with what the microphone hears beside it (the dictation bar's wave, never a bar that could
+  pass for progress), what was said, **Bookmark**, **Pause** and **End** (asked first); a dropped link or a
+  transcription problem shows as an orange chip. Closing the tab asks first (what follows: Kept sound below). The level stays out of the recording's state (`meterLevel`, read by the wave every frame): the page and the
   shell's panel are told once per whole 100 ms frame, not for every block the browser hands on.
 - **Away from the page** the shell's live panel shows it (`meetings/LiveRecording.tsx`, `shell.live`): its name, the
   clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail.
 - **After End**: Saved, then Writing the minutes, with **Open Meeting** (its knowledge page, where the minutes appear)
   and **Start Another**. **All Meetings** lists the knowledge base's meeting recordings; a computer's says Computer as its
   device.
-- Not yet (slice 5c): sound kept in the browser across a lost link or a closed tab and uploaded after, Persona in the
-  meeting (its role, Ask, Just me), photos from the shared screen, and the phone's meeting shown on the computer.
+- **Kept sound** (#20998, `meetings/kept-sound.ts`): every second is also written to this browser's IndexedDB
+  (`persona-meetings`: a row per meeting with what its complete upload needs, and the sound by the second) and kept
+  until the hub has it. The hub's `ack` drops what it covers, never past the start of a hole: a gap the hub names in
+  `ready.gaps`, or the stretch a reconnect after a long outage skips with `seek`. Holes go up over
+  `PUT /api/v1/recordings/{id}/audio?at=` (contiguous runs, at most 300 seconds a request) while the meeting goes on, so
+  little stays kept. **End** sends what is kept before the complete upload (the hub's final pass starts once a complete
+  recording has no gap left, and audio it never got is no gap) and forgets it. Closing the tab ends the meeting there
+  only when the hub holds all of it (the link up, nothing still going out, no hole: `end`, and the complete upload with
+  `keepalive`, `leaveRecording`); otherwise it is left uncompleted, which the hub waits 12 hours for. A meeting this
+  browser did not finish (a tab closed, a crash, the hub out of reach at the end) is finished the next time the
+  recording module's code loads
+  (`finishKeptMeetings`, from the Meetings page and the shell's live panel, again when the browser is back online): its
+  sound, then the complete upload. A meeting another tab still records is left alone (the recording tab holds the
+  browser lock `persona-meeting-<id>`; without locks, a meeting not ended and written in the last 10 minutes). The
+  Meetings page says what happens in a line each: sending, waiting for the hub, sent, or too late (the hub's final pass
+  started, 30 minutes after a complete upload that left gaps or 12 hours after an uncompleted meeting's last upload, or
+  the recording is gone: the copy is dropped, and how much could not be added is said). Where the browser keeps no IndexedDB the sound lives in memory only, as before.
+- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), photos from
+  the shared screen, and the phone's meeting shown on the computer.
 
 ## On phones (#1996)
 

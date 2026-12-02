@@ -594,6 +594,23 @@ func TestRuntimeSendRefusedWithoutTheCap(t *testing.T) {
 	}
 }
 
+func TestRuntimeRowCanNarrowSendCapability(t *testing.T) {
+	n, _ := runtimeNode(t)
+	host := dialRuntime(t, n, map[string]any{"runtime": "dsh", "caps": map[string]any{"send": true}})
+	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+		{"session_id": "session-1", "capabilities": map[string]any{"read": true, "send": false}, "read_only_reason": "not_ready"},
+		{"session_id": "session-2", "capabilities": map[string]any{"read": true, "modes": false}},
+	}})
+	waitFor(t, "listed", func() bool { return len(listed(t, n)) == 2 })
+	rows := listed(t, n)
+	if s := rows["session-1"]; s.Capabilities == nil || s.Capabilities.Send || s.ReadOnlyReason == "" {
+		t.Fatalf("explicitly read-only row: %+v %q", s.Capabilities, s.ReadOnlyReason)
+	}
+	if s := rows["session-2"]; s.Capabilities == nil || !s.Capabilities.Send || s.ReadOnlyReason != "" {
+		t.Fatalf("row that only declares another cap: %+v %q", s.Capabilities, s.ReadOnlyReason)
+	}
+}
+
 // A row's modes capability (#1843): what the runtime declared, for a row whose agent takes Claude Code's modes or is the
 // runtime's own, never a subagent's. Rows of a runtime that did not declare it say false, not nothing.
 func TestRuntimeModesCapability(t *testing.T) {

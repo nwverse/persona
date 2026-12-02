@@ -1,9 +1,11 @@
 // Explicit logical-conversation switching. Preparing never sends a model input;
 // a retry keeps the exact operation/epoch after an uncertain response.
 import { t } from "../i18n";
+import { sessionAgent } from "./agent-kind";
 import { api } from "./api";
+import { assistantEngineId, assistantSwitchNeeded } from "./assistant-execution";
 import { uuid } from "./format";
-import type { ModelPick, Session } from "./types";
+import type { Launcher, ModelPick, Session } from "./types";
 
 export const ASSISTANT_SEGMENTS_FEATURE = "assistant_segments";
 export interface ConversationSwitchRequest {
@@ -42,4 +44,25 @@ export async function submitConversationSwitch(session: Session, request: Conver
   await api(`${path(session)}/switch`, { method: "POST", json: request });
 }
 
-export { assistantSwitchNeeded } from "./assistant-execution";
+/** Explicit-switch check for both concrete launchers and spec/passthrough picks where `pick.launcher` is empty. */
+export function assistantSpecSwitchNeeded(
+  session: Session,
+  pick: Pick<ModelPick, "launcher" | "runtime" | "channel">,
+  target?: Launcher,
+  engine?: string,
+): boolean {
+  if (target) {
+    return assistantSwitchNeeded(session, target, engine || target.agent_type || target.agent || pick.runtime || "claude");
+  }
+  const targetEngine = engine || pick.runtime || "";
+  if (targetEngine && assistantEngineId(sessionAgent(session).agent || "claude") !== assistantEngineId(targetEngine)) {
+    return true;
+  }
+  if (session.launcher?.startsWith("persona_ext_")) return true;
+  if (session.source_kind === "runtime" && (pick.runtime || pick.channel)) {
+    return Boolean(pick.channel && pick.channel !== session.source_instance_id);
+  }
+  return false;
+}
+
+export { assistantEngineId, assistantSwitchNeeded } from "./assistant-execution";

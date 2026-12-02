@@ -898,6 +898,8 @@ type SuperviseEntry struct {
 	OutageRecovery string
 	// AgentSendIncomplete marks a reply batch with targets that settled without a reply.
 	AgentSendIncomplete bool
+	// DriftCheck carries a read-only [Drift Check] advisory block attached in model_led supervision.
+	DriftCheck string
 }
 
 // SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.

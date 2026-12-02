@@ -258,6 +258,10 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
+	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
+	driftCheckNow   func() time.Time
+	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	driftChecks     driftCheckBook
 
 	mux            *http.ServeMux
 	routes         []string

@@ -88,6 +88,9 @@ func (t *a2aTask) view() a2aTaskView {
 				out.WaitingSince, out.WaitingReason = e.At, a2aWaitingReason(e)
 				if t.State == a2aQueued {
 					out.WaitingReason = "Waiting behind an earlier task in the receiving session's FIFO."
+					if e.DeliveryReason == a2aOfflineWaitingReason {
+						out.WaitingReason += " " + a2aOfflineWaitingReason
+					}
 				}
 				out.WaitingSeconds = max(0, int64(time.Since(e.At).Seconds()))
 			}
@@ -188,7 +191,11 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 			if err := s.a2aCanSendMessage(ctx, c.Ref, t.target(), a.Text); err != nil {
 				return false, err
 			}
-			return a2aContinue(t, a.ID, a.Text)
+			reason := ""
+			if s.a2aTargetOfflineNow(ctx, t.target()) {
+				reason = a2aOfflineWaitingReason
+			}
+			return a2aContinueWithReason(t, a.ID, a.Text, reason)
 		})
 	case "a2a_report":
 		t, err = s.a2aMutate(ctx, st, cfg, c, a.Task, func(t *a2aTask) (bool, error) {
