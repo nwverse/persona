@@ -13,7 +13,7 @@ func TestCriterionDeployProofUsesCommitContainment(t *testing.T) {
 	for _, tc := range []struct {
 		name, pin, manifest string
 		contains            map[string]bool
-		want                string
+		want                assistantwire.CriterionObservedState
 		stale               bool
 	}{
 		{"new build retains checked commit", mergeSHA, mergeSHA + " retained change", nil, "included", false},

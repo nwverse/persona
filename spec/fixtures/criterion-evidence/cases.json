@@ -120,6 +120,29 @@
           ]
         }
       }
+    },
+    {
+      "name": "merged-pr-observation",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "pr",
+          "url": "https://github.com/example/demo/pull/12",
+          "head_oid": "abc123",
+          "observed_state": "merged"
+        }
+      }
+    },
+    {
+      "name": "included-deployment-observation",
+      "expected": {
+        "definition": "CriterionArtifact",
+        "value": {
+          "kind": "deploy",
+          "head_oid": "abc123",
+          "observed_state": "included"
+        }
+      }
     }
   ]
 }

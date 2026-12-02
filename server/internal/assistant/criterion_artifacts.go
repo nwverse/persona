@@ -55,7 +55,7 @@ func cleanCriterionArtifacts(t Todo, input []assistantwire.CriterionArtifact) ([
 				return nil, fmt.Errorf("artifacts: head_oid required when no PR head has been observed")
 			}
 		case assistantwire.CriterionArtifactKindFile, assistantwire.CriterionArtifactKindImage:
-			if !proto.NodeAbs(a.Path) || !slices.ContainsFunc(t.Agents, func(agent TodoAgent) bool { return agent.MachineID == a.MachineID && agent.DismissedAt == nil }) {
+			if !proto.NodeAbs(a.Path) || !slices.ContainsFunc(t.Agents, func(agent TodoAgent) bool { return agent.MachineID == string(a.MachineID) && agent.DismissedAt == nil }) {
 				return nil, fmt.Errorf("artifacts: absolute file path on a linked computer required")
 			}
 		case assistantwire.CriterionArtifactKindURL:

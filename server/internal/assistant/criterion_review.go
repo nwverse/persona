@@ -79,7 +79,7 @@ func artifactViews(t Todo, artifacts []assistantwire.CriterionArtifact, proofAt 
 			a.CurrentHeadOid, a.ObservedAt = f.HeadOID, f.CheckedAt.UTC().Format(time.RFC3339Nano)
 			a.ObservedState = "review"
 			if f.State == "merged" || f.State == "closed" {
-				a.ObservedState = f.State
+				a.ObservedState = assistantwire.CriterionObservedState(f.State)
 			} else if f.Conflicts {
 				a.ObservedState = "conflicts"
 			}
@@ -272,9 +272,9 @@ func (s *Service) observeCriterionPR(ctx context.Context, id string, status Todo
 	if !ok || !slices.ContainsFunc(criterionPRs(task), func(u string) bool { return triageNormalizePRURL(u) == triageNormalizePRURL(status.URL) }) {
 		return
 	}
-	state := "review"
+	state := assistantwire.CriterionObservedStateReview
 	if status.State == "merged" || status.State == "closed" {
-		state = status.State
+		state = assistantwire.CriterionObservedState(status.State)
 	} else if status.Conflicts {
 		state = "conflicts"
 	}

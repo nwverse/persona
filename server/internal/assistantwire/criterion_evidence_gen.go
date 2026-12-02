@@ -3,6 +3,10 @@
 
 package assistantwire
 
+import (
+	"github.com/nwverse/persona/server/internal/wireids"
+)
+
 // CriterionArtifactKind is a closed set of values.
 // A value this side does not know keeps its raw string and is not Valid.
 type CriterionArtifactKind string
@@ -27,19 +31,46 @@ func (v CriterionArtifactKind) Valid() bool {
 	return false
 }
 
+// CriterionObservedState: A provider observation of a PR or checked deployment. Unknown future values stay raw on
+// older peers.
+// A value this side does not know keeps its raw string and is not Valid.
+type CriterionObservedState string
+
+const (
+	CriterionObservedStateUnknown   CriterionObservedState = "unknown"
+	CriterionObservedStateReview    CriterionObservedState = "review"
+	CriterionObservedStateMerged    CriterionObservedState = "merged"
+	CriterionObservedStateClosed    CriterionObservedState = "closed"
+	CriterionObservedStateConflicts CriterionObservedState = "conflicts"
+	CriterionObservedStateIncluded  CriterionObservedState = "included"
+	CriterionObservedStateNotIn     CriterionObservedState = "not_in"
+)
+
+// CriterionObservedStates are the values of CriterionObservedState, in order.
+var CriterionObservedStates = []CriterionObservedState{CriterionObservedStateUnknown, CriterionObservedStateReview, CriterionObservedStateMerged, CriterionObservedStateClosed, CriterionObservedStateConflicts, CriterionObservedStateIncluded, CriterionObservedStateNotIn}
+
+// Valid reports whether v is one of CriterionObservedStates.
+func (v CriterionObservedState) Valid() bool {
+	switch v {
+	case CriterionObservedStateUnknown, CriterionObservedStateReview, CriterionObservedStateMerged, CriterionObservedStateClosed, CriterionObservedStateConflicts, CriterionObservedStateIncluded, CriterionObservedStateNotIn:
+		return true
+	}
+	return false
+}
+
 type CriterionArtifact struct {
-	Kind           CriterionArtifactKind `json:"kind"`
-	URL            string                `json:"url,omitempty"`
-	Path           string                `json:"path,omitempty"`
-	MachineID      string                `json:"machine_id,omitempty"`
-	Label          string                `json:"label,omitempty"`
-	HeadOid        string                `json:"head_oid,omitempty"`
-	Build          string                `json:"build,omitempty"`
-	CurrentBuild   string                `json:"current_build,omitempty"`
-	Stale          bool                  `json:"stale,omitempty"`
-	CurrentHeadOid string                `json:"current_head_oid,omitempty"`
-	ObservedState  string                `json:"observed_state,omitempty"`
-	ObservedAt     string                `json:"observed_at,omitempty"`
+	Kind           CriterionArtifactKind  `json:"kind"`
+	URL            string                 `json:"url,omitempty"`
+	Path           string                 `json:"path,omitempty"`
+	MachineID      wireids.MachineID      `json:"machine_id,omitempty"`
+	Label          string                 `json:"label,omitempty"`
+	HeadOid        string                 `json:"head_oid,omitempty"`
+	Build          string                 `json:"build,omitempty"`
+	CurrentBuild   string                 `json:"current_build,omitempty"`
+	Stale          bool                   `json:"stale,omitempty"`
+	CurrentHeadOid string                 `json:"current_head_oid,omitempty"`
+	ObservedState  CriterionObservedState `json:"observed_state,omitempty"`
+	ObservedAt     string                 `json:"observed_at,omitempty"`
 	// When the observer last detected a different head or build; unchanged successful reads retain it.
 	VersionChangedAt string `json:"version_changed_at,omitempty"`
 }
@@ -78,10 +109,10 @@ type TodoDeliverables struct {
 }
 
 type TodoClosingProducts struct {
-	MachineID string `json:"machine_id"`
-	SessionID string `json:"session_id"`
-	Text      string `json:"text"`
-	Cwd       string `json:"cwd,omitempty"`
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+	Text      string            `json:"text"`
+	Cwd       string            `json:"cwd,omitempty"`
 }
 
 // TodoGoalReview: read-only goal review for a task with no formal criteria; never part of criterion counts.

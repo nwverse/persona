@@ -125,10 +125,10 @@ function BriefAcceptRow({ row, manager }: { row: BriefRow; manager?: string }) {
   return <AcceptRow row={row} handled={row.handled || ended} manager={manager} verification={matches ? todo : undefined} />;
 }
 
-export function AcceptRow({ row, handled = false, manager, verification, stacked = false, admission, onBusyChange, blocked = false, secondary, hideTitle = false, hideDeliverables = false }: { row: BriefRow; hideDeliverables?: boolean; handled?: boolean; manager?: string; verification?: Todo; stacked?: boolean; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; secondary?: ReactNode; hideTitle?: boolean }) {
+export function AcceptRow({ row, handled = false, manager, verification, stacked = false, admission, onBusyChange, blocked = false, secondary, hideTitle = false, hideDeliverables = false }: { row: BriefRow; handled?: boolean; manager?: string; verification?: Todo; hideDeliverables?: boolean; stacked?: boolean; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; secondary?: ReactNode; hideTitle?: boolean }) {
   const [result, setState] = useState<Accepting>("idle");
-  const state = handled && result === "idle" ? "handled" : result;
   const [returnBusy, setReturnBusy] = useState(false);
+  const state = handled && result === "idle" ? "handled" : result;
   // Admit either action synchronously, before React disables the other button.
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
@@ -145,7 +145,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
     admitted.current = true;
     onBusyChange?.(true);
     setState("busy");
-    acceptBrief(row.id, row.asked_at, undefined, manager ?? verification?.manager).then(
+    acceptBrief(row.id, row.asked_at, undefined, manager).then(
       (res) => setState(res),
       (e) => {
         admitted.current = false;

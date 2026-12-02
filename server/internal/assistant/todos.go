@@ -57,18 +57,18 @@ type TodoAgent struct {
 }
 
 type Todo struct {
-	criterionObservations []assistantwire.CriterionArtifact
+	assistantwire.TodoCategoryAssignment // legacy To-dos read metadata, filled in only for the owner
+	criterionObservations                []assistantwire.CriterionArtifact
 
 	// GoalReview is read-only. Null clears an earlier goal projection when scope gains formal criteria.
 	GoalReview *assistantwire.TodoGoalReview `json:"goal_review"`
 
-	ID                                   string     `json:"id"`
-	Title                                string     `json:"title"`
-	Notes                                string     `json:"notes"`
-	DoneAt                               *time.Time `json:"done_at"`
-	CreatedAt                            time.Time  `json:"created_at"`
-	UpdatedAt                            time.Time  `json:"updated_at"`
-	assistantwire.TodoCategoryAssignment            // legacy To-dos read metadata, filled in only for the owner
+	ID        string     `json:"id"`
+	Title     string     `json:"title"`
+	Notes     string     `json:"notes"`
+	DoneAt    *time.Time `json:"done_at"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 	// Origin: the assistant conversation that opened it as a task; PlanID: the plan it came from (#930,
 	// docs/assistant/unified-entry.md). Empty for a todo made by hand.
 	Origin string `json:"origin,omitempty"`

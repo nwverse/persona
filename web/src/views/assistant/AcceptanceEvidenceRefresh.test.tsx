@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, expect, it, vi } from "vitest";
+import { machineID } from "../../lib/ids-wire";
 import type { Todo } from "../../lib/todos";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
 const mocks = vi.hoisted(() => ({ send: vi.fn(), put: vi.fn(), supported: true }));
@@ -57,5 +58,17 @@ it("does not add a fresh-observation write control on an older hub", async () =>
  try {
   await act(async()=>root.render(<AcceptanceEvidence todo={todo} entry={{criterion:"Delivery",mark:"met",evidence:todo.pr_status!.url}} />));
   expect(host.querySelectorAll("button")).toHaveLength(0);expect(mocks.send).not.toHaveBeenCalled();
+ } finally {await act(async()=>root.unmount());host.remove();}
+});
+
+it("falls back from a failed screenshot to one caption and keeps the file action", async () => {
+ const todo:Todo={id:"demo",title:"Preview",created_at:"",updated_at:"",agents:[{machine_id:"box",session_id: "worker",linked_at:""}]};
+ const host=document.createElement("div");document.body.append(host);const root=createRoot(host);
+ try {
+  await act(async()=>root.render(<AcceptanceEvidence todo={todo} entry={{criterion:"Preview",mark:"open",artifacts:[{kind:"image",machine_id: machineID("box"),path:"/tmp/example.png",label:"Screenshot"}]}}/>));
+  await act(async()=>host.querySelector("img")!.dispatchEvent(new Event("error")));
+  expect(host.querySelector("img")).toBeNull();
+  expect(host.textContent).toBe("Screenshot");
+  expect(host.querySelector("button")).not.toBeNull();
  } finally {await act(async()=>root.unmount());host.remove();}
 });
