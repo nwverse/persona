@@ -2586,6 +2586,7 @@ code. Its fields use the names of the module contract in #13430 section 4, in ca
 | `settings` | `settingsTabs` (a Settings category in one of its groups) and `settingsRows` (rows in a section of a core Settings page, one of `SETTINGS_ROW_PLACES`: `connectors.lark`, drawn by `web/src/core/SettingsRows.tsx`) | yes (#13846, #13404) |
 | `chat_card_kinds` | `cardRenderers` (pending-card kinds the core has no card for) | yes (#13846) |
 | `composer_actions`, `chat_accessories` | `chatSlots`: `composer.trailingAction`, `chat.tail`, `chat.bar`, `interaction.asked` | yes (#13846) |
+| `shell_places` (what stays live) | `shellSlots`: `shell.live` (what a module keeps going away from the page that started it) | yes (#20622) |
 
 `registerModule` refuses a descriptor that fills a field the shell does not serve yet (`wants`) rather than dropping it
 silently, and names what it refuses: a chat slot the shell does not have, a Settings category whose key is not the module's id or its id
@@ -2653,6 +2654,12 @@ session, who answers, whether it can send, the transcript and the cards on read,
   while one says `take(true)` (in a layout effect, so before the frame is painted) the composer hides with its draft
   kept and the Assistant's action rows give way, as they do for a live voice call.
 - `interaction.asked`: in a pending card's kicker row, after its kind.
+
+**Shell slots** (#20622, `web/src/core/ShellSlots.tsx`): what a module keeps going away from the page that started it.
+`shell.live` is drawn with its `place`: `sidebar` at the sidebar's foot (the wide column and the narrow drawer), `rail`
+on the folded rail, and `top`, a strip over a narrow screen's page. A shell slot never loads a module: only code a page
+already loaded draws (`shellSlotFillers`), so a shell with nothing live draws nothing and fetches nothing; a part that
+throws is left out. The voice module's live strip is the one filler ("Voice chat", Lifecycle).
 
 A module's Settings category is listed after its group's own (`views/settings/nav.ts` `navGroups`), opens by
 `?tab=<key>`, is found by the search box, and draws the module's page, loaded on its first render. A pending card whose
@@ -3583,7 +3590,7 @@ Cancel restores the original draft and Stop keeps the words for editing. Neither
 keeps recognized words in the original draft. The browser may use its speech service, while the Mac helper prefers on-device
 recognition when available. The microphone is hidden where dictation is unavailable.
 
-- **Entry**: the composer's voice button. With an empty box and an idle agent it takes the send button's place (round, as iOS's `ComposerVoiceButton`); while typing or working it is a plain icon before send / stop.
+- **Entry**: the composer's call button, with the phone icon and the iPhone's words (**Call This Conversation**, #20622). With an empty box and an idle agent it takes the send button's place (round, as iOS's `ComposerVoiceButton`); while typing or working it is a plain icon before send / stop.
   It is offered when the hub lists a running voice extension (`GET /api/v1/extensions`, or `/plugins` on an older hub) whose `GET …/<id>/info` says protocol 2 or newer with nothing left to set up, the chat can be sent to (`sessionCan(…, "send")`, the composer's own rule), and the browser can record (`modules/voice/availability.ts` `evaluate`).
   The web's **+** picks files at once (it has no menu as on iOS), so where something can be done about it the button stays and explains instead of starting: the extension needs setting up (**Open settings** goes to its page), it is too old, the page is not a secure context, or the browser lacks the APIs.
   With no voice extension, a credential that may only answer (`/info` 403), or a read-only chat, there is no button. What the hub said is kept a minute and asked again after a new `hello` or when the tab comes back (`modules/voice/support.ts`).
@@ -3602,8 +3609,8 @@ recognition when available. The microphone is hidden where dictation is unavaila
   Its second line is `barLine` (`modules/voice/bar-line.ts`, iOS's `VoiceBarLine`): what the conversation does and for how long, paused, needs a click, asking by voice, offline, or why the last instruction was not sent with **Resend** / **Clear and send** / **Send back as feedback** / **Never mind**, and **Stop <agent>** (`POST …/interrupt`) while it works. Buttons are one line each; on a narrow screen they wrap under the words.
   A screen reader hears only what asks for the user or stops the voice, and the end, never the captions. Cues (connected, a new card, reconnecting) play through the call's own output, so echo cancellation hears them.
 - **Thread**: the last six captions are temporary rows at the end of the thread ("Voice · This call only"), kept in this tab only; the card being asked about by voice says **Asking by voice** in its kicker row; plan and permission cards stay clickable. The main conversation's task dock and route chip step aside during the call.
-- **Lifecycle**: one call per tab. Leaving the conversation (another chat, another page) or closing the tab ends it; a hidden tab keeps it (desktop multitasking) unless the browser suspends the audio, which ends it as "The browser paused the audio".
-  A call that ended by itself leaves "Voice ended · <why>" over the composer with **Continue** or **Retry** (and **Open settings** / **Details** where they apply) until the page leaves the conversation; End leaves nothing. Ten idle minutes end it as on iOS.
+- **Lifecycle**: one call per tab. As on the iPhone, nothing in the app ends it (#20622): leaving the conversation (another chat, another page) detaches the call, which goes on, and the shell's live strip shows it on every page ("Shell slots": the sidebar's foot with who, **On call 03:12**, Mute, **Back to Chat** and End; one call button on the folded rail; a strip under a narrow screen's top bar). The conversation's next page takes the call back (its bar and captions), and the strip goes; a second page of the same conversation (a side panel) never takes it from the page showing it. Calling another conversation while one call is live asks first, as the iPhone does: "End the call with <who> and call <this>?" (**End and Call**). Closing or reloading the tab ends it, and while a call is live the browser asks before the tab goes (its own words; the handler is there only while a call is live, so the back-forward cache is kept otherwise). A hidden tab keeps it (desktop multitasking) unless the browser suspends the audio, which ends it as "The browser paused the audio".
+  A call that ended by itself leaves "Voice ended · <why>" over the composer with **Continue** or **Retry** (and **Open settings** / **Details** where they apply) until the page leaves the conversation; one that ended while its page was away says **Voice ended** in the live strip, with Back and ✕, until it is dismissed or opened. End leaves nothing. Ten idle minutes end it as on iOS.
 - **Not on the web yet**: the model sheet in ⋯ (Settings › Model configuration › `plugin.<id>` sets it), haptics.
 
 ## On phones (#1996)
