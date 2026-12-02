@@ -17,11 +17,15 @@ const (
 	SecretFillValueMost = 16 << 10 // bytes in one value
 )
 
-// The kinds of a referenced field, as its provider says (secrets.describe's kind): which fields its value may go into.
+// SecretKind is a referenced field's kind, as its provider says (secrets.describe's kind, wire.SecretFieldKind): which
+// fields its value may go into.
+type SecretKind string
+
+// The kinds a fill knows; another is taken as SecretKindConcealed, the strictest.
 const (
-	SecretKindConcealed = "concealed" // a password: a password field only
-	SecretKindOTP       = "otp"       // a one-time password's secret: the node fills the current code, never the secret
-	SecretKindText      = "text"      // other text (a user name, an email address)
+	SecretKindConcealed SecretKind = "concealed" // a password: a password field only
+	SecretKindOTP       SecretKind = "otp"       // a one-time password's secret: the node fills the current code, never the secret
+	SecretKindText      SecretKind = "text"      // other text (a user name, an email address)
 )
 
 // SecretFillPurpose is the kind of a fill's secrets.resolve purpose (its id the site's host, machine the Mac's).
@@ -38,8 +42,8 @@ type BrowserSecretFill struct {
 
 // BrowserSecretItem is one reference a browser call may fill, never its value.
 type BrowserSecretItem struct {
-	Ref  string `json:"ref"`
-	Kind string `json:"kind"`
+	Ref  string     `json:"ref"`
+	Kind SecretKind `json:"kind"`
 }
 
 // secretFillInfo binds sealed fill values to this use and to the stage key's id: a sealed Agent hand-off does not open

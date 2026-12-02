@@ -397,7 +397,7 @@ func (f *browserFill) fill(ctx context.Context, req fillRequest) fillReply {
 }
 
 // fillTypes are the input types a value of kind may go into.
-func fillTypes(kind string, otp bool) []string {
+func fillTypes(kind proto.SecretKind, otp bool) []string {
 	switch {
 	case otp:
 		return []string{"text", "tel", "number", "password"}

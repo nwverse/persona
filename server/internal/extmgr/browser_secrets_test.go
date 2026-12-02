@@ -14,12 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The fake provider's items for browser fills (secret_providers_test.go serves them): exv://Example/<item>/<field>.
 var (
-	fillTestKinds  = map[string]string{"username": "text", "password": "concealed", "one-time password": "otp"}
+	fillTestKinds  = map[string]wire.SecretFieldKind{"username": "text", "password": "concealed", "one-time password": "otp"}
 	fillTestValues = map[string]string{"username": "synthetic-user@example.com", "password": secretValueForTest,
 		"one-time password": "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}
 )

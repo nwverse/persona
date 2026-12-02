@@ -649,9 +649,15 @@
         "title": {"type": "string", "minLength": 1, "maxLength": 200},
         "detail": {"type": "string", "maxLength": 200},
         "websites": {"type": "array", "maxItems": 50, "description": "The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an item without any.", "items": {"type": "string", "maxLength": 2048}},
-        "kind": {"type": "string", "enum": ["concealed", "otp", "text"], "description": "The field's kind: concealed (a password), otp (a one-time password's secret) or text (anything else)."}
+        "kind": {"$ref": "#/$defs/SecretFieldKind"}
       },
       "required": ["title"]
+    },
+    "SecretFieldKind": {
+      "description": "A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything else).",
+      "type": "string",
+      "enum": ["concealed", "otp", "text"],
+      "x-enum": "closed"
     },
     "SecretsResolveParams": {
       "description": "secrets.resolve's parameters: the reference and what it is resolved for. Only the manager calls it.",

@@ -83,7 +83,7 @@ type fillFact struct {
 	prov     extension.SecretProvider
 	words    string
 	websites []string
-	kind     string
+	kind     proto.SecretKind
 }
 
 // fillFacts asks the provider about reference every time, never from the kept words: a website just added to the
@@ -100,7 +100,7 @@ func (ps *extensions) fillFacts(ctx context.Context, reference string) (fillFact
 	if err != nil {
 		return fillFact{}, providerError(prov, err, cctx.Err() != nil && ctx.Err() == nil)
 	}
-	f := fillFact{ref: reference, prov: prov, kind: res.Kind}
+	f := fillFact{ref: reference, prov: prov, kind: proto.SecretKind(res.Kind)}
 	f.words = providerWords(strings.Join(nonEmpty(res.Title, res.Detail), " · "), 120)
 	if strings.Contains(f.words, "://") {
 		f.words = "" // a provider that names nothing gets the reference itself, which the card never shows
