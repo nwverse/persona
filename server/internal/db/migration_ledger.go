@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // MigrationTrack is the owner of a migration history and data generation.
@@ -338,6 +339,34 @@ func RequireMigrationCompatibility(ctx context.Context, url string, policy Compa
 		return err
 	}
 	return ledger.requireWritable(policy)
+}
+
+// RequireExistingManagerCompatibility probes the configured store before a Manager can create or change it.
+// Connect once to distinguish PostgreSQL's definitive absent-database response from an unavailable server.
+func RequireExistingManagerCompatibility(ctx context.Context, url string, shared bool) error {
+	conn, err := pgx.Connect(ctx, url)
+	var missing *pgconn.PgError
+	if errors.As(err, &missing) && missing.Code == "3D000" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
+	track := ManagerMigrationTrack()
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		ledger, err := readMigrationLedger(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if shared && ledger.Generation(track) == BaselineGeneration && ledger.latestMigration(track) == 0 {
+			hasData, err := hasManagerData(ctx, tx)
+			if err != nil || !hasData {
+				return err
+			}
+		}
+		return ledger.requireWritable(CurrentCompatibility(track))
+	})
 }
 
 func (l MigrationLedger) requireWritable(p CompatibilityPolicy) error {

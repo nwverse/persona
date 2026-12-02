@@ -7,7 +7,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -37,21 +36,8 @@ func (s InstallState) RequireManagerDatabase(ctx context.Context, url string, sh
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	var err error
-	if shared {
-		var hasData bool
-		hasData, err = db.HasManagerData(ctx, url)
-		if err == nil && !hasData {
-			return nil
-		}
-	}
-	if err == nil {
-		err = db.RequireMigrationCompatibility(ctx, url, db.CurrentCompatibility(db.ManagerMigrationTrack()))
-	}
-	var missing *pgconn.PgError
+	err := db.RequireExistingManagerCompatibility(ctx, url, shared)
 	switch {
-	case errors.As(err, &missing) && missing.Code == "3D000":
-		return nil
 	case errors.Is(err, db.ErrUnsupportedGeneration) && s.home != "":
 		// This is independent of the install attempt. Correcting the database or using a compatible program
 		// permits startup without retiring an unrelated, previously recorded diagnostic.
