@@ -113,6 +113,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/model-profiles/{id}
 -                    DELETE /api/v1/modules/personal-todos/items/{id}
 -                    DELETE /api/v1/modules/personal-todos/items/{id}/someday
+-                    DELETE /api/v1/modules/task-workspace/hierarchy/{task_id}
 -                    DELETE /api/v1/modules/task-workspace/repositories/{id}
 push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/push/web/{device}
@@ -458,10 +459,13 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/task-workspace/directions
 -                    GET /api/v1/modules/task-workspace/directions/{id}
 -                    GET /api/v1/modules/task-workspace/health
+-                    GET /api/v1/modules/task-workspace/hierarchy/{task_id}
+-                    GET /api/v1/modules/task-workspace/mergetrain
 -                    GET /api/v1/modules/task-workspace/repositories
 -                    GET /api/v1/modules/task-workspace/repositories/providers
 -                    GET /api/v1/modules/task-workspace/repositories/{id}
 -                    GET /api/v1/modules/task-workspace/workspace-profiles
+-                    GET /api/v1/modules/task-workspace/write-conflicts
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/ops/{id}
@@ -871,6 +875,8 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/modules/task-workspace/repositories
 -                    POST /api/v1/modules/task-workspace/repositories/preview
 -                    POST /api/v1/modules/task-workspace/repositories/{id}/restore
+-                    POST /api/v1/modules/task-workspace/tasks/{id}/merge
+-                    POST /api/v1/modules/task-workspace/tasks/{id}/split
 notify               POST /api/v1/notify
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
@@ -1095,6 +1101,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/modules/task-workspace/attention-prefs
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/name
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/notes
+-                    PUT /api/v1/modules/task-workspace/hierarchy/{task_id}
 -                    PUT /api/v1/modules/task-workspace/repositories/{id}
 -                    PUT /api/v1/modules/task-workspace/workspace-profiles
 -                    PUT /api/v1/mutes

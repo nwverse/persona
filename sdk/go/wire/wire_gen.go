@@ -1863,8 +1863,10 @@ type TextLookupSavedResult struct {
 }
 
 // SecretPurpose: what a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a
-// launcher's or model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent
-// run after the user approved it on the phone, id the variable's name, machine and session the Agent's).
+// launcher's or model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent
+// run after the user approved it on the phone, id the variable's name, machine and session the Agent's) or fill
+// (filled into a page in the browser after the user approved it on the phone, id the site's host, machine the
+// computer).
 type SecretPurpose struct {
 	Kind    string `json:"kind"`
 	ID      string `json:"id"`
@@ -1878,10 +1880,40 @@ type SecretsDescribeParams struct {
 	Reference    string `json:"reference"`
 }
 
-// SecretsDescribeResult: what secrets.describe answers: words for people (the item and field), never a value.
+// SecretsDescribeResult: what secrets.describe answers: words for people (the item and field), never a value. A
+// provider whose items keep websites says them too, with the field's kind: a fill in the browser goes only to a page
+// on one of the item's websites, and only into a field that fits its kind.
 type SecretsDescribeResult struct {
 	Title  string `json:"title"`
 	Detail string `json:"detail,omitempty"`
+	// The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an item
+	// without any.
+	Websites []string        `json:"websites,omitempty"`
+	Kind     SecretFieldKind `json:"kind,omitempty"`
+}
+
+// SecretFieldKind: A referenced field's kind, which fields a browser fill may put its value into: concealed (a
+// password: a password field only), otp (a one-time password's secret: the current code goes in, never the secret) or
+// text (anything else).
+// A value this side does not know keeps its raw string and is not Valid.
+type SecretFieldKind string
+
+const (
+	SecretFieldKindConcealed SecretFieldKind = "concealed"
+	SecretFieldKindOtp       SecretFieldKind = "otp"
+	SecretFieldKindText      SecretFieldKind = "text"
+)
+
+// SecretFieldKinds are the values of SecretFieldKind, in order.
+var SecretFieldKinds = []SecretFieldKind{SecretFieldKindConcealed, SecretFieldKindOtp, SecretFieldKindText}
+
+// Valid reports whether v is one of SecretFieldKinds.
+func (v SecretFieldKind) Valid() bool {
+	switch v {
+	case SecretFieldKindConcealed, SecretFieldKindOtp, SecretFieldKindText:
+		return true
+	}
+	return false
 }
 
 // SecretsResolveParams: secrets.resolve's parameters: the reference and what it is resolved for. Only the manager

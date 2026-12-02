@@ -1845,6 +1845,26 @@ The `workspace_directions`, `workspace_repositories`, `workspace_profiles`, and 
 are available when the module loads. Assistant sessions with tool discovery defer all four by default. The tools
 inspect the same manager's saved configuration and use the existing owner confirmation cards for changes.
 
+### Workspace orchestration
+
+Paths are relative to `/api/v1/modules/task-workspace`. Writes require an explicit manager, as for workspace
+configuration. The commands use the same task ledger and topology rules as the legacy routes. The module's switch
+controls these routes independently of the legacy To-dos v2 switch.
+
+| Request | Response |
+| --- | --- |
+| `GET /hierarchy/{task_id}` | Read the task's `part_of` and immediate child IDs. An empty `part_of` identifies a root. |
+| `PUT /hierarchy/{task_id}`, `DELETE /hierarchy/{task_id}` | Set `part_of` to the given parent ID or detach the task. A move preserves the task's children, direction ownership, and prerequisites. The manager refuses cycles. |
+| `POST /tasks/{id}/split` | Create one to twenty `children` on the source task in a single transaction. `after_indices` are zero-based positions in that request. The command can move active blockers and copy repository links as references. A retry with the same split reuses the child IDs. |
+| `POST /tasks/{id}/merge` | Transfer a `source_id` into the target. The command moves the child relations and transfers links, blockers, and decisions before closing the source in the same transaction. Merging a source with an active Agent requires the explicit `force_with_active_agent` option. |
+| `GET /write-conflicts` | Project overlapping write scopes from the current saved plan assignments for open tasks. Supply `task_id` to see only pairs involving that task. A parallel override can allow a static overlap. Shared changed files still call for serial work. |
+| `GET /mergetrain` | Read the queue and positions of open delivery PRs from saved observations. The historical `auto_merge` policy label identifies an approved PR. Reading the queue only reports those facts. |
+
+`workspace_hierarchy_get`, `workspace_hierarchy_set`, `workspace_split`, `workspace_merge`,
+`workspace_write_conflicts`, and `workspace_merge_train` use these same commands and projections. Assistant
+sessions with tool discovery defer all six by default. In `workspace_hierarchy_set`, an empty `part_of` detaches
+the task. Both legacy split and merge tools remain available under the To-dos v2 switch.
+
 ## Calendar
 
 #2029. The to-dos page switches between the list and a calendar (List | Calendar at its top, kept per device; the calendar's Day | Week | Month too). The calendar shows the to-dos that have a due date, from the same list the page already has: `GET /api/v1/todos` keeps returning them all by default, so switching needs no request and works offline from the cache. The Web alone opts into `closed_limit`. Show Done uses the history the Web list has already loaded, including any older rows fetched from Done or Cancelled.

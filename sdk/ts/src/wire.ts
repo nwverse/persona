@@ -1920,8 +1920,9 @@ export interface TextLookupSavedResult {
 
 /**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 export interface SecretPurpose {
   kind: string;
@@ -1939,11 +1940,42 @@ export interface SecretsDescribeParams {
 }
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 export interface SecretsDescribeResult {
   title: string;
   detail?: string;
+  /**
+   * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+   * item without any.
+   */
+  websites?: string[];
+  kind?: SecretFieldKind;
+}
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else).
+ */
+export type SecretFieldKind = "concealed" | "otp" | "text";
+export const SECRET_FIELD_KINDS: readonly SecretFieldKind[] = ["concealed", "otp", "text"];
+
+/** A SecretFieldKind this app does not know, kept as it came. */
+export interface UnknownSecretFieldKind {
+  unknown: string;
+}
+
+/** A raw SecretFieldKind: one this app knows, or UnknownSecretFieldKind with the raw value. */
+export function parseSecretFieldKind(raw: string): SecretFieldKind | UnknownSecretFieldKind {
+  const known = SECRET_FIELD_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSecretFieldKind = { unknown: raw };
+  return unknown;
 }
 
 /**

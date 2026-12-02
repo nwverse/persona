@@ -421,7 +421,9 @@ class DigestCompatibilityTests(unittest.TestCase):
     # call it and must produce the standard SHA-256 vector for files and
     # gzip streams.
     def test_digest_matches_sha256_without_file_digest(self):
-        payload = bytes((i * 37 + 11) % 256 for i in range(300_000))  # > chunk size
+        # Larger than the helpers' 1 MiB read chunk so the loop runs at least
+        # two read iterations plus the b'' sentinel (ARK P3 on #20481).
+        payload = bytes((i * 37 + 11) % 256 for i in range(2_500_000))
         expected = hashlib.sha256(payload).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'artifact.gz'
@@ -432,7 +434,9 @@ class DigestCompatibilityTests(unittest.TestCase):
                 self.assertEqual(promoter._sha256_stream(io.BytesIO(payload)), expected)
 
     def test_gzip_stream_binary_checksum_uses_chunked_helper(self):
-        raw = b'persona-manager-binary' * 5000
+        # Raw payload exceeds 1 MiB so the chunked read loop spans iterations
+        # through the gzip decompression stream.
+        raw = b'persona-manager-binary' * 60_000
         compressed = gzip.compress(raw)
         expected = hashlib.sha256(raw).hexdigest()
         with patch.object(hashlib, 'file_digest', create=True,

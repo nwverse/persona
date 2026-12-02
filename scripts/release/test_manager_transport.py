@@ -439,7 +439,9 @@ class ManagerDigestCompatibilityTests(unittest.TestCase):
     # 3.9/3.10 without hashlib.file_digest; digest() must be chunked and match
     # the standard SHA-256 vector.
     def test_digest_matches_sha256_without_file_digest(self):
-        payload = bytes((i * 53 + 7) % 256 for i in range(300_000))
+        # Larger than digest()'s 1 MiB read chunk so the multi-chunk loop and
+        # the b'' sentinel are exercised (ARK P3 on #20481).
+        payload = bytes((i * 53 + 7) % 256 for i in range(2_500_000))
         expected = hashlib.sha256(payload).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'candidate'

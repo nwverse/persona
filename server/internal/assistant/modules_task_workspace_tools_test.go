@@ -3,20 +3,25 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var taskWorkspaceTools = []string{
 	"workspace_directions", "workspace_repositories", "workspace_profiles", "workspace_attention_prefs",
+	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
+	"workspace_write_conflicts", "workspace_merge_train",
 }
 
-func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
+func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
 	st := &memStore{}
 	if err := st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": true}); err != nil {
 		t.Fatal(err)
@@ -37,6 +42,11 @@ func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
 		if !ok || len(tools) == 0 {
 			t.Fatal("assistant discovery list is empty")
 		}
+		for _, name := range []string{"todo_split", "todo_merge"} {
+			if !slices.ContainsFunc(tools, func(tool proto.Tool) bool { return tool.Name == name }) {
+				t.Errorf("legacy tool %s missing from discovery", name)
+			}
+		}
 		var found, resident []string
 		for _, tool := range tools {
 			if slices.Contains(taskWorkspaceTools, tool.Name) {
@@ -54,7 +64,7 @@ func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
 			want = nil
 		}
 		if !slices.Equal(found, want) {
-			t.Errorf("configuration tools = %v, want %v", found, want)
+			t.Errorf("workspace tools = %v, want %v", found, want)
 		}
 		return resident
 	}
@@ -76,6 +86,41 @@ func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(taskWorkspaceEnv(t, st), true, false)
+}
+
+func TestTaskWorkspaceOrchestrationToolsPostgres(t *testing.T) {
+	e, _ := workspaceOrchestrationPostgres(t)
+	source, target := e.create("Original plan"), e.create("Revised plan")
+	call := func(name, args string) []byte {
+		t.Helper()
+		out := repositoryAddCall(t.Context(), e.s, name, args)
+		if out.IsError || len(out.Content) != 1 {
+			t.Fatalf("%s: %+v", name, out)
+		}
+		return []byte(out.Content[0].Text)
+	}
+	split := pureCoreJSON[assistantwire.WorkspaceSplitResult](t,
+		call("workspace_split", fmt.Sprintf(`{"id":%q,"children":[{"title":"Prepare the release"}]}`, source.ID)))
+	if len(split.Children) != 1 {
+		t.Fatalf("workspace_split: %+v", split)
+	}
+	child := split.Children[0].ID
+	set := pureCoreJSON[assistantwire.WorkspaceHierarchyLink](t,
+		call("workspace_hierarchy_set", fmt.Sprintf(`{"task_id":%q,"part_of":""}`, child)))
+	if set.TaskID != child || set.PartOf != "" {
+		t.Fatalf("workspace_hierarchy_set: %+v", set)
+	}
+	call("workspace_hierarchy_set", fmt.Sprintf(`{"task_id":%q,"part_of":%q}`, child, source.ID))
+	merge := pureCoreJSON[assistantwire.WorkspaceMergeResult](t,
+		call("workspace_merge", fmt.Sprintf(`{"target_id":%q,"source_id":%q}`, target.ID, source.ID)))
+	if !slices.Equal(merge.ReparentedChildren, []assistantwire.TaskID{child}) {
+		t.Fatalf("workspace_merge: %+v", merge)
+	}
+	httpTree := e.must(http.MethodGet, taskWorkspacePrefix+"/hierarchy/"+target.ID, "").Body.String()
+	toolTree := call("workspace_hierarchy_get", fmt.Sprintf(`{"task_id":%q}`, target.ID))
+	if string(toolTree) != strings.TrimSpace(httpTree) {
+		t.Fatalf("tool hierarchy differs from HTTP: %s, HTTP %s", toolTree, httpTree)
+	}
 }
 
 func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
