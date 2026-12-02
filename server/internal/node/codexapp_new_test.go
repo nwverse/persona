@@ -31,6 +31,66 @@ type fakeCodexAppSeed struct {
 
 type codexAppSeed struct{ cli, home, dir, title, thread string }
 
+func TestCodexAppMacCLIPaths(t *testing.T) {
+	paths := []string{
+		"/Applications/Codex.app/Contents/Resources/codex",
+		"/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+		"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+		"/Applications/ChatGPT.app/Contents/Resources/codex",
+	}
+	root := t.TempDir()
+	file := filepath.Join(root, "executable")
+	if err := os.WriteFile(file, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executable, _ := os.Stat(file)
+	directory, _ := os.Stat(root)
+	for first := range paths {
+		stat := func(path string) (os.FileInfo, error) {
+			path = filepath.ToSlash(path)
+			if path == "/Applications/Codex.app" || path == "/Applications/ChatGPT.app" {
+				return directory, nil
+			}
+			for _, installed := range paths[first:] {
+				if path == installed {
+					return executable, nil
+				}
+			}
+			return nil, os.ErrNotExist
+		}
+		if got := codexMacCLIs(stat); len(got) == 0 || got[0] != filepath.FromSlash(paths[first]) {
+			t.Fatalf("first installed %s: got %v", paths[first], got)
+		}
+	}
+	if got := codexMacCLIs(func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }); len(got) != 0 {
+		t.Fatalf("absent bundles: %v", got)
+	}
+	if got := codexMacCLIs(func(string) (os.FileInfo, error) { return executable, nil }); len(got) != 0 {
+		t.Fatalf("a file was accepted as an app bundle: %v", got)
+	}
+}
+
+func TestCodexAppCLIPrefersBundleThenPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows bundle and npm detection have native fixtures")
+	}
+	bin := t.TempDir()
+	pathCLI := filepath.Join(bin, "codex")
+	if err := os.WriteFile(pathCLI, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	withBundledCodex(t, "")
+	if got, err := codexAppCLI(); err != nil || got != pathCLI {
+		t.Fatalf("PATH CLI: %q, %v", got, err)
+	}
+	bundle := fakeBundledCodex(t)
+	withBundledCodex(t, bundle)
+	if got, err := codexAppCLI(); err != nil || got != bundle {
+		t.Fatalf("bundle override: %q, %v", got, err)
+	}
+}
+
 func (f *fakeCodexAppSeed) seeded() []codexAppSeed {
 	f.mu.Lock()
 	defer f.mu.Unlock()

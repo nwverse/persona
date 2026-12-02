@@ -33,7 +33,12 @@ func listenFakeCodexBus(t *testing.T) (home string, l net.Listener) {
 }
 
 // noFakeCodexBus: no bus is served where the test looks (each test home has its own socket path).
-func noFakeCodexBus(*testing.T) {}
+func noFakeCodexBus(t *testing.T) {
+	t.Helper()
+	old := codexDesktopQueueCLI
+	codexDesktopQueueCLI = func(string) string { return "" }
+	t.Cleanup(func() { codexDesktopQueueCLI = old })
+}
 
 // unavailableCodexBus leaves either no socket or the stale socket file an App update can leave behind.
 func unavailableCodexBus(t *testing.T, stale bool) string {
@@ -47,6 +52,7 @@ func unavailableCodexBus(t *testing.T, stale bool) string {
 }
 
 func TestCodexDesktopAvailableRequiresAListener(t *testing.T) {
+	noFakeCodexBus(t)
 	home, l := listenFakeCodexBus(t)
 	t.Cleanup(func() { l.Close() })
 	l.(*net.UnixListener).SetUnlinkOnClose(false)
@@ -75,6 +81,7 @@ func TestCodexDesktopAvailableRequiresAListener(t *testing.T) {
 }
 
 func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
+	noFakeCodexBus(t)
 	for _, transport := range []string{"missing", "stale"} {
 		for _, history := range []string{"idle rollout", "working rollout", "paginated"} {
 			t.Run(transport+"/"+history, func(t *testing.T) {

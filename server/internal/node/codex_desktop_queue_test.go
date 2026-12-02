@@ -89,6 +89,39 @@ func TestSendCodexDesktopWhileWorkingDeliversOnceAfterTheTurn(t *testing.T) {
 	noTurn(t, bus, 300*time.Millisecond) // and never again
 }
 
+func TestSendCodexDesktopUnavailableNeverHoldsSilently(t *testing.T) {
+	noFakeCodexBus(t)
+	oldCLI := codexDesktopQueueCLI
+	codexDesktopQueueCLI = func(string) string { return "" }
+	t.Cleanup(func() { codexDesktopQueueCLI = oldCLI })
+	path, _ := appRollout(t, turnStarted)
+	src := codexSource{home: t.TempDir(), thread: newUUID(), path: path}
+	ctx, queued := withSendQueued(t.Context())
+	err := (&Node{}).sendOrHoldCodexDesktop(ctx, src, codexDesktopMessage{text: "hello"})
+	code, data := refusalOf(t, err)
+	if *queued || code != "codex_read_only" || data["delivered"] != deliveredNone {
+		t.Fatalf("unavailable delivery silently held: queued=%t err=%v data=%v", *queued, err, data)
+	}
+	thread := codexDesktopQueue.thread(src)
+	if len(thread.held) != 0 {
+		t.Fatal("an unavailable delivery retained a message as accepted")
+	}
+}
+
+func TestCodexDesktopQueueAppBundleLayouts(t *testing.T) {
+	for _, tc := range []struct{ cli, app string }{
+		{"/Applications/Codex.app/Contents/Resources/codex", "/Applications/Codex.app"},
+		{"/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex", "/Applications/Codex.app"},
+		{"/Applications/ChatGPT.app/Contents/Resources/codex", "/Applications/ChatGPT.app"},
+		{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "/Applications/ChatGPT.app"},
+		{"/usr/local/bin/codex", ""},
+	} {
+		if got := codexQueueApp(filepath.FromSlash(tc.cli)); got != filepath.FromSlash(tc.app) {
+			t.Fatalf("bundle for %s = %q, want %q", tc.cli, got, tc.app)
+		}
+	}
+}
+
 // Two messages while it works go in together, in order, as one turn.
 func TestSendCodexDesktopWhileWorkingKeepsOrderInOneTurn(t *testing.T) {
 	fastCodexDesktopHold(t)

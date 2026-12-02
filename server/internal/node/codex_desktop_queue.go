@@ -44,12 +44,14 @@ type codexDesktopMessage struct {
 
 // codexDesktopThread is the node's side of one App thread: what waits for its turn to end, and the last turn it started.
 type codexDesktopThread struct {
-	send      sync.Mutex // one decision and start at a time for the thread
-	src       codexSource
-	held      []codexDesktopMessage
-	waiting   bool      // a goroutine delivers held once the turn ends
-	startedAt time.Time // the last turn the node started here
-	startMark string    // the thread's turn state when it did
+	send        sync.Mutex // one decision and start at a time for the thread
+	src         codexSource
+	held        []codexDesktopMessage
+	waiting     bool      // a goroutine delivers held once the turn ends
+	startedAt   time.Time // the last turn the node started here
+	startMark   string    // the thread's turn state when it did
+	deliveryErr error
+	failedIDs   []string
 }
 
 type codexDesktopThreads struct {
@@ -71,7 +73,6 @@ func (q *codexDesktopThreads) thread(src codexSource) *codexDesktopThread {
 		t = &codexDesktopThread{src: src}
 		q.m[key] = t
 	}
-	t.src = src
 	return t
 }
 
@@ -95,6 +96,16 @@ func (n *Node) sendOrHoldCodexDesktop(ctx context.Context, src codexSource, m co
 	t := codexDesktopQueue.thread(src)
 	t.send.Lock()
 	defer t.send.Unlock()
+	t.src = src
+	if t.deliveryErr != nil {
+		err, ids := t.deliveryErr, t.failedIDs
+		t.deliveryErr, t.failedIDs = nil, nil
+		delivery := deliveredNone
+		if maybeDelivered(err) {
+			delivery = deliveredUnknown
+		}
+		return refusal("codex_read_only", fmt.Sprintf("Earlier queued Codex messages could not complete delivery: %v. Check the conversation before retrying them; this message was not sent.", err), map[string]any{"failed_client_user_message_ids": ids, "queued_delivery": delivery})
+	}
 	if m.clientID == "" {
 		if id, _ := ctx.Value(sendTraceKey{}).(string); id != "" {
 			m.clientID = id
@@ -103,18 +114,26 @@ func (n *Node) sendOrHoldCodexDesktop(ctx context.Context, src codexSource, m co
 		}
 	}
 	if len(t.held) == 0 {
-		if cli := codexDesktopQueueCLI(src.home); cli != "" {
-			// An App with a live follower bus keeps its existing behavior. With no listener, persist
-			// busy sends immediately as well; the owner drains its queue after the current turn.
-			probeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-			conn, dialErr := dialCodexDesktopBus(probeCtx, src.home)
-			cancel()
-			if dialErr == nil {
-				conn.Close()
-			} else if missingCodexDesktopBus(dialErr) {
+		// The probe sends no request, so any failure here is safe to route to the native queue.
+		// This includes homes whose control socket path is too long for the platform.
+		probeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		conn, dialErr := dialCodexDesktopBus(probeCtx, src.home)
+		cancel()
+		if dialErr == nil {
+			conn.Close()
+		} else {
+			if cli := codexDesktopQueueCLI(src.home); cli != "" {
 				enqueueCtx := context.WithValue(ctx, sendTraceKey{}, m.clientID)
-				return n.enqueueCodexDesktop(enqueueCtx, cli, src, codexDesktopInput([]codexDesktopMessage{m}))
+				if err := n.enqueueCodexDesktop(enqueueCtx, cli, src, codexDesktopInput([]codexDesktopMessage{m})); err != nil {
+					message := fmt.Sprintf("Could not connect to the Codex desktop bus: %v; queue delivery failed: %v", dialErr, err)
+					if maybeDelivered(err) {
+						return uncertain(errors.New(message))
+					}
+					return refusal("codex_read_only", message, nil)
+				}
+				return nil
 			}
+			return refusal("codex_read_only", fmt.Sprintf("Could not connect to the Codex desktop app; reopen it before sending: %v", dialErr), nil)
 		}
 	}
 	working, mark := n.codexDesktopTurnState(src)
@@ -122,7 +141,11 @@ func (n *Node) sendOrHoldCodexDesktop(ctx context.Context, src codexSource, m co
 		t.held = append(t.held, m)
 		if !t.waiting {
 			t.waiting = true
-			go n.deliverHeldCodexDesktop(t)
+			go func() {
+				if err := n.deliverHeldCodexDesktop(t); err != nil {
+					log.Printf("codex app %s: held message delivery failed: %v", src.thread, err)
+				}
+			}()
 		}
 		markSendQueued(ctx)
 		return nil
@@ -164,8 +187,8 @@ func codexDesktopInput(msgs []codexDesktopMessage) []map[string]any {
 	return input
 }
 
-// deliverHeldCodexDesktop waits for t's turn to end, then starts one turn with everything held: once, never steered.
-func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) {
+// deliverHeldCodexDesktop waits for the turn to end. Failures remain visible to later sends and retry receipts.
+func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) error {
 	deadline := time.Now().Add(codexDesktopHoldMax)
 	tick := time.NewTicker(codexDesktopHoldPoll)
 	defer tick.Stop()
@@ -177,10 +200,11 @@ func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) {
 				t.send.Unlock()
 				continue
 			}
-			log.Printf("codex app %s: %d held message(s) dropped: its turn ran past %v", t.src.thread, len(t.held), codexDesktopHoldMax)
+			err := refusal("codex_read_only", fmt.Sprintf("Codex queued messages were not delivered: the conversation stayed busy past %v", codexDesktopHoldMax), nil)
+			n.recordCodexHeldFailure(t, t.held, err)
 			t.held, t.waiting = nil, false
 			t.send.Unlock()
-			return
+			return err
 		}
 		msgs := t.held
 		t.held, t.waiting = nil, false
@@ -190,11 +214,40 @@ func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) {
 				deliverCtx = context.WithValue(deliverCtx, sendTraceKey{}, msgs[0].clientID)
 			}
 			if err := t.start(deliverCtx, n, msgs, mark); err != nil {
-				log.Printf("codex app %s: %d held message(s) not delivered after its turn: %v", t.src.thread, len(msgs), err)
+				err = uncertain(err)
+				n.recordCodexHeldFailure(t, msgs, err)
+				t.send.Unlock()
+				return err
 			}
 		}
 		t.send.Unlock()
-		return
+		return nil
+	}
+	return nil
+}
+
+// t.send is held. Replace immutable cached receipts instead of mutating a completed sendRecord's error.
+func (n *Node) recordCodexHeldFailure(t *codexDesktopThread, msgs []codexDesktopMessage, err error) {
+	t.deliveryErr, t.failedIDs = err, nil
+	receipt := &sendRecord{at: time.Now(), done: make(chan struct{}), err: err}
+	close(receipt.done)
+	for _, m := range msgs {
+		t.failedIDs = append(t.failedIDs, m.clientID)
+		n.sends.mu.Lock()
+		if n.sends.sent[m.clientID] != nil {
+			if maybeDelivered(err) {
+				n.sends.sent[m.clientID] = receipt
+			} else {
+				delete(n.sends.sent, m.clientID)
+			}
+		}
+		n.sends.mu.Unlock()
+		if !maybeDelivered(err) {
+			id := n.codexPublicID(t.src.home, t.src.thread)
+			if _, ok := n.echoes.record(id, m.clientID); ok {
+				n.echoes.forget(id, m.clientID)
+			}
+		}
 	}
 }
 
