@@ -128,7 +128,7 @@ func (p workspaceConfigPort) proposeConfigSetting(ctx context.Context, call moda
 	return p.s.ownSettingAction(ctx, caller, setting, "set", raw)
 }
 
-func encodeWorkspaceConfig[T any](value T) (string, error) {
+func encodeWorkspaceConfig(value any) (string, error) {
 	raw, err := json.Marshal(value)
 	return string(raw), err
 }

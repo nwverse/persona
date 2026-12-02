@@ -84,8 +84,16 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 	}
 	st := repositorystore.New(todoTestDB(t))
 	enableTaskWorkspaceConfig(t, st)
+	if err := st.PutSetting(t.Context(), directionsKey, map[string]*direction{
+		"dir_release": {Name: "Release", At: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	e := taskWorkspaceEnv(t, st)
-	setSettings(t, e.s, func(v *Settings) { v.Main = "c1" })
+	setSettings(t, e.s, func(v *Settings) {
+		v.Main = "c1"
+		v.Leaders = []string{"dir_release"}
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	call := func(name, args string) proto.ToolResult { return repositoryAddCall(ctx, e.s, name, args) }
@@ -136,5 +144,32 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 		if got := e.s.settings(ctx).WorkspaceRules.BranchTemplate; out.IsError || got != want {
 			t.Fatalf("profile after allow=%v: got %q, want %q (%+v)", allowed, got, want, out)
 		}
+	}
+
+	const repo = `{"add":{"url":"https://code.example.test/team/project","save_mode":"reference"}}`
+	out = approve("workspace_repositories", repo, true, func() {
+		doc, err := e.s.repositoryDocument(ctx)
+		if err != nil || len(doc.Repositories) != 0 {
+			t.Fatalf("repository already saved before approval: %+v, %v", doc, err)
+		}
+	})
+	if w := e.must("GET", taskWorkspacePrefix+"/repositories?manager=assistant", ""); out.IsError ||
+		!strings.Contains(w.Body.String(), `"canonical_url":"https://code.example.test/team/project"`) {
+		t.Fatalf("MCP repository missing from the catalog: %+v, %s", out, w.Body)
+	}
+
+	const notes = `{"id":"dir_release","notes":"Review the evidence."}`
+	other := e.s.Tool(ctx, ToolCall{Name: "workspace_directions", MachineID: "server", SessionID: "another", Arguments: json.RawMessage(notes)})
+	if !other.IsError || len(e.s.pendingQuestions()) != 0 {
+		t.Fatalf("a side conversation could propose direction notes: %+v", other)
+	}
+	out = approve("workspace_directions", notes, true, func() {
+		if got := e.s.directionOf("dir_release"); got == nil || got.Notes != "" {
+			t.Fatalf("direction notes changed before approval: %+v", got)
+		}
+	})
+	if w := e.must("GET", taskWorkspacePrefix+"/directions/dir_release?manager=assistant", ""); out.IsError ||
+		!strings.Contains(w.Body.String(), `"notes":"Review the evidence."`) {
+		t.Fatalf("MCP direction notes missing from HTTP: %+v, %s", out, w.Body)
 	}
 }
