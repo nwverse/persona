@@ -16,6 +16,25 @@ import { endPull, pullKey as gateKeyOf, resetPullGatesForTests, startPull } from
 import { archivedNow } from "../../lib/agent-archives";
 import { createItemCoalescer, type ItemCoalescer } from "../../lib/item-coalescer";
 
+type ReconcileHistoryTail = typeof import("../../lib/transcript-reconcile").reconcileHistoryTail;
+let cachedReconcile: ReconcileHistoryTail | undefined;
+let reconcileLoad: Promise<ReconcileHistoryTail | undefined> | undefined;
+
+function preloadReconcile(): Promise<ReconcileHistoryTail | undefined> {
+  if (cachedReconcile) return Promise.resolve(cachedReconcile);
+  reconcileLoad ??= import("../../lib/transcript-reconcile").then(
+    (m) => {
+      cachedReconcile = m.reconcileHistoryTail;
+      return cachedReconcile;
+    },
+    () => {
+      reconcileLoad = undefined;
+      return undefined;
+    },
+  );
+  return reconcileLoad;
+}
+
 const PAGE = "turns=2&fold_work=1&lazy_images=1";
 /** How often a page checks whether it is behind (a pure comparison; nothing is asked unless it is, lib/stale-page.ts). */
 const STALE_TICK_MS = 2000;
@@ -136,6 +155,8 @@ export interface Transcript {
   history?: string;
   /** Monotonic counter bumped whenever a full-page replacement commits (e.g. history rewrite or gap-fill fallback). */
   replaceEpoch?: number;
+  /** Monotonic counter bumped when a history token rotates via non-destructive tail reconciliation. */
+  reconcileEpoch?: number;
   /** Monotonic counter bumped whenever a newest-page read without a fallback commits. */
   pageEpoch?: number;
   /** True when live pushes or after_seq pulls arrived/recovered after the last newest-page read without a fallback. */
@@ -216,6 +237,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [earlierPage, setEarlierPage] = useState<symbol>();
   const [replaceEpoch, setReplaceEpoch] = useState(0);
+  const [reconcileEpoch, setReconcileEpoch] = useState(0);
   const [pageEpoch, setPageEpoch] = useState(0);
   const [liveUpdatedAfterPage, setLiveUpdatedAfterPage] = useState(false);
   const [streaming, setStreaming] = useState("");
@@ -241,6 +263,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
   rev.current = opts.rev;
   const revWatch = useRef<RevWatch | null>(null); // the shown conversation's, for the list's rev as it changes
   const covered = useRef(0); // the last transcript line we have without a gap
+  const committedWatermark = useRef<number | undefined>(undefined);
   const history = useRef("");
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
@@ -284,9 +307,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     after?.();
   }, []);
 
-  const invalidateHistoryReads = useCallback(() => {
+  const invalidateHistoryReads = useCallback((clearExpanded = true) => {
     generation.current++;
-    expanded.current.clear();
+    if (clearExpanded) expanded.current.clear();
     const earlier = earlierInFlight.current;
     earlierInFlight.current = null;
     earlier?.controller.abort();
@@ -329,8 +352,8 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const itemCoalescer = createItemCoalescer(apply);
     coalescer.current = itemCoalescer;
     // Older pages and folds still on their way were asked for from what is shown now: they must not land on what replaces it.
-    const disownReads = () => {
-      invalidateHistoryReads();
+    const disownReads = (clearExpanded = true) => {
+      invalidateHistoryReads(clearExpanded);
       setEarlierPage(undefined);
       setLoadingEarlier(false);
     };
@@ -363,6 +386,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     setFirstRead(false);
     setPartial(false);
     setPageEpoch(0);
+    setReconcileEpoch(0);
     setLiveUpdatedAfterPage(false);
     setError("");
     historyMissing.current = false;
@@ -371,6 +395,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     deltas.current.flush("");
     liveRaw.current = liveShown.current = "";
     covered.current = 0;
+    committedWatermark.current = undefined;
     history.current = cached?.history ?? "";
     setNotLive(false);
     setReloading(false);
@@ -386,6 +411,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     };
     let ready = false; // the newest read has settled
     let authoritative = false; // a newest page was actually received for this history
+    let everAuthoritative = false; // stays true after any non-fallback snapshot in this mount
     let partialPage = false; // the newest committed page came from a degraded durable fallback
     let pulling = false;
     let checkedFor: string | undefined;
@@ -397,8 +423,10 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     let latestMore = cached?.hasMore ?? false;
     let prefixReplay: { through: number; nextFrom: number } | undefined;
     let pendingItems: Item[] = []; // pushes after the HTTP request started win over its answer
+    let pendingContinuations: { toSeq?: number; items: Item[] }[] = [];
     let pendingSpans: { from?: number; to?: number; first?: number; last?: number; more?: boolean }[] = [];
     let pendingHistory = "";
+    let fullRewrite: { history: string; toSeq: number } | null = null;
     // The first read was refused as not_loaded (isNotLoaded): the chat keeps loading until the subscribe's items come,
     // instead of showing the refusal for the second or three the load takes (#8321). It shows the refusal, with Retry,
     // only when none came within a read's time (this timer): past the hub's own limits for a backlog (the watch's, then
@@ -427,6 +455,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const clearPending = (nextHistory = "") => {
       replacementReplay = undefined;
       pendingItems = [];
+      pendingContinuations = [];
       pendingSpans = [];
       pendingHistory = nextHistory;
       pendingDelta = undefined;
@@ -486,15 +515,17 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     // Keep this session's last committed view on screen while the new history is read. Old answers to
     // page, fold and gap reads cannot join it. The socket keeps collecting pushes for the replacement.
     const rewritten = (nextHistory = "") => {
-      disownReads();
+      disownReads(false);
       cancelSave();
       itemCoalescer.cancel();
       setReplacing(true);
       authoritative = false;
       ready = false;
       latest = [];
+      fullRewrite = null;
       prefixReplay = undefined;
       clearPending(nextHistory);
+      void preloadReconcile();
       pendingGapFill = false;
       pullCtl?.abort();
       clearTimeout(gapTimer.current);
@@ -616,6 +647,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           partialPage = false;
           setPartial(false);
           authoritative = true;
+          everAuthoritative = true;
           revs.answered(sent);
           if (recoveredPartial) {
             setLiveUpdatedAfterPage(true);
@@ -710,7 +742,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       if (e.history && known && e.history !== known) {
         if (e.fallback && itemsRef.current.length > 0) { markPartial(true); return; }
         if (!replacing.current && e.has_more !== undefined && !e.fallback) {
-          commitPage(e);
+          commitPage(e, true);
           endRefused();
           return;
         }
@@ -725,11 +757,31 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         // chunk carries has_more while every chunk keeps backlog, so that flag drops the continuations too.
         // The replacement's own page or a replay carrying its token settles the history.
         if ((e.has_more !== undefined || e.backlog) && !e.history) return;
+        const eventHistory = e.history || pendingHistory || history.current;
+        if (e.has_more === undefined && !e.backlog && e.from_seq === 0) {
+          fullRewrite = { history: eventHistory, toSeq: e.to_seq ?? (e.items?.at(-1)?.seq ?? 0) };
+          return;
+        }
+        if (
+          e.has_more === undefined &&
+          !e.backlog &&
+          fullRewrite &&
+          eventHistory === fullRewrite.history &&
+          e.from_seq === fullRewrite.toSeq
+        ) {
+          fullRewrite.toSeq = e.to_seq ?? (e.items?.at(-1)?.seq ?? fullRewrite.toSeq);
+          const b = e.items ?? [];
+          if (b.length) pendingContinuations.push({ toSeq: e.to_seq, items: b });
+          if (b.length || e.from_seq !== undefined || e.to_seq !== undefined || e.more_after) {
+            pendingSpans.push({ from: e.from_seq, to: e.to_seq, first: b[0]?.seq, last: b.at(-1)?.seq, more: e.more_after });
+          }
+          return;
+        }
         recordPending(e);
         if (e.has_more !== undefined && !e.fallback) replacementReplay = e;
         if (ready && replacementReplay) {
           // A failed/refused GET may recover from the authoritative newest page on the socket.
-          commitPage(replacementReplay);
+          commitPage(replacementReplay, true);
           endRefused();
         }
         return;
@@ -753,6 +805,24 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         }
       }
       const batch = e.items ?? [];
+      const eventHistory = e.history || history.current;
+      if (
+        e.has_more === undefined &&
+        !e.backlog &&
+        fullRewrite &&
+        eventHistory === fullRewrite.history &&
+        e.from_seq === fullRewrite.toSeq &&
+        (e.to_seq ?? Infinity) <= covered.current
+      ) {
+        fullRewrite.toSeq = e.to_seq ?? fullRewrite.toSeq;
+        return;
+      }
+      if (e.has_more === undefined && hasMoreRef.current && itemsRef.current.length > 0 && batch.some((i) => i.seq < itemsRef.current[0]!.seq)) {
+        return;
+      }
+      if (e.has_more === undefined && fullRewrite && (e.to_seq ?? 0) > covered.current) {
+        fullRewrite = null;
+      }
       if (e.fallback && itemsRef.current.length > 0 && e.has_more !== undefined && batch.length > 0 && batch[batch.length - 1].seq < itemsRef.current[0].seq) {
         markPartial(true);
         return;
@@ -767,14 +837,18 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         latestMore = e.has_more;
         recovered();
         // The first replay can stand in for a failed read. Later replays describe only the newest two turns.
-        const skips = !replay && skipsCached(batch);
+        const skips = !replay && !everAuthoritative && skipsCached(batch);
         replacedCache = skips;
         if (skips) itemCoalescer.cancel();
         else itemCoalescer.flush();
         if (skips) disownReads();
         latest = skips ? [] : withoutFolded(latest, batch);
         if (replay) visible = keepExpanded(batch);
-        if (!e.fallback) authoritative = true;
+        if (!e.fallback) {
+          authoritative = true;
+          everAuthoritative = true;
+          if (e.committed_to_seq !== undefined) committedWatermark.current = e.committed_to_seq;
+        }
         if (skips || visible.length) {
           const update = (have: Item[]) => mergeItems(skips ? [] : withoutFolded(have, visible), visible);
           const commit = () => {
@@ -845,7 +919,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       },
     });
 
-    function commitPage(p: ItemsPage) {
+    function commitPage(p: ItemsPage, fromWs = false) {
       const isFallback = Boolean(p.fallback);
       const batch = p.items ?? [];
       const changed = Boolean(p.history && history.current && p.history !== history.current);
@@ -860,45 +934,32 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         markPartial(true);
         return;
       }
+      const hadAuthoritativeHistory = authoritative || everAuthoritative;
       const active = authoritative && !replacing.current && !changed;
-      const skips = !active && skipsCached(batch);
+      const skips = !hadAuthoritativeHistory && !active && skipsCached(batch);
       const replace = replacing.current || changed || (!batch.length && !isFallback) || skips;
       if (replace) prefixReplay = undefined;
-      const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
-      const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
-      if (replace) disownReads();
-      if (replacing.current || changed || skips || (!batch.length && !isFallback && itemsRef.current.length > 0)) {
-        setReplaceEpoch((n) => n + 1);
-      }
       const keepPushes = !(changed && !replacing.current && pendingHistory !== p.history);
-      const pushes = keepPushes ? pendingItems : [];
-      const spans = keepPushes ? pendingSpans : [];
-      const refreshed = (have: Item[], page: Item[]) => mergeItems(mergeItems(replace ? [] : withoutFolded(have, page), page), withoutFolded(pushes, page));
-      const visible = active ? keepExpanded(batch) : batch;
-      setItems(have => refreshed(buffered.length ? mergeItems(have, buffered) : have, visible));
-      if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
-      else if (replace) applyTailBranches(NO_TAIL_BRANCHES);
-      latest = refreshed(latest, batch);
-      latestMore = Boolean(p.has_more);
-      if (replace || !active) updateHasMore(latestMore);
-      history.current = p.history || pendingHistory || history.current;
-      if (replacing.current || changed) endLive();
-      setReplacing(false);
-      partialPage = isFallback;
-      setPartial(isFallback);
-      if (!isFallback) {
-        authoritative = true;
-        setPageEpoch((n) => n + 1);
-        setLiveUpdatedAfterPage(false);
-      }
-      recovered();
-      const hadDelta = pendingDelta;
-      const hadEnd = pendingEnd;
-      clearPending();
+      const pageFirstSeq = batch[0]?.seq;
       const pageTo = p.to_seq ?? Math.max(0, ...batch.map((i) => i.seq));
-      let nextCovered = Math.max(replace ? 0 : covered.current, pageTo);
-      let pendingGap = false;
-      if (!isFallback && spans.length) {
+      const extraPushes = keepPushes
+        ? pendingContinuations
+            .filter((c) => (c.toSeq ?? Infinity) > pageTo)
+            .flatMap((c) => c.items)
+        : [];
+      const rawPushes = keepPushes ? (extraPushes.length ? mergeItems(pendingItems, extraPushes) : pendingItems) : [];
+      const tailPushes = pageFirstSeq !== undefined ? rawPushes.filter((i) => i.seq >= pageFirstSeq) : rawPushes;
+      const pushes = p.has_more ? tailPushes : rawPushes;
+      const spans = keepPushes ? pendingSpans : [];
+      const omitCommittedFallback = fromWs || Boolean(p.history?.includes(":projected:"));
+      const incomingCommitted = !isFallback
+        ? (p.committed_to_seq ?? (!omitCommittedFallback && (batch.length || p.to_seq !== undefined) ? pageTo : undefined))
+        : undefined;
+
+      const resolveSpans = (initialCovered: number, spans: typeof pendingSpans): { nextCovered: number; pendingGap: boolean } => {
+        let nextCovered = initialCovered;
+        let pendingGap = false;
+        if (!spans.length) return { nextCovered, pendingGap };
         spans.sort((a, b) => (a.from ?? (a.first !== undefined ? a.first - 1 : 0)) - (b.from ?? (b.first !== undefined ? b.first - 1 : 0)));
         for (const s of spans) {
           if (s.from !== undefined) {
@@ -912,8 +973,118 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           }
           if (s.more) pendingGap = true;
         }
+        return { nextCovered, pendingGap };
+      };
+
+      if (
+        (replacing.current || changed) &&
+        !isFallback &&
+        !skips &&
+        hadAuthoritativeHistory &&
+        batch.length > 0 &&
+        itemsRef.current.length > 0
+      ) {
+        if (!cachedReconcile) void preloadReconcile();
+        const reconciled = cachedReconcile?.({
+          prevItems: itemsRef.current,
+          prevHistory: history.current,
+          prevCommittedToSeq: committedWatermark.current,
+          prevHasMore: hasMoreRef.current,
+          expanded: expanded.current,
+          page: p,
+          pushes: tailPushes,
+        });
+        if (reconciled?.reconciled) {
+          itemCoalescer.cancel();
+          for (const [foldId, fold] of [...expanded.current.entries()]) {
+            if (!fold || fold.through_seq > reconciled.overlapEnd) expanded.current.delete(foldId);
+          }
+          setItems(() => reconciled.items);
+          if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
+          else applyTailBranches(NO_TAIL_BRANCHES);
+          latest = mergeItems(batch, withoutFolded(tailPushes, batch));
+          latestMore = Boolean(p.has_more);
+          updateHasMore(reconciled.nextHasMore);
+          const nextHistory = p.history || pendingHistory || history.current;
+          const rotated = Boolean(nextHistory && history.current && nextHistory !== history.current);
+          history.current = nextHistory;
+          if (p.committed_to_seq !== undefined) committedWatermark.current = p.committed_to_seq;
+          else if (!omitCommittedFallback) committedWatermark.current = reconciled.incomingCommitted;
+          else if (rotated) committedWatermark.current = undefined;
+          setReconcileEpoch((n) => n + 1);
+          endLive();
+          setReplacing(false);
+          partialPage = false;
+          setPartial(false);
+          authoritative = true;
+          everAuthoritative = true;
+          setPageEpoch((n) => n + 1);
+          setLiveUpdatedAfterPage(false);
+          recovered();
+          const hadDelta = pendingDelta;
+          const hadEnd = pendingEnd;
+          clearPending();
+          // Graduated exported sequences can be lower than temporary synthetic tail sequences.
+          const { nextCovered, pendingGap } = resolveSpans(pageTo, spans);
+          if (pendingGap) {
+            covered.current = nextCovered;
+            cancelSave();
+            queueGapFill();
+          } else {
+            pendingGapFill = false;
+            cancelSave();
+            covered.current = nextCovered;
+            save();
+            if (!tallyNotLive(tally)) setNotLive(false);
+          }
+          showLive(batch);
+          if (hadDelta) {
+            onDelta(hadDelta);
+            if (hadEnd) onDelta("");
+          }
+          return;
+        }
       }
-      if (!isFallback && !replace && !active && cached?.items.some((i) => i.seq <= nextCovered) && latest.some((i) => i.seq > nextCovered + 1)) pendingGap = true;
+
+      const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
+      const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
+      if (replace) disownReads();
+      if (replacing.current || changed || skips || (!batch.length && !isFallback && itemsRef.current.length > 0)) {
+        setReplaceEpoch((n) => n + 1);
+      }
+      const refreshed = (have: Item[], page: Item[]) => mergeItems(mergeItems(replace ? [] : withoutFolded(have, page), page), withoutFolded(pushes, page));
+      const visible = active ? keepExpanded(batch) : batch;
+      setItems(have => refreshed(buffered.length ? mergeItems(have, buffered) : have, visible));
+      if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
+      else if (replace) applyTailBranches(NO_TAIL_BRANCHES);
+      latest = refreshed(latest, batch);
+      latestMore = Boolean(p.has_more);
+      if (replace || !active) updateHasMore(latestMore);
+      const nextHistory = p.history || pendingHistory || history.current;
+      const rotated = Boolean(nextHistory && history.current && nextHistory !== history.current);
+      history.current = nextHistory;
+      if (incomingCommitted !== undefined) committedWatermark.current = incomingCommitted;
+      else if ((replace || rotated) && !isFallback && (fromWs || p.history?.includes(":projected:"))) committedWatermark.current = undefined;
+      if (replacing.current || changed) endLive();
+      setReplacing(false);
+      partialPage = isFallback;
+      setPartial(isFallback);
+      if (!isFallback) {
+        authoritative = true;
+        everAuthoritative = true;
+        setPageEpoch((n) => n + 1);
+        setLiveUpdatedAfterPage(false);
+        if (history.current && !cachedReconcile) void preloadReconcile();
+      }
+      recovered();
+      const hadDelta = pendingDelta;
+      const hadEnd = pendingEnd;
+      clearPending();
+      const { nextCovered, pendingGap: resolvedPendingGap } = !isFallback
+        ? resolveSpans(Math.max(replace ? 0 : covered.current, pageTo), spans)
+        : { nextCovered: Math.max(replace ? 0 : covered.current, pageTo), pendingGap: false };
+      let pendingGap = resolvedPendingGap;
+      if (!isFallback && !replace && !hadAuthoritativeHistory && !active && cached?.items.some((i) => i.seq <= nextCovered) && latest.some((i) => i.seq > nextCovered + 1)) pendingGap = true;
       if (isFallback) {
         setNotLive(true);
         cancelSave();
@@ -964,6 +1135,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       clearTimeout(refused);
       refused = undefined;
       if (dead) return;
+      if (replacing.current || history.current) void preloadReconcile();
       pageHub.reading.add(ctl.signal);
       try {
         const p = await api<ItemsPage>(`${pageReadKey}/items?${PAGE}`, { signal: ctl.signal, dedupe: false });
@@ -985,7 +1157,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           if (opts.starting) recovered();
           // A subscribe may already have supplied the page while the HTTP read was pending.
           if (replacing.current && replacementReplay) {
-            commitPage(replacementReplay);
+            commitPage(replacementReplay, true);
             endRefused();
           } else {
             if (replacing.current) {
@@ -1184,6 +1356,6 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     [mid, sid, apply],
   );
 
-  return { items, history: history.current, replaceEpoch, pageEpoch, liveUpdatedAfterPage, replacing: isReplacing, loading, firstRead, partial, error, hasMore, loadingEarlier, earlierPage,
+  return { items, history: history.current, replaceEpoch, reconcileEpoch, pageEpoch, liveUpdatedAfterPage, replacing: isReplacing, loading, firstRead, partial, error, hasMore, loadingEarlier, earlierPage,
     loadEarlier, expandFold, streaming, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, tailBranches, reload: () => { void reread.current(false); }, refresh: () => reread.current(true) };
 }
