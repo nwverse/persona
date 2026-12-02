@@ -1244,6 +1244,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision.TaskID = task.ID
 		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		params["op_id"] = "op_" + randomHex(12)
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
@@ -1783,6 +1784,9 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	}
 	s.questions.m[ix.ID] = q
 	s.questions.mu.Unlock()
+	if ix.ToolName == "ask_user" && ix.Kind == proto.IxQuestion {
+		s.clearConversationReply(ctx, ix.MachineID, ix.SessionID)
+	}
 	s.publish(context.WithoutCancel(ctx))
 	defer func() {
 		s.questions.mu.Lock()

@@ -2102,7 +2102,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		return nil, false, err
 	}
 	moved := t.Launcher != launcher && t.Launcher != from // on another launcher than the one that failed
-	if moved || t.Model != model {                        // another launcher starts in a new tab, as task_retry's does
+	if moved || t.Model != model {                        // another launcher/model starts in a new tab with a fresh start op id
 		inPane = ""
 	}
 	typed := false
@@ -2116,6 +2116,11 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		} else if reconciled {
 			return view, false, nil
 		}
+	}
+	if moved || t.Model != model {
+		// Previous StartOpID was already reconciled as not pending/started; switching
+		// launcher or model must obtain a fresh op_id rather than reusing the old one.
+		t.StartOpID = ""
 	}
 	reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
@@ -2209,15 +2214,26 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		}
 	}
 
-	if !t.hasDedicatedTaskWorkspace() || strings.TrimSpace(t.Cwd) == "" {
-		return nil, false, nil
-	}
 	list, err := s.sessions(ctx, m.ID)
 	if err != nil {
 		return nil, false, nil
 	}
 	linked, ok := s.openTodoSessionIDs(ctx, m.ID)
 	if !ok {
+		return nil, false, nil
+	}
+	// Exact creation_id reconciliation applies to both dedicated and shared workspaces
+	// so a late session created for this to-do in a shared checkout is never duplicated.
+	for _, c := range list {
+		if !liveWorkspaceSession(c) || sessionLinkedToOpenTodo(linked, c) || c.CreationID() != cur.ID {
+			continue
+		}
+		if with.launcher != "" {
+			return nil, false, retryRefused{fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", c.SessionID, m.Name, with.launcher)}
+		}
+		return attachExisting(c.SessionID, c.Agent)
+	}
+	if !t.hasDedicatedTaskWorkspace() || strings.TrimSpace(t.Cwd) == "" {
 		return nil, false, nil
 	}
 	dirKey := s.taskDirKey(ctx, m.ID)

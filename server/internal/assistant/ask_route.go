@@ -407,15 +407,38 @@ func screenDecisionClass(ix proto.Interaction) proto.DecisionClass {
 	return ""
 }
 
+// dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
+// task workspace that ix came from, even when the emitting session is an
+// unlinked orphan.
+func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (Todo, bool) {
+	if ix.MachineID == "" || ix.SessionID == "" {
+		return Todo{}, false
+	}
+	cwd := strings.TrimSpace(ix.Cwd)
+	if cwd == "" {
+		if c, ok := s.session(ctx, s.canonical(ix.MachineID), ix.SessionID); ok {
+			cwd = strings.TrimSpace(c.Cwd)
+		}
+	}
+	if cwd == "" {
+		return Todo{}, false
+	}
+	return s.dedicatedTaskWorkspaceTodo(ctx, ix.MachineID, cwd)
+}
+
 // ownerTurnQuestion is an Agent question the owner answers on the spot. They started this turn, and no open Persona
 // task supervises the session (#18627 keeps #17771 for a turn the owner is in). A task-supervised Agent's question
-// stays with its supervisor. Missing turn evidence is not the owner. ask_user keeps its own decision-rights path.
-// A command approval, a folder-trust prompt and a delete warning keep theirs.
+// stays with its supervisor, and an unlinked orphan session inside a Persona-allocated dedicated task workspace never
+// counts as an interactive owner turn. Missing turn evidence is not the owner. ask_user keeps its own decision-rights
+// path. A command approval, a folder-trust prompt and a delete warning keep theirs.
 func (s *Service) ownerTurnQuestion(ctx context.Context, ix proto.Interaction) bool {
 	if !agentQuestionForOwner(ix) {
 		return false
 	}
 	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+		return false
+	}
+	if _, ok := s.dedicatedTaskWorkspaceCard(ctx, ix); ok {
 		return false
 	}
 	in := s.permissionTurnInput(ctx, ix)
@@ -664,6 +687,9 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		machine = s.devs.Canonical(machine) // as the task's agents are kept
 	}
 	t, found := s.taskOf(ctx, machine, sid)
+	if !found {
+		t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
+	}
 	if !found || t.Supervision == nil {
 		return nil, "", "", false
 	}

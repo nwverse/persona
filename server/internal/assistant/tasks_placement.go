@@ -851,7 +851,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (deferredText != "" || len(deferredImages) > 0) {
 		params["defer_mcp"] = true
 		if id, _ := params["client_msg_id"].(string); id == "" {
-			params["client_msg_id"] = newStartSessionID() // the post-link send has the same once-only identity as an immediate start
+			params["client_msg_id"] = "task-start:" + newStartSessionID() // once-only task-start identity, never mistaken for owner input
 		}
 	}
 	noteDeferredStart := func(session proto.Session) {

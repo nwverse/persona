@@ -1052,6 +1052,13 @@ func (f *fakeHub) InboxChanged(ctx context.Context, c assistantwire.InboxChanged
 
 func (f *fakeHub) Snapshot(_ context.Context, s Snapshot) (SnapshotResult, error) {
 	f.mu.Lock()
+	if n := len(f.snaps); n > 0 {
+		last := f.snaps[n-1]
+		if s.Epoch != "" && s.Epoch == last.Epoch && s.Seq > 0 && s.Seq <= last.Seq {
+			f.mu.Unlock()
+			return SnapshotResult{}, ErrStaleSnapshot
+		}
+	}
 	f.snaps = append(f.snaps, s)
 	hook := f.onTell
 	f.mu.Unlock()
@@ -1673,6 +1680,7 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
+	t.Cleanup(s.stopReceiptRechecks)
 	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
@@ -1708,6 +1716,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 		t.Fatal(err)
 	}
 	s.settingsChanged(context.Background())
+	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
 }
 
 // todoNow is todo id as the assistant has it now ({} when there is none).

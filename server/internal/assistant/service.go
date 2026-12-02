@@ -206,6 +206,7 @@ type Service struct {
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
 
+	hubMu       sync.Mutex
 	hub         Hub
 	storeFn     atomic.Pointer[func() Store]
 	entriesDial func(context.Context, any) ([]byte, error)
@@ -447,6 +448,7 @@ type Service struct {
 	dtree                     directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                     todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                 todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	categories                todoCategoryBook  // optional to-do organization metadata
 	offers                    routeBook         // route.go: the directions offered for New chats
 	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
 	kb                        kbState           // kb.go
@@ -1214,12 +1216,19 @@ func (s *Service) conversationEvent(ctx context.Context, conversation string, ev
 	s.broadcastEvent(ctx, ev)
 }
 
+func (s *Service) currentHub() Hub {
+	s.hubMu.Lock()
+	hub := s.hub
+	s.hubMu.Unlock()
+	return hub
+}
+
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
-	s.hub.Broadcast(ctx, Broadcast{Message: raw})
+	s.currentHub().Broadcast(ctx, Broadcast{Message: raw})
 }
 
 // ---- the snapshot ----
@@ -1235,7 +1244,7 @@ func (s *Service) publish(ctx context.Context) {
 		s.fleetTakeSnapshot(snap) // the lists' decoration, its own cards on the phone (fleet_snapshot.go)
 		snap.Interactions = nil
 	}
-	if _, err := s.hub.Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	if _, err := s.currentHub().Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	s.directionsSoon()    // a leader, its title or its tasks may have changed (directions.go)
@@ -1394,6 +1403,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
+	s.clearConversationReply(ctx, r.MachineID, r.SessionID)
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
@@ -1465,6 +1475,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
+		s.afterSettle(context.WithoutCancel(ctx), s.conversationReplySettled, r.MachineID, r.SessionID)
 		s.afterSettle(context.WithoutCancel(ctx), s.conversationTopicsTurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).
