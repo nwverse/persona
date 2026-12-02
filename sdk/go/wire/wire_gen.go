@@ -877,21 +877,41 @@ type AgentFilterItem struct {
 	FirstMessagePrefixes []string `json:"first_message_prefixes,omitempty"`
 }
 
+// ConnectorWritePolicy: one write action's policy (docs/extensions/connectors.md "Write policies").
+type ConnectorWritePolicy struct {
+	// The exact action name, the connector's id and _ first.
+	Action string `json:"action"`
+	// What it does can be undone afterwards.
+	Reversible bool `json:"reversible,omitempty"`
+	// The top-level string argument naming the resource it writes to.
+	ResourceArg string `json:"resource_arg,omitempty"`
+	// Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
+	Ledger string `json:"ledger,omitempty"`
+}
+
 // ConnectorItem: the connector protocol's manifest (docs/protocol/connector-protocol.md).
 type ConnectorItem struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Capabilities     []string          `json:"capabilities"`
-	Hosts            []string          `json:"hosts,omitempty"`
-	AgentTools       []string          `json:"agent_tools,omitempty"`
-	Unlisted         []string          `json:"unlisted,omitempty"`
-	ConfirmAlways    []string          `json:"confirm_always,omitempty"`
-	PollSeconds      int               `json:"poll_seconds,omitempty"`
-	Kinds            []string          `json:"kinds,omitempty"`
-	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
-	ArchiveSources   []string          `json:"archive_sources,omitempty"`
-	MetaDescription  string            `json:"meta_description,omitempty"`
-	CLI              string            `json:"cli,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Capabilities  []string `json:"capabilities"`
+	Hosts         []string `json:"hosts,omitempty"`
+	AgentTools    []string `json:"agent_tools,omitempty"`
+	Unlisted      []string `json:"unlisted,omitempty"`
+	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+	// resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+	// action whose name sends, pays, deletes or touches credentials is refused.
+	WritePolicies    []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds      int                    `json:"poll_seconds,omitempty"`
+	Kinds            []string               `json:"kinds,omitempty"`
+	KindDescriptions map[string]string      `json:"kind_descriptions,omitempty"`
+	ArchiveSources   []string               `json:"archive_sources,omitempty"`
+	MetaDescription  string                 `json:"meta_description,omitempty"`
+	CLI              string                 `json:"cli,omitempty"`
 	// The connector sends messages in the user's name by itself, not through the hub's write gate (a read tool that also
 	// replies, say). Its program may then record each one in the sent-as-user ledger with sent.record, and the install
 	// preview says so.
@@ -4255,19 +4275,27 @@ type ConnectorInitParams struct {
 // ConnectorManifest: what the program says it is: init's answer, and connector.manifest's. The fields are
 // ConnectorItem's (manifest.schema.json) with the protocol.
 type ConnectorManifest struct {
-	Protocol        int      `json:"protocol"`
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Capabilities    []string `json:"capabilities"`
-	Hosts           []string `json:"hosts,omitempty"`
-	AgentTools      []string `json:"agent_tools,omitempty"`
-	Unlisted        []string `json:"unlisted,omitempty"`
-	ConfirmAlways   []string `json:"confirm_always,omitempty"`
-	PollSeconds     int      `json:"poll_seconds,omitempty"`
-	Kinds           []string `json:"kinds,omitempty"`
-	ArchiveSources  []string `json:"archive_sources,omitempty"`
-	MetaDescription string   `json:"meta_description,omitempty"`
-	CLI             string   `json:"cli,omitempty"`
+	Protocol      int      `json:"protocol"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Capabilities  []string `json:"capabilities"`
+	Hosts         []string `json:"hosts,omitempty"`
+	AgentTools    []string `json:"agent_tools,omitempty"`
+	Unlisted      []string `json:"unlisted,omitempty"`
+	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+	// resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+	// action whose name sends, pays, deletes or touches credentials is refused.
+	WritePolicies   []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds     int                    `json:"poll_seconds,omitempty"`
+	Kinds           []string               `json:"kinds,omitempty"`
+	ArchiveSources  []string               `json:"archive_sources,omitempty"`
+	MetaDescription string                 `json:"meta_description,omitempty"`
+	CLI             string                 `json:"cli,omitempty"`
 }
 
 // ConnectorParams: the params of a call without any of its own (status, tools.list, actions.list, inbox.collect,
@@ -9961,6 +9989,7 @@ var newDef = map[string]func() any{
 	"ErrorReportsItem":               func() any { return new(ErrorReportsItem) },
 	"TunnelItem":                     func() any { return new(TunnelItem) },
 	"AgentFilterItem":                func() any { return new(AgentFilterItem) },
+	"ConnectorWritePolicy":           func() any { return new(ConnectorWritePolicy) },
 	"ConnectorItem":                  func() any { return new(ConnectorItem) },
 	"TrackAttention":                 func() any { return new(TrackAttention) },
 	"TrackSidebar":                   func() any { return new(TrackSidebar) },

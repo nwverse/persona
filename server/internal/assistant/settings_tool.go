@@ -36,6 +36,10 @@ type personaSettingsInput struct {
 	Key    string          `json:"key"`
 	Value  json.RawMessage `json:"value"`
 	ID     string          `json:"id"` // remove's, as the hub's own settings take it
+	// Reason and UserQuote are what the approval card shows besides the change (settingCardContext): why the
+	// assistant asks, and the owner's own words that asked for it. Optional; never the setting's value.
+	Reason    string `json:"reason,omitempty"`
+	UserQuote string `json:"user_quote,omitempty"`
 }
 
 // ownSetting is one of the assistant's own settings persona_settings offers.
@@ -916,6 +920,7 @@ func (s *Service) toolPersonaSettings(ctx context.Context, call ToolCall, args j
 	if err := s.checkPersonaSettingLocation(ctx, call, a); err != nil {
 		return fail(err)
 	}
+	ctx = withSettingCardContext(ctx, a.Reason, a.UserQuote)
 	own := s.managedOwnSettings(ctx)
 	if a.Action == "" || a.Action == "list" {
 		text, err := s.listSettings(ctx, own)
@@ -1050,7 +1055,8 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 		class = proto.SettingDecisionClass(o.Key, action, false)
 	}
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
-		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary, ToolInput: shown, SessionTitle: "Persona",
+		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + settingCardContextText(ctx, l, title, o.Key, class, sensitive),
+		ToolInput: shown, SessionTitle: "Persona",
 		DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
 	op := approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key,

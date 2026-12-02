@@ -236,5 +236,11 @@
   "title_orchestration_policy": "タスク編成スタイル",
   "change_orchestration_policy": "タスク編成スタイル：{before} -> {after}。guided は段階的な手順と厳格な形式チェックを維持します。model_led は安全・承認・所有権・デリバリーゲート・暴走防止ガードレールをすべて維持したまま、細かい手順を簡潔な原則にまとめ、完了後に未着手タスクを提示します。guided に戻すと既定へ復元できます。",
   "title_max_rework_rounds": "最大やり直し回数",
-  "change_max_rework_rounds": "最大やり直し回数：{before} -> {after}（全体の安全上限は {max} のままです）。以降のタスクレビューから適用されます。"
+  "change_max_rework_rounds": "最大やり直し回数：{before} -> {after}（全体の安全上限は {max} のままです）。以降のタスクレビューから適用されます。",
+  "card_context_setting": "設定：{title}（{key}）",
+  "card_context_reason": "理由：{reason}",
+  "card_context_quote": "アシスタントが引用したあなたの言葉：「{quote}」",
+  "card_context_no_reason": "理由：アシスタントは説明していません。不安な場合は承認前にチャットで確認してください。",
+  "card_context_undo": "元に戻せるか：はい。あとで設定から戻すか、アシスタントに頼めます。",
+  "card_context_no_undo": "元に戻せるか：いいえ。この変更は完全には取り消せません。"
 }

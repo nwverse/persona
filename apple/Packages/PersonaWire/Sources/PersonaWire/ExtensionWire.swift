@@ -2244,6 +2244,40 @@ public nonisolated struct ExtensionAgentFilterItem: Codable, Hashable, Sendable 
     }
 }
 
+/// One write action's policy (docs/extensions/connectors.md "Write policies").
+public nonisolated struct ExtensionConnectorWritePolicy: Codable, Hashable, Sendable {
+    /// The exact action name, the connector's id and _ first.
+    public var action: String
+    /// What it does can be undone afterwards.
+    public var reversible: Bool?
+    /// The top-level string argument naming the resource it writes to.
+    public var resourceArg: String?
+    /// Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
+    public var ledger: String?
+
+    public init(action: String = "", reversible: Bool? = nil, resourceArg: String? = nil, ledger: String? = nil) {
+        self.action = action
+        self.reversible = reversible
+        self.resourceArg = resourceArg
+        self.ledger = ledger
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case reversible
+        case resourceArg = "resource_arg"
+        case ledger
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = (try? c.decodeIfPresent(String.self, forKey: .action)) ?? ""
+        self.reversible = try? c.decodeIfPresent(Bool.self, forKey: .reversible)
+        self.resourceArg = try? c.decodeIfPresent(String.self, forKey: .resourceArg)
+        self.ledger = try? c.decodeIfPresent(String.self, forKey: .ledger)
+    }
+}
+
 /// The connector protocol's manifest (docs/protocol/connector-protocol.md).
 public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
     public var id: String
@@ -2253,6 +2287,14 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
     public var agentTools: [String]?
     public var unlisted: [String]?
     public var confirmAlways: [String]?
+    /// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+    /// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+    /// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+    /// resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+    /// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a
+    /// conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks
+    /// still win, and an action whose name sends, pays, deletes or touches credentials is refused.
+    public var writePolicies: [ExtensionConnectorWritePolicy]?
     public var pollSeconds: Int?
     public var kinds: [String]?
     public var kindDescriptions: [String: String]?
@@ -2264,7 +2306,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
     /// install preview says so.
     public var sendsAsUser: Bool?
 
-    public init(id: String = "", name: String = "", capabilities: [String] = [], hosts: [String]? = nil, agentTools: [String]? = nil, unlisted: [String]? = nil, confirmAlways: [String]? = nil, pollSeconds: Int? = nil, kinds: [String]? = nil, kindDescriptions: [String: String]? = nil, archiveSources: [String]? = nil, metaDescription: String? = nil, cli: String? = nil, sendsAsUser: Bool? = nil) {
+    public init(id: String = "", name: String = "", capabilities: [String] = [], hosts: [String]? = nil, agentTools: [String]? = nil, unlisted: [String]? = nil, confirmAlways: [String]? = nil, writePolicies: [ExtensionConnectorWritePolicy]? = nil, pollSeconds: Int? = nil, kinds: [String]? = nil, kindDescriptions: [String: String]? = nil, archiveSources: [String]? = nil, metaDescription: String? = nil, cli: String? = nil, sendsAsUser: Bool? = nil) {
         self.id = id
         self.name = name
         self.capabilities = capabilities
@@ -2272,6 +2314,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
         self.agentTools = agentTools
         self.unlisted = unlisted
         self.confirmAlways = confirmAlways
+        self.writePolicies = writePolicies
         self.pollSeconds = pollSeconds
         self.kinds = kinds
         self.kindDescriptions = kindDescriptions
@@ -2289,6 +2332,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
         case agentTools = "agent_tools"
         case unlisted
         case confirmAlways = "confirm_always"
+        case writePolicies = "write_policies"
         case pollSeconds = "poll_seconds"
         case kinds
         case kindDescriptions = "kind_descriptions"
@@ -2307,6 +2351,7 @@ public nonisolated struct ExtensionConnectorItem: Codable, Hashable, Sendable {
         self.agentTools = try? c.decodeIfPresent([String].self, forKey: .agentTools)
         self.unlisted = try? c.decodeIfPresent([String].self, forKey: .unlisted)
         self.confirmAlways = try? c.decodeIfPresent([String].self, forKey: .confirmAlways)
+        self.writePolicies = try? c.decodeIfPresent([ExtensionConnectorWritePolicy].self, forKey: .writePolicies)
         self.pollSeconds = try? c.decodeIfPresent(Int.self, forKey: .pollSeconds)
         self.kinds = try? c.decodeIfPresent([String].self, forKey: .kinds)
         self.kindDescriptions = try? c.decodeIfPresent([String: String].self, forKey: .kindDescriptions)
