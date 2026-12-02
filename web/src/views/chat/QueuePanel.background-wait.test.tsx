@@ -93,12 +93,14 @@ describe("QueuePanel background wait integration (#21108)", () => {
 
     const toggle = host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]");
     expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle?.getAttribute("aria-controls")).toBeNull();
     expect(host.querySelector("[data-queue-wait-inspector]")).toBeNull();
 
     await click(toggle);
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
     const inspector = host.querySelector("[data-queue-wait-inspector]");
     expect(inspector).toBeTruthy();
+    expect(toggle?.getAttribute("aria-controls")).toBe(inspector?.id);
     expect(inspector?.querySelector('[data-wait-task="bg-1"]')?.textContent).toContain("npm run dev -- --port 5173");
     expect(inspector?.querySelector('[data-wait-task="bg-2"]')).toBeTruthy();
 
@@ -113,7 +115,11 @@ describe("QueuePanel background wait integration (#21108)", () => {
     expect(onStopWait).toHaveBeenCalledTimes(1);
 
     await click(inspector?.querySelector("[data-queue-wait-hide]"));
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(toggle);
   });
 
   it("merges wait disclosure into the unified queued header instead of stacking two bars", async () => {
@@ -195,14 +201,20 @@ describe("QueuePanel background wait integration (#21108)", () => {
     expect(stop?.querySelector("svg")).toBeNull();
   });
 
-  it("closes inspector on Escape (respecting IME composition and open dialogs/menus) and restores toggle focus", async () => {
+  it("closes inspector on Escape while respecting IME, overlays, and composer focus", async () => {
+    const externalInput = document.createElement("textarea");
+    document.body.appendChild(externalInput);
+
     await renderPanel({
       session: makeSession({ queued: [] }),
       waitTasks: [task1],
     });
     const toggle = host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]")!;
+    expect(toggle.getAttribute("aria-controls")).toBeNull();
     await click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const inspector = host.querySelector<HTMLElement>("[data-queue-wait-inspector]")!;
+    expect(toggle.getAttribute("aria-controls")).toBe(inspector.id);
 
     const imeEvent = new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true });
     await act(async () => {
@@ -210,27 +222,81 @@ describe("QueuePanel background wait integration (#21108)", () => {
     });
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
 
-    const dialog = document.createElement("div");
-    dialog.setAttribute("role", "dialog");
-    document.body.appendChild(dialog);
+    for (const [attr, val] of [["role", "dialog"], ["role", "listbox"], ["data-composer-image-stage", "open"]] as const) {
+      const overlay = document.createElement("div");
+      overlay.setAttribute(attr, val);
+      document.body.appendChild(overlay);
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      overlay.remove();
+    }
+
+    // Pressing Escape when focus is outside inspector (e.g. composer textarea) closes drawer without stealing focus.
+    externalInput.focus();
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    });
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    dialog.remove();
-
-    const lowerListener = vi.fn();
-    window.addEventListener("keydown", lowerListener);
-    const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-    await act(async () => {
-      window.dispatchEvent(esc);
       await Promise.resolve();
     });
-    window.removeEventListener("keydown", lowerListener);
-    expect(esc.defaultPrevented).toBe(true);
-    expect(lowerListener).not.toHaveBeenCalled();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(externalInput);
+
+    // Pressing Escape when focus is inside inspector closes drawer and restores focus to toggle.
+    await click(toggle);
+    const hideBtn = host.querySelector<HTMLButtonElement>("[data-queue-wait-hide]")!;
+    hideBtn.focus();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(toggle);
+    externalInput.remove();
+  });
+
+  it("formats Cron descriptions without Prompt instead of falling back to empty", async () => {
+    const cronOnly: BackgroundTask = {
+      id: "bg-cron",
+      kind: "shell",
+      description: "Cron: */30 * * * *",
+    };
+    await renderPanel({
+      session: makeSession({ queued: ["Wait"] }),
+      waitTasks: [cronOnly],
+    });
+    expect(host.querySelector("[data-queue-wait-toggle]")?.textContent).toContain("30 分钟");
+  });
+
+  it("keeps compact wait inspector open state independent from compact queue fold across transitions", async () => {
+    // 1) Clearing queue while wait inspector was closed must not inherit open=true from compact queue fold.
+    await renderPanel({
+      compact: true,
+      session: makeSession({ queued: ["Follow up"] }),
+      waitTasks: [task1],
+    });
+    const queueSummaryBtn = host.querySelector<HTMLButtonElement>('[data-queue-strip="true"] > button')!;
+    expect(queueSummaryBtn.getAttribute("aria-expanded")).toBe("false");
+    await click(queueSummaryBtn);
+    expect(queueSummaryBtn.getAttribute("aria-expanded")).toBe("true");
+
+    await renderPanel({
+      compact: true,
+      session: makeSession({ queued: [] }),
+      waitTasks: [task1],
+    });
+    const waitToggle = host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]")!;
+    expect(waitToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // 2) Queueing while wait inspector was open must not pop compact queue drawer open.
+    await click(waitToggle);
+    expect(waitToggle.getAttribute("aria-expanded")).toBe("true");
+    await renderPanel({
+      compact: true,
+      session: makeSession({ queued: ["Follow up 2"] }),
+      waitTasks: [task1],
+    });
+    expect(host.querySelector<HTMLButtonElement>('[data-queue-strip="true"] > button')?.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("transitions from queued header back to ambient strip and unmounts when wait ends; resets open on session switch", async () => {

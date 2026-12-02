@@ -503,6 +503,9 @@ function QueuePanelBody({
   const total = queued.length + optimistic.length;
   const shownTotal = shown.length + relayedRows.length;
   const hasQueue = total > 0 && shownTotal > 0;
+  useEffect(() => {
+    if (shownTotal === 0) setOpen(false);
+  }, [shownTotal]);
   if (!hasQueue && !hasWait) return null;
   const hidden = shown.length - visible.length;
   const rowFor = (row: Row, pos: number) => (
@@ -589,11 +592,11 @@ function QueuePanelBody({
       waitTasks={activeWaitTasks}
       stalledSince={stalledSince}
       offline={offline}
-      open={compact && shownTotal === 0 ? open : waitOpen}
+      open={waitOpen}
       inspectorId={inspectorId}
       toggleRef={waitToggleRef}
       hasBelow={shown.length > 0}
-      onClose={() => (compact && shownTotal === 0 ? setOpen(false) : setWaitOpen(false))}
+      onClose={() => setWaitOpen(false)}
       onStopWait={onStopWait}
       stoppingWait={stoppingWait}
       onOpenBackgroundTask={onOpenBackgroundTask}
@@ -683,9 +686,9 @@ function QueuePanelBody({
               ref={waitToggleRef}
               type="button"
               data-queue-wait-toggle
-              aria-expanded={open}
-              aria-controls={inspectorId}
-              onClick={() => setOpen((o) => !o)}
+              aria-expanded={waitOpen}
+              aria-controls={waitOpen ? inspectorId : undefined}
+              onClick={() => setWaitOpen((o) => !o)}
               className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-submeta font-medium text-ink-3 transition-colors hover:bg-hover"
             >
               <CompactBackgroundWaitLabel
@@ -693,7 +696,7 @@ function QueuePanelBody({
                 stalledSince={stalledSince}
                 offline={offline}
               />
-              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", waitOpen && "rotate-180")} />
             </button>
             {waitInspector}
           </>

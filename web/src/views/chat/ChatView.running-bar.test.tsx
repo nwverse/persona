@@ -720,6 +720,7 @@ describe("composer background wait slot (#21108)", () => {
       cwd: "/code",
       status: "working",
       state: "working",
+      capabilities: { send: true, interrupt: true },
       queued: [],
       background: [bgTask],
     } as Session;
@@ -756,7 +757,7 @@ describe("composer background wait slot (#21108)", () => {
     });
     expect(getPanel()).toEqual({ kind: "background", mid: "hub", sid: "c1", task: "bg-1" });
 
-    // Capture-phase Escape closes the inspector without firing /interrupt.
+    // First Escape closes the inspector without firing /interrupt; second Escape interrupts the foreground turn.
     const interrupts = vi.fn();
     vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => {
       if (String(url).includes("/interrupt")) interrupts();
@@ -767,6 +768,11 @@ describe("composer background wait slot (#21108)", () => {
     });
     expect(host.querySelector<HTMLButtonElement>("[data-queue-wait-toggle]")?.getAttribute("aria-expanded")).toBe("false");
     expect(interrupts).not.toHaveBeenCalled();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(interrupts).toHaveBeenCalledTimes(1);
 
     closePanel();
   });
@@ -779,6 +785,7 @@ describe("composer background wait slot (#21108)", () => {
       cwd: "/code",
       status: "working",
       state: "working",
+      capabilities: { send: true, interrupt: true },
       queued: [],
       background: [bgTask],
     } as Session;
@@ -801,6 +808,7 @@ describe("composer background wait slot (#21108)", () => {
       cwd: "/code",
       status: "working",
       state: "working",
+      capabilities: { send: true, interrupt: true },
       queued: [],
       background: [bgTask],
     } as Session;
@@ -818,5 +826,41 @@ describe("composer background wait slot (#21108)", () => {
     await drawChat(false);
     expect(host.querySelector("[data-queue-ambient-wait]")).toBeNull();
     expect(host.querySelector("[data-queue-header]")?.querySelector("[data-queue-wait-toggle]")).toBeTruthy();
+
+    // When background_working flips true while messages are already queued, keep cause pill visible without Stop waiting.
+    captured.session = { ...captured.session, background_working: true } as Session;
+    await drawChat(false);
+    const pill = host.querySelector<HTMLButtonElement>("[data-queue-header] [data-queue-wait-toggle]");
+    expect(pill).toBeTruthy();
+    await act(async () => {
+      pill!.click();
+    });
+    expect(host.querySelector("[data-queue-wait-inspector]")).toBeTruthy();
+    expect(host.querySelector("[data-queue-wait-stop]")).toBeNull();
+  });
+
+  it("does not show background queue placeholder on non-queuing runtime Agent sessions", async () => {
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Runtime Agent",
+      cwd: "/code",
+      source_kind: "runtime",
+      status: "working",
+      state: "working",
+      capabilities: { send: true, interrupt: true },
+      queued: [],
+      background: [bgTask],
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Start dev server" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Started." },
+    ];
+    transcript.streaming = "";
+
+    await drawChat(false);
+    const ta = host.querySelector<HTMLTextAreaElement>("textarea");
+    expect(ta?.placeholder).not.toContain("后台");
+    expect(ta?.placeholder).toBe(t("chat-chatview.queue_placeholder"));
   });
 });

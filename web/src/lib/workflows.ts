@@ -466,6 +466,12 @@ export interface HeldBackgroundInput {
   replyFinished: boolean;
 }
 
+/** Running shell/monitor background commands still open (no terminal status or ended_at). */
+export function activeBackgroundCommands(s: Session | undefined): NonNullable<Session["background"]> {
+  if (!s) return [];
+  return backgroundCommands(s).filter((b) => (!b.status || !TERMINAL_TASK_STATUSES.has(b.status)) && !b.ended_at);
+}
+
 /** Running shell/monitor background commands still holding an open foreground turn after the reply is written. */
 export function heldBackgroundCommands(
   s: Session | undefined,
@@ -474,7 +480,7 @@ export function heldBackgroundCommands(
   if (!s || active.state !== "working" || active.backgroundEnded || active.streaming || active.outgoing || active.awaiting || !active.replyFinished) {
     return [];
   }
-  return backgroundCommands(s).filter((b) => (!b.status || !TERMINAL_TASK_STATUSES.has(b.status)) && !b.ended_at);
+  return activeBackgroundCommands(s);
 }
 
 /** The hub says the agent's turn is over and a workflow it launched keeps it working: the chat draws that turn finished. */

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Session, Workflow, WorkflowAgent } from "./types";
 import {
+  activeBackgroundCommands,
   backgroundCommandLine,
   backgroundWaitLine,
   heldBackgroundCommands,
@@ -426,6 +427,8 @@ describe("heldBackgroundCommands", () => {
   } as Session;
 
   it("returns running shell and monitor background tasks after the reply finishes", () => {
+    expect(activeBackgroundCommands(baseSession).map((t) => t.id)).toEqual(["bg-shell", "bg-mon"]);
+    expect(activeBackgroundCommands(undefined)).toEqual([]);
     expect(heldBackgroundCommands(baseSession, ready).map((t) => t.id)).toEqual(["bg-shell", "bg-mon"]);
   });
 

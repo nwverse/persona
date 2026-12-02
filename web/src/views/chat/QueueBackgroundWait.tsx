@@ -1,15 +1,15 @@
 // Progressive inline background-wait disclosure for QueuePanel (#21108): loaded lazily with QueuePanel so
 // first-screen bundle bytes stay unchanged. Surfaces shell/monitor background commands still holding an open
 // foreground turn after the latest reply has already been written.
-import { useEffect, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { t } from "../../i18n";
 import { stalledText } from "../../lib/background-work";
-import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
 import type { BackgroundTask } from "../../lib/types";
 import { TICKING_DURATION, workDuration } from "../../lib/work-groups";
 import { Collapse, copyText, cx, Spinner, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { useEscapeClose } from "../../ui/overlay";
 import { formatBackgroundWhat } from "./background-what";
 
 const EPOCH_FLOOR_MS = 86_400_000;
@@ -20,12 +20,8 @@ function validStartMs(iso: string | undefined): number | null {
 }
 
 function taskSummary(task: BackgroundTask): string {
-  const description = task.description?.trim() ?? "";
-  const raw = description.startsWith("Cron:")
-    ? (description.match(/(?:,|\n)\s*Prompt:[ \t]*([^\r\n]*)/)?.[1] ?? "")
-    : (description || task.command || "");
-  const line = raw.split("\n", 1)[0]?.trim() ?? "";
-  return line ? formatBackgroundWhat(line).split("\n", 1)[0]?.trim() ?? "" : "";
+  const raw = task.description?.trim() || task.command?.trim() || "";
+  return raw ? formatBackgroundWhat(raw).split("\n", 1)[0]?.trim() ?? "" : "";
 }
 
 function OfflineReader({ children }: { children: (offline: boolean) => ReactNode }) {
@@ -86,7 +82,7 @@ function QueueWaitCausePillView({ waitTasks, stalledSince, offline, open, inspec
       type="button"
       data-queue-wait-toggle
       aria-expanded={open}
-      aria-controls={inspectorId}
+      aria-controls={open ? inspectorId : undefined}
       title={leadTitle || label}
       onClick={onToggle}
       className={cx(
@@ -144,19 +140,38 @@ function AmbientBackgroundWaitBarView({
         borderBottom && "border-b border-line",
       )}
     >
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
         {stalled ? (
           <Icon name="warning" size={12} stroke={2.1} className="shrink-0 text-orange" />
         ) : (
           <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-green" />
         )}
-        <span className={cx("shrink-0 font-medium whitespace-nowrap", stalled ? "text-orange" : "text-ink-2")}>
-          {stalled ? stalledLabel : t("chat-queuepanel.ambient_running")}
-        </span>
-        {leadTitle && (
+        {stalled ? (
           <>
-            <span aria-hidden className="shrink-0 text-ink-3">·</span>
-            <span className="min-w-0 truncate font-medium text-ink" title={leadTitle}>{leadTitle}</span>
+            <span className="min-w-0 truncate font-medium text-orange" title={stalledLabel}>
+              {stalledLabel}
+            </span>
+            {leadTitle && (
+              <span className="hidden min-w-0 items-center gap-1.5 sm:inline-flex">
+                <span aria-hidden className="shrink-0 text-ink-3">·</span>
+                <span className="min-w-0 truncate font-medium text-ink" title={leadTitle}>{leadTitle}</span>
+              </span>
+            )}
+          </>
+        ) : (
+          <>
+            <span
+              className={cx("min-w-0 truncate font-medium text-ink-2", leadTitle && "max-w-[45%]")}
+              title={t("chat-queuepanel.ambient_running")}
+            >
+              {t("chat-queuepanel.ambient_running")}
+            </span>
+            {leadTitle && (
+              <>
+                <span aria-hidden className="shrink-0 text-ink-3">·</span>
+                <span className="min-w-0 truncate font-medium text-ink" title={leadTitle}>{leadTitle}</span>
+              </>
+            )}
           </>
         )}
         {more > 0 && <span className="shrink-0 tabular-nums text-ink-3">{`+${more}`}</span>}
@@ -170,7 +185,7 @@ function AmbientBackgroundWaitBarView({
           type="button"
           data-queue-wait-toggle
           aria-expanded={open}
-          aria-controls={inspectorId}
+          aria-controls={open ? inspectorId : undefined}
           onClick={onToggle}
           className="touch-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line bg-field px-2 text-submeta leading-none font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover-2 hover:text-ink"
         >
@@ -273,21 +288,20 @@ function QueueWaitInspectorView({
 }: QueueWaitInspectorProps & { offline: boolean }) {
   const { now, stalledLabel } = useBackgroundWaitClock(waitTasks, stalledSince, offline);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const inspectorRef = useRef<HTMLDivElement>(null);
 
-  // Capture-phase Escape collapses the inline inspector without firing ChatView's global interrupt shortcut.
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || composing(e)) return;
-      if (document.querySelector("[role=dialog],[role=menu]")) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      queueMicrotask(() => toggleRef.current?.focus({ preventScroll: true }));
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose, toggleRef]);
+  const closeAndRestoreFocus = () => {
+    onClose();
+    queueMicrotask(() => toggleRef.current?.focus({ preventScroll: true }));
+  };
+
+  // Bubble-phase Escape via useEscapeClose lets composer pickers, image stage, dialogs, and menus handle Esc first.
+  useEscapeClose(open, () => {
+    if (document.querySelector('[role="dialog"],[role="menu"],[role="listbox"],[data-composer-image-stage="open"]')) return;
+    const hadFocus = Boolean(inspectorRef.current?.contains(document.activeElement));
+    onClose();
+    if (hadFocus) queueMicrotask(() => toggleRef.current?.focus({ preventScroll: true }));
+  });
 
   useEffect(() => {
     if (!copiedId) return;
@@ -316,8 +330,9 @@ function QueueWaitInspectorView({
   return (
     <Collapse open={open} lazy>
       <div
+        ref={inspectorRef}
         id={inspectorId}
-        data-queue-wait-inspector
+        data-queue-wait-inspector={open ? "open" : "closing"}
         className={cx("space-y-2 border-t border-line bg-inset px-3 py-2", hasBelow && "border-b")}
       >
         <div className="flex flex-wrap items-center justify-between gap-2 text-submeta text-ink-3">
@@ -339,7 +354,7 @@ function QueueWaitInspectorView({
             <button
               type="button"
               data-queue-wait-hide
-              onClick={onClose}
+              onClick={closeAndRestoreFocus}
               className="touch-hit inline-flex h-6 items-center rounded-full px-2 text-submeta leading-none font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
             >
               {t("chat-queuepanel.wait_hide")}
@@ -349,7 +364,7 @@ function QueueWaitInspectorView({
 
         <div className="max-h-60 space-y-1.5 overflow-y-auto overscroll-contain">
           {waitTasks.map((task) => {
-            const title = taskSummary(task) || t("lib-tasks.kind_shell");
+            const title = taskSummary(task) || t(task.kind === "monitor" ? "lib-tasks.wake_kind_monitor" : "lib-tasks.kind_shell");
             const started = validStartMs(task.started_at);
             const duration = started !== null ? workDuration(Math.max(0, now - started), TICKING_DURATION) : "";
             const canOpenOutput = Boolean(onOpenBackgroundTask && (task.output_file || task.kind === "shell" || task.kind === "monitor"));
@@ -358,12 +373,14 @@ function QueueWaitInspectorView({
             return (
               <div key={task.id} data-wait-task={task.id} className="space-y-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-2">
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-                  <div className="flex min-w-[11rem] flex-1 items-center gap-1.5">
-                    <Icon name="terminal" size={12} className="shrink-0 text-ink-3" />
-                    <span className="min-w-0 truncate text-label font-medium text-ink" title={title}>{title}</span>
+                  <div className="flex min-w-[11rem] flex-1 flex-wrap items-center gap-1.5">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Icon name={task.kind === "monitor" ? "monitor" : "terminal"} size={12} className="shrink-0 text-ink-3" />
+                      <span className="min-w-0 truncate text-label font-medium text-ink" title={title}>{title}</span>
+                    </span>
                     <span
                       className={cx(
-                        "inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-submeta leading-none font-medium whitespace-nowrap",
+                        "inline-flex min-w-0 max-w-full items-center truncate rounded-full px-2 py-0.5 text-submeta leading-none font-medium",
                         stalled ? "bg-orange-tint text-orange" : "bg-green-tint text-green",
                       )}
                     >

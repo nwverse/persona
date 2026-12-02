@@ -5468,9 +5468,10 @@ the blocking task hidden behind a generic queue header:
 
 - **Single top slot**: when no user message is queued in an Assistant conversation (`QueuePanel`), show one quiet 1-line
   ambient strip naming the leading active task, its live duration (or warm-amber stalled notice from
-  `background_stalled_since`), and a **Details** toggle; in Agent conversations `RunningStatusBar` already owns that
-  pre-queue visibility. Once any message is queued, fuse the cause into the single `[data-queue-header]` row as an
-  interactive pill alongside **Queued** so sending a message transitions in place without adding a second bar.
+  `background_stalled_since`), and a **Details** toggle; in Agent conversations `RunningStatusBar` remains the single
+  status strip before queueing without stacking a second bar. Once any message is queued, fuse the cause into the single
+  `[data-queue-header]` row as an interactive pill alongside **Queued** so sending a message transitions in place without
+  adding a second bar.
 - **Progressive inline task inspector**: collapsed by default (`0px` height cost). Expanding opens an inset drawer under
   the unified slot listing each holding task's plain title, live status badge, duration, truncated command with **Copy**,
   **View output** (opens the Background tasks side panel), and **Stop waiting** (interrupts the wait). Pressing `Escape`
