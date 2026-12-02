@@ -124,7 +124,8 @@ func TestAdmissionQueueCardShowsWaiting(t *testing.T) {
 	}
 }
 
-// A due retry after the machine recovers starts the agent and clears the queue, still with no failure receipt.
+// Once the machine recovers, the next sweep starts the queued task without waiting for NextAt: the refusal's exact
+// gate line now passes, so the retry is pulled forward, still through the ordinary async start and the same gate.
 func TestAdmissionQueueRetryStartsWhenGateOpens(t *testing.T) {
 	s, f, d := admissionHub(t)
 	busyOverloaded(d)
@@ -132,22 +133,31 @@ func TestAdmissionQueueRetryStartsWhenGateOpens(t *testing.T) {
 	if p.Tasks[0].Queue == nil {
 		t.Fatal("precondition: the task is queued")
 	}
+	nextAt := loadedQueue(t, s, p.ID).NextAt
 
-	// The machine is healthy now; the sweep's retry goes through the ordinary async start and passes the gate.
-	busyHealthy(d)
-	s.sweepAdmissionQueue(context.Background()) // NextAt is in the future, so this must not retry yet
+	s.sweepAdmissionQueue(context.Background()) // the machine is still over every line: nothing starts
 	if got := taskStartMachines(f); len(got) != 0 {
-		t.Fatalf("a retry before NextAt must not start anything: %v", got)
+		t.Fatalf("a sweep while the gate is shut must not start anything: %v", got)
 	}
-	if err := s.patchPlanTask(context.Background(), p.ID, 0, func(pt *PlanTask) { pt.Queue.NextAt = time.Now().Add(-time.Second) }); err != nil {
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(nextAt) {
+		t.Fatalf("the wait must stay untouched while the line is shut: %+v", q)
+	}
+
+	// The machine is healthy now while NextAt is still in the future; the sweep pulls the retry forward and it passes
+	// the gate.
+	busyHealthy(d)
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+	if got := taskStartMachines(f); len(got) != 1 {
+		t.Fatalf("the opened gate must pull the retry forward: %v", got)
+	}
+	loaded, err := s.loadPlan(context.Background(), p.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	s.sweepAdmissionQueue(context.Background())
-	waitFor(t, "the queued task's retry to start an agent", func() bool { return len(taskStartMachines(f)) == 1 })
-	waitFor(t, "the queue marker to clear", func() bool {
-		loaded, err := s.loadPlan(context.Background(), p.ID)
-		return err == nil && loaded.Tasks[0].Queue == nil
-	})
+	if loaded.Tasks[0].Queue != nil {
+		t.Fatalf("the queue marker must clear once the retry links: %+v", loaded.Tasks[0].Queue)
+	}
 	if todo := todoNow(s, p.Tasks[0].TodoID); todo.DoneAt != nil || todo.StartError != "" {
 		t.Fatalf("the retried task must stay open and un-failed: %+v", todo)
 	}
@@ -597,5 +607,608 @@ func TestAdmissionQueueTimesOutAfterLookbackDowntime(t *testing.T) {
 	s.sweepAdmissionQueue(context.Background())
 	if receipts := strings.Count(feedKinds(s, "conv1"), feedReceipt); receipts != 1 {
 		t.Fatalf("the durable queue must produce exactly one failure receipt, got %d", receipts)
+	}
+}
+
+// queueSettle waits until every async start a sweep launched has finished its queue bookkeeping, using a ticker so
+// high-load CI runs do not spin in a hot yield loop while keeping zero fixed sleeps.
+func queueSettle(t *testing.T, s *Service) {
+	t.Helper()
+	if s.taskStarting.Load() == 0 {
+		return
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if s.taskStarting.Load() == 0 {
+				return
+			}
+		case <-timeout.C:
+			t.Fatal("timed out waiting for queued starts to settle")
+		}
+	}
+}
+
+// waitSignal blocks until ch is closed or fails the test after a bounded deadline, without fixed sleeps.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-ch:
+	case <-timeout.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// withDirectionCap pins an admission setting carrying only a per-direction cap, so the direction line is the only
+// gate line in play for the pull-forward tests.
+func withDirectionCap(s *Service, byDirection map[string]int) {
+	on := true
+	s.admission.mu.Lock()
+	s.admission.cached = &AdmissionSettings{Enabled: &on, DirectionCapByDirection: byDirection}
+	s.admission.at = time.Now()
+	s.admission.mu.Unlock()
+}
+
+// directionFullQueued parks one task on the direction line: a healthy machine, a cap of one for conv1, and one agent
+// of conv1 whose fleet session is working a turn. The returned plan's queue entry has its NextAt in the future.
+func directionFullQueued(t *testing.T, s *Service, d *resourceDevs) *TaskPlan {
+	t.Helper()
+	busyHealthy(d)
+	withDirectionCap(s, map[string]int{"conv1": 1})
+	runningTask(t, s, "holder", "conv1", "busy", "sh")
+	admissionMarkWorking(s, "busy", "sh")
+	p, _ := queuedStart(t, s, "busy")
+	q := p.Tasks[0].Queue
+	if q == nil || q.Key != "assistant-tasks.admission_direction_full" {
+		t.Fatalf("precondition: the task waits on the direction line: %+v", q)
+	}
+	if !q.NextAt.After(time.Now()) {
+		t.Fatal("precondition: NextAt is in the future")
+	}
+	return p
+}
+
+// loadedQueue reads plan id's single task's queue record back from the service.
+func loadedQueue(t *testing.T, s *Service, id string) *TaskQueue {
+	t.Helper()
+	loaded, err := s.loadPlan(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loaded.Tasks[0].Queue
+}
+
+// admissionHubWithStore builds an admissionHub backed by st so tests that need stored model profiles or todo-run hooks
+// can run entirely in memory.
+func admissionHubWithStore(t *testing.T, st Store) (*Service, *fakeHub, *resourceDevs) {
+	t.Helper()
+	f := newFakeHub().withMachine()
+	f.devices = []Device{
+		{ID: "busy", Name: "Busy", Home: "/home/me", Online: true, Reachable: true},
+		{ID: "idle", Name: "Idle", Home: "/home/me", Online: true, Reachable: true},
+	}
+	f.sessions["busy"], f.sessions["idle"] = nil, nil
+	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "work"}}
+	s := newServiceOn(t, f, st)
+	d := &resourceDevs{
+		fleetDevs: newFleetDevs(),
+		machines:  map[string]*proto.Machine{},
+		samples:   map[string]*proto.MetricSample{},
+		versions:  map[string]*bool{},
+	}
+	d.add("busy", "Busy")
+	d.add("idle", "Idle")
+	s.devs = d
+	on := true
+	s.admission.cached = &AdmissionSettings{Enabled: &on}
+	s.admission.at = time.Now()
+	s.admission.machineClaims = map[string]int{}
+	s.admission.directionClaims = map[string]int{}
+	return s, f, d
+}
+
+// Pull-forward test 1: a queued task whose direction frees starts on the next sweep even though NextAt is still in
+// the future, and its queue record is dropped once the start links.
+func TestAdmissionQueuePullsForwardWhenDirectionFrees(t *testing.T) {
+	s, f, d := admissionHub(t)
+	p := directionFullQueued(t, s, d)
+
+	admissionMarkWorking(s, "busy") // the holder's turn ends: no working session remains in the fleet snapshot
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("the freed direction must pull exactly one start forward: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("the pulled-forward start cleared the gate and dropped its queue: %+v", q)
+	}
+}
+
+// Pull-forward test 2: while the direction is still full, the sweep starts nothing and leaves NextAt untouched.
+func TestAdmissionQueueHoldsWhenDirectionStillFull(t *testing.T) {
+	s, f, d := admissionHub(t)
+	p := directionFullQueued(t, s, d)
+	nextAt := loadedQueue(t, s, p.ID).NextAt
+
+	s.sweepAdmissionQueue(context.Background())
+
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("a full direction must not pull a start forward: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(nextAt) || q.Attempt != 1 {
+		t.Fatalf("the wait must stay untouched: %+v", q)
+	}
+}
+
+// Pull-forward test 3: a process-cap refusal holds while the fleet count is at the cap and is pulled forward once a
+// slot frees, never waiting for NextAt.
+func TestAdmissionQueuePullsForwardWhenMachineLineFrees(t *testing.T) {
+	s, f, d := admissionHub(t)
+	healthyIdle(d)
+	d.machines["busy"] = admissionMachine(8)
+	// Load and memory healthy; the reported process count sits exactly on the default cap of 20.
+	d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 20)
+	p, _ := queuedStart(t, s, "busy")
+	if q := loadedQueue(t, s, p.ID); q == nil || q.Key != "assistant-tasks.admission_procs" {
+		t.Fatalf("precondition: parked on the process line: %+v", q)
+	}
+	nextAt := loadedQueue(t, s, p.ID).NextAt
+
+	s.sweepAdmissionQueue(context.Background()) // the line is still at the cap
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("a full process line must not pull a start forward: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(nextAt) {
+		t.Fatalf("NextAt must stay untouched while the line is full: %+v", q)
+	}
+
+	// Room now: one process against the cap of 20.
+	d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 1)
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("the freed process line must pull exactly one start forward: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("the pulled-forward start cleared the gate and dropped its queue: %+v", q)
+	}
+}
+
+// Pull-forward test 4: a full launcher-group wait holds while the group is full and starts once a slot frees.
+func TestAdmissionQueuePullsForwardWhenGroupFrees(t *testing.T) {
+	s, f, d := admissionHub(t)
+	p := fullPoolQueued(t, s, d)
+	nextAt := loadedQueue(t, s, p.ID).NextAt
+
+	s.sweepAdmissionQueue(context.Background()) // the holder still works a turn
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("a full group must not pull a start forward: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(nextAt) {
+		t.Fatalf("NextAt must stay untouched while the group is full: %+v", q)
+	}
+
+	admissionFleet(s, "idle", fleetRow{"sh", "work-2", false}) // the holder's turn ends: one group slot
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("the freed group must pull exactly one start forward: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("the pulled-forward start cleared the gate and dropped its queue: %+v", q)
+	}
+}
+
+// Pull-forward test 5: an empty, wrapper or unknown key never pulls a start forward, even with every real line clear.
+func TestAdmissionQueueDoesNotPullForwardUnknownReason(t *testing.T) {
+	for _, key := range []string{"", "assistant-tasks.admission_refused", "assistant-tasks.admission_not_a_line"} {
+		t.Run("key="+key, func(t *testing.T) {
+			s, f, d := admissionHub(t)
+			busyOverloaded(d)
+			p, _ := queuedStart(t, s, "busy")
+			if err := s.patchPlanTask(context.Background(), p.ID, 0, func(pt *PlanTask) {
+				pt.Queue.Key = key
+			}); err != nil {
+				t.Fatal(err)
+			}
+			nextAt := loadedQueue(t, s, p.ID).NextAt
+			busyHealthy(d) // every real gate line passes now
+
+			s.sweepAdmissionQueue(context.Background())
+
+			if got := taskStartMachines(f); len(got) != 0 {
+				t.Fatalf("key %q must never pull a start forward: %v", key, got)
+			}
+			if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(nextAt) || q.Attempt != 1 {
+				t.Fatalf("the wait must stay untouched for key %q: %+v", key, q)
+			}
+		})
+	}
+}
+
+// Pull-forward test 6: directionLineClear matches placementViolationLocked on main, which refuses whenever
+// running >= lim.directionCap: a non-positive limit never reports clear, while a positive limit clears only below cap.
+func TestAdmissionQueueDirectionLineClearMatchesGate(t *testing.T) {
+	cases := []struct {
+		name            string
+		inFlight, limit int
+		want            bool
+	}{
+		{"zero limit with nothing running", 0, 0, false},
+		{"zero limit under load", 1, 0, false},
+		{"negative limit with nothing running", 0, -1, false},
+		{"negative limit under load", 7, -1, false},
+		{"bounded with room", 0, 1, true},
+		{"bounded below a larger cap", 7, 8, true},
+		{"bounded at the cap", 1, 1, false},
+		{"bounded at a larger cap", 8, 8, false},
+		{"bounded over the cap", 9, 8, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := directionLineClear(c.inFlight, c.limit); got != c.want {
+				t.Errorf("directionLineClear(inFlight=%d, limit=%d) = %v, want %v", c.inFlight, c.limit, got, c.want)
+			}
+		})
+	}
+}
+
+// Pull-forward test 7: an early retry the gate refuses again counts another attempt, clears Claimed, and reschedules
+// NextAt, keeping the task queued; while the new line stays shut, another sweep cannot retry it a second time.
+func TestAdmissionQueuePullForwardStillRefusedCountsAttempt(t *testing.T) {
+	s, f, d := admissionHub(t)
+	p := directionFullQueued(t, s, d) // parked on the direction line, NextAt about 90 seconds out
+	first := loadedQueue(t, s, p.ID)
+
+	// The direction frees, so the read-only line check pulls the retry forward; the machine is overloaded, so the
+	// atomic gate refuses it again on the load line.
+	admissionMarkWorking(s, "busy")
+	busyOverloaded(d)
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("a retry refused at the gate must not reach a node: %v", got)
+	}
+	q := loadedQueue(t, s, p.ID)
+	if q == nil || q.Attempt != first.Attempt+1 || q.Claimed {
+		t.Fatalf("the second refusal must count one more attempt and clear Claimed: %+v", q)
+	}
+	if !q.QueuedAt.Equal(first.QueuedAt) {
+		t.Fatalf("QueuedAt must be preserved across the re-park: first=%v now=%v", first.QueuedAt, q.QueuedAt)
+	}
+	if !q.NextAt.After(time.Now()) {
+		t.Fatalf("NextAt must be rescheduled into the future: %v", q.NextAt)
+	}
+	if q.Key != "assistant-tasks.admission_load" {
+		t.Fatalf("the re-park must name the machine line now holding the task: %q", q.Key)
+	}
+	if todoNow(s, p.Tasks[0].TodoID).DoneAt != nil {
+		t.Fatal("the re-parked task must stay open")
+	}
+
+	// The load line is still shut and NextAt is in the future: a further sweep neither retries nor counts anything.
+	s.sweepAdmissionQueue(context.Background())
+	if again := loadedQueue(t, s, p.ID); again.Attempt != q.Attempt || !again.NextAt.Equal(q.NextAt) {
+		t.Fatalf("the not-yet-due entry must wait untouched: %+v", again)
+	}
+}
+
+// Pull-forward test 8: a claimed queue entry never starts, even with its line clear: the sweep must not launch the
+// same task a second time while its owning start is in flight.
+func TestAdmissionQueuePullForwardNeverStartsTwice(t *testing.T) {
+	s, f, d := admissionHub(t)
+	busyOverloaded(d)
+	p, _ := queuedStart(t, s, "busy")
+	if err := s.patchPlanTask(context.Background(), p.ID, 0, func(pt *PlanTask) {
+		pt.Queue.Claimed = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nextAt := loadedQueue(t, s, p.ID).NextAt
+	busyHealthy(d) // the machine line passes, but the entry is claimed
+
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("a claimed entry must not be swept into a second start: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.Claimed || !q.NextAt.Equal(nextAt) {
+		t.Fatalf("the claimed wait must be kept untouched: %+v", q)
+	}
+}
+
+// While a facts-line retry's session.start is in flight, a second sweep must not dispatch the same queued task a
+// second time even though the load line still reads clear; releasing the first start clears the queue.
+func TestAdmissionQueueInFlightRetryDoesNotDoubleDispatch(t *testing.T) {
+	s, f, d := admissionHub(t)
+	busyOverloaded(d)
+	p, _ := queuedStart(t, s, "busy")
+	if q := loadedQueue(t, s, p.ID); q == nil || q.Key != "assistant-tasks.admission_load" {
+		t.Fatalf("precondition: parked on load line: %+v", q)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var firstStart atomic.Bool
+	f.mu.Lock()
+	f.onStart = func(fh *fakeHub, _ map[string]any) {
+		if firstStart.CompareAndSwap(false, true) {
+			close(entered)
+			// Release fh.mu while suspended so concurrent sweeps can read settings/devices without deadlocking.
+			fh.mu.Unlock()
+			<-release
+			fh.mu.Lock()
+		}
+	}
+	f.mu.Unlock()
+
+	busyHealthy(d)
+	s.sweepAdmissionQueue(context.Background())
+	waitSignal(t, entered, "first session.start to be in flight")
+
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.Claimed {
+		t.Fatalf("in-flight retry must hold Claimed=true: %+v", q)
+	}
+
+	// Second sweep while the first session.start is still suspended and the load line still reads clear.
+	s.sweepAdmissionQueue(context.Background())
+	if got := taskStartMachines(f); len(got) != 1 {
+		close(release)
+		queueSettle(t, s)
+		t.Fatalf("two sweeps dispatched the same queued task %d times: %v", len(got), got)
+	}
+
+	close(release)
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("expected exactly one session.start after release, got %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("queue must clear once the in-flight start finishes: %+v", q)
+	}
+	if todo := todoNow(s, p.Tasks[0].TodoID); todo.DoneAt != nil || todo.StartError != "" {
+		t.Fatalf("task must remain open and un-failed: %+v", todo)
+	}
+}
+
+// An in-flight retry that gets refused again by the gate resets Claimed to false, allowing a later sweep to pull the
+// task forward once the new gate line clears.
+func TestAdmissionQueueInFlightReRefusalUnclaimsAndPullsForwardLater(t *testing.T) {
+	s, f, d := admissionHub(t)
+	p := directionFullQueued(t, s, d)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	f.mu.Lock()
+	f.onDevicesList = func() {
+		close(entered)
+		<-release
+	}
+	f.mu.Unlock()
+
+	// Direction frees so the first sweep pulls forward, but machine load is now high so the gate will refuse again.
+	admissionMarkWorking(s, "busy")
+	busyOverloaded(d)
+	s.sweepAdmissionQueue(context.Background())
+	waitSignal(t, entered, "first retry to enter placement lookup")
+
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.Claimed {
+		close(release)
+		queueSettle(t, s)
+		t.Fatalf("in-flight retry must hold Claimed=true while suspended: %+v", q)
+	}
+
+	// A second sweep while the first retry is still in flight must not dispatch a concurrent attempt.
+	s.sweepAdmissionQueue(context.Background())
+
+	close(release)
+	queueSettle(t, s)
+
+	q := loadedQueue(t, s, p.ID)
+	if q == nil || q.Claimed || q.Attempt != 2 || q.Key != "assistant-tasks.admission_load" || !q.NextAt.After(time.Now()) {
+		t.Fatalf("re-refused retry must clear Claimed and park on load line: %+v", q)
+	}
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("re-refused retry must not start a session: %v", got)
+	}
+
+	// Once load recovers (while NextAt is still in the future), the next sweep pulls it forward immediately.
+	busyHealthy(d)
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("freed line after re-refusal must pull forward exactly once: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("queue must clear after successful pull-forward: %+v", q)
+	}
+}
+
+// admissionQueueTestStore wraps profileTaskStore with a TaskPlansQueued implementation that locks planMu, matching
+// profileTaskStore's CreateTaskPlan/TaskPlan/UpdateTaskPlan locking under -race.
+type admissionQueueTestStore struct {
+	*profileTaskStore
+}
+
+func newAdmissionQueueTestStore() *admissionQueueTestStore {
+	return &admissionQueueTestStore{
+		profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
+	}
+}
+
+func (st *admissionQueueTestStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	out := make([]db.TaskPlanRow, 0, len(st.plans))
+	for _, row := range st.plans {
+		row.Tasks = slices.Clone(row.Tasks)
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// When pt.Launcher is empty and pt.Tier resolves to a launcher inside a capped group (while the default launcher is
+// ungrouped), sweeps while the group is full must not churn; once the group frees, one sweep pulls the task forward
+// immediately.
+func TestAdmissionQueueTierGroupRespectsResolvedLauncher(t *testing.T) {
+	ctx := context.Background()
+	st := newAdmissionQueueTestStore()
+	s, f, d := admissionHubWithStore(t, st)
+	healthyIdle(d)
+	busyHealthy(d)
+
+	// Active profile maps tier "capped" to launcher "work", while default launcher "claude" is NOT in any group.
+	if err := st.PutSetting(ctx, modelProfilesKey, modelProfiles{
+		Revision: 1,
+		Profiles: []ModelProfile{{
+			ID:    "perf",
+			Name:  "Performance",
+			Tiers: map[string]ModelTier{"capped": {Launcher: "work"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "perf"}); err != nil {
+		t.Fatal(err)
+	}
+	one := testPool
+	one.Cap = 1
+	withLauncherGroups(s, one)
+	runningTask(t, s, "holder", "dir-9", "idle", "sh")
+	admissionFleet(s, "idle", fleetRow{"sh", "work-2", true})
+
+	todo, err := s.createTodo(ctx, "tier-grouped", "tier-grouped", "conv1", "plan_tier_q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0, "")
+	task := PlanTask{
+		TodoID:        todo.ID,
+		Title:         "tier-grouped",
+		Prompt:        "do work",
+		Machine:       "busy",
+		MachinePolicy: machineFixed,
+		Cwd:           "/home/me/code/app",
+		Tier:          "capped", // Launcher intentionally empty: resolved via tier at dispatch
+	}
+	p := &TaskPlan{
+		ID:           "plan_tier_q",
+		Conversation: "conv1",
+		State:        planStarted,
+		Tasks:        []PlanTask{task},
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
+	}
+	if err := s.savePlan(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	s.startPlanTask(p.ID, p.Conversation, 0, task, false)
+
+	loaded, err := s.loadPlan(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt := loaded.Tasks[0]
+	if pt.Launcher != "" || pt.Tier != "capped" {
+		t.Fatalf("precondition: stored task must keep empty Launcher with Tier: launcher=%q tier=%q", pt.Launcher, pt.Tier)
+	}
+	if pt.Queue == nil || pt.Queue.Key != admissionGroupFullKey || pt.Queue.Attempt != 1 || !pt.Queue.NextAt.After(time.Now()) {
+		t.Fatalf("precondition: tier task parked on full group: %+v", pt.Queue)
+	}
+	nextAt := pt.Queue.NextAt
+
+	// Consecutive sweeps while the tier's launcher group is full must NOT churn (Attempt and NextAt unchanged, 0 starts).
+	s.sweepAdmissionQueue(ctx)
+	queueSettle(t, s)
+	s.sweepAdmissionQueue(ctx)
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("full tier launcher group must not trigger starts: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q == nil || q.Attempt != 1 || !q.NextAt.Equal(nextAt) || q.Claimed {
+		t.Fatalf("full tier launcher group must not churn queue state: %+v", q)
+	}
+
+	// Free the group slot: a single sweep must immediately pull the tier task forward before NextAt.
+	admissionFleet(s, "idle", fleetRow{"sh", "work-2", false})
+	s.sweepAdmissionQueue(ctx)
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("freed tier launcher group must pull forward exactly once: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("queue must clear after pulled-forward tier start: %+v", q)
+	}
+}
+
+type failingTodoRunStore struct {
+	*admissionQueueTestStore
+	failQueueOnce atomic.Bool
+}
+
+func (st *failingTodoRunStore) ReadTodoRun(_ context.Context, _ string) (db.TodoRun, error) {
+	return db.TodoRun{}, nil
+}
+
+func (st *failingTodoRunStore) QueueTodoRun(_ context.Context, _ string, _ bool, expected *db.TodoRun) (db.TodoRun, error) {
+	if st.failQueueOnce.CompareAndSwap(true, false) {
+		return db.TodoRun{}, errors.New("transient dispatch store error")
+	}
+	if expected != nil {
+		return *expected, nil
+	}
+	return db.TodoRun{}, nil
+}
+
+// If runPlanTaskStart returns early without clearing or re-parking (such as a transient store error in queuePlanTodo),
+// the completion hook releases Claimed so the queued task never deadlocks.
+func TestAdmissionQueueEarlyReturnReleasesClaim(t *testing.T) {
+	ctx := context.Background()
+	st := &failingTodoRunStore{admissionQueueTestStore: newAdmissionQueueTestStore()}
+	s, f, d := admissionHubWithStore(t, st)
+	busyOverloaded(d)
+	p, _ := queuedStart(t, s, "busy")
+	if q := loadedQueue(t, s, p.ID); q == nil || q.Key != "assistant-tasks.admission_load" {
+		t.Fatalf("precondition: parked on load line: %+v", q)
+	}
+
+	// Arm a transient QueueTodoRun failure on the first retry, then open the gate.
+	st.failQueueOnce.Store(true)
+	busyHealthy(d)
+	s.sweepAdmissionQueue(ctx)
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 0 {
+		t.Fatalf("early-returned retry must not have reached node: %v", got)
+	}
+	q := loadedQueue(t, s, p.ID)
+	if q == nil || q.Claimed || q.Attempt != 1 {
+		t.Fatalf("early-returned retry must release Claimed instead of deadlocking: %+v", q)
+	}
+
+	// The next sweep succeeds normally once the transient store error has passed.
+	s.sweepAdmissionQueue(ctx)
+	queueSettle(t, s)
+
+	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+		t.Fatalf("unclaimed retry must start on the next sweep: %v", got)
+	}
+	if q := loadedQueue(t, s, p.ID); q != nil {
+		t.Fatalf("queue must clear after recovered retry starts: %+v", q)
 	}
 }
