@@ -1,6 +1,7 @@
 package toolriskadapt_test
 
 import (
+	"github.com/nwverse/persona/server/internal/domainkit/defect"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/connector"
@@ -180,5 +181,21 @@ func TestExtensionToolDerivation(t *testing.T) {
 		if got := toolriskadapt.Log(toolriskadapt.ExtensionTool(connector.WriteVerb(name))); got != want {
 			t.Errorf("ExtensionTool(%s) = %s, want %s", name, got, want)
 		}
+	}
+}
+
+// TestDeclaredRaisesTheZeroClass: the zero Class is a defect whether or not a tool declares one (#20631 review).
+func TestDeclaredRaisesTheZeroClass(t *testing.T) {
+	var zero toolrisk.Class
+	for _, declared := range []string{"", "outward"} {
+		func() {
+			defer func() {
+				r := recover()
+				if d, ok := r.(defect.Defect); !ok || d.Error() != "toolrisk.Class.Riskier: the zero Class" {
+					t.Errorf("Declared(zero, %q) raised %v, want the zero Class defect", declared, r)
+				}
+			}()
+			toolriskadapt.Declared(zero, declared)
+		}()
 	}
 }

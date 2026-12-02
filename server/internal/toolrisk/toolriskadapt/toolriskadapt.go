@@ -49,7 +49,7 @@ func DecisionClass(c toolrisk.Class) proto.DecisionClass {
 // defect.
 func Declared(derived toolrisk.Class, declared string) toolrisk.Class {
 	if declared == "" {
-		return derived
+		return derived.Riskier(derived) // no declaration; Riskier still raises the zero Class
 	}
 	return derived.Riskier(FromWire(declared))
 }
