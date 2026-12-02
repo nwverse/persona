@@ -64,6 +64,7 @@
   "run_if_skipped": "The pre-run command asked to skip this run.",
   "run_if_failed": "Pre-run check failed: {error}",
   "retry_unknown": "Persona restarted during the automatic retry. Delivery is unknown, so it was not sent again.",
+  "dispatch_unknown": "Persona restarted while starting this scheduled task. Delivery is unknown, so it was not sent again.",
   "todo_no_evidence": "No new Agent answer, acceptance-criterion state change or explicit progress report was observed.",
   "todo_stalled_one": "{name}: a scheduled check saw no progress. {reason}",
   "todo_stalled_other": "{name}: {count} scheduled checks in a row saw no progress. {reason}",

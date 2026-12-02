@@ -246,5 +246,10 @@
   "orchestration_policy_hint": "Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models.",
   "orchestration_policy_guided": "Guided (default)",
   "orchestration_policy_model_led": "Model-led",
-  "orchestration_policy_unconfirmed": "The assistant did not confirm the task orchestration policy. Reload before trying again."
+  "orchestration_policy_unconfirmed": "The assistant did not confirm the task orchestration policy. Reload before trying again.",
+  "task_workspace_moved_title": "Task Workspace",
+  "task_workspace_moved_label": "Workspace naming, directions & repositories",
+  "task_workspace_moved_hint": "Managed in Settings › Task Workspace.",
+  "task_workspace_enable_label": "Manage in Task Workspace",
+  "task_workspace_enable_hint": "Turn on Task Workspace in Labs to manage naming, directions, repositories, and attention preferences together."
 }

@@ -12,8 +12,13 @@ function memoryKept() {
   const kept: KeptSound = {
     save: async (m) => void rows.set(m.id, m),
     add: async (id, c) => void chunks.set(id, [...(chunks.get(id) ?? []).filter((x) => x.at !== c.at), c].sort((a, b) => a.at - b.at)),
-    read: async (id) => chunks.get(id) ?? [],
+    read: async (id, from = -Infinity, to = Infinity) => (chunks.get(id) ?? []).filter((c) => c.at >= from && c.at < to),
+    bounds: async (id) => {
+      const all = chunks.get(id) ?? [];
+      return all.length ? { first: all[0].at, end: all.at(-1)!.at + all.at(-1)!.pcm.length / 16_000, count: all.length } : null;
+    },
     drop: async (id, before) => void chunks.set(id, (chunks.get(id) ?? []).filter((c) => c.at > before - 1)),
+    remove: async (id, from, to) => void chunks.set(id, (chunks.get(id) ?? []).filter((c) => c.at < from || c.at >= to)),
     forget: async (id) => {
       chunks.delete(id);
       rows.delete(id);
