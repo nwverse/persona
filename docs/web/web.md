@@ -3704,8 +3704,16 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   image this browser can't read, or one too big even at low quality, is said in a line until dismissed. A photo made
   while another meeting begins still goes to its own meeting.
   The browser recognizes no text in a photo, unlike the phone (no `text`). Deleting stays on the phone.
-- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), and the
-  phone's meeting shown on the computer.
+- **Just me** (#21138; on a hub that lists `meeting_conversation`; `meetings/just-me.ts`, `meetings/LiveAsk.tsx`): a box
+  under the captions asks Persona privately, a lock saying only the owner sees it: `POST /api/v1/recordings/{id}/just-me`
+  sends the question to the main chat with the meeting as context. The card shows the last three questions with their
+  answers read back from the main chat's items as the phone does (the assistant's texts after the message, up to the
+  next user text; read when its transcript grows, and every 3 seconds until the first words), a retry under a new `id`
+  where one didn't go out, and **Open in the main chat**. A web meeting has no attending Persona, so the room's Ask
+  (`…/ask`, `409 not_attending`) is not offered, and there is no switch (the owner's decision). The questions stay on
+  this page only; the exchange stays in the main chat.
+- Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
+  and the phone's meeting shown on the computer.
 
 ## On phones (#1996)
 
