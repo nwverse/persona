@@ -14,10 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-const (
-	todoCategorySettingsKey = "assistant.todo_categories"
-	todoCategoryStoreWait   = 350 * time.Millisecond
-)
+const todoCategoryStoreWait = 350 * time.Millisecond
 
 var (
 	errTodoCategoriesUnavailable = errors.New("to-do categories are unavailable")
@@ -29,11 +26,14 @@ var (
 type todoCategoryStore interface {
 	TodoCategoryAssignments(context.Context, []string) (map[string]assistantwire.TodoCategoryAssignment, error)
 	SetTodoCategory(context.Context, string, assistantwire.TodoCategoryAssignment) (bool, error)
+	StageTodoCategoryAI(context.Context, string, string) (bool, error)
+	FinishTodoCategoryAI(context.Context, string, string, assistantwire.TodoCategoryID, int64) (bool, error)
 }
 
 var _ todoCategoryStore = (*db.DB)(nil)
 
-// todoCategoryBook serializes category writes independently of execution and supervision. The model runs outside mu.
+// todoCategoryBook serializes foreground category writes separately from execution and supervision. Inference and
+// durable AI result writes run outside mu.
 // In-memory assignments are for storeless services only, as with the to-do ledger itself.
 type todoCategoryBook struct {
 	mu          sync.Mutex
@@ -51,7 +51,7 @@ func (s *Service) todoCategorySettingsLocked(ctx context.Context) (*todoCategory
 	}
 	var raw assistantwire.TodoCategorySettings
 	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, todoCategorySettingsKey, &raw); err != nil {
+		if _, err := st.Setting(ctx, db.TodoCategorySettingsKey, &raw); err != nil {
 			return nil, err
 		}
 	}
@@ -99,7 +99,7 @@ func (s *Service) saveTodoCategorySettingsLocked(ctx context.Context, next assis
 		return assistantwire.TodoCategorySettings{}, err
 	}
 	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, todoCategorySettingsKey, cfg.wire); err != nil {
+		if err := st.PutSetting(ctx, db.TodoCategorySettingsKey, cfg.wire); err != nil {
 			return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 		}
 	}
@@ -293,13 +293,14 @@ func (s *Service) classifyTodoByRuleLocked(ctx context.Context, id string) error
 			CategoryID: category, CategorySource: assistantwire.TodoCategoryByRule,
 		})
 	}
-	if rows[id].CategorySource != "" {
+	replacedAssignment := rows[id].CategorySource != ""
+	if replacedAssignment {
 		if err := s.setTodoCategoryLocked(ctx, id, assistantwire.TodoCategoryAssignment{}); err != nil {
 			return err
 		}
 	}
 	if cfg.wire.UseAI {
-		s.queueTodoCategoryLocked(id, cfg, signals)
+		return s.queueTodoCategoryLocked(ctx, id, cfg, signals, replacedAssignment)
 	}
 	return nil
 }

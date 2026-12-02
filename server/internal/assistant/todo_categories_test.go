@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -261,5 +263,134 @@ func TestTodoCategoryModelUsesConfiguredTriageOrKB(t *testing.T) {
 				t.Fatalf("category model returned %q", got)
 			}
 		})
+	}
+}
+
+type heldTodoCategoryResultStore struct {
+	*repositorystore.Store
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (st *heldTodoCategoryResultStore) FinishTodoCategoryAI(
+	ctx context.Context, id, attempt string, categoryID assistantwire.TodoCategoryID, revision int64,
+) (bool, error) {
+	select {
+	case <-st.writing:
+	default:
+		close(st.writing)
+	}
+	<-st.release
+	return st.Store.FinishTodoCategoryAI(ctx, id, attempt, categoryID, revision)
+}
+
+func TestTodoCategoryResultWriteDoesNotDelayCreationOrDispatch(t *testing.T) {
+	st := &heldTodoCategoryResultStore{
+		Store: repositorystore.New(todoTestDB(t)), writing: make(chan struct{}), release: make(chan struct{}),
+	}
+	s, f := newTaskServiceOn(t, st)
+	e := &todoEnv{t: t, s: s, f: f}
+	t.Cleanup(func() {
+		close(st.release)
+		waitFor(t, "category queue to drain", func() bool {
+			e.s.categories.mu.Lock()
+			defer e.s.categories.mu.Unlock()
+			return e.s.categories.running == nil
+		})
+	})
+	e.s.categories.classify = func(_ context.Context, job todoCategoryJob) assistantwire.TodoCategoryID {
+		return job.cfg.wire.Categories[0].ID
+	}
+	cfg := saveCategoryFixture(t, e, assistantwire.TodoCategorySettings{
+		Enabled: true, UseAI: true, Categories: []assistantwire.TodoCategory{
+			{Name: "AI selected"},
+			{Name: "Review", Rules: []assistantwire.TodoCategoryRule{{Kind: assistantwire.TodoCategoryKeyword, Value: "review"}}},
+		},
+	})
+	if got := e.create("Prepare the catalog"); got.CategorySource != "" {
+		t.Fatalf("an unfinished AI attempt appeared on the wire: %+v", got.TodoCategoryAssignment)
+	}
+	select {
+	case <-st.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("AI result did not reach the store")
+	}
+
+	created := make(chan *httptest.ResponseRecorder, 1)
+	go func() { created <- e.do(http.MethodPost, "/api/v1/todos", `{"title":"Review the release"}`) }()
+	select {
+	case res := <-created:
+		if res.Code != http.StatusOK {
+			t.Fatalf("create response = %d %s", res.Code, res.Body)
+		}
+		out := decodeTaskReply[struct {
+			Todo Todo `json:"todo"`
+		}](t, res).Todo
+		if out.CategoryID != cfg.Categories[1].ID || out.CategorySource != assistantwire.TodoCategoryByRule {
+			t.Fatalf("create did not return the immediate rule match: %+v", out.TodoCategoryAssignment)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("creation waited for a different to-do's AI result to be stored")
+	}
+
+	dispatched := make(chan error, 1)
+	go func() {
+		_, err := e.s.toolTaskPlan(t.Context(), "conv1", planArgs(true))
+		dispatched <- err
+	}()
+	select {
+	case err := <-dispatched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("task plan waited for a different to-do's AI result to be stored")
+	}
+	waitFor(t, "the dispatched task to link to its agent", func() bool {
+		for _, item := range e.list() {
+			if item.Origin == "conv1" && len(item.Agents) != 0 {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestTodoCategoryDurableAIRequiresCurrentAttemptAndCatalog(t *testing.T) {
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	ctx := t.Context()
+	item := e.create("Read the guide")
+	cfg := saveCategoryFixture(t, e, assistantwire.TodoCategorySettings{
+		Enabled: true, UseAI: true, Categories: []assistantwire.TodoCategory{{Name: "Reading"}},
+	})
+	categoryID := cfg.Categories[0].ID
+	stage := func(token string) {
+		t.Helper()
+		if ok, err := database.StageTodoCategoryAI(ctx, item.ID, token); !ok || err != nil {
+			t.Fatalf("stage AI attempt %s: ok=%v, err=%v", token, ok, err)
+		}
+	}
+	finish := func(token string, revision int64, expected bool) {
+		t.Helper()
+		if changed, err := database.FinishTodoCategoryAI(ctx, item.ID, token, categoryID, revision); changed != expected || err != nil {
+			t.Fatalf("finish AI attempt %s: changed=%v, err=%v, want changed=%v", token, changed, err, expected)
+		}
+	}
+	stage("older-input")
+	stage("current-input")
+	finish("older-input", cfg.Revision, false)
+	cfg = saveCategoryFixture(t, e, cfg)
+	finish("current-input", cfg.Revision-1, false)
+	stage("current-catalog")
+	finish("current-catalog", cfg.Revision, true)
+	if got := e.get(item.ID); got.CategoryID != categoryID || got.CategorySource != assistantwire.TodoCategoryByAI {
+		t.Fatalf("AI result not visible after it committed: %+v", got.TodoCategoryAssignment)
+	}
+	stage("before-correction")
+	e.must(http.MethodPut, "/api/v1/todos/"+item.ID+"/category", `{"category_id":""}`)
+	finish("before-correction", cfg.Revision, false)
+	if got := e.get(item.ID); got.CategoryID != "" || got.CategorySource != assistantwire.TodoCategoryManual {
+		t.Fatalf("stale AI result replaced manual clear: %+v", got.TodoCategoryAssignment)
 	}
 }

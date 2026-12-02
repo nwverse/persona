@@ -1954,8 +1954,10 @@ expression applied case-insensitively to the title. Repository rules take preced
 rules, then title rules. Category order breaks ties. A GitHub Inbox item matches either the GitHub or Inbox source rule.
 These checks use zero model calls. The opt-in fallback queues one bounded background classification per unmatched
 to-do. It sends only the title, candidate IDs, names and hints to the configured Inbox triage model, with the KB model
-available when triage is unconfigured. A full queue, an unavailable model or an unclear result leaves the to-do
-uncategorized. The classifier cannot start work or change a task's lifecycle.
+available when triage is unconfigured. Inference and result persistence run separately from the foreground category
+lock. The store applies a result only while its input attempt and catalog revision are current. A full queue, an
+unavailable model or an unclear result leaves the to-do uncategorized. The classifier cannot start work or change a
+task's lifecycle.
 
 Legacy list and detail rows expose optional `category_id` and `category_source` (`auto_rule`, `auto_ai`, `manual`).
 Choosing a category or choosing Uncategorized manually locks that to-do. The detail offers a rule based on one linked
