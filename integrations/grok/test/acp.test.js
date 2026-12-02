@@ -105,3 +105,50 @@ test('GrokAcp cleans up pending entries on write errors, closes readline on lost
   child.kill('SIGUSR2')
   await Promise.all([stop1, stop2])
 })
+
+test('GrokAcp handles unwritable or throwing stdin in answer(), notify(), and raw() without unhandled rejections', async (t) => {
+  const logs = []
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+
+  const acp = new GrokAcp({
+    bin: process.execPath,
+    args: ['-e', SCRIPT],
+    log: (msg) => logs.push(msg),
+    request: async () => ({ outcome: { outcome: 'cancelled' } }),
+  })
+  t.after(() => acp.stop())
+
+  // 1. answer() throwing on broken stdin must not reject or leak an unhandledRejection.
+  await acp.ready()
+  const child1 = acp.child
+  assert.ok(child1)
+  child1.stdin.write = () => { throw new Error('broken pipe in answer') }
+  await assert.doesNotReject(acp.answer(child1, { id: 'rev-1', method: 'session/request_permission', params: {} }))
+  assert.equal(acp.child, null, 'failed answer write should transition child to lost')
+  assert.equal(unhandled.length, 0)
+
+  // 2. notify() throwing on broken stdin must not throw synchronously and should mark child lost.
+  await acp.ready()
+  const child2 = acp.child
+  assert.ok(child2)
+  child2.stdin.write = () => { throw new Error('broken pipe in notify') }
+  assert.equal(acp.notify('session/cancel', { sessionId: 's1' }), false)
+  assert.equal(acp.child, null, 'failed notify write should transition child to lost')
+
+  // 3. ended stdin (writableEnded === true) must be rejected before calling write().
+  await acp.ready()
+  const child3 = acp.child
+  assert.ok(child3)
+  let wroteAfterEnd = false
+  child3.stdin.write = () => { wroteAfterEnd = true; return true }
+  Object.defineProperty(child3.stdin, 'writableEnded', { value: true, configurable: true })
+  assert.equal(acp.notify('session/cancel', { sessionId: 's1' }), false)
+  await assert.rejects(acp.raw('echo', {}), /not connected/)
+  await assert.doesNotReject(acp.answer(child3, { id: 'rev-2', method: 'session/request_permission', params: {} }))
+  assert.equal(wroteAfterEnd, false, 'must not write to an ended stdin stream')
+  assert.ok(logs.length > 0)
+  assert.equal(unhandled.length, 0)
+})

@@ -8,6 +8,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { BASE } from "../../../lib/base";
 import { lazyPage, type LazyPageComponent } from "../../../lib/lazy-page";
+import { onVoiceRequest, takeVoiceCall } from "../../../lib/voice-request";
 import { browserVoice, entryMode, evaluate, httpsAddress, type VoiceAvailability } from "../availability";
 import { voiceCalls, type VoiceOwner } from "../calls";
 import { helloAddresses, useVoiceProbe } from "../support";
@@ -97,6 +98,17 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
       onClick: () => setWhy({ availability, https: httpsAddress(helloAddresses(), location, BASE) }),
     };
   }, [mode, extensionID, mid, sid, owner, label, availability]);
+  // a call asked for from outside this page (an urgent call answered, a missed one called back: lib/voice-request.ts)
+  // starts once the page can call; the click that asked was the gesture
+  const startHere = useRef<(() => void) | null>(null);
+  startHere.current = mode === "start" ? () => void voiceCalls.start({ mid, sid, owner, extensionID, label, recent: recentLines(items.current()), ui: preloadCall }) : null;
+  useEffect(() => {
+    const take = () => {
+      if (startHere.current && takeVoiceCall(mid, sid)) startHere.current();
+    };
+    take();
+    return onVoiceRequest(take);
+  }, [mid, sid, mode]);
   // the button explains: what its click opens starts loading now, so the click draws it at once
   const explains = mode === "explain";
   useEffect(() => {
