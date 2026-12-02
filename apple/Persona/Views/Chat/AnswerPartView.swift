@@ -91,7 +91,15 @@ struct AssistantTextPart: View, Equatable {
         let text = RowMemo.assistant(key) { _ in AssistantRowText(part.text) } // prewarmed with the message
         let whole = last ? RowMemo.assistant(message) { _ in AssistantRowText(item.text ?? "") } : nil
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            AnswerPartWords(text: text, key: key, message: message)
+            // This part of the answer's translation while one shows (#20662), cut where the answer is.
+            ReplyTranslationSwitch(row: ReplyTranslations.shared.row(message), text: item.text ?? "") { entry in
+                ReplyTranslationWords(entry: entry, itemID: item.id, memoKey: key, part: (AnswerPartMemo.parts(item.text ?? ""), index))
+                    .readingContent()
+                    .environment(\.replyKey, message)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } original: {
+                AnswerPartWords(text: text, key: key, message: message)
+            }
                 .contentShape(.rect)
                 .messageLongPress(id: item.id, card: true, part: index) {
                     AnswerPartsLift(item: item, message: message, pressed: index)
