@@ -266,10 +266,9 @@ func (r *ccPluginRegistry) coversAsk(sessionID, toolUseID string) bool {
 }
 
 // ccPluginServesPermissions reports whether claude c should bridge interactive permissions through the
-// Persona plugin: it must be an outside session served by the plugin, not in an external tmux pane
-// (which uses screen cards), not an assistant session, and not managed by persona-hooks.
+// Persona plugin: it must be served by the plugin, not an assistant session, and not managed by persona-hooks.
 func (n *Node) ccPluginServesPermissions(c claudeProc) bool {
-	if !ccPluginServes(n, c) || outsidePane(c) != "" {
+	if !ccPluginServes(n, c) {
 		return false
 	}
 	if n.isAssistantSession(c.SessionID) || n.hasPersonaHooks(c) {
@@ -419,7 +418,7 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 		AgentType:      req.AgentType,
 		MCPServer:      req.MCPServer,
 	}
-	permKey := ccPluginPermKey(in)
+	permKey := permissionKey(in)
 
 	entry, isNew, alreadyDone := n.ccPlugins.getOrCreatePerm(req, pid, permKey)
 	if alreadyDone {
@@ -508,13 +507,6 @@ func (r *ccPluginRegistry) prunePermsLocked(now time.Time) {
 			delete(r.completedTools, k)
 		}
 	}
-}
-
-func ccPluginPermKey(in hookInput) string {
-	if in.ToolName == askTool {
-		in.ToolInput = questionInputWithoutAnswers(in.ToolInput)
-	}
-	return permissionKey(in)
 }
 
 // ccPluginPermAttempt scopes the interactionID fallback attempt salt to (pid, reqID) so two concurrent
@@ -801,7 +793,7 @@ func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []
 		}
 	}
 	if len(matched) == 0 && req.ToolName != "" && req.ReqID == "" && len(req.ReqIDs) == 0 {
-		key := ccPluginPermKey(hookInput{
+		key := permissionKey(hookInput{
 			SessionID: req.SessionID,
 			AgentID:   req.AgentID,
 			ToolName:  req.ToolName,

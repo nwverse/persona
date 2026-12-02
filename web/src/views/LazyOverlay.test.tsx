@@ -9,6 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const reported = vi.hoisted(() => vi.fn());
 vi.mock("../lib/error-reports", () => ({ reportBoundary: reported }));
+const toasted = vi.hoisted(() => vi.fn());
+vi.mock("../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../ui/atoms")>()), toast: toasted }));
+import { t } from "../i18n";
 
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 
@@ -76,6 +79,8 @@ describe("lazyDialog", () => {
       own.render(<Dialog open onClose={onClose} />);
       await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 3000 });
       expect(reported).toHaveBeenCalledWith(failing, "overlay_boundary", true, expect.anything());
+      // a stale chunk says so and offers the reload: never a click that opens nothing (2026-12-02)
+      expect(toasted).toHaveBeenCalledWith(t("app.stale_overlay"), "info", expect.objectContaining({ label: t("app.new_version_reload") }));
       expect(box.innerHTML).toBe("");
 
       offline = false;

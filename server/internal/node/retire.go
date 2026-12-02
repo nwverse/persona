@@ -378,11 +378,7 @@ func (n *Node) closeExitedChecked(ctx context.Context, id string, before func() 
 	if pane == "" || host.ParsePane(pane).Kind != host.Herdr {
 		return false, nil // no shell it left that Persona can tell apart safely: kept, as before
 	}
-	_, kept := n.keptPane(id) // in the hosts' last snapshots; closeAfterExit reads the engine again before closing
-	if err := n.closeAfterExit(ctx, id, st, before); err != nil {
-		return false, err
-	}
-	return kept, nil
+	return n.closeAfterExit(ctx, id, st, before)
 }
 
 // stop quits session id's agent and keeps its pane (retire: only one that is still); stopped false (and no error)
@@ -948,13 +944,11 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err
 	}
 	pane := created.Pane.String()
-	if adoptedPane(ctx) != nil {
-		// A shell that just took the agent's exit back: at rest before the line goes in (shellsettle.go).
-		if err := n.settleShell(ctx, pane); err != nil {
+	if err := n.settleShell(ctx, pane); err != nil {
+		if adoptedPane(ctx) != nil {
 			return err
 		}
-	} else {
-		time.Sleep(300 * time.Millisecond) // the fresh shell loads ~/.zshrc; typed input is buffered either way
+		return n.startTabFailed(ctx, launch, created, ws, id, err)
 	}
 	shells := n.startPaneShells(ctx, launch, created)
 	done, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...), shells...) // typedstart.go

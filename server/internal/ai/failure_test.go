@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -85,5 +86,25 @@ func TestFailureKindOfUnwraps(t *testing.T) {
 	}
 	if FailureKindOf(nil) != FailureOther || FailureKindOf(base) != FailureOther {
 		t.Fatal("unclassified error acquired a kind")
+	}
+}
+
+func TestHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"failed HTTP answer", fmt.Errorf("call: %w", &httpError{status: 429, code: "rate_limit_error"}), 429},
+		{"Messages error event after a 200", &streamFailure{status: 529, kind: "overloaded_error", msg: "overloaded"}, 529},
+		{"no answer", fmt.Errorf("post: %w", context.DeadlineExceeded), 0},
+		{"a reply's own problem", ErrTruncated, 0},
+		{"none", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HTTPStatus(tc.err); got != tc.want {
+				t.Fatalf("HTTPStatus = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

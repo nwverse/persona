@@ -37,14 +37,14 @@ func sessionLayout() uint64 {
 // too, each type under its own layout hash: while one's fields differ from the ones written here, its values are left to
 // the reflect encoder (value), the rest of the session still written here.
 const (
-	backgroundWireLayout   = 0x69fdd6d60e3fb445
+	backgroundWireLayout   = 0x44955fb8a9be769e
 	subagentWireLayout     = 0xbf84f2ee699de074
 	workflowToolWireLayout = 0x56c71f2c71223998
 )
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x72b89cf1eecf82ea
+const hierarchyWireLayout = 0xce5d1d3bbca3daf1
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -352,6 +352,10 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.value(`"route_lease":`, h.RouteLease)
 		}
 		w.boolean(`"external_turn":`, h.ExternalTurn, true)
+		if h.ArchiveSource != nil {
+			w.value(`"archive_source":`, h.ArchiveSource)
+		}
+		w.boolean(`"agent_introduced":`, h.AgentIntroduced, true)
 	}
 	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)
@@ -461,8 +465,8 @@ func (w *wireWriter) backgroundTasks(list []BackgroundTask) {
 		}
 		t := &list[i]
 		w.open()
-		w.str(`"id":`, t.ID, false)
-		w.str(`"kind":`, t.Kind, false)
+		w.str(`"id":`, string(t.ID), false)
+		w.str(`"kind":`, string(t.Kind), false)
 		w.str(`"description":`, t.Description, true)
 		w.str(`"command":`, t.Command, true)
 		w.str(`"output_file":`, t.OutputFile, true)
@@ -470,8 +474,8 @@ func (w *wireWriter) backgroundTasks(list []BackgroundTask) {
 		if t.ExpiresAt != nil {
 			w.time(`"expires_at":`, *t.ExpiresAt)
 		}
-		w.str(`"run_id":`, t.RunID, true)
-		w.str(`"status":`, t.Status, true)
+		w.str(`"run_id":`, string(t.RunID), true)
+		w.str(`"status":`, string(t.Status), true)
 		if t.EndedAt != nil {
 			w.time(`"ended_at":`, *t.EndedAt)
 		}

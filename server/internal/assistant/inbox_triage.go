@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -993,10 +994,14 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	if g == nil && !workbench && len(rejectedDrafts) == 0 {
 		return InboxItem{}, false, nil
 	}
+	var selectedSenderKey proto.SenderKey
+	if sel := inboxSelectedSenderFromCtx(ctx); sel != nil {
+		selectedSenderKey = sel.key
+	}
 	if g != nil && (g.ReplyPublicationFailed || g.ReplyPublicationPending) {
 		// This mirror never completed publication. Keep it on the suggestion denial path even if policy scope later
 		// changes; falling through would reclassify its model text as an owner-authored direct reply.
-		out, err := s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes}, full)
+		out, err := s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes, SelectedSender: selectedSenderKey}, full)
 		return out, true, err
 	}
 	cfg, err := s.inboxConfigFresh(ctx)
@@ -1034,7 +1039,7 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	if g == nil {
 		return InboxItem{}, false, nil
 	}
-	out, err = s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes}, full)
+	out, err = s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes, SelectedSender: selectedSenderKey}, full)
 	return out, true, err
 }
 
@@ -1150,18 +1155,20 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 			configChanged = configChanged || !replyPolicyItemApplies(beforePolicy, live) || !reflect.DeepEqual(beforePolicy, freshCfg.ReplyPolicy)
 		}
 		current := false
-		var policyErr error
+		var attemptErr, policyErr error
 		var out InboxItem
 		if live != nil {
 			out = live.listed()
 		}
 		switch {
 		case attempt != nil:
-			current = live == it && !configChanged && b.currentReplyAttempt(it, attempt) &&
-				replyPolicySendGate(it, attempt.Proposal, freshCfg.ReplyPolicy) == nil &&
-				!inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
-			if current {
-				policyErr = verifyReplyPolicySendAttemptLocked(it, attempt, freshPolicy)
+			if live == it && !configChanged {
+				attemptErr = b.replyAttemptConflict(it, attempt)
+				current = attemptErr == nil && replyPolicySendGate(it, attempt.Proposal, freshCfg.ReplyPolicy) == nil &&
+					!inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
+				if current {
+					policyErr = verifyReplyPolicySendAttemptLocked(it, attempt, freshPolicy)
+				}
 			}
 		case live != nil:
 			g := mirroredLegacyReply(live)
@@ -1183,6 +1190,9 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 		b.mu.Unlock()
 		if configChanged {
 			return out, &rpc.Error{Code: assistantwire.CodeInboxSendFailed, Message: "reply policy configuration changed"}
+		}
+		if attemptErr != nil {
+			return out, attemptErr
 		}
 		if !current || policyErr != nil {
 			if errors.Is(policyErr, errSuggestionStale) {
@@ -1208,17 +1218,21 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 		sendID: replySendID(id, text, clientID, changes, mentions...)}
 	var already bool
 	var err error
-	switch {
-	case c.Connector == nil && migratedThread(&c) != "": // a plugin took Feishu over (inbox_migrate.go)
-		already, err = s.replyMigrated(ctx, req)
-	case len(changes) > 0:
-		err = i18n.ErrEnglish("inbox-errors.document_only")
-	case c.Connector != nil:
-		already, err = s.replyConnectorItem(ctx, req)
-	case c.Mail != nil:
-		already, err = s.replyMail(ctx, req)
-	default:
-		err = errCannotReply
+	if sel := inboxSelectedSenderFromCtx(ctx); sel != nil {
+		already, err = s.replyInboxSelectedSender(ctx, req, sel)
+	} else {
+		switch {
+		case c.Connector == nil && migratedThread(&c) != "": // a plugin took Feishu over (inbox_migrate.go)
+			already, err = s.replyMigrated(ctx, req)
+		case len(changes) > 0:
+			err = i18n.ErrEnglish("inbox-errors.document_only")
+		case c.Connector != nil:
+			already, err = s.replyConnectorItem(ctx, req)
+		case c.Mail != nil:
+			already, err = s.replyMail(ctx, req)
+		default:
+			err = errCannotReply
+		}
 	}
 	if err != nil {
 		return InboxItem{}, err

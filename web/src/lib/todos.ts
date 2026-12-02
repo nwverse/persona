@@ -2,7 +2,6 @@ import { formatDate, t } from "../i18n";
 import { currentHeaders, noteItemManager, stampedHeaders } from "./manager-choice";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
 import type { LineageStep, TaskBrief } from "./brief";
-import type { RuleSuggestion } from "./rule-suggestion";
 import type { TodoPrimaryWait, TodoWait } from "./todo-wait-wire";
 import type { TodoSummary } from "./todo-view-wire";
 import type {
@@ -10,6 +9,8 @@ import type {
   TodoActiveBlocker,
   TodoBoardItemType,
   TodoChildSummary,
+  TodoDecisionAsk,
+  TodoDecisionOption,
   TodoWriteDelta,
 } from "./todo-board-wire";
 import { api, ApiError, credentialOwner, enc } from "./api";
@@ -117,7 +118,17 @@ export interface TodoCreateOptions {
 /** What the hub last read of a PR on GitHub (pr_status.go). */
 export interface PRFacts { url: string; title?: string; head_oid?: string; state: "open" | "merged" | "closed"; draft: boolean; review: "required" | "approved" | "changes_requested" | "pending"; checks: "failure" | "pending" | "success" | "none"; conflicts: boolean; checked_at: string }
 
+export interface TaskResultReport {
+  id: string;
+  state: "waiting" | "sending" | "delivered" | "retryable" | "unconfirmed";
+  conversation?: string;
+  can_send?: boolean;
+  reason?: string;
+}
+
 export interface Todo {
+  /** The current Agent result's reporting status, supplied by the hub. */
+  result_report?: TaskResultReport;
   /** Hub projection on list and detail reads. Older hubs omit it. */
   wait?: TodoWait | null;
   /** The manager-selected wait with its exact target identity. */
@@ -262,51 +273,9 @@ export function orphanedLine(todo: Pick<Todo, "orphaned" | "done_at">): { lead: 
  * supervisor recommends when it has one). `verdict` is the line its Lark card says, in the request's language;
  * `asked_at` is the round, which POST /todos/{id}/accept takes back (an earlier round's is 409).
  */
-export interface TodoAsk {
+export interface TodoAsk extends TodoDecisionAsk {
   /** An expired ask_user's original form. Answer it on the to-do, not its expired interaction. */
   questions?: Question[];
-  outcome?: "done" | "cannot" | "decide" | string;
-  verdict: string;
-  summary?: string;
-  recommend?: string;
-  /** Direct evidence/PR/MR URL when present and not merely the to-do's own page (#14659). */
-  link?: string;
-  asked_at: string;
-  /** An owner-only terminal action on this task. Older decision cards can still name it as an option. */
-  resume_terminal?: { machine_id: string; session_id: string };
-  terminal_option?: string;
-  /** A decision's own fields (#3804), absent from an older hub and from an ask that is no decision: what is to be
-   *  decided in one sentence, why only the owner can, the options (2 to 4, the recommended one first) with what each
-   *  leads to, and what waiting costs. */
-  question?: string;
-  why_owner?: "irreversible" | "visible_to_others" | "priority" | "acceptance" | "only_owner_knows" | string;
-  options?: AskOption[];
-  cost_of_waiting?: string;
-  /** Where the task came from and where it stands, as one line the hub wrote in the request's language; `from` and
-   *  `stands` are its parts. */
-  background?: string;
-  from?: { conversation?: string; title?: string; main?: boolean; at?: string; message?: string; by_assistant?: boolean; started_by?: string };
-  stands?: string;
-  /** `default` "taken": the recommendation is taken at `deadline` when nobody answers; "never": it never is. */
-  deadline?: string;
-  default?: "taken" | "never" | string;
-  /** The fixed answers besides the options: the owner cannot answer this as asked (lib/feed `acceptBrief`). */
-  responses?: string[];
-  /** The fixed answer already given while the decision still waits (`explain_first`: Persona is to ask again with the
-   *  background; the options stay answerable meanwhile). */
-  response?: string;
-  /** `true` while a decision that can wait is held for the next briefing: nothing was pushed for it (#4930, #5803;
-   *  views/assistant/BriefingMark). Absent otherwise, and from an older hub. */
-  for_briefing?: boolean;
-  /** The rule the hub suggests once the owner gave this go-ahead for this directory three times (#4929,
-   *  lib/rule-suggestion.ts). Absent otherwise. */
-  suggestion?: RuleSuggestion;
-}
-
-/** One option of a decision: its label, which is the answer, and what choosing it leads to. */
-export interface AskOption {
-  label: string;
-  leads_to?: string;
 }
 
 /** The fixed answers of a decision the web app knows (`TodoAsk.responses`); views/assistant/DecisionRow lists them. */
@@ -314,7 +283,7 @@ export type AskResponse = "decide_yourself" | "not_what_i_asked" | "explain_firs
 
 /** The options of a decision that can be answered on its row: a decision with at least two of them, each with a label.
  *  None for any other ask, which keeps its one button (askTake). */
-export function askOptions(ask: TodoAsk): AskOption[] {
+export function askOptions(ask: TodoAsk): TodoDecisionOption[] {
   if (ask.outcome !== "decide" || !Array.isArray(ask.options)) return [];
   const list = ask.options.filter((o) => o && typeof o.label === "string" && o.label.trim());
   return list.length >= 2 ? list : [];
@@ -711,7 +680,14 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
   // With no pending-card list, use the manager's view; a supplied list, including an empty one after resolution, wins.
   if (linkedID && !lookup?.interaction && ownerAsk) return "needs_you";
   const active = (todo.agents ?? []).filter((a) => !a.released_at);
-  if (active.length === 0) return responsibleOf(todo) ? "follow_up" : "not_started";
+  if (active.length === 0) {
+    if (todo.child_summary && todo.child_summary.working > 0) return "working";
+    if (todo.view?.steps && todo.view.steps.total > 0) {
+      if (todo.view.section === "working" || todo.view.phase === "working") return "working";
+      if (todo.view.section === "waiting" || todo.view.phase === "waiting") return "waiting";
+    }
+    return responsibleOf(todo) ? "follow_up" : "not_started";
+  }
 
   let hasSupervisorWork = false;
   let hasInterrupted = false;
@@ -760,6 +736,18 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
   return "follow_up";
 }
 
+/** Active status rolled up from open direct `part_of` children when a parent to-do has no direct agents yet. */
+export function activeSubtaskStatus(parentId: string, todos: readonly Todo[], lookup?: SessionLookup): "working" | "waiting" | undefined {
+  let rolled: "working" | "waiting" | undefined;
+  for (const child of todos) {
+    if (child.part_of !== parentId || child.id === parentId || child.done_at || isCancelled(child) || child.id.startsWith("todo_od_")) continue;
+    const st = todoStatus(child, lookup);
+    if (st === "working") return "working";
+    if (st === "waiting") rolled = "waiting";
+  }
+  return rolled;
+}
+
 /** The agent ended its turn, yet something brings it back, so its task waits rather than stopped (#3274; the hub's
  *  agentWaits): only its background commands, subagents, Monitors or workflows run and will report back
  *  (background_working), or the hub waits out another agent, a deploy / CI / a time, or a moment's model failure
@@ -783,9 +771,10 @@ export function waitingLine(todo: Todo, lookup?: SessionLookup): string | undefi
   return undefined;
 }
 
-/** The agent stopped on a model API error (the hub's turn_error): cut off, not finished (#1516). */
+/** The agent stopped on a model API error (the hub's turn_error): cut off, not finished (#1516).
+ *  A deferred work-card decision settles that turn's failure for the owner. */
 export function interruptedAgent(s?: Session): boolean {
-  if (!s?.turn_error || usageLimitAgent(s)) return false;
+  if (!s?.turn_error || s.work?.deferred || usageLimitAgent(s)) return false;
   const st = activityOf(s);
   return st === "unread" || st === "idle";
 }

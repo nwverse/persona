@@ -312,6 +312,22 @@ so a day's number is the same sum as today's tokens on the Machines page.
   in a zone whose clock is not a whole hour from UTC.
 - Without Postgres (`stored: false`) both come from the buckets in memory, the last 26 hours.
 
+### One day by machine and model
+
+The Overview's look at yesterday in one request (`GET /api/v1/usage/day?date=YYYY-MM-DD`, hub feature `usage_day`;
+`devices/usage_day.go`, `devicewire/usage_day.go`): one calendar day in the user's zone, midnight to midnight
+(yesterday without `date`; any of the calendar's 371 days, today included), with every machine's tokens (`total`, the
+same sum as that day in **Days** above) and each machine's and each model's part, largest first.
+
+- **Sums**: one read of the rows by directory with their detail (`db.UsageDirSpans`, as a project's breakdown reads
+  them, "Token usage by project" below), which name the machine and the model of every row; Go adds them up both ways.
+  Without Postgres they come from memory, so only the last 26 hours have any.
+- **No cost**: the nodes meter tokens from the Agents' transcripts, and no amount a gateway or provider reported is
+  stored with them, so the day has no cost field. The only money a gateway reports is a launcher key's own spending
+  in its quota (`GET /api/v1/launchers/{name}/quota`'s `usage[].cost_usd`, today, this week or this month as the
+  quota extension reads it, kept a minute), which is by key, not by machine or model, and not kept by day. A day's
+  cost would have to be recorded from such reports first; it is never worked out from a price list.
+
 ### Token usage by project
 
 The token usage page's **By Project** (#16530): today's, the last 3 days' and the last 7 days' tokens by project, across
@@ -493,7 +509,7 @@ Follow dataviz rules:
 - **States**: an older hub (404) says to deploy a newer one; a range or filter with no usage says so in the chart (with **Clear Filters**).
 - **Colors** (`UsageColor`, `apple/Shared/Design`): input blue, output orange, cache write violet, cache read teal, light and dark steps of the categorical palette, validated in the stacking order
   (adjacent pairs ΔE ≥ 24.7 light / 17.3 dark for color-blind readers). Light teal is under 3:1 on a light card, so the legend always writes the numbers.
-- **Numbers** use `TokenFormat` (`apple/Packages/PersonaWire/Sources/PersonaWire/TokenUsage.swift`): K / M / B, three significant digits, no trailing zeros, under 1,000 as is, a rounding to 1,000 moves up a unit (999,500 → 1M). The web uses the same rules.
+- **Numbers** use `TokenFormat` (`apple/Packages/PersonaWire/Sources/PersonaWire/TokenUsage.swift`): K / M / B / T, three significant digits, no trailing zeros, under 1,000 as is, a rounding to 1,000 moves up a unit (999,500 → 1M), in every language (`docs/design/DESIGN_SYSTEM.md`, "Token counts"; `spec/fixtures/token-count`). The web uses the same rules.
 - **Web** (`web/src/views/machines/UsageSection.tsx`, `web/src/lib/tokens.ts`): the same section on a machine's page, before Monitoring (the engine and the self-check moved after it),
   with the chart and the numbers on the left and **By Model** / **By Launcher** on the right on a wide screen; hovering a chart or ← → on it holds a moment in both, Esc lets go.
   The Machines list has **Today's tokens** across the top and a **Tokens** cell on each card, and uses up to three columns on a wide screen (it used to stop at 1000px).

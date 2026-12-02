@@ -21,7 +21,8 @@
 // shell_places), standalonePages (a page drawn without the app shell, served by main.tsx; also shell_places),
 // settingsRows (rows in a core Settings page's section, SETTINGS_ROW_PLACES; also `settings`), navItems' `shown`,
 // i18nNamespaces / locales, chatSlots (#13846: ChatView,
-// Composer and Interactions draw what a module's code fills, ChatSlotOutlet), settingsTabs (Settings draws the module's
+// Composer and Interactions draw what a module's code fills, ChatSlotOutlet), shellSlots (#20622: the sidebar, the rail and
+// a narrow screen's page draw what a module keeps live away from its page, core/ShellSlots.tsx; also shell_places), settingsTabs (Settings draws the module's
 // page under its own category) and cardRenderers (a pending card of a kind the core has no card for). Declared but not
 // yet served: wants. registerModule refuses a descriptor that fills it, or that names a slot, a tab or a card kind the
 // shell does not have or keeps for itself, so nothing is silently dropped; loadModule refuses code that does not fill
@@ -44,8 +45,10 @@ import type { MailAccount } from "../lib/agent-settings";
 import type { FileContent } from "../lib/files";
 import type { Route } from "../lib/router";
 import type { KBDetail, KBEntry } from "../lib/kb";
+import type { AgentLaunch } from "../lib/new-agent";
 import type { State } from "../lib/store";
 import type { Interaction, Item, Session } from "../lib/types";
+import type { TaskDetailsResponse, TaskSummary } from "../features/tasks/types";
 import { moduleSwitchedOff, subscribeModuleSwitches } from "./module-switch";
 import { readHubModules, rememberHubModules } from "./module-hub-storage";
 
@@ -58,6 +61,22 @@ export { MODULES_FEATURE, moduleFeature } from "./module-flags";
  *  where the comment on ChatSlotComponents says. */
 export type ChatSlot = "composer.trailingAction" | "chat.tail" | "chat.bar" | "interaction.asked";
 export const CHAT_SLOTS: readonly ChatSlot[] = "composer.trailingAction chat.tail chat.bar interaction.asked".split(" ") as ChatSlot[];
+
+/** The typed shell slots a module may fill: what it keeps going outside the page that started it (a voice call, #20622),
+ *  drawn by the shell on every page. A shell slot never loads a module: only code already in draws (a chat page loaded
+ *  it to start what is live), so a first screen without anything live draws and loads nothing. */
+export type ShellSlot = "shell.live";
+export const SHELL_SLOTS: readonly ShellSlot[] = ["shell.live"];
+
+/** Where the shell draws `shell.live`: the sidebar's foot (a wide screen's column and a narrow screen's drawer), the
+ *  folded rail, and a strip over a narrow screen's page. */
+export type ShellLivePlace = "sidebar" | "rail" | "top";
+
+/** The components a module's code gives for the shell slots its descriptor names: `shell.live` with its place, drawing
+ *  nothing while nothing of the module is live away from its own page. */
+export interface ShellSlotComponents {
+  "shell.live"?: ComponentType<{ place: ShellLivePlace }>;
+}
 
 /** What a chat page hands every chat slot: which conversation it shows, and what of it a slot may read or do. */
 export interface ChatPageProps {
@@ -148,9 +167,121 @@ export interface ModuleNavItem {
 }
 
 /** The places in core Settings pages where a module adds rows (#13404: the Lark connector's section of Settings ›
- *  Connectors). Each is drawn by the page where its comment says, with the rows of the enabled modules naming it. */
-export type SettingsRowPlace = "connectors.lark";
-export const SETTINGS_ROW_PLACES: readonly SettingsRowPlace[] = ["connectors.lark"];
+ *  Connectors; #19426: the Computers sub-page of Settings › Models). Each is drawn by the page where its comment says,
+ *  with the rows of the enabled modules naming it. */
+export type SettingsRowPlace = "connectors.lark" | "models.computers";
+export const SETTINGS_ROW_PLACES: readonly SettingsRowPlace[] = ["connectors.lark", "models.computers"];
+
+/** The core sub-pages of Settings › Models: a module's `modelsPages` key may not collide with one. */
+export const CORE_MODELS_PAGES = ["connections", "computers", "uses"] as const;
+export type CoreModelsPage = (typeof CORE_MODELS_PAGES)[number];
+
+/** A sub-page a module contributes to Settings › Models (e.g. Pools, #19426). Its label and hint are read before the
+ *  module's strings load, so their keys live in shell namespaces (settings-features.json). */
+export interface ModuleModelsPage {
+  /** Its `?view=` value; lower-case hyphenated, not a core Models page. */
+  key: string;
+  label: () => string;
+  hint: () => string;
+  /** Optional core Models page this page appears right before; omitted appends after core pages. */
+  before?: CoreModelsPage;
+  /** Fragment or group anchors inside this page (for deep links and Settings search). */
+  anchors?: readonly string[];
+}
+
+/** What a module's Settings › Models sub-page receives. */
+export interface ModuleModelsPageProps {
+  /** Report that the hub returned 404 for this page's routes, hiding the page until the assistant changes. */
+  onMissing: () => void;
+  /** Navigate to another Settings › Models sub-page (for example, `"connections"` from an empty state). */
+  onPage: (page: string) => void;
+}
+
+/** A Settings search entry contributed by an enabled module inside a core Settings category. */
+export interface ModuleSettingsSearch {
+  tab: "models";
+  group: () => string;
+  hint?: () => string;
+  anchor: string;
+  /** Models sub-page holding this section (a core Models page or one of this module's `modelsPages`). */
+  modelsPage?: string;
+  /** Fragment or group anchors that open `modelsPage`. */
+  anchors?: readonly string[];
+}
+
+/** The typed slots a module may fill in the New Agent dialog (#19426). */
+export type NewAgentSlot = "advanced.options";
+export const NEW_AGENT_SLOTS: readonly NewAgentSlot[] = ["advanced.options"];
+
+/** Optional launch fields a New Agent slot merges onto the launch request before `launchAgent`. */
+export type NewAgentLaunchPatch = Partial<Pick<AgentLaunch, "pool" | "stickyMachine" | "launcher">>;
+
+/** What a New Agent slot component receives. */
+export interface NewAgentSlotProps {
+  open: boolean;
+  machineId: string;
+  /** Report the extra launch fields for this start, or undefined when none apply. */
+  offer: (patch: NewAgentLaunchPatch | undefined) => void;
+}
+
+export interface NewAgentSlotComponents {
+  "advanced.options"?: ComponentType<NewAgentSlotProps>;
+}
+
+/** The typed slots a module may fill in Core `/tasks` and `/tasks/:id` (#19908). */
+export type TasksSlot = "tasks.page" | "tasks.detail";
+export const TASKS_SLOTS: readonly TasksSlot[] = ["tasks.page", "tasks.detail"];
+
+/** What Core `/tasks` hands a `tasks.page` slot filler. */
+export interface TasksPageSlotProps {
+  selectedId?: string;
+  /** Scoped manager target for list/board headers (`undefined` follows active hub scope). */
+  manager?: string;
+  /** Effective manager for the open task detail pane. */
+  detailManager: string;
+  /** Core task summaries already loaded by `/tasks` to enrich board rows without redundant reads. */
+  tasks: readonly TaskSummary[];
+  /** Whether the owning manager supports Core task writes. */
+  canWrite: boolean;
+  /** Narrow single-pane viewport. */
+  narrow: boolean;
+  /** Monotonically increments on manual refresh or task mutations. */
+  refreshTick: number;
+  /** Opens a task in Core `/tasks/:id`. */
+  onSelectTask: (id: string, manager?: string) => void;
+  /** Switches back to Core's minimalist flat list view. */
+  onSwitchToBasic: () => void;
+  /** Requests a Core list/board refresh. */
+  onRefresh: () => void;
+  /** Opens Core's quick-create form when writing is supported. */
+  onNewTask?: () => void;
+  /** Optional mobile sidebar toggle. */
+  onToggleSidebar?: () => void;
+  /** Core quick-create form when currently open. */
+  composerSlot?: ReactNode;
+  /** Core detail pane (`TaskDetailView` or empty placeholder). */
+  detailPane: ReactNode;
+}
+
+/** What Core `/tasks/:id` (`TaskDetailView`) hands a `tasks.detail` slot filler. */
+export interface TaskDetailSlotProps {
+  taskId: string;
+  /** Effective owning manager ID. */
+  manager: string;
+  /** Loaded Core task detail envelope. */
+  detail: TaskDetailsResponse;
+  /** Whether the owning manager supports writes. */
+  canWrite: boolean;
+  /** Opens another task in Core `/tasks/:id`. */
+  onOpenTask: (id: string, manager?: string) => void;
+  /** Triggers a Core detail reload after a module-side update. */
+  onMutated: () => void;
+}
+
+export interface TasksSlotComponents {
+  "tasks.page"?: ComponentType<TasksPageSlotProps>;
+  "tasks.detail"?: ComponentType<TaskDetailSlotProps>;
+}
 
 /** A Settings category of the module (#13430 `settings`), in one of Settings' groups. Its words are read before the
  *  module's strings are in (the Settings sidebar, its search), so its keys live in the shell's namespaces. */
@@ -269,12 +400,20 @@ export interface ModuleCode {
   KBDetail?: ComponentType<ModuleKBDetailProps>;
   /** What it draws in the chat slots its descriptor names (`chatSlots`). */
   chat?: ChatSlotComponents;
+  /** What it draws in the shell slots its descriptor names (`shellSlots`). */
+  shell?: ShellSlotComponents;
   /** Its Settings pages, by `settingsTabs` key. */
   settings?: Readonly<Record<string, ComponentType<ModuleSettingsProps>>>;
+  /** Its Settings › Models sub-pages, by `modelsPages` key. */
+  modelsPages?: Readonly<Record<string, ComponentType<ModuleModelsPageProps>>>;
   /** Its pending cards, by `cardRenderers` kind. */
   cards?: Readonly<Record<string, ComponentType<ModuleCardProps>>>;
   /** Its rows in core Settings pages, by `settingsRows` place. */
   settingsRows?: Partial<Readonly<Record<SettingsRowPlace, ComponentType>>>;
+  /** What it draws in the New Agent slots its descriptor names (`newAgentSlots`). */
+  newAgent?: NewAgentSlotComponents;
+  /** What it draws in the Tasks slots its descriptor names (`tasksSlots`). */
+  tasks?: TasksSlotComponents;
   /** The page its `standalonePages` open (main.tsx draws what it returns as the whole page, with no app shell), given
    *  the page's address. It takes from the address what must not stay there (a token in the fragment) before App
    *  could read it; null when the address is not one of its pages after all, and the app opens instead. */
@@ -319,10 +458,20 @@ export interface ModuleDescriptor {
   filePreviews?: readonly ModuleFileKind[];
   /** Its Settings categories; its code's `settings` draws each. */
   settingsTabs?: readonly ModuleSettingsTab[];
+  /** Sub-pages it contributes to Settings › Models; its code's `modelsPages` draws each. */
+  modelsPages?: readonly ModuleModelsPage[];
+  /** Settings search entries it contributes to core Settings categories while enabled. */
+  settingsSearch?: readonly ModuleSettingsSearch[];
   /** Places in core Settings pages it adds rows to (SETTINGS_ROW_PLACES); its code's `settingsRows` draws each. */
   settingsRows?: readonly SettingsRowPlace[];
+  /** The New Agent slots it fills; its code's `newAgent` draws each. */
+  newAgentSlots?: readonly NewAgentSlot[];
+  /** The Tasks slots it fills; its code's `tasks` draws each. */
+  tasksSlots?: readonly TasksSlot[];
   /** The chat slots it fills; its code's `chat` draws each. */
   chatSlots?: readonly ChatSlot[];
+  /** The shell slots it fills; its code's `shell` draws each, once a page loaded that code. */
+  shellSlots?: readonly ShellSlot[];
   /** The pending-card kinds it renders, none the core has a card for; its code's `cards` draws each. */
   cardRenderers?: readonly string[];
   /** Its namespaces (`<id>` or `<id>-…`), loaded with its code from the shared or module-local locale directory. */
@@ -375,8 +524,8 @@ export const CORE_CARD_KINDS: ReadonlySet<string> = new Set("question plan permi
  *  module's base or standalone page may not be one. lib/router.test.ts keeps it in step with parse. */
 export const CORE_PATHS: ReadonlySet<string> = new Set([
   "s", "t", "persona", "j", "workspace-board", "requests", "overview", "history", "tracks", "assistant", "inbox", "messages",
-  "starred", "routines", "kb", "space", "machines", "terminal", "a", "agents", "compare", "settings", "subscriptions",
-  "extension", "plugin", "todos", "lark-oauth", "api", "login", "share", "admin", "assets",
+  "starred", "notifications", "routines", "kb", "space", "machines", "terminal", "a", "agents", "compare", "settings", "subscriptions",
+  "extension", "plugin", "todos", "tasks", "lark-oauth", "api", "login", "share", "admin", "assets",
 ]);
 /** Core addresses whose deeper paths a module may take as an alias: `/tracks/<slug>` of a space it has its own page for. */
 const ALIASABLE: ReadonlySet<string> = new Set(["tracks"]);
@@ -413,8 +562,31 @@ export function registerModule(d: ModuleDescriptor): void {
   for (const slot of d.chatSlots ?? []) {
     if (!CHAT_SLOTS.includes(slot)) fail(`fills the chat slot "${slot}", which the web shell does not have`);
   }
+  for (const slot of d.shellSlots ?? []) {
+    if (!SHELL_SLOTS.includes(slot)) fail(`fills the shell slot "${slot}", which the web shell does not have`);
+  }
   for (const place of d.settingsRows ?? []) {
     if (!SETTINGS_ROW_PLACES.includes(place)) throw new Error(`module "${d.id}" adds rows to the Settings place "${place}", which the web shell does not have`);
+  }
+  for (const slot of d.newAgentSlots ?? []) {
+    if (!NEW_AGENT_SLOTS.includes(slot)) fail(`fills the New Agent slot "${slot}", which the web shell does not have`);
+  }
+  for (const slot of d.tasksSlots ?? []) {
+    if (!TASKS_SLOTS.includes(slot)) fail(`fills the Tasks slot "${slot}", which the web shell does not have`);
+  }
+  const ownModelsPages = new Set<string>();
+  for (const page of d.modelsPages ?? []) {
+    if (!MODULE_ID.test(page.key)) fail(`claims the Models page "${page.key}", which is not lower-case and hyphenated`);
+    if ((CORE_MODELS_PAGES as readonly string[]).includes(page.key)) fail(`claims the Models page "${page.key}", a core page`);
+    if (ownModelsPages.has(page.key)) fail(`claims the Models page "${page.key}" twice`);
+    if (page.before && !CORE_MODELS_PAGES.includes(page.before)) fail(`places Models page "${page.key}" before unknown core page "${page.before}"`);
+    ownModelsPages.add(page.key);
+  }
+  checkUnique(d.modelsPages?.map((p) => p.key), "claims the Models page", (m) => m.modelsPages?.map((p) => p.key));
+  for (const entry of d.settingsSearch ?? []) {
+    if (entry.modelsPage && !(CORE_MODELS_PAGES as readonly string[]).includes(entry.modelsPage) && !ownModelsPages.has(entry.modelsPage)) {
+      fail(`indexes Settings search anchor "${entry.anchor}" under unknown Models page "${entry.modelsPage}"`);
+    }
   }
   for (const tab of d.settingsTabs ?? []) {
     if (tab.key !== d.id && !tab.key.startsWith(`${d.id}-`)) fail(`claims the Settings category "${tab.key}", which is not its id or its id and a suffix`);
@@ -603,9 +775,13 @@ function checkCode(d: ModuleDescriptor, code: ModuleCode): ModuleCode {
   const missing = [
     ...(d.mailbox && !code.mailbox ? ["the mailbox"] : []),
     ...miss(d.chatSlots, code.chat as Readonly<Record<string, unknown>> | undefined, "chat slot"),
+    ...miss(d.shellSlots, code.shell as Readonly<Record<string, unknown>> | undefined, "shell slot"),
     ...(d.filePreviews?.length && !code.FilePreview ? ["the file preview"] : []),
     ...miss(d.settingsTabs?.map((x) => x.key), code.settings, "Settings category"),
+    ...miss(d.modelsPages?.map((x) => x.key), code.modelsPages, "Models page"),
     ...miss(d.settingsRows, code.settingsRows, "Settings rows"),
+    ...miss(d.newAgentSlots, code.newAgent as Readonly<Record<string, unknown>> | undefined, "New Agent slot"),
+    ...miss(d.tasksSlots, code.tasks as Readonly<Record<string, unknown>> | undefined, "Tasks slot"),
     ...miss(d.cardRenderers, code.cards, "card kind"),
     ...(d.kbKinds?.length && !code.KBDetail ? [`the knowledge kind "${d.kbKinds[0]}"`] : []),
     ...(d.standalonePages?.length && !code.Standalone ? [`the page of its own /${d.standalonePages[0]}`] : []),
@@ -654,13 +830,69 @@ export function chatSlotFillers<S extends ChatSlot>(slot: S, s?: Pick<State, "fe
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.chat?.[slot] as NonNullable<ChatSlotComponents[S]> | undefined }));
 }
 
+/** The enabled modules whose code is in and draws a shell slot (a shell slot never asks for a module's code). */
+export function shellSlotFillers<S extends ShellSlot>(slot: S, s?: Pick<State, "features" | "loaded">): { id: string; Component: NonNullable<ShellSlotComponents[S]> }[] {
+  return enabledModules(s)
+    .filter((d) => d.shellSlots?.includes(slot))
+    .flatMap((d) => {
+      const Component = loaded.get(d.id)?.shell?.[slot] as NonNullable<ShellSlotComponents[S]> | undefined;
+      return Component ? [{ id: d.id, Component }] : [];
+    });
+}
+
 export { enabledSettingsTabs } from "./module-settings";
+
+/** The enabled modules' Settings › Models sub-pages. */
+export function enabledModelsPages(s?: Pick<State, "features" | "loaded">): (ModuleModelsPage & { module: string })[] {
+  return enabledModules(s).flatMap((d) => (d.modelsPages ?? []).map((p) => ({ ...p, module: d.id })));
+}
+
+/** Fragment and group anchors registered by enabled modules for Settings › Models, mapped to their sub-page key. */
+export function enabledModelsPageAnchors(s?: Pick<State, "features" | "loaded">): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const d of enabledModules(s)) {
+    for (const p of d.modelsPages ?? []) {
+      for (const a of p.anchors ?? []) map.set(a, p.key);
+    }
+    for (const entry of d.settingsSearch ?? []) {
+      if (!entry.modelsPage) continue;
+      map.set(entry.anchor, entry.modelsPage);
+      for (const a of entry.anchors ?? []) map.set(a, entry.modelsPage);
+    }
+  }
+  return map;
+}
+
+/** The enabled modules' Settings search entries inside core Settings categories. */
+export function enabledSettingsSearch(s?: Pick<State, "features" | "loaded">): ModuleSettingsSearch[] {
+  return enabledModules(s).flatMap((d) => d.settingsSearch ?? []);
+}
 
 /** The enabled modules that add rows to a Settings place, each with what its code draws there once it is in. */
 export function settingsRowFillers(place: SettingsRowPlace, s?: Pick<State, "features" | "loaded">): { id: string; Component: ComponentType | undefined }[] {
   return enabledModules(s)
     .filter((d) => d.settingsRows?.includes(place))
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.settingsRows?.[place] }));
+}
+
+/** The enabled modules that fill a New Agent slot, each with what its code draws there once it is in. */
+export function newAgentSlotFillers<S extends NewAgentSlot>(
+  slot: S,
+  s?: Pick<State, "features" | "loaded">,
+): { id: string; Component: NonNullable<NewAgentSlotComponents[S]> | undefined }[] {
+  return enabledModules(s)
+    .filter((d) => d.newAgentSlots?.includes(slot))
+    .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.newAgent?.[slot] as NonNullable<NewAgentSlotComponents[S]> | undefined }));
+}
+
+/** The enabled modules that fill a Tasks slot, each with what its code draws there once it is in. */
+export function tasksSlotFillers<S extends TasksSlot>(
+  slot: S,
+  s?: Pick<State, "features" | "loaded">,
+): { id: string; Component: NonNullable<TasksSlotComponents[S]> | undefined }[] {
+  return enabledModules(s)
+    .filter((d) => d.tasksSlots?.includes(slot))
+    .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.tasks?.[slot] as NonNullable<TasksSlotComponents[S]> | undefined }));
 }
 
 /** The enabled module that renders a card kind. */

@@ -11,6 +11,7 @@ import { Colors } from '../design/Colors';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Wire } from '../models/Wire';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { HeadlessHubService } from '../xiaoyi/HeadlessHubService';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
 
@@ -32,6 +33,7 @@ export struct AgentCardView {
   @Require @Param card: AgentCardModel;
   @Local confirmStep: InlineConfirmStep = 'idle';
   @Local feedbackMessage: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   private openInPersona(): void {
     const host = this.getUIContext().getHostContext() as common.UIExtensionContext | undefined;
@@ -83,8 +85,10 @@ export struct AgentCardView {
 
   @Builder headerBadge(label: string, tint: ResourceColor) {
     Text(label)
-      .fontSize(Tokens.caption)
-      .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontFeature(Tokens.tabularNumerals)
       .fontWeight(FontWeight.Medium)
       .fontColor(tint)
       .maxLines(1)
@@ -96,7 +100,7 @@ export struct AgentCardView {
 
   @Builder statusBody() {
     Column({ space: Tokens.gap }) {
-      Flex({ wrap: FlexWrap.Wrap }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
         Column() {
           this.headerBadge(tr('xiaoyi_card_working').replace('{count}', String(this.card.workingCount)), Colors.working)
         }.margin({ right: Tokens.gap, bottom: Tokens.fine })
@@ -107,8 +111,10 @@ export struct AgentCardView {
 
       if (this.card.body) {
         Text(this.card.body)
-          .fontSize(Tokens.meta)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
           .fontColor(Colors.secondary)
           .width('100%')
           .maxLines(3)
@@ -118,16 +124,19 @@ export struct AgentCardView {
       ForEach(this.card.sessions, (row: AgentCardSessionRow) => {
         Row({ space: Tokens.gap }) {
           Text(row.title)
-            .fontSize(Tokens.body)
-            .maxFontScale(Tokens.interfaceFontMaxScale)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontColor(Colors.ink)
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(formatCardSessionState(row.state))
-            .fontSize(Tokens.caption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
+            .maxLines(1)
         }
         .width('100%')
         .padding({ top: Tokens.fine, bottom: Tokens.fine })
@@ -139,17 +148,19 @@ export struct AgentCardView {
     Column({ space: Tokens.inset }) {
       if (this.card.body) {
         Text(this.card.body)
-          .fontSize(Tokens.body)
-          .maxFontScale(Tokens.interfaceFontMaxScale)
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .fontColor(Colors.ink)
-          .lineHeight(Tokens.lineHeight)
+          .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
           .width('100%')
       }
 
       if (this.feedbackMessage) {
         Text(this.feedbackMessage)
-          .fontSize(Tokens.meta)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(this.confirmStep === 'approved' ? Colors.positive : Colors.secondary)
           .width('100%')
       }
@@ -157,16 +168,19 @@ export struct AgentCardView {
       if (this.card.canApproveInline && this.confirmStep !== 'approved') {
         if (this.confirmStep === 'confirming') {
           Text(tr('xiaoyi_card_confirm_prompt'))
-            .fontSize(Tokens.meta)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
             .width('100%')
           Row({ space: Tokens.gap }) {
             Button(tr('cancel'), { type: ButtonType.Capsule })
               .layoutWeight(1)
               .constraintSize({ minHeight: Tokens.touch })
-              .fontSize(Tokens.body)
-              .maxFontScale(Tokens.interfaceFontMaxScale)
+              .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .backgroundColor(Colors.control)
               .fontColor(Colors.ink)
               .onClick(() => {
@@ -176,8 +190,10 @@ export struct AgentCardView {
             Button(tr('confirm'), { type: ButtonType.Capsule })
               .layoutWeight(1)
               .constraintSize({ minHeight: Tokens.touch })
-              .fontSize(Tokens.body)
-              .maxFontScale(Tokens.interfaceFontMaxScale)
+              .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .backgroundColor(Colors.action)
               .fontColor(Colors.onAction)
               .onClick(() => {
@@ -189,8 +205,10 @@ export struct AgentCardView {
           Button(this.confirmStep === 'submitting' ? tr('xiaoyi_card_submitting') : tr('xiaoyi_card_approve'), { type: ButtonType.Capsule })
             .width('100%')
             .constraintSize({ minHeight: Tokens.touch })
-            .fontSize(Tokens.body)
-            .maxFontScale(Tokens.interfaceFontMaxScale)
+            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .backgroundColor(Colors.action)
             .fontColor(Colors.onAction)
             .enabled(this.confirmStep !== 'submitting')
@@ -207,10 +225,11 @@ export struct AgentCardView {
     Column({ space: Tokens.gap }) {
       if (this.card.body) {
         Text(this.card.body)
-          .fontSize(Tokens.body)
-          .maxFontScale(Tokens.interfaceFontMaxScale)
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .fontColor(Colors.ink)
-          .lineHeight(Tokens.lineHeight)
+          .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
           .width('100%')
           .maxLines(8)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -223,8 +242,9 @@ export struct AgentCardView {
       Column({ space: Tokens.inset }) {
         Row({ space: Tokens.gap }) {
           Text(this.card.title || tr('persona'))
-            .fontSize(Tokens.title)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.title))
+            .fontSize(Tokens.typeSize('pageTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('pageTitle'))
+            .maxFontScale(Tokens.typeMaxScale('pageTitle'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .layoutWeight(1)
@@ -245,8 +265,10 @@ export struct AgentCardView {
         })
           .width('100%')
           .constraintSize({ minHeight: Tokens.touch })
-          .fontSize(Tokens.body)
-          .maxFontScale(Tokens.interfaceFontMaxScale)
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .backgroundColor(Colors.control)
           .fontColor(Colors.link)
           .onClick(() => {

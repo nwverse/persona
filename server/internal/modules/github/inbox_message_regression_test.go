@@ -200,3 +200,35 @@ func TestCommentInSameSecondAsReviewAdvancesLastAndPreview(t *testing.T) {
 		t.Fatalf("same-second comment did not win Preview: %+v", after)
 	}
 }
+
+func TestSameSecondSelectedMoveDrivesTier(t *testing.T) {
+	f, c := newestMessageFixture(t)
+	at := fixtureAt(9*time.Hour + 14*time.Minute)
+	f.mu.Lock()
+	f.comments["/repos/example-org/example-repo/issues/12/comments"] = `[]`
+	f.comments["/repos/example-org/example-repo/pulls/12/reviews"] = `[{"id":701,"user":{"login":"ci-bot[bot]","type":"Bot"},"state":"COMMENTED","body":"Bot review.","submitted_at":"` + at + `"}]`
+	f.notifications = "[" + note("1", "mention", "PullRequest", "https://api.github.com"+api12, at) + "]"
+	f.mu.Unlock()
+	c.inbox.fullAt = time.Time{}
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := newestMessageThing(t, c)[newestMessageThread]
+	if before.Tier != connectorwire.TierFYI {
+		t.Fatalf("initial bot mention tier = %q, want %q", before.Tier, connectorwire.TierFYI)
+	}
+
+	// A human comment arrives in the same second; comments precede reviews in moves, so the
+	// trailing slice entry is still the already-seen bot review, while newestID selects the human comment.
+	replaceNewestMessageData(t, f, c, func() {
+		f.comments["/repos/example-org/example-repo/issues/12/comments"] = `[{"id":702,"user":{"login":"blair"},"body":"@me please check this.","created_at":"` + at + `"}]`
+		f.notifications = "[" + note("1", "mention", "PullRequest", "https://api.github.com"+api12, fixtureAt(9*time.Hour+15*time.Minute)) + "]"
+	})
+	after := newestMessageThing(t, c)[newestMessageThread]
+	if after.Sender != "blair" || after.Preview != "@me please check this." {
+		t.Fatalf("human same-second comment did not win Sender/Preview: %+v", after)
+	}
+	if after.Tier != connectorwire.TierAction {
+		t.Fatalf("same-second human mention tier = %q (why %q), want %q", after.Tier, after.Why, connectorwire.TierAction)
+	}
+}

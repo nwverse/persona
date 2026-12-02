@@ -127,6 +127,20 @@ def inbox_sources():
             yield "InboxStoredSources", f"{where}.input.stored_sources", stored
 
 
+def inbox_offers():
+    """(definition, sample) of every item, suggestion and hand-off offer inbox-offers expects (#19151)."""
+    for where, c in domain_cases("inbox-offers"):
+        e = c["expected"]
+        if "handoff" in e:
+            yield "InboxHandoffOffers", f"{where}.expected.handoff", e["handoff"]
+        elif "actions" in e["offers"]:
+            yield "InboxSuggestionOffers", f"{where}.expected.offers", e["offers"]
+        else:
+            yield "InboxItemOffers", f"{where}.expected.offers", e["offers"]
+            for key, offered in e["offers"].items():
+                yield "InboxOffered", f"{where}.expected.offers.{key}", offered
+
+
 def wire_ids():
     """(definition, sample) of every ID and AgentRef in ids/ids.json."""
     for where, c in domain_cases("ids"):
@@ -189,6 +203,13 @@ def todo_external_runs():
             yield "TodoExternalRun", f"{where}.expected.run", run
 
 
+def task_contracts(schema):
+    """Flat task lists, waiting reasons and external run observations for Core Task (#19908)."""
+    for where, c in domain_cases("task-contracts"):
+        if c["schema"] == schema:
+            yield c["expected"]["definition"], where, c["expected"]["value"]
+
+
 def integrations_projections():
     """Catalog and detail samples for the owning assistant's Integrations API."""
     for where, c in domain_cases("integrations-projection"):
@@ -216,13 +237,42 @@ def prompt_caches():
         yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
 
 
-SAMPLES = {"agent-view.schema.json": agent_views, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
-           "inbox-sources.schema.json": inbox_sources, "integrations-projection.schema.json": integrations_projections,
+def weekly_reviews():
+    """(definition, sample) of every weekly review shape weekly-review pins (#19125)."""
+    for where, c in domain_cases("weekly-review"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
+def collab_values():
+    """(definition, sample) of every group collaboration and org/OKR wire value (#18605)."""
+    for where, c in domain_cases("collab"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+
+def urgent_call_values():
+    """(definition, sample) of every urgent-call bus wire value."""
+    for where, c in domain_cases("urgent-call"):
+        yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
+
+def hub_upgrade_statuses():
+    for where, c in domain_cases("hub-upgrade"):
+        if status := c["event"]["update"].get("upgrade"):
+            yield "HubUpgradeStatus", where, status
+
+
+SAMPLES = {"agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+           "hub-upgrade.schema.json": hub_upgrade_statuses,
+           "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
+           "integrations-projection.schema.json": integrations_projections,
            "machine-handoff.schema.json": machine_handoffs, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
-           "recents.schema.json": recent_setups,
+           "recents.schema.json": recent_setups, "urgent-call.schema.json": urgent_call_values,
+           "task-core.schema.json": functools.partial(task_contracts, "task-core"),
+           "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),
+           "task-wait.schema.json": functools.partial(task_contracts, "task-wait"),
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
-           "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits}
+           "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
+           "weekly-review.schema.json": weekly_reviews}
 
 
 def walk(validator, here, schema, value, at, reached):
@@ -313,8 +363,14 @@ def declared(language, text, names):
 
 # core's opaque agentref (server/internal/agentref) declares MachineID, SessionID and InteractionID on purpose: they are
 # not copies of the contract IDs but their opaque counterparts, which an adapter converts once (typed core plan 2.3).
+# The Conversation Topics domain (server/internal/assistant/conversationtopics) follows the same value-object rule:
+# ConversationID/MachineID/TodoID are parsed and validated inside the domain (outcome.Of, private struct fields) and
+# leave through Wire()/the adapter as plain strings; they are not the generated wireids contract types.
 # Exempt only that package's files and only those names; any other Go file declaring them still fails.
-OPAQUE_COUNTERPARTS = (("go", "/internal/agentref/", {"MachineID", "SessionID", "InteractionID"}),)
+OPAQUE_COUNTERPARTS = (
+    ("go", "/internal/agentref/", {"MachineID", "SessionID", "InteractionID"}),
+    ("go", "/internal/assistant/conversationtopics/", {"ConversationID", "MachineID", "TodoID"}),
+)
 
 
 def hand_copies(schemas, read, tracked):
@@ -418,6 +474,11 @@ class WireSchema(unittest.TestCase):
         for where, c in domain_cases("todo-counts"):
             self.assertEqual(c["expected"]["places"]["counts"], c["expected"]["counts"], where)
 
+    def test_core_task_list_has_no_board(self):
+        defs = wire_schemas()["task-core.schema.json"]["$defs"]
+        for name in ("TaskList", "TaskSummary"):
+            self.assertNotIn("board", defs[name]["properties"], name)
+
     def test_no_hand_written_copy_returns(self):
         tracked = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True,
                                  check=True).stdout.split("\0")
@@ -510,6 +571,25 @@ class WireSchema(unittest.TestCase):
         }
         self.assertEqual(hand_copies(schemas, files.__getitem__, sorted(files)), [
             ("server/internal/agentref/other.go", "TodoID"), ("server/internal/other/ref.go", "SessionID")])
+
+    def test_conversationtopics_exemption_is_narrow(self):
+        schemas = {"ids.schema.json": {"x-out": {"go": "server/internal/wireids/ids_gen.go"},
+                                       "$defs": {"ConversationID": {}, "MachineID": {}, "TodoID": {}, "SessionID": {}}}}
+        files = {
+            # The domain's parsed value objects are the documented opaque counterparts.
+            "server/internal/assistant/conversationtopics/values.go":
+                "type ConversationID struct{ conversation string }\ntype MachineID struct{ machine string }\ntype TodoID struct{ todo string }\n",
+            # The adapter subpackage is the same domain's conversion layer and stays under the exempt tree.
+            "server/internal/assistant/conversationtopics/conversationtopicsadapt/adapt.go":
+                "type ConversationID string\n",
+            # Another package declaring the same wire name is still a copy.
+            "server/internal/assistant/other/values.go": "type ConversationID string\n",
+            # A name the exemption does not list stays flagged even inside the package.
+            "server/internal/assistant/conversationtopics/other.go": "type SessionID string\n",
+        }
+        self.assertEqual(hand_copies(schemas, files.__getitem__, sorted(files)), [
+            ("server/internal/assistant/conversationtopics/other.go", "SessionID"),
+            ("server/internal/assistant/other/values.go", "ConversationID")])
 
     def test_empty_strings_are_samples(self):
         # "" is a value, not an absent field: a generated type must write it back (Go omitempty would not).

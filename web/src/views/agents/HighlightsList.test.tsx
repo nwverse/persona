@@ -132,39 +132,54 @@ afterEach(() => {
 });
 
 describe("Agents Highlights tab in Sidebar", () => {
-  it("keeps GroupingBar unchanged (5 segments, non-scrollable) when agents_highlights is off, and never auto-switches when turned on", async () => {
+  it("keeps the grouping menu unchanged (5 groupings) when agents_highlights is off, and never auto-switches when turned on", async () => {
     stubHub({ agentsHighlights: false });
     localStorage.setItem("persona.agentGrouping", "machine");
     await act(() => refresh());
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
 
-    const radiosOff = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="' + t("sidebar.grouping_header") + '"] [role="radio"]')];
-    expect(radiosOff).toHaveLength(5);
-    expect(host.querySelector("[data-grouping-scrollable]")).toBeNull();
-    expect(radiosOff.find((r) => r.getAttribute("aria-checked") === "true")?.getAttribute("aria-label")).toBe(t("lib-agent-groups.by_machine"));
+    // one button on the Agents title row names the grouping; its menu holds the groupings as a radio set
+    const groupingButton = () => host.querySelector<HTMLButtonElement>(`button[aria-haspopup="menu"][aria-label^="${t("sidebar.grouping_header")}: "]`);
+    const openGroupings = async () => {
+      if (groupingButton()!.getAttribute("aria-expanded") !== "true") act(() => groupingButton()!.click());
+      await flush();
+      return [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitemradio"]')];
+    };
+    const closeGroupings = async () => {
+      if (groupingButton()!.getAttribute("aria-expanded") === "true") act(() => groupingButton()!.click());
+      await flush();
+    };
+    expect(groupingButton()?.getAttribute("aria-label")).toBe(`${t("sidebar.grouping_header")}: ${t("lib-agent-groups.by_machine")}`);
+    const radiosOff = await openGroupings();
+    expect(radiosOff.map((r) => r.textContent)).toEqual([
+      t("lib-agent-groups.by_todo"), t("lib-agent-groups.by_machine"), t("lib-agent-groups.by_repo"), t("lib-agent-groups.by_project"), t("lib-agent-groups.by_state"),
+    ]);
+    expect(radiosOff.find((r) => r.getAttribute("aria-checked") === "true")?.textContent).toBe(t("lib-agent-groups.by_machine"));
+    await closeGroupings();
 
-    // Enabling the Labs toggle prepends Highlights with >5 scrollable bar, without switching away from "machine".
+    // Enabling the Labs toggle puts Highlights first in the menu, without switching away from "machine".
     act(() => patchAssistant({ agents_highlights: true }));
     await flush();
-    const radiosOn = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="' + t("sidebar.grouping_header") + '"] [role="radio"]')];
+    const radiosOn = await openGroupings();
     expect(radiosOn).toHaveLength(6);
-    expect(host.querySelector("[data-grouping-scrollable]")).not.toBeNull();
-    expect(radiosOn[0].getAttribute("aria-label")).toBe(t("lib-agent-groups.by_highlights"));
-    expect(radiosOn.find((r) => r.getAttribute("aria-checked") === "true")?.getAttribute("aria-label")).toBe(t("lib-agent-groups.by_machine"));
+    expect(radiosOn[0].textContent).toBe(t("lib-agent-groups.by_highlights"));
+    expect(radiosOn.find((r) => r.getAttribute("aria-checked") === "true")?.textContent).toBe(t("lib-agent-groups.by_machine"));
+    expect(groupingButton()?.getAttribute("aria-label")).toBe(`${t("sidebar.grouping_header")}: ${t("lib-agent-groups.by_machine")}`);
     expect(localStorage.getItem("persona.agentGrouping")).toBe("machine");
 
-    // Clicking Highlights remembers the choice and loads the lazy view.
+    // Choosing Highlights remembers the choice and loads the lazy view.
     act(() => radiosOn[0].click());
     await waitUntil(() => host.querySelector("[data-agents-highlights]") !== null);
     expect(localStorage.getItem("persona.agentGrouping")).toBe("highlights");
-    expect(host.querySelector("[data-agents-highlights]")).not.toBeNull();
+    expect(groupingButton()?.getAttribute("aria-label")).toBe(`${t("sidebar.grouping_header")}: ${t("lib-agent-groups.by_highlights")}`);
 
     // Turning off Labs hides Highlights and falls back losslessly to previous ordinary grouping.
     act(() => patchAssistant({ agents_highlights: false }));
     await flush();
     expect(host.querySelector("[data-agents-highlights]")).toBeNull();
-    expect(host.querySelector("[data-grouping-scrollable]")).toBeNull();
+    expect((await openGroupings()).map((r) => r.textContent)).not.toContain(t("lib-agent-groups.by_highlights"));
+    await closeGroupings();
   });
 
   it("renders three tiers, caps Focused at 10 with Show more/fewer, folds Recent quiet by default, and locks order on hover", async () => {

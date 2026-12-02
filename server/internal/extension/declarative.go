@@ -2,8 +2,10 @@ package extension
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -24,6 +26,110 @@ type SkillItem struct {
 	Title  string `json:"title,omitempty"` // display-only, for the contribution switch
 	Dir    string `json:"dir"`
 	Source string `json:"source,omitempty"`
+	// Programs are the programs the skill runs, by name, each one package path per platform ("linux-amd64":
+	// "bin/x-linux-amd64"). The assistant's computer gets only its own platform's, at SkillProgramFile in the skill
+	// (#16265). At most SkillProgramsMost; not with source data.
+	Programs map[string]Command `json:"programs,omitempty"`
+}
+
+// SkillProgramsMost is the most programs one skill may carry.
+const SkillProgramsMost = 2
+
+// skillProgramName is a skill program's name: the file it becomes in the skill's bin directory.
+var skillProgramName = lazyre.New(`^[a-z][a-z0-9-]{0,31}$`)
+
+// skillProgramSystems are the systems a skill's program may be built for.
+var skillProgramSystems = []string{"darwin", "linux", "windows"}
+
+// SkillProgramFile is where program name goes in a skill on platform ("linux-amd64"): bin/<name>, bin/<name>.exe on
+// Windows.
+func SkillProgramFile(name, platform string) string {
+	if sys, _, _ := strings.Cut(platform, "-"); sys == "windows" {
+		return "bin/" + name + ".exe"
+	}
+	return "bin/" + name
+}
+
+// ProgramsFor are s's programs on platform, program name → package path; false when one of them has no build for
+// it (the skill does not go to a computer of that platform without all of its programs).
+func (s SkillItem) ProgramsFor(platform string) (map[string]string, bool) {
+	out := make(map[string]string, len(s.Programs))
+	for name, c := range s.Programs {
+		if c.ByPlatform == nil {
+			return nil, false
+		}
+		p, ok := c.For(platform)
+		if !ok {
+			return nil, false
+		}
+		out[name] = p
+	}
+	return out, true
+}
+
+// ProgramPaths are the package paths of all of s's programs, every platform's.
+func (s SkillItem) ProgramPaths() []string {
+	var out []string
+	for _, c := range s.Programs {
+		for _, p := range c.ByPlatform {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// checkSkillPrograms holds a skill's programs to SkillProgramsMost, a name each that is a file name on every system,
+// and one package path per darwin-, linux- or windows-<arch>.
+func checkSkillPrograms(s SkillItem) error {
+	if len(s.Programs) == 0 {
+		if s.Programs != nil {
+			return errors.New("programs: none listed (leave it out)")
+		}
+		return nil
+	}
+	if s.FromData() {
+		return errors.New("programs: not for a skill from the data directory (source data)")
+	}
+	if len(s.Programs) > SkillProgramsMost {
+		return fmt.Errorf("programs: at most %d", SkillProgramsMost)
+	}
+	for _, name := range sortedKeys(s.Programs) {
+		c := s.Programs[name]
+		if !skillProgramName.MatchString(name) || windowsDeviceName(name) {
+			return fmt.Errorf("programs: %q is not a program name (a-z0-9-, starting with a letter)", name)
+		}
+		if len(c.ByPlatform) == 0 {
+			return fmt.Errorf("programs.%s: one package path per platform (\"linux-amd64\": \"bin/%s-linux-amd64\")", name, name)
+		}
+		for _, platform := range sortedKeys(c.ByPlatform) {
+			p := c.ByPlatform[platform]
+			sys, _, _ := strings.Cut(platform, "-")
+			if !platformKey.MatchString(platform) || !slices.Contains(skillProgramSystems, sys) {
+				return fmt.Errorf("programs.%s: platform %q is not darwin-<arch>, linux-<arch> or windows-<arch>", name, platform)
+			}
+			if IsBuiltinCommand(p) {
+				return fmt.Errorf("programs.%s: the hub's own binary is not a skill's program", name)
+			}
+			if err := checkPackagePath(p); err != nil {
+				return fmt.Errorf("programs.%s.%s: %v", name, platform, err)
+			}
+		}
+	}
+	return nil
+}
+
+// windowsDeviceName says whether name is one Windows keeps for a device (con, nul, com1, …), with any extension.
+func windowsDeviceName(name string) bool {
+	base, _, _ := strings.Cut(strings.ToLower(name), ".")
+	switch base {
+	case "con", "prn", "aux", "nul":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "com") || strings.HasPrefix(base, "lpt")) && base[3] >= '0' && base[3] <= '9' {
+		return true
+	}
+	return false
 }
 
 // Prompt kinds.
@@ -115,6 +221,9 @@ func init() {
 		}
 		if err := checkPackagePath(s.Dir); err != nil {
 			return s.ID, fmt.Errorf("skill %s: dir: %v", s.ID, err)
+		}
+		if err := checkSkillPrograms(s); err != nil {
+			return s.ID, fmt.Errorf("skill %s: %v", s.ID, err)
 		}
 		return s.ID, nil
 	}}

@@ -79,6 +79,9 @@ func (e *edge) supervise() error {
 			}
 			np, err := e.startActive(e.retryBinary)
 			if err != nil {
+				if errors.Is(err, errUpdateRecovery) {
+					return err
+				}
 				if e.ctx.Err() != nil {
 					return nil
 				}
@@ -125,7 +128,11 @@ func backoff(failures int) time.Duration {
 func (e *edge) fromActive(p *proc, m Msg) error {
 	switch m.T {
 	case MsgSwitch:
-		if err := validBinary(m.Binary); err != nil {
+		err := validBinary(m.Binary)
+		if err == nil && m.Prev != "" {
+			err = validBinary(m.Prev)
+		}
+		if err != nil {
 			p.send(Msg{T: MsgSwitchFailed, Reason: err.Error()})
 			return nil
 		}
@@ -159,6 +166,11 @@ func (e *edge) clearConfirm() {
 // binary that ran before (r's Prev, else the old slot's).
 func (e *edge) switchTo(r switchReq) error {
 	m, old := r.m, e.current()
+	if e.o.AdmitSwitch != nil {
+		if err := e.o.AdmitSwitch(m); err != nil {
+			return err
+		}
+	}
 	progress := r.progress
 	if progress == nil {
 		progress = func(string) {}
@@ -201,7 +213,11 @@ func (e *edge) switchTo(r switchReq) error {
 		return e.ctx.Err()
 	}
 	green.send(Msg{T: MsgActivate})
-	if err := e.await(green, MsgReady, e.o.ActivateWait); err != nil {
+	activateWait := e.o.ActivateWait
+	if m.Controlled {
+		activateWait = max(activateWait, ControlledActivateWait)
+	}
+	if err := e.await(green, MsgReady, activateWait); err != nil {
 		e.kill(green)
 		if e.ctx.Err() != nil {
 			return e.ctx.Err()
@@ -227,6 +243,9 @@ func (e *edge) switchTo(r switchReq) error {
 		progress("going back")
 		np, berr := e.startActive(back)
 		if berr != nil {
+			if errors.Is(berr, errUpdateRecovery) {
+				return berr
+			}
 			if e.ctx.Err() != nil {
 				return e.ctx.Err()
 			}
@@ -274,6 +293,9 @@ func (e *edge) unconfirmed() error {
 	}
 	e.logf("hub edge: the update to build %d was not confirmed within %s: going back", build, e.o.ConfirmWait)
 	if err := e.switchTo(switchReq{m: Msg{T: MsgSwitch, Binary: binary, Kind: KindRollback}}); err != nil {
+		if errors.Is(err, errUpdateRecovery) {
+			return err
+		}
 		e.logf("hub edge: going back: %v", err)
 	}
 	return nil

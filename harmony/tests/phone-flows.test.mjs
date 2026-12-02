@@ -34,6 +34,8 @@ test('sidebar search keeps the actual UTF-16 hits visible and bold across the ph
   assert.deepEqual(phoneSearchExcerpt(unicode,[[4,5],[90,41]],3.2),[{text:unicode,matched:false}]);
   assert.deepEqual(phoneSearchExcerpt('first abcd',[[6,9],[7,10]],1),[{text:'first ',matched:false},{text:'abcd',matched:true}]);
   assert.deepEqual(phoneSearchExcerpt(sentence,[],3.2),[{text:sentence,matched:false}]);
+  assert.equal(phoneSearchExcerpt('Review the open issues', [[16, 22]], 1).map(s => s.text).join(''), '…open issues');
+  assert.equal(phoneSearchExcerpt('working with the open PR', [[17, 21]], 1).map(s => s.text).join(''), '…the open PR');
 });
 const {Tokens}=await import('../entry/src/main/ets/design/Tokens.ets');
 
@@ -134,7 +136,9 @@ test('horizontal drawer and peer gestures leave pushed pages, vertical scroll an
   assert.equal(pan(0,true,false,25,200,14,2),'open');assert.equal(pan(4,true,true,240,150,-15,2),'close');
   assert.equal(pan(0,true,false,280,200,-18,0),'agents');assert.equal(pan(1,true,false,130,210,18,0),'persona');
   assert.equal(pan(0,true,false,150,150,-18,0),'agents');
-  assert.equal(pan(1,true,false,7,150,18,0),'persona');
+  assert.equal(pan(1,true,false,7,150,18,0),'open');
+  assert.equal(pan(4,true,false,20,150,18,0),'open');
+  assert.equal(pan(1,true,false,28,150,18,0),'persona');
   assert.equal(pan(0,true,false,200,160,18,14),'open');
   for(const args of [[1,false,false,7,80,18,0],[0,true,false,280,800,-18,0],[0,true,false,280,180,-18,20]])
     assert.equal(pan(...args),'');
@@ -633,9 +637,11 @@ test('matches local titles and previews immediately; remote message snippet and 
   assert.equal(merged.length,1);assert.equal(merged[0].subtitle,'This sentence matches');assert.equal(merged[0].hitId,'actual-item');
   assert.deepEqual(merged[0].ranges,[[5,13]]);
 });
-test('full-text requests are debounced, and clearing, switching scope or hiding search discards late hits',async()=>{
+test('full-text requests are debounced, and clearing, switching scope or hiding search discards late hits',async(t)=>{
   const calls=[];const owner=makeOwner(async p=>{const g=gate();calls.push([p,g]);return g.promise});
-  const index=new PhoneSearchIndex();index.schedule(owner,'a',false);index.schedule(owner,'snow & rain',false);
+  const index=new PhoneSearchIndex();
+  t.after(() => index.close());
+  index.schedule(owner,'a',false);index.schedule(owner,'snow & rain',false);
   await new Promise(r=>setTimeout(r,250));assert.equal(calls.length,1);assert.match(calls[0][0],/q=snow%20%26%20rain/);
   index.close();calls[0][1].resolve({results:[{machine_id:'m',session_id:'old',title:'Old'}]});await new Promise(r=>setTimeout(r,5));assert.deepEqual(index.matches,[]);
   index.schedule(owner,'fresh',false);await new Promise(r=>setTimeout(r,230));owner.generation++;
@@ -798,7 +804,7 @@ test('a foreground appearance change recreates just the retained session header 
 test('the phone More button follows the restored session when Files or Git returns to its parent', () => {
   const header = formSource.slice(formSource.indexOf('  @Builder compactPlaces()'),formSource.indexOf('  private parentIndexes()'));
   const button = formSource.slice(formSource.indexOf('  @Builder compactSessionMore()'),formSource.indexOf('  @Builder destinationMenus('));
-  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{\s*this\.compactSessionMore\(\)/);
+  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{(?:(?!else if)[\s\S])*?this\.compactSessionMore\(\)/);
   assert.match(button,/\.enabled\(this\.phoneChatActionsReady\)\.onClick\(\(\) => this\.showChatActions\(this\.phoneTop,this\.phoneParam\)\)/);
   assert.match(button,/\.bindMenu\(this\.chatTitleMenuVisible && this\.phoneChatActionsReady,/);
   const expression=formSource.match(/@Computed get phoneChatActionsReady\(\): boolean \{\s*return ([\s\S]+?);\s*\}/)[1];
@@ -869,4 +875,28 @@ test('clearing a compact settings query keeps the field active and dismissing st
   assert.doesNotMatch(clear,/onDismissSearch/);
   assert.match(source,/this\.field\.stopEditing\(\); this\.onDismissSearch\(\); \}\)\.id\('settings.close'\)/);
   assert.match(source,/style:this.showDismissSearch \? CancelButtonStyle.INVISIBLE : CancelButtonStyle.INPUT/);
+});
+
+
+test('ChatExportSheet stacks card toggles cleanly without truncating Include Timestamps and locks shareCardCanvas to vp', () => {
+  const exportSrc = readFileSync(new URL('../entry/src/main/ets/components/ChatExportSheet.ets', import.meta.url), 'utf8');
+  const cardOptions = exportSrc.slice(exportSrc.indexOf("if (this.mode === 'card')"), exportSrc.indexOf('this.shareCardCanvas()'));
+  assert.match(cardOptions, /Column\(\{ space: 0 \}\)\s*\{\s*this\.optionRow\(tr\('export_include_timestamps'\)/);
+  assert.match(cardOptions, /Divider\(\)/);
+  assert.doesNotMatch(cardOptions, /\.borderRadius\(Tokens\.radiusCapsule\)\s*\.margin\(/);
+  assert.match(exportSrc, /maxLines\(2\)/);
+  const canvas = exportSrc.slice(exportSrc.indexOf('@Builder shareCardCanvas()'), exportSrc.indexOf('  build()'));
+  assert.match(canvas, /Tokens\.cappedFontVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /Tokens\.typeLineHeightVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /fixedType:\s*true/);
+  assert.match(canvas, /compactHeadings:\s*true/);
+  assert.match(canvas, /Tokens\.tabularNumerals/);
+
+  const ruleBar = readFileSync(new URL('../entry/src/main/ets/components/RuleSuggestionBar.ets', import.meta.url), 'utf8');
+  assert.match(ruleBar, /wrap:\s*FlexWrap\.Wrap/);
+  assert.match(ruleBar, /minHeight:\s*34/);
+
+  const talkCapsule = readFileSync(new URL('../entry/src/main/ets/components/ComposerTalkCapsule.ets', import.meta.url), 'utf8');
+  assert.match(talkCapsule, /minWidth:\s*160/);
+  assert.match(talkCapsule, /TextOverflow\.Ellipsis/);
 });

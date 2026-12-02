@@ -48,6 +48,10 @@ type Registry struct {
 	workers   sync.WaitGroup
 	// sent is told of every gated write that went out (SetSent).
 	sent func(ctx context.Context, s Sent)
+	// ledgerGuard authorizes writes of declared ledger policies (SetLedgerGuard); batches are the write batches the
+	// user allowed with one card (write_policy_gate.go).
+	ledgerGuard LedgerGuard
+	batches     batchGrants
 }
 
 type starter struct {
@@ -501,7 +505,7 @@ func (r *Registry) call(ctx context.Context, name string, args json.RawMessage, 
 	var through LetThrough
 	var approval *AutoConfirmApproval
 	if gated {
-		res, how, appr := gate(ctx, r.gateRules(), r.autoConfirmPolicies(), c, a, name, args, ask, r.userRuleUsed())
+		res, how, appr := gate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches}, c, a, name, args, ask, r.userRuleUsed())
 		if res != nil {
 			return *res
 		}

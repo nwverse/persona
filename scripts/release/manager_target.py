@@ -11,8 +11,13 @@ import subprocess
 
 
 def digest(path):
+    # Chunked rather than hashlib.file_digest (Python 3.11+): this module runs
+    # on managed Macs whose system Python may be 3.9/3.10 (#20478).
+    hasher = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def canonical(path):

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Just me (docs/assistant/meeting-minutes.md "Just me"): the owner's private question during a meeting goes to the
@@ -101,14 +102,38 @@ func (s *Recordings) saveJustMeLocked() {
 
 // justMeSent marks the turn the Just me message about to go to machine's main chat session starts.
 func (s *Recordings) justMeSent(machine, session string) {
+	_ = s.justMeMark(machine, session)
+}
+
+func (s *Recordings) justMeMark(machine, session string) func() {
 	b := &s.justMe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.justMeLocked() {
-		return
+		return func() {}
 	}
-	b.m[s.meetingTurnKey(machine, session)] = &justMeTurn{MachineID: machine, SessionID: session, SentAt: b.clock()}
+	k := s.meetingTurnKey(machine, session)
+	var prev *justMeTurn
+	if cur := b.m[k]; cur != nil {
+		cp := *cur
+		prev = &cp
+	}
+	mark := &justMeTurn{MachineID: machine, SessionID: session, SentAt: b.clock()}
+	b.m[k] = mark
 	s.saveJustMeLocked()
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if !s.justMeLocked() || b.m[k] != mark || mark.Started {
+			return
+		}
+		if prev != nil {
+			b.m[k] = prev
+		} else {
+			delete(b.m, k)
+		}
+		s.saveJustMeLocked()
+	}
 }
 
 // justMeStarted: machine's session is seen working, a new turn when newTurn, one a background task's report started
@@ -208,7 +233,7 @@ func (s *Recordings) justMeRoute(w http.ResponseWriter, r *http.Request) {
 	if rec.Calendar != nil {
 		cal = oneLine(rec.Calendar.Title)
 	}
-	text := prompts.RenderMeetingJustMe(prompts.MeetingJustMe{Title: feedMeetingName(rec, loc), Calendar: cal, RecordingID: rec.ID,
+	text := prompts.RenderMeetingJustMe(prompts.MeetingJustMe{Title: feedMeetingName(rec, loc), Calendar: cal, RecordingID: string(rec.ID),
 		At: timeInMeeting(rec, time.Now()), Text: msg.Text})
 	msgID := justMeMsgPrefix + msg.ID
 	machine, session, err := s.justMeSend(ctx, text, msg.Images, msgID)
@@ -226,21 +251,24 @@ func (s *Recordings) justMeSend(ctx context.Context, text string, images []proto
 	if cfg.Main == "" || cfg.MachineID == "" {
 		// Marked under the id it is started with, before it starts: its turn may end before the start answers.
 		want := meetingSessionID(msgID+":"+randomHex(8), "main")
+		undo := func() {}
 		if cfg.MachineID != "" {
-			s.justMeSent(cfg.MachineID, want)
+			undo = s.justMeMark(cfg.MachineID, want)
 		}
 		sess, err := s.start(ctx, StartParams{Main: true, Text: text, Images: images, NewSessionID: want, ClientMsgID: msgID})
 		if err != nil {
+			if sendNotDelivered(err) {
+				undo()
+			}
 			return "", "", err
 		}
 		if sess.SessionID != want || !s.sameMachine(sess.MachineID, cfg.MachineID) {
+			undo()
 			s.justMeSent(sess.MachineID, sess.SessionID) // a node that picked its own id
 		}
 		return sess.MachineID, sess.SessionID, nil
 	}
 	machine, session := cfg.MachineID, cfg.Main
-	s.justMeSent(machine, session)
-	s.UserSpoke(ctx, SessionRef{MachineID: machine, SessionID: session})
 	p := map[string]any{"session_id": session, "text": text, "client_msg_id": msgID}
 	if len(images) > 0 {
 		p["images"] = images
@@ -249,10 +277,25 @@ func (s *Recordings) justMeSend(ctx context.Context, text string, images []proto
 	if err != nil {
 		return "", "", err
 	}
+	undo := s.justMeMark(machine, session)
+	s.UserSpoke(ctx, SessionRef{MachineID: machine, SessionID: session})
 	if err := s.sendOnce(ctx, machine, params); err != nil {
+		if sendNotDelivered(err) {
+			undo()
+		}
 		return "", "", err
 	}
 	return machine, session, nil
+}
+
+// sendNotDelivered reports errors where the message never reached the computer, so a provisional Just me mark is
+// safe to roll back (unlike timeouts or mid-flight drops where the turn may still run).
+func sendNotDelivered(err error) bool {
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code == CodeBadRequest {
+		return true
+	}
+	return errors.Is(err, ErrNoDevice) || offlineErr(err)
 }
 
 // errJustMe is how a Just me turn's notify_user answers: the text stays in the conversation, which the meeting page

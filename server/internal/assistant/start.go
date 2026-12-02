@@ -207,8 +207,12 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		md = s.healthClaudeMD(ctx, machine)
 	case trackTemplateSpace:
 		// Like the health space's: its own baseline, without the instructions plugins give the main chat; their
-		// skills still go there.
-		md = s.spaceClaudeMD(ctx, machine, track)
+		// skills still go there. The owner's work guide goes there too: the shared persona-work skill, and the
+		// baseline that points to it once the node has put it in (work_guide_md below).
+		md = s.spaceClaudeMD(ctx, machine, track, false)
+		if s.settings(ctx).workGuideOn() {
+			onDemand = s.spaceClaudeMD(ctx, machine, track, true)
+		}
 	}
 	digests, files := skillDigests(plugins.Skills)
 	deny := s.trackDenyDirs(ctx)
@@ -238,7 +242,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
-	if onDemand != "" {
+	if onDemand != "" && tmpl == trackTemplateSpace {
+		params["work_guide_md"] = onDemand // a track's instructions carry no plugin instructions (above)
+	} else if onDemand != "" {
 		params["work_guide_md"] = onDemand + plugins.Instructions
 	}
 	if viewsGuide != "" {
@@ -441,6 +447,12 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 	if p.ServiceTier != "" {
 		params["service_tier"] = p.ServiceTier // acknowledged on a new native thread before its first turn
 	}
+	if !p.Orchestrator.Empty() {
+		if err := p.Orchestrator.Validate(); err != nil {
+			return proto.Session{}, err
+		}
+		params["orchestrator"] = p.Orchestrator.Normalized()
+	}
 	if p.ConfigDir != "" {
 		params["config_dir"] = p.ConfigDir
 	}
@@ -462,7 +474,7 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 			purpose = purposeMain
 		}
 	}
-	if purpose == purposeAgent && p.Origin == OriginInbox {
+	if p.Origin == OriginInbox {
 		ctx = context.WithValue(ctx, inboxAssistantFitKey{}, true)
 	}
 	if p.Launcher != "" && !p.RequireLauncher {
@@ -579,6 +591,11 @@ func (s *Service) startOn(ctx context.Context, machine string, p StartParams, ma
 		s.humanSent.noteForReply(sess.SessionID, firstReplySendID, p.Text)
 	}
 	sess.Effort, _ = params["effort"].(string)
+	if sess.Effort == "" {
+		if turn, ok := params["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Effort != "" {
+			sess.Effort = turn.Spec.Effort
+		}
+	}
 	sess.Model, _ = params["model"].(string) // what it was started with ("": the launcher's default)
 	if (p.Runtime != "" || p.Channel != "") && p.Purpose == "" && p.GuestTools == nil {
 		// An explicit route remains this conversation's choice, including a new Space conversation.
@@ -787,12 +804,14 @@ type mainHandoff struct {
 	Until     time.Time `json:"until"`
 	// For: the new main conversation it waits in, started without a message (Android starts it empty, then sends).
 	// A cleared external choice reserves this ID before its start, so retries cannot create another conversation.
-	For          string `json:"for,omitempty"`
-	FromLauncher string `json:"from_launcher,omitempty"`
-	FromModel    string `json:"from_model,omitempty"`
-	Summary      string `json:"summary,omitempty"`
-	Partial      bool   `json:"partial,omitempty"`
-	Recent       []struct {
+	For             string                     `json:"for,omitempty"`
+	FromLauncher    string                     `json:"from_launcher,omitempty"`
+	FromModel       string                     `json:"from_model,omitempty"`
+	Summary         string                     `json:"summary,omitempty"`
+	SummarySource   proto.HandoffSummarySource `json:"summary_source,omitempty"`
+	SummaryFallback string                     `json:"summary_fallback,omitempty"`
+	Partial         bool                       `json:"partial,omitempty"`
+	Recent          []struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
 	} `json:"recent,omitempty"`
@@ -1183,16 +1202,17 @@ func requestOpener(r *http.Request) string {
 func (s *Service) startRoutes() {
 	s.handle("POST /api/v1/assistant/conversations", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Prompt         string        `json:"prompt"`
-			Images         []proto.Image `json:"images"`
-			Launcher       string        `json:"launcher"`
-			Runtime        string        `json:"runtime"`
-			Channel        string        `json:"channel"`
-			Model          string        `json:"model"` // the first message's model (#5033): a model id, typed or listed
-			PermissionMode string        `json:"permission_mode"`
-			Effort         string        `json:"effort"`
-			ServiceTier    string        `json:"service_tier"` // native Codex speed for the first turn, independent of effort
-			Main           bool          `json:"main"`         // becomes the main conversation
+			Prompt         string                    `json:"prompt"`
+			Images         []proto.Image             `json:"images"`
+			Launcher       string                    `json:"launcher"`
+			Runtime        string                    `json:"runtime"`
+			Channel        string                    `json:"channel"`
+			Model          string                    `json:"model"` // the first message's model (#5033): a model id, typed or listed
+			PermissionMode string                    `json:"permission_mode"`
+			Effort         string                    `json:"effort"`
+			ServiceTier    string                    `json:"service_tier"` // native Codex speed for the first turn, independent of effort
+			Orchestrator   *proto.OrchestratorConfig `json:"orchestrator"`
+			Main           bool                      `json:"main"` // becomes the main conversation
 			// Purpose is the model purpose it runs under ("assistant" when empty; a plugin's /agent asks for its own);
 			// MachineID one of the hub's machines instead of the assistant's (docs/protocol/protocol.md "REST (App → hub)").
 			Purpose   string `json:"purpose"`
@@ -1238,6 +1258,10 @@ func (s *Service) startRoutes() {
 			apierr.Write(w, http.StatusBadRequest, checkModelID(in.Model))
 			return
 		}
+		if err := in.Orchestrator.Validate(); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
 		if in.Space != "" && in.Main {
 			apierr.Write(w, http.StatusBadRequest, errors.New("a space has no main conversation"))
 			return
@@ -1274,7 +1298,7 @@ func (s *Service) startRoutes() {
 		// The main conversation is the assistant's, on its machine.
 		ctx, note := withLauncherNote(ctx)
 		sess, err := s.Start(ctx, StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, PermissionMode: in.PermissionMode,
-			Effort: in.Effort, ServiceTier: in.ServiceTier, Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref,
+			Effort: in.Effort, ServiceTier: in.ServiceTier, Orchestrator: in.Orchestrator, Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref,
 			OpenedBy: requestOpener(r), GuestTools: guestTools,
 			Human:          own && in.Via == "" && (assistantwire.HumanStartOf(r.Context()) || assistantwire.ReplyInputOf(r.Context())),
 			OriginDeviceID: wireids.DeviceID(originDevice)})
@@ -1334,7 +1358,7 @@ func (s *Service) startRoutes() {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute) // a process may have to start first
 		defer cancel()
-		if err := s.call(ctx, in.MachineID, DeviceAssistantCompact, map[string]any{"session_id": r.PathValue("id")}, nil); err != nil {
+		if err := s.call(ctx, in.MachineID, DeviceAssistantCompact, map[string]any{"session_id": r.PathValue("id"), "lang": s.requestLang(r)}, nil); err != nil {
 			apierr.Call(w, err)
 			return
 		}
@@ -1422,6 +1446,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if id, _ := p.Params["client_msg_id"].(string); id != "" {
 		s.availOwnerSent(p.MachineID, p.SessionID, id, time.Now()) // a replay opens no reply wait (availability.go)
 	}
+	s.noteMainAutoCompactInput(p.MachineID, p.SessionID)
 	text, said := p.Params["text"].(string)
 	if said {
 		p.Params["text"] = prompts.ProtectUserMessage(text)
@@ -1560,7 +1585,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if s.isGuest(ctx, p.MachineID, p.SessionID) {
 		// A guest conversation keeps what it started on: no launcher, model or mode picked for a message (the node
 		// refuses a change too, node/assistant_guest.go).
-		for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "proc_fingerprint", "permission_mode"} {
+		for _, k := range []string{"launcher", "model", "effort", "orchestrator", "model_fingerprint", "proc_fingerprint", "permission_mode"} {
 			delete(params, k)
 		}
 		return params, own, nil

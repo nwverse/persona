@@ -70,6 +70,8 @@ type Service struct {
 	refreshAccess func(*OAuthCreds) (string, error)
 	// sendMail delivers a rendered message over SMTP; nil uses the real network.
 	sendMail func(ctx context.Context, a *MailAccount, from string, to []string, raw []byte) error
+	// beforeBatchChunk runs before each write chunk in moveMessagesChecked; tests use it to synchronize disconnects.
+	beforeBatchChunk func(chunk int, c *imapclient.Client)
 }
 
 // accountCommitMutex has a usable zero value, including for Services without a
@@ -117,7 +119,7 @@ func NewWithKey(dataDir, keyPath string, recs Records) (*Service, error) {
 		return nil, err
 	}
 	for _, a := range accounts {
-		s.accts[a.ID] = a
+		s.accts[a.ID.String()] = a
 	}
 	s.wg.Add(1)
 	go s.sweep()

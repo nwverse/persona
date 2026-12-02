@@ -112,7 +112,9 @@ type sess struct {
 	paceT   time.Time
 	lastDef int // ms: the end of its last sentence handed on
 	dur     int // ms the service says it heard
+	sent    bool
 	finish  bool
+	done    bool
 	closed  bool
 	failed  bool
 	tries   int
@@ -369,6 +371,7 @@ func (j *job) onSeek(at float64) {
 	// A hole: the session ends where the audio does; the next one starts after the hole.
 	j.endCurrent()
 	j.ring.reset(at)
+	j.q = quiet{}
 	j.inPos = at
 }
 
@@ -414,7 +417,7 @@ func (j *job) onAudio(pcm []byte) {
 				}
 			}
 			if open && start <= from+0.001 {
-				from = max(start, j.ring.at)
+				from = max(start, j.ring.from(start))
 			} else {
 				open = false
 			}
@@ -534,10 +537,14 @@ func (j *job) again(ss *sess, err error) {
 	}
 	next := &sess{at: ss.at, until: ss.until, why: "again", tries: ss.tries + 1}
 	if j.live() {
-		next.at = max(ss.at+float64(ss.lastDef)/1000, j.ring.at)
+		next.at = ss.at + float64(ss.lastDef)/1000
 	}
-	if next.at < j.ring.at { // the ring lost the start of a window: what is left of it
-		next.at = j.ring.at
+	if at := j.ring.from(next.at); next.at < at { // the ring lost the start of a window: what is left of it
+		if next.until >= 0 && at > next.until {
+			next.at = next.until
+		} else {
+			next.at = at
+		}
 	}
 	next.due = time.Now().Add(retryDelays[min(j.fails-1, len(retryDelays)-1)])
 	j.retry = append(j.retry, next) // never in place of another: two windows can fail at once
@@ -618,11 +625,15 @@ func (j *job) pump() {
 		if ss.s == nil || ss.finish {
 			continue
 		}
-		if ss.sentTo < j.ring.at { // fell further behind than the ring holds: that audio is lost to this session
-			j.warn(extwire.TWBehind, fmt.Sprintf("session %d skipped %.1f s it could not be sent in time", ss.n, j.ring.at-ss.sentTo))
-			ss.sentTo = j.ring.at
-		}
 		stop := ss.end(end)
+		if ss.sentTo < stop {
+			if at := j.ring.from(ss.sentTo); ss.sentTo < at { // fell further behind than the ring holds: that audio is lost to this session
+				if lost := min(at, stop) - ss.sentTo; lost > 0 {
+					j.warn(extwire.TWBehind, fmt.Sprintf("session %d skipped %.1f s it could not be sent in time", ss.n, lost))
+				}
+				ss.sentTo = min(at, stop)
+			}
+		}
 		pace := ss.paceAt + j.speed*now.Sub(ss.paceT).Seconds() + paceAhead
 		for ss.sentTo < stop {
 			next := ss.sentTo + bytesToSec(packetBytes)
@@ -635,14 +646,17 @@ func (j *job) pump() {
 			if next > pace {
 				break
 			}
-			if err := ss.s.send(j.ctx, j.ring.slice(ss.sentTo, next)); err != nil {
-				break // the session's reader says how it ended
+			if pcm := j.ring.slice(ss.sentTo, next); len(pcm) > 0 {
+				if err := ss.s.send(j.ctx, pcm); err != nil {
+					break // the session's reader says how it ended
+				}
+				ss.sent = true
 			}
 			ss.sentTo = next
 		}
 		if ss.until >= 0 && ss.sentTo >= ss.until-0.0001 {
 			ss.finish = true
-			if ss.sentTo-ss.at < 0.05 { // it was sent no audio: closed, not finished (nothing to hear, nothing billed)
+			if !ss.sent || ss.sentTo-ss.at < 0.05 { // it was sent no audio: closed, not finished (nothing to hear, nothing billed)
 				ss.failed = true
 				ss.s.close()
 				continue
@@ -674,8 +688,14 @@ func (j *job) onEvent(e sessEv) {
 			if !ss.failed {
 				j.dropped(ss, errors.New("the session ended without its final result"))
 			}
-		} else if !ss.finish && !ss.failed && ss.until >= 0 {
-			j.dropped(ss, errors.New("the session ended before its audio was sent"))
+		} else if !ss.done && !ss.failed && ss.until >= 0 {
+			if ss.finish && j.live() {
+				j.warn(extwire.TWSessionDropped, fmt.Sprintf("session %d dropped while finishing", ss.n))
+			} else if ss.finish {
+				j.dropped(ss, errors.New("the session ended without its final result"))
+			} else {
+				j.dropped(ss, errors.New("the session ended before its audio was sent"))
+			}
 		}
 		j.release()
 		return
@@ -701,6 +721,9 @@ func (j *job) onEvent(e sessEv) {
 	}
 	r := e.ev.res
 	ss.dur = max(ss.dur, r.AudioInfo.Duration)
+	if e.ev.last {
+		ss.done = true
+	}
 	if j.live() {
 		j.fails = 0
 		j.takeLive(ss, r, e.ev.last)

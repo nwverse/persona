@@ -61,7 +61,7 @@ func canonicalShareOrigin(raw string) string {
 	}
 	host := strings.ToLower(u.Host)
 	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
-		host = u.Hostname()
+		host = strings.ToLower(u.Hostname())
 		if strings.Contains(host, ":") {
 			host = "[" + host + "]"
 		}

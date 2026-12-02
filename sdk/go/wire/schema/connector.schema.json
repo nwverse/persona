@@ -428,6 +428,7 @@
         "agent_tools": {"type": "array", "items": {"type": "string"}},
         "unlisted": {"type": "array", "items": {"type": "string"}},
         "confirm_always": {"type": "array", "items": {"type": "string"}},
+        "write_policies": {"type": "array", "maxItems": 64, "description": "Promises about some write actions (docs/extensions/connectors.md \"Write policies\"): each exact action at most once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the same resource in one conversation for a short while; resource_arg: the top-level string argument naming that resource; ledger \"rulebook\": its only effect is the managed rulebook named by resource_arg, written through assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an action whose name sends, pays, deletes or touches credentials is refused.", "items": {"$ref": "manifest.schema.json#/$defs/ConnectorWritePolicy"}},
         "poll_seconds": {"type": "integer", "minimum": 0},
         "kinds": {"type": "array", "items": {"type": "string"}},
         "archive_sources": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
@@ -652,14 +653,17 @@
       "required": ["ref"]
     },
     "ConnectorOutboundPrepareParams": {
-      "description": "outbound.prepare's read-only preflight before showing an outbound approval card. Must never send a message or mutate remote state.",
+      "description": "outbound.prepare's read-only preflight before showing an outbound approval card or sender picker. Must never send a message or mutate remote state.",
       "type": "object",
       "properties": {
         "contribution": {"type": "string"},
         "channel": {"type": "string", "minLength": 1, "maxLength": 64},
         "target": {"type": "string", "minLength": 1, "maxLength": 256},
         "text": {"type": "string", "maxLength": 16384},
-        "mentions": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/ConnectorOutboundMention"}}
+        "mentions": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/ConnectorOutboundMention"}},
+        "reply_to": {"type": "string", "maxLength": 256, "description": "Optional source message reference being replied to, so connectors can report quote-reply or thread-reply compatibility."},
+        "reply_in_thread": {"type": "boolean", "description": "Whether the reply must stay inside the original thread or topic. Connectors that cannot address reply_to must disable their options rather than posting a top-level message."},
+        "source_account": {"type": "string", "maxLength": 128, "description": "Optional originating account hint for multi-account connectors so options can be ordered or defaulted accurately."}
       },
       "required": ["contribution", "channel", "target", "text"]
     },
@@ -685,7 +689,9 @@
       "type": "object",
       "properties": {
         "supported": {"type": "boolean"},
-        "options": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/ConnectorOutboundOption"}}
+        "options": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/ConnectorOutboundOption"}},
+        "canonical_target": {"type": "string", "maxLength": 256, "description": "Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to re-probe peer connectors in a second prepare phase."},
+        "reply_preview": {"type": "string", "maxLength": 240, "description": "Optional concise single-line preview of the replied-to message when reply_to was verified in this conversation."}
       },
       "required": ["supported"]
     },
@@ -700,7 +706,9 @@
         "target": {"type": "string", "minLength": 1, "maxLength": 256},
         "resolved_target": {"type": "string", "maxLength": 256},
         "text": {"type": "string", "minLength": 1, "maxLength": 16384},
-        "mentions": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/ConnectorOutboundMention"}}
+        "mentions": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/ConnectorOutboundMention"}},
+        "reply_to": {"type": "string", "maxLength": 256, "description": "Optional source message reference being replied to."},
+        "reply_in_thread": {"type": "boolean", "description": "Whether the reply must stay inside the original thread or topic. Connectors that cannot address reply_to must refuse rather than posting a top-level message."}
       },
       "required": ["contribution", "request_key", "option_key", "channel", "target", "text"]
     },
@@ -1310,6 +1318,11 @@
         "revision": {"type": "integer", "description": "Only grows: an item handed over with a lower revision than the stored one does not replace it."},
         "body_hash": {"type": "string"},
         "content": {"type": "string", "description": "The item's text (a document as Markdown, a meeting's transcript), bounded by the source."},
+        "summary": {"type": "string", "description": "The document's summary, as kb.get shows it."},
+        "category": {"type": "string", "description": "The document's information category, a lowercase slug (a value that is not one is left out). health, finance, relationships, emotion and legal_id make it sensitive."},
+        "sensitive": {"type": "boolean", "description": "The document carries sensitive information: reads follow sensitive-information gating."},
+        "modified_at": {"type": "string", "format": "date-time", "description": "When the content last changed at the source (kb.recent's by_modified)."},
+        "writer": {"$ref": "#/$defs/ConnectorKBDocWriter", "description": "The store's: who owns a controlled document (kb.put_doc). A connector's is ignored."},
         "sources": {"type": "array", "items": {"$ref": "#/$defs/ConnectorKBSourceRef"}, "description": "Every place the content was read from."},
         "importance": {"type": "string"},
         "relevance": {"type": "integer"},
@@ -1344,6 +1357,16 @@
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/ConnectorKBEvidence"}}
       },
       "required": ["by", "at"]
+    },
+    "ConnectorKBDocWriter": {
+      "description": "Who owns a controlled knowledge-base document and the digest of its last write (kb.put_doc).",
+      "type": "object",
+      "properties": {
+        "by": {"type": "string"},
+        "sum": {"type": "string"},
+        "at": {"type": "string", "format": "date-time"}
+      },
+      "required": ["by", "sum", "at"]
     },
     "ConnectorKBEvidence": {
       "type": "object",

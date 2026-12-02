@@ -606,7 +606,8 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), ready: make(chan struct{}),
 		stderrDone: make(chan struct{}), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: n.processKey(launcher, processExecution),
 		instructions: instructions, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, origin: execution.Origin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
-		round: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote}
+		round: round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote,
+		pidStart: assistantPIDStart(cmd)}
 	startedCacheProxy = true
 	if cacheProxy != nil {
 		n.cacheWarmPool().put(id, cacheProxy, launcher, processExecution, n.executionFingerprint(launcher, modelExecution{}))
@@ -627,57 +628,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	}
 	go watchAssistantStderr(stderrLogger, p, stderr)
 	go n.readAssistant(p, stdout)
-	go func() {
-		var waitErr error
-		if runner != nil {
-			waitErr = runner.wait()
-		} else {
-			waitErr = cmd.Wait()
-		}
-		if cacheProxy != nil {
-			cacheProxy.CloseListener()
-		}
-		if proto.IsExternalLauncher(launcher) {
-			if !osproc.SweepGroup(cmd.Process.Pid, externalAdapterGroupSweep) {
-				n.logger.Printf("assistant %s: external process group cleanup budget exhausted", short(id))
-			}
-		} else if runner == nil && p.stopped.Load() {
-			osproc.SweepGroup(cmd.Process.Pid, assistantGroupSweep)
-		}
-		cleanupMCP()
-		cleanupAdapter()
-		releaseGates()
-		liveAssistants.Delete(p)
-		close(p.exited)
-		if n.keeper != nil {
-			n.keeper.forget(p) // exited between two connections
-		}
-		n := p.ownerOr(n)
-		n.mu.Lock()
-		wasSpare := n.spare == p
-		if wasSpare {
-			n.spare = nil
-		}
-		var recovery *assistantTurnRecovery
-		if n.procs[id] == p {
-			delete(n.procs, id)
-			// A retry that recycles its tripped proxy is already taking over this turn.
-			if !p.stopped.Load() || !p.cacheWarmTripped() {
-				recovery = n.recoveries[id] // an unexpected exit must not leave a working placeholder
-			}
-		}
-		n.mu.Unlock()
-		if wasSpare {
-			return
-		}
-		if recovery != nil {
-			n.finishAssistantRecoveryOnExit(p, recovery)
-			return
-		}
-		n.recordAssistantExitError(id, p, waitErr)
-		n.emitDelta(id, "")
-		n.notifySessions()
-	}()
+	go n.watchClaudeExit(p, cmd, cacheProxy, cleanupMCP, cleanupAdapter, releaseGates)
 	if proto.IsExternalLauncher(launcher) {
 		ctx, cancel := context.WithTimeout(startCtx, 5*time.Second)
 		err := p.control(ctx, map[string]any{"subtype": "initialize"})
@@ -770,3 +721,47 @@ func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCl
 
 // ansiRe: terminal color and style sequences (an interactive zsh's prompt plugins print them on stderr).
 var ansiRe = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+// watchClaudeExit waits for a Claude process (direct or runner-hosted, started here or adopted from an earlier node
+// process) to end and takes it out of the node's tables, then releases what its start held.
+func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assistantCacheProxy, cleanupMCP, cleanupAdapter, releaseGates func()) {
+	id, launcher, runner := p.id, p.launcher, p.runner
+	var waitErr error
+	if runner != nil {
+		waitErr = runner.wait()
+	} else {
+		waitErr = cmd.Wait()
+	}
+	// Out of the tables before anything slower: the pid is free for the system to reuse from here on.
+	// A retry that recycles its tripped proxy is already taking over this turn.
+	owner, wasSpare, recovery := n.detachReaped(p, id, "", func() bool { return !p.stopped.Load() || !p.cacheWarmTripped() })
+	if cacheProxy != nil {
+		cacheProxy.CloseListener()
+	}
+	if proto.IsExternalLauncher(launcher) {
+		if !osproc.SweepGroup(cmd.Process.Pid, externalAdapterGroupSweep) {
+			n.logger.Printf("assistant %s: external process group cleanup budget exhausted", short(id))
+		}
+	} else if runner == nil && p.stopped.Load() {
+		osproc.SweepGroup(cmd.Process.Pid, assistantGroupSweep)
+	}
+	cleanupMCP()
+	cleanupAdapter()
+	releaseGates()
+	liveAssistants.Delete(p)
+	close(p.exited)
+	if n.keeper != nil {
+		n.keeper.forget(p) // kept by a handover while its group was being swept
+	}
+	if wasSpare {
+		return
+	}
+	if recovery != nil {
+		owner.finishAssistantRecoveryOnExit(p, recovery)
+		return
+	}
+	o := p.ownerOr(owner)
+	o.recordAssistantExitError(id, p, waitErr)
+	o.emitDelta(id, "")
+	o.notifySessions()
+}

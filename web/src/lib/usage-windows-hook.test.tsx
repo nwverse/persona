@@ -19,8 +19,9 @@ vi.mock("./api", async (original) => ({
     }),
 }));
 
-import { useHiddenUsageProviders, useUsageWindows, useUsageWindowsReady } from "./usage-windows";
-import { ApiError } from "./api";
+import { refreshUsageWindows } from "./usage-refresh";
+import { usageCanRefresh, useHiddenUsageProviders, useUsageWindows, useUsageWindowsReady } from "./usage-windows";
+import { ApiError, setPairedToken, setToken } from "./api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -101,6 +102,81 @@ describe("useUsageWindows", () => {
     expect(host.textContent).toBe("");
   });
 
+  it("joins Refresh now, skips the poll meanwhile and ignores an older poll's 404 after it", async () => {
+    const receive = vi.fn();
+    const again = vi.fn();
+    const first = refreshUsageWindows(receive);
+    expect(refreshUsageWindows(again)).toBe(first);
+    backToFront();
+    expect(calls).toHaveLength(2);
+    const result = { accounts: [account("public")], hidden_providers: ["Claude"], details: [account("private")] };
+    await settle(() => calls[1].resolve(result));
+    expect(receive).toHaveBeenCalledWith(result);
+    expect(again).toHaveBeenCalledWith(result);
+    expect(host.textContent).toBe("public");
+    expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("claude");
+    expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("true");
+    await settle(() => calls[0].reject(new ApiError(404, "old", {})));
+    expect(host.textContent).toBe("public");
+    backToFront();
+    expect(calls).toHaveLength(3);
+  });
+
+  it("keeps the last reading after a failed Refresh now and accepts a retry", async () => {
+    await settle(() => calls[0].resolve({ accounts: [account("before")] }));
+    const failed = refreshUsageWindows(vi.fn());
+    const rejected = expect(failed).rejects.toThrow("no computer answered");
+    await settle(() => calls[1].reject(new ApiError(503, "no computer answered", {})));
+    await rejected;
+    expect(host.textContent).toBe("before");
+    const retry = refreshUsageWindows(vi.fn());
+    await settle(() => calls[2].resolve({ accounts: [account("after")], details: [] }));
+    await retry;
+    expect(host.textContent).toBe("after");
+  });
+
+  it("offers Refresh now only while the hub's last answer announced it", async () => {
+    expect(usageCanRefresh()).toBe(false);
+    await settle(() => calls[0].resolve({ accounts: [], can_refresh: true }));
+    expect(usageCanRefresh()).toBe(true);
+    backToFront();
+    await settle(() => calls[1].resolve({ accounts: [] })); // an older manager says nothing
+    expect(usageCanRefresh()).toBe(false);
+    backToFront();
+    await settle(() => calls[2].resolve({ accounts: [], can_refresh: true }));
+    backToFront();
+    await settle(() => calls[3].reject(new ApiError(404, "no such route", {})));
+    expect(usageCanRefresh()).toBe(false);
+  });
+
+  it("drops a refresh that lands after the strip went away", async () => {
+    const receive = vi.fn();
+    const request = refreshUsageWindows(receive);
+    const superseded = expect(request).rejects.toThrow("Superseded");
+    act(() => root!.unmount());
+    root = undefined;
+    await settle(() => calls[1].resolve({ accounts: [account("late")], details: [account("late")] }));
+    await superseded;
+    expect(receive).not.toHaveBeenCalled();
+  });
+
+  it("starts a new refresh once the strip came back, instead of joining the superseded one", async () => {
+    const stale = refreshUsageWindows(vi.fn());
+    const superseded = expect(stale).rejects.toThrow("Superseded");
+    act(() => root!.unmount());
+    root = createRoot(host);
+    act(() => root!.render(<Bars />));
+    expect(calls).toHaveLength(3); // the first poll, the refresh, the new poll
+    const fresh = refreshUsageWindows(vi.fn());
+    expect(fresh).not.toBe(stale);
+    expect(calls).toHaveLength(4);
+    await settle(() => calls[1].resolve({ accounts: [account("late")] }));
+    await superseded;
+    await settle(() => calls[3].resolve({ accounts: [account("fresh")] }));
+    await fresh;
+    expect(host.textContent).toBe("fresh");
+  });
+
   it("drops a reply that lands after unmount", async () => {
     act(() => root!.unmount());
     root = undefined;
@@ -125,5 +201,66 @@ describe("useUsageWindows", () => {
     visibility = "hidden";
     backToFront();
     expect(calls).toHaveLength(1);
+  });
+
+  it("clears usage state on sign-out and ignores stale poll responses from the previous credential", async () => {
+    try {
+      act(() => setToken("session-a"));
+      backToFront();
+      await settle(() => calls[calls.length - 1].resolve({ accounts: [account("A")], hidden_providers: ["claude"], can_refresh: true }));
+      expect(host.textContent).toBe("A");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("claude");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("true");
+      expect(usageCanRefresh()).toBe(true);
+
+      backToFront();
+      const staleCall = calls[calls.length - 1];
+      const countBeforeSignOut = calls.length;
+      act(() => setToken(""));
+
+      expect(host.textContent).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("false");
+      expect(usageCanRefresh()).toBe(false);
+      expect(calls).toHaveLength(countBeforeSignOut);
+
+      await settle(() => staleCall.resolve({ accounts: [account("stale-A")], hidden_providers: ["codex"], can_refresh: true }));
+      expect(host.textContent).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("false");
+      expect(usageCanRefresh()).toBe(false);
+    } finally {
+      act(() => setToken(""));
+    }
+  });
+
+  it("clears previous account state, re-fetches, and ignores stale polls when credentials switch", async () => {
+    try {
+      act(() => setPairedToken("session-1"));
+      await settle(() => calls[calls.length - 1].resolve({ accounts: [account("acct-1")], hidden_providers: ["claude"], can_refresh: true }));
+      expect(host.textContent).toBe("acct-1");
+
+      backToFront();
+      const staleAcct1Poll = calls[calls.length - 1];
+      const beforeSwitch = calls.length;
+
+      act(() => setPairedToken("session-2"));
+      expect(host.textContent).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("false");
+      expect(calls).toHaveLength(beforeSwitch + 1);
+
+      const acct2Poll = calls[calls.length - 1];
+      await settle(() => acct2Poll.resolve({ accounts: [account("acct-2")], hidden_providers: ["codex"], can_refresh: false }));
+      expect(host.textContent).toBe("acct-2");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("codex");
+      expect(usageCanRefresh()).toBe(false);
+
+      await settle(() => staleAcct1Poll.resolve({ accounts: [account("acct-1-stale")], hidden_providers: ["claude"], can_refresh: true }));
+      expect(host.textContent).toBe("acct-2");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("codex");
+      expect(usageCanRefresh()).toBe(false);
+    } finally {
+      act(() => setToken(""));
+    }
   });
 });

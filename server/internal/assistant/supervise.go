@@ -39,8 +39,8 @@ const (
 	reviewCancelled = "cancelled"
 )
 
-// maxReworkRounds is the strict circuit breaker for consecutive stalled/low-ROI rework rounds
-// (repeated_error, low_roi_edge, or legacy unspecified rework).
+// maxReworkRounds is the default strict circuit breaker for consecutive stalled/low-ROI rework rounds
+// (repeated_error, low_roi_edge, or legacy unspecified rework) when assistant.max_rework_rounds is unset.
 const maxReworkRounds = 2
 
 // maxTotalReworkRounds is the overall safety valve across all rework kinds (including external_input
@@ -161,12 +161,14 @@ type TaskReview struct {
 	FollowUpTodoID string `json:"follow_up_todo_id,omitempty"`
 	// A needs_user review's decision (#3804, decision.go): why only the owner can decide, what is to be decided, the
 	// option recommended, the options (the recommended first) and what waiting costs.
-	WhyOwner      string           `json:"why_owner,omitempty"`
-	Reason        string           `json:"reason,omitempty"`
-	Recommend     string           `json:"recommend,omitempty"`
-	Options       []DecisionOption `json:"options,omitempty"`
-	CostOfWaiting string           `json:"cost_of_waiting,omitempty"`
-	CanWait       bool             `json:"can_wait,omitempty"`
+	WhyOwner       string           `json:"why_owner,omitempty"`
+	Headline       string           `json:"headline,omitempty"`
+	Reason         string           `json:"reason,omitempty"`
+	EvidenceDetail string           `json:"evidence_detail,omitempty"`
+	Recommend      string           `json:"recommend,omitempty"`
+	Options        []DecisionOption `json:"options,omitempty"`
+	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
+	CanWait        bool             `json:"can_wait,omitempty"`
 	// Deadline and Reversible: the needs_user decision's deadline and whether its recommendation can be undone, as the
 	// supervisor's task_review said them (decision_deadline.go); absent when it gave none, and on reviews from before
 	// they were kept.
@@ -179,7 +181,9 @@ type TaskReview struct {
 	Parks     int       `json:"parks,omitempty"`
 	DueAt     time.Time `json:"due_at,omitzero"`
 	// DueResends: how many times its parked_due was told again because no task_review followed the reminder.
-	DueResends int `json:"due_resends,omitempty"`
+	DueResends        int                       `json:"due_resends,omitempty"`
+	DueDeliveredAt    time.Time                 `json:"due_delivered_at,omitzero"`
+	DeployObservation parkDeploymentObservation `json:"deploy_observation,omitzero"`
 	// ParkEndedAt is recorded when this wait is replaced or resolved, so its time is excluded from stalled checks.
 	ParkEndedAt time.Time `json:"park_ended_at,omitzero"`
 	// Evidence is absent on legacy parks. A new park records its external wait, inspected source receipt and
@@ -437,14 +441,19 @@ func (v *Supervision) reworkBlocked(kind string) (blocked, safetyCap bool, count
 }
 
 func (v *Supervision) reworkBlockedForPolicy(kind string, modelLed bool) (blocked, safetyCap bool, count int) {
+	return v.reworkBlockedWithLimit(kind, modelLed, maxReworkRounds)
+}
+
+func (v *Supervision) reworkBlockedWithLimit(kind string, modelLed bool, stalledCap int) (blocked, safetyCap bool, count int) {
 	if v == nil {
 		return false, false, 0
 	}
 	if v.Round >= maxTotalReworkRounds {
 		return true, true, v.Round
 	}
+	limit := effectiveMaxReworkRounds(stalledCap)
 	if !modelLed && isStalledReworkKind(kind) {
-		if stalled := v.stalledReworkRounds(); stalled >= maxReworkRounds {
+		if stalled := v.stalledReworkRounds(); stalled >= limit {
 			return true, false, stalled
 		}
 	}
@@ -704,6 +713,9 @@ func (s *Service) updateSupervisionGuardedLockedAt(ctx context.Context, id strin
 		}
 	}
 	v.PendingSince = pendingSince(before, v.State, v.PendingSince, v.UpdatedAt)
+	if park != nil && v.State == reviewPending && !park.DeployObservation.CheckedAt.IsZero() {
+		park.DeployObservation.PendingSince = v.UpdatedAt.Truncate(time.Microsecond)
+	}
 	v.CardlessToldAt = cardlessToldSince(before, v.State, v.CardlessToldAt)
 	if park != nil && v.State == reviewPending && park.ExternalPR != nil && park.ExternalPR.wakes(park) {
 		// Match the review period after a reload. Postgres stores PendingSince to microsecond precision.

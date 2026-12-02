@@ -74,13 +74,15 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   readonly setThemeSource: (theme: DesktopThemeSource) => void;
 }): () => void {
   const authorized = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => {
+    if (window.isDestroyed()) return false;
     const hub = deps.hub();
-    return event.sender === window.webContents && !window.isDestroyed() && event.senderFrame === event.sender.mainFrame && !!hub && inHub(hub, event.senderFrame.url);
+    return event.sender === window.webContents && event.senderFrame === event.sender.mainFrame && !!hub && inHub(hub, event.senderFrame.url);
   };
   const dictation = new DesktopDictation(event => { if (!window.isDestroyed()) window.webContents.send("desktop:dictation-event", event); }, dictationHelperPath(app.getAppPath()));
   const cleanupDictation = () => dictation.cancel();
   const onNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => { if (isMainFrame && !isInPlace) cleanupDictation(); };
   window.webContents.on("did-start-navigation", onNavigation);
+  window.webContents.on("render-process-gone", cleanupDictation);
   window.on("closed", cleanupDictation);
   app.on("before-quit", cleanupDictation);
   const names = ["desktop:dictation-supported", "desktop:dictation-stop", "desktop:dictation-cancel", "desktop:notification-permission", "desktop:badge", "desktop:notify", "desktop:notifications-clear", "desktop:notification-close", "desktop:presence", "desktop:open-local-settings", "desktop:island-state", "desktop:page-started", "desktop:notification-listening", "desktop:window-chrome", "desktop:surface-style", "desktop:theme-source"];
@@ -168,13 +170,16 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   });
   return () => {
     cleanupDictation();
-    window.webContents.removeListener("did-start-navigation", onNavigation);
+    if (!window.isDestroyed()) {
+      window.webContents.removeListener("did-start-navigation", onNavigation);
+      window.webContents.removeListener("render-process-gone", cleanupDictation);
+    }
     window.removeListener("closed", cleanupDictation);
     app.removeListener("before-quit", cleanupDictation);
-    releaseOwnership();
-    if (ipcOwner.active) return;
+    deps.notifications.closeAll();
+    const release = releaseOwnership();
+    if (!release) return;
     for (const name of names) ipcMain.removeAllListeners(name);
     for (const name of handlers) ipcMain.removeHandler(name);
-    deps.notifications.closeAll();
   };
 }

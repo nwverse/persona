@@ -627,18 +627,6 @@ struct ChatLines {
         openWork.contains(work) != openAll
     }
 
-    /// The subagents a work line launched one after another (in parallel), each run in the order they were launched.
-    static func agentRuns(_ items: [WorkItem]) -> [[ToolCall]] {
-        var out: [[ToolCall]] = []
-        var run: [ToolCall] = []
-        for item in items {
-            if case .step(.call(let c)) = item, SubagentCard.isAgent(c) { run.append(c); continue }
-            if !run.isEmpty { out.append(run); run = [] }
-        }
-        if !run.isEmpty { out.append(run) }
-        return out
-    }
-
     /// An open work line's subagents launched one after another share one line, their cards in a grid under "Running
     /// 3 agents" (#5602, as the web); one alone stays a step of its own.
     static func gridAgents(_ steps: [ChatLine]) -> [ChatLine] {

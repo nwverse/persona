@@ -587,41 +587,6 @@ private struct SettingsDestinations: ViewModifier {
 
 }
 
-/// Settings in Demo Mode: what it is, and the two ways out.
-private struct DemoSection: View {
-    @Environment(AppModel.self) private var model
-    var pair: () -> Void
-
-    var body: some View {
-        Section {
-            Group {
-                Button(action: pair) {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Connect My Hub"), symbol: Theme.Icon.scanCode, tint: Theme.accent)
-                    } else {
-                        Label("Connect My Hub", systemImage: Theme.Icon.scanCode).lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                Button(role: .destructive) { model.unpair() } label: {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Exit Demo Mode"), symbol: "rectangle.portrait.and.arrow.right", tint: Theme.danger)
-                    } else {
-                        Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right").lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                .accessibilityIdentifier("settings.leaveDemo")
-            }
-            .bareListRow()
-        } header: {
-            SettingsHeading(String(localized: "Demo Mode"))
-        } footer: {
-            Text("The machines, agents, chats, and inbox you see are demo data. Nothing connects to a server, and messages, approvals, and other actions aren't actually sent. Connecting your own hub exits demo mode automatically.")
-        }
-    }
-}
-
 /// Settings › Connectors › This iPhone: which of the device's data Claude may use (phone_* tools). One switch per source, and
 /// the switch is the whole state: on = what the hub is offered (2026-11-01, no Allowed / Tap to Allow labels), that is turned
 /// on and allowed, or turned on and not asked yet for a source whose first use asks (`PhoneDataSource.asksWhenUsed`, #7659).
@@ -683,6 +648,8 @@ struct PhoneDataView: View {
             }
             // Reminders imported as to-dos (#4009): only while Persona may read Reminders (not while it is on but not asked yet).
             if isOn(.reminders) && status(.reminders).isUsable { RemindersImportSection() }
+            // The phone's calendar events on the to-dos calendar (#18857): read here only, asked for only here.
+            CalendarEventsSection()
             #endif
         }
         .themedPage()
@@ -824,6 +791,63 @@ private struct RemindersImportSection: View {
 }
 #endif
 
+#if os(iOS)
+/// Settings › Phone Data › Calendar: this iPhone's events on the to-dos calendar (#18857, `PhoneCalendarEvents`). Off by
+/// default. Turning it on asks for calendar access, the one place it is asked for (the calendar itself never asks);
+/// refused, it stays off and Settings opens where it can be allowed. Read on the phone only, never written back.
+private struct CalendarEventsSection: View {
+    @Environment(AppModel.self) private var model
+    @StoredValue(PhoneCalendarEvents.enabledKey) private var shown = false
+    @State private var asking = false
+
+    var body: some View {
+        Section {
+            HStack(spacing: Theme.Space.s) {
+                Toggle(isOn: Binding(get: { shown }, set: { on in Task { await set(on) } })) {
+                    Text("Show Events in the To-dos Calendar") // a switch's title: wraps at large sizes
+                }
+                .disabled(asking)
+                if asking { ProgressView() }
+            }
+            .accessibilityIdentifier("calendar-events-in-todos")
+        } header: {
+            Text("Calendar")
+        } footer: {
+            Text("This iPhone's calendar events appear in the to-dos calendar, read on this iPhone only: nothing goes to the hub, and nothing is written back to Calendar. iOS asks for calendar access when you turn this on. [Phone Events]")
+        }
+    }
+
+    private func set(_ on: Bool) async {
+        guard on else {
+            shown = false
+            return
+        }
+        #if DEBUG
+        // `-calendarSampleEvents YES`: made-up events, no access asked (the UI tests never meet the system's prompt)
+        if PhoneCalendarEvents.sampled {
+            shown = true
+            return
+        }
+        #endif
+        var status = await CalendarAccess.statusesOffMain().events
+        if status == .notDetermined {
+            asking = true
+            status = await CalendarAccess.requestEvents()
+            asking = false
+        }
+        if status == .granted {
+            shown = true
+            Haptics.tap()
+        } else {
+            // refused before, or only allowed to add events: the rest is in iOS Settings, and the switch stays off
+            shown = false
+            model.toast = Toast(String(localized: "Allow Persona to access \(String(localized: "Calendar")) in Settings"), style: .info)
+            if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
+        }
+    }
+}
+#endif
+
 /// A data source's icon: the iPhone app it comes from, else its symbol on a tile of the same size and shape.
 private struct SourceIcon: View {
     var source: PhoneDataSource
@@ -899,7 +923,7 @@ struct WelcomeView: View {
     @State private var showHelp = false
     private static let pairTitle = String(localized: "Scan to connect a hub")
     private static let pairIcon = Theme.Icon.scanCode
-    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device")
+    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.")
 
     var body: some View {
         GeometryReader { bounds in
@@ -1008,6 +1032,8 @@ struct PairView: View {
     /// A scanned pairing link waiting for the user's Connect (#9929): a code read off a screen asks first, as a link
     /// from outside the app does.
     @State private var confirming: PairConfirmation?
+    /// Last scanned/picked pairing link so `hub`, `alt`, and `via` survive confirmation or adding Access fields (#19592).
+    @State private var scannedLink: PairingLink?
     #if os(iOS)
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var readingPhoto = false
@@ -1047,7 +1073,7 @@ struct PairView: View {
                         } label: { Label("Scan again", systemImage: Theme.Icon.scanCode).lineLimit(1) }
                         .accessibilityIdentifier("pair.rescan")
                     } footer: {
-                        Text("Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.")
+                        Text("Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
                 if !passwordMode && scanning && !other {
@@ -1057,7 +1083,7 @@ struct PairView: View {
                         .clipShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous))
                         .listRowInsets(EdgeInsets())
                     } footer: {
-                        Text("Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.")
+                        Text("Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
                 #if os(iOS)
@@ -1090,7 +1116,7 @@ struct PairView: View {
                 if let error { Section { Text(error).foregroundStyle(Theme.danger).font(Theme.Font.caption) } }
             }
             .themedPage()
-            .pairConfirmation($confirming) { _ in Task { await connect() } }
+            .pairConfirmation($confirming) { confirmation in Task { await connect(link: confirmation.link) } }
             #if DEBUG
             // `-showPairAccess YES`: Cloudflare Access opened (screenshots), its fields from `-seedCloudflareAccess id:secret`;
             // `-showPairAccess <pairing link>` also pairs with it at once (the Access error, MOCK_CF_ACCESS).
@@ -1100,11 +1126,12 @@ struct PairView: View {
                 showAccess = true
                 let parts = (d.string(forKey: "seedCloudflareAccess") ?? "").split(separator: ":", maxSplits: 1).map(String.init)
                 if parts.count == 2 { accessID = parts[0]; accessSecret = parts[1] }
-                if let cfg = ServerConfig(pairURL: s) {
-                    url = cfg.url.absoluteString
-                    token = cfg.token
+                if let link = PairingLink(link: s) {
+                    scannedLink = link
+                    url = link.config.url.absoluteString
+                    token = link.config.token
                     passwordMode = false
-                    Task { await connect() }
+                    Task { await connect(link: link) }
                 }
             }
             #endif
@@ -1207,12 +1234,13 @@ extension AppModel {
 extension PairView {
     /// Camera and a picked photo use the same confirmation and connection path (#11057).
     private func accept(_ code: String) {
-        guard let cfg = ServerConfig(pairURL: code) else { return }
-        url = cfg.url.absoluteString
-        token = cfg.token
+        guard let link = PairingLink(link: code) else { return }
+        scannedLink = link
+        url = link.config.url.absoluteString
+        token = link.config.token
         passwordMode = false
         scanning = false
-        confirming = PairConfirmation(cfg, paired: model.registry.hubs.map(\.config))
+        confirming = PairConfirmation(link, paired: model.registry.hubs)
     }
 
     #if os(iOS)
@@ -1241,14 +1269,26 @@ extension PairView {
     }
     #endif
 
-    fileprivate func connect() async {
+    fileprivate func connect(link: PairingLink? = nil) async {
         if passwordMode { await passwordLogin(); return }
-        guard let u = URL(string: url.trimmingCharacters(in: .whitespaces)) else { return }
+        let trimmedURL = url.trimmingCharacters(in: .whitespaces)
+        let trimmedToken = token.trimmingCharacters(in: .whitespaces)
+        guard let u = URL(string: trimmedURL) else { return }
+        let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret))
+        let effective: PairingLink
+        if var given = link {
+            given.config = config
+            effective = given
+        } else if var scanned = scannedLink, scanned.config.url == u, scanned.config.token == trimmedToken {
+            scanned.config = config
+            effective = scanned
+        } else {
+            effective = PairingLink(config: config)
+        }
         connecting = true
         defer { connecting = false }
         do {
-            try await model.pair(ServerConfig(url: u, token: token.trimmingCharacters(in: .whitespaces),
-                                              access: HubAccess(clientID: accessID, clientSecret: accessSecret)), ssh: ssh)
+            try await model.pair(effective, ssh: ssh)
             Haptics.success()
             dismiss()
         } catch {

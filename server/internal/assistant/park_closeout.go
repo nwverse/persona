@@ -212,7 +212,7 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 			continue
 		}
 		switch g.Kind {
-		case sigIdle, sigStalled, sigOrphaned, sigAllStopped:
+		case sigIdle, sigStalled, sigOrphaned, sigAllStopped, sigStuck, sigStuckEscalated:
 		default:
 			if timedRuntimeWait && g.Kind == sigReport {
 				continue
@@ -249,7 +249,7 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		for key, g := range b.pending {
 			if g.Todo == t.ID {
 				switch g.Kind {
-				case sigIdle, sigStalled, sigOrphaned, sigAllStopped:
+				case sigIdle, sigStalled, sigOrphaned, sigAllStopped, sigStuck, sigStuckEscalated:
 					delete(b.pending, key)
 				}
 			}
@@ -421,7 +421,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	prWait := p.Evidence.Kind == "merge_review" ||
 		p.Evidence.Kind == "external_event" && parkReviewURL(p.Evidence.URL)
 	if prWait {
-		if t.PRURL != p.Evidence.URL && !slices.Contains(t.PRs, p.Evidence.URL) {
+		if (t.PRURL != p.Evidence.URL && !slices.Contains(t.PRs, p.Evidence.URL)) || !s.stagePRDelivers(ctx, t.ID, p.Evidence.URL) {
 			return false
 		}
 		fact := prFacts(t, p.Evidence.URL)

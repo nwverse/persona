@@ -24,7 +24,6 @@ docs/operations/testing.md ("Count ratchets").
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -32,17 +31,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ratchet_base  # noqa: E402
 
-
-def _source_root():
-    configured = os.environ.get("PERSONA_CI_SOURCE_ROOT")
-    if configured:
-        if not Path(configured).is_absolute():
-            raise ValueError("PERSONA_CI_SOURCE_ROOT must be absolute")
-        return Path(configured)
-    return Path(__file__).resolve().parents[2]
-
-
-ROOT = _source_root()
+ROOT = ratchet_base.source_root(__file__)
 SETS = ("hub", "manager")
 MIGRATIONS = "server/internal/db/migrations"
 BASELINE_REL = "scripts/ci/migration_enum_baseline.json"
@@ -144,6 +133,33 @@ def strip_comments(text):
     return "".join(out)
 
 
+def quote_end(text, start):
+    """The index just past the single-quoted SQL literal starting at start."""
+    i, n = start + 1, len(text)
+    while i < n:
+        if text[i] == "'":
+            if i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
+
+
+def blank_quotes(text):
+    """text with single-quoted SQL literals replaced by spaces of the same length (comments already stripped)."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == "'":
+            end = quote_end(text, i)
+            out.append(" " * (end - i))
+            i = end
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
 def comments_of(text):
     """The comment texts in text, in order."""
     found = []
@@ -160,8 +176,7 @@ def comments_of(text):
             found.append(text[i + 2:end])
             i = end + 2
         elif text[i] == "'":
-            end = text.find("'", i + 1)
-            i = n if end < 0 else end + 1
+            i = quote_end(text, i)
         else:
             i += 1
     return found
@@ -226,8 +241,7 @@ def matching_paren(text, start):
     while i < len(text):
         c = text[i]
         if c == "'":
-            end = text.find("'", i + 1)
-            i = len(text) if end < 0 else end + 1
+            i = quote_end(text, i)
             continue
         if c == "(":
             depth += 1
@@ -291,15 +305,23 @@ class Table:
         return any(column in refs for refs in self.checks.values())
 
 
+COLUMN_TYPE = re.compile(
+    r"\s*(text|varchar|character(?:\s+varying)?|json|jsonb)\b"
+    r"(?:\s*\(\s*\d+\s*\))?"
+    r"(\s*(?:\[\s*\d*\s*\]|\barray\b))?",
+    re.IGNORECASE,
+)
+
+
 def column_kind(rest):
     """"text", "json" or None from what follows a column's name."""
-    first = rest.split(None, 1)[0].lower() if rest.split() else ""
-    first = first.split("(")[0]
-    if first.endswith("[]"):
+    match = COLUMN_TYPE.match(blank_quotes(rest))
+    if not match or match.group(2):
         return None
-    if first in TEXT_TYPES:
+    base = match.group(1).split()[0].lower()
+    if base in TEXT_TYPES:
         return "text"
-    if first in JSON_TYPES:
+    if base in JSON_TYPES:
         return "json"
     return None
 
@@ -313,10 +335,11 @@ def add_column(table, code, comments):
     if not match:
         raise MigrationError("cannot read the column definition {0!r}".format(code[:80]))
     name, rest = ident(match.group(1)), match.group(2)
-    generated = re.search(r"\bgenerated\s+always\s+as\s*\(", rest, re.IGNORECASE) is not None
+    unquoted = blank_quotes(rest)
+    generated = re.search(r"\bgenerated\s+always\s+as\s*\(", unquoted, re.IGNORECASE) is not None
     opaque = any(OPAQUE.search(comment) for comment in comments)
-    table.columns[name] = Column(name, column_kind(rest), opaque, generated)
-    for check in INLINE_CHECK.finditer(rest):
+    table.columns[name] = Column(name, column_kind(unquoted), opaque, generated)
+    for check in INLINE_CHECK.finditer(unquoted):
         start = check.end() - 1
         end = matching_paren(rest, start)
         table.add_check(ident(check.group(1)) if check.group(1) else None, rest[start + 1:end], column=name)

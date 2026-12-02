@@ -49,6 +49,7 @@ type agyBridge struct {
 	cancel     context.CancelFunc
 	done       chan struct{}
 	instance   string
+	pid        int
 	draining   string // instance currently draining before a binary/companion upgrade
 	bin        string
 	wakeCh     chan struct{}
@@ -156,6 +157,12 @@ func (rh *RuntimeHost) builtinAgyInstance() string {
 	return rh.agy.instance
 }
 
+func (rh *RuntimeHost) builtinAgyPID() int {
+	rh.agy.mu.Lock()
+	defer rh.agy.mu.Unlock()
+	return rh.agy.pid
+}
+
 func (rh *RuntimeHost) builtinAgyExecutable() string {
 	rh.agy.mu.Lock()
 	bin := rh.agy.bin
@@ -176,9 +183,10 @@ func (rh *RuntimeHost) wakeAgyBridge() {
 	}
 }
 
-// EnableAutoCompanions turns on automatic supervision of built-in CLI companions (Antigravity `agy` and `opencode`)
-// once Listen runs. Production nodes (`personad node --attach` and `personad node --stdio`) enable this; unit test
-// fixtures leave it off so the host machine's installed CLIs never join synthetic runtime tests.
+// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, and
+// Antigravity Desktop on macOS) once Listen runs. Production nodes (`personad node --attach` and `personad node --stdio`)
+// enable this; unit test fixtures leave it off so the host machine's installed CLIs and desktop apps never join
+// synthetic runtime tests.
 func (rh *RuntimeHost) EnableAutoCompanions() {
 	rh.autoCompanions = true
 }
@@ -305,7 +313,8 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	}
 	args := []string{filepath.Join(dir, "antigravity", "companion.mjs"),
 		"--socket", rh.dialPath(), "--agy-bin", agyBin, "--no-update", "--parent-stdin",
-		"--native-proxy-file", filepath.Join(filepath.Dir(rh.path), "agy-proxy")}
+		"--native-proxy-file", filepath.Join(filepath.Dir(rh.path), "agy-proxy"),
+		"--companion-source", "builtin"}
 	if instance != "" {
 		args = append(args, "--instance", instance)
 	}
@@ -336,9 +345,8 @@ func (rh *RuntimeHost) agyConnected() bool {
 	if rh.reg == nil {
 		return false
 	}
-	rh.reg.mu.Lock()
-	defer rh.reg.mu.Unlock()
-	return rh.reg.byRuntime(agyRuntimeID) != nil
+	builtin, external := rh.agyPeers(rh.builtinAgyInstance())
+	return builtin != nil || external
 }
 
 func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wake <-chan struct{}) {
@@ -388,9 +396,10 @@ func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wa
 }
 
 func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-chan struct{}) (bool, error) {
-	instance := fmt.Sprintf("builtin-agy-%d-%d", os.Getpid(), agyInstanceSeq.Add(1))
+	instance := fmt.Sprintf("builtin-agy-%d-%d-%s", os.Getpid(), agyInstanceSeq.Add(1), randHex(8))
 	rh.agy.mu.Lock()
 	rh.agy.instance = instance
+	rh.agy.pid = 0
 	rh.agy.bin = agyBin
 	rh.agy.mu.Unlock()
 	defer func() {
@@ -398,6 +407,7 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 		rh.agy.mu.Lock()
 		if rh.agy.instance == instance {
 			rh.agy.instance = ""
+			rh.agy.pid = 0
 			rh.agy.bin = ""
 		}
 		rh.agy.mu.Unlock()
@@ -422,6 +432,11 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 	if err := cmd.Start(); err != nil {
 		return false, fmt.Errorf("start: %w", err)
 	}
+	rh.agy.mu.Lock()
+	if rh.agy.instance == instance {
+		rh.agy.pid = cmd.Process.Pid
+	}
+	rh.agy.mu.Unlock()
 	rh.logger.Printf("agy runtime: running (pid %d, agy %s)", cmd.Process.Pid, agyBin)
 	logged := make(chan struct{})
 	go func() {
@@ -556,6 +571,16 @@ func (c *agyChange) logWait(logger *log.Logger, bin agyBinary) {
 	}
 }
 
+// A missing hash identifies a legacy external companion; only compare when a built-in package is available.
+func (rh *RuntimeHost) outdatedExternalAgy(hello runtimeHello) bool {
+	pkg, err := runtimepkg.Load(agyPackage)
+	if err != nil || pkg == nil || pkg.Hash == "" || hello.CompanionHash == pkg.Hash {
+		return false
+	}
+	rh.logger.Printf("agy runtime: preempting outdated external companion (hash %s) with builtin %s", hello.CompanionHash, pkg.Hash)
+	return true
+}
+
 func (rh *RuntimeHost) agyPeers(instance string) (builtin *runtimeConn, external bool) {
 	rh.reg.mu.Lock()
 	defer rh.reg.mu.Unlock()
@@ -569,7 +594,18 @@ func (rh *RuntimeHost) agyPeers(instance string) (builtin *runtimeConn, external
 		ready, hello := conn.ready, conn.hello
 		conn.mu.Unlock()
 		if ready && hello.Runtime == agyRuntimeID {
-			if hello.Instance != instance {
+			if instance == "" || hello.Instance != instance {
+				if !conn.isDaemon() && rh.outdatedExternalAgy(hello) {
+					conn.mu.Lock()
+					conn.ready = false
+					drop := conn.drop
+					conn.mu.Unlock()
+					conn.peer.Close(errors.New("outdated external agy companion"))
+					if drop != nil {
+						drop()
+					}
+					continue
+				}
 				external = true
 			} else if builtin == nil || conn.serial > builtin.serial {
 				builtin = conn
@@ -662,9 +698,9 @@ func agyFiniteBackground(s proto.Session) bool {
 // (kind agent), the only kinds extractBackground gives a matched call besides schedules.
 func agyIdentifiedFiniteTask(task proto.BackgroundTask) bool {
 	switch task.Kind {
-	case "workflow", "agent":
+	case proto.BackgroundTaskKindWorkflow, proto.BackgroundTaskKindAgent:
 		return true
-	case "shell":
+	case proto.BackgroundTaskKindShell:
 		return task.Command != ""
 	}
 	return false

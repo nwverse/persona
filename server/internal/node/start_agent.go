@@ -230,7 +230,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			}
 			var keys []string
 			if strings.HasPrefix(d.Question, "Do you trust the contents of this directory?") {
-				_, keys = matchStartDialog(codexStartDialogs, text, false)
+				_, keys = matchStartDialog(codexStartDialogs, text, startDialogPolicy{})
 			}
 			if keys != nil {
 				dialogLooks = 0
@@ -273,6 +273,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			n.noteModes(id, "", effort)
 		}
 		n.bindPane(pane, id)
+		n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 		session := n.sessionFor(id, agent)
 		session.Agent = kind
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
