@@ -323,7 +323,7 @@
             },
             "due": {
               "type": "string",
-              "description": "as todo_create; omit: kept/auto"
+              "description": "YYYY-MM-DD[ HH:MM] local, RFC3339 or 2h/3d; omit: kept/auto"
             },
             "continues": {
               "type": "string",
