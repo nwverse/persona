@@ -23,6 +23,7 @@ internal/approval
 internal/archguard
 internal/assistant
 internal/assistant/archiverecovery
+internal/assistant/kbsent
 internal/assistant/kernel
 internal/assistant/repository
 internal/assistant/repositorystore
