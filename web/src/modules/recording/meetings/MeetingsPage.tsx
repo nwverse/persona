@@ -17,6 +17,7 @@ import {
   type Finishing, type MeetingSource, type Recording,
 } from "./recorder";
 import { liveClock, sourceSupport } from "./meeting-parts";
+import { ElsewhereConfirm, ElsewhereRows, useRecordingsElsewhere, type RecordingNow } from "./Elsewhere";
 import { PhotoButton, PhotoStrip, usePhotosOn } from "./LivePhotos";
 
 const SOURCE_KEY = "persona.meetings.source";
@@ -37,6 +38,7 @@ function storedSource(): MeetingSource {
 export function MeetingsPage() {
   const rec = useRecording();
   useEffect(() => void finishKeptMeetings(), []);
+  const others = useRecordingsElsewhere(rec?.id);
   const live = rec && (rec.phase === "starting" || rec.phase === "recording" || rec.phase === "paused");
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -46,7 +48,8 @@ export function MeetingsPage() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-xl flex-col gap-4 px-4 py-5">
           <FinishingNotices />
-          {live ? <LiveMeeting rec={rec} /> : rec && rec.phase !== "failed" ? <EndedMeeting rec={rec} /> : <QuickStart failed={rec?.phase === "failed" ? rec.error : null} />}
+          <ElsewhereRows list={others} />
+          {live ? <LiveMeeting rec={rec} /> : rec && rec.phase !== "failed" ? <EndedMeeting rec={rec} /> : <QuickStart failed={rec?.phase === "failed" ? rec.error : null} others={others} />}
           <MeetingList />
         </div>
       </div>
@@ -84,7 +87,8 @@ function FinishingRow({ f }: { f: Finishing }) {
   );
 }
 
-function QuickStart({ failed }: { failed: string | null }) {
+function QuickStart({ failed, others }: { failed: string | null; others: RecordingNow[] }) {
+  const [elsewhere, setElsewhere] = useState<RecordingNow | null>(null);
   const [title, setTitle] = useState("");
   const [source, setSource] = useState<MeetingSource>(storedSource);
   const [asking, setAsking] = useState(false);
@@ -105,7 +109,9 @@ function QuickStart({ failed }: { failed: string | null }) {
     clearRecording();
     void startRecording(support[source] ? source : "mic", title.trim());
   };
-  const begin = () => (localStorage.getItem(CONSENT_KEY) ? start() : setAsking(true));
+  const consented = () => (localStorage.getItem(CONSENT_KEY) ? start() : setAsking(true));
+  // another device records a meeting now: ask first, so it is not recorded twice by mistake
+  const begin = () => (others.length ? setElsewhere(others[0]) : consented());
   const items: MenuItem[] = SOURCES.map((s) => ({
     key: s, label: t(`recording.meet_source_${s}`), detail: support[s] ? t(`recording.meet_source_${s}_hint`) : t(`recording.meet_source_off_${s}`), icon: s === "mic" ? "mic" : s === "tab" ? "web" : "monitor",
     radio: true, checked: s === source, disabled: !support[s],
@@ -147,6 +153,14 @@ function QuickStart({ failed }: { failed: string | null }) {
           {t("recording.meet_start_meeting")}
         </Button>
       </section>
+      <ElsewhereConfirm
+        other={elsewhere}
+        onClose={() => setElsewhere(null)}
+        onStart={() => {
+          setElsewhere(null);
+          consented();
+        }}
+      />
       <Dialog
         open={asking}
         onClose={() => setAsking(false)}
