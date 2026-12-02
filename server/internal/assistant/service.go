@@ -442,6 +442,7 @@ type Service struct {
 	dtree                     directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                     todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                 todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	categories                todoCategoryBook  // optional to-do organization metadata
 	offers                    routeBook         // route.go: the directions offered for New chats
 	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
 	kb                        kbState           // kb.go

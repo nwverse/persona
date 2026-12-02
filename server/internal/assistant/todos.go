@@ -57,12 +57,13 @@ type TodoAgent struct {
 }
 
 type Todo struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	Notes     string     `json:"notes"`
-	DoneAt    *time.Time `json:"done_at"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	assistantwire.TodoCategoryAssignment            // legacy To-dos read metadata, filled in only for the owner
+	ID                                   string     `json:"id"`
+	Title                                string     `json:"title"`
+	Notes                                string     `json:"notes"`
+	DoneAt                               *time.Time `json:"done_at"`
+	CreatedAt                            time.Time  `json:"created_at"`
+	UpdatedAt                            time.Time  `json:"updated_at"`
 	// Origin: the assistant conversation that opened it as a task; PlanID: the plan it came from (#930,
 	// docs/assistant/unified-entry.md). Empty for a todo made by hand.
 	Origin string `json:"origin,omitempty"`
@@ -662,6 +663,7 @@ func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(T
 
 	if goneSnap != nil {
 		s.todoGonePersist(goneSnap)
+		s.forgetLocalTodoCategory(id)
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
@@ -728,6 +730,7 @@ func (s *Service) insertTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	if err != nil {
 		return Todo{}, err
 	}
+	s.categoryAfterTodoWrite(ctx, out.ID)
 	s.todosChanged(ctx)
 	return out, nil
 }
@@ -1146,6 +1149,7 @@ func hubClosedTask(t *Todo) bool {
 var errTodosUnavailable = errors.New("todos service unavailable")
 
 func (s *Service) todoRoutes() {
+	s.todoCategoryRoutes()
 	s.todoImageRoutes()
 	s.todoRepositoryRoutes()
 	s.workspaceNamingRoutes()
@@ -1195,7 +1199,7 @@ func (s *Service) todoRoutes() {
 				return
 			}
 		}
-		writes := s.trevision.writes.Load()
+		revision := s.trevision.listRevision()
 		ctx := r.Context()
 		isExtension := r.Header.Get(RoleHeader) == roleExtension
 		snapshot, err := s.readTodoList(ctx, true)
@@ -1219,11 +1223,12 @@ func (s *Service) todoRoutes() {
 		var board *assistantwire.TodoBoardProjection
 		var metadata assistantwire.TodoReadMetadata
 		var countRevision string
+		var prefs todoRevisionPrefs
+		var directions map[string]string
 		if !isExtension {
 			metadata = todoReadMetadataOf(cfg)
 			sharedBlockers = p.sharedBlockers()
-			prefs := todoRevisionPrefsOf(cfg)
-			var directions map[string]string
+			prefs = todoRevisionPrefsOf(cfg)
 			if prefs.V2 || !paged {
 				directions = s.todoDirectionLabels(ctx, cfg)
 			}
@@ -1234,13 +1239,10 @@ func (s *Service) todoRoutes() {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 					// client has to parse; it does not silently create a second, smaller set of board totals.
 					board = s.todoBoardOf(ctx, list, p, directions, prefs.FoldChildren, counts)
-					if writes == s.trevision.writes.Load() {
-						countRevision = s.todoCountRevision(writes, cfg, board.Counts)
+					if revision.rows == s.trevision.writes.Load() {
+						countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
 					}
 				}
-			}
-			if !paged {
-				s.tagTodoRevision(w, writes, p, prefs, directions)
 			}
 		}
 		var closedNext string
@@ -1248,9 +1250,13 @@ func (s *Service) todoRoutes() {
 		if boundedClosed {
 			list, closedNext, closedHasMore = boundedTodoList(list, closedLimit)
 		}
+		categoriesRead := !fullRole(r) || s.decorateTodoCategories(ctx, list)
 		if paged {
 			writeTodoPage(w, list, p, sharedBlockers, limit, after)
 			return
+		}
+		if !isExtension && categoriesRead {
+			s.tagTodoRevision(w, revision, p, prefs, directions)
 		}
 		apierr.WriteJSON(w, todosList{
 			TodoReadMetadata: metadata,
@@ -1375,6 +1381,9 @@ func (s *Service) todoRoutes() {
 		if core {
 			s.writeTaskReply(w, resTodo)
 			return
+		}
+		if fullRole(r) {
+			s.decorateTodoCategory(r.Context(), &resTodo)
 		}
 		apierr.WriteJSON(w, map[string]any{"todo": resTodo})
 	})
@@ -1535,6 +1544,9 @@ func (s *Service) todoRoutes() {
 		if taskItemRequest(r) {
 			s.writeTaskReply(w, resTodo)
 			return
+		}
+		if fullRole(r) {
+			s.decorateTodoCategory(ctx, &resTodo)
 		}
 		apierr.WriteJSON(w, s.todoWriteReply(ctx, id, observation, &resTodo))
 	})

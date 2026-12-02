@@ -3091,6 +3091,16 @@ Claude Code's AskUserQuestion, the assistant's ask_user and Codex's questions.
   review as not answered, and its main button opens the card at that question with every answer kept.
 - **The plan pill folds** while a card asks something, so it never sits over the card's buttons.
 
+### Smart Categories on Web To-dos
+
+Smart Categories (#21001) serve people organizing to-dos that span several areas of their life. An empty category list
+keeps the To-dos toolbar and detail as before. **Manage categories** opens a lazily loaded Dialog from the list's existing
+grouping menu. Rules and AI hints expand inside that dialog. This keeps the settings available without adding a toolbar
+button on a fresh install. With saved categories, a tag pill filters the list alongside its ownership choices. **By
+category** reuses folding sections and keeps **Uncategorized** last. The detail pill changes just this to-do and offers
+**Save as rule** after a manual correction. Category management, filtering and the detail pill use the existing menu,
+form, focus and light/dark tokens. [The To-dos contract](../assistant/todos.md#smart-categories) owns matching and locks.
+
 ### 4.12 Keyboard in web lists and forms
 
 For people who work from the keyboard on the web (web audit, 2026-11-14). Every list-and-detail page and every form
