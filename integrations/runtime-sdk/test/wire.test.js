@@ -175,3 +175,31 @@ test('call() with params that cannot be encoded rejects at once and leaves nothi
   assert.equal(await answered, 'sent')
   assert.equal(peer.pending.size, 0)
 })
+
+test('a newline-terminated line longer than maxLine closes the peer without dispatching it', async () => {
+  const short = eventLine({ s: 'short' }) + '\n'
+  const huge = eventLine({ s: 'y'.repeat(100) }) + '\n'
+  for (const chunks of [[short + huge], [short, huge.slice(0, 40), huge.slice(40)]]) {
+    const sock = fakeSocket()
+    const seen = []
+    const peer = new Peer(sock, { maxLine: 64, onEvent: (_event, params) => seen.push(params.s) })
+    for (const chunk of chunks) sock.emit('data', chunk)
+    assert.deepEqual(seen, ['short'])
+    assert.equal(peer.closed, true)
+    assert.equal((await peer.done).message, 'line too long')
+    assert.equal(sock.destroyed, true)
+  }
+})
+
+test('call() rejects and clears pending state when socket.write throws synchronously', async () => {
+  const sock = fakeSocket()
+  sock.write = () => { throw new Error('broken pipe') }
+  const peer = new Peer(sock)
+  await assert.rejects(peer.call('session.send', { text: 'hi' }, { timeoutMs: 5000 }), (err) => {
+    assert.ok(err instanceof RpcError)
+    assert.equal(err.code, 'closed')
+    assert.match(err.message, /broken pipe/)
+    return true
+  })
+  assert.equal(peer.pending.size, 0)
+})
