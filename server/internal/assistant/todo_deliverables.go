@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A read-only, task-bound fallback for artifacts absent from the criterion ledger.
@@ -75,7 +76,7 @@ func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) t
 			}
 			if text != "" {
 				a := bound[0]
-				out.Sources = []assistantwire.TodoClosingProducts{{Text: text, MachineID: a.MachineID, SessionID: a.SessionID, Cwd: a.Cwd}}
+				out.Sources = []assistantwire.TodoClosingProducts{{Text: text, MachineID: wireids.MachineID(a.MachineID), SessionID: wireids.SessionID(a.SessionID), Cwd: a.Cwd}}
 				return out
 			}
 		}
@@ -99,7 +100,7 @@ func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) t
 			continue
 		}
 		if text := readSourceReply(ctx, busTranscript{s: s, machine: a.MachineID, session: a.SessionID}, words); text != "" {
-			out.Sources = append(out.Sources, assistantwire.TodoClosingProducts{Text: text, MachineID: a.MachineID, SessionID: a.SessionID, Cwd: a.Cwd})
+			out.Sources = append(out.Sources, assistantwire.TodoClosingProducts{Text: text, MachineID: wireids.MachineID(a.MachineID), SessionID: wireids.SessionID(a.SessionID), Cwd: a.Cwd})
 		}
 	}
 	return out

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import type { Todo } from "../../lib/todos";
+import { machineID } from "../../lib/ids-wire";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
 const mocks = vi.hoisted(() => ({ send: vi.fn(), put: vi.fn() }));
 vi.mock("../../lib/ops", () => ({ apiOp: mocks.send }));
@@ -30,10 +31,10 @@ it("explains an old observation and retries a failed task-bound read", async () 
 });
 
 it("falls back from a failed screenshot to one caption and keeps the file action", async () => {
- const todo:Todo={id:"demo",title:"Preview",created_at:"",updated_at:"",agents:[{machine_id:"box",session_id:"worker",linked_at:""}]};
+ const todo:Todo={id:"demo",title:"Preview",created_at:"",updated_at:"",agents:[{machine_id:"box",session_id: "worker",linked_at:""}]};
  const host=document.createElement("div");document.body.append(host);const root=createRoot(host);
  try {
-  await act(async()=>root.render(<AcceptanceEvidence todo={todo} entry={{criterion:"Preview",mark:"open",artifacts:[{kind:"image",machine_id:"box",path:"/tmp/example.png",label:"Screenshot"}]}}/>));
+  await act(async()=>root.render(<AcceptanceEvidence todo={todo} entry={{criterion:"Preview",mark:"open",artifacts:[{kind:"image",machine_id: machineID("box"),path:"/tmp/example.png",label:"Screenshot"}]}}/>));
   await act(async()=>host.querySelector("img")!.dispatchEvent(new Event("error")));
   expect(host.querySelector("img")).toBeNull();
   expect(host.textContent).toBe("Screenshot");

@@ -19,7 +19,7 @@ func (s *Service) observeCriterionDeployment(ctx context.Context, build, hub str
 	}
 	s.todos.mu.RUnlock()
 	list := s.deployedListFor(hub)
-	states := map[string]string{}
+	states := map[string]assistantwire.CriterionObservedState{}
 	reads := 0
 	for _, task := range tasks {
 		for _, artifact := range registeredDeliverables(task) {

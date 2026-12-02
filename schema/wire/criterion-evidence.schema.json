@@ -19,6 +19,20 @@
       ],
       "x-enum": "closed"
     },
+    "CriterionObservedState": {
+      "type": "string",
+      "description": "A provider observation of a PR or checked deployment. Unknown future values stay raw on older peers.",
+      "enum": [
+        "unknown",
+        "review",
+        "merged",
+        "closed",
+        "conflicts",
+        "included",
+        "not_in"
+      ],
+      "x-enum": "closed"
+    },
     "CriterionArtifact": {
       "type": "object",
       "required": [
@@ -36,7 +50,8 @@
           "type": "string"
         },
         "machine_id": {
-          "type": "string"
+          "type": "string",
+          "x-id": "MachineID"
         },
         "label": {
           "type": "string"
@@ -57,7 +72,7 @@
           "type": "string"
         },
         "observed_state": {
-          "type": "string"
+          "$ref": "#/$defs/CriterionObservedState"
         },
         "observed_at": {
           "type": "string"
@@ -127,10 +142,12 @@
       "additionalProperties": false,
       "properties": {
         "machine_id": {
-          "type": "string"
+          "type": "string",
+          "x-id": "MachineID"
         },
         "session_id": {
-          "type": "string"
+          "type": "string",
+          "x-id": "SessionID"
         },
         "text": {
           "type": "string"

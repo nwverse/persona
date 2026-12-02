@@ -11,6 +11,10 @@ A manager handler is not reachable through the hub until its pattern is in `assi
 refresh beside criterion review, keep its route-scope snapshot full-device-only, and test the real hub-to-manager
 relay as well as the manager handler. A component refresh test alone cannot catch a missing relay registration.
 
+Evidence IDs and observed states belong to the wire schema: use shared `x-id` definitions and a named closed state
+set, then regenerate the Go and TypeScript contracts. Check legacy JSON bytes, omitted fields and unknown future
+observation round trips before updating callers; adding a weak-type exception does not repair the contract.
+
 ## Inbox handoff previews need their item identity across a reload (#20746)
 
 A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.

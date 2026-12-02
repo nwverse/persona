@@ -44,7 +44,7 @@ func TestZeroCriteriaGoalProductObservationsSurviveRestart(t *testing.T) {
 			if before.GoalReview == nil || len(before.GoalReview.Artifacts) != 1 || before.GoalReview.Artifacts[0].Stale {
 				t.Fatalf("goal-only %s observation missing before restart: %+v", kind, before.GoalReview)
 			}
-			wantState := "unknown"
+			wantState := assistantwire.CriterionObservedStateUnknown
 			if kind == "pr" {
 				wantState = "merged"
 			}
