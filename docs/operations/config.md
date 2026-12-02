@@ -770,9 +770,10 @@ Use a fixed domain to find the hub after reconnecting changes its IPv6 prefix (`
 - `record`: full domain name.
 - `domain`: registered DNS zone for `alidns` (use the same value as `record` for the zone apex `@`).
 - `token_file`: a file containing only the provider credential (`<token>` for `cloudflare` / `webhook`, `<access_key_id>:<access_key_secret>` for `alidns`), must be a regular file with 0600 permissions. Credentials do not go into hub.json.
+- `ipv4_interfaces`: optional ordered list of local interface selectors to publish as the IPv4 `A` record, in priority order. Each entry is an exact interface name (for example `"wg0"`, `"en0"`) or a non-empty prefix ending with `*` (for example `"utun*"`, `"tailscale*"`). Virtual/tunnel interfaces named here are included; loopback, link-local, unspecified, multicast, documentation, reserved, down, and deprecated/expired addresses are skipped. Within the highest-priority matching selector, an already published IPv4 is kept while it remains eligible; when a higher-priority interface recovers, it takes precedence. Omit this field to leave local IPv4 discovery off.
 - **Which addresses are published**:
   - IPv6 follows the same rules as the candidate list: only stable local global IPv6 addresses; an already published address is kept as long as it remains stable.
-  - IPv4 is published only if a public IPv4 was explicitly entered in `public.advertise`: a locally visible IPv4 does not prove public inbound reachability.
+  - IPv4 is read from `ipv4_interfaces` when configured (falling back to any explicit public IPv4 literal in `public.advertise` if none of the listed interfaces has an eligible IPv4). When `ipv4_interfaces` is omitted, IPv4 is published only if a public IPv4 was explicitly entered in `public.advertise`: a locally visible IPv4 does not prove public inbound reachability.
 - **When it updates**: once at startup, then whenever addresses change. Failures back off exponentially from 1 second, capped at 5 minutes. Logs record only the failure reason, not the token, URL, or response content.
 - **It only updates DNS**: it neither opens a listener nor allows firewall traffic. To make the App use the domain, also put the HTTPS URL including its TLS port in `public.advertise`; only then does it appear in the candidate list and the QR code's `alt`.
 
