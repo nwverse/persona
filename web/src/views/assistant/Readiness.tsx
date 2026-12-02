@@ -9,7 +9,7 @@ import { canAddComputer, canConfirmComputer, pendingToConfirm } from "../../lib/
 import { mainConversationMachine } from "../../lib/feed-cache";
 import { requestModelPicker } from "../../lib/model-switch";
 import {
-  blockingStep, readinessChanged, refreshReadiness, retryWhileBlocked, runAction, sendLabel, stepActions, useReadiness, type CodedFailure,
+  blockingStep, readinessChanged, refreshReadiness, retryWhileBlocked, runAction, sendLabel, stepActions, useReadiness,
   type HelpTopic, type Readiness, type ReadinessStep,
 } from "../../lib/readiness";
 import { navigate } from "../../lib/router";
