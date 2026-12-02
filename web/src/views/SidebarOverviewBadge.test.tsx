@@ -74,6 +74,9 @@ describe("sidebar count explanations", () => {
     expect(badge(home)?.className).toContain("text-attention");
 
     const inboxSaid = t("sidebar.inbox_badge_title", { count: 1 });
+    const verificationEntry = { en: "task verification is in To-dos", "zh-Hans": "任务验收请到「待办」中查看「待你验收」", ja: "タスクの確認は「ToDo」の「あなたの確認待ち」へ" };
+    expect(inboxSaid).toContain(verificationEntry[lang]);
+    expect(inboxSaid).not.toContain(page);
     const inbox = link("/inbox");
     expect(inbox.title).toBe(inboxSaid);
     expect(inbox.querySelector(".sr-only")?.textContent).toBe(inboxSaid);

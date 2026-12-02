@@ -2948,7 +2948,7 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
 
 **Personal verification** (#10047): a supervisor's `accepted` review with `user_check: true` is not a completed
 to-do. Reuse the review chip and caution tone for **Awaiting your verification** (zh-Hans **待你验收**, ja
-**あなたの確認待ち**), keep one actionable home in Needs you, and count it as open Waiting on you even when deployed.
+**あなたの確認待ち**). Optional verification uses the calm To verify layer (#15680/#15638), not the urgent Needs you count. The task stays open in To-dos. Tool receipts and Inbox guidance must name To-dos and Awaiting your verification (#21149), rather than promise that the Inbox Needs you filter or Overview contains it.
 The existing Agent state column continues to describe the Agent, not the task. Only the owner's Pass completes the
 task; change feedback returns it to ongoing work and invalidates that verification round. Reuse the existing
 verification card, Pass action and chat feedback path; no new setting, component, group or polling loop.
