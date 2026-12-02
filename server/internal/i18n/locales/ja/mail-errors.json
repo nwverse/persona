@@ -15,5 +15,11 @@
   "move_unknown": "メールサーバーから移動の結果を確認できませんでした。両方のメールボックスを更新し、メールの場所を確認してからもう一度お試しください。",
   "move_approval_required": "メールの移動には承認が必要です。",
   "move_no_subject": "件名なし",
-  "move_summary": "{account} のメールを {source} から {target} に移動\n件名：{subject}"
+  "move_summary": "{account} のメールを {source} から {target} に移動\n件名：{subject}",
+  "move_unknown_sender": "差出人不明",
+  "move_batch_summary_one": "{account} の 1 通のメールを {source} から {target} に移動",
+  "move_batch_summary": "{account} の {count} 通のメールを {source} から {target} に移動",
+  "move_batch_summary_one_skipped": "{account} の 1 通のメールを {source} から {target} に移動（見つからない {missing} 通をスキップ）",
+  "move_batch_summary_skipped": "{account} の {count} 通のメールを {source} から {target} に移動（見つからない {missing} 通をスキップ）",
+  "move_batch_more": "…ほか {count} 通は省略"
 }
