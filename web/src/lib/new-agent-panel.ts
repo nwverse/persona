@@ -3,7 +3,7 @@
 // panel's providers, each led by its "Default" row (no model sent: the model settings' model where the launcher is
 // theirs, else the launcher's own), the profile's Agent presets, the setup that runs now, what a pick puts in the form
 // and what the pill says. Pure: views/NewAgentModel.tsx draws it, views/NewAgent.tsx holds the form.
-import { passthroughModelProviders, reconcileCatalogModelEdges, type ExecutionCatalog } from "./execution";
+import { passthroughModelProviders, type ExecutionCatalog } from "./execution";
 import { localizeModelDescription } from "./model-copy";
 import { t } from "../i18n";
 import { agentId, providerAgent } from "./agent-kind";
@@ -169,7 +169,6 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     return p;
   });
   providers.push(...passthroughModelProviders(catalog, machine));
-  providers = reconcileCatalogModelEdges(providers, catalog);
   // a provider left out on this computer (#8109: its own-service rule, where Claude Code is signed in) is listed off,
   // with why, after the ones that start here: the panel says it rather than leaving it missing
   for (const u of unavailable) {
