@@ -133,3 +133,16 @@ it.each([false, true])("settles a five-comment reply before dense supervision pu
   expect(host.textContent?.match(/Synthetic quote [1-5]/g)).toHaveLength(5);
   expect(host.textContent).not.toContain("未返回正文");
 });
+
+it("keeps immediate feedback when repeating the last untagged message before its new echo arrives", async () => {
+  const text = "Continue";
+  transcript.items = [{ id: "older#0", seq: 1, role: "user", kind: "text", text, ts: new Date().toISOString() }];
+  captured.session = { ...captured.session, state: "unread", status: "done" };
+  const render = () => root.render(<ChatView mid="hub" sid="c1" inPage />);
+  await act(async () => render());
+  await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+  expect(host.querySelectorAll("[data-user-bubble]:not([data-items])")).toHaveLength(1);
+  transcript.items = [...transcript.items, { id: "newer#0", seq: 2, role: "user", kind: "text", text, ts: new Date().toISOString() }];
+  await act(async () => render());
+  expect(host.querySelectorAll("[data-user-bubble]:not([data-items])")).toHaveLength(0);
+});
