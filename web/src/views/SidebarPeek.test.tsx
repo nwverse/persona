@@ -27,7 +27,7 @@ beforeEach(() => {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  act(() => root.render(<SidebarPeek onClose={onClose}>{(shown) => <span data-shown={shown}>sidebar</span>}</SidebarPeek>));
+  act(() => root.render(<SidebarPeek onClose={onClose}><span data-sidebar-content>sidebar</span></SidebarPeek>));
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -37,11 +37,12 @@ afterEach(() => {
 
 describe("SidebarPeek", () => {
   it("opens after a rest on the rail, stays while the pointer is on it or on a menu it opened, and closes a moment after leaving", () => {
-    expect(panel()!.style.visibility).toBe("hidden");
+    // drawn from the start, all but transparent and let through until it unfolds
+    expect([panel()!.style.opacity, panel()!.style.pointerEvents]).toEqual(["0.001", "none"]);
+    expect(host.querySelector("[data-sidebar-content]")).not.toBeNull();
     move(rail);
     act(() => vi.advanceTimersByTime(PEEK_OPEN_MS));
-    expect(panel()!.style.visibility).toBe("");
-    expect(host.querySelector("[data-shown]")!.getAttribute("data-shown")).toBe("true");
+    expect([panel()!.style.opacity, panel()!.style.pointerEvents]).toEqual(["", ""]);
     move(menu);
     act(() => vi.advanceTimersByTime(PEEK_CLOSE_MS * 3));
     expect(onClose).not.toHaveBeenCalled();
@@ -52,7 +53,7 @@ describe("SidebarPeek", () => {
     expect(onClose).not.toHaveBeenCalled();
     move(page);
     act(() => vi.advanceTimersByTime(PEEK_CLOSE_MS));
-    expect(onClose).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledWith(false);
   });
 
   it("opens nothing for a pass over the rail", () => {
@@ -66,7 +67,7 @@ describe("SidebarPeek", () => {
     act(() => vi.advanceTimersByTime(PEEK_OPEN_MS));
     menu.remove();
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true })));
-    expect(onClose).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledWith(true); // and stays folded while the pointer is still on the rail (App.tsx)
     expect(pageEsc).not.toHaveBeenCalled();
     window.removeEventListener("keydown", pageEsc);
   });
