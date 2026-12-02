@@ -63,7 +63,7 @@ underCard.line = ruleLine;
 import { SentLine } from "./Sent";
 import { feedWake, HandoffCard, HandoffCards, planTaskTodo, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
 import {  useShownManager } from "../../lib/manager-choice";
-import { underCard } from "../chat/Interactions";
+import { underCard } from "../chat/under-card";
 import type { RuleCard } from "../../lib/rule-suggestion";
 import { stateOf } from "../../lib/format";
 import { formatDate, t } from "../../i18n";

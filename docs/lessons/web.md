@@ -1803,6 +1803,14 @@ its pending bubble, never in the previous persisted answer's slot, and retain it
 Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
 misses this ordering and can pass while the deployed page still replaces the previous translation.
 
+## Async chat creation checks the conversation, not the URL (#19455)
+
+A query, fragment or session-to-tab normalization can change the address while the same chat stays open.
+After creating a continuation, compare the source conversation identity before navigating; preserve a deliberate
+move elsewhere and offer an explicit Open new chat action so the created conversation stays reachable.
+Assistant chats also render on `/tracks/<slug>/<sid>`: include that route in the identity check and test both
+an unchanged track address and navigation away while creation is pending.
+
 ## A comment's selection can start outside its reply wrapper (#19560)
 
 A DOM Range whose start or end is on a parent element can still select only one reply. Resolve the selected child at

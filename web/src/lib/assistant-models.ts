@@ -9,7 +9,7 @@ import { executionProviderId, isExecutionProviderId, parseExecutionProviderId } 
 // code: the panel's own data is lib/assistant-panel.ts, loaded with the panel.
 import { agentId, isMarked, providerAgent, sessionAgent } from "./agent-kind";
 import { explicitLauncherModel } from "./compatibility";
-import { conversationKey, launcherOffered, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, type AssistantLauncher } from "./assistant-chat";
+import { conversationKey, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, type AssistantLauncher } from "./assistant-chat";
 import { effortOfModel, type LauncherDefault } from "./launcher-models";
 import { providerTitle } from "./provider-names";
 import { currentModelRow, pillModel, sessionModelHost, type AssistantLaunchers, type ModelList, type PillView } from "./session-models";
@@ -202,11 +202,10 @@ export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | unde
     const effort = sessionEffort(model);
     return { provider, model, effort: c.isMain ? def?.effort || effort : effort ?? (def?.effort || undefined), ...speed, source: "default" };
   }
-  // a launcher the list no longer offers is not what the next message runs on: the hub moves the chat to the assistant's
+  // The catalog lists launchers for new Assistant chats. An existing chat can run an Inbox-only or hidden launcher.
   const actual = sessionActualLauncher(s);
-  const candidate = s.launcher || actual;
-  const own = candidate && (launcherOffered(info?.launchers ?? null, candidate) || (!info && actual)) ? candidate : undefined;
-  return { provider: own || c.config || "claude", model: own ? s.model : undefined, effort: s.effort, ...speed, source: "own" };
+  if (!actual && c.config && canonicalLauncher(c.config) !== "claude") return { provider: c.config, source: "own" };
+  return { provider: actual || c.config || "claude", model: s.model, effort: s.effort, ...speed, source: "own" };
 }
 
 /** What the pill draws: the launcher (its name for people), the model as its list names it (none set: its default entry,
