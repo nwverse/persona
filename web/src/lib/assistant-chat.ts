@@ -39,9 +39,8 @@ export function runsAssistant(l: AssistantLauncher): boolean {
   return !agent || agent === "claude" || agent === "codex";
 }
 
-/** Whether the assistant's launcher list offers name. A list not loaded yet (null) offers everything: nothing is dropped
- *  on a guess. A loaded list, empty included, offers only its entries and plain claude: a pick it doesn't offer would be
- *  refused, and a conversation left on one moves to the main chat's. */
+/** Whether the Assistant picker offers a launcher for a new pick. Until the list loads, keep the pending pick.
+ *  A loaded list, empty included, offers its entries and plain Claude. */
 export function launcherOffered(list: AssistantLauncher[] | null | undefined, name?: string): boolean {
   return !name || name === "claude" || !list || list.some((l) => l.name === name);
 }

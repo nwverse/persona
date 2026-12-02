@@ -896,25 +896,35 @@ extension ChatLines {
         feed.filter { $0.kind != .receipt && $0.kind != .report && $0.kind != .review }
     }
 
+    /// When the oldest loaded transcript item happened (mirrors Web `loadedFrom` in `web/src/lib/feed.ts`); nil when
+    /// no loaded item carries a meaningful timestamp.
+    static func loadedFrom<S: Sequence>(_ items: S) -> Date? where S.Element == Item {
+        items.lazy.compactMap(\.ts).first(where: \.isMeaningful)
+    }
+
     /// The lines with what the hub added to an assistant conversation (docs/assistant/unified-entry.md) among them: an item
     /// goes at the end of the exchange it happened in — before the first message sent after it — so a plan card or a
     /// receipt follows the answer of its turn instead of splitting it; what came after the last message goes last.
-    static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem]) -> [ChatLine] {
-        guard !feed.isEmpty else { return lines }
+    /// `earliest`: while older transcript pages are still unloaded (`hasMore`), the time of the oldest loaded item
+    /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
+    /// newest window.
+    static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil) -> [ChatLine] {
+        let shown = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+        guard !shown.isEmpty else { return lines }
         var out: [ChatLine] = []
-        out.reserveCapacity(lines.count + feed.count)
+        out.reserveCapacity(lines.count + shown.count)
         var next = 0
         for line in lines {
             if let at = inputTime(line) {
-                while next < feed.count, feed[next].at < at {
-                    out.append(.feed(feed[next]))
+                while next < shown.count, shown[next].at < at {
+                    out.append(.feed(shown[next]))
                     next += 1
                 }
             }
             out.append(line)
         }
-        while next < feed.count {
-            out.append(.feed(feed[next]))
+        while next < shown.count {
+            out.append(.feed(shown[next]))
             next += 1
         }
         return out
@@ -922,8 +932,9 @@ extension ChatLines {
 
     /// The hidden rounds and their feed cards in transcript order. A quiet header has no top-level user input for
     /// `mergeFeed` to place against, so Background activity compares the round's own first timestamp instead.
-    static func mergeActivityFeed(_ lines: [ChatLine], _ feed: [FeedItem]) -> [ChatLine] {
-        guard !feed.isEmpty else { return lines }
+    static func mergeActivityFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil) -> [ChatLine] {
+        let shown = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+        guard !shown.isEmpty else { return lines }
         func start(_ line: ChatLine) -> Date? {
             switch line.content {
             case .supervision(_, let trace, _, _): return trace.flatMap(Self.lineItems).compactMap(\.ts).min()
@@ -935,15 +946,15 @@ extension ChatLines {
         var next = 0
         for line in lines {
             if let at = start(line) {
-                while next < feed.count, feed[next].at < at {
-                    out.append(.feed(feed[next]))
+                while next < shown.count, shown[next].at < at {
+                    out.append(.feed(shown[next]))
                     next += 1
                 }
             }
             out.append(line)
         }
-        while next < feed.count {
-            out.append(.feed(feed[next]))
+        while next < shown.count {
+            out.append(.feed(shown[next]))
             next += 1
         }
         return out
