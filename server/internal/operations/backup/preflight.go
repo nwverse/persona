@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // ControlledRestoreBudget reads database size and checks the role used by the existing restore path. That path
@@ -13,26 +15,39 @@ func ControlledRestoreBudget(ctx context.Context, targets ...Target) (int64, err
 	b := newPostgresBackend()
 	var total int64
 	for _, target := range targets {
-		conn, err := b.admin(ctx, target, target.Database)
+		size, err := controlledRestoreBudget(ctx, b, target)
 		if err != nil {
 			return 0, err
-		}
-		var size int64
-		var canRestore bool
-		err = conn.QueryRow(ctx, `SELECT pg_database_size($1), NOT pg_is_in_recovery()
-			AND current_setting('transaction_read_only') = 'off'
-			AND EXISTS (SELECT FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreatedb))`, target.Database).
-			Scan(&size, &canRestore)
-		closeConn(ctx, conn)
-		if err != nil {
-			return 0, err
-		}
-		if !canRestore {
-			return 0, errors.New("restore requires a writable primary and a role allowed to create a database")
 		}
 		total += size
 	}
 	return total, nil
+}
+
+func controlledRestoreBudget(ctx context.Context, b *postgresBackend, target Target) (int64, error) {
+	conn, err := b.admin(ctx, target, target.Database)
+	if err != nil {
+		return 0, err
+	}
+	defer closeConn(ctx, conn)
+	return restoreBudgetOn(ctx, conn, target.Database)
+}
+
+func restoreBudgetOn(ctx context.Context, conn *pgx.Conn, database string) (int64, error) {
+	var size int64
+	var canRestore bool
+	err := conn.QueryRow(ctx, `SELECT pg_database_size(d.oid), NOT pg_is_in_recovery()
+		AND current_setting('transaction_read_only') = 'off'
+		AND (r.rolsuper OR (r.rolcreatedb AND pg_has_role(d.datdba, 'USAGE')))
+		FROM pg_database d, pg_roles r WHERE d.datname = $1 AND r.rolname = current_user`, database).
+		Scan(&size, &canRestore)
+	if err != nil {
+		return 0, err
+	}
+	if !canRestore {
+		return 0, errors.New("restore requires a writable primary and a role allowed to create and rename the database")
+	}
+	return size, nil
 }
 
 // ControlledBackupSpace examines the filesystem that would hold the archive. The destination may not exist yet.
