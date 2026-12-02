@@ -73,15 +73,16 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
   }, [highlightsOn]);
   const interactions = useStore((s) => s.interactions);
   const sessionPendingCount = useMemo(
-    () => (highlightsOn ? interactions.filter((ix) => ix.machine_id === mid && ix.session_id === sid && !ix.folded_under && !ix.folded_side).length : 0),
+    () => (highlightsOn ? interactions.filter((ix) => ix.machine_id === mid && ix.session_id === sid && !ix.folded_under && !ix.folded_side && !ix.delegating && !ix.mirror_of).length : 0),
     [highlightsOn, interactions, mid, sid],
   );
-  const prevPendingCount = useRef(sessionPendingCount);
+  const sessionKey = `${mid}/${sid}`;
+  const prevPending = useRef({ key: sessionKey, count: sessionPendingCount });
   useEffect(() => {
-    const prev = prevPendingCount.current;
-    prevPendingCount.current = sessionPendingCount;
-    if (highlightsOn && prev > sessionPendingCount) refresh();
-  }, [highlightsOn, sessionPendingCount, refresh]);
+    const prev = prevPending.current;
+    prevPending.current = { key: sessionKey, count: sessionPendingCount };
+    if (highlightsOn && prev.key === sessionKey && prev.count > sessionPendingCount) refresh();
+  }, [highlightsOn, sessionKey, sessionPendingCount, refresh]);
 
   const overlayItems = useMemo(() => (live ? [...items, ...live.items] : items), [items, live]);
   const ticks = useMemo(() => {
