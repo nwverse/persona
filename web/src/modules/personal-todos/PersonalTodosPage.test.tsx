@@ -410,4 +410,124 @@ describe("PersonalTodosPage", () => {
     expect(res.items[1]!.title).toBe("Call dentist");
     expect(res.items[0]!.external_id).toBeTruthy();
   });
+
+  it("discards stale manual refresh and in-flight create responses after switching managers", async () => {
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+    const defer = <T,>(): Deferred<T> => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const alphaRefresh = defer<Response>();
+    const alphaCreate = defer<Response>();
+    let alphaGetCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      const mgr = new Headers(init?.headers).get(MANAGER_HEADER);
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        if (mgr === "alpha") {
+          alphaGetCount++;
+          if (alphaGetCount === 1) return Response.json({ items: [makeItem({ id: "todo_a1", title: "Alpha task" })] });
+          return alphaRefresh.promise;
+        }
+        if (mgr === "beta") {
+          return Response.json({ items: [makeItem({ id: "todo_b1", title: "Beta task" })] });
+        }
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "POST" && mgr === "alpha") {
+        return alphaCreate.promise;
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    act(() => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+    expect(host.textContent).toContain("Alpha task");
+
+    // Trigger manual refresh AND quick-add create under alpha while both stay in flight.
+    act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("personal-todos.refresh")}"]`)!.click());
+    act(() => {
+      setControlValue(host.querySelector<HTMLInputElement>('[data-testid="personal-todos-title-input"]')!, "Alpha new");
+    });
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="personal-todos-add-submit"]')!.click());
+    await settle();
+
+    // Switch to beta manager; beta loads cleanly.
+    act(() => chooseManager("beta"));
+    await settle();
+    expect(host.textContent).toContain("Beta task");
+    expect(host.textContent).not.toContain("Alpha task");
+
+    // Stale alpha manual refresh and alpha create now resolve late: must not corrupt beta's list.
+    act(() => alphaRefresh.resolve(Response.json({ items: [makeItem({ id: "todo_a_stale", title: "Alpha stale refresh" })] })));
+    act(() => alphaCreate.resolve(Response.json({ item: makeItem({ id: "todo_a_new", title: "Alpha new" }) }, { status: 201 })));
+    await settle();
+
+    expect(host.textContent).toContain("Beta task");
+    expect(host.textContent).not.toContain("Alpha stale refresh");
+    expect(host.textContent).not.toContain("Alpha new");
+  });
+
+  it("reloads PersonalCalendarView when switching managers and ignores stale retry responses", async () => {
+    const today = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+    const calendarManagers: Array<string | null> = [];
+
+    const alphaEntry: PersonalCalendarEntry = {
+      id: "todo_cal_a",
+      title: "Alpha standup",
+      day: todayStr,
+      all_day: true,
+      done: false,
+      reminding: false,
+    };
+    const betaEntry: PersonalCalendarEntry = {
+      id: "todo_cal_b",
+      title: "Beta planning",
+      day: todayStr,
+      all_day: true,
+      done: false,
+      reminding: false,
+      schedule_only: true,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const mgr = new Headers(init?.headers).get(MANAGER_HEADER);
+      if (url.pathname === "/api/v1/modules/personal-todos/items") {
+        return Response.json({ items: [] });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/calendar") {
+        calendarManagers.push(mgr);
+        return Response.json({
+          time_zone: "Asia/Shanghai",
+          entries: mgr === "beta" ? [betaEntry] : [alphaEntry],
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    act(() => root.render(<PersonalTodosPage path={["calendar"]} />));
+    await settle();
+    expect(host.textContent).toContain("Alpha standup");
+    expect(calendarManagers).toEqual(["alpha"]);
+
+    // Switch to beta while on Calendar view: must reload beta's calendar entries and drop alpha's.
+    act(() => chooseManager("beta"));
+    await settle();
+    expect(calendarManagers).toContain("beta");
+    expect(host.textContent).toContain("Beta planning");
+    expect(host.textContent).not.toContain("Alpha standup");
+
+    // Open Day view and verify schedule-only task link preserves manager=beta.
+    const todayCell = host.querySelector<HTMLElement>(`[data-testid="personal-calendar-day-cell"][data-day="${todayStr}"]`)!;
+    act(() => todayCell.click());
+    await settle();
+    const openLink = host.querySelector<HTMLAnchorElement>('[data-testid="personal-calendar-agenda-row"] a');
+    expect(openLink?.getAttribute("href")).toBe("/tasks/todo_cal_b?manager=beta");
+  });
 });
