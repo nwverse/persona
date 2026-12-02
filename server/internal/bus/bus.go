@@ -216,14 +216,26 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if len(c.wbuf) > 0 {
 		i := bytes.IndexByte(rest, '\n')
 		if i < 0 {
+			if err := c.checkLimit(int64(len(c.wbuf)) + int64(len(rest))); err != nil {
+				c.dropLine()
+				return 0, err
+			}
 			c.wbuf = append(c.wbuf, rest...)
 			return len(p), nil
 		}
-		c.wbuf = append(c.wbuf, rest[:i]...)
-		err := c.send(c.wbuf)
-		c.dropLine()
-		if err != nil {
-			return 0, err
+		if len(bytes.TrimSpace(c.wbuf)) == 0 && len(bytes.TrimSpace(rest[:i])) == 0 {
+			c.dropLine()
+		} else {
+			if err := c.checkLimit(int64(len(c.wbuf)) + int64(i)); err != nil {
+				c.dropLine()
+				return 0, err
+			}
+			c.wbuf = append(c.wbuf, rest[:i]...)
+			err := c.send(c.wbuf)
+			c.dropLine()
+			if err != nil {
+				return 0, err
+			}
 		}
 		rest = rest[i+1:]
 	}
@@ -233,20 +245,32 @@ func (c *Conn) Write(p []byte) (int, error) {
 			break
 		}
 		if err := c.send(rest[:i]); err != nil {
-			return 0, err
+			return len(p) - len(rest), err
 		}
 		rest = rest[i+1:]
 	}
-	c.wbuf = append(c.wbuf, rest...)
+	if len(rest) > 0 {
+		if err := c.checkLimit(int64(len(rest))); err != nil {
+			return len(p) - len(rest), err
+		}
+		c.wbuf = append(c.wbuf, rest...)
+	}
 	return len(p), nil
+}
+
+func (c *Conn) checkLimit(n int64) error {
+	if c.limit > 0 && n > c.limit {
+		return fmt.Errorf("bus: outgoing message is %d bytes (limit %d): %w", n, c.limit, rpc.ErrMessageTooLarge)
+	}
+	return nil
 }
 
 func (c *Conn) send(line []byte) error {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return nil
 	}
-	if c.limit > 0 && int64(len(line)) > c.limit {
-		return fmt.Errorf("bus: outgoing message is %d bytes (limit %d): %w", len(line), c.limit, rpc.ErrMessageTooLarge)
+	if err := c.checkLimit(int64(len(line))); err != nil {
+		return err
 	}
 	return c.ws.Write(c.ctx, websocket.MessageText, line)
 }
@@ -361,14 +385,22 @@ func errorCode(resp *http.Response) string {
 
 // Endpoint is the bus's URL on the hub at base URL hub.
 func Endpoint(hub string) (string, error) {
+	base, err := parseHubBase(hub)
+	if err != nil {
+		return "", err
+	}
+	return base.JoinPath(strings.TrimPrefix(Path, "/")).String(), nil
+}
+
+func parseHubBase(hub string) (*url.URL, error) {
 	base, err := url.Parse(strings.TrimRight(hub, "/") + "/")
 	if err != nil || base.Host == "" {
-		return "", fmt.Errorf("bad hub url %q", hub)
+		return nil, fmt.Errorf("bad hub url %q", hub)
 	}
 	switch base.Scheme {
 	case "http", "https", "ws", "wss":
 	default:
-		return "", fmt.Errorf("bad hub url %q: want http(s)://", hub)
+		return nil, fmt.Errorf("bad hub url %q: want http(s)://", hub)
 	}
-	return base.JoinPath(strings.TrimPrefix(Path, "/")).String(), nil
+	return base, nil
 }
