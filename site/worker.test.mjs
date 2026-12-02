@@ -160,6 +160,17 @@ test("/dl/*.gz serves a range so a cut download resumes", async () => {
   r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { range: "bytes=-3" } }), env);
   assert.equal(await r.text(), "789");
   assert.equal(r.headers.get("content-range"), "bytes 7-9/10");
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { range: "bytes=5-99" } }), env);
+  assert.equal(r.status, 206);
+  assert.equal(await r.text(), "56789");
+  assert.equal(r.headers.get("content-range"), "bytes 5-9/10");
+  assert.equal(r.headers.get("content-length"), "5");
+  for (const header of ["bytes=10-", "bytes=20-30", "bytes=-0"]) {
+    r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { range: header } }), env);
+    assert.equal(r.status, 416, header);
+    assert.equal(r.headers.get("content-range"), "bytes */10", header);
+    assert.equal(await r.text(), "", header);
+  }
 });
 
 test("/dl/*.gz answers 304 when the client has it", async () => {
@@ -345,6 +356,26 @@ test("a failed catalog cache read still tries the official upstream", async () =
   assert.equal(calls.length, 2);
 });
 
+test("a failed catalog cache write still serves the fresh upstream catalog", async () => {
+  edge();
+  globalThis.caches.default.put = async () => { throw new Error("cache write unavailable"); };
+  const calls = upstream(() => Response.json(index([entry("github", "GitHub")])));
+
+  const direct = await worker.fetch(new Request("https://site.example/extensions/catalog.json"), { ASSETS: assets }, {});
+  assert.equal(direct.status, 200);
+  assert.deepEqual((await direct.json()).extensions.map((e) => e.id), ["github"]);
+  assert.equal(calls.length, 1);
+
+  let waited;
+  const queued = await worker.fetch(
+    new Request("https://site.example/extensions/catalog.json"),
+    { ASSETS: assets },
+    { waitUntil(p) { waited = p; } },
+  );
+  assert.equal(queued.status, 200);
+  await waited;
+});
+
 test("catalog replacements and icons refresh after expiry without a site deployment", async () => {
   const store = edge();
   let current = index([
@@ -418,6 +449,71 @@ test("/extensions/icons/<id> proxies only the catalog's icon, and only images", 
   assert.equal((await icon("nope")).status, 404);
   iconType = "text/html";
   assert.equal((await icon("github")).status, 502, "not an image");
+});
+
+test("/extensions/icons/<id> returns 502 on mid-stream body failure and rejects oversized Content-Length before reading", async () => {
+  edge();
+  let mode = "abort";
+  let pulled = 0;
+  let cancelled = 0;
+  upstream((url) => {
+    if (url.endsWith("persona-extensions.json")) {
+      return Response.json(index([entry("github", "GitHub", { icon_url: "https://icons.example/gh.png" })]));
+    }
+    if (mode === "abort") {
+      const body = new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+          controller.error(new DOMException("stream timed out", "TimeoutError"));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    }
+    if (mode === "declared-large") {
+      const body = new ReadableStream({
+        pull(controller) {
+          pulled++;
+          controller.enqueue(new Uint8Array(600 * 1024));
+          controller.close();
+        },
+        cancel() {
+          cancelled++;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "image/png", "content-length": String(600 * 1024) } });
+    }
+    if (mode === "bad-type") {
+      const body = new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(new Uint8Array(600 * 1024), { headers: { "content-type": "image/png" } });
+  });
+  const icon = () => worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+
+  const aborted = await icon();
+  assert.equal(aborted.status, 502);
+  assert.equal(await aborted.text(), "icon unavailable");
+
+  mode = "declared-large";
+  const declaredLarge = await icon();
+  assert.equal(declaredLarge.status, 502);
+  assert.equal(await declaredLarge.text(), "icon too large");
+  assert.equal(pulled, 0, "oversized Content-Length must not buffer the body");
+  assert.equal(cancelled, 1, "rejected upstream body is cancelled");
+
+  mode = "bad-type";
+  const badType = await icon();
+  assert.equal(badType.status, 502);
+  assert.equal(cancelled, 2, "non-image upstream body is cancelled");
+
+  mode = "chunked-large";
+  const chunkedLarge = await icon();
+  assert.equal(chunkedLarge.status, 502);
+  assert.equal(await chunkedLarge.text(), "icon too large");
 });
 
 test("the page itself and other /extensions paths are static files", async () => {

@@ -77,6 +77,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
+		in.TasksKernel.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
@@ -401,6 +402,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.MainTasksQuiet != nil {
 			v.MainTasksQuiet = in.MainTasksQuiet
 		}
+		if in.SupervisedTasksQuietUnread != nil {
+			v.SupervisedTasksQuietUnread = in.SupervisedTasksQuietUnread
+		}
 		if in.ApprovalMirrorMain != nil {
 			v.ApprovalMirrorMain = in.ApprovalMirrorMain
 		}
@@ -484,6 +488,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.WorkGuide != nil {
 			guideChanged = v.workGuideOn() != *in.WorkGuide
 			v.WorkGuide = in.WorkGuide
+		}
+		if in.TasksKernel.isSet() {
+			v.TasksKernel = in.TasksKernel
 		}
 		if in.TodosV2 != nil {
 			v.TodosV2 = in.TodosV2
@@ -682,11 +689,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if todoProjectionChanged || saved.todosV2AutoSeenMode() != beforeTodoSettings.todosV2AutoSeenMode() ||
 		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
 		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() ||
+		saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() ||
 		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
-		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() {
+		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
+		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
 		s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{
 			Type: assistantwire.SettingsChangedEventType, Manager: assistantwire.ManagerID(s.managerIdentity()),
 		})
+	}
+	if agyIdleAutoCompactOf(beforeTodoSettings) != agyIdleAutoCompactOf(saved) {
+		s.logf("assistant: agy_idle_auto_compact changed: %v -> %v (route=PUT /api/v1/assistant client=%q)", agyIdleAutoCompactOf(beforeTodoSettings), agyIdleAutoCompactOf(saved), r.Header.Get("X-Persona-Client"))
 	}
 	s.settingsChanged(ctx)
 	// Revoke already captured requests as part of a policy edit. Forwarding stays

@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -116,6 +117,7 @@ type Service struct {
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
 	history            conversationHistoryBook
+	notifs             notificationBook
 	branches           branchBook
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
@@ -220,6 +222,9 @@ type Service struct {
 	// taskRetry is how long a task waits before its one retry after a dropped link (0: taskStartRetryDelay; tests
 	// shorten it).
 	taskRetry time.Duration
+	// startAutoRetry is the wait before each automatic retry of a task start that failed transiently (nil:
+	// startAutoRetryBackoff; tests shorten it, start_auto_retry.go).
+	startAutoRetry []time.Duration
 	// continuePolled, when set (tests), is told each time a sent "Continue"'s guard begins its next read of the agent
 	// (n from 1), after it handled the read before: a test waits on the guard with it (continueTask).
 	continuePolled func(n int)
@@ -232,6 +237,9 @@ type Service struct {
 	// noReportHold: a report goes out without waiting for its Agent's stop (reportStopHold). Tests about what a report
 	// says set it; supervise_slim_test.go's turn it off again.
 	noReportHold bool
+	// discoveredAllowAll: legacy tests whose fake hubs list synthetic non-core launchers set this so they stay focused
+	// on their own behavior; production always keeps it false, and execution_discovered_test.go verifies production opt-in.
+	discoveredAllowAll bool
 	// todoAskAfter is how long a linked to-do goes without progress before its recurring check asks the owner (0:
 	// scheduleAskAfter's floor; tests shorten it, schedule_todo_evidence.go).
 	todoAskAfter time.Duration
@@ -319,6 +327,7 @@ type Service struct {
 	taskFileBook     taskFileBook           // task_files.go: the files tasks handed over, by todo id
 	supervise        superviseBook          // supervise_signals.go
 	progress         progressBook           // supervise_progress.go
+	stuck            stuckBook              // stuck_watch.go
 	preempt          preemptBook            // owner_preempt.go
 	tbriefs          taskBriefBook          // task_brief.go
 	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
@@ -341,10 +350,9 @@ type Service struct {
 	conversationsOut     conversationInflight // conversation_inflight.go
 
 	modelPicks modelPickBook // model_pick.go
-	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches saved
-	// execution pools (execution_pools.go); lastGood is the conversations' last known good execution (execution_lastgood.go).
+	// execChannels caches the managed channels for reads (execution_channels.go); lastGood is the conversations'
+	// last known good execution (execution_lastgood.go).
 	execChannels execChannelBook
-	execPools    execPoolBook
 	// lastGood: see execChannels.
 	lastGood lastGoodBook
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
@@ -400,23 +408,26 @@ type Service struct {
 	taskSpaces               taskSpaceBook // task_space.go: herdr leader-task placement and ownership
 	questions                questions     // tools.go (ask_user)
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
-	deadlineSweeping atomic.Bool
-	askTodos         askTodoBook       // ask_todo.go: the questions nobody answered, now to-dos
-	askLaters        askLaterBook      // ask_later.go: the questions asked without waiting, still out
-	approvals        approvalBook      // approval_clarify.go: clarified prepared approvals and their result delivery
-	detached         detachedGrantBook // approval_detached.go: one-time continuation grants for command gates
-	cards            cardLedger        // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
-	cardAsks         sync.Map          // card_layers.go: the source of each card ask has up (interaction id → source)
-	live             contextState      // context.go
-	todos            todoBook          // todos.go
-	work             workBook          // agents_work.go: the Agents business
-	reply            replyBook         // agents_reply.go: the reminders of questions left unanswered
-	chans            channelsBook      // channels.go
-	tposts           threadPoster      // the lark module's thread_posts.go: what a todo tells its chat thread
-	lark             larkLayer         // lark.go: the lark module's layer, the outbound channel port (s.chat())
-	tevents          todoEvents        // todo_events.go: what the extensions are told of the todos
-	tpush            todosPush         // todos.go: the {"type":"todos"} waiting for the rest of its write
-	directions       directionBook     // directions.go: the leaders' records and what the extensions were told of them
+	deadlineSweeping   atomic.Bool
+	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
+	askLaters          askLaterBook                 // ask_later.go: the questions asked without waiting, still out
+	approvals          approvalBook                 // approval_clarify.go: clarified prepared approvals and their result delivery
+	detached           detachedGrantBook            // approval_detached.go: one-time continuation grants for command gates
+	cards              cardLedger                   // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
+	cardAsks           sync.Map                     // card_layers.go: the source of each card ask has up (interaction id → source)
+	ownerQuestionMu    sync.Mutex                   // fleet_ix.go: ownerQuestionRings
+	ownerQuestionRings map[string]ownerQuestionRing // machine+"\x00"+session → the owner question already pushed
+	live               contextState                 // context.go
+	views              rulebookViews                // rulebook_materialize.go: the managed rulebooks' copies on computers
+	todos              todoBook                     // todos.go
+	work               workBook                     // agents_work.go: the Agents business
+	reply              replyBook                    // agents_reply.go: the reminders of questions left unanswered
+	chans              channelsBook                 // channels.go
+	tposts             threadPoster                 // the lark module's thread_posts.go: what a todo tells its chat thread
+	lark               larkLayer                    // lark.go: the lark module's layer, the outbound channel port (s.chat())
+	tevents            todoEvents                   // todo_events.go: what the extensions are told of the todos
+	tpush              todosPush                    // todos.go: the {"type":"todos"} waiting for the rest of its write
+	directions         directionBook                // directions.go: the leaders' records and what the extensions were told of them
 
 	lreports                 leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
 	outbound                 outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
@@ -498,6 +509,7 @@ type Service struct {
 	rec          recordingLayer
 	ui           knowledgeuihost.Layer // the knowledge pages' module (knowledge_ui.go); nil without it
 	healthMod    healthhost.Layer      // the Health module, nil without it (health_layer.go)
+	execPools    execpoolhost.Layer    // the execution pools module, nil without it (execpool_layer.go)
 	recOpts      recordingOptions      // Options' recording knobs, for the module's Host
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
@@ -552,7 +564,8 @@ func New(o Options) *Service {
 	s.modelPickRoutes()
 	s.lastGoodRoutes()      // execution_lastgood.go
 	s.executionRoutes()     // execution_routes.go
-	s.executionPoolRoutes() // execution_pools_routes.go
+	s.executionPoolRoutes() // execpool_layer.go
+	s.entityLinksRoutes()   // entity_links.go
 	s.agentArchiveRoutes()
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()
@@ -561,7 +574,8 @@ func New(o Options) *Service {
 	s.alwaysRoutes()
 	s.infoAccessRoutes()
 	s.trackRoutes()
-	s.captureRoutes() // captures.go: quick capture
+	s.captureRoutes()      // captures.go: quick capture
+	s.notificationRoutes() // notifications_log.go: unified notification log
 	s.healthTellRoutes()
 	s.undeliveredRoutes()
 	s.standingAuthorizationRoutes()
@@ -615,6 +629,7 @@ func New(o Options) *Service {
 	s.todayRoutes()
 	s.todoAcceptRoute()
 	s.todoRoutes()
+	s.taskReadRoutes()
 	s.agentRoutes()
 	s.sessionReviewRoutes()
 	s.workspaceBoardRoutes()
@@ -1229,6 +1244,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	origins, ok := s.conversationOrigins()
 	snap.Partial = snap.Partial || !ok
 	cfg := s.settings(ctx)
+	snap.TasksKernel = cfg.tasksKernelOn()
 	for id, o := range origins {
 		v := view(id, o.machine)
 		v.Origin, v.OriginRef, v.OpenedBy = o.origin, o.ref, o.ext
@@ -1328,8 +1344,6 @@ func (s *Service) UserSpoke(ctx context.Context, r SessionRef) {
 }
 
 func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) {
-	s.rememberTaskCloseExcerpt(r, text)
-	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
 	s.userSpokeMessage(ctx, r, text, "")
 }
 
@@ -1363,7 +1377,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	if s.suggestDrop(r.MachineID, r.SessionID) { // a message went in: its suggestion is spent (suggest_next.go)
+	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID)
@@ -1500,6 +1514,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
 	s.todosSessionsChanged(ctx, d)
+	s.rulebookViewsListed(ctx, d) // views waiting for this computer to connect again (rulebook_materialize.go)
 	s.taskSpacesSessionsChanged(ctx, d)
 	s.todoRunsChanged(d.MachineID) // a to-do's view may file it elsewhere now (todo_view_push.go)
 	s.taskStageSessions(ctx, d)

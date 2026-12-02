@@ -173,5 +173,12 @@
   "err_lark_agent_launcher": "飞书 /agent 需要支持后台运行的启动器（如 Claude Code、Codex 或支持助手对话的运行时）或 Messages API 连接。",
   "status_circuit_open": "近期失败率过高（{failures}/{calls}）：已暂时熔断至 {until}",
   "status_circuit_open_fallback": "近期失败率过高（{failures}/{calls}）：已自动切至备用 {fallback}（至 {until}）",
-  "status_circuit_half_open": "近期失败 {failures}/{calls} 次，正在探测恢复"
+  "status_circuit_half_open": "近期失败 {failures}/{calls} 次，正在探测恢复",
+  "perm_source_explicit": "为“{purpose}”单独设置",
+  "perm_source_parent": "继承自“{parent}”",
+  "perm_source_safety_boundary": "安全边界（不继承完全访问）",
+  "perm_source_global_default": "全局默认权限",
+  "perm_source_implicit_bypass": "未设全局默认时的隐式兜底",
+  "perm_source_launcher_default": "遵循启动器默认",
+  "err_permission_mode_meeting_room": "会中对话以受限访客模式运行，不支持设置权限模式"
 }

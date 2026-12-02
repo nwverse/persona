@@ -28,6 +28,11 @@ type superviseFingerprint struct {
 }
 
 func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, string) {
+	if g.TaskResultID != "" {
+		key, _ := json.Marshal([]string{g.Todo, g.Kind, g.TaskResultID})
+		sum := sha256.Sum256([]byte(g.Key))
+		return string(key), hex.EncodeToString(sum[:])
+	}
 	if g.todoV2Wake() {
 		// Keep the latest round in each to-do, repository, or peer slot. Rendered wording can change on retries.
 		key, _ := json.Marshal(g.id())
@@ -112,6 +117,7 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 func keyIsNews(kind string) bool {
 	switch kind {
 	case sigLoopNoop, sigParkedDue, sigParkDecided, sigInbox, sigOwnerCannot, sigRecheck, sigUndecidable, sigDeliveryHold, sigFailed, sigStarted, sigAllStopped, sigDecisionReply, sigHandoffResult, sigAgentSendReplies, sigEstimateDue, sigOverdue, sigTimedOut, sigCardlessWait, sigReviewNudge, sigTodoReady, sigPRMerged, sigParentCloseout, sigNeedsUserExternalInfo, sigOutageRecovery, sigRecovered,
+		sigStuck, sigStuckEscalated, // each stuck stretch and its escalation is news (stuck_watch.go)
 		sigCheck: // a check's run, or the owner's answer to its decision: an Agent that only runs tools says the same all along
 		return true
 	}
@@ -126,7 +132,7 @@ func keyIsNews(kind string) bool {
 func keptUntilChange(g superviseSignal) bool {
 	switch g.Kind {
 	case sigReport:
-		return g.Report != upReportQuestion && g.Report != upReportBlocked
+		return strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.Report != upReportQuestion && g.Report != upReportBlocked
 	case sigIdle, sigUnjudged, sigStalled, sigNoProgress, sigLoopNoop, sigReview, sigOrphaned, sigInterrupted, sigOverdue, sigTimedOut:
 		return true
 	}
@@ -282,7 +288,7 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 		if hasTodoDelivery(g) {
 			continue
 		}
-		stable := g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
+		stable := g.TaskResultID != "" || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
 			g.Kind == sigTodoReady || g.todoV2Wake() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.inboxForwardFailed()
 		if !stable {
 			// Unmarked legacy deliveries retain their established acknowledgment path.

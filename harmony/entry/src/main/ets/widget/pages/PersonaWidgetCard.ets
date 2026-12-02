@@ -31,9 +31,10 @@ struct PersonaWidgetCard {
 
   private triggerRefresh(): void {
     postCardAction(this, {
-      action: 'message',
+      action: 'call',
+      abilityName: 'EntryAbility',
       params: {
-        action: 'refresh'
+        method: 'refreshWidget'
       }
     });
   }

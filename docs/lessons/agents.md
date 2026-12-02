@@ -413,7 +413,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - When a screen card is withdrawn because the Agent is no longer blocked, also mark it ended (cancelled) in the database, or history stays pending until hub restarts.
 - Screen dialog recognition must first anchor the dialog's starting row (`screen.dialogTop`: the final separator below the conversation, or the row after a selection panel's `▔` edge), then find numbers below it. Searching the whole screen mistakes the Agent's "1. … 2. …" answer for options—
   a notice dismissible with Enter becomes a question, `dismiss_notice` refuses to dismiss it, and the phone's screen card lists answer text as buttons (#2872). This anchor, `DialogHead`, was already used; both readers now share it.
-- AskUserQuestion: a PermissionRequest hook returning `decision.behavior: allow` + `updatedInput.answers` answers on the user's behalf (real pty on 2.1.319). Persona's PreToolUse lets the terminal dialog open and PermissionRequest waits for the phone; PostToolUse removes `answers` to find the call, then completes every waiter of its exact `tool_use_id` (including one that arrived before PermissionRequest). Don't complete by question text or an empty-id wildcard: a late receipt would cancel the next identical question. Keep the PreToolUse pairing by hook attempt: a resume must reuse its assignment, not consume a newer pending id, and overlapping first / resumed requests need the same binding. After a Node replacement, recover only an unambiguous recent transcript tool_use / tool_result; several possible calls hand that ambiguous generation to the terminal and withdraw its restored cards until each PostToolUse arrives, rather than guess or wait for an unmatchable Post. Standby replay must restore Pre / Permission / Post even when stale event reports are filtered, retained for the hook + reconnect lifetime, not the two-minute `hook.decided` dedup window. Don't route receipts through `decisions.decide`: after a phone answer they would be saved for and wrongly suppress that next question (#2382).
+- AskUserQuestion: a PermissionRequest hook returning `decision.behavior: allow` + `updatedInput.answers` answers on the user's behalf (real pty on 2.1.319). Persona's PreToolUse lets the terminal dialog open and PermissionRequest waits for the phone; AskUserQuestion keys use only `questions` because an answered input can also carry `annotations` or other extra fields (#19630). PostToolUse completes every waiter of its exact `tool_use_id` in the same session, subagent and tool, even when the event omits the questions. Don't complete by question text or an empty-id wildcard: a late receipt would cancel the next identical question. Keep the PreToolUse pairing by hook attempt: a resume must reuse its assignment, not consume a newer pending id, and overlapping first / resumed requests need the same binding. After a Node replacement, recover only an unambiguous recent transcript tool_use / tool_result; several possible calls hand that ambiguous generation to the terminal and withdraw its restored cards until each PostToolUse arrives, rather than guess or wait for an unmatchable Post. Standby replay must restore Pre / Permission / Post even when stale event reports are filtered, retained for the hook + reconnect lifetime, not the two-minute `hook.decided` dedup window. Don't route receipts through `decisions.decide`: after a phone answer they would be saved for and wrongly suppress that next question (#2382).
 - ExitPlanMode: uses PermissionRequest, not PreToolUse. `allow` must carry `updatedInput` + `updatedPermissions:[{type:setMode,...}]`
   to work; plain `{behavior:allow}` still shows the TUI dialog. `deny` + `message` delivers feedback to the model as tool_result.
 - A recorded post-plan mode must reach the interaction, not only the node's session state: the clients' legacy primary actions hard-code different modes. Put `plan_then` on the card, show that one mode, and normalize the answer in the manager as well as the hook so old clients cannot make history disagree with Claude's actual `setMode` (#3784). Terminal decisions use `answered_by: "terminal"`; a dismissal alone also covers other hand-backs and does not prove the source.
@@ -1584,6 +1584,19 @@ login keychain, so a check on `antigravity-oauth-token` never fires there. Stamp
 metadata only (file stat, keychain item dates), compare it per process, treat quota and sign-in errors as a reason to
 replace, rate-limit that, and remember that terminal `agy` sessions on the old account write it back too.
 
+## Saving to the keyring deletes agy's token file (#19904)
+
+agy keeps its sign-in in the OS keyring, or in `antigravity-oauth-token` in its data directory where it can't use the
+keyring: an SSH session, a background session without keychain access, or `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`. After an
+agy saves a token to the keyring (a sign-in, or the refresh about once an hour), it deletes that file as a leftover
+copy. On a Mac whose node runs in the login session, every refresh by the node's agy signed out the agy sessions the
+user started over SSH; long-running ones wrote the file back at their own refresh, so it came and went every hour. Every
+agy the node starts itself (the companion's `acp` and `models`, launcher model lists, warm and cold model.run, usage
+sampling) sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` while the data directory it uses holds the file and leaves the
+choice to agy otherwise; a value from the environment or, for shell launches, the shell's startup files wins. The file
+is shared, too: each agy writes the account it holds in memory back at its refresh, so sessions signed in to different
+accounts keep overwriting each other.
+
 ## Codex speed has separate native metadata (#3865)
 
 Reasoning effort and speed are independent. Read `serviceTiers` rather than deriving Fast support from a model name,
@@ -2004,3 +2017,15 @@ worker. Its check budget must cover the pre-spawn shared-capacity admission wait
 timing out must remove that queued admission so it cannot start late. A caller joining someone else's startup bounds
 only its own wait and must not cancel the owner. Test both no late start after capacity is released and a later check
 passing once capacity is available.
+
+## Fork delivery association (#19603)
+
+An explicit delivery PR URL must reach the node ownership lookup unchanged. Resolving the local branch again with
+`gh pr view <branch>` can miss a fork head even when reading the full PR URL succeeds. For branch discovery, qualify
+heads with each configured remote owner. Verify the returned PR head repository against the checkout remotes and
+retain author or observed-push, branch, exact commit and active-task checks. A rejected association must leave a
+supervisor-visible report with the candidate URL and a repair action; the tool error alone is not a handoff.
+
+- In a report with several candidate PR URLs, inspect every candidate before returning an ownership read error.
+  Keep independently verified deliveries even if another candidate fails, and decode each candidate into a fresh
+  result so a partial response cannot borrow a previous candidate's viewer, branch or head SHA (#19603).

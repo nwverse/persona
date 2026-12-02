@@ -3,6 +3,8 @@
  * Strictly excludes tokens, passwords, SSH keys, cookies, URLs with credentials, and message bodies.
  */
 
+import { TokenFormat } from './TokenFormat.ts';
+
 export const WIDGET_SNAPSHOT_VERSION: number = 1;
 export const WIDGET_TOP_TITLE_MAX_LEN: number = 120;
 export const WIDGET_TOKENS_MAX_LEN: number = 32;
@@ -74,17 +76,7 @@ function sanitizeTopTitle(value: Object | string | undefined): string {
 
 export function formatCompactTokens(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
-  const count = Math.floor(value);
-  if (count >= 1000000000) {
-    return (count / 1000000000).toFixed(1).replace(/\.0$/, '') + 'B';
-  }
-  if (count >= 1000000) {
-    return (count / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-  }
-  if (count >= 1000) {
-    return (count / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
-  }
-  return String(count);
+  return TokenFormat.count(Math.floor(value));
 }
 
 function sanitizeTodayTokens(value: Object | number | string | undefined): string {

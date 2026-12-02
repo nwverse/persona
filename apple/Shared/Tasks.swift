@@ -147,7 +147,7 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     var updatedAt: Date?
     /// A standing rule the hub suggests on this open plan (#4929, #5802): the owner started this kind three times. Filled
     /// in where the plan is read, never stored with it; a hub from before sends none.
-    var suggestion: RuleSuggestion?
+    var suggestion: TodoDecisionRuleSuggestion?
     /// The space of the conversation that made it ("health", a domain space's slug; nil: the assistant's own). Main's
     /// Needs You lists every open plan but Health's, which stay in Health. A hub from before sends none.
     var space: String?
@@ -183,6 +183,22 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
         guard let task = tasks.first(where: { $0.schedule != nil }), let id = task.schedule,
               tasks.contains(where: { !$0.isReadOnly }) else { return nil }
         return (id, task.scheduleTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    }
+}
+
+nonisolated extension TaskPlan {
+    /// As the synthesized decoder, but a suggestion in a shape this build does not know is read as none: the plan stays.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try c.decode(String.self, forKey: .id),
+                  conversation: try c.decode(String.self, forKey: .conversation),
+                  tasks: try c.decode([PlanTask].self, forKey: .tasks),
+                  state: try c.decode(State.self, forKey: .state),
+                  createdAt: try c.decodeIfPresent(Date.self, forKey: .createdAt),
+                  updatedAt: try c.decodeIfPresent(Date.self, forKey: .updatedAt),
+                  suggestion: (try? c.decodeIfPresent(TodoDecisionRuleSuggestion.self, forKey: .suggestion)) ?? nil,
+                  space: try c.decodeIfPresent(String.self, forKey: .space),
+                  start: try c.decodeIfPresent(PlanStartView.self, forKey: .start))
     }
 }
 
@@ -433,6 +449,43 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     /// `routed`: Persona wrote it to the task's agent (agent_send with a task, agent_interrupt's then, a rework; #1542), so
     /// it is drawn folded as Persona's (`AgentSentLine`), never as the user's bubble. What the user sent has no `from`.
     var sentByPersona: Bool { kind == .routed && string("from") == "assistant" }
+
+    /// `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
+    /// reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact
+    /// expandable capsule (`AnsweredLine`), never as a right-aligned user bubble.
+    var relayedAnswer: Bool { kind == .routed && string("from") != "assistant" && string("relay") == "answer" }
+
+    /// Concise single-line label for a relayed answer (`routed` with `relay: "answer"`): uses the server's structured
+    /// `answer` field when present, and falls back in a language-agnostic way for historical records that only carry the
+    /// third-person prompt `text` (whose first non-empty line ends with `:` or full-width U+FF1A followed by the chosen
+    /// option or reply).
+    var relayedAnswerSummary: String? {
+        if let structured = answer?.trimmingCharacters(in: .whitespacesAndNewlines), !structured.isEmpty {
+            return structured
+        }
+        guard let text else { return nil }
+        var first: String?
+        for line in text.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let header = first {
+                return header.hasSuffix(":") || header.hasSuffix("\u{FF1A}") ? trimmed : header
+            }
+            first = trimmed
+            if !(trimmed.hasSuffix(":") || trimmed.hasSuffix("\u{FF1A}")) {
+                return trimmed
+            }
+        }
+        return first
+    }
+
+    /// Full relayed prompt text shown when a relayed-answer capsule expands; nil when absent or blank.
+    var relayedAnswerDetail: String? {
+        guard relayedAnswer, let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     /// `today`: the day's card (TodayBody).
     var today: TodayBody? {

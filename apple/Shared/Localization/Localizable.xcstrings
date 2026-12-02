@@ -252911,19 +252911,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled Tasks"
+            "value": "New Persona chats & schedules"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "定时任务"
+            "value": "新建 Persona 对话与定时任务"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "定期タスク"
+            "value": "新規 Persona チャット・定期タスク"
           }
         }
       }
@@ -252934,19 +252934,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New Agent"
+            "value": "Coding & dispatched Agents"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新建 Agent"
+            "value": "派发编程 Agent"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "新規エージェント"
+            "value": "コーディング・依頼先 Agent"
           }
         }
       }
@@ -253039,6 +253039,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "スキームに従う"
+          }
+        }
+      }
+    },
+    "New Persona chats [Model Configuration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Persona chats"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Persona 对话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規 Persona チャット"
+          }
+        }
+      }
+    },
+    "Follow %@ [Model Configuration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改回跟随「%@」"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」に従う"
+          }
+        }
+      }
+    },
+    "Follow %@ (%@) [Model Configuration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow “%1$@” (%2$@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随「%1$@」（%2$@）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」に従う（%2$@）"
           }
         }
       }
@@ -255339,6 +255408,373 @@
           "stringUnit": {
             "state": "translated",
             "value": "キーボード入力に切り替え"
+          }
+        }
+      }
+    },
+    "Quiet Agent-introduced sessions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quiet Agent-introduced sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "减少 Agent 引入会话的未读提示"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント開始セッションの未読通知を抑える"
+          }
+        }
+      }
+    },
+    "Skip finished notifications and hide sessions introduced by Agents (Codex, Antigravity, Claude, or Persona) from Unread by default. Approvals and questions always stay visible. Syncs across your devices.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip finished notifications and hide sessions introduced by Agents (Codex, Antigravity, Claude, or Persona) from Unread by default. Approvals and questions always stay visible. Syncs across your devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认跳过由 Agent（Codex、Antigravity、Claude 或 Persona）自行引入会话的完成推送，并在「完成未看」中将其隐藏；需要你确认的审批、提问与报错仍会正常提醒。此设置会在你的设备间同步。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント（Codex、Antigravity、Claude、Persona）が開始したセッションの完了通知を省略し、既定で「未読」から非表示にします。承認や質問、エラーはそのまま通知されます。デバイス間で同期されます。"
+          }
+        }
+      }
+    },
+    "Saving Unread noise setting…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving Unread noise setting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存未读降噪设置…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読フィルター設定を保存中…"
+          }
+        }
+      }
+    },
+    "%lld agent-introduced hidden": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld agent-introduced hidden"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已隐藏 %lld 个 Agent 引入会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント開始 %lld 件を非表示"
+          }
+        }
+      }
+    },
+    "Showing %lld agent-introduced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing %lld agent-introduced"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已显示 %lld 个 Agent 引入会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント開始 %lld 件を表示中"
+          }
+        }
+      }
+    },
+    "%lld unread sessions were started by Agents.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld unread sessions were started by Agents."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 %lld 个完成未看会话由 Agent 自行引入。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読セッション %lld 件はエージェントが開始しました。"
+          }
+        }
+      }
+    },
+    "Quiet in Unread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quiet in Unread"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启降噪"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読から隠す"
+          }
+        }
+      }
+    },
+    "Dismiss tip": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss tip"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭提示"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ヒントを閉じる"
+          }
+        }
+      }
+    },
+    "1 unread session was started by an Agent.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 unread session was started by an Agent."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントが開始した未読セッションが 1 件あります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 1 个未读会话由 Agent 自行引入。"
+          }
+        }
+      }
+    },
+    "Sign In to This Computer's VNC": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign In to This Computer's VNC"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCにサインイン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录这台电脑的 VNC"
+          }
+        }
+      }
+    },
+    "Use the VNC password set on %@, and its account if the server asks for one. They go only to that computer; if remembered, they stay in this device’s keychain and are never uploaded.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the VNC password set on %1$@, and its account if the server asks for one. They go only to that computer; if remembered, they stay in this device’s keychain and are never uploaded."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で設定したVNCパスワードを使います。サーバーが求める場合はアカウントも入力します。そのコンピューターにだけ送信され、記憶する場合はこのデバイスのキーチェーンにだけ保存され、アップロードされません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 %1$@ 上设置的 VNC 密码；服务器要账号时再填账号。只发给那台电脑；记住的话只存在这台设备的钥匙串里，不会上传。"
+          }
+        }
+      }
+    },
+    "Use the VNC password set on %@, and its account if the server asks for one. They go only to that computer and aren’t saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the VNC password set on %1$@, and its account if the server asks for one. They go only to that computer and aren’t saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で設定したVNCパスワードを使います。サーバーが求める場合はアカウントも入力します。そのコンピューターにだけ送信され、保存されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 %1$@ 上设置的 VNC 密码；服务器要账号时再填账号。只发给那台电脑，不保存。"
+          }
+        }
+      }
+    },
+    "See and control this computer's desktop through its VNC server. You sign in with that server's password.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See and control this computer's desktop through its VNC server. You sign in with that server's password."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCサーバーを通じてデスクトップを表示・操作します。そのサーバーのパスワードでサインインします。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过这台电脑的 VNC 服务器查看和操作它的桌面。用那个服务器的密码登录。"
+          }
+        }
+      }
+    },
+    "This computer's VNC server asks for a sign-in method that isn't supported yet. Allow VNC password sign-in on it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This computer's VNC server asks for a sign-in method that isn't supported yet. Allow VNC password sign-in on it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCサーバーは、まだサポートされていないサインイン方法を求めています。VNCパスワードでのサインインを許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑的 VNC 服务器要求的登录方式暂不支持。请在它上面允许用 VNC 密码登录。"
+          }
+        }
+      }
+    },
+    "To see this computer's desktop here, run a VNC server on it, such as TigerVNC, listening on this computer only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To see this computer's desktop here, run a VNC server on it, such as TigerVNC, listening on this computer only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここでこのコンピューターのデスクトップを見るには、TigerVNCなど、このコンピューター内だけで待ち受けるVNCサーバーを実行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要在这里看这台电脑的桌面，请在它上面运行一个只在本机监听的 VNC 服务器，比如 TigerVNC。"
+          }
+        }
+      }
+    },
+    "Desktop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desktop"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デスクトップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面"
           }
         }
       }

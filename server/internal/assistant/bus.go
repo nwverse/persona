@@ -190,7 +190,7 @@ func NewBusHub(o BusOptions) *BusHub {
 				assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier,
 				assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilitySessionsSpaceOrder, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 				assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
-				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics}
+				assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskReadRoutes}
 			if reviewEnabled {
 				capabilities = append(capabilities, assistantwire.CapabilityProjectReview)
 			}
@@ -775,38 +775,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return s.Rename(ctx, p)
 	case assistantwire.MethodAgentStartParams, assistantwire.MethodAgentResumeParams, assistantwire.MethodAgentTabName:
 		return b.agentRequest(ctx, s, method, decode) // agents_bus.go
-	case assistantwire.MethodExecutionPoolResolve:
-		if !s.poolsOn() {
-			return nil, badRequest(errPoolsOff)
-		}
-		var p assistantwire.ExecutionPoolResolveParams
-		if err := decode(&p); err != nil {
-			return nil, err
-		}
-		res, err := s.resolveExecutionPool(ctx, p.Request, s.appLang(ctx, p.Lang))
-		if err != nil {
-			return nil, badRequest(err, s.appLang(ctx, p.Lang))
-		}
-		return res, nil
-	case assistantwire.MethodExecutionPoolReserve:
-		if !s.poolsOn() {
-			return nil, badRequest(errPoolsOff)
-		}
-		var p assistantwire.ExecutionPoolResolveParams
-		if err := decode(&p); err != nil {
-			return nil, err
-		}
-		res, reservationID, err := s.reserveExecutionPool(ctx, p.Request, s.appLang(ctx, p.Lang))
-		if err != nil {
-			return nil, badRequest(err, s.appLang(ctx, p.Lang))
-		}
-		return assistantwire.ExecutionPoolReserveResult{Result: res, ReservationID: reservationID}, nil
-	case assistantwire.MethodExecutionPoolRelease:
-		var p assistantwire.ExecutionPoolReleaseParams
-		if err := decode(&p); err != nil {
-			return nil, err
-		}
-		return assistantwire.ExecutionPoolReleaseResult{Released: s.releaseExecutionPoolSlot(p.ReservationID)}, nil
+	case assistantwire.MethodExecutionPoolResolve, assistantwire.MethodExecutionPoolReserve, assistantwire.MethodExecutionPoolRelease:
+		return s.handleExecPoolBus(ctx, method, decode)
 	case assistantwire.MethodEntitySessionLinks:
 		var p assistantwire.EntitySessionLinksParams
 		if err := decode(&p); err != nil {
@@ -885,6 +855,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		return out, err
 	}
 	if out, ok, err := s.conversationsRequest(ctx, method, params); ok { // extensions' assistant.read (conversations_rpc.go)
+		return out, err
+	}
+	if out, ok, err := s.rulebooksRequest(ctx, method, params); ok { // extensions' managed rulebooks (rulebooks_rpc.go)
 		return out, err
 	}
 	if out, ok, err := s.extensionEventRequest(ctx, method, params); ok { // extensions' assistant.event (extension_event.go)

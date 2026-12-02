@@ -64,12 +64,71 @@ export function subscribeCredentialOwner(listener: () => void): () => void {
   return () => { stop(); window.removeEventListener("storage", storage); };
 }
 
+const VIEW_TOKEN_KEY = "persona.viewToken";
+let memoryViewToken = "";
+
+/** Short-lived read-only view links issued for owner DM cards use the `jv_` prefix and never persist to localStorage. */
+export function isViewLinkToken(token: string): boolean {
+  return token.trim().startsWith("jv_");
+}
+
+export function getTemporaryViewToken(): string {
+  if (memoryViewToken) return memoryViewToken;
+  try {
+    const stored = typeof sessionStorage === "undefined" ? "" : (sessionStorage.getItem(VIEW_TOKEN_KEY) ?? "");
+    if (stored && isViewLinkToken(stored)) {
+      memoryViewToken = stored;
+      return stored;
+    }
+  } catch {
+    // blocked sessionStorage falls back to in-memory only
+  }
+  return "";
+}
+
+export function setTemporaryViewToken(token: string) {
+  const next = token.trim();
+  if (!next || !isViewLinkToken(next)) {
+    clearTemporaryViewToken();
+    return;
+  }
+  if (next !== getTemporaryViewToken()) clearFeedCache();
+  memoryViewToken = next;
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorage.setItem(VIEW_TOKEN_KEY, next);
+  } catch {
+    // blocked sessionStorage keeps the token in memory for the current view only
+  }
+  credentialOwner();
+}
+
+export function clearTemporaryViewToken() {
+  const had = Boolean(memoryViewToken);
+  memoryViewToken = "";
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(VIEW_TOKEN_KEY);
+  } catch {
+    // ignore blocked storage
+  }
+  if (had) {
+    clearFeedCache();
+    credentialOwner();
+  }
+}
+
+/** A persisted sign-in still wins over a view link. The tab's view link is checked first, so a page without one reads no
+ *  persisted credentials: the store asks this when it is imported, also where no localStorage exists (tests under Node). */
+export function isTemporaryViewSession(): boolean {
+  return Boolean(getTemporaryViewToken()) && !storedCredentials().token;
+}
+
 export function getToken(): string {
-  return storedCredentials().token;
+  return storedCredentials().token || getTemporaryViewToken();
 }
 
 export function setToken(token: string, tokenId?: string) {
   if (token !== getToken() || !token) clearFeedCache();
+  if (!token) clearTemporaryViewToken();
   storeCredentials(token, tokenId);
   credentialOwner();
 }
@@ -77,6 +136,7 @@ export function setToken(token: string, tokenId?: string) {
 /** A successful sign-in is a new owner even if the hub returned the same token. */
 export function setPairedToken(token: string, tokenId?: string) {
   credentialOwner();
+  clearTemporaryViewToken();
   storeCredentials(token, tokenId);
   const shared = renewCredentialEpoch();
   clearFeedCache();
@@ -126,6 +186,11 @@ export function handleUnauthorized(fn: () => void): () => void {
   const before = onUnauthorized;
   onUnauthorized = fn;
   return before;
+}
+
+/** Trigger the registered unauthorized handler (e.g., when a temporary read-only WebSocket closes with 4001). */
+export function notifyUnauthorized(): void {
+  onUnauthorized();
 }
 
 /**

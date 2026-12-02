@@ -95,7 +95,7 @@ internal fun LazyListScope.effectiveOverviewSection(
                         val pinnedPurpose = entry.purpose?.takeIf { entry.pinned }
                         if (pinnedPurpose != null) {
                             JButton(
-                                text = stringResource(R.string.settings_src_model_follow_scheme),
+                                text = followTargetLabel(res, pinnedPurpose, catalog.purposes, activeProfile?.displayName),
                                 onClick = { onResetOverride(pinnedPurpose) },
                                 modifier = Modifier.testTag("overview-reset-${pinnedPurpose.id}"),
                                 kind = JButtonKind.Quiet,

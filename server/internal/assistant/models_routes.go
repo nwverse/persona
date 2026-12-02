@@ -57,8 +57,12 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 	p.ProviderIDs = []string{}
 	for _, v := range providers {
 		offered := s.modelProviderCompatible(p, v, stored)
-		if p.ID == purposeMeetingRoom { // Claude Code only, as the assistant's computer runs it (models_room.go)
-			here, ok := onRoomMachine(v, stored, roomHere)
+		if p.ID == purposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime, as the assistant's computer runs it (models_room.go)
+			here, ok, isolatedRuntime := onRoomMachine(v, stored, roomHere)
+			if isolatedRuntime {
+				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
+				here.Agent = ""
+			}
 			offered = ok && s.modelProviderCompatible(p, here, stored)
 		}
 		if offered {
@@ -82,7 +86,10 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 		}
 	}
 	if p.Kind == "launcher" {
-		p.Fields = append(p.Fields, "effort", "permission_mode")
+		p.Fields = append(p.Fields, "effort")
+		if p.ID != purposeMeetingRoom {
+			p.Fields = append(p.Fields, "permission_mode")
+		}
 	}
 	if len(p.ConfigDirs) > 0 {
 		p.Fields = append(p.Fields, "config_dir")
@@ -189,6 +196,7 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 		}
 	}
 	p.EffectiveResolved = s.resolvePurposeBinding(ctx, l, p, base, from, providers)
+	p.EffectivePermission = s.resolvePurposePermission(ctx, l, p, base, providers, stored)
 	return p, nil
 }
 
@@ -341,7 +349,11 @@ func (s *Service) modelConfigRoutes() {
 			purposes = append(purposes, p)
 		}
 		s.addModelUsage(ctx, purposes)
-		apierr.WriteJSON(w, map[string]any{"purposes": purposes, "providers": providers})
+		apierr.WriteJSON(w, map[string]any{
+			"purposes":                purposes,
+			"providers":               providers,
+			"default_permission_mode": s.settings(ctx).DefaultPermissionMode,
+		})
 	})
 	detail := func(w http.ResponseWriter, r *http.Request) {
 		// Read-only, also after update's write: a memo of its own, made after the write.
@@ -356,7 +368,11 @@ func (s *Service) modelConfigRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"purpose": p, "providers": providers})
+		apierr.WriteJSON(w, map[string]any{
+			"purpose":                 p,
+			"providers":               providers,
+			"default_permission_mode": s.settings(ctx).DefaultPermissionMode,
+		})
 	}
 	s.handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		detail(w, r.WithContext(withLocalDefaultProbe(r.Context())))
@@ -400,9 +416,15 @@ func (s *Service) modelConfigRoutes() {
 			apierr.Write(w, 400, i18n.Err("assistant-models.err_config_dir_assistant_only"))
 			return
 		}
-		if in.PermissionMode != nil && string(in.PermissionMode) != "null" && p.Kind != "launcher" {
-			apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_launcher_only"))
-			return
+		if in.PermissionMode != nil && string(in.PermissionMode) != "null" {
+			if p.Kind != "launcher" {
+				apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_launcher_only"))
+				return
+			}
+			if p.ID == purposeMeetingRoom {
+				apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_meeting_room"))
+				return
+			}
 		}
 		b, err := patchModel(p.Override, in)
 		if err != nil {

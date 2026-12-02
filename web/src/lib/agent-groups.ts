@@ -16,7 +16,7 @@ export interface HeldOrderOptions {
   held?: string | null;
   /** The open held row was Just finished when opened. */
   heldJustFinished?: boolean;
-  /** Rows this visit showed as Unread or Just finished (`held_seen` in spec/fixtures/sort/next/held_set.json). */
+  /** Rows this visit showed as Unread or Just finished (`held_seen` in spec/fixtures/sort/held.json). */
   heldSeen?: HeldSeenMap;
 }
 
@@ -242,6 +242,6 @@ export function buildAgentGroups(all: Session[], machines: Machine[], _grouping:
     group.sessions.sort((a, b) => viewOf(a).rank - viewOf(b).rank || compareSessions(a, b));
     if (held) group.heldSeen = group.sessions.filter((s) => isHeldSeen(s, mutes, held));
   }
-  const order: AgentPhase[] = ["needs_you", "error", "working", "done", "idle"];
+  const order: AgentPhase[] = ["error", "needs_you", "done", "working", "idle"];
   return order.flatMap((phase) => groups.get(phase) ?? []);
 }

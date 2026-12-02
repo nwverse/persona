@@ -341,7 +341,19 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		delivered = s.deliverToLeaderAgent(ctx, lead, leaders[[2]string{lead.MachineID, lead.SessionID}], web, now, prev) || delivered
 	}
 	for _, to := range order {
-		if s.deliverDigest(ctx, here, to, groups[to], web, now, prev) {
+		var routine []superviseSignal
+		sent := false
+		for _, g := range groups[to] {
+			if g.TaskResultID == "" {
+				routine = append(routine, g)
+				continue
+			}
+			sent = s.deliverDigest(ctx, here, to, []superviseSignal{g}, web, now, prev) || sent
+		}
+		if len(routine) > 0 {
+			sent = s.deliverDigest(ctx, here, to, routine, web, now, prev) || sent
+		}
+		if sent {
 			delivered = true
 			s.toldRecipient(to, now) // its next routine signals wait out the cooldown (#11614)
 		}
@@ -376,7 +388,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 // for handover (#5420). An unavailable assigned leader likewise keeps its queue instead of moving work to main.
 func (s *Service) routeTo(ctx context.Context, here Settings, g superviseSignal, there func(string) bool) string {
 	to := s.digestTarget(ctx, here, g)
-	if g.Kind == sigAgentSendReplies && g.To != "" {
+	if (g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		return to // retain an unavailable sender's wake independently of its to-do's route
 	}
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() &&
@@ -626,7 +638,14 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	queued := s.queuedDigestSignals(to)
 	msg := digestRelayMsg(kept, now)
 	managed := slices.ContainsFunc(kept, hasTodoDelivery)
-	if len(queued) > 0 && !managed && !slices.ContainsFunc(queued, hasTodoDelivery) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	result := len(kept) == 1 && kept[0].TaskResultID != ""
+	if result {
+		// A recovered release of the same work can find the relay already admitted.
+		msg.OnceID = relayMsgIDText(to, relayMsg{Tool: superviseTool}, kept[0].Key)
+	}
+	if len(queued) > 0 && !managed && !result && !slices.ContainsFunc(queued, func(g superviseSignal) bool {
+		return hasTodoDelivery(g) || g.TaskResultID != ""
+	}) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
 		all := mergeSignals(queued, kept)
 		var allEntries []prompts.SuperviseEntry
@@ -675,14 +694,18 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.restoreDigest(kept, now, prev)
 		return false
 	}
-	if managed || blocked {
+	if managed || blocked || result {
 		if !s.queueDigest(to, msg, kept, now, prev) {
 			return false
 		}
 		accepted = true
 		s.publish(ctx)
-		if ok && c.Status != proto.StatusWorking && !c.Starting {
-			s.drainRelays(here.MachineID, []proto.Session{c})
+		if ok {
+			if c.Status != proto.StatusWorking && !c.Starting {
+				s.drainRelays(here.MachineID, []proto.Session{c})
+			} else {
+				s.drainIfIdle(ctx, here.MachineID, to)
+			}
 		}
 		return true
 	}
@@ -703,6 +726,8 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			s.publish(ctx)
 			if !msg.LookAfter.IsZero() {
 				s.drainAfter(here.MachineID, to, max(time.Until(msg.LookAfter), 0))
+			} else {
+				s.scheduleQueuedRetry(here.MachineID, to, err)
 			}
 		}
 		return accepted
@@ -917,6 +942,11 @@ func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web
 // digestEntryForCurrentSignal checks whether a signal still applies independently of a delivery pause.
 // A transient store failure returns retry=true so the signal is retained.
 func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	if g.TaskResultID != "" {
+		if current, err := s.taskResultSignalCurrent(ctx, g); !current || err != nil {
+			return prompts.SuperviseEntry{}, false, err != nil
+		}
+	}
 	if live, err := s.todoSignalLive(ctx, g); !live || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
@@ -1041,8 +1071,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	t, ok := s.todoNow(g.Todo)
 	acceptedFeedback := g.Kind == sigInbox && g.Inbox != nil && g.Inbox.AfterAcceptance
+	stuckKind := g.Kind == sigStuck || g.Kind == sigStuckEscalated // a failed start's is stored done (#1077)
 	if !ok || t.Supervision == nil && g.Kind != sigFailed && g.Kind != sigReport ||
-		t.DoneAt != nil && g.Kind != sigFailed && !acceptedFeedback {
+		t.DoneAt != nil && g.Kind != sigFailed && !acceptedFeedback && !stuckKind {
 		return prompts.SuperviseEntry{}, false
 	}
 	v := t.Supervision
@@ -1053,6 +1084,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		v = &Supervision{} // a failed start or reporting conversation has no ledger and grants no acceptance authority
 	}
 	if !triedQueued && routineSupervisionSuppressed(t, g, time.Now()) {
+		return prompts.SuperviseEntry{}, false
+	}
+	if g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") && !s.taskMissingDeliveryPR(ctx, t) {
 		return prompts.SuperviseEntry{}, false
 	}
 	st := v.state(t)
@@ -1093,6 +1127,10 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 					return prompts.SuperviseEntry{}, false
 				}
 			}
+		}
+	case sigStuck, sigStuckEscalated:
+		if !s.stuckSignalHolds(ctx, g) {
+			return prompts.SuperviseEntry{}, false // moving again, taken up, or another stretch by now
 		}
 	case sigDraftPR:
 		if t.PRURL != g.PRURL && !slices.Contains(t.PRs, g.PRURL) {
@@ -1563,7 +1601,7 @@ func coalesceAgentSendReplyEntries(list []prompts.SuperviseEntry) []prompts.Supe
 
 // sortEntries puts what waits on a decision first.
 func sortEntries(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
-	rank := map[string]int{sigNeedsYou: 0, sigAsk: 0, sigEscalated: 0, sigDecide: 0, sigOwnerCannot: 0, sigUndecidable: 1, sigDeliveryHold: 1, sigRecheck: 1, sigCardlessWait: 1, sigNeedsUserExternalInfo: 1, sigEstimateDue: 2, sigParkedDue: 2, sigParkDecided: 2, sigIdle: 2, sigUnjudged: 2, sigAllStopped: 2, sigFailed: 3, sigStarted: 3, sigTodoReady: 3, sigPRMerged: 3, sigParentCloseout: 3, sigInterrupted: 4, sigOutageRecovery: 4, sigOrphaned: 4, sigRecovered: 4, sigTimedOut: 4, sigReview: 5, sigReviewNudge: 5, sigStalled: 6, sigNoProgress: 6, sigLoopNoop: 6, sigLeaderStuck: 6, sigOverdue: 6, sigInbox: 6, sigReport: 7}
+	rank := map[string]int{sigNeedsYou: 0, sigAsk: 0, sigEscalated: 0, sigStuckEscalated: 0, sigStuck: 1, sigDecide: 0, sigOwnerCannot: 0, sigUndecidable: 1, sigDeliveryHold: 1, sigRecheck: 1, sigCardlessWait: 1, sigNeedsUserExternalInfo: 1, sigEstimateDue: 2, sigParkedDue: 2, sigParkDecided: 2, sigIdle: 2, sigUnjudged: 2, sigAllStopped: 2, sigFailed: 3, sigStarted: 3, sigTodoReady: 3, sigPRMerged: 3, sigParentCloseout: 3, sigInterrupted: 4, sigOutageRecovery: 4, sigOrphaned: 4, sigRecovered: 4, sigTimedOut: 4, sigReview: 5, sigReviewNudge: 5, sigStalled: 6, sigNoProgress: 6, sigLoopNoop: 6, sigLeaderStuck: 6, sigOverdue: 6, sigInbox: 6, sigReport: 7}
 	rank[sigBlockersUnblocked], rank[sigWriteConflict] = 3, 3
 	rank[sigAgentSendReplies] = 2
 	at := func(e prompts.SuperviseEntry) int {

@@ -84,6 +84,9 @@ const (
 	// "Just finished rows" (#9751). An older hub ignores the key and lists every seen row, so an app sends it only to a
 	// hub that says this.
 	featureSessionsJustFinished = "sessions_just_finished"
+	// featureSessionsAgentIntroduced: a paged GET /api/v1/sessions takes agent_introduced=0|1 and counts
+	// agent_introduced_unread (#19545). An older hub ignores the key.
+	featureSessionsAgentIntroduced = "sessions_agent_introduced"
 )
 
 // sessionsManagerFeatures are the list features the managers make, each while every manager that carries Agents (the
@@ -380,7 +383,7 @@ func indexedRow(mid, id string, row *proto.Session, stamp bool, manager, root, r
 		State: row.State, BackgroundWaiting: row.BackgroundWaiting, JustFinished: row.Work != nil && row.Work.JustFinished,
 		Source: row.SourceKind, Provider: row.Agent, UpdatedAt: row.UpdatedAt,
 		Fold: indexedFold(mid, row, root, rootMachine, todo, localKids, indexed.Fold), Private: spaceSession(row), Assistant: row.Assistant,
-		Subagent: row.IsSubagent || row.IsCodexSubagent(),
+		Subagent: row.IsSubagent || row.IsCodexSubagent(), AgentIntroduced: row.IsAgentIntroduced(),
 	}
 	// What q finds a row by: the fields the apps' own searches read, the branch too (#4770).
 	text := [...]string{row.Title, row.Cwd, row.RepoRoot, row.Branch, row.SpaceName, row.SlotName, row.AgentName, row.LastText}
@@ -540,6 +543,29 @@ func rowText(s string, max int) string {
 	return s
 }
 
+func planNeedsListCut(p *proto.PlanInfo) bool {
+	if p == nil {
+		return false
+	}
+	if len(p.Current) > 180 && utf8.RuneCountInString(p.Current) > 180 {
+		return true
+	}
+	if len(p.Items) > proto.PlanItemsMax {
+		return true
+	}
+	for _, it := range p.Items {
+		if !it.Status.Valid() {
+			return true
+		}
+		t := it.Text
+		if t == "" || strings.ContainsAny(t, "\r\n") || t != strings.TrimSpace(t) ||
+			(len(t) > proto.PlanCurrentMaxRunes && utf8.RuneCountInString(t) > proto.PlanCurrentMaxRunes) {
+			return true
+		}
+	}
+	return false
+}
+
 // legacyListCut bounds a whole-list answer's row in place (http.go writeSessionLists): the legacy keys only, none of
 // the summary's additions (pane_source, the counts scalars), but bounded like one — the long texts cut and the task
 // arrays (subagents, background, workflows, queued, ports) left out, what the chat routes serve. s's pointer fields
@@ -564,8 +590,11 @@ func legacyListCut(s *proto.Session) {
 	if s.Todo != nil {
 		s.Todo.Title = rowText(s.Todo.Title, 256)
 	}
-	if s.Plan != nil {
-		s.Plan.Current = rowText(s.Plan.Current, 180)
+	if planNeedsListCut(s.Plan) {
+		cp := *s.Plan
+		cp.Current = rowText(cp.Current, 180)
+		cp.Items = proto.SanitizePlanSteps(s.Plan.Items)
+		s.Plan = &cp
 	}
 	if s.Goal != nil {
 		s.Goal.Objective = rowText(s.Goal.Objective, 180)
@@ -680,6 +709,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 	if s.Plan != nil {
 		cp := *s.Plan
 		cp.Current = rowText(cp.Current, 180)
+		cp.Items = proto.SanitizePlanSteps(s.Plan.Items)
 		out.Plan = &cp
 	}
 	if s.Goal != nil {
@@ -833,7 +863,7 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 			opts.AllowedMachines = append([]string{}, own...)
 		}
 		if opts.Cursor == "" {
-			opts.SearchContext, err = h.runtimeSearchContext(r, opts.Search)
+			opts.SearchContext, err = h.runtimeSearchContext(r, opts)
 			if err != nil {
 				writeErr(w, http.StatusServiceUnavailable, err)
 				return
@@ -879,6 +909,12 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 	if err != nil {
 		sessionListErr(w, err)
 		return
+	}
+	if opts.ID != "" && opts.IncludeArchived && len(page.Sessions) == 0 {
+		if row, ok := h.archivedExactRow(opts, r.URL.Query().Get("session_id")); ok {
+			page.Sessions = []any{row}
+			page.Total = 1
+		}
 	}
 	if limited {
 		if page, err = ownPage(index, opts, own, page); err != nil {

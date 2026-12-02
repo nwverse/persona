@@ -104,6 +104,10 @@ func usageText() string {
 	return head + builtinext.ProgramUsage("personad") + at + tail
 }
 
+func isHelpArg(a string) bool {
+	return nodecmd.IsHelpArg(a) || a == "-help" || a == "help"
+}
+
 func main() {
 	modelhttp.SetVersion(version)
 	if len(os.Args) < 2 {
@@ -136,11 +140,22 @@ func main() {
 	case "runner":
 		err = noderunner.Command(ctx, os.Args[2:], version)
 	case "version", "--version", "-v":
-		fmt.Println(version)
-		if len(os.Args) > 2 && os.Args[2] == "-v" {
+		versionUsage := "usage: " + commandName() + " version [-v]"
+		if os.Args[1] == "version" && len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+			fmt.Println(versionUsage)
+			break
+		}
+		if len(os.Args) == 2 {
+			fmt.Println(version)
+			break
+		}
+		if os.Args[1] == "version" && len(os.Args) == 3 && os.Args[2] == "-v" {
+			fmt.Println(version)
 			b := buildInfo()
 			fmt.Printf("channel %s, build %d\n", b.Channel, b.Number)
+			break
 		}
+		err = usageError(versionUsage)
 	case "outbox":
 		err = outboxcli.Run(ctx, os.Args[2:], os.Stdout)
 	case "agent":
@@ -168,8 +183,13 @@ func main() {
 	case "share-http":
 		err = shareproxy.Run(ctx, os.Args[2:], os.Stderr)
 	case "relay":
-		if len(os.Args) > 3 { // only the config path: anything after it would be ignored
-			err = usageError("usage: " + commandName() + " relay [config]")
+		relayUsage := "usage: " + commandName() + " relay [config]"
+		if len(os.Args) == 3 && (nodecmd.IsHelpArg(os.Args[2]) || os.Args[2] == "-help" || os.Args[2] == "help") {
+			fmt.Println(relayUsage)
+			break
+		}
+		if len(os.Args) > 3 || (len(os.Args) == 3 && strings.HasPrefix(os.Args[2], "-")) { // only the config path: flags or anything after it would be ignored
+			err = usageError(relayUsage)
 			break
 		}
 		path := filepath.Join(identity.HomeDir(), "relay.json")
@@ -187,6 +207,14 @@ func main() {
 		// A built-in module's extension program (`personad volc`), when this build has the module
 		// (internal/builtinext; docs/architecture/core-and-modules.md "Provider seams").
 		if run, ok := builtinext.LookupProgram(os.Args[1]); ok {
+			if len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+				fmt.Println("usage: " + commandName() + " " + os.Args[1])
+				break
+			}
+			if len(os.Args) > 2 {
+				err = usageError(commandName() + " " + os.Args[1] + " takes no arguments")
+				break
+			}
 			err = run(ctx, version)
 			break
 		}

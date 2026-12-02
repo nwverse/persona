@@ -119,7 +119,7 @@ export async function catalogData(env, ctx) {
     if (cache) {
       const put = cache.put(CACHE_KEY, new Response(JSON.stringify(data), {
         headers: { "content-type": "application/json", "cache-control": `public, max-age=${KEEP_SECONDS}` },
-      }));
+      })).catch(() => {});
       ctx?.waitUntil ? ctx.waitUntil(put) : await put;
     }
     return data;
@@ -163,8 +163,21 @@ export async function serveIcon(request, env, ctx, id) {
     return new Response("icon unavailable", { status: 502 });
   }
   const type = (upstream.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-  if (!upstream.ok || !ICON_TYPES.has(type)) return new Response("icon unavailable", { status: 502 });
-  const body = await upstream.arrayBuffer();
+  if (!upstream.ok || !ICON_TYPES.has(type)) {
+    await upstream.body?.cancel?.().catch(() => {});
+    return new Response("icon unavailable", { status: 502 });
+  }
+  const declared = upstream.headers.get("content-length");
+  if (declared !== null && Number(declared) > ICON_MAX_BYTES) {
+    await upstream.body?.cancel?.().catch(() => {});
+    return new Response("icon too large", { status: 502 });
+  }
+  let body;
+  try {
+    body = await upstream.arrayBuffer();
+  } catch {
+    return new Response("icon unavailable", { status: 502 });
+  }
   if (body.byteLength > ICON_MAX_BYTES) return new Response("icon too large", { status: 502 });
   const headers = {
     "content-type": type,

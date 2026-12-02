@@ -790,11 +790,16 @@ nonisolated struct APIClient: Sendable {
         return try await get("/api/v1/health", as: H.self).ok
     }
 
-    /// Which hub this is (`GET /api/v1/health`: `hub_id`, `hub_name`; docs/archive/operations/plan-hub-mesh.md 2.6).
-    struct Identity: Decodable, Sendable {
+    /// Which hub this is (`GET /api/v1/health`: `hub_id`, `hub_name`, and `center.hub_id` on a linked member, #19592).
+    struct Identity: Decodable, Hashable, Sendable {
+        struct Center: Decodable, Hashable, Sendable {
+            var hubID: String?
+            enum CodingKeys: String, CodingKey { case hubID = "hub_id" }
+        }
         var hubID: String?
         var hubName: String?
-        enum CodingKeys: String, CodingKey { case hubID = "hub_id", hubName = "hub_name" }
+        var center: Center?
+        enum CodingKeys: String, CodingKey { case hubID = "hub_id", hubName = "hub_name", center }
     }
     func identity() async throws -> Identity { try await get("/api/v1/health", as: Identity.self) }
 
@@ -840,6 +845,11 @@ nonisolated struct APIClient: Sendable {
     }
 
     /// What the machine has of Cua Driver now (its node is asked); 404 while the hub's plugin cua is off.
+    /// A Linux computer's own desktop over VNC (#18142): its node is asked again, so a server started since it connected
+    /// shows up; 404 while the hub's screen-share module is off or it is not Linux.
+    func desktop(machine: String) async throws -> MachineDesktop {
+        try JSON.decoder.decode(MachineDesktop.self, from: await request("GET", "/api/v1/machines/\(machine)/desktop"))
+    }
     func computer(machine: String) async throws -> MachineComputer {
         try JSON.decoder.decode(MachineComputer.self, from: await request("GET", "/api/v1/machines/\(machine)/computer"))
     }
@@ -1500,8 +1510,11 @@ nonisolated struct APIClient: Sendable {
         /// `<page>#token=…`, asked for with `web`: opening it signs a browser in.
         var webURL: String?
         var webQR: QRRows?
+        /// Member hub HTTPS addresses that can relay pairing to the center when the center is unreachable (#19592).
+        /// Omitted when there are no eligible member hubs.
+        var via: [String]?
         enum CodingKeys: String, CodingKey {
-            case token, qr, expiresAt = "expires_at", pairLink = "pair_url", webURL = "web_url", webQR = "web_qr"
+            case token, qr, via, expiresAt = "expires_at", pairLink = "pair_url", webURL = "web_url", webQR = "web_qr"
         }
     }
     /// Settings › Devices › Connect New Device: a signed-in full device asks the hub for a pairing code; `web` is the page address the
@@ -2906,6 +2919,7 @@ extension APIClient {
         var useHerdrTabName: Bool? = nil
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
+        var hideAgentIntroducedUnread: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case showBotmux = "show_botmux"
@@ -2913,6 +2927,7 @@ extension APIClient {
             case useHerdrTabName = "use_herdr_tab_name"
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
+            case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
         }
     }
 
@@ -2921,17 +2936,16 @@ extension APIClient {
         try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("GET", "/api/v1/agents/display-settings"))
     }
 
+    private func putAgentsDisplay(_ body: [String: Bool]) async throws -> AgentsDisplaySettings {
+        try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("PUT", "/api/v1/agents/display-settings", body: body))
+    }
+
     /// Persists `use_herdr_tab_name` on the hub (`PUT /api/v1/agents/display-settings`), returning the acknowledged values.
     func setAgentsUseHerdrTabName(_ enabled: Bool) async throws -> AgentsDisplaySettings {
-        struct Body: Encodable {
-            var useHerdrTabName: Bool
-            enum CodingKeys: String, CodingKey { case useHerdrTabName = "use_herdr_tab_name" }
-        }
-        return try JSON.decoder.decode(
-            AgentsDisplaySettings.self,
-            from: await request("PUT", "/api/v1/agents/display-settings", body: Body(useHerdrTabName: enabled))
-        )
+        try await putAgentsDisplay(["use_herdr_tab_name": enabled])
     }
+
+    func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
 
     static let agentAutonameFeature = "agent_autoname"
 

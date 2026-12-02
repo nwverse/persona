@@ -325,12 +325,12 @@ type SnapshotOpenTodo struct {
 }
 
 // SnapshotReport is a supervised task's agent's latest report: its kind (progress, question, blocked, done), the step
-// of how many (0: not said), what it said in a line and how many minutes ago.
+// of how many (0: not said), what it said in a line, and when it was recorded in the user's zone.
 type SnapshotReport struct {
 	Kind        string
 	Step, Steps int
 	Text        string
-	Minutes     int
+	At          time.Time
 }
 
 // SnapshotWorkflow is a Claude Code workflow run still running in an agent's background (#2935): the agent's turn
@@ -366,11 +366,12 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
-	ModelProfile  *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
-	Now           time.Time        // in the user's zone
-	Zone          string
-	Machines      []SnapshotMachine
-	Needs, Unread []SnapshotAgent
+	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
+	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
+	Now                time.Time        // in the user's zone
+	Zone               string
+	Machines           []SnapshotMachine
+	Needs, Unread      []SnapshotAgent
 	// Waiting: stopped on something the hub waits out for them (a retry, a deploy, another agent); Done: finished
 	// within a day. Their details stay out of the snapshot; Done renders only a count and agents_list state=done.
 	// Unread (finished, the result not looked at) renders its count and agents_list state=unread too, with rows only
