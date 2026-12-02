@@ -86,7 +86,7 @@ export struct AssistantWelcome {
     if (id === 'today' || id === 'agenda') return Symbols.calendar;
     if (id === 'connect_mail' || id === 'mail') return Symbols.inbox;
     if (id === 'largest_folders') return Symbols.folder;
-    if (id === 'agents') return Symbols.device;
+    if (id === 'agents') return Symbols.machine;
     if (id === 'how_to_connect_model') return Symbols.gear;
     if (id === 'what_can_you_do') return $r('sys.symbol.questionmark_circle');
     return Symbols.persona;

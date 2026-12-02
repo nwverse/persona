@@ -1194,7 +1194,9 @@ finished or failed and preserves Claude Code's reason when available. Both relea
   before unattended delivery (above) and before release. `assistant.idle_auto_compact` turns off only the former;
   compaction before release ran before it and stays. While the token setting is unset, release keeps 75% of the window,
   so a hub that never saved it behaves exactly as before. In `persona_settings`, saving the default 300000 while unset
-  is therefore a change (it gets an approval card), not "unchanged".
+  is therefore a change (it gets an approval card), not "unchanged". Post-turn main-conversation auto-compaction
+  (below) does not read `assistant.idle_auto_compact_tokens`; it uses 75% of the effective compaction window by default
+  or its own `assistant.main_auto_compact_tokens` override.
 - **Below the cache lifetime**: 55 minutes is the upper bound, so the `/compact` (sent on the reaper's next one-minute
   sweep) still reads the one-hour cache. Past an hour there is nothing left to save: the next start rewrites the
   context whatever its size, and the pre-delivery compaction covers unattended messages.
@@ -1246,9 +1248,13 @@ Because Antigravity (`agy`) and other external runtimes do not run Claude Code's
 evaluates the main conversation's context load once a turn finishes and settles idle (and re-checks if delayed
 transcript/usage updates arrive shortly after turn end while the conversation stays idle):
 
-- **Thresholds**: when `context_tokens` is reported and plausible, the trigger is 75% of the effective compaction
-  window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by default; `0`
-  follows `context_window`) — or an explicitly saved `assistant.idle_auto_compact_tokens`. When `context_tokens` is
+- **Thresholds**: when `context_tokens` is reported and plausible, the trigger defaults to 75% of the effective
+  compaction window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by
+  default; `0` follows `context_window`). To override that threshold explicitly, set
+  `assistant.main_auto_compact_tokens` (`10,000`–`10,000,000` tokens; `0` or unset restores the 75% default) via
+  `persona_settings` or `PUT /api/v1/assistant` `{"main_auto_compact_tokens": N}`. This threshold is decoupled from
+  `assistant.idle_auto_compact_tokens`, which governs only idle-time compaction (unattended delivery and Antigravity
+  idle sweep) and pre-release compaction. When `context_tokens` is
   unreported or remains unchanged across turns, the fallback checks incremental steps (`160`), uncompacted item byte
   volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
   (`80,000`) since the last compaction.
@@ -1367,6 +1373,26 @@ iOS / macOS (#1762): avatar top-bar menu (same Mac menu, also sidebar main-chat 
 Status above input (`MainConversationActionsView.swift`): "Compacting context…", `done` shows "Context compacted" for 4 seconds, `failed` shows dismissible "Compaction failed: …";
 show `done` / `failed` only if this page observed `running` transition or completion is recent (within 1 / 10 minutes), never ancient results on opening (`MainConversationActions.shown`, same as web).
 New-chat confirmation is a form sheet, "Carry the old chat's summary" on by default; success returns to empty main-chat page, and the first message starts it via the no-main-chat flow. Divider wording matches web / Android.
+
+### Idle auto-rotation (#20711)
+
+**Settings › Persona › Auto-rotate main chat** serves people who keep one main chat for a long time. It defaults to off.
+The manager checks every minute while running. A known main chat must be idle for at least the configured time and have
+reached either the input count or the age limit. Active turns, compaction, pending questions and approvals, and queued
+or undelivered input defer rotation. Age starts when the chat starts. If the runtime leaves out the creation time,
+the manager uses activity near the start of the transcript as a lower bound. The manager counts the user's inputs
+from the chat's navigation index and reuses that count for an unchanged idle transcript.
+
+The manager reads the existing summary and recent messages with the same handoff as **New main chat**. A concurrent
+write during that read takes precedence. The final archive, handoff and main pointer are saved together so a failed
+write keeps the current chat. The next message starts the new main chat, with the same task and remembered-grant
+handover as a manual replacement. The web keeps an **Open previous chat** link above the main chat and its empty
+composer after the rotation. Use the manual `/clear` action to start from scratch.
+
+`GET/PUT /api/v1/assistant` exposes `idle_auto_rotate` (boolean), `idle_auto_rotate_minutes` (1–10,080, default 240),
+`idle_auto_rotate_turns` (1–10,000, default 100), and `idle_auto_rotate_days` (1–365, default 7). The same keys with
+the `assistant.` prefix are available in `persona_settings`, with owner approval for writes. `main_rotated_from`
+is the optional, read-only machine and session reference of the automatically archived predecessor.
 
 ### Clear context (2026-11-12, #5095)
 
@@ -1623,6 +1649,20 @@ failed Codex steer becoming start is claimed by another input's `turn/started`; 
 Correctness requires correlating every input / completion id in core node message paths. Per-chat decisions avoid those races and have a fixed answer.
 
 App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` preserves it (old Apps); old `PUT /api/v1/assistant/routines` always preserves all.
+
+### Nothing to report (#20495)
+
+A task often says when it is worth telling the user ("tell me only if CI fails", "only new mail"). Most of its runs find nothing, yet each one was pushed (`push: ""`) or, with `push: "asked"`, still left its conversation unread and read "Ran" in the history like a run that reported. The run is the one that knows the condition was not met, so it says so with the deferred tool `schedule_run_quiet {summary}` (`assistant/schedule_quiet.go`, `prompts/mcp/schedule/schedule_run_quiet.md`), then ends its turn with one short line. The run's message (`task_run`, `QuietOK`) tells it when: the task's instructions report only on a condition and this run checked that it does not hold; for an `asked` task it replaces "just say a short line".
+
+- **Where**: only inside a scheduled run's own round (`scheduledRoundOf`: the hub's live round in that conversation, and a latest turn that began with that task's scheduled prompt with nothing else come into it, as `task_plan`'s schedule grant checks). Refused in the main conversation (or one that may be), for a briefing (`facts`, `report`) and a dashboard routine. The call is noted in memory by conversation.
+- **When the turn ends**: it is quiet when the conversation finished normally on an agent that reports its failures (`assistantwire.QuietTaskFinish`: no error, cut-off or blocked work), waits for nothing from the user (no card, Needs you or awaited reply), and its last turn (`quietRunItems`) is that round with a successful `schedule_run_quiet` and no `notify_user`, `ask_user` or `inbox_post`. The session must not change during the read. Then the finished push (`notifyFinishedNow`) and every channel mirror (`quietTaskTurn`: Lark, thread delivery, extension channels) leave it out, whatever the task's `push`.
+- **History**: the run's watcher records it `status: "ok"` with `quiet: true` and the `summary` (`ScheduleRun`), plus the conversation's revision and time at that turn (`quiet_rev`, `quiet_at`). The web's run history says "Nothing to report · <summary>"; older clients and the iOS and Android apps still show "Ran". The notifications log leaves quiet runs out. Streaks and missed-run checks count it as an ordinary successful run.
+- **Unread**: while the conversation is still at that turn (`rowAt`: same revision, else the same time), its row reads Idle rather than Unread (`applyQuietRunUnread`); Needs you, a card, an awaited reply or an error on the row keep it as it is, and any later turn reads as ever. The marks are rebuilt from the history when the schedule loads, so a restart keeps them.
+- **Never hidden**: an error, a usage limit, a cut-off, a stuck or blocked turn, a waiting card, a user message absorbed into the turn, a runtime that does not report its failures, or anything the hub cannot read or verify is pushed and unread as before. `inbox: "every"` still adds its row: the owner asked for one after every run.
+
+### A round whose previous round is still on its task (#20981)
+
+Under #20861's overlap rules, a scheduled round whose `task_plan` plans the same task while the schedule's previous round is still on it is refused ("existing to-do … matches this request"), and nothing starts. The round itself ran, so its run used to read `ok`. Now `taskPlanFrom` notes such a refusal (`noteRoundOverlap`, `assistant/schedule_round_overlap.go`). When the overlapping to-do was planned by an earlier round of the same schedule (its `origin` is that round's session), the round's run is recorded as skipped (`runSkipped`) with `assistant-schedule.previous_round_task_running` as its error, naming the task, as a run skipped for a busy conversation is (`busy_skipped`). Any other refusal leaves the run as it is, including a round that plans its own task twice.
 
 ### Put it in the Inbox when done (#6430)
 
@@ -2441,7 +2481,8 @@ form cards are 6; a connector's write left to the owner (mail, a chat message, a
 owner cards (such as `persona_settings`, `ask_user`, external connector writes, cloud host actions, `extension.ui`,
 native OS elicitations and owner-only terminal dialogs) stamp `proto.DecisionClass` at their producer (stripped on
 incoming runtime and node cards so untrusted callers cannot spoof it); owner-subscribed alerts and reminders (`todo_remind`,
-`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`, `weekly_review`) are kind 7; everything else —
+`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`, `weekly_review`,
+`agent_cards_to_owner`) are kind 7; everything else —
 untagged pushes, untagged `persona_settings`, unclassified `ask_user`, internal Agent approvals, plans and questions, and
 `confirmOutbound` included — stays 0, and every push of kind 0 is a bug. An Agent question raised in a turn the owner
 started, when no open task supervises that session, is `owner_turn_question` (kind 2): only the owner knows the answer,

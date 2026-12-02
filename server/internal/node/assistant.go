@@ -326,8 +326,10 @@ func (n *Node) isAssistantSessionIn(id string, pass *codexListPass) bool {
 	if a.PaneID != "" {
 		return false
 	}
-	if st, ok := n.state.get(id); ok && (identity.IsAssistantDir(st.Cwd) || n.roomState(st)) {
-		return true
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && ((st.RuntimeAssistant && st.Pane == "") || identity.IsAssistantDir(st.Cwd) || n.roomState(st)) {
+			return true
+		}
 	}
 	if p := n.transcriptPathIn(id, pass); p != "" && (compat.IsAssistantTranscript(filepath.Base(filepath.Dir(p))) ||
 		isAssistantProject(filepath.Base(filepath.Dir(p)), pass.assistantProject(n))) {
@@ -448,13 +450,23 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 			return nil
 		}
 	}
-	if n.runtimes == nil {
-		return fmt.Errorf("conversation %s is gone", id)
-	}
 	var st sessionState
 	var hasState bool
 	if n.state != nil {
 		st, hasState = n.state.get(id)
+	}
+	if st.SegmentOperation != "" && st.AwaitingFirstMessage && validID(id) && !st.RuntimeAssistant && n.assistantRuntime(st.Launcher) == nil {
+		// An empty Claude start has no transcript. Its reserved ID can be opened with --session-id again.
+		agent, _ := n.assistantAgent(ctx, st.Launcher)
+		switch agent {
+		case "claude":
+			return nil
+		case "codex":
+			return missingSegmentGeneration(ctx)
+		}
+	}
+	if n.runtimes == nil {
+		return fmt.Errorf("conversation %s is gone", id)
 	}
 	rl := launcherOr(st.Launcher, launcher)
 	rt := n.assistantRuntime(rl)
@@ -1352,6 +1364,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	fresh := p == nil
 	if p == nil {
 		wantResume := resume && !forceFreshRewind && (agent == traexAgent || n.transcriptPath(id) != "")
+		if resume && agent == "codex" && st.SegmentOperation != "" && st.AwaitingFirstMessage && !wantResume {
+			return "", missingSegmentGeneration(ctx)
+		}
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)

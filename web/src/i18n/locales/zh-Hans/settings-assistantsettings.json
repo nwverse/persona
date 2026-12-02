@@ -1,4 +1,14 @@
 {
+  "idle_auto_rotate": "自动轮转主对话",
+  "idle_auto_rotate_hint": "主对话空闲且达到轮数或天数限制时，Persona 会归档旧对话，并把已有摘要和最近的消息带入新主对话。",
+  "idle_auto_rotate_clear": "想从头开始时，可以手动使用 /clear。",
+  "idle_auto_rotate_minutes": "最短空闲时长（分钟）",
+  "idle_auto_rotate_minutes_hint": "从主对话上次活动开始计时。",
+  "idle_auto_rotate_turns": "对话轮数上限",
+  "idle_auto_rotate_turns_hint": "你每发送一条消息就计一轮。",
+  "idle_auto_rotate_days": "对话天数上限",
+  "idle_auto_rotate_days_hint": "从主对话开始时计时。",
+  "idle_auto_rotate_unconfirmed": "Persona 未能确认这项更改。请重新加载设置后再试。",
   "auto_naming": "修正不清晰的会话名称",
   "auto_naming_hint": "默认仅修正明显无效的会话名称，每个会话最多修正一次。该功能使用你选择的信息分拣模型，绝不会覆盖你手动设置的名称。",
   "auto_naming_max": "最大自动改名次数",
@@ -234,5 +244,10 @@
   "orchestration_policy_hint": "「原则优先」保留所有安全与审批护栏，将细碎流程规则收敛为简洁原则，并在任务结单后提示剩余待办，适合主力强模型。",
   "orchestration_policy_guided": "标准引导（默认）",
   "orchestration_policy_model_led": "原则优先",
-  "orchestration_policy_unconfirmed": "助手未能确认任务编排方式设置，请重新加载后再试。"
+  "orchestration_policy_unconfirmed": "助手未能确认任务编排方式设置，请重新加载后再试。",
+  "task_workspace_moved_title": "任务工作台",
+  "task_workspace_moved_label": "工作区命名、方向笔记与仓库",
+  "task_workspace_moved_hint": "已统一在「设置 › 任务工作台」中管理。",
+  "task_workspace_enable_label": "在任务工作台中统一管理",
+  "task_workspace_enable_hint": "在实验室中开启任务工作台后，可在专属设置页集中管理工作区命名、方向、仓库与通知偏好。"
 }

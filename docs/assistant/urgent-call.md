@@ -81,7 +81,8 @@ browser say they ring with `urgent_call_ring`: in `client_hello`'s features, in 
 not (a page from before) is neither counted nor pushed, so a call never counts as rung where nothing shows it, and
 `no_phone` still means no device can ring. Once a device took the ring the manager tells the apps (`urgent_call`,
 `state: "ringing"`): a page that rings shows the incoming call from it; the iPhone app ignores `ringing`. Quiet hours,
-the daily cap and the other gates are the manager's, before any device rings.
+the daily cap and the other gates are the manager's, before any device rings. The web's side (the incoming call card, the notification,
+Call back, the setting's switch): [web.md](../web/web.md) "Incoming calls".
 
 ### On the phone: the shared call manager (#9290)
 

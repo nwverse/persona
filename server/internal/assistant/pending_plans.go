@@ -94,6 +94,24 @@ func (s *Service) mainPendingPlans(ctx context.Context) ([]*TaskPlan, error) {
 	return out, nil
 }
 
+func todoHasStartedAgent(todo Todo) bool {
+	return slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
+		return a.StartError == "" && a.SessionID != ""
+	})
+}
+
+func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
+	p, _, err := s.currentPlanAssignment(ctx, todo)
+	if err != nil {
+		return
+	}
+	s.tasks.planEdits.acquire(p.ID)
+	if current, err := s.loadPlan(ctx, p.ID); err == nil {
+		s.publishTaskPlan(ctx, current)
+	}
+	s.tasks.planEdits.release(p.ID)
+}
+
 func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 	if p == nil {
 		return nil
@@ -106,7 +124,12 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 			continue
 		}
 		todo := s.todos.todos[task.TodoID]
-		if todo == nil || todo.DoneAt == nil || todo.failedStart() {
+		if todo == nil {
+			continue
+		}
+		closedClean := todo.DoneAt != nil && !todo.failedStart()
+		startedClean := todo.DoneAt == nil && todo.StartError == "" && todoHasStartedAgent(*todo)
+		if !closedClean && !startedClean {
 			continue
 		}
 		task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil

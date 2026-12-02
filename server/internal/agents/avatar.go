@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/pinneddial"
+	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
 )
@@ -24,8 +29,10 @@ import (
 // rasterized here to PNG because iOS cannot draw SVG data with public APIs; .ico favicons become PNG too (avatar_ico.go).
 
 const (
-	avatarMaxBytes = 2 << 20
-	avatarPixels   = 128
+	avatarMaxBytes     = 2 << 20
+	avatarPixels       = 128
+	avatarMaxRedirects = 3
+	avatarDialTimeout  = 5 * time.Second
 )
 
 // Avatar is a decoded session avatar, ready to serve.
@@ -57,7 +64,105 @@ func WithAccountAvatar(a AgentAccount, avatarURL string) AgentAccount {
 	return a
 }
 
-var avatarHTTP = &http.Client{Timeout: 10 * time.Second}
+var avatarHTTP = newAvatarHTTPClient()
+
+func newAvatarHTTPClient() *http.Client {
+	return newAvatarHTTPClientWith(nil, nil, nil, nil)
+}
+
+func newAvatarHTTPClientWith(
+	resolve func(context.Context, string) ([]net.IPAddr, error),
+	dial pinneddial.ContextDial,
+	proxy func(*http.Request) (*url.URL, error),
+	tlsCfg *tls.Config,
+) *http.Client {
+	if resolve == nil {
+		resolve = net.DefaultResolver.LookupIPAddr
+	}
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: avatarDialTimeout}).DialContext
+	}
+	if proxy == nil {
+		proxy = http.ProxyFromEnvironment
+	}
+	return &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: checkAvatarRedirect,
+		Transport: &http.Transport{
+			Proxy:                  nil, // proxy routing happens after public-IP checks on pinned numeric targets
+			DialContext:            dialPublicAvatar(resolve, dial, proxy),
+			ForceAttemptHTTP2:      true,
+			DisableCompression:     true,
+			TLSHandshakeTimeout:    5 * time.Second,
+			ResponseHeaderTimeout:  10 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+			MaxIdleConns:           16,
+			MaxIdleConnsPerHost:    2,
+			IdleConnTimeout:        30 * time.Second,
+			TLSClientConfig:        tlsCfg,
+		},
+	}
+}
+
+func checkAvatarURL(raw string) (*url.URL, error) {
+	u, err := remoteimage.CheckURL(raw)
+	if err != nil {
+		return nil, fmt.Errorf("agents: %w", err)
+	}
+	if u.Scheme != "https" {
+		return nil, fmt.Errorf("agents: unsupported avatar URL")
+	}
+	return u, nil
+}
+
+func checkAvatarRedirect(r *http.Request, via []*http.Request) error {
+	if len(via) > avatarMaxRedirects {
+		return fmt.Errorf("agents: avatar exceeded %d redirects", avatarMaxRedirects)
+	}
+	if _, err := checkAvatarURL(r.URL.String()); err != nil {
+		return err
+	}
+	r.Header.Del("Referer")
+	return nil
+}
+
+func dialPublicAvatar(
+	resolve func(context.Context, string) ([]net.IPAddr, error),
+	dial pinneddial.ContextDial,
+	proxy func(*http.Request) (*url.URL, error),
+) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("agents: invalid avatar address")
+		}
+		var ips []net.IPAddr
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ips = []net.IPAddr{{IP: net.IP(ip.AsSlice()), Zone: ip.Zone()}}
+		} else {
+			ips, err = resolve(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("agents: avatar host %s does not resolve: %w", host, err)
+			}
+		}
+		if len(ips) == 0 || len(ips) > 64 {
+			return nil, fmt.Errorf("agents: avatar host %s has no usable address", host)
+		}
+		for _, a := range ips {
+			ip, ok := netip.AddrFromSlice(a.IP)
+			if !ok || a.Zone != "" || !remoteimage.Public(ip.Unmap()) {
+				return nil, fmt.Errorf("agents: avatar host %s is not allowed", host)
+			}
+		}
+		upstream, err := proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: address}})
+		if err != nil {
+			return nil, fmt.Errorf("agents: avatar proxy: %w", err)
+		}
+		return pinneddial.Pinned(ctx, network, port, ips, func(ctx context.Context, network, target string) (net.Conn, error) {
+			return pinneddial.ThroughProxy(ctx, upstream, network, target, dial)
+		})
+	}
+}
 
 // decodeAvatar turns an avatar URL into image bytes: data: URLs are decoded, https URLs fetched (size-limited), and
 // SVG and .ico favicons become PNG.
@@ -87,18 +192,35 @@ func decodeAvatar(ctx context.Context, raw string) (*Avatar, error) {
 			}
 			data = []byte(s)
 		}
-	case strings.HasPrefix(raw, "https://"):
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	case strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "https://"):
+		u, err := checkAvatarURL(raw)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := avatarHTTP.Do(req)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Del("Referer")
+		client := avatarHTTP
+		if client == nil {
+			client = newAvatarHTTPClient()
+		} else if client.CheckRedirect == nil {
+			cp := *client
+			cp.CheckRedirect = checkAvatarRedirect
+			client = &cp
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
+			_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
 			return nil, fmt.Errorf("agents: avatar fetch HTTP %d", resp.StatusCode)
+		}
+		if resp.ContentLength > avatarMaxBytes {
+			return nil, fmt.Errorf("agents: avatar too large")
 		}
 		data, err = io.ReadAll(io.LimitReader(resp.Body, avatarMaxBytes+1))
 		if err != nil {

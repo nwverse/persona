@@ -28,6 +28,7 @@
   "todos_v2_saved": "已保存。更改将在下一次视图刷新或请求时立即生效。",
   "todos_v2_unsupported": "请更新当前助手以使用此设置。",
   "todos_v2_prefs_title": "注意力与显示偏好",
+  "todos_v2_prefs_moved_hint": "已收敛到「设置 › 任务工作台」中管理。",
   "todos_v2_auto_seen_label": "自动清除未看角标",
   "todos_v2_auto_seen_hint": "自动清除自主完成任务的未看角标。",
   "todos_v2_auto_seen_off": "关闭",

@@ -223,6 +223,9 @@ are in [protocol.md](protocol.md) ("MCP tools (`personad mcp`)").
 
 The read-only `task.workspace.capabilities` probe adds optional `empty_repositories` and `local_git` fields.
 The base `task_workspace_v1` capability and the node protocol floor stay the same.
+For cross-computer replacement the Manager requests `check_idle: true` on `task.workspace.inspect`
+and requires `idle_checked: true` in the reply. An older source Node ignores the optional request
+field, so it cannot authorize replacement until it is updated. Ordinary inspection is compatible.
 
 | Pair or state | Behavior |
 | --- | --- |
