@@ -2701,6 +2701,8 @@ Prohibited destructive operations, output redirection, shell pipes into interpre
 
 Agents may attach the same kind of watch to their own task with a blocked `report_to_supervisor`: `watch` contains `condition` (the watch object), `until`, `target`, and `wake`. They cannot choose another task. The same validation, risk classification and owner approval apply.
 
+A command-backed wait survives Agent status replies, ordinary turn starts and native loop replies. Only the recorded condition, repeated check failures, an explicit review or stop, or the deadline changes that wait. A high-risk admission waits for the exact permission card before recording the park; a pending card is not a successful park.
+
 Clients show the recorded condition and observation. Checking now queues one bounded observation; stopping cancels the watch's authority to wake the supervisor, including results that arrive afterward. A request carries `park_at`, so a stale screen cannot control a later parking round.
 
 Polling cannot reconstruct transitions that occurred between observations: an A → B → A change during a disconnect can be missed entirely. Use a durable external event source when every transition matters.

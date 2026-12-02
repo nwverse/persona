@@ -103,10 +103,12 @@ func (s *Service) approveParkWatch(ctx context.Context, self string, w *parkWatc
 	}{w.Machine, w.Command})
 	id := "ix_" + randomHex(6)
 	now := time.Now().UTC()
+	s.logf("watch approval %s: waiting for owner on computer %s", id, w.Machine)
 	reply, err := s.ask(ctx, proto.Interaction{ID: id, MachineID: w.Machine, SessionID: self, Kind: proto.IxPermission,
 		ToolName: "park_watch", ToolInput: input, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
 		Summary: i18n.T(s.lang(ctx), "assistant-schedule.watch_approval"), CreatedAt: now, ExpiresAt: now.Add(settingCardWait)})
 	if err != nil {
+		s.logf("watch approval %s: %v", id, err)
 		return err
 	}
 	if !reply.UserAllowed() {
@@ -218,6 +220,8 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		err = call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
 	}
 	next := observeParkWatch(w, prev, result, err, time.Now().UTC())
+	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d error=%q", row.TodoID,
+		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.Error)
 	row.NextAt = now.Add(time.Duration(w.Interval) * time.Second)
 	wake := ""
 	if next.Hit {
@@ -272,6 +276,7 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 		s.logf("task %s: watch wake: %v", row.TodoID, err)
 	}
 	if changed {
+		s.logf("task %s: watch requested review park=%s hit=%t failures=%d", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures)
 		s.signal(superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v)})
 	}
 }
