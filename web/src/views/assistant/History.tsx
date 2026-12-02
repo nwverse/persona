@@ -42,6 +42,9 @@ import { saveConversationTagFilters } from "../../lib/conversation-tag-filters-s
 import { HealthArchiveLink } from "../spaces/HealthArchiveLink";
 
 const NONE: Session[] = [];
+// The /history/archived address opens the dedicated Archived view (#21060). It is not an origin filter: parseOriginFilter
+// maps it to "all", and the page switches its row scope to archived conversations instead.
+const ARCHIVED_ROUTE = "archived";
 // A row's line under its title: the matching words of a search, or else its last message.
 const ROW_LINE = "mt-0.5 block truncate text-[12px] text-ink-3";
 // The pill beside a row's title ("Main chat", "Built in"): one shape, each in its own colors.
@@ -56,6 +59,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   const priorAccount = useRef(account);
   const reads = useRef(0);
   const filter = parseOriginFilter(origin);
+  const archivedView = origin === ARCHIVED_ROUTE;
   const assistant = useStore((s) => s.assistant);
   const mid = assistant?.machine_id;
   const live = useStore((s) => (mid ? s.sessions[mid] ?? NONE : NONE));
@@ -159,16 +163,16 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   // a found chat's line starts just before its match, as much of a lead-in as the row's width holds (#7045)
   const fit = useMedia(PHONE) ? "phone" : "wide";
   const { hits, saidBy } = useMemo(() => {
-    const shown = all.filter((s) => matchesOrigin(s, filter, background));
-    const merged = mergeSearch(filterConversations(shown, query, assistant?.main), said.answer, all, (r): Conversation => ({
+    const inScope = all.filter((s) => matchesOrigin(s, filter, background) && (!archivedView || s.archived));
+    const merged = mergeSearch(filterConversations(inScope, query, assistant?.main), said.answer, all, (r): Conversation => ({
       machine_id: r.machine_id, session_id: r.session_id, title: r.title, cwd: "", status: "idle", assistant: true, archived: r.archived, updated_at: r.updated_at, origin: r.origin,
       // a backend-only hit carries no tags of its own; the known row does when this chat is in the list
       tags: all.find((c) => c.session_id === r.session_id)?.tags,
-    })).filter(({ chat }) => availableConversation(chat) && matchesOrigin(chat, filter, background));
+    })).filter(({ chat }) => availableConversation(chat) && matchesOrigin(chat, filter, background) && (!archivedView || chat.archived));
     const byId = new Map<string, AssistantSearchHit>();
     for (const r of said.answer?.results ?? []) if (r.hits[0] && !r.title_match) byId.set(r.session_id, r.hits[0]);
     return { hits: merged.map((m) => m.chat), saidBy: byId };
-  }, [all, query, filter, background, said.answer, assistant?.main]);
+  }, [all, query, filter, background, said.answer, assistant?.main, archivedView]);
   // the sources there are (#3264): "All" · "Mine" · one per kind of automatic conversation, when there are any
   const sources = useMemo(() => autoConversations(all, assistant?.main, background).groups, [all, assistant?.main, background]);
   // the labels in use, each once: the tag chips narrow the list the same way the origin chips do
@@ -179,8 +183,15 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
   const visible = useMemo(() => withTag(hits, activeTag), [hits, activeTag]);
   const orderRows = useMemo(() => visible.filter((s) => !s.archived && s.session_id !== assistant?.main), [visible, assistant?.main]);
   const { saved: conversationOrder, arranging, start: startArranging, done: doneArranging, move, step, reset } = useConversationArrange(orderRows);
+  // Row ordering applies to the active (non-archived) day groups; switching to the dedicated Archived view exits it.
+  useEffect(() => {
+    if (archivedView) doneArranging();
+  }, [archivedView, doneArranging]);
   const { main, days, archived } = useMemo(() => arrange(visible, assistant?.main, new Date(nowMs), conversationOrder), [visible, assistant?.main, nowMs, conversationOrder]);
   const total = all.filter((s) => !s.archived).length;
+  // The top Archived chip counts the archived rows the current search/tag/origin scope leaves (the same bucket the
+  // folded heading used); the chip itself is a view switch to /history/archived (#21060).
+  const archivedCount = archived.length;
   const searching = query.trim() !== "";
 
   const after = async () => {
@@ -260,8 +271,8 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("assistant-history.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{filter === "external" ? t("shellswitch.external") : t("sidebar.all_chats")}</h1>
-          {total > 0 && (
+          <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{archivedView ? t("assistant-history.archived_chip") : filter === "external" ? t("shellswitch.external") : t("sidebar.all_chats")}</h1>
+          {total > 0 && !archivedView && (
             <GroupCount n={total} label={t("sidebar.unarchived_chat_count", { count: total })} className="shrink-0" />
           )}
           <InfoTip name={t("sidebar.all_chats")} text={t("assistant-history.scope_help")} className="[@media(pointer:coarse)]:size-11" />
@@ -289,15 +300,21 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
 
           <HealthArchiveLink />
 
-          {(sources.length > 0 || filter !== "all") && (
-            <div role="group" aria-label={t("assistant-conversations.origin_filter")} className="-mt-2 mb-5 flex flex-wrap gap-1.5">
+          {(sources.length > 0 || filter !== "all" || archivedCount > 0 || archivedView) && (
+            <div role="group" aria-label={t("assistant-history.filter_chips")} className="-mt-2 mb-5 flex flex-wrap gap-1.5">
               {/* External (the phone tab bar's, lib/phone-nav.ts) is a chip only while it is the filter, so the default list is unchanged */}
               {(["all", "mine", ...(filter === "external" ? ["external"] : []), ...sources.map((g) => g.origin)] as OriginFilter[]).map((f) => (
-                <Chip key={f} on={filter === f} onClick={() => navigate({ name: "history", origin: f === "all" ? undefined : f }, true)}>
+                <Chip key={f} on={!archivedView && filter === f} onClick={() => navigate({ name: "history", origin: f === "all" ? undefined : f }, true)}>
                   {f === "all" ? t("assistant-conversations.origin_all") : f === "mine" ? t("assistant-conversations.origin_mine") : f === "external" ? t("shellswitch.external") : originLabel(f)}
                   {f !== "all" && f !== "mine" && f !== "external" && <span className="ml-1 tabular-nums opacity-60">{sources.find((g) => g.origin === f)?.count}</span>}
                 </Chip>
               ))}
+              {/* Archived is a view of its own (/history/archived), not an origin filter (#21060); its count follows the
+                  current search/tag/origin scope, like the folded heading's did. */}
+              <Chip on={archivedView} onClick={() => navigate({ name: "history", origin: archivedView ? undefined : ARCHIVED_ROUTE }, true)}>
+                {t("assistant-history.archived_chip")}
+                <span className="ml-1 tabular-nums opacity-60">{archivedCount}</span>
+              </Chip>
             </div>
           )}
 
@@ -311,7 +328,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
             onDone={() => setEditingTagFilters(false)}
           />
 
-          {arranging && <ConversationArrangeBar custom={!!conversationOrder?.length} onReset={reset} onDone={doneArranging} />}
+          {arranging && !archivedView && <ConversationArrangeBar custom={!!conversationOrder?.length} onReset={reset} onDone={doneArranging} />}
 
           {loading && (
             <div className="flex justify-center py-16">
@@ -331,7 +348,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
               <Button size="sm" tone="quiet" icon="retry" busy={retrying} onClick={retry} className="touch-hit">{t("assistant-history-load.retry")}</Button>
             </div>
           )}
-          {!loading && !error && all.length === 0 && (
+          {!loading && !error && all.length === 0 && !archivedView && (
             <Empty icon="chat" title={t("assistant-history.empty_title")}>
               {t("assistant-history.empty_body")}
             </Empty>
@@ -343,59 +360,77 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
               {t("assistant-history.external_empty_body")}
             </Empty>
           )}
+          {!loading && !error && !searching && archivedView && !activeTag && archived.length === 0 && (
+            <Empty icon="archive" title={t("assistant-history.archived_empty_title")} />
+          )}
           {!loading && !searching && activeTag && visible.length === 0 && (
             <Empty icon="tag" title={t("assistant-history.tag_empty", { tag: activeTag })} action={<Button tone="quiet" onClick={() => setActiveTag("")}>{t("assistant-history.tag_clear")}</Button>} />
           )}
 
-          {main && (
-            <section className="mb-5">
-              <div className="overflow-hidden rounded-card bg-surface shadow-card">
-                <ConvRow s={main} main now={nowMs} said={searching ? saidBy.get(main.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
-              </div>
-            </section>
-          )}
-
-          {days.map((d) => (
-            <section key={d.title} className="mb-5">
-              <SectionTitle>{d.title}</SectionTitle>
+          {archivedView ? (
+            <>
               <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-                {d.items.map((s) => {
-                  const row = <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />;
-                  if (!arranging) return row;
-                  return (
-                    <ConversationOrderRow key={s.session_id} id={s.session_id} title={conversationTitle(s)} index={orderRows.findIndex((x) => x.session_id === s.session_id)} count={orderRows.length} onMove={move} onStep={step}>
-                      {row}
-                    </ConversationOrderRow>
-                  );
-                })}
+                {archived.map((s) => (
+                  <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                ))}
               </div>
-            </section>
-          ))}
-
-          {archived.length > 0 && (
-            <section className="mb-5">
-              <button
-                type="button"
-                aria-expanded={showArchived || searching}
-                onClick={() => setShowArchived((v) => !v)}
-                className="touch-hit mb-1.5 flex items-center gap-1.5 whitespace-nowrap rounded-[6px] px-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink-2"
-              >
-                <Icon name="archive" size={13} />
-                {t("assistant-history.archived_count", { count: archived.length })}
-                <Icon name="chevron" size={12} stroke={2.2} className={cx("transition-transform duration-200", !(showArchived || searching) && "-rotate-90")} />
-              </button>
-              <Collapse open={showArchived || searching}>
-                {/* folded: out of the tab order and the accessibility tree */}
-                <div inert={!(showArchived || searching)}>
-                <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-                  {archived.map((s) => (
-                    <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
-                  ))}
-                </div>
+              {archived.length > 0 && (
                 <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("assistant-history.archived_footer")}</p>
-                </div>
-              </Collapse>
-            </section>
+              )}
+            </>
+          ) : (
+            <>
+              {main && (
+                <section className="mb-5">
+                  <div className="overflow-hidden rounded-card bg-surface shadow-card">
+                    <ConvRow s={main} main now={nowMs} said={searching ? saidBy.get(main.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                  </div>
+                </section>
+              )}
+
+              {days.map((d) => (
+                <section key={d.title} className="mb-5">
+                  <SectionTitle>{d.title}</SectionTitle>
+                  <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+                    {d.items.map((s) => {
+                      const row = <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />;
+                      if (!arranging) return row;
+                      return (
+                        <ConversationOrderRow key={s.session_id} id={s.session_id} title={conversationTitle(s)} index={orderRows.findIndex((x) => x.session_id === s.session_id)} count={orderRows.length} onMove={move} onStep={step}>
+                          {row}
+                        </ConversationOrderRow>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
+
+              {archived.length > 0 && (
+                <section className="mb-5">
+                  <button
+                    type="button"
+                    aria-expanded={showArchived || searching}
+                    onClick={() => setShowArchived((v) => !v)}
+                    className="touch-hit mb-1.5 flex items-center gap-1.5 whitespace-nowrap rounded-[6px] px-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink-2"
+                  >
+                    <Icon name="archive" size={13} />
+                    {t("assistant-history.archived_count", { count: archived.length })}
+                    <Icon name="chevron" size={12} stroke={2.2} className={cx("transition-transform duration-200", !(showArchived || searching) && "-rotate-90")} />
+                  </button>
+                  <Collapse open={showArchived || searching}>
+                    {/* folded: out of the tab order and the accessibility tree */}
+                    <div inert={!(showArchived || searching)}>
+                    <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+                      {archived.map((s) => (
+                        <ConvRow key={s.session_id} s={s} now={nowMs} said={searching ? saidBy.get(s.session_id) : undefined} fit={fit} onRename={setRenaming} onArchive={archive} onEditTags={setTagging} />
+                      ))}
+                    </div>
+                    <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("assistant-history.archived_footer")}</p>
+                    </div>
+                  </Collapse>
+                </section>
+              )}
+            </>
           )}
         </div>
       </div>
