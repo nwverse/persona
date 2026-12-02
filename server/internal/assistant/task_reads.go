@@ -50,9 +50,14 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	applyTodoProjection(rows, p)
 	var revision string
 	if r.Header.Get(RoleHeader) == roleExtension {
-		rows, _, err = s.extensionRows(ctx, rows, p)
+		var partial bool
+		rows, partial, err = s.extensionRows(ctx, rows, p)
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
+		if partial {
+			writeTodoUntold(w)
 			return
 		}
 	} else {

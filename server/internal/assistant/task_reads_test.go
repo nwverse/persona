@@ -306,3 +306,28 @@ func TestCoreTaskReadsScopeBeforeCountsAndPreserveImages(t *testing.T) {
 		t.Fatalf("extension image: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestCoreTaskReadsRetryIncompleteExtensionLists(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	enableCoreTaskReads(t, e.s)
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
+	e.sessions("server", scopeListed()[:1]...)
+	if _, err := e.s.createTaskTodo(t.Context(), "Visible task", "", "conv1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.createTaskTodo(t.Context(), "Awaiting visibility", "", "pending-origin", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	legacy := e.doAs(roleExtension, http.MethodGet, "/api/v1/todos", "")
+	var oldList todosList
+	if err := json.Unmarshal(legacy.Body.Bytes(), &oldList); legacy.Code != http.StatusOK || err != nil ||
+		!oldList.Partial || len(oldList.Todos) != 1 {
+		t.Fatalf("legacy extension partial list: %d %s (%v)", legacy.Code, legacy.Body, err)
+	}
+	w := e.doAs(roleExtension, http.MethodGet, "/api/v1/tasks?limit=1", "")
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "30" ||
+		!strings.Contains(w.Body.String(), `"code":"todo_not_told_yet"`) || w.Header().Get("ETag") != "" ||
+		w.Header().Get(assistantwire.TaskRevisionHeader) != "" {
+		t.Fatalf("incomplete Core list: %d %s %v", w.Code, w.Body, w.Header())
+	}
+}
