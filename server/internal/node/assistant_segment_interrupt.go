@@ -18,23 +18,52 @@ const (
 	segmentInterruptWait   = 2 * time.Second
 )
 
-type segmentTurnRefusal string
+// segmentTurnRefusal is why a segment's turn cannot be interrupted now, a closed set with one constructor per value
+// (docs/server/architecture.md "Closed sets and lifecycles"). It is comparable. The zero segmentTurnRefusal is
+// segmentNoRefusal. Its code is the reason on the wire and the refusal's RPC error code.
+type segmentTurnRefusal struct{ code string }
 
-const (
-	segmentTurnChanged      segmentTurnRefusal = "segment_turn_changed"
-	segmentTurnUnverified   segmentTurnRefusal = "segment_turn_unverified"
-	segmentConfirmExpired   segmentTurnRefusal = "segment_confirmation_expired"
-	segmentInteraction      segmentTurnRefusal = "segment_interaction_pending"
-	segmentBackground       segmentTurnRefusal = "segment_background_work"
-	segmentBusy             segmentTurnRefusal = assistantwire.CodeConversationBusy
-	segmentInterruptUnknown segmentTurnRefusal = "segment_interrupt_unconfirmed"
-)
+// segmentNoRefusal is a turn that can be interrupted now.
+func segmentNoRefusal() segmentTurnRefusal { return segmentTurnRefusal{} }
+
+// segmentTurnChanged is a turn other than the confirmed one, or none.
+func segmentTurnChanged() segmentTurnRefusal { return segmentTurnRefusal{"segment_turn_changed"} }
+
+// segmentTurnUnverified is a turn whose identity the node cannot confirm.
+func segmentTurnUnverified() segmentTurnRefusal { return segmentTurnRefusal{"segment_turn_unverified"} }
+
+// segmentConfirmExpired is a confirmation past its time.
+func segmentConfirmExpired() segmentTurnRefusal {
+	return segmentTurnRefusal{"segment_confirmation_expired"}
+}
+
+// segmentInteraction is a turn waiting on an interaction.
+func segmentInteraction() segmentTurnRefusal {
+	return segmentTurnRefusal{"segment_interaction_pending"}
+}
+
+// segmentBackground is a turn with background work still running.
+func segmentBackground() segmentTurnRefusal { return segmentTurnRefusal{"segment_background_work"} }
+
+// segmentBusy is a conversation busy with something else (typing, compaction, a held write).
+func segmentBusy() segmentTurnRefusal { return segmentTurnRefusal{assistantwire.CodeConversationBusy} }
+
+// segmentInterruptUnknown is an interrupt sent whose outcome the node could not confirm.
+func segmentInterruptUnknown() segmentTurnRefusal {
+	return segmentTurnRefusal{"segment_interrupt_unconfirmed"}
+}
+
+// refused reports whether r refuses the interrupt (any value but segmentNoRefusal).
+func (r segmentTurnRefusal) refused() bool { return r != segmentNoRefusal() }
+
+// MarshalJSON writes the reason as the wire's string.
+func (r segmentTurnRefusal) MarshalJSON() ([]byte, error) { return json.Marshal(r.code) }
 
 type segmentTurnState struct {
 	Status    string             `json:"status"`
 	TurnID    string             `json:"turn_id,omitempty"`
 	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
-	Reason    segmentTurnRefusal `json:"reason,omitempty"`
+	Reason    segmentTurnRefusal `json:"reason,omitzero"`
 }
 
 func (n *Node) segmentHasInteraction(id string) bool {
@@ -42,7 +71,7 @@ func (n *Node) segmentHasInteraction(id string) bool {
 }
 
 func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
-	state := segmentTurnState{Status: proto.StatusUnknown, Reason: segmentTurnUnverified}
+	state := segmentTurnState{Status: proto.StatusUnknown, Reason: segmentTurnUnverified()}
 	n.mu.Lock()
 	p := n.procs[id]
 	recovering := n.recoveries[id] != nil
@@ -62,13 +91,13 @@ func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
 				conn, state.TurnID = c, c.turnID
 				switch {
 				case len(c.asks) > 0:
-					state.Status, state.Reason = proto.StatusBlocked, segmentInteraction
+					state.Status, state.Reason = proto.StatusBlocked, segmentInteraction()
 				case p.compacting || p.manual || recovering || slices.ContainsFunc(p.written, p.holdsLocked):
-					state.Reason = segmentBusy
+					state.Reason = segmentBusy()
 				case state.TurnID != "" && p.busy:
-					state.Reason = ""
+					state.Reason = segmentNoRefusal()
 				case state.Status == proto.StatusIdle:
-					state.Reason = segmentTurnChanged
+					state.Reason = segmentTurnChanged()
 				}
 			}
 			c.mu.Unlock()
@@ -80,9 +109,9 @@ func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
 		}
 	}
 	if state.Status == proto.StatusBlocked || n.segmentHasInteraction(id) {
-		state.Status, state.Reason = proto.StatusBlocked, segmentInteraction
+		state.Status, state.Reason = proto.StatusBlocked, segmentInteraction()
 	}
-	if state.Reason == "" {
+	if !state.Reason.refused() {
 		expires := time.Now().UTC().Add(segmentConfirmationTTL)
 		state.ExpiresAt = &expires
 	}
@@ -92,18 +121,18 @@ func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
 func (state segmentTurnState) refusal(ctx context.Context, code segmentTurnRefusal) error {
 	state.Reason = code
 	delivered := deliveredNone
-	if code == segmentInterruptUnknown {
+	if code == segmentInterruptUnknown() {
 		delivered = deliveredUnknown
 	}
 	data, _ := json.Marshal(struct {
 		segmentTurnState
 		Delivered string `json:"delivered"`
 	}{state, delivered})
-	key := string(code)
-	if code == segmentBusy {
+	key := code.code
+	if code == segmentBusy() {
 		key = "busy"
 	}
-	return &rpc.Error{Code: string(code), Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+key), Data: data}
+	return &rpc.Error{Code: code.code, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+key), Data: data}
 }
 
 // Segment interruption is independent of session.interrupt. It cannot stop a process, cancel a scheduled follow-up,
@@ -128,7 +157,7 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 	}
 	busy := func() (any, error) {
 		_, state := n.segmentTurn(id)
-		return nil, state.refusal(ctx, segmentBusy)
+		return nil, state.refusal(ctx, segmentBusy())
 	}
 	unlock, ok := n.typing.tryLock(id)
 	if !ok {
@@ -150,13 +179,13 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 		now := time.Now()
 		switch {
 		case !now.Before(req.ExpiresAt) || req.ExpiresAt.After(now.Add(segmentConfirmationTTL)):
-			return state.refusal(ctx, segmentConfirmExpired)
-		case state.Reason != "":
+			return state.refusal(ctx, segmentConfirmExpired())
+		case state.Reason.refused():
 			return state.refusal(ctx, state.Reason)
 		case !n.typing.inputIdle(id, 0):
-			return state.refusal(ctx, segmentBusy)
+			return state.refusal(ctx, segmentBusy())
 		case conn == nil || state.Status != proto.StatusWorking || state.TurnID != req.ExpectedTurnID:
-			return state.refusal(ctx, segmentTurnChanged)
+			return state.refusal(ctx, segmentTurnChanged())
 		}
 		return ctx.Err()
 	}
@@ -166,7 +195,7 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 	}
 	if tasks, err := conn.readBackgroundTasks(ctx); err != nil || len(tasks) > 0 {
 		_, current := n.segmentTurn(id)
-		return nil, current.refusal(ctx, segmentBackground)
+		return nil, current.refusal(ctx, segmentBackground())
 	}
 	// Read status without fetching turns or history. The local tracker also covers calls routed via the hub.
 	var native struct {
@@ -177,21 +206,21 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 	}
 	if err := conn.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &native); err != nil || native.Thread.ID != id || native.Thread.Status.Type == "" {
 		_, current := n.segmentTurn(id)
-		return nil, current.refusal(ctx, segmentTurnUnverified)
+		return nil, current.refusal(ctx, segmentTurnUnverified())
 	}
 	latest, current := n.segmentTurn(id)
 	if native.Thread.Status.sessionStatus() == proto.StatusBlocked {
-		current.Status, current.Reason = proto.StatusBlocked, segmentInteraction
+		current.Status, current.Reason = proto.StatusBlocked, segmentInteraction()
 	}
 	if err := validate(current, latest); err != nil {
 		return nil, err
 	}
 	if latest != conn || native.Thread.Status.sessionStatus() != proto.StatusWorking {
-		return nil, current.refusal(ctx, segmentTurnChanged)
+		return nil, current.refusal(ctx, segmentTurnChanged())
 	}
 	if err := conn.call(ctx, "turn/interrupt", map[string]string{"threadId": id, "turnId": req.ExpectedTurnID}, nil); err != nil {
 		_, current := n.segmentTurn(id)
-		return nil, current.refusal(ctx, segmentInterruptUnknown)
+		return nil, current.refusal(ctx, segmentInterruptUnknown())
 	}
 	return n.waitSegmentInterrupt(ctx, id, conn, req.ExpectedTurnID)
 }
@@ -207,11 +236,11 @@ func (n *Node) waitSegmentInterrupt(ctx context.Context, id string, conn *codexC
 			return map[string]any{"settled": true, "status": current.Status}, nil
 		}
 		if latest != conn || current.TurnID != "" && current.TurnID != turnID {
-			return nil, current.refusal(ctx, segmentInterruptUnknown)
+			return nil, current.refusal(ctx, segmentInterruptUnknown())
 		}
 		select {
 		case <-ctx.Done():
-			return nil, current.refusal(ctx, segmentInterruptUnknown)
+			return nil, current.refusal(ctx, segmentInterruptUnknown())
 		case <-tick.C:
 		}
 	}

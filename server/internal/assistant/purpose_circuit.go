@@ -706,6 +706,17 @@ func (s *Service) viaMachineUnavailable(ctx context.Context, viaMachine string) 
 // resolvePurposeClient resolves purpose id's API client, applying sliding-window error-rate circuit breaking and
 // configured healthy direct-API fallback routing.
 func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, false)
+}
+
+// resolveDirectPurposeClient resolves a strictly direct-API client for purpose id (never CLI model.run) from a
+// single model/config snapshot. Unconfigured or launcher-backed bindings return (nil, zero, nil) BEFORE acquiring
+// any circuit-breaker half-open probe, avoiding TOCTOU races and leaked probes.
+func (s *Service) resolveDirectPurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, true)
+}
+
+func (s *Service) resolvePurposeClientMode(ctx context.Context, id, operation string, directOnly bool) (*ai.Client, ai.Config, error) {
 	b, err := s.resolveModel(ctx, id)
 	if err != nil {
 		return nil, ai.Config{}, err
@@ -713,6 +724,9 @@ func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string
 	c, err := s.apiConfig(ctx, b)
 	if err != nil {
 		return nil, ai.Config{}, err
+	}
+	if directOnly && (!c.Configured() || c.RunLauncher != "") {
+		return nil, ai.Config{}, nil
 	}
 	primaryModel := cmp.Or(c.Model, b.Model)
 	primaryKey := purposeHealthKey{Purpose: id, Provider: b.Provider, Model: primaryModel}

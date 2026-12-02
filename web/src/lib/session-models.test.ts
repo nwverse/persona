@@ -481,3 +481,18 @@ describe("the running model while its list is not in", () => {
     expect(sessionPanel(session(), launchers, lists({})).providers.find((p) => p.id === "claude")!.models).toBeNull();
   });
 });
+
+describe("synthetic execution provider IDs", () => {
+  it("never calls node /launchers/{name}/models or /models/custom endpoints for execution: IDs", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      await readModels("m-exec", "execution:gw:claude", { purpose: "assistant", refresh: true });
+      expect(await forgetModel("m-exec", "execution:gw:claude", "custom/model", "assistant")).toBe("");
+      expect(modelList("m-exec", "execution:gw:claude", "assistant")).toEqual({});
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

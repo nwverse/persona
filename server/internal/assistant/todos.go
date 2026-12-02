@@ -2600,6 +2600,7 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	}
 	s.resetTodoReadyWake(ctx, id)
 	s.resetParentCloseoutWake(ctx, id)
+	s.clearDriftCheck(id)
 	s.resolveCard(taskFailedCardID(id)) // started again: the failure's push is over
 	return out, run, true, nil
 }
