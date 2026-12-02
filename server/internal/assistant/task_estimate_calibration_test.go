@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCalibratedEstimateUsesTheMostSpecificSupportedMedian(t *testing.T) {
@@ -65,6 +66,19 @@ func TestCalibratedEstimateUsesTheMostSpecificSupportedMedian(t *testing.T) {
 
 func startCalibrationFixture(t *testing.T, s *Service, title string, override any) (Todo, TaskBrief, string) {
 	t.Helper()
+	// Each fixture is its own request from the owner, a minute after the last one: fixtures planned from one message
+	// would be pieces of one request, and an open one would stand for the next (#20861).
+	if f, ok := s.hub.(*fakeHub); ok {
+		f.mu.Lock()
+		at := time.Date(2026, 11, 3, 9, 30, 0, 0, time.UTC)
+		if n := len(f.items); n > 0 {
+			at = f.items[n-1].TS.Add(time.Minute)
+		}
+		n := len(f.items) + 1
+		f.items = append(slices.Clone(f.items), proto.Item{ID: fmt.Sprintf("m%d", n), Seq: n, TS: at, Role: "user", Kind: proto.KindText,
+			Text: "please do the " + title})
+		f.mu.Unlock()
+	}
 	args := map[string]any{"title": title, "expect_minutes": override}
 	var distinct []TaskDistinctFrom
 	s.todos.mu.RLock()
