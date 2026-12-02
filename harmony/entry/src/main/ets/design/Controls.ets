@@ -1,6 +1,6 @@
-import { TextModifier } from '@kit.ArkUI';
 import { Tokens } from './Tokens';
 import { Colors } from './Colors';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 type PersonaButtonRole = 'primary' | 'secondary' | 'quiet' | 'chrome' | 'icon' | 'iconPrimary';
 
@@ -56,21 +56,24 @@ export class ButtonStyles {
 /** Native Select remains the picker; compact text treatment avoids another filled action slab. */
 class PersonaSelectModifier implements AttributeModifier<SelectAttribute> {
   applyNormalAttribute(select: SelectAttribute): void {
+    const size = Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab);
     select.controlSize(ControlSize.SMALL).constraintSize({ minHeight: Tokens.touch })
-      .font({ size: Tokens.typeSize('bodyUi', false), weight: FontWeight.Normal })
-      .fontColor(Colors.secondary).backgroundColor(Color.Transparent)
-      .textModifier(new TextModifier()
-        .fontSize(Tokens.typeSize('bodyUi', false))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis }))
-      .optionTextModifier(new TextModifier()
-        .fontSize(Tokens.typeSize('bodyUi', false))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi')));
+      .font({ size, weight: FontWeight.Normal })
+      .optionFont({ size, weight: FontWeight.Normal })
+      .fontColor(Colors.secondary).backgroundColor(Color.Transparent);
   }
 }
 export class SelectStyles {
   static readonly inline: AttributeModifier<SelectAttribute> = new PersonaSelectModifier();
+}
+
+/** Keep the first row in place when a sheet gains a field, an error, or a result. */
+class FormScrollModifier implements AttributeModifier<ScrollAttribute> {
+  applyNormalAttribute(scroll: ScrollAttribute): void {
+    scroll.align(Alignment.Top).scrollBar(BarState.Auto);
+  }
+}
+
+export class ScrollStyles {
+  static readonly form: AttributeModifier<ScrollAttribute> = new FormScrollModifier();
 }

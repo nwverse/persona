@@ -36,6 +36,8 @@ export interface Recording {
   source: MeetingSource;
   /** The shared tab's or screen's sound is recorded too. */
   shared: boolean;
+  /** A tab or the screen is shared: its picture can be taken as a meeting photo. */
+  screen: boolean;
   /** When it started (ms), for the clock. */
   startedAt: number;
   /** Seconds recorded (paused time left out): the recording's own clock. */
@@ -386,7 +388,7 @@ export async function startRecording(source: MeetingSource, title: string): Prom
   const opening = deps.openAudio(source);
   const id = deps.uuid();
   current = {
-    phase: "starting", id, title, source, shared: false, startedAt: deps.now(), seconds: 0, lines: [], interim: null,
+    phase: "starting", id, title, source, shared: false, screen: false, startedAt: deps.now(), seconds: 0, lines: [], interim: null,
     link: "connecting", problem: null, error: null, bookmarks: [],
   };
   listeners.forEach((l) => l());
@@ -411,8 +413,8 @@ export async function startRecording(source: MeetingSource, title: string): Prom
     set({ phase: "failed", error: name === "NotAllowedError" || name === "SecurityError" ? "not_allowed" : "no_audio" });
     return;
   }
-  set({ shared: audio.shared });
-  audio.onShareEnded(() => set({ shared: false }));
+  set({ shared: audio.shared, screen: source !== "mic" && Boolean(audio.grab) });
+  audio.onShareEnded(() => set({ shared: false, screen: false }));
   try {
     const res = await deps.upload(id, body(false));
     if (res.transcription !== "hub") throw new Error(res.transcription_problem || "not_hub");
@@ -437,6 +439,11 @@ export function pauseRecording(on: boolean): void {
   audio?.pause(on);
   if (on) meterLevel.current = 0;
   set({ phase: on ? "paused" : "recording" });
+}
+
+/** One frame of the shared tab or screen now (a meeting photo); null when none is shared. */
+export function grabShared(): Promise<ImageBitmap | null> {
+  return audio?.grab?.() ?? Promise.resolve(null);
 }
 
 /** A bookmark at the recording's current second. */

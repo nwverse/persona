@@ -277,7 +277,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				leaders[key] = append(leaders[key], g)
 				continue
 			}
-			if g.todoV2Wake() || hasTodoDelivery(g) {
+			if g.Kind == sigAdmissionWait || g.todoV2Wake() || hasTodoDelivery(g) {
 				entry, valid, retry := s.digestEntryChecked(ctx, g, web)
 				if retry {
 					wait = append(wait, g)
@@ -788,7 +788,7 @@ func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, k
 // supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
 // revalidation rather than being persisted into a rendered queued relay.
 func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
-	return g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
+	return g.Kind == sigAdmissionWait || g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
 		g.Kind == sigAgentSendReplies ||
 		g.Kind == sigNeedsUserExternalInfo && g.PREventID != "" ||
 		g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled"
@@ -968,6 +968,8 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 		return s.inboxForwardWakeEntry(ctx, g, web)
 	}
 	switch g.Kind {
+	case sigAdmissionWait:
+		return s.admissionWaitDigestEntry(ctx, g, web)
 	case sigTodoReady:
 		return s.todoReadyDigestEntry(ctx, g, web)
 	case sigPRMerged:
@@ -1007,6 +1009,20 @@ func (s *Service) cardlessDigestShouldRetry(g superviseSignal) bool {
 	}
 	_, readable, _ := s.askCopyReadable(t.ID)
 	return !readable
+}
+
+func (s *Service) admissionWaitDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+	t, ok := s.todoNow(g.Todo)
+	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() {
+		return prompts.SuperviseEntry{}, false, false
+	}
+	if holds, err := s.admissionWaitSignalHolds(ctx, t, g); err != nil || !holds {
+		return prompts.SuperviseEntry{}, false, err != nil
+	}
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, DoneWhen: t.Supervision.DoneWhen,
+		Round: t.Supervision.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet}
+	s.setEntryOrigin(ctx, t, web, &e)
+	return e, true, false
 }
 
 // todoReadyDigestEntry builds the supervision entry for a sigTodoReady signal, returning retry=true on transient
@@ -1062,6 +1078,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return e, ok
 	}
 	switch g.Kind {
+	case sigAdmissionWait:
+		e, ok, _ := s.admissionWaitDigestEntry(ctx, g, web)
+		return e, ok
 	case sigAgentSendReplies:
 		if !triedQueued && !s.agentSendReplyWakeCurrent(g) {
 			return prompts.SuperviseEntry{}, false
@@ -1616,7 +1635,7 @@ func coalesceAgentSendReplyEntries(list []prompts.SuperviseEntry) []prompts.Supe
 
 // sortEntries puts what waits on a decision first.
 func sortEntries(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
-	rank := map[string]int{sigNeedsYou: 0, sigAsk: 0, sigEscalated: 0, sigStuckEscalated: 0, sigStuck: 1, sigDecide: 0, sigOwnerCannot: 0, sigUndecidable: 1, sigDeliveryHold: 1, sigRecheck: 1, sigCardlessWait: 1, sigNeedsUserExternalInfo: 1, sigEstimateDue: 2, sigParkedDue: 2, sigParkDecided: 2, sigIdle: 2, sigUnjudged: 2, sigAllStopped: 2, sigFailed: 3, sigStarted: 3, sigTodoReady: 3, sigPRMerged: 3, sigParentCloseout: 3, sigInterrupted: 4, sigOutageRecovery: 4, sigOrphaned: 4, sigRecovered: 4, sigTimedOut: 4, sigReview: 5, sigReviewNudge: 5, sigStalled: 6, sigNoProgress: 6, sigLoopNoop: 6, sigLeaderStuck: 6, sigOverdue: 6, sigInbox: 6, sigReport: 7}
+	rank := map[string]int{sigNeedsYou: 0, sigAsk: 0, sigEscalated: 0, sigStuckEscalated: 0, sigStuck: 1, sigAdmissionWait: 1, sigDecide: 0, sigOwnerCannot: 0, sigUndecidable: 1, sigDeliveryHold: 1, sigRecheck: 1, sigCardlessWait: 1, sigNeedsUserExternalInfo: 1, sigEstimateDue: 2, sigParkedDue: 2, sigParkDecided: 2, sigIdle: 2, sigUnjudged: 2, sigAllStopped: 2, sigFailed: 3, sigStarted: 3, sigTodoReady: 3, sigPRMerged: 3, sigParentCloseout: 3, sigInterrupted: 4, sigOutageRecovery: 4, sigOrphaned: 4, sigRecovered: 4, sigTimedOut: 4, sigReview: 5, sigReviewNudge: 5, sigStalled: 6, sigNoProgress: 6, sigLoopNoop: 6, sigLeaderStuck: 6, sigOverdue: 6, sigInbox: 6, sigReport: 7}
 	rank[sigBlockersUnblocked], rank[sigWriteConflict] = 3, 3
 	rank[sigAgentSendReplies] = 2
 	at := func(e prompts.SuperviseEntry) int {

@@ -211,5 +211,21 @@
   "trace_event_delivered": "已交付",
   "trace_event_reopened": "重新打开",
   "trace_event_closed": "已完成",
-  "trace_event_cancelled": "已取消"
+  "trace_event_cancelled": "已取消",
+  "settings_intro": "管理当前助手的工作区命名规则、方向笔记、已保存仓库和任务通知注意力偏好。",
+  "settings_chapter_workspace": "工作区与命名",
+  "settings_chapter_directions": "方向",
+  "settings_chapter_repositories": "仓库",
+  "settings_chapter_attention": "注意力",
+  "settings_workspace_group": "任务工作区",
+  "settings_workspace_footer": "控制新任务优先复用现有工作区还是新建目录，以及目录和分支的命名规则。",
+  "settings_attention_group": "任务注意力与通知",
+  "settings_attention_footer": "控制任务何时提醒你查看、免打扰时段与摘要聚合窗口。",
+  "settings_unavailable_title": "当前助手尚未启用任务工作台设置",
+  "settings_unavailable_body": "请在实验室中为当前助手开启任务工作台并重启，以在此管理工作台配置。",
+  "settings_offline_title": "助手当前离线",
+  "settings_offline_body": "暂时无法加载任务工作台设置，待助手恢复在线后重试。",
+  "settings_open_labs": "打开实验室",
+  "settings_preference_saved": "已保存工作区偏好。",
+  "settings_preference_failed": "无法保存工作区偏好：{error}"
 }

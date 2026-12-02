@@ -326,20 +326,28 @@ written on one line, so a line break inside one cannot start a row. The list is 
 order because the card is built again when it is answered and must match what was shown. The stored JSON stays under
 the card's "Show input".
 
-A refused `machine_policy=fixed` task stays put and gets the reason plus the least-loaded reachable alternative. A `flexible` task is moved to that
-alternative when its launcher runs there and its directory exists (the same `fs.stat` and reroute-trail rules as the launcher detour); no alternative means refusal. The
-direction cap refuses either policy, since moving machines does not free a direction slot. The check and the slot reservation happen in one critical section
-(`claimIfAllowed`), so concurrent admits cannot both take the last slot; a task's claim is held from the decision until its agent is linked into the todo or the start
-fails for good. The `agent_start` tool holds its claim across the start attempt.
+A refused `machine_policy=fixed` task stays on its computer and gets the reason plus the best reachable alternative
+with healthy resource readings. A task with a pinned checkout or prepared workspace also stays on its computer.
+For portable `flexible` tasks, admission tries the ranked alternatives that meet the task's placement constraints,
+have a usable launcher, and can host its workspace. It reserves a slot on the alternative before moving the task.
+The check and reservation share one critical section (`claimIfAllowed`), so concurrent starts cannot take the same
+last slot. The task holds its claim until its Agent links to the to-do or the start fails. An `agent_start` call holds
+its claim across its start attempt. Moving computers does not free a direction or launcher group slot.
+If the search runs out of alternatives and a blocked computer satisfies the workspace, launcher and admission checks,
+placement rechecks the highest-ranked such computer and returns its active scheduler block as HTTP 422 with one audit entry.
+An explicitly justified force can override the block and is audited on the selected computer.
 
 The manager keeps each decision in `agent_placements`, including the requested machine, candidates, filter keys and
 readings, scores used to pick an alternative, choice and built-in policy version. A queued attempt has no bound machine.
 Task and session IDs link the decision to the work, including starts with no plan. The plan also carries its current
-decision for the card and receipt. Directory and leader-trust checks on alternatives apply when a plan can move.
+decision for the card and receipt.
 
-A plan task the gate refuses is not failed: it waits in the admission queue (`server/internal/assistant/task_queue.go`), its card reads waiting
-with the reason, and the hub retries it every 90 seconds. The queue record is stored in the plan, so a hub restart resumes the wait. After 10
-refusals or 30 minutes the start fails with the last reason; a refused `agent_start` tool call is answered at once, since a tool call cannot wait.
+A refused plan task waits in the admission queue (`server/internal/assistant/task_queue.go`). Its card shows the
+reason, and the hub retries after 90 seconds on the next sweep. The stored queue survives a hub restart. Each retry
+rechecks flexible alternatives through ordinary placement. After two consecutive memory, swap or load refusals for
+a pinned task with a healthy recommended computer, the task's supervisor receives one notice for that wait with the
+reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
+reason. A refused `agent_start` tool call is answered immediately.
 
 **Launcher groups** (#9674) cap tasks across launchers that draw on one shared resource, such as one subscription account pool behind several
 Claude Code compatible launchers, while other launchers stay free. Off by default: without `launcher_groups` no launcher line applies. Each

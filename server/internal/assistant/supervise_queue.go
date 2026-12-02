@@ -347,7 +347,13 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 		var e prompts.SuperviseEntry
 		var ok bool
-		if g.todoV2Wake() {
+		if g.Kind == sigAdmissionWait {
+			var retry bool
+			e, ok, retry = s.admissionWaitDigestEntry(ctx, g, web)
+			if retry {
+				return msg, false, true, false
+			}
+		} else if g.todoV2Wake() {
 			var retry bool
 			e, ok, retry = s.todoV2WakeDigestEntry(ctx, g, web)
 			if retry {

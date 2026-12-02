@@ -28,6 +28,7 @@
   "todos_v2_saved": "Saved. Changes take effect immediately on the next view or request.",
   "todos_v2_unsupported": "Update this assistant to change this setting.",
   "todos_v2_prefs_title": "Attention & display preferences",
+  "todos_v2_prefs_moved_hint": "Managed in Settings › Task Workspace.",
   "todos_v2_auto_seen_label": "Auto-clear unseen badge",
   "todos_v2_auto_seen_hint": "Automatically clear unread badges for tasks completed autonomously.",
   "todos_v2_auto_seen_off": "Off",
