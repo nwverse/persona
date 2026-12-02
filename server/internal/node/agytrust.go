@@ -154,7 +154,7 @@ func (n *Node) agyStartupFailure(ctx context.Context, pane, text string, exited 
 	if strings.Contains(text, "Welcome to Antigravity CLI") && strings.Contains(text, "Choose your color scheme") {
 		return errors.New("Antigravity CLI is waiting for first-run setup. Run agy in a terminal on this computer to finish setup.")
 	}
-	return exited.check(ctx, n, pane, "Antigravity")
+	return exited.check(ctx, n, pane, "Antigravity", text)
 }
 
 // agyClearOverlay clears a late-arriving trust dialog or start notice before confirmWorkFirst retypes a dropped first

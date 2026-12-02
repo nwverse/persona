@@ -291,6 +291,32 @@ func (h *herdrHost) PaneForeground(ctx context.Context, pane host.PaneRef) ([]st
 	return names, nil
 }
 
+// PaneForegroundArgv reports each foreground process's full argument vector when herdr provides it (0.9.5+), else a
+// one-word vector built from argv0/name. Exit detection uses it to recognise Persona's own start wrapper (#21297).
+func (h *herdrHost) PaneForegroundArgv(ctx context.Context, pane host.PaneRef) ([][]string, error) {
+	t, err := h.target(ctx, pane.ID)
+	if err != nil {
+		return nil, err
+	}
+	procs, err := t.c.PaneForeground(ctx, t.id)
+	if err != nil {
+		return nil, err
+	}
+	argvs := make([][]string, 0, len(procs))
+	for _, p := range procs {
+		if len(p.Argv) > 0 {
+			argvs = append(argvs, p.Argv)
+			continue
+		}
+		name := p.Argv0
+		if name == "" {
+			name = p.Name
+		}
+		argvs = append(argvs, []string{name})
+	}
+	return argvs, nil
+}
+
 func (h *herdrHost) ReportMetadata(ctx context.Context, pane host.PaneRef, source string, tokens map[string]*string) error {
 	t, err := h.target(ctx, pane.ID)
 	if err != nil {
