@@ -134,13 +134,15 @@ struct ReplyBlockHeightTests {
         return box.height
     }
 
-    /// The sideways scroll views in the reply once it has settled: what each shows and what it holds.
+    /// The sideways scroll views in the reply once it has settled: what each shows and what it holds. The reply starts
+    /// with a line of words: a scroll view at the window's top edge runs on under its safe area, taller than drawn.
     private func scrollViews(_ shown: Shown) async throws -> [(bounds: CGSize, content: CGSize)] {
         let box = ReplyHeightBox()
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
         window.frame = CGRect(x: 0, y: 0, width: Self.wide + 60, height: 3000)
         window.windowLevel = .alert + 1
+        shown.text = "表格前的一段。\n\n" + shown.text
         window.rootViewController = UIHostingController(rootView: Host(shown: shown, box: box))
         window.makeKeyAndVisible()
         defer { window.isHidden = true }

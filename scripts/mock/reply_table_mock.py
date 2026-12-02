@@ -1,17 +1,19 @@
 """A long reply with a four-column table in its middle (#21184), for the table's fitted columns and its height.
 
 MOCK_REPLY_TABLE=1: Persona's conversation ends with a long Chinese reply whose table sits between paragraphs and
-headings: about ten rows, a first column wider than the rest, and a last-column cell long enough to wrap on a phone. On
+headings: about ten rows, a first column wider than the rest, and a last-column cell broken in two by `<br>`. On
 an iPhone the table does not fit as it is, so its long columns share the width and wrap. =en: the same reply in
 English. =wide: a table with too many columns to fit, which scrolls sideways to its last column. =long: an Agents chat
-on the MacBook ("批次进度") whose answer is long enough to be drawn in parts, its 20-row table ending the first part. /mock/say?preset=
-reply_table (and reply_table_en) streams the reply into the open conversation, as a reply arrives. Made-up content.
+on the MacBook ("批次进度") whose answer is long enough to be drawn in parts, its 20-row table ending the first part.
+=late: that chat answered with the table late in a long answer, on screen at its end. =ask: that chat with the question
+only, for a preset to answer. /mock/say?preset=reply_table (reply_table_en, reply_table_long, reply_table_late,
+reply_table_wide) streams a reply into the open conversation, as a reply arrives. Made-up content.
 """
 import os
 
 MODE = os.environ.get("MOCK_REPLY_TABLE", "")
-HELP = ("MOCK_REPLY_TABLE=1|en|wide|long|ask  Persona's conversation ends with a long reply with a four-column table in its "
-        "middle whose cells wrap on a phone (wide: one that scrolls; long: an Agents chat whose answer is drawn in parts); "
+HELP = ("MOCK_REPLY_TABLE=1|en|wide|long|late|ask  Persona's conversation ends with a long reply with a four-column table in its "
+        "middle whose cells wrap on a phone (wide: one that scrolls; long, late: an Agents chat whose answer is drawn in parts); "
         "/mock/say?preset=reply_table streams it (#21184)")
 
 QUESTION_ZH = "剩下的几批要跑多久？"
@@ -27,7 +29,7 @@ REPLY_ZH = """按现在的速度，剩下 9 批预计**明天下午 1–3 点**�
 | 第 1 部分 A-1047 | 128 | 3,410 / 14,800 | 约 1.2 小时 |
 | 第 2 部分 A-1049 | 128 | 3,388 / 14,800 | 约 1.1 小时 |
 | 第 1 部分 B-1051 | 256 | 452 / 9,100 | 约 1.3 小时 |
-| 第 2 部分 D-1053 | 256 | 641 / 4,400 | 约 0.5–1.5 小时（后半部分较慢） |
+| 第 2 部分 D-1053 | 256 | 641 / 4,400 | 约 0.5–1.5 小时<br>（后半部分较慢） |
 | 第 1 部分 D-1044 | 128 | 1,230 / 4,400 | 约 2 小时 |
 | 第 2 部分 B-1038 | 64 | 3,470 / 9,100 | 约 1.8 小时 |
 | 第 1 部分 C、第 3 部分 C | 64 | 2,050 / 6,200 | 约 1.6 小时 |
@@ -59,7 +61,7 @@ The nine batches together now generate about 52,000 passages an hour (the smalle
 | Part 1 batch A-1047 | 128 | 3,410 / 14,800 | about 1.2 h |
 | Part 2 batch A-1049 | 128 | 3,388 / 14,800 | about 1.1 h |
 | Part 1 batch B-1051 | 256 | 452 / 9,100 | about 1.3 h |
-| Part 2 batch D-1053 | 256 | 641 / 4,400 | about 0.5–1.5 h (the second half is slower) |
+| Part 2 batch D-1053 | 256 | 641 / 4,400 | about 0.5–1.5 h<br>(the second half is slower) |
 | Part 1 batch D-1044 | 128 | 1,230 / 4,400 | about 2 h |
 | Part 2 batch B-1038 | 64 | 3,470 / 9,100 | about 1.8 h |
 | Part 1 C and part 3 C | 64 | 2,050 / 6,200 | about 1.6 h |
@@ -95,7 +97,7 @@ LONG_ROWS = """| 第 1 部分 A-1030 | 32 | 2,852 / 14,800 | 约 1.1 小时 |
 | 第 2 部分 B-1033 | 64 | 3,434 / 9,100 | 约 1.8 小时 |
 | 第 3 部分 C-1036 | 128 | 298 / 4,400 | 约 0.8 小时 |
 | 第 1 部分 D-1039 | 256 | 2,394 / 6,200 | 约 0.8 小时 |
-| 第 2 部分 A-1042 | 32 | 3,195 / 14,800 | 约 0.5–1.5 小时（后半部分较慢） |
+| 第 2 部分 A-1042 | 32 | 3,195 / 14,800 | 约 0.5–1.5 小时<br>（后半部分较慢） |
 | 第 3 部分 B-1045 | 64 | 675 / 9,100 | 约 1.6 小时 |
 | 第 1 部分 C-1048 | 128 | 639 / 4,400 | 约 0.8 小时 |
 | 第 1 部分 C、第 3 部分 C | 256 | 552 / 6,200 | 约 1.3 小时 |
@@ -143,10 +145,11 @@ def register(d):
     hub.SAY_PRESETS.update(PRESETS)
     if not MODE:
         return
-    if MODE in ("long", "ask"):
+    if MODE in ("long", "late", "ask"):
         # An Agents chat on the MacBook (Persona's own conversation draws a long answer as one row); =ask: the question
         # only, for /mock/say?preset=reply_table_long&stream=1 to answer.
-        answer = [hub.it("assistant", "text", 5, text=REPLY_LONG)] if MODE == "long" else []
+        reply = {"long": REPLY_LONG, "late": REPLY_LATE}.get(MODE)
+        answer = [hub.it("assistant", "text", 5, text=reply)] if reply else []
         hub.ITEMS[LONG_SESSION] = [hub.it("user", "text", 6, text=QUESTION_ZH)] + answer
         hub.SESSIONS.append(hub.sess("macbook", LONG_SESSION, "批次进度", "/Users/me/code/weather", "done", "unread", "weather", 1,
                                      "reply-table", 23, 5, "要我现在改吗？"))
