@@ -201,3 +201,50 @@ func TestConversationReplyLateReadCannotResurrect(t *testing.T) {
 		t.Fatal("late transcript read resurrected a replied ask")
 	}
 }
+
+// Identical words delivered by another conversation are not the owner's reply.
+// Exercise the real relay transport and turn-start hook before the native spoke.
+func TestConversationReplyRelayPreservesButNativeUserClears(t *testing.T) {
+	s, f := conversationReplyRig(t)
+	ctx := context.Background()
+	ref := SessionRef{MachineID: "box", SessionID: "lead"}
+	s.conversationReplySettled(ctx, ref.MachineID, ref.SessionID)
+	cards := s.workCards()
+	if len(cards) != 1 {
+		t.Fatalf("setup cards = %+v", cards)
+	}
+	id := cards[0].ID
+	var source proto.MessageSource
+	var tiedToUser bool
+	f.mu.Lock()
+	f.known[ref.SessionID] = true
+	f.onAssistantSend = func(_ *fakeHub, params map[string]any) {
+		raw, err := json.Marshal(params["message_source"])
+		if err == nil {
+			_ = json.Unmarshal(raw, &source)
+		}
+		_, tiedToUser = params["client_msg_id"]
+	}
+	f.mu.Unlock()
+	_, _, err := s.sendRelay(ctx, ref.MachineID, ref.SessionID, relayMsg{
+		From: "other-conversation", FromTitle: "Planning", Tool: "conversation_send", Text: "No", At: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.Kind != proto.SourceConversation || source.ConversationID != "other-conversation" || tiedToUser {
+		t.Fatalf("relay lost its non-user provenance: source=%+v tiedToUser=%v", source, tiedToUser)
+	}
+	s.TurnStarted(ctx, ref)
+	if got := s.workCards(); len(got) != 1 || got[0].ID != id {
+		t.Fatalf("relayed No withdrew or replaced the fallback: %+v", got)
+	}
+	// UserSpoke is the hub event for native app/browser input, never relay delivery.
+	s.UserSpoke(ctx, ref)
+	if got := s.workCards(); len(got) != 0 {
+		t.Fatalf("native user input did not withdraw the fallback: %+v", got)
+	}
+	if e := entryOf(t, s, ref.SessionID); e.InteractionID != "" || !e.Work.Deferred {
+		t.Fatalf("native withdrawal was not recorded: %+v", e)
+	}
+}
