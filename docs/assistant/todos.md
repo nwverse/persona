@@ -1738,8 +1738,21 @@ A connected manager with the module off returns 404 for every route under `/api/
 
 | Request | Response |
 | --- | --- |
+| `GET /api/v1/modules/task-workspace/board` | `200` with the to-do v2 board projection for tasks. |
 | `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
 | `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
+
+The board is fetched on demand. It uses the same status buckets, child folding, direction and project groups,
+and pending decisions as the v2 to-do list. Rows with execution work stay on the board even if they have
+personal reminder fields. The flat Core task list and the legacy to-do list have their own read contracts.
+
+- `direction` matches the task's effective direction, including inherited membership on older rows.
+- `repository` matches a saved repository binding by ID, including on a task grouped under a project.
+- `stale=true` keeps open tasks whose last progress is more than 72 hours old. Progress comes from reports or visible
+  Agent activity, then notes on an externally assigned task or task creation when there is no report. Supply a positive
+  `stale_hours` to use that age instead. An explicit `stale=false` leaves staleness unfiltered.
+
+Filters combine and the counts and folding reflect the matches. Invalid Stale values return `400`.
 
 The manager migration adds `tw_attention_prefs` for a future workspace digest window. The table starts empty.
 The existing Assistant settings continue to govern notifications, and legacy to-do clients keep using the same ledger.
