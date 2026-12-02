@@ -5,7 +5,7 @@
   "idle_auto_rotate_minutes": "Minimum idle time (minutes)",
   "idle_auto_rotate_minutes_hint": "Time since the chat’s last activity.",
   "idle_auto_rotate_turns": "Turn limit",
-  "idle_auto_rotate_turns_hint": "Each input counts as one turn, including automated follow-ups.",
+  "idle_auto_rotate_turns_hint": "Each message you send counts as one turn.",
   "idle_auto_rotate_days": "Chat age limit (days)",
   "idle_auto_rotate_days_hint": "Time since the chat started.",
   "idle_auto_rotate_unconfirmed": "Persona could not confirm this change. Reload settings and try again.",

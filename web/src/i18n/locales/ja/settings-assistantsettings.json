@@ -5,7 +5,7 @@
   "idle_auto_rotate_minutes": "切り替えまでの待機時間（分）",
   "idle_auto_rotate_minutes_hint": "チャットの最後の活動から数えます。",
   "idle_auto_rotate_turns": "メッセージ回数の上限",
-  "idle_auto_rotate_turns_hint": "自動フォローアップも含め、入力1件を1回と数えます。",
+  "idle_auto_rotate_turns_hint": "送信したメッセージ1件を1回と数えます。",
   "idle_auto_rotate_days": "経過日数の上限",
   "idle_auto_rotate_days_hint": "チャットを開始した時点から数えます。",
   "idle_auto_rotate_unconfirmed": "設定の変更を確認できませんでした。設定を再読み込みしてからお試しください。",

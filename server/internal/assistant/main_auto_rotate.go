@@ -20,26 +20,28 @@ type idleMainRotation struct {
 	handoff mainHandoff
 }
 
-// mainRotationTurns keeps at most one index result. Idle chats below the turn threshold do not need another index
-// read until their transcript changes. Temporarily unavailable indexes get another chance after a short pause.
-type mainRotationTurns struct {
-	ref     SessionRef
-	rev     int64
-	updated time.Time
-	total   int
-	retryAt time.Time
+// mainRotationHistory keeps at most one chat's age evidence and index result. Idle chats below the turn threshold
+// do not need another index read until their transcript changes.
+type mainRotationHistory struct {
+	ref          SessionRef
+	rev          int64
+	updated      time.Time
+	total        int
+	retryTurnsAt time.Time
+	firstItemAt  time.Time
+	retryAgeAt   time.Time
 }
 
 func (s *Service) mainAutoRotateLoop(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
-	var turns mainRotationTurns
+	var history mainRotationHistory
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			if _, err := s.rotateMainIfIdle(ctx, now, &turns); err != nil && ctx.Err() == nil {
+			if _, err := s.rotateMainIfIdle(ctx, now, &history); err != nil && ctx.Err() == nil {
 				var conflict *rpc.Error
 				if !errors.As(err, &conflict) || (conflict.Code != "busy" && conflict.Code != "main_changed") {
 					s.logf("assistant: idle main rotation: %v", err)
@@ -49,7 +51,7 @@ func (s *Service) mainAutoRotateLoop(ctx context.Context) {
 	}
 }
 
-func (s *Service) rotateMainIfIdle(ctx context.Context, now time.Time, turns *mainRotationTurns) (string, error) {
+func (s *Service) rotateMainIfIdle(ctx context.Context, now time.Time, history *mainRotationHistory) (string, error) {
 	cfg := s.settings(ctx)
 	policy := idleAutoRotateOf(cfg)
 	ref := SessionRef{MachineID: cfg.mainRouteMachine(), SessionID: cfg.Main}
@@ -68,9 +70,14 @@ func (s *Service) rotateMainIfIdle(ctx context.Context, now time.Time, turns *ma
 		return "", nil
 	}
 	started := row.StartedAt()
-	oldEnough := !started.IsZero() && now.Sub(started) >= time.Duration(policy.days)*24*time.Hour
-	if !oldEnough && s.mainRotationTurnCount(ctx, turns, ref, row, now) < policy.turns {
-		return "", nil
+	age := time.Duration(policy.days) * 24 * time.Hour
+	if !rotationAgeReached(now, age, started) && !rotationAgeReached(now, age, row.UpdatedAt) &&
+		s.mainRotationTurnCount(ctx, history, ref, row, now) < policy.turns {
+		// Older and some current nodes omit the creation time. A timestamp near the start of the retained history
+		// proves a lower bound on its age, including when the logical chat has changed engines.
+		if !rotationAgeReached(now, age, s.mainRotationFirstItem(ctx, history, ref, now)) {
+			return "", nil
+		}
 	}
 	// Read the handoff while writes can still proceed. A message accepted during either read cancels this attempt.
 	handoff, err := s.prepareMainHandoff(ctx, ref.MachineID, ref.SessionID)
@@ -94,23 +101,53 @@ func (s *Service) rotateMainIfIdle(ctx context.Context, now time.Time, turns *ma
 	return old, nil
 }
 
-func (s *Service) mainRotationTurnCount(ctx context.Context, cached *mainRotationTurns, ref SessionRef, row proto.Session, now time.Time) int {
+func rotationAgeReached(now time.Time, age time.Duration, at time.Time) bool {
+	return !at.IsZero() && now.Sub(at) >= age
+}
+
+func (s *Service) mainRotationTurnCount(ctx context.Context, cached *mainRotationHistory, ref SessionRef, row proto.Session, now time.Time) int {
 	if cached.ref == ref && cached.rev == row.Rev && cached.updated.Equal(row.UpdatedAt) &&
-		(cached.retryAt.IsZero() || now.Before(cached.retryAt)) {
+		(cached.retryTurnsAt.IsZero() || now.Before(cached.retryTurnsAt)) {
 		return cached.total
 	}
-	*cached = mainRotationTurns{ref: ref, rev: row.Rev, updated: row.UpdatedAt}
+	if cached.ref != ref {
+		*cached = mainRotationHistory{ref: ref}
+	}
+	cached.rev, cached.updated = row.Rev, row.UpdatedAt
+	cached.total, cached.retryTurnsAt = 0, time.Time{}
 	var index proto.UserInputIndex
 	read, cancel := context.WithTimeout(ctx, historyTimeout)
 	defer cancel()
 	if err := s.call(read, ref.MachineID, DeviceSessionItems, map[string]any{
 		"session_id": ref.SessionID, "user_inputs": true, "meta_only": true,
 	}, &index); err != nil {
-		cached.retryAt = now.Add(5 * time.Minute)
+		cached.retryTurnsAt = now.Add(5 * time.Minute)
 		return 0
 	}
 	cached.total = index.Total
 	return index.Total
+}
+
+func (s *Service) mainRotationFirstItem(ctx context.Context, cached *mainRotationHistory, ref SessionRef, now time.Time) time.Time {
+	if !cached.firstItemAt.IsZero() || now.Before(cached.retryAgeAt) {
+		return cached.firstItemAt
+	}
+	read, cancel := context.WithTimeout(ctx, historyTimeout)
+	defer cancel()
+	var page struct {
+		Items []proto.Item `json:"items"`
+	}
+	if err := s.call(read, ref.MachineID, DeviceSessionItems, map[string]any{
+		"session_id": ref.SessionID, "from_seq": 1, "through_seq": 8, "lazy_images": true,
+	}, &page); err == nil {
+		for _, item := range page.Items {
+			if !item.TS.IsZero() && (cached.firstItemAt.IsZero() || item.TS.Before(cached.firstItemAt)) {
+				cached.firstItemAt = item.TS
+			}
+		}
+	}
+	cached.retryAgeAt = now.Add(5 * time.Minute)
+	return cached.firstItemAt
 }
 
 func (s *Service) idleRotationSession(ctx context.Context, ref SessionRef, now time.Time, minutes int) (proto.Session, bool) {

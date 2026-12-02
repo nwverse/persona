@@ -120,14 +120,18 @@ func idleRotationFixture(t *testing.T, s *Service, f *fakeHub, now time.Time) pr
 
 func TestMainAutoRotateGates(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		turns int
-		setup func(*testing.T, *Service, *proto.Session, time.Time)
-		want  bool
+		name         string
+		turns        int
+		firstItemAge time.Duration
+		setup        func(*testing.T, *Service, *proto.Session, time.Time)
+		want         bool
 	}{
 		{name: "exact idle and turn limits", turns: 100, want: true},
 		{name: "exact age limit", setup: func(_ *testing.T, _ *Service, row *proto.Session, now time.Time) {
 			row.SetStartedAt(now.Add(-7 * 24 * time.Hour))
+		}, want: true},
+		{name: "history supplies age when the runtime omits the start date", firstItemAge: 7 * 24 * time.Hour, setup: func(_ *testing.T, _ *Service, row *proto.Session, _ time.Time) {
+			row.SetStartedAt(time.Time{})
 		}, want: true},
 		{name: "below both volume and age", turns: 99},
 		{name: "disabled", turns: 100, setup: func(t *testing.T, s *Service, _ *proto.Session, _ time.Time) {
@@ -165,10 +169,13 @@ func TestMainAutoRotateGates(t *testing.T) {
 			}
 			ft.f.setSessions("server", row)
 			ft.d.setSessions("server", []proto.Session{row})
-			ft.f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
+			ft.f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+				if tc.firstItemAge > 0 && strings.Contains(string(raw), `"through_seq":8`) {
+					return map[string]any{"items": []proto.Item{{Seq: 1, TS: now.Add(-tc.firstItemAge)}}}, nil
+				}
 				return proto.UserInputIndex{Total: tc.turns}, nil
 			})
-			old, err := ft.s.rotateMainIfIdle(t.Context(), now, &mainRotationTurns{})
+			old, err := ft.s.rotateMainIfIdle(t.Context(), now, &mainRotationHistory{})
 			if err != nil || (old == "conv1") != tc.want || ft.s.isArchived("conv1") != tc.want {
 				t.Fatalf("rotation = %q, archived = %v, err = %v, want rotated %v", old, ft.s.isArchived("conv1"), err, tc.want)
 			}
@@ -195,7 +202,7 @@ func TestMainAutoRotateCarriesSummaryTasksAndGrants(t *testing.T) {
 	if err := st.AllowAlways(ctx, row.SessionID, "Read", []string{"tool:Read"}); err != nil {
 		t.Fatal(err)
 	}
-	old, err := s.rotateMainIfIdle(ctx, now, &mainRotationTurns{})
+	old, err := s.rotateMainIfIdle(ctx, now, &mainRotationHistory{})
 	if err != nil || old != row.SessionID || !s.isArchived(old) || s.settings(ctx).Main != "" {
 		t.Fatalf("rotation: %q, %v, active main = %q", old, err, s.settings(ctx).Main)
 	}
@@ -244,7 +251,7 @@ func TestMainAutoRotateYieldsToInputDuringHistoryRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	result := make(chan error, 1)
-	go func() { _, err := s.rotateMainIfIdle(ctx, now, &mainRotationTurns{}); result <- err }()
+	go func() { _, err := s.rotateMainIfIdle(ctx, now, &mainRotationHistory{}); result <- err }()
 	select {
 	case <-read:
 	case <-ctx.Done():
@@ -296,7 +303,7 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	result := make(chan error, 1)
-	go func() { _, err := s.rotateMainIfIdle(ctx, now, &mainRotationTurns{}); result <- err }()
+	go func() { _, err := s.rotateMainIfIdle(ctx, now, &mainRotationHistory{}); result <- err }()
 	select {
 	case <-committing:
 	case <-ctx.Done():

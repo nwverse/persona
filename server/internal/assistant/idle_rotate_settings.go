@@ -29,7 +29,7 @@ var idleRotationMinutes = idleRotationLimit{
 
 var idleRotationTurns = idleRotationLimit{
 	key: "idle_auto_rotate_turns", title: "Turns before rotation",
-	about:        "How many inputs, including follow-ups, make the main chat eligible for rotation once idle",
+	about:        "How many of the user's indexed inputs make the main chat eligible for rotation once idle",
 	defaultValue: 100, max: 10000, field: func(v *Settings) **int { return &v.IdleAutoRotateTurns },
 }
 
