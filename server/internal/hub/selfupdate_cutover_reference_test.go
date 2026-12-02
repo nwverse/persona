@@ -346,7 +346,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	if assertFails {
 		env = append(env, "PERSONA_CUTOVER_DRILL_ASSERT=fail")
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: updateRequestLimit + 10*time.Second}
 	httpBase := "http://" + address
 	run := startDrillProgram(t, target, env)
 	waitDrillBuild(t, client, httpBase, referenceBuild(cutoverPrevious).Number, true)
@@ -705,7 +705,9 @@ func waitDrillFile(t *testing.T, path, want string) {
 }
 
 func readDrillGET(client *http.Client, url string) ([]byte, error) {
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	req.Header.Set("Authorization", "Bearer "+cutoverToken)
 	res, err := client.Do(req)
 	if err != nil {

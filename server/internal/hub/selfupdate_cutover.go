@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hubedge"
-	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -144,7 +143,9 @@ func (u *updater) executeControlled(p update.Pending) (func(), error) {
 			return nil, fmt.Errorf("stop the built-in manager before backing up: %w", err)
 		}
 	}
-	archive, err := u.controlledArchive(p, status.Intent().Cutover())
+	cfg := u.h.cfg
+	builtin := cfg.Assistant.StartsBuiltin() || cfg.Assistant.ServiceBound() || slices.Contains(status.Intent().Cutover().Parts(), "manager")
+	archive, err := backup.NewHubControlledBackup(cfg.dir, p.FromVersion, p.ToVersion, builtin, u.h.userLang())
 	if err != nil {
 		return nil, err
 	}
@@ -167,29 +168,6 @@ func (u *updater) executeControlled(p update.Pending) (func(), error) {
 		u.controlledProgress(candidate, attempt, proto.HubUpgradePhaseMayCommit, nil)
 		u.controlledProgress(candidate, attempt, proto.HubUpgradePhaseConfirming, nil)
 	}, nil
-}
-
-func (u *updater) controlledArchive(p update.Pending, plan installupgrade.CutoverPlan) (backup.ControlledBackup, error) {
-	home := u.h.cfg.dir
-	files := []string{filepath.Join(home, "hub.json"), filepath.Join(home, "docker", "db-password")}
-	keys := []string{filepath.Join(home, managerconf.SecretKey)}
-	if u.h.cfg.Assistant.StartsBuiltin() || u.h.cfg.Assistant.ServiceBound() || slices.Contains(plan.Parts(), "manager") {
-		files = append(files, managerconf.DefaultFile(home))
-		for _, name := range managerconf.OwnFiles {
-			files = append(files, filepath.Join(managerconf.DefaultDir(home), name), filepath.Join(home, name))
-		}
-		keys = append(keys, filepath.Join(managerconf.DefaultDir(home), managerconf.SecretKey))
-	}
-	for _, key := range keys {
-		next, err := filepath.Glob(secretkey.NextGlob(key))
-		if err != nil {
-			return backup.ControlledBackup{}, err
-		}
-		files = append(files, key, secretkey.PrevPath(key))
-		files = append(files, next...)
-	}
-	slices.Sort(files)
-	return backup.NewControlledBackup(home, p.FromVersion, p.ToVersion, slices.Compact(files), u.h.userLang()), nil
 }
 
 func (u *updater) controlledProgress(candidate installupgrade.CandidateID, id installupgrade.AttemptID, phase proto.HubUpgradePhase, percent *int) {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
@@ -42,6 +43,29 @@ type ControlledBackup struct {
 
 func NewControlledBackup(home, fromVersion, toVersion string, files []string, lang i18n.Lang) ControlledBackup {
 	return ControlledBackup{home: home, fromVersion: fromVersion, toVersion: toVersion, files: slices.Clone(files), lang: lang}
+}
+
+// NewHubControlledBackup collects the Hub's recovery material and the local built-in Manager's own files.
+func NewHubControlledBackup(home, fromVersion, toVersion string, builtin bool, lang i18n.Lang) (ControlledBackup, error) {
+	files := []string{filepath.Join(home, "hub.json"), filepath.Join(home, "docker", "db-password")}
+	keys := []string{filepath.Join(home, managerconf.SecretKey)}
+	if builtin {
+		files = append(files, managerconf.DefaultFile(home))
+		for _, name := range managerconf.OwnFiles {
+			files = append(files, filepath.Join(managerconf.DefaultDir(home), name), filepath.Join(home, name))
+		}
+		keys = append(keys, filepath.Join(managerconf.DefaultDir(home), managerconf.SecretKey))
+	}
+	for _, key := range keys {
+		next, err := filepath.Glob(secretkey.NextGlob(key))
+		if err != nil {
+			return ControlledBackup{}, err
+		}
+		files = append(files, key, secretkey.PrevPath(key))
+		files = append(files, next...)
+	}
+	slices.Sort(files)
+	return NewControlledBackup(home, fromVersion, toVersion, slices.Compact(files), lang), nil
 }
 
 type controlledManifest struct {
