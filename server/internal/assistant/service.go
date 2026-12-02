@@ -205,6 +205,7 @@ type Service struct {
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
 
+	hubMu       sync.Mutex
 	hub         Hub
 	storeFn     atomic.Pointer[func() Store]
 	entriesDial func(context.Context, any) ([]byte, error)
@@ -1213,12 +1214,19 @@ func (s *Service) conversationEvent(ctx context.Context, conversation string, ev
 	s.broadcastEvent(ctx, ev)
 }
 
+func (s *Service) currentHub() Hub {
+	s.hubMu.Lock()
+	hub := s.hub
+	s.hubMu.Unlock()
+	return hub
+}
+
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
-	s.hub.Broadcast(ctx, Broadcast{Message: raw})
+	s.currentHub().Broadcast(ctx, Broadcast{Message: raw})
 }
 
 // ---- the snapshot ----
@@ -1234,7 +1242,7 @@ func (s *Service) publish(ctx context.Context) {
 		s.fleetTakeSnapshot(snap) // the lists' decoration, its own cards on the phone (fleet_snapshot.go)
 		snap.Interactions = nil
 	}
-	if _, err := s.hub.Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	if _, err := s.currentHub().Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	s.directionsSoon()    // a leader, its title or its tasks may have changed (directions.go)
