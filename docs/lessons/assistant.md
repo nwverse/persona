@@ -1340,3 +1340,10 @@ catches what a focused set cannot.
 One of the eight was the fixture gap of "A node's own session rows never carry the assistant mark" above: its side
 conversations had no `Cwd`, so the manager's own device layer read them as listed but not assistant conversations,
 which the hold rightly waits on. Give such sessions `fleetMachine.assistantCwd`.
+
+## Workspace paths are local to a computer (#20990)
+
+Compare paths together with their computer. A destination with the same absolute path can hold a separate
+checkout. Ask the original Node to attest its checkout and require every prior use to be stopped and released.
+Compare the attested head's revision when reserving the destination so a newer use blocks replacement. Keep
+the original checkout and operation available.
