@@ -46,10 +46,26 @@ type devicePending struct {
 	expires             time.Time
 }
 
+func cloneDeviceLogin(d deviceLogin) deviceLogin {
+	out := deviceLogin{Token: d.Token}
+	if d.Account != nil {
+		cp := *d.Account
+		out.Account = &cp
+	}
+	if d.InboxMessages != nil {
+		out.InboxMessages = make(map[string]inboxMessageRecord, len(d.InboxMessages))
+		for k, v := range d.InboxMessages {
+			out.InboxMessages[k] = v
+		}
+	}
+	return out
+}
+
 // UseSecrets gives the connector the hub's store for its sign-in (the device flow's token).
 func (c *Connector) UseSecrets(s connectorwire.Secrets) {
 	c.mu.Lock()
 	c.secrets = s
+	c.devGen++
 	c.mu.Unlock()
 }
 
@@ -57,7 +73,8 @@ func (c *Connector) UseSecrets(s connectorwire.Secrets) {
 // extension's held its id (#2830), which may have signed in, out or again meanwhile under the same id.
 func (c *Connector) Reload() {
 	c.mu.Lock()
-	c.dev, c.devLoaded = deviceLogin{}, false
+	c.dev, c.devLoaded, c.devUnreadable = deviceLogin{}, false, false
+	c.devGen++
 	// The account kept there too (restore): whoever held the id may have saved over it, and the check below
 	// writes it back when it is gone.
 	c.acct.restored, c.acct.kept = false, accountRecord{}
@@ -68,21 +85,31 @@ func (c *Connector) Reload() {
 // deviceState is what the secrets keep, read once (again after Reload).
 func (c *Connector) deviceState(ctx context.Context) deviceLogin {
 	c.mu.Lock()
-	s, loaded, d := c.secrets, c.devLoaded, c.dev
-	c.mu.Unlock()
+	s, loaded, gen := c.secrets, c.devLoaded, c.devGen
 	if loaded || s == nil {
-		return d
-	}
-	raw, err := s.Load(ctx)
-	if err != nil {
-		c.mu.Lock()
-		c.devUnreadable = true
+		d := cloneDeviceLogin(c.dev)
 		c.mu.Unlock()
 		return d
 	}
-	_ = json.Unmarshal(raw, &d)
+	c.mu.Unlock()
+	raw, err := s.Load(ctx)
+	if err != nil {
+		c.mu.Lock()
+		if c.devGen == gen && !c.devLoaded {
+			c.devUnreadable = true
+		}
+		d := cloneDeviceLogin(c.dev)
+		c.mu.Unlock()
+		return d
+	}
+	var loadedDev deviceLogin
+	_ = json.Unmarshal(raw, &loadedDev)
 	c.mu.Lock()
-	c.dev, c.devLoaded, c.devUnreadable = d, true, false
+	if c.devGen == gen && !c.devLoaded {
+		c.dev, c.devLoaded, c.devUnreadable = loadedDev, true, false
+		c.devGen++
+	}
+	d := cloneDeviceLogin(c.dev)
 	c.mu.Unlock()
 	return d
 }
@@ -106,14 +133,32 @@ func (c *Connector) saveDevice(ctx context.Context, change func(*deviceLogin)) e
 			return errors.New("the GitHub sign-in store keeps changing")
 		}
 	}
-	change(&c.dev)
-	c.devLoaded = true
-	raw, _ := json.Marshal(c.dev)
-	c.mu.Unlock()
 	if s == nil {
+		c.mu.Unlock()
 		return errors.New("no secrets store")
 	}
-	return s.Save(ctx, raw)
+	next := cloneDeviceLogin(c.dev)
+	change(&next)
+	gen := c.devGen
+	raw, _ := json.Marshal(next)
+	c.mu.Unlock()
+	if err := s.Save(ctx, raw); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	switch {
+	case c.devGen == gen:
+		c.dev, c.devLoaded, c.devUnreadable = next, true, false
+		c.devGen++
+	case c.devLoaded && c.secrets == s:
+		// forgetDevice cleared the token in memory while s.Save was in flight (and will serialize its own save next):
+		// preserve its cleared token while keeping the other fields persisted by this save.
+		next.Token = c.dev.Token
+		c.dev = next
+		c.devGen++
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 func (p devicePending) prompt(err string) connectorwire.Prompt {
@@ -239,8 +284,9 @@ func (c *Connector) Logout(ctx context.Context) error {
 }
 
 func (c *Connector) forgetDevice(ctx context.Context) error {
-	had := c.deviceState(ctx).Token != ""
+	c.deviceState(ctx)
 	c.mu.Lock()
+	had := c.dev.Token != ""
 	if c.source == SourceDevice {
 		c.newCredential("")
 	}
@@ -248,6 +294,7 @@ func (c *Connector) forgetDevice(ctx context.Context) error {
 	// With the token in memory, in one step: a read between the two would take the kept one for a new sign-in and
 	// put it back (tokenNow).
 	c.dev.Token = ""
+	c.devGen++
 	c.mu.Unlock()
 	if !had {
 		return nil

@@ -891,3 +891,116 @@ test('an in-flight sync that settles after profile removal does not append items
   assert.equal(itemsAfterDrop, itemsBeforeDrop, 'dropped session must not push stale session.items after reload')
 })
 
+test('config reload reconciles watched SSE streams across header updates and stream toggles', async (t) => {
+  const ma = await startFakeMA()
+  t.after(() => ma.close())
+  const s = ma.create({ title: 'Reload streams' })
+  const node = await startFakeNode(t, { strict: true })
+  const dir = await mkdtemp(join(tmpdir(), 'ma-reload-stream-'))
+  const configPath = join(dir, 'managed-agents.json')
+
+  const writeProfile = (extra) => writeFile(configPath, JSON.stringify({
+    profiles: [{ id: 'cloud', mode: 'self', base_url: ma.url, api_key: 'env:MA_KEY', poll_seconds: 60, ...extra }],
+  }), { mode: 0o600 })
+
+  const streams = []
+  const customFetch = async (url, init) => {
+    if (String(url).includes('/events/stream')) {
+      const entry = { url: String(url), headers: init?.headers ?? {}, signal: init?.signal }
+      streams.push(entry)
+      return new Response(new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => {
+            try { controller.close() } catch {}
+          }, { once: true })
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    return fetch(url, init)
+  }
+
+  await writeProfile({ headers: { 'X-Rev': 'v1' }, stream: true })
+  const rt = createManagedAgentsRuntime({
+    configPath,
+    statePath: join(dir, 'state.json'),
+    env: { MA_KEY: ma.key },
+    fetch: customFetch,
+    pollScale: 0.05,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  const sid = `cloud.${s.id}`
+  await until('session listed', () => node.last('runtime.sessions')?.sessions?.some((r) => r.session_id === sid), 3000)
+  await node.peer.call('session.watch', { session_id: sid, since_seq: 0 })
+  await until('initial SSE stream opened', () => streams.length === 1, 3000)
+  assert.equal(streams[0].headers['X-Rev'], 'v1')
+  assert.equal(streams[0].signal.aborted, false)
+
+  // Updating profile headers must abort the old stream and reconnect with the new headers.
+  await writeProfile({ headers: { 'X-Rev': 'v2' }, stream: true })
+  await rt.reload()
+  assert.equal(streams[0].signal.aborted, true, 'config reload must abort the stale SSE stream')
+  await until('reconnected SSE stream opened with v2 headers', () => streams.length === 2, 3000)
+  assert.equal(streams[1].headers['X-Rev'], 'v2')
+  assert.equal(streams[1].signal.aborted, false)
+
+  // Disabling stream in config must abort the active SSE stream without opening a replacement.
+  await writeProfile({ headers: { 'X-Rev': 'v2' }, stream: false })
+  await rt.reload()
+  assert.equal(streams[1].signal.aborted, true, 'disabling stream must abort the active SSE stream')
+  for (let i = 0; i < 5; i++) await Promise.resolve()
+  assert.equal(streams.length, 2, 'disabling stream must not open another SSE stream')
+
+  // Re-enabling stream in config must immediately open an SSE stream for already-watched sessions.
+  await writeProfile({ headers: { 'X-Rev': 'v3' }, stream: true })
+  await rt.reload()
+  await until('re-enabled SSE stream opened with v3 headers', () => streams.length === 3, 3000)
+  assert.equal(streams[2].headers['X-Rev'], 'v3')
+  assert.equal(streams[2].signal.aborted, false)
+})
+
+test('stop aborts interrupt settle-poll wait immediately without leaking its timer', async (t) => {
+  const ma = await startFakeMA({ autoIdleOnInterrupt: false })
+  t.after(() => ma.close())
+  const s = ma.create({ title: 'Interrupt stop' })
+  ma.emit(s.id, { type: 'session.status_running' })
+  const node = await startFakeNode(t, { strict: true })
+
+  const waitTimers = []
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const WAIT_MS = 2500 // 500 * pollScale(5)
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    const handle = origSetTimeout(fn, ms, ...args)
+    if (ms === WAIT_MS) waitTimers.push({ handle, cleared: false })
+    return handle
+  })
+  t.mock.method(globalThis, 'clearTimeout', (handle) => {
+    const entry = waitTimers.find((e) => e.handle === handle)
+    if (entry) entry.cleared = true
+    return origClearTimeout(handle)
+  })
+
+  const config = parseConfig({ profiles: [{ id: 'cloud', mode: 'self', base_url: ma.url, api_key: 'env:MA_KEY', poll_seconds: 60, stream: false }] })
+  const rt = createManagedAgentsRuntime({
+    config,
+    statePath: join(await mkdtemp(join(tmpdir(), 'ma-intr-stop-')), 'state.json'),
+    env: { MA_KEY: ma.key },
+    pollScale: 5,
+    runtimeOptions: { socketPath: node.path, retryMs: 50, pushDelayMs: 10 },
+  })
+  await rt.start()
+  t.after(() => rt.stop())
+  await node.ready
+
+  const sid = `cloud.${s.id}`
+  const intr = node.peer.call('session.interrupt', { session_id: sid }).catch(() => {})
+  await until('interrupt settle wait timer armed', () => waitTimers.length === 1, 3000)
+  await rt.stop()
+  await intr
+  assert.equal(waitTimers[0].cleared, true, 'stop() must abort and clear interrupt settle-poll timer immediately')
+})
+

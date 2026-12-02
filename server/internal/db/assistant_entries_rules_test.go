@@ -135,12 +135,11 @@ func TestWriteAssistantRuleEntry(t *testing.T) {
 	}
 	// An expired entry does not hold its key.
 	expired := ruleFixture("entry-expired", "expiry.key")
-	soon := time.Now().Add(50 * time.Millisecond)
-	expired.ExpiresAt = &soon
+	expiredAt := time.Now().Add(-time.Second)
+	expired.ExpiresAt = &expiredAt
 	if _, err := write(RuleEntryWrite{Entry: expired}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
 	if _, err := write(RuleEntryWrite{Entry: ruleFixture("entry-after-expiry", "expiry.key")}); err != nil {
 		t.Fatalf("key held by an expired entry: %v", err)
 	}

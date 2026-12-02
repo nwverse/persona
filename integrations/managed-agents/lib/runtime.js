@@ -51,6 +51,7 @@ export function createManagedAgentsRuntime(o = {}) {
   const timers = new Set()
   const pollTimers = new Map() // pid -> { ms, timer }
   let stopped = false
+  let stopCtl = new AbortController()
   let loopsRunning = false
   let rtStarted = false
   let startupReconcile = false
@@ -114,15 +115,24 @@ export function createManagedAgentsRuntime(o = {}) {
         for (const [k, s] of sessions) if (s.pid === id) dropSession(k)
       }
     }
-    for (const p of config.profiles) {
-      const had = profiles.get(p.id)
-      if (had && JSON.stringify(had.profile) === JSON.stringify(p)) continue
-      profiles.set(p.id, { profile: p, client: createClient(p, secrets, { fetch: o.fetch }), listUnsupported: false, rows: had?.rows ?? new Map(), polling: false })
-      for (const s of sessions.values()) if (s.pid === p.id) s.client = profiles.get(p.id).client
-    }
     const nextRuntime = o.runtimeOptions?.runtime ?? config.runtime
     const nextName = o.runtimeOptions?.name ?? config.name
     const identityChanged = nextRuntime !== prevRuntime || nextName !== prevName
+    for (const p of config.profiles) {
+      const had = profiles.get(p.id)
+      if (had && JSON.stringify(had.profile) === JSON.stringify(p)) continue
+      const nextClient = createClient(p, secrets, { fetch: o.fetch })
+      profiles.set(p.id, { profile: p, client: nextClient, listUnsupported: false, rows: had?.rows ?? new Map(), polling: false })
+      for (const s of sessions.values()) {
+        if (s.pid !== p.id) continue
+        s.client = nextClient
+        if (s.stream) {
+          s.stream.abort()
+          s.stream = undefined
+        }
+        if (s.watched && p.stream && !stopped && !(rtStarted && identityChanged)) openStream(s)
+      }
+    }
     sdkOptions.runtime = nextRuntime
     sdkOptions.name = nextName
     sdkOptions.launchers = launchers()
@@ -621,7 +631,7 @@ export function createManagedAgentsRuntime(o = {}) {
           rt.streamEnd(s.key)
           return { settled: true }
         }
-        await new Promise((r) => setTimeout(r, 500 * pollScale))
+        await sleepAbortable(500 * pollScale, stopCtl.signal)
       }
       return {}
     },
@@ -676,6 +686,7 @@ export function createManagedAgentsRuntime(o = {}) {
     /** Reads the config and state, reconciles followed sessions, starts the loops, and connects (or listens, as a daemon). */
     async start() {
       stopped = false
+      stopCtl = new AbortController()
       loopsRunning = false
       rtStarted = false
       await loadState()
@@ -698,6 +709,7 @@ export function createManagedAgentsRuntime(o = {}) {
     },
     async stop() {
       stopped = true
+      stopCtl.abort()
       loopsRunning = false
       rtStarted = false
       for (const t of timers) clearInterval(t)

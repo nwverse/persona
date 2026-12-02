@@ -26,6 +26,28 @@ const RELOAD_COMMAND = 'persona-reload' // the command a session runs on itself 
 const IDLE_EVERY = 5000 // ms: how often to look whether the process is idle enough to switch versions
 const INTERRUPT_SETTLE = 10_000 // ms: how long an interrupt waits for the turn to end before it reports failure
 const BROWSERS_EVERY = 10_000 // ms: how often pi-web is asked which sessions a browser has open
+const SHELL_TOOLS = new Set(['bash', 'shell', 'exec_command', 'execute_command', 'run_command', 'run_terminal_command'])
+
+function isShellToolName(name) {
+  if (typeof name !== 'string') return false
+  const normalized = name.trim().toLowerCase()
+  return SHELL_TOOLS.has(normalized) || toolName(normalized) === 'Bash'
+}
+
+function inspectShellCommands(e) {
+  const commands = []
+  for (const container of [e?.input, e?.args]) {
+    if (container == null) continue
+    if (typeof container !== 'object' || Array.isArray(container)) return null
+    for (const key of ['command', 'cmd']) {
+      const value = container[key]
+      if (value == null) continue
+      if (typeof value !== 'string' || !value.trim()) return null
+      commands.push(value)
+    }
+  }
+  return commands.length ? commands : null
+}
 
 /** Create the pi runtime host for live sessions or the pi-web disk companion. */
 export function createPiHost(deps, options = {}) {
@@ -575,20 +597,20 @@ export function createPiHost(deps, options = {}) {
    * (answerFirst), the phone also when pi has no dialog (pi -p, JSON mode); without either, no.
    */
   async function approval(s, e, ctx) {
-    const name = e.toolName ?? e.name
+    const name = e?.toolName ?? e?.name
     const asst = assistantState(ctx.sessionManager)
     if (asst?.closed) return { block: true, reason: 'This execution session is retired' }
     // Persona actions retain their dedicated approval/scope path even when
     // ordinary native tools use bypassPermissions. Failed rule reads stay closed.
-    if (asst && ['bash', 'shell'].includes(String(name).toLowerCase())) {
-      const input = e.input ?? e.args ?? {}
-      const command = input.command ?? input.cmd
-      if (typeof command !== 'string' || !command.trim()) return { block: true, reason: 'The shell command could not be checked. Nothing ran.' }
+    if (asst && [e?.toolName, e?.name].some(isShellToolName)) {
+      const commands = inspectShellCommands(e)
+      if (!commands) return { block: true, reason: 'The shell command could not be checked. Nothing ran.' }
       try {
         if (!rt.hubConnected) throw new Error('rules unavailable')
         const tools = await rt.tools({ assistant: true, sessionId: s.id, signal: ctx.signal })
-        if (!rt.hubConnected) throw new Error('rules unavailable')
-        if (matchShellGate(command, extractShellGates(tools))) return { block: true, reason: 'Use the Persona action tool instead of running this command directly.' }
+        if (!rt.hubConnected || !Array.isArray(tools)) throw new Error('rules unavailable')
+        const gates = extractShellGates(tools)
+        if (commands.some((command) => matchShellGate(command, gates))) return { block: true, reason: 'Use the Persona action tool instead of running this command directly.' }
       } catch {
         return { block: true, reason: 'Persona command rules are unavailable. Nothing ran.' }
       }

@@ -1121,3 +1121,28 @@ test('shell gates block quoted, cmd-field, and uninspectable commands across hoo
   assert.deepEqual(allowed, { outcome: { outcome: 'selected', optionId: 'yes' } })
   await f.done()
 })
+
+test('failed overlapping scan clears rescanning so subsequent scans recover', async (t) => {
+  const f = await fixture(t)
+  const grokDir = join(f.home, '.grok')
+  const sessionsPath = join(grokDir, 'sessions')
+  await mkdir(grokDir, { recursive: true })
+  await writeFile(sessionsPath, 'not-a-directory')
+
+  // Two overlapping scans while the sessions root cannot be read as a directory.
+  const first = f.runtime.driver.listSessions()
+  const second = f.runtime.driver.listSessions()
+  await assert.rejects(first, { code: 'ENOTDIR' })
+  await assert.rejects(second, { code: 'ENOTDIR' })
+
+  // Restore a valid sessions directory with a discoverable assistant session.
+  await rm(sessionsPath)
+  await nativeSummary(f)
+
+  // Overlapping scans after recovery must both succeed instead of returning the stale rejection.
+  const third = f.runtime.driver.listSessions()
+  const fourth = f.runtime.driver.listSessions()
+  const [rows3, rows4] = await Promise.all([third, fourth])
+  assert.equal(rows3.some((r) => r.session_id === ID), true)
+  assert.equal(rows4.some((r) => r.session_id === ID), true)
+})

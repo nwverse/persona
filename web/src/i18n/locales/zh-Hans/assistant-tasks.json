@@ -250,5 +250,21 @@
   "time_hours": "{count} 小时",
   "time_days": "{count} 天",
   "time_left_under_minute": "不到 1 分钟",
-  "time_just_overdue": "刚过截止"
+  "time_just_overdue": "刚过截止",
+  "plan_start_remaining_other": "启动其余 {count} 个任务",
+  "plan_started_partial": "已启动 {started} 个，跳过 {skipped} 个",
+  "plan_covered_all": "已由现有任务覆盖",
+  "plan_covered_by_title": "已由「{title}」覆盖",
+  "plan_covered_running": "已在运行",
+  "plan_covered_done": "已完成",
+  "plan_covered_waiting": "已创建",
+  "plan_overlap_suspected_title": "这项工作可能已由「{title}」处理",
+  "plan_overlap_suspected_untitled": "这项工作可能已由现有任务处理",
+  "plan_overlap_will_skip": "将跳过",
+  "plan_overlap_will_start": "将单独启动",
+  "plan_overlap_start_anyway": "仍要启动",
+  "plan_overlap_skip_task": "跳过此项",
+  "plan_overlap_skipped_label": "已跳过",
+  "plan_auto_covered_toast": "该工作已由进行中的任务覆盖",
+  "plan_overlap_open": "查看原任务"
 }

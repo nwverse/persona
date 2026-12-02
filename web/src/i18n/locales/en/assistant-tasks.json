@@ -268,5 +268,22 @@
   "time_days_one": "{count} day",
   "time_days_other": "{count} days",
   "time_left_under_minute": "under a minute left",
-  "time_just_overdue": "just past due"
+  "time_just_overdue": "just past due",
+  "plan_start_remaining_one": "Start remaining {count} task",
+  "plan_start_remaining_other": "Start remaining {count} tasks",
+  "plan_started_partial": "Started {started}, skipped {skipped}",
+  "plan_covered_all": "Already covered by existing work",
+  "plan_covered_by_title": "Already covered by \"{title}\"",
+  "plan_covered_running": "Already running",
+  "plan_covered_done": "Completed",
+  "plan_covered_waiting": "Already created",
+  "plan_overlap_suspected_title": "This work may already be covered by \"{title}\"",
+  "plan_overlap_suspected_untitled": "This work may already be covered by an existing task",
+  "plan_overlap_will_skip": "Will skip",
+  "plan_overlap_will_start": "Will start separately",
+  "plan_overlap_start_anyway": "Start anyway",
+  "plan_overlap_skip_task": "Skip this task",
+  "plan_overlap_skipped_label": "Skipped",
+  "plan_auto_covered_toast": "Already covered by an active task",
+  "plan_overlap_open": "View original task"
 }
