@@ -270,3 +270,22 @@ func TestFitFamilyModelLeavesOtherAgentsAlone(t *testing.T) {
 		}
 	}
 }
+
+// dispatch_start goes out without a launcher fit of its own: a bare family name Model configuration › Agents names for
+// its launcher is held as a2a_send's is, so the node gets the launcher's model of that family.
+func TestDispatchStartHoldsAFamilyNameFromModelConfiguration(t *testing.T) {
+	s, h, _, parent := startedHostFixture(t, companionLaunchers())
+	ctx := t.Context()
+	h.mu.Lock()
+	h.agentModels = map[string][]proto.AgentModel{"agy": agyFamilyList}
+	h.mu.Unlock()
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.agy", Model: "gemini", PermissionMode: "plan"})
+	dispatch := `{"machine":"box","cwd":"/code/app","prompt":"Review the change.","message_id":"d-family"}`
+	if res := startedCall(ctx, s, parent, "dispatch_start", dispatch); res.IsError {
+		t.Fatalf("dispatch_start: %s", resultText(res))
+	}
+	starts := startsOf(h.fakeHub)
+	if len(starts) != 1 || starts[0]["model"] != "gemini-test-neon-xhigh" {
+		t.Fatalf("starts = %v; want one start with gemini-test-neon-xhigh", starts)
+	}
+}

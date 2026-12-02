@@ -169,7 +169,7 @@ func (s *Service) fitFamilyModel(ctx context.Context, m Device, launcher string,
 }
 
 // holdFamilyModel is fitFamilyModel for a start that goes out without a launcher fit of its own (a2a_send's new Agent,
-// after Model configuration filled what it left open): a bare family name in params becomes the launcher's model of
+// dispatch_start, a task's successor and the launcher repair Agent, after Model configuration filled what it left open): a bare family name in params becomes the launcher's model of
 // that family, or is left out for its default, or the start is refused; anything else is left as it is.
 func (s *Service) holdFamilyModel(ctx context.Context, m Device, params map[string]any) error {
 	model, _ := params["model"].(string)
