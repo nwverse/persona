@@ -98,6 +98,8 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	criterionObservations criterionObservationBook
+
 	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
 	// modules are the feature modules loaded (modules.go); nil, none.
@@ -303,7 +305,9 @@ type Service struct {
 	pubMu sync.Mutex
 	// urgentWake wakes urgentLoop (urgent_call_loop.go): a call rang.
 	urgentWake chan struct{}
-	seq        uint64
+	// calls are the calls going on now on the owner's devices (live_calls.go).
+	calls liveCalls
+	seq   uint64
 
 	startingAssistants assistantStarts // machine_privacy.go
 
@@ -605,6 +609,7 @@ func New(o Options) *Service {
 	s.northStarRoutes()
 	s.selfCheckRoutes()
 	s.urgentCallRoutes() // urgent_call.go
+	s.liveCallRoutes()   // live_calls.go
 	s.attentionRoutes()  // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()

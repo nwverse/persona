@@ -1128,12 +1128,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		IdleCompaction   *assistantwire.IdleCompaction `json:"idle_compaction"`
 		MessageSource    *proto.MessageSource          `json:"message_source"`
 		ClientMsgID      string                        `json:"client_msg_id"`
-		AtItemID         string                        `json:"at_item_id"`     // session.fork: the reply to branch off at
-		Side             bool                          `json:"side"`           // session.fork: a side chat with text as its question (fork_side.go)
-		Lang             string                        `json:"lang"`           // session.fork with side and assistant.compact: the interface language
-		Refresh          bool                          `json:"refresh"`        // launchers.models/list: ask again, not the kept list
-		CacheOnly        bool                          `json:"cache_only"`     // launchers.list: read the last completed shell discovery without waiting
-		Purpose          string                        `json:"purpose"`        // launchers.models/check: assistant runs outside the Agent engine
+		AtItemID         string                        `json:"at_item_id"` // session.fork: the reply to branch off at
+		Side             bool                          `json:"side"`       // session.fork: a side chat with text as its question (fork_side.go)
+		Lang             string                        `json:"lang"`       // session.fork with side and assistant.compact: the interface language
+		Refresh          bool                          `json:"refresh"`    // launchers.models/list: ask again, not the kept list
+		CacheOnly        bool                          `json:"cache_only"` // launchers.list: read the last completed shell discovery without waiting
+		Purpose          string                        `json:"purpose"`    // launchers.models/check: assistant runs outside the Agent engine
+		RefreshQuota     bool                          `json:"refresh_quota"`
 		AssistantTurn    bool                          `json:"assistant_turn"` // launchers.check: shaped as an assistant turn (launchercheck_assistant.go)
 		Conversation     string                        `json:"conversation"`   // launchers.check with assistant_turn: the conversation whose profile it runs in
 		Configured       bool                          `json:"configured"`     // launchers.models, .probe, .http, .model.check: hub.json names this launcher
@@ -1877,7 +1878,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"definition": def}, err
 	case "launchers.check": // what a start in that host (the default host when none) would run (#8140)
 		return n.launcherCheckWith(withLauncherPurpose(withStartHost(ctx, p.Host), p.Purpose), p.Name, launcherCheckOpts{model: p.Model,
-			assistantTurn: p.AssistantTurn, effort: p.Effort, conversation: p.Conversation, configDir: p.ConfigDir}), nil
+			refreshQuota: p.RefreshQuota, assistantTurn: p.AssistantTurn, effort: p.Effort, conversation: p.Conversation, configDir: p.ConfigDir}), nil
 	case "claude.auth_status": // whether Claude Code is signed in as the launcher runs it, no model request (claudeauth.go)
 		return n.claudeAuthStatusWith(ctx, p.Name, claudeAuthOpts{purpose: p.Purpose, conversation: p.Conversation, configDir: p.ConfigDir})
 	case "launchers.repair": // the hub's launcher health (docs/server/launcher-health.md)

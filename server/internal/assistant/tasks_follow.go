@@ -1062,6 +1062,41 @@ func (s *Service) routeToTask(ctx context.Context, conversation, todoID, text st
 	return s.routeToTaskChecked(ctx, conversation, todoID, text, nil)
 }
 
+// routeVerificationFeedback fences task-level rework to the displayed personal-check round.
+// Serialize with Pass through delivery: a definite failed send leaves the same round retryable.
+func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, id, asked, text string) (FeedItem, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return FeedItem{}, err
+	}
+	s.reviewDismissals.actions.acquire(id)
+	defer s.reviewDismissals.actions.release(id)
+	t, ok := s.todoNow(id)
+	if !ok || t.Origin != conversation || t.Supervision == nil || t.Supervision.state(t) != reviewUserCheck {
+		return FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
+	}
+	a, err := s.acceptAskLocked(id)
+	if err != nil {
+		return FeedItem{}, err
+	}
+	at, parseErr := time.Parse(timeKeyLayout, asked)
+	if a == nil || asked == "" || parseErr != nil || !a.AskedAt.Equal(at) || a.Outcome != "" || a.Conclusion || !a.AcceptedAt.IsZero() || acceptAskStale(a, t) {
+		return FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
+	}
+	item, sendErr := s.routeToTaskChecked(ctx, conversation, id, text, func(cur Todo) bool {
+		return cur.DoneAt == nil && cur.Origin == conversation && cur.Supervision != nil && cur.Supervision.state(cur) == reviewUserCheck && !acceptAskStale(a, cur)
+	})
+	if sendErr != nil && !sendUnknown(sendErr) && writeDelivered(sendErr) == "none" {
+		return item, sendErr
+	}
+	if err := s.reopenTodo(ctx, id); err != nil {
+		if sendErr == nil || writeDelivered(sendErr) == "sent" {
+			return item, wordsSent{err}
+		}
+		return item, errors.Join(sendErr, err)
+	}
+	return item, sendErr
+}
+
 // routeToTaskChecked lets automatic decisions recheck their task after slow session/device lookups.
 // Direct user messages retain routeToTask's ability to reuse a completed task's agent.
 func (s *Service) routeToTaskChecked(ctx context.Context, conversation, todoID, text string, guard func(Todo) bool) (FeedItem, error) {
