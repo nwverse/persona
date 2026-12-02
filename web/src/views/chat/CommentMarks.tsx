@@ -2,10 +2,13 @@
 // the selection (pressing C focuses it immediately); Enter or ✓ saves (empty note allowed), Esc cancels. Saved comments
 // stay lit in the transcript with a numbered pin beside them; clicking a pin reopens the same floating bar anchored at
 // that pin to edit or delete in place without jumping focus down to the bottom composer.
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { credentialOwner, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
 import { textQuote, type TextAnchor } from "../../lib/comments";
 import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
+import { useLinkManager, useShownManager } from "../../lib/manager-choice";
+import { modelPurpose } from "../../lib/model-config";
 import { focusKind } from "../../lib/shortcuts";
 import { cx } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
@@ -13,7 +16,7 @@ import type { CommentBarAnchor, CommentBarBounds } from "./CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "./CommentBarOverlay";
 import { NumberDot } from "./CommentCard";
 import { useChatActions } from "./chat-actions";
-import { t } from "../../i18n";
+import { currentLanguage, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 
 interface Box {
@@ -45,6 +48,7 @@ interface HighlightBucket {
 
 const DOT = 16;
 const FLASH_MS = 1400;
+const MAX_TRANSLATION_RUNES = 32_000; // POST /translate/message counts Unicode code points.
 const HIGHLIGHT_NAME = "persona-comment";
 const HIGHLIGHT_FLASH_NAME = "persona-comment-flash";
 const isCommentPin = (el: Element) => Boolean(el.closest("[data-comment-pin]"));
@@ -128,6 +132,37 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   const draftNoteRef = useRef("");
   const barInputRef = useRef<HTMLTextAreaElement>(null);
   const dragging = useRef(false);
+
+  const linkManager = useLinkManager();
+  const shownManager = useShownManager();
+  const manager = linkManager ?? chat?.sourceManager ?? shownManager;
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "");
+  const capabilityKey = JSON.stringify([key, owner, manager]);
+  const [translationAvailableFor, setTranslationAvailableFor] = useState<string>();
+  const selectionText = draft?.text;
+  const selection = draft?.quote;
+  const canCheckTranslation = Boolean(can && selectionText && (
+    selectionText.length <= MAX_TRANSLATION_RUNES ||
+    (selectionText.length <= MAX_TRANSLATION_RUNES * 2 && [...selectionText].length <= MAX_TRANSLATION_RUNES)
+  ));
+  useEffect(() => {
+    if (!canCheckTranslation || !getToken()) return;
+    let active = true;
+    void modelPurpose("translate", manager).then(({ purpose }) => {
+      if (active) setTranslationAvailableFor(purpose?.effective?.provider && !purpose.provider_incompatible ? capabilityKey : undefined);
+    }, () => {
+      if (active) setTranslationAvailableFor(undefined);
+    });
+    return () => { active = false; };
+  }, [canCheckTranslation, capabilityKey, manager]);
+
+  const translateSelection = useCallback(async (active: () => boolean) => {
+    const { translateReply } = await import("../../lib/translate");
+    const current = () => active() && draftRef.current?.quote === selection && credentialOwner() === owner;
+    if (!selectionText || !current()) return;
+    const text = await translateReply(selectionText, currentLanguage(), manager);
+    return current() ? text : undefined;
+  }, [selectionText, selection, manager, owner]);
 
   // ── floating bar for editing an existing pin ──
   const [editingPin, setEditingPin] = useState<PinEdit | null>(null);
@@ -554,6 +589,8 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
           bounds={scrollerBounds}
           number={selectionNumber}
           context={draft.text}
+          selectionText={draft.text}
+          onTranslateSelection={canCheckTranslation && translationAvailableFor === capabilityKey ? translateSelection : undefined}
           inputRef={barInputRef}
           autoFocus={draft.focused}
           shortcutHint="C"
