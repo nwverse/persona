@@ -7042,7 +7042,7 @@ Like the other knowledge base endpoints, the hub forwards them as-is to the mana
   "ended_at": "2026-11-05T10:02:13+08:00",    // omitted while still recording
   "duration": 3733.5,                         // seconds recorded so far
   "language": "zh-CN",                        // BCP 47
-  "device": "phone",                          // phone | watch: the device that recorded
+  "device": "phone",                          // phone | watch | computer (the web or the desktop app, #20818): the device that recorded
   "title": "",                                // optional, name given by the user (or the matched calendar event's); it names the recording before anything generated
   "kind": "note",                             // optional: "meeting" or "note" (default "note"); a meeting gets minutes ([meeting-minutes.md](../assistant/meeting-minutes.md)); "day" on a hub with recording_day ("All-day recordings" below)
   "calendar": {"title": "", "attendees": [], "location": ""},  // optional hint from the device's own calendar; no event id
