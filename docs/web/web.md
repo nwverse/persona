@@ -3687,6 +3687,9 @@ transcribed on the hub only: the browser has no transcription of its own the own
 sound goes through the hub to its transcription service and is deleted once the minutes are written (decided before
 the work; the page says so, and the first meeting on a computer asks once, `persona.meetings.consented`).
 
+- **Finding it**: ⌘K's Go to finds the page by "meeting", "start a meeting", "record" or "minutes", and in Chinese and
+  Japanese by 会议 / 开始会议 / 纪要 and 会議 / 議事録, in any interface language (`views/palette/PlaceWords.ts`, the
+  `meetings` page's words).
 - **The quick start**: the meeting's name (empty: the hub names it), **Sound** (a menu: this computer's microphone; a
   browser tab with the microphone; the whole screen's sound with the microphone, remembered in `persona.meetings.source`;
   a tab's or the screen's sound only in Chrome and Edge, and not yet in the desktop app, each source this browser can't
