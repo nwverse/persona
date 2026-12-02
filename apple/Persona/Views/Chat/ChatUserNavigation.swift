@@ -44,6 +44,7 @@ import PersonaWire
         var history: String?
         var reloading: Bool
         var config: ServerConfig?
+        var includeBeforeClear = false
     }
 
     struct Result: Equatable, Sendable {
@@ -140,6 +141,8 @@ import PersonaWire
                     let index = try await fetch(key)
                     guard !Task.isCancelled else { return }
                     guard latestTrigger?.key == key, latestTrigger?.config == requestTrigger.config else { return }
+                    guard latestTrigger?.includeBeforeClear == requestTrigger.includeBeforeClear,
+                          latestTrigger?.resets == requestTrigger.resets else { break }
                     let liveHistory = currentHistory()
                     if let liveHistory, index.history != liveHistory {
                         await reload(key)
@@ -181,6 +184,8 @@ import PersonaWire
             }
 
             if !succeeded {
+                // A clear or history disclosure may have superseded the request while it was in flight.
+                if latestTrigger?.resets != requestTrigger.resets || latestTrigger?.includeBeforeClear != requestTrigger.includeBeforeClear { continue }
                 // Older/offline hubs retain the loaded-only navigator; wait until the trigger changes again.
                 let failedVersion = triggerVersion
                 while !Task.isCancelled && triggerVersion == failedVersion {
@@ -196,6 +201,7 @@ import PersonaWire
               settled.key == trigger.key,
               settled.config == trigger.config,
               settled.resets == trigger.resets,
+              settled.includeBeforeClear == trigger.includeBeforeClear,
               result.key == trigger.key else {
             return false
         }

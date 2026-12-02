@@ -2387,6 +2387,12 @@ dismissal Close. Actual session updates, rather than an optimistic engine rename
 confirm activation. Older hubs keep their existing unavailable-engine explanation.
 
 
+For people following work in a pinned direction (#20862), **Start Fresh (/clear)** lives in the direction chat's
+existing title menu and command list. It starts a fresh context in the same chat. A running turn requires a
+confirmation identifying that turn, and a waiting question or approval blocks the action. A stale confirmation
+refreshes the chat and requires a new user action. Earlier messages and cards open on request from the chat's
+oldest edge. An older message link opens a focused window without expanding the default transcript.
+
 Severity ladder to adopt:
 
 1. Reversible: do it and offer Undo in a toast (inbox bulk actions, remove from list, folder trash do this).
