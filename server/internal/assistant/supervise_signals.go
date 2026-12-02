@@ -192,6 +192,12 @@ type superviseSignal struct {
 	// JudgeDown: an unjudged stop because the judge itself failed (no model set up, or the service kept failing), not
 	// because it read the turn and could not tell. It is not urgent (urgent): such stops are told together.
 	JudgeDown bool `json:"judge_down,omitempty"`
+	// DriftCheck carries a sanitized, read-only stage drift advisory attached during model_led supervision
+	// (supervise_drift.go), persisted on queued digests so rechecks render identically without extra model calls.
+	// DriftCheckRound and DriftCheckReopenedAt bind the advisory to the exact supervision round/reopen generation.
+	DriftCheck           string    `json:"drift_check,omitempty"`
+	DriftCheckRound      int       `json:"drift_check_round,omitempty"`
+	DriftCheckReopenedAt time.Time `json:"drift_check_reopened_at,omitzero"`
 }
 
 // breakerFallback is what a circuit-breaker fallback note says (prompts.BreakerNote): its kind and their facts.
