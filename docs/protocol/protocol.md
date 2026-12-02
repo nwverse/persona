@@ -4992,23 +4992,28 @@ page, request excerpts when needed, and open a conversation at a chosen position
 - **Timeline highlights (`highlights=1`).** When `highlights=1` is passed alongside `user_inputs=1` (opt-in behind the
   assistant-scoped `timeline_highlights` Labs toggle, default `false`), each position may carry additive optional
   `marks` (canonical priority order: `needs_you`, `starred`, `decision`, `conclusion`) and `origin` (`supervision`,
-  `scheduled_task`, `conversation`, `extension`, `system`; omitted for genuine user inputs). `needs_you` (live pending
-  interactions, open task plans, `pending_review` to-dos) and `starred` (user stars) are purely deterministic;
-  `decision` combines resolved substantive decision cards (excluding tool permission prompts) with asynchronous
-  background model judgments (`timeline.importance`, read-only child purpose under `inbox.triage`) for user
-  direction-setting, pivots, vetoes, and corrections; `conclusion` comes from background model judgments cached in
-  Postgres `timeline_turn_judgments` (keyed by `(machine_id, session_id, history, item_id)` with content hash and
-  prompt version so rewind and in-place edits invalidate automatically). When opening an older Assistant conversation
-  with unjudged recent turns, reads return immediately with optional `highlights_pending: true` and trigger a
-  non-blocking batched backfill of up to the most recent 40 turns, emitting `timeline_highlights` when ready. Legacy
-  Phase 1 marks (`error`, `interrupted`, `delivered`, `changed_files`) are no longer emitted and are stripped by
-  manager-side sanitization from un-upgraded Phase 1 nodes. Visible non-user turns that carry an active importance mark
-  enter with their `origin`, and `preview=<seq>:<id>&highlights=1` serves excerpts for those positions. When
-  `highlights=1` is omitted, servers and nodes perform no highlight scan. Older clients ignore unknown fields. When a
-  starred snapshot carries optional `seq` (`StarInput.seq`), the manager overlay maps starred replies onto their
-  enclosing turn (`inputs[i].seq <= star.seq < inputs[i+1].seq`) even for cold, non-persisted node sessions, while
-  durable `conversation_items` metadata and positional `source_fingerprint` proofs stay authoritative whenever durable
-  rows exist.
+  `scheduled_task`, `conversation`, `extension`, `system`; omitted for genuine user inputs). `needs_you` (live
+  owner-facing pending interactions and open owner-waiting task plans — excluding supervisor `pending_review` to-dos,
+  auto-started or worker plans, and `Delegating`/internal/claimed/mirrored cards) and `starred` (user stars) are purely
+  deterministic; `decision` combines decision cards answered directly by the owner (excluding `task_plan` / `plan`
+  feeds, `task_review`, supervisor/assistant-answered cards, deadline defaults, cancellations, dismissals, and tool
+  permission prompts) with asynchronous background model judgments (`timeline.importance`, read-only child purpose
+  under `inbox.triage`) for user direction-setting, pivots, vetoes, and corrections; `conclusion` comes from background
+  model judgments cached in Postgres `timeline_turn_judgments` (keyed by `(machine_id, session_id, history, item_id)`
+  with content hash and prompt version so rewind and in-place edits invalidate automatically). Combined
+  `decision`/`conclusion` density is capped at `<= 10%` (`max(1, baseTurns / 10)` so short conversations keep at least
+  one), with `needs_you` and `starred` exempt. When opening an older Assistant conversation with unjudged recent turns,
+  reads return immediately with optional `highlights_pending: true` and trigger a non-blocking batched backfill of up
+  to the most recent 40 turns, tracking unjudgeable/unreachable turns per `(machine, session, history)` so backfill
+  converges without repeating `timeline_highlights` broadcasts. Legacy Phase 1 marks (`error`, `interrupted`,
+  `delivered`, `changed_files`) are no longer emitted and are stripped by manager-side sanitization from un-upgraded
+  Phase 1 nodes. Visible non-user turns that carry an active importance mark enter with their `origin`, and
+  `preview=<seq>:<id>&highlights=1` serves excerpts for those positions. When `highlights=1` is omitted, servers and
+  nodes perform no highlight scan. Older clients ignore unknown fields. When a starred snapshot carries optional `seq`
+  (`StarInput.seq`), the manager overlay maps starred replies onto their enclosing turn
+  (`inputs[i].seq <= star.seq < inputs[i+1].seq`) even for cold, non-persisted node sessions, while durable
+  `conversation_items` metadata and positional `source_fingerprint` proofs stay authoritative whenever durable rows
+  exist.
 - **Previews.** Repeat `preview=<seq>:<item id>` for 1–16 distinct positions returned by the index. Percent-encode
   the value, including any `#` in the ID. The first colon separates the sequence from the opaque ID. Missing,
   automated (unless `highlights=1` is set) and stale positions are omitted. Excerpts use the same 100- and 180-code-point limits as the legacy
