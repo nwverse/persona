@@ -1001,7 +1001,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
                     aria-hidden
                     data-nav-mark={geom.state}
                     data-nav-dashed={geom.dashed ? "true" : undefined}
-                    className={cx("nav-hl-bar", barTone, geom.dashed && "nav-hl-bar-dashed", spec?.pulse && "nav-hl-pulse")}
+                    className={cx("nav-hl-bar", barTone, geom.dashed && "nav-hl-bar-dashed")}
                     style={{
                       width: geom.width,
                       height: geom.height,
