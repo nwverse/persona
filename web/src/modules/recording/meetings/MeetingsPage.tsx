@@ -16,6 +16,8 @@ import { liveClock, sourceSupport } from "./meeting-parts";
 const SOURCE_KEY = "persona.meetings.source";
 const CONSENT_KEY = "persona.meetings.consented";
 const SOURCES: MeetingSource[] = ["mic", "tab", "screen"];
+/** The start refusals the page words itself; any other code (a hub problem it names) reads as "could not start". */
+const WORDED_FAILURES = new Set(["not_allowed", "no_audio", "not_hub", "unavailable", "upload"]);
 
 export function useRecording(): Recording | null {
   return useSyncExternalStore(subscribeRecording, recording, recording);
@@ -100,7 +102,7 @@ function QuickStart({ failed }: { failed: string | null }) {
         <p className="px-1 text-label text-ink-3">{t("recording.meet_hub_privacy")}</p>
         {failed && (
           <p role="alert" data-testid="meeting-failed" className="rounded-control bg-inset px-3 py-2 text-label text-orange">
-            {t(`recording.meet_failed_${failed}`, { defaultValue: t("recording.meet_failed_other") })}
+            {t(`recording.meet_failed_${WORDED_FAILURES.has(failed) ? failed : "other"}`)}
           </p>
         )}
         <Button tone="primary" icon="mic" testId="meeting-start" onClick={begin} disabled={ready === false} className="h-10 w-full">

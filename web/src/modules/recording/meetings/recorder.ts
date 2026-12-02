@@ -221,7 +221,7 @@ function onMessage(ws: Socket, m: Record<string, unknown>) {
       ready = true;
       retries = 0;
       const from = typeof m.from === "number" ? m.from : 0;
-      for (const f of held) if (f.at + FRAME / RATE > from) ws.send(f.pcm.buffer as ArrayBuffer);
+      resend(ws, from);
       set({ link: "live" });
       return;
     }
@@ -252,6 +252,24 @@ function onMessage(ws: Socket, m: Record<string, unknown>) {
         ws.close();
       }
       return;
+  }
+}
+
+/** What the hub lacks after `ready {from}`, as the phone sends it (MeetingAudioRing.ready): the hub writes each frame
+ *  where the last one ended, starting at `from`, and only a `seek` moves it. Its end older than the oldest sound held
+ *  (a link down past the 60 seconds kept): a `seek` there first, the stretch between stays a gap. Else from `from` to the
+ *  sample, a frame the hub already has part of sent from there on. */
+function resend(ws: Socket, from: number) {
+  const oldest = held[0]?.at;
+  if (oldest !== undefined && from < oldest) {
+    ws.send(JSON.stringify({ type: "seek", at: oldest }));
+    for (const f of held) ws.send(f.pcm.buffer as ArrayBuffer);
+    return;
+  }
+  for (const f of held) {
+    if (f.at + FRAME / RATE <= from) continue;
+    const skip = Math.max(0, Math.round((from - f.at) * RATE));
+    ws.send((skip ? f.pcm.slice(skip) : f.pcm).buffer as ArrayBuffer);
   }
 }
 

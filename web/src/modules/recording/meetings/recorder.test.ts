@@ -118,6 +118,39 @@ describe("a meeting recorded in this browser", () => {
     expect(r.recording()?.link).toBe("live");
   });
 
+  it("after a link down past the minute kept, seeks to the oldest sound held before sending it", async () => {
+    const h = harness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "");
+    const first = h.sockets[0];
+    h.say(first, { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(1);
+    first.onclose?.({});
+    h.speak(70); // 71 s in all; the last 60 are kept, from 11.0
+    h.timers.find((t) => t.ms === 1_000)!.f();
+    const second = h.sockets[1];
+    second.onopen?.({});
+    h.say(second, { type: "ready", from: 1, gaps: [], next: 0 });
+    const after = second.sent.slice(1);
+    expect(JSON.parse(after[0] as string)).toEqual({ type: "seek", at: 11 });
+    expect(after.slice(1).filter((d) => typeof d !== "string")).toHaveLength(600);
+  });
+
+  it("sends from the hub's own sample when it already has part of a frame", async () => {
+    const h = harness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "");
+    const s = h.sockets[0];
+    s.onopen?.({});
+    h.speak(0.3);
+    h.say(s, { type: "ready", from: 0.15, gaps: [], next: 0 });
+    const frames = s.sent.filter((d) => typeof d !== "string") as ArrayBuffer[];
+    expect(frames.map((f) => f.byteLength)).toEqual([1600, 3200]); // 0.15 → 0.2, then 0.2 → 0.3
+    expect(s.sent.some((d) => typeof d === "string" && d.includes("seek"))).toBe(false);
+  });
+
   it("ends: the socket's end at the recording's second, then a complete upload", async () => {
     const h = harness();
     const r = await import("./recorder");
