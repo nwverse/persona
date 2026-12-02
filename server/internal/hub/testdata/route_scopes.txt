@@ -456,6 +456,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/task-workspace/attention-prefs
 -                    GET /api/v1/modules/task-workspace/board
 -                    GET /api/v1/modules/task-workspace/capabilities
+-                    GET /api/v1/modules/task-workspace/decisions/groups
 -                    GET /api/v1/modules/task-workspace/directions
 -                    GET /api/v1/modules/task-workspace/directions/{id}
 -                    GET /api/v1/modules/task-workspace/health
@@ -464,6 +465,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/modules/task-workspace/repositories
 -                    GET /api/v1/modules/task-workspace/repositories/providers
 -                    GET /api/v1/modules/task-workspace/repositories/{id}
+-                    GET /api/v1/modules/task-workspace/tasks/{id}/trace
 -                    GET /api/v1/modules/task-workspace/workspace-profiles
 -                    GET /api/v1/modules/task-workspace/write-conflicts
 -                    GET /api/v1/mutes
@@ -870,11 +872,14 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/modules/personal-todos/import/reminders
 -                    POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/personal-todos/items/{id}/delegate
+-                    POST /api/v1/modules/task-workspace/decisions/batch
 -                    POST /api/v1/modules/task-workspace/directions
 -                    POST /api/v1/modules/task-workspace/directions/{id}/end
+-                    POST /api/v1/modules/task-workspace/reorganize
 -                    POST /api/v1/modules/task-workspace/repositories
 -                    POST /api/v1/modules/task-workspace/repositories/preview
 -                    POST /api/v1/modules/task-workspace/repositories/{id}/restore
+-                    POST /api/v1/modules/task-workspace/retitle
 -                    POST /api/v1/modules/task-workspace/tasks/{id}/merge
 -                    POST /api/v1/modules/task-workspace/tasks/{id}/split
 notify               POST /api/v1/notify

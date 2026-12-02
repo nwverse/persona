@@ -1322,6 +1322,29 @@ data class ExtensionAgentFilterItem(
 )
 
 /**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+@Serializable
+data class ExtensionConnectorWritePolicy(
+    /**
+     * The exact action name, the connector's id and _ first.
+     */
+    val action: String = "",
+    /**
+     * What it does can be undone afterwards.
+     */
+    val reversible: Boolean? = null,
+    /**
+     * The top-level string argument naming the resource it writes to.
+     */
+    @SerialName("resource_arg") val resourceArg: String? = null,
+    /**
+     * Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
+     */
+    val ledger: String? = null,
+)
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 @Serializable
@@ -1333,6 +1356,16 @@ data class ExtensionConnectorItem(
     @SerialName("agent_tools") val agentTools: List<String>? = null,
     val unlisted: List<String>? = null,
     @SerialName("confirm_always") val confirmAlways: List<String>? = null,
+    /**
+     * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+     * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+     * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+     * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+     * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a
+     * conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still
+     * win, and an action whose name sends, pays, deletes or touches credentials is refused.
+     */
+    @SerialName("write_policies") val writePolicies: List<ExtensionConnectorWritePolicy>? = null,
     @SerialName("poll_seconds") val pollSeconds: Int? = null,
     val kinds: List<String>? = null,
     @SerialName("kind_descriptions") val kindDescriptions: Map<String, String>? = null,

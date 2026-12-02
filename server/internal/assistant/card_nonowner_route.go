@@ -99,6 +99,9 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_private_unavailable"}, false)
 		return true
 	}
+	if s.ownerKeepsAgentCard(context.Background(), ix) {
+		return false // the owner answers their Agents' cards themselves (ask_owner.go); private cards kept their boundary above
+	}
 	if !s.internalCard(ix) {
 		return false
 	}
@@ -126,6 +129,9 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	}
 	// The owner started the supervising conversation's turn: its approval is theirs at once (#18719).
 	if cfg.supervisorConversation(ix.SessionID) && s.ownerStartedSupervisorPermission(ctx, ix) {
+		return false
+	}
+	if s.wasEscalated(ctx, ix) {
 		return false
 	}
 	to, home := s.internalReviewer(ctx, ix)

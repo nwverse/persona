@@ -410,6 +410,53 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 		}
 	})
 
+	t.Run("edited allow preserves edited_text when outboundIdentity read fails", func(t *testing.T) {
+		defer func() {
+			_ = st.PutSetting(context.Background(), outboundIdentityKey, "bot")
+		}()
+		done := make(chan struct {
+			out string
+			err error
+		}, 1)
+		go func() {
+			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft before identity corruption.","idempotency_key":"plug-edit-iderr-1"}`))
+			done <- struct {
+				out string
+				err error
+			}{out, err}
+		}()
+		card, ok := awaitCard(h.Service)
+		if !ok {
+			t.Fatal("missing card")
+		}
+		if err := st.PutSetting(context.Background(), outboundIdentityKey, "corrupt"); err != nil {
+			t.Fatal(err)
+		}
+		yes := true
+		const edited = "Owner edited text kept on identity read error."
+		if _, err := h.Action(context.Background(), Action{
+			Op:            "answer",
+			InteractionID: card.ID,
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case res := <-done:
+			if res.err == nil {
+				t.Fatalf("expected outboundIdentity error, got out=%q", res.out)
+			}
+			if !strings.Contains(res.err.Error(), "invalid stored outward-message identity") ||
+				!strings.Contains(res.err.Error(), edited) ||
+				!strings.Contains(res.err.Error(), "MUST reuse the owner's edited text") {
+				t.Fatalf("outboundIdentity error did not preserve edited_text: %v", res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("message_send did not settle")
+		}
+	})
+
 	// Subtest 2: Owner chooses built-in larkcli -> receives PR A1 <at> XML wireText.
 	t.Run("builtin larkcli gets PR A1 at-XML wireText", func(t *testing.T) {
 		done := make(chan error, 1)

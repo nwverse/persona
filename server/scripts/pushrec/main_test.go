@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -245,5 +248,91 @@ func TestCaptureStopsImmediatelyOnWriteError(t *testing.T) {
 	}
 	if n != 0 || size != 0 {
 		t.Fatalf("n=%d size=%d, want 0 0 when first message failed to write", n, size)
+	}
+}
+
+func TestRecordFlushesBufferedMessagesOnInterrupt(t *testing.T) {
+	if outPath := os.Getenv("PUSHREC_TEST_RECORD_OUT"); outPath != "" {
+		if err := record(30*time.Second, outPath); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal(os.Interrupt) is unsupported on Windows")
+	}
+
+	ready := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-token" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for _, m := range []string{`{"a":1}`, `{"b":2}`} {
+			if err := c.Write(r.Context(), websocket.MessageText, []byte(m)); err != nil {
+				return
+			}
+		}
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _, _ = c.Read(r.Context())
+		}()
+		// Ping completes only after the client's Read loop has consumed both messages into bufio.Writer.
+		if err := c.Ping(r.Context()); err != nil {
+			return
+		}
+		once.Do(func() { close(ready) })
+		<-readDone
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hub.json"), []byte(`{"token":"secret-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "interrupt.jsonl")
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, testBin, "-test.run=^TestRecordFlushesBufferedMessagesOnInterrupt$")
+	cmd.Env = append(os.Environ(),
+		"PERSONA_HOME="+dir,
+		"PERSONA_LISTEN="+strings.TrimPrefix(srv.URL, "http://"),
+		"PUSHREC_TEST_RECORD_OUT="+outPath,
+	)
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("timed out waiting for pushrec subprocess to buffer messages; output: %s", outBuf.String())
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal SIGINT: %v", err)
+	}
+	waitErr := cmd.Wait()
+	got, readErr := os.ReadFile(outPath)
+	if waitErr != nil {
+		t.Fatalf("pushrec exited with error on SIGINT: %v (file=%q, output=%q)", waitErr, string(got), outBuf.String())
+	}
+	if readErr != nil || !strings.Contains(string(got), `"msg":{"a":1}`) || !strings.Contains(string(got), `"msg":{"b":2}`) {
+		t.Fatalf("buffered messages were lost on SIGINT: readErr=%v file=%q", readErr, string(got))
 	}
 }

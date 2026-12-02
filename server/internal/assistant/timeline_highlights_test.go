@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -434,4 +436,153 @@ func (d *timelineOldNodeDevices) Request(_ context.Context, method string, param
 		return json.RawMessage(raw), true, err
 	}
 	return nil, false, nil
+}
+
+func TestTimelineHighlightsColdNonPersistedNodeStarSeqAndFixtures(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Verify all shared cross-client star-seq fixtures against overlayTimelineHighlights
+	// simulating an older cold node with zero durable rows in Postgres conversation_items.
+	fixturePath := filepath.Join("..", "..", "..", "spec", "fixtures", "timeline-highlights", "star-seq-cases.json")
+	rawFixture, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", fixturePath, err)
+	}
+	var doc struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Inputs []proto.UserInputPosition `json:"inputs"`
+				Stars  []saved.Star              `json:"stars"`
+			} `json:"input"`
+			Expected struct {
+				Inputs []proto.UserInputPosition `json:"inputs"`
+			} `json:"expected"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(rawFixture, &doc); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if len(doc.Cases) < 3 {
+		t.Fatalf("expected at least 3 star-seq fixture cases, got %d", len(doc.Cases))
+	}
+
+	for _, tc := range doc.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			if len(tc.Input.Stars) == 0 {
+				t.Fatal("fixture case has no stars")
+			}
+			machine := tc.Input.Stars[0].Machine
+			session := tc.Input.Stars[0].Session
+
+			rich := &highlightRichStore{memHistoryStore: newMemHistoryStore()}
+			f := newFakeHub().withMachine()
+			s := newServiceOn(t, f, rich)
+			if err := rich.PutSetting(ctx, saved.StarredKey, map[string]any{
+				"revision": 1,
+				"stars":    tc.Input.Stars,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			oldNode := &timelineOldNodeDevices{
+				reply: proto.UserInputIndex{
+					History: "cold-h1",
+					Total:   len(tc.Input.Inputs),
+					Inputs:  tc.Input.Inputs,
+				},
+			}
+			b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: oldNode})
+			b.helloOnce.Do(func() { close(b.helloed) })
+			b.svc = s
+
+			req, _ := json.Marshal(devicewire.NodeCall{
+				MachineID: machine,
+				Method:    DeviceSessionItems,
+				Params:    json.RawMessage(`{"session_id":"` + session + `","user_inputs":true,"meta_only":true,"highlights":true}`),
+			})
+			out, err := b.request(ctx, devicewire.MethodReadCall, req)
+			if err != nil {
+				t.Fatalf("bus request failed: %v", err)
+			}
+			var got proto.UserInputIndex
+			rawOut, _ := json.Marshal(out)
+			if err := json.Unmarshal(rawOut, &got); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(got.Inputs, tc.Expected.Inputs, proto.UserInputPosition.Equal) {
+				gotJSON, _ := json.Marshal(got.Inputs)
+				wantJSON, _ := json.Marshal(tc.Expected.Inputs)
+				t.Fatalf("cold star-seq overlay mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+			}
+		})
+	}
+
+	// 2. Durable guardrails:
+	// - A positional star with mismatched source_fingerprint MUST NOT fall back to star.Seq.
+	// - A non-positional star absent from a fully persisted turn (rewound) MUST NOT falsely mark that turn.
+	t.Run("durable_fingerprint_and_rewound_guardrails", func(t *testing.T) {
+		rich := &highlightRichStore{memHistoryStore: newMemHistoryStore()}
+		f := newFakeHub().withMachine()
+		f.setSessions("server", proto.Session{SessionID: "durable-chat", Assistant: true, Rev: 10})
+		s := newServiceOn(t, f, rich)
+		t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+		items := []proto.Item{
+			{ID: "u1#0", Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "First turn"},
+			{ID: "line2#0", Seq: 2, TS: t0.Add(time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Rewritten line", SourceFingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			{ID: "u2#0", Seq: 3, TS: t0.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, Text: "Second turn"},
+			{ID: "a2#0", Seq: 4, TS: t0.Add(3 * time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Second reply"},
+		}
+		if err := rich.PutConversationPage(ctx, db.ConversationPage{
+			MachineID: "server", SessionID: "durable-chat", History: "h-durable", Revision: 10,
+			FromSeq: 0, ThroughSeq: 4, Tail: true, Items: items,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rich.PutSetting(ctx, saved.StarredKey, map[string]any{
+			"revision": 1,
+			"stars": []saved.Star{
+				{
+					ID: "sm_mismatch_with_seq",
+					StarInput: saved.StarInput{
+						StarSource: saved.StarSource{
+							Machine: "server", Session: "durable-chat", Item: "line2#0",
+							Conversation: "assistant", SourceFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+						},
+						Role: "assistant", Text: "Old line", Seq: 2,
+					},
+				},
+				{
+					ID: "sm_rewound_with_seq",
+					StarInput: saved.StarInput{
+						StarSource: saved.StarSource{
+							Machine: "server", Session: "durable-chat", Item: "a1_rewound#0",
+							Conversation: "assistant",
+						},
+						Role: "assistant", Text: "Rewound reply", Seq: 2,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		rawIn, _ := json.Marshal(proto.UserInputIndex{
+			History: "h-durable",
+			Total:   2,
+			Inputs:  []proto.UserInputPosition{{ID: "u1#0", Seq: 1}, {ID: "u2#0", Seq: 3}},
+		})
+		rawOut := s.overlayTimelineHighlights(ctx, "server", "durable-chat", rawIn)
+		var got proto.UserInputIndex
+		if err := json.Unmarshal(rawOut, &got); err != nil {
+			t.Fatal(err)
+		}
+		want := []proto.UserInputPosition{{ID: "u1#0", Seq: 1}, {ID: "u2#0", Seq: 3}}
+		if !slices.EqualFunc(got.Inputs, want, proto.UserInputPosition.Equal) {
+			gotJSON, _ := json.Marshal(got.Inputs)
+			t.Fatalf("durable guardrails failed; expected no starred marks, got %s", gotJSON)
+		}
+	})
 }

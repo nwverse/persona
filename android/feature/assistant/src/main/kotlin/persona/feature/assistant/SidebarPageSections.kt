@@ -233,7 +233,7 @@ internal fun SidebarPageRow(
             selected = entry.selected,
             trailing = {
                 if (entry.badge > 0) JBadge(entry.badge)
-                else if (entry.dot) JStatusDot(Status.NeedsYou, breathes = false)
+                else if (entry.dot) JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-page-dot-${entry.navKey}"), breathes = false)
             },
         )
     } else {
@@ -246,7 +246,7 @@ internal fun SidebarPageRow(
             selected = entry.selected,
             trailing = when {
                 entry.badge > 0 -> ({ JBadge(entry.badge) })
-                entry.dot -> ({ JStatusDot(Status.NeedsYou, breathes = false) })
+                entry.dot -> ({ JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-page-dot-${entry.navKey}"), breathes = false) })
                 else -> null
             },
         )
@@ -277,7 +277,7 @@ private fun SidebarMoreToggleRow(
             ) {
                 if (!expanded) {
                     if (moreBadge > 0) JBadge(moreBadge)
-                    else if (showDot) JStatusDot(Status.NeedsYou, breathes = false)
+                    else if (showDot) JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-more-dot"), breathes = false)
                 }
                 JIcon(
                     if (expanded) PersonaIcons.collapse else PersonaIcons.expand,

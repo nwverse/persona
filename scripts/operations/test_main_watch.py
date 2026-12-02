@@ -523,6 +523,29 @@ class MainWatchTests(unittest.TestCase):
         post.assert_called_once()
         self.assertTrue(post.call_args.args[-1].startswith("Abandon:"))
 
+    def test_verify_cleans_up_ephemeral_verification_home(self):
+        import main_watch_verify
+
+        seen_homes = []
+
+        def fake_run_check(name, argv, worktree, timeout, environ=None, cwd=None):
+            seen_homes.append(Path(environ["HOME"]))
+            self.assertTrue(Path(environ["HOME"]).is_dir())
+            return check(name=name, ok=True)
+
+        with mock.patch("main_watch_verify.run_check", side_effect=fake_run_check):
+            results = self.watch.verify(self.root / "checkout")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(seen_homes), 1)
+        self.assertFalse(seen_homes[0].exists())
+
+        seen_homes.clear()
+        with mock.patch("main_watch_verify.run_check", side_effect=fake_run_check):
+            results = main_watch_verify.verify(str(self.root / "checkout"), self.config["verify"])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(seen_homes), 1)
+        self.assertFalse(seen_homes[0].exists())
+
     @staticmethod
     def checked_without_public_scanner(argv, **kwargs):
         if argv[:1] == ["python3"]:

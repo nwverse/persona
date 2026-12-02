@@ -1,9 +1,13 @@
 """publish.sh verifies the bytes served for current and versioned release archives."""
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 
@@ -174,6 +178,199 @@ class PublishDownloadVerificationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("served dl/1.2.3/manifest.json differs", result.stderr)
         self.assertNotIn("GET dl/1.2.3/persona-node-linux-amd64.gz", self.requests())
+
+
+class SiteOnlyCorePreservationTests(unittest.TestCase):
+    """SITE_ONLY=1 preserves served core-edition metadata alongside full release metadata."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="persona-publish-site-only-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "repo"
+        self.live_public = self.root / "live_public"
+        self.r2_slot = self.root / "r2_slot"
+        self.tools = self.root / "tools"
+        for directory in (self.repo / "site/public", self.live_public / "dl", self.r2_slot, self.tools):
+            directory.mkdir(parents=True)
+        (self.repo / "site/public/index.html").write_text("<html>updated site</html>\n")
+        for rel in ("scripts/release/publish.sh", "scripts/persona_config.py",
+                    "scripts/persona_identity.py", "scripts/deploy/check_asset_sizes.py"):
+            dest = self.repo / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dest)
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, timeout=10)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "test@example.com"], check=True, timeout=10)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Test"], check=True, timeout=10)
+        subprocess.run(["git", "-C", str(self.repo), "add", "site"], check=True, timeout=10)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "site"], check=True, timeout=10)
+
+        self.deployed_marker = self.root / "deployed"
+        self.wrangler = self.root / "wrangler"
+        self.wrangler.write_text(
+            '#!/bin/sh\n'
+            'set -eu\n'
+            '[ "$1" = deploy ] || exit 2\n'
+            'rm -rf "$TEST_LIVE_PUBLIC"\n'
+            'cp -R "$PWD/public" "$TEST_LIVE_PUBLIC"\n'
+            ': > "$TEST_DEPLOYED"\n'
+        )
+        self.wrangler.chmod(0o755)
+        (self.tools / "cf").write_text("#!/bin/sh\nexit 0\n")
+        (self.tools / "cf").chmod(0o755)
+        self.language_check = self.root / "language-check"
+        self.language_check.write_text("#!/bin/sh\nexit 0\n")
+        self.language_check.chmod(0o755)
+
+        self.status_overrides = {}
+        self.requests = []
+        self.lock = threading.Lock()
+        self._start_server()
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps({
+            "publish": {"site_url": self.url, "wrangler": str(self.wrangler)},
+        }))
+
+        self.full_archive = b"full-personad-archive-bytes"
+        self.core_archive = b"core-personad-archive-bytes"
+        self._seed_full_release()
+
+    def _start_server(self):
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self, head_only):
+                with test.lock:
+                    test.requests.append((self.command, self.path))
+                    override = test.status_overrides.get(self.path)
+                if override is not None:
+                    body = b"error\n"
+                    self.send_response(override)
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(body)
+                    return
+                if self.path == "/relay/v1/health":
+                    body = b'{"ok": true, "apns": true}'
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(body)
+                    return
+                rel = self.path.lstrip("/")
+                if rel.startswith("dl/") and rel.endswith(".gz") and "/" not in rel[3:]:
+                    target = test.r2_slot / rel[3:]
+                else:
+                    target = test.live_public / rel
+                if not target.is_file():
+                    body = b"not found\n"
+                    self.send_response(404)
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(body)
+                    return
+                data = target.read_bytes()
+                self.send_response(200)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(data)
+
+            def do_GET(self):
+                self._handle(False)
+
+            def do_HEAD(self):
+                self._handle(True)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.addCleanup(self._close_server)
+
+    def _close_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+    def _seed_full_release(self):
+        (self.r2_slot / "personad-linux-amd64.gz").write_bytes(self.full_archive)
+        full_sum = hashlib.sha256(self.full_archive).hexdigest()
+        (self.live_public / "dl/VERSION").write_text("v1.2.3-202612010000\n")
+        (self.live_public / "dl/SHA256SUMS").write_text(f"{full_sum}  personad-linux-amd64.gz\n")
+        (self.live_public / "dl/latest.json").write_text('{"version":"v1.2.3-202612010000"}\n')
+        (self.live_public / "dl/SLOT").write_text("a\n")
+        (self.live_public / "install.sh").write_text("#!/bin/sh\n")
+
+    def _seed_core_release(self, sums_text=None):
+        (self.r2_slot / "core-personad-linux-amd64.gz").write_bytes(self.core_archive)
+        core_sum = hashlib.sha256(self.core_archive).hexdigest()
+        (self.live_public / "dl/core-VERSION").write_text("v1.2.3-202612010000\n")
+        (self.live_public / "dl/core-SHA256SUMS").write_text(
+            sums_text if sums_text is not None else f"{core_sum}  core-personad-linux-amd64.gz\n"
+        )
+        (self.live_public / "dl/core-latest.json").write_text('{"version":"v1.2.3-202612010000","edition":"core"}\n')
+
+    def run_site_only(self):
+        env = {
+            **os.environ,
+            "PATH": str(self.tools) + os.pathsep + os.environ.get("PATH", os.defpath),
+            "PERSONA_CONFIG": str(self.config),
+            "PERSONA_SITE_LANGUAGE_CHECK": str(self.language_check),
+            "SITE_ONLY": "1",
+            "TEST_LIVE_PUBLIC": str(self.live_public),
+            "TEST_DEPLOYED": str(self.deployed_marker),
+        }
+        return subprocess.run(
+            ["bash", str(self.repo / "scripts/release/publish.sh")],
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=30,
+        )
+
+    def test_site_only_preserves_and_verifies_served_core_edition_metadata(self):
+        self._seed_core_release()
+        expected = {
+            name: (self.live_public / "dl" / name).read_bytes()
+            for name in ("core-VERSION", "core-SHA256SUMS", "core-latest.json")
+        }
+        result = self.run_site_only()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.deployed_marker.exists())
+        for name, content in expected.items():
+            target = self.live_public / "dl" / name
+            self.assertTrue(target.is_file(), f"SITE_ONLY deploy dropped dl/{name}")
+            self.assertEqual(target.read_bytes(), content)
+        self.assertIn(("GET", "/dl/core-personad-linux-amd64.gz"), self.requests)
+
+    def test_site_only_succeeds_when_core_edition_is_not_served(self):
+        result = self.run_site_only()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.deployed_marker.exists())
+        self.assertTrue((self.live_public / "dl/latest.json").is_file())
+        for name in ("core-VERSION", "core-SHA256SUMS", "core-latest.json"):
+            self.assertFalse((self.live_public / "dl" / name).exists())
+
+    def test_site_only_aborts_on_non_404_core_probe_error_without_deploying(self):
+        self._seed_core_release()
+        self.status_overrides["/dl/core-latest.json"] = 403
+        result = self.run_site_only()
+        self.assertNotEqual(result.returncode, 0, "non-404 core-latest.json probe must abort SITE_ONLY deploy")
+        self.assertFalse(self.deployed_marker.exists(), "deploy ran despite core-latest.json probe failure")
+        self.assertIn("core-latest.json", result.stderr)
+        self.assertTrue((self.live_public / "dl/core-latest.json").is_file())
+
+    def test_site_only_rejects_unsafe_name_in_served_core_checksums(self):
+        self._seed_core_release(sums_text="deadbeef  ../escape.gz\n")
+        result = self.run_site_only()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.deployed_marker.exists())
+        self.assertIn("core-SHA256SUMS", result.stderr)
 
 
 if __name__ == "__main__":

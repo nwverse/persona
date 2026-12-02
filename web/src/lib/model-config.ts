@@ -112,6 +112,35 @@ export interface ModelPurpose {
   config_dirs?: string[];
   /** What its calls of the last 7 UTC days added up to, the list's only (#10498): none without calls, none from an older hub. */
   usage?: ModelUsage;
+  /** A direct API purpose's live circuit breaker (#20353): none before its first call since the hub started. */
+  circuit?: PurposeModelHealth;
+}
+
+/** What a purpose's last failed call ran into, as the hub tells it from the error (`assistantwire.PurposeFailureKind`). */
+export type PurposeFailureKind = "timeout" | "truncated" | "rate_limit" | "auth" | "upstream" | "other";
+
+/** The hub's live health of one purpose's (provider, model) circuit breaker (`assistantwire.PurposeModelHealth`):
+ *  the window is its last calls since the hub started, the totals too. */
+export interface PurposeModelHealth {
+  purpose: string;
+  provider: string;
+  model?: string;
+  state: "closed" | "open" | "half_open";
+  window_calls: number;
+  window_failures: number;
+  failure_rate: number;
+  total_calls: number;
+  total_failures: number;
+  trip_count?: number;
+  fallback_routes?: number;
+  active_fallback?: string;
+  /** One sanitized line: an HTTP status and the gateway's error code, or the error's own text. */
+  last_failure?: string;
+  /** None from a hub before #20353. */
+  last_failure_kind?: PurposeFailureKind;
+  opened_at?: string;
+  open_until?: string;
+  recovered_at?: string;
 }
 
 export interface ModelUsage {
