@@ -34,7 +34,12 @@
     "POST /api/v1/modules/task-workspace/tasks/{id}/split",
     "POST /api/v1/modules/task-workspace/tasks/{id}/merge",
     "GET /api/v1/modules/task-workspace/write-conflicts",
-    "GET /api/v1/modules/task-workspace/mergetrain"
+    "GET /api/v1/modules/task-workspace/mergetrain",
+    "GET /api/v1/modules/task-workspace/decisions/groups",
+    "POST /api/v1/modules/task-workspace/decisions/batch",
+    "POST /api/v1/modules/task-workspace/reorganize",
+    "POST /api/v1/modules/task-workspace/retitle",
+    "GET /api/v1/modules/task-workspace/tasks/{id}/trace"
   ],
   "mcp_tools": [
     "workspace_directions",
@@ -46,6 +51,11 @@
     "workspace_split",
     "workspace_merge",
     "workspace_write_conflicts",
-    "workspace_merge_train"
+    "workspace_merge_train",
+    "workspace_decision_groups",
+    "workspace_decisions_batch",
+    "workspace_reorganize",
+    "workspace_retitle",
+    "workspace_task_trace"
   ]
 }

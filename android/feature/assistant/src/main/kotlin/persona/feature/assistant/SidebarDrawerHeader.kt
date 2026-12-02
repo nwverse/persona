@@ -291,6 +291,47 @@ internal fun NarrowSidebarInlineSearch(
     )
 }
 
+/**
+ * Edge-triggered fold state for the narrow drawer's "Persona Chats" section (aligned with `web/src/lib/use-folded.ts`):
+ * - Transitioning into an active non-main chat (`holdsActiveChat: false -> true`) temporarily holds the section open
+ *   without overwriting persisted [chatsFolded].
+ * - Leaving that chat or navigating to a place root (`shadeConversations == false`) clears `heldOpen` so the stored
+ *   fold choice takes effect again.
+ * - Tapping the header while not [forceOpen] toggles the currently visible state (`nextFolded = open`), clears
+ *   `heldOpen`, and persists `nextFolded`, so users can collapse the section even while viewing a non-main chat.
+ * - While [forceOpen] (arranging or inline search active), tapping the header is a no-op and never flips persisted state.
+ */
+internal class NarrowChatsFoldState(
+    val open: Boolean,
+    val toggle: () -> Unit,
+)
+
+@Composable
+internal fun rememberNarrowChatsFoldState(
+    chatsFolded: Boolean,
+    onChatsFoldedChange: (Boolean) -> Unit,
+    holdsActiveChat: Boolean,
+    forceOpen: Boolean,
+): NarrowChatsFoldState {
+    var heldOpen by remember { mutableStateOf(holdsActiveChat) }
+    var lastHoldsActive by remember { mutableStateOf(holdsActiveChat) }
+    if (lastHoldsActive != holdsActiveChat) {
+        lastHoldsActive = holdsActiveChat
+        heldOpen = holdsActiveChat
+    }
+    val open = forceOpen || heldOpen || !chatsFolded
+    return NarrowChatsFoldState(
+        open = open,
+        toggle = {
+            if (!forceOpen) {
+                val nextFolded = open
+                heldOpen = false
+                onChatsFoldedChange(nextFolded)
+            }
+        },
+    )
+}
+
 /** Folded summary shown on the narrow "Persona Chats" header while collapsed (working, needs-you, unread). */
 internal data class SidebarChatsFoldSummary(
     val working: Boolean = false,
@@ -529,6 +570,7 @@ internal fun SidebarDrawerTopBar(
     merged: Boolean,
     searchInHead: Boolean,
     arranging: Boolean,
+    onExitArrange: () -> Unit,
     query: String,
     onQuery: (String) -> Unit,
     searchVisible: Boolean,
@@ -543,18 +585,22 @@ internal fun SidebarDrawerTopBar(
     onFullSearch: () -> Unit,
     onFoldColumn: (() -> Unit)?,
 ) {
+    LaunchedEffect(arranging) {
+        if (arranging && searchVisible) onSearchVisibleChange(false)
+    }
     if (narrowDrawer) {
         NarrowSidebarHead(
             assistantName = assistantName,
             switcher = switcher,
             main = main,
             mainSelected = mainSelected,
-            searchActive = searchVisible || query.isNotBlank(),
+            searchActive = !arranging && (searchVisible || query.isNotBlank()),
             onToggleSearch = {
-                if (searchVisible || query.isNotBlank()) {
+                if (!arranging && (searchVisible || query.isNotBlank())) {
                     onSearchVisibleChange(false)
                     if (query.isNotEmpty()) onQuery("")
                 } else {
+                    if (arranging) onExitArrange()
                     onSearchVisibleChange(true)
                 }
             },

@@ -1376,6 +1376,29 @@ direction (listed by `GET /api/v1/assistant/leaders`). It never messages the own
 A failed save changes no cached progress and emits no success event; once a report is durable, failure to decorate
 its response does not turn the committed write into an HTTP failure.
 
+#### Agents' cards to the owner (#20354)
+
+**Audience: owners who answer their own Agents.** Settings › Assistant › Agent follow-up › "Agents' cards come straight
+to me" (`agent_cards_to_owner` in `GET/PUT /api/v1/assistant`, settings key `assistant.agent_cards_to_owner`, also
+settable with the assistant's settings tool) is off by default. Off keeps the routes above. On, a question, tool
+permission, plan or parsed terminal dialog raised by an ordinary Agent takes no supervisor route: `askLadder`
+returns no ladder, `handNonOwnerCard` declines and, with `agents.delegate` on, `delegable` declines a question too, so
+the card is announced to the owner at once (apps, push and channels, as any card) and is never shown as `delegating`. Code: `server/internal/assistant/ask_owner.go`.
+
+- **Ordinary Agents only**: the main conversation, the leads, the background supervisor and every other assistant
+  conversation (scheduled and hub-opened ones included) keep their independent reviewer (#18619, #18719), and so do
+  `ask_user`, confirm-outbound, extension and manager-tool approvals: their reviewer is part of their safety boundary.
+- **Failing toward the existing route**: a scheduled or hub-opened conversation is recognized from what the manager
+  persisted (`unattendedAssistantConversation`); otherwise only the node's own `session.get` answer that the session is
+  an ordinary Agent hands a card over. A lookup that fails, times out (3 seconds) or does not find the session keeps
+  the routes above, so an assistant conversation's card never loses its reviewer by default.
+- **Turning it on** hands the owner every card of an ordinary Agent a supervisor still holds (`releaseOwnerAgentCards`
+  from `settingsChanged`), as an expired hold would (`ringAsks`). Turning it off affects only cards raised afterwards.
+- **Supervision is unchanged otherwise**: the task keeps its supervisor, `done_when` and signals; only who answers the
+  Agent's cards changes. `auto_supervision_mode` is a different switch: it stops supervision messages and never moves
+  a card.
+- Apple and Android show the switch in a follow-up; until then it is set from the web or by asking the assistant.
+
 ### Direction notes (#10086)
 
 A direction carries **notes** the owner writes for it: its rules, the readings that prove progress, its terms

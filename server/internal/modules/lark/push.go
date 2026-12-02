@@ -396,18 +396,19 @@ func agentDoneState(v assistantwire.LarkAgentDone) (title, color, tag string) {
 }
 
 // leadAndRest cuts Markdown at the first paragraph break past n runes outside code: what shows open and what is folded
-// ("" when there is no such break).
+// ("" when there is no such break). A fenced block closes only on a line with its opener's character, a run at least
+// as long and nothing but whitespace after it (CommonMark), so a shorter look-alike inside it stays code (#12498).
 func leadAndRest(md string, n int) (lead, rest string) {
 	lines := strings.Split(md, "\n")
-	runes, fence := 0, ""
+	runes, fence := 0, "" // fence: the open block's opening run, "" outside code
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
 		if fence != "" {
-			if strings.HasPrefix(t, fence) {
+			if run := fenceRun(t); run != "" && run[0] == fence[0] && len(run) >= len(fence) && len(run) == len(t) {
 				fence = ""
 			}
-		} else if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			fence = t[:3]
+		} else if run := fenceRun(t); run != "" {
+			fence = run
 		} else if t == "" && runes >= n && i < len(lines)-1 {
 			if r := strings.TrimSpace(strings.Join(lines[i+1:], "\n")); r != "" {
 				return strings.TrimSpace(strings.Join(lines[:i], "\n")), r
@@ -416,6 +417,18 @@ func leadAndRest(md string, n int) (lead, rest string) {
 		runes += len([]rune(line))
 	}
 	return md, ""
+}
+
+// fenceRun is the run of three or more backticks or tildes a trimmed line starts with, "" when it starts none.
+func fenceRun(t string) string {
+	if !strings.HasPrefix(t, "```") && !strings.HasPrefix(t, "~~~") {
+		return ""
+	}
+	end := 3
+	for end < len(t) && t[end] == t[0] {
+		end++
+	}
+	return t[:end]
 }
 
 // sanitizeAgentDoneBody strips leading single-line heading, blockquote, and GitHub alert markers from

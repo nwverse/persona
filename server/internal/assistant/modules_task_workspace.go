@@ -47,8 +47,7 @@ func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.Works
 }
 
 func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
-	// A historical task can have a personal checklist label and still carry execution work.
-	if row.ItemType != db.ItemTypeTask && row.ExternalRun == nil && !todoHasTaskWork(row.Todo, len(repos) > 0) {
+	if !workspaceHasTaskWork(row.Todo, len(repos) > 0) {
 		return false
 	}
 	if query.Direction != "" && row.EffectiveDirectionID != string(query.Direction) {
@@ -64,6 +63,11 @@ func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, se
 	}
 	section, _ := classifyBoardSection(row)
 	return isBoardOpenSection(section) && workspaceBoardProgressAt(row.Todo, sessions).Before(now.Add(-query.StaleAfter))
+}
+
+func workspaceHasTaskWork(t Todo, hasRepoLinks bool) bool {
+	// Historical tasks can have a personal checklist label and still carry execution work.
+	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todoHasTaskWork(t, hasRepoLinks)
 }
 
 // The progress board measures time since a report or visible Agent activity. Renaming a task does not refresh it.

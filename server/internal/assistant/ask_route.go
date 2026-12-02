@@ -451,6 +451,9 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		}
 		return []string{to}, "", home, true
 	}
+	if s.ownerKeepsAgentCard(ctx, ix) {
+		return nil, "", "", false // the owner answers their Agents' cards themselves (ask_owner.go)
+	}
 	if len(cfg.Leaders) == 0 && !s.noLeaderAskRoutable(ix) {
 		return nil, "", "", false
 	}

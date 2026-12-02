@@ -1865,6 +1865,34 @@ controls these routes independently of the legacy To-dos v2 switch.
 sessions with tool discovery defer all six by default. In `workspace_hierarchy_set`, an empty `part_of` detaches
 the task. Both legacy split and merge tools remain available under the To-dos v2 switch.
 
+### Workspace governance and causal trace
+
+These routes serve people coordinating several Agent tasks. They use the owner credentials and manager selection
+described above. Paths are relative to `/api/v1/modules/task-workspace`.
+
+| Request | Response |
+| --- | --- |
+| `GET /decisions/groups` | Group decisions currently awaiting the owner by shared blocker, PR, parent, or reason in the same direction or project. A question without a shared cause gets its own group. `total_pending` counts eligible task decisions. Each item includes `task_id`, `ask_id`, `asked_at`, and the question with its answer options. |
+| `POST /decisions/batch` | Submit 1 to 50 `items` with `task_id`, either `option` or `reply`, and both `expected_ask_id` and `expected_asked_at` from the question shown. The response reports `succeeded`, `failed`, and `results` in request order. |
+| `POST /reorganize` | Move one or more `ids` to a parent or direction using the existing topology command. An empty `part_of` or `direction_id` clears that field. `include_children` extends the direction change to descendants. `transfer_supervision` can hand supervision to an active direction lead. The receipt lists updated rows and any transferred IDs. |
+| `POST /retitle` | Apply the existing cleanup of old task titles copied from their prompts. `dry_run=1` previews the proposed names. The `todos` array reports each `id`, `old_title`, and `new_title`. |
+| `GET /tasks/{id}/trace` | Read the task's Core lifecycle events and their recorded causes. `nodes` are identified by `kind` and `id`. An `edges` entry links its `cause` to the event at the zero-based `event_index` of `task_id`. |
+
+Batch decisions validate the two fields for each item against the current Core ask. A refused item carries an `error`
+with a status, message, and a code when available. A missing field returns `ask_fence_required`. A replaced or
+answered question returns `ask_stale`. Refresh the question before asking for a new answer. `send_in_doubt` means
+the answer may already have reached the Agent. Check the task before retrying. An `ok` receipt means Core settled
+the question and handled any delivery or hand-off.
+
+The trace follows task causes upstream within the selected manager for up to eight task links. The response retains
+each recorded edge, including links to a task already visited. A non-task cause or deleted task appears as a reference
+without events. `truncated` indicates there are further tasks beyond the depth limit. The module builds the trace from
+Core timelines on request.
+
+`workspace_decision_groups`, `workspace_decisions_batch`, `workspace_reorganize`, `workspace_retitle`, and
+`workspace_task_trace` use the same operations. Sessions with tool discovery defer all five by default. Tool writes
+use the owner's confirmation card. Reads and retitle previews run as soon as requested.
+
 ## Calendar
 
 #2029. The to-dos page switches between the list and a calendar (List | Calendar at its top, kept per device; the calendar's Day | Week | Month too). The calendar shows the to-dos that have a due date, from the same list the page already has: `GET /api/v1/todos` keeps returning them all by default, so switching needs no request and works offline from the cache. The Web alone opts into `closed_limit`. Show Done uses the history the Web list has already loaded, including any older rows fetched from Done or Cancelled.
