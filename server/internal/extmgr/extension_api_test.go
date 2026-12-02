@@ -262,14 +262,14 @@ func TestExtensionAPI(t *testing.T) {
 	if md := h.extensions.extensionInstructions(context.Background(), ""); !strings.Contains(md, "The example feed is read with its skill.") {
 		t.Fatalf("instructions: %q", md)
 	}
-	first := h.extensions.extensionSkillsFor("mac")
+	first := h.extensions.extensionSkillsFor("mac", "")
 	if len(first) != 1 || first[0].Name != "example-feed" || string(first[0].Files["SKILL.md"]) == "" {
 		t.Fatalf("%+v", first)
 	}
-	if again := h.extensions.extensionSkillsFor("mac"); again[0].Files != nil || again[0].Digest != first[0].Digest {
+	if again := h.extensions.extensionSkillsFor("mac", ""); again[0].Files != nil || again[0].Digest != first[0].Digest {
 		t.Fatal("the files go once")
 	}
-	if other := h.extensions.extensionSkillsFor("other"); other[0].Files == nil {
+	if other := h.extensions.extensionSkillsFor("other", ""); other[0].Files == nil {
 		t.Fatal("each machine gets them once")
 	}
 
@@ -302,7 +302,7 @@ func TestExtensionAPI(t *testing.T) {
 	if _, out := call(t, mux, "GET", "/api/v1/examplefeed/items", master, ""); out["path"] != nil {
 		t.Fatalf("still relayed: %v", out)
 	}
-	if slices.Contains(h.features(), "example_feed") || len(h.extensions.extensionSkills()) != 0 {
+	if slices.Contains(h.features(), "example_feed") || len(h.extensions.extensionSkills("")) != 0 {
 		t.Fatal("switched off, it adds nothing")
 	}
 	if featureCount(h.report().Features, extwire.FeatureUIStream) != 1 {

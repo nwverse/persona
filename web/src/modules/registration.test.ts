@@ -66,6 +66,16 @@ describe("registering the list", () => {
     expect(ep?.newAgentSlots).toEqual(["advanced.options"]);
   });
 
+  it("includes personal-todos gated on module.personal-todos", () => {
+    resetModulesForTest();
+    registerModules();
+    const pt = registeredModules().find((d) => d.id === "personal-todos");
+    expect(pt).toBeDefined();
+    expect(pt?.feature).toBe("module.personal-todos");
+    expect(pt?.routes?.map((r) => r.base)).toEqual(["personal-todos"]);
+    expect(pt?.i18nNamespaces).toEqual(["personal-todos"]);
+  });
+
   it("registers each module once, however often it runs", () => {
     resetModulesForTest();
     registerModules();

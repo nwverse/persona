@@ -79,11 +79,19 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *out == "" {
-		*out = strings.TrimSuffix(in, filepath.Ext(in)) + ext
+		inBase := filepath.Base(in)
+		inExt := filepath.Ext(inBase)
+		if inExt == inBase {
+			*out = in + ext
+		} else {
+			*out = strings.TrimSuffix(in, inExt) + ext
+		}
 	}
 	// Only a file of its kind: Persona's agents may run this without asking (docs/assistant/office.md "No approval every time"), so -o
 	// must not write over ~/.zshrc or anything else.
-	if !strings.EqualFold(filepath.Ext(*out), ext) {
+	outBase := filepath.Base(*out)
+	outExt := filepath.Ext(outBase)
+	if !strings.EqualFold(outExt, ext) || outExt == outBase {
 		fmt.Fprintf(stderr, "office %s writes a %s file: -o %s\n", kind, ext, *out)
 		return 2
 	}
@@ -106,7 +114,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	// An Office file is a zip, never the text these are made from.
-	if bytes.HasPrefix(src, []byte("PK\x03\x04")) {
+	if bytes.HasPrefix(src, []byte("PK\x03\x04")) || bytes.HasPrefix(src, []byte("PK\x05\x06")) || bytes.HasPrefix(src, []byte("PK\x07\x08")) {
 		fmt.Fprintf(stderr, "office %s: %s is an Office file, not Markdown, JSON or CSV\n", kind, in)
 		return 2
 	}
@@ -127,7 +135,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	dir := filepath.Dir(in)
 	if *title == "" {
-		*title = strings.TrimSuffix(filepath.Base(*out), ext)
+		*title = strings.TrimSuffix(outBase, outExt)
 	}
 	var data []byte
 	switch kind {

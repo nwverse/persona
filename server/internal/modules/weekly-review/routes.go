@@ -104,6 +104,14 @@ func (s *service) meetingRoute(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusConflict, i18n.Err("weekly-review.meeting_slot_gone"))
 	case errors.Is(err, errPickInvalid):
 		apierr.Write(w, http.StatusBadRequest, err)
+	case errors.Is(err, errNotBooked):
+		apierr.Write(w, http.StatusConflict, i18n.Err("weekly-review.meeting_not_booked"))
+	case errors.Is(err, errCallOn):
+		apierr.Write(w, http.StatusConflict, i18n.Err("weekly-review.call_on"))
+	case errors.Is(err, errCallQuiet):
+		apierr.Write(w, http.StatusConflict, i18n.Err("weekly-review.call_quiet"))
+	case errors.Is(err, errCallNotRinged):
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("weekly-review.call_unavailable"))
 	case err != nil:
 		s.logf("meeting %s: %v", id, err)
 		unavailable(w)
@@ -153,13 +161,13 @@ func (s *service) putSettingsRoute(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusRequestEntityTooLarge, i18n.Err("http-status.too_large"))
 		return
 	}
-	// A source the client left out keeps its stored value (an older client knows fewer).
-	v, err := parseSettings(body, settingsOf(s.port.Setting(r.Context())).Sources)
+	// A source or call the client left out keeps its stored value (an older client knows fewer).
+	v, err := parseSettings(body, settingsOf(s.port.Setting(r.Context())))
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	next, _ := json.Marshal(v)
+	next := storedSettings(v)
 	if err := s.port.PutSetting(r.Context(), next); err != nil {
 		s.logf("save the settings: %v", err)
 		unavailable(w)

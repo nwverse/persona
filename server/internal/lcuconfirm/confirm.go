@@ -473,14 +473,22 @@ func schemaCard(mode, message string, schema json.RawMessage) parsed {
 	if len(sch.Properties) == 1 {
 		for key, raw := range sch.Properties {
 			var prop struct {
-				Type string   `json:"type"`
-				Enum []string `json:"enum"`
+				Type  string          `json:"type"`
+				Enum  json.RawMessage `json:"enum"`
+				Const json.RawMessage `json:"const"`
 			}
-			if json.Unmarshal(raw, &prop) == nil && prop.Type == "string" && prop.Enum != nil {
-				if !validEnumOptions(prop.Enum) {
+			if json.Unmarshal(raw, &prop) != nil {
+				return p
+			}
+			if len(prop.Const) > 0 {
+				return p
+			}
+			if len(prop.Enum) > 0 {
+				var vals []string
+				if prop.Type != "string" || json.Unmarshal(prop.Enum, &vals) != nil || !validEnumOptions(vals) {
 					return p
 				}
-				p.kind, p.enumKey, p.enumVals = KindEnum, key, prop.Enum
+				p.kind, p.enumKey, p.enumVals = KindEnum, key, vals
 				return p
 			}
 		}
@@ -495,11 +503,13 @@ func schemaCard(mode, message string, schema json.RawMessage) parsed {
 	for _, key := range keys {
 		raw := sch.Properties[key]
 		var prop struct {
-			Type        string `json:"type"`
-			Title       string `json:"title"`
-			Description string `json:"description"`
+			Type        string          `json:"type"`
+			Title       string          `json:"title"`
+			Description string          `json:"description"`
+			Enum        json.RawMessage `json:"enum"`
+			Const       json.RawMessage `json:"const"`
 		}
-		if json.Unmarshal(raw, &prop) != nil {
+		if json.Unmarshal(raw, &prop) != nil || len(prop.Enum) > 0 || len(prop.Const) > 0 {
 			return p
 		}
 		switch prop.Type {

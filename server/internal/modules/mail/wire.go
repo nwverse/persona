@@ -28,6 +28,11 @@ type (
 	SetFlagsRequest   = mailwire.SetFlagsRequest
 	MoveRequest       = mailwire.MoveRequest
 	MoveResult        = mailwire.MoveResult
+	BatchMoveStatus   = mailwire.BatchMoveStatus
+	BatchMoveRequest  = mailwire.BatchMoveRequest
+	BatchMoveItem     = mailwire.BatchMoveItem
+	BatchMoveResult   = mailwire.BatchMoveResult
+	MoveOutcome       = mailwire.MoveOutcome
 	SendRequest       = mailwire.SendRequest
 	MessageIDs        = mailwire.MessageIDs
 	AccountRow        = mailwire.AccountRow
@@ -59,6 +64,14 @@ const (
 	ToolSaveAttachment = mailwire.ToolSaveAttachment
 
 	MaxSavedAttachment = mailwire.MaxSavedAttachment
+	MaxBatchMove       = mailwire.MaxBatchMove
+
+	BatchMoveMoved   = mailwire.BatchMoveMoved
+	BatchMoveMissing = mailwire.BatchMoveMissing
+	BatchMoveFailed  = mailwire.BatchMoveFailed
+	BatchMovePartial = mailwire.BatchMovePartial
+	BatchMoveUnknown = mailwire.BatchMoveUnknown
+	BatchMoveSkipped = mailwire.BatchMoveSkipped
 )
 
 var (

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 type mergeTrainTiming struct {
@@ -69,6 +70,10 @@ func (s *Service) readMergeTrain(ctx context.Context) (mergetrain.Snapshot, erro
 	if !s.settings(ctx).todosV2On() {
 		return mergetrain.Snapshot{}, nil
 	}
+	return s.projectMergeTrain(ctx)
+}
+
+func (s *Service) projectMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
 	if _, err := s.loadTodoInventory(ctx); err != nil {
 		return mergetrain.Snapshot{}, err
 	}
@@ -155,79 +160,48 @@ func mergeTrainTaskEntries(todo Todo, excluded map[string]bool) []mergetrain.Ent
 	return entries
 }
 
-type mergeTrainQueueItemView struct {
-	TodoID    string    `json:"todo_id"`
-	PRNumber  int       `json:"pr_number,omitempty"`
-	PRURL     string    `json:"pr_url,omitempty"`
-	State     string    `json:"state"`
-	Policy    string    `json:"policy"`
-	Approved  bool      `json:"approved"`
-	Position  int       `json:"position"`
-	Conflicts bool      `json:"conflicts"`
-	HeadOID   string    `json:"head_oid,omitempty"`
-	CheckedAt time.Time `json:"checked_at,omitzero"`
-}
-
-type mergeTrainRepoQueueView struct {
-	RepoKey string                    `json:"repo_key"`
-	Head    *mergeTrainQueueItemView  `json:"head,omitempty"`
-	Queue   []mergeTrainQueueItemView `json:"queue"`
-}
-
-type mergeTrainTodoBadgeView struct {
-	RepoKey    string `json:"repo_key"`
-	Position   int    `json:"position"`
-	AheadPRURL string `json:"ahead_pr_url,omitempty"`
-	State      string `json:"state"`
-}
-
-type mergeTrainSnapshotResponse struct {
-	Repos  []mergeTrainRepoQueueView          `json:"repos"`
-	ByTodo map[string]mergeTrainTodoBadgeView `json:"by_todo"`
-}
-
-func mergeTrainItemView(e mergetrain.Entry, pos int) mergeTrainQueueItemView {
-	policy := "human_review_required"
+func mergeTrainItemView(e mergetrain.Entry, pos int) assistantwire.MergeTrainQueueItem {
+	policy := assistantwire.MergeTrainHumanReviewRequired
 	if e.Approved {
-		policy = "auto_merge" // Legacy snapshot label for a PR with an approved review.
+		policy = assistantwire.MergeTrainApproved
 	}
-	return mergeTrainQueueItemView{
-		TodoID:    e.TodoID,
+	return assistantwire.MergeTrainQueueItem{
+		TodoID:    assistantwire.TaskID(e.TodoID),
 		PRNumber:  e.PRNumber,
 		PRURL:     e.PRURL,
-		State:     string(e.State),
+		State:     assistantwire.MergeTrainState(e.State),
 		Policy:    policy,
 		Approved:  e.Approved,
 		Position:  pos,
 		Conflicts: e.Conflicts,
-		HeadOID:   e.HeadOID,
+		HeadOID:   assistantwire.MergeTrainHeadOID(e.HeadOID),
 		CheckedAt: e.CheckedAt,
 	}
 }
 
-func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string]bool) mergeTrainSnapshotResponse {
-	resp := mergeTrainSnapshotResponse{
-		Repos:  make([]mergeTrainRepoQueueView, 0, len(snap.Repos)),
-		ByTodo: make(map[string]mergeTrainTodoBadgeView),
+func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string]bool) assistantwire.MergeTrainSnapshot {
+	resp := assistantwire.MergeTrainSnapshot{
+		Repos:  make([]assistantwire.MergeTrainRepoQueue, 0, len(snap.Repos)),
+		ByTodo: make(map[assistantwire.TaskID]assistantwire.MergeTrainTodoBadge),
 	}
-	addBadge := func(todoID string, next mergeTrainTodoBadgeView) {
+	addBadge := func(todoID assistantwire.TaskID, next assistantwire.MergeTrainTodoBadge) {
 		current, exists := resp.ByTodo[todoID]
 		if !exists || next.Position < current.Position {
 			resp.ByTodo[todoID] = next
 		}
 	}
 	for _, rs := range snap.Repos {
-		rv := mergeTrainRepoQueueView{
+		rv := assistantwire.MergeTrainRepoQueue{
 			RepoKey: rs.RepoKey,
-			Queue:   make([]mergeTrainQueueItemView, 0, len(rs.Queue)),
+			Queue:   make([]assistantwire.MergeTrainQueueItem, 0, len(rs.Queue)),
 		}
 		if rs.Head != nil && !hidden[rs.Head.TodoID] {
 			item := mergeTrainItemView(*rs.Head, 1)
 			rv.Head = &item
-			addBadge(rs.Head.TodoID, mergeTrainTodoBadgeView{
+			addBadge(item.TodoID, assistantwire.MergeTrainTodoBadge{
 				RepoKey:  rs.RepoKey,
 				Position: 1,
-				State:    string(rs.Head.State),
+				State:    item.State,
 			})
 		}
 		basePos := 1
@@ -247,12 +221,13 @@ func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string
 			} else if !hidden[rs.Queue[i-1].TodoID] {
 				aheadURL = rs.Queue[i-1].PRURL
 			}
-			rv.Queue = append(rv.Queue, mergeTrainItemView(e, pos))
-			addBadge(e.TodoID, mergeTrainTodoBadgeView{
+			item := mergeTrainItemView(e, pos)
+			rv.Queue = append(rv.Queue, item)
+			addBadge(item.TodoID, assistantwire.MergeTrainTodoBadge{
 				RepoKey:    rs.RepoKey,
 				Position:   pos,
 				AheadPRURL: aheadURL,
-				State:      string(e.State),
+				State:      item.State,
 			})
 		}
 		if rv.Head != nil || len(rv.Queue) > 0 {

@@ -1184,12 +1184,18 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
     /// The directory, relative to the package (or to the data directory with source data).
     public var dir: String
     public var source: String?
+    /// Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per
+    /// darwin-<arch>, linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at
+    /// bin/<name> in the skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse
+    /// the manifest.
+    public var programs: [String: [String: String]]?
 
-    public init(id: String = "", title: String? = nil, dir: String = "", source: String? = nil) {
+    public init(id: String = "", title: String? = nil, dir: String = "", source: String? = nil, programs: [String: [String: String]]? = nil) {
         self.id = id
         self.title = title
         self.dir = dir
         self.source = source
+        self.programs = programs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1197,6 +1203,7 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
         case title
         case dir
         case source
+        case programs
     }
 
     public init(from decoder: Decoder) throws {
@@ -1205,6 +1212,7 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
         self.title = try? c.decodeIfPresent(String.self, forKey: .title)
         self.dir = (try? c.decodeIfPresent(String.self, forKey: .dir)) ?? ""
         self.source = try? c.decodeIfPresent(String.self, forKey: .source)
+        self.programs = try? c.decodeIfPresent([String: [String: String]].self, forKey: .programs)
     }
 }
 

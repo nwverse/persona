@@ -1570,6 +1570,19 @@ with the ordinary `{"answers":{"<original question text>":"<option label>"}}`; t
 the persisted report. Send uses a normal source-session message (resuming a stopped source at the owner's explicit
 request), while Dismiss sends nothing. Review cards have no notification quick answer and expire after seven days.
 
+### Gated command summaries
+
+A permission interaction raised by the node's command gate may include `gated_command`. Its `risk` is `read` when
+the node can classify the command as a read, `write` when it detects a write, or `unknown` when it cannot verify
+either. The optional `script` flag marks a whole-command approval. `line_count`, `interpreters`, `references`, and
+`local_files` describe clues in the submitted text. References can appear in code the node cannot follow, so they
+do not establish what will execute.
+
+The node derives these fields from the actual command and discards values supplied by Agent runtimes. The metadata
+is for display and carries no approval authority. Web renders the risk and clues in its interface language and
+discloses the unchanged `tool_input` on request. Older clients can ignore the optional field and still receive
+`summary` and the original review material.
+
 ### Editable Lark approval text
 
 Only the Claude Code Bash `PreToolUse` gate, a local `assistant_environment` runtime's command gate (`runtimeAssistantCommandGate`, such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`) declare `editable_text`, and only for one static, proxy-authenticated Lark message send/reply whose JSON object has a non-empty top-level `text`. Codex, remote or non-`assistant_environment` Bash runtimes, lark-cli, file-backed or dynamic bodies, multi-call commands and non-message routes keep the ordinary permission card. The field carries the current text alone: no route, method, query, recipient, mention or tool argument is editable.
@@ -3768,6 +3781,11 @@ Once the client sees that the server supports `client_hello`, it may send:
 The web client's `device_id` is its notification device id (`web-<uuid>`, #7459): while a connection that named it is open, the hub pushes nothing to that browser's Web Push subscription ("Web Push (browsers)" above). This metadata is only recorded on the current connection and doesn't change the authenticated device identity or permissions. `build` currently accepts any JSON.
 
 **App version.** The hub also keeps, per device credential, the app version each client last reported, so the assistant can say which build is installed while the app is in the background or offline (Postgres hub setting `hub.client_apps`; `devices.list` gives the manager `apps`, `assistantwire.ClientApp`; `server/internal/hub/client_apps.go`). It reads the fields above: the Apple apps send the two halves of their `X-Persona-Client` header (`"platform":"ios-app"`, `"version":"1.4.0+52"`: the version, then the build after `+`) and `os` (`{"name":"iOS"|"iPadOS"|"watchOS"|"macOS"|"visionOS","version":"26.1"}`); Android sends `"platform":"android"`, its `versionName` and its `versionCode` in `build`. HarmonyOS sends `"platform":"harmony"`, its bundle version and build, and the reported HarmonyOS version in `os`. Only `ios`, `macos`, `watchos`, `visionos`, `android` and `harmony` (an Apple `-app` suffix is dropped) with a short version-like `version` are kept; the web is not (the hub serves it, so its version is the hub's), nor a pairing token or the hub's main token (no credential: a simulator on it could never be marked as one). A credential that registers as a simulator (`register_phone`'s `simulator`) is marked so, and the assistant prefers a real device over it. Entries unseen for 180 days are dropped, and at most 32 are kept; an unchanged report is saved again at most hourly. Another client reports its version by sending these fields; nothing else is needed. Each `client_hello` replaces the client's capability set, and omitting `features` clears it; don't substitute the server's capability list for the capabilities the client itself supports.
+
+`client_protocol` and `min_hub_protocol` are optional integers on `client_hello`. The first is the client's protocol
+level and the second is the minimum Hub protocol that app requires. Omission leaves that capability unknown.
+A candidate with explicit client compatibility requirements uses these values during update preflight. Hello and
+the update API stay available so any device can see the Hub version and request an update.
 
 The seconds below are all negotiation bounds and timer settings in the code; **network latency, actual packet frequency, battery use and carrier idle timeouts have not been measured**.
 
@@ -6615,7 +6633,7 @@ An old MCP process here means the actual old binary, not a new process whose ups
 | `mail_accounts` / `mail_search` / `mail_read` | hub | read-only |
 | `mail_save_attachment` | node on the agent's machine | writes a file under `<data dir>/attachments/mail`; the bytes come from the manager over `mail.attachment` (at most 25 MB, only while the mail connector offers the tool to that caller); `mail_read` lists the attachment ids |
 | `mail_send` | hub (mail connector) | write: goes through `connector_gate`; by default a `permission` interaction is created before sending, and it sends only after approval on the phone. Bad params are refused directly without a card |
-| `mail_move` | hub (mail connector) | write: requires owner approval on the phone for each move, even if a connector rule allows it. Use the `uid_validity` from a search for the source account and mailbox. The result matches the move route below |
+| `mail_move` | hub (mail connector) | write: requires one owner approval card on the phone per call, even if a connector rule allows it. Pass either `uid` (single) or `uids` (batch, 1..500, mutually exclusive) with the `uid_validity` from a search for the source account and mailbox. Batch cards preview up to 5 messages (sender and subject) and note any missing UIDs skipped; all-missing requests return 404 without a card. The result matches the single or batch move route below |
 | `github_search` / `github_read` / `github_diff` / `github_checks` | hub (GitHub connector) | read-only, see the next row |
 | `github_comment` / `github_review` | hub (GitHub connector) | write: goes through `connector_gate`; by default each one is confirmed on the phone. The card states repo#number "title", the full text and who will see it; approvals start with [Approve] |
 | `<connector id>_*` | hub (connector) | only for the assistant, and only for connectors whose status is `ok`. Read-only tools run directly; writes first go through `connector_gate` in the manager's manager.json, which by default creates a `permission` interaction (the card states who will see it), and run only after approval on the phone (`server/internal/connector`) |
@@ -6767,6 +6785,7 @@ When `kind` is `qr`, likewise no fields and the same polling: `url` is the conte
 | GET | `/api/v1/mail/messages/{aid}/{uid}/attachments/{attachment_id}?mailbox=INBOX` | download by account, mailbox, UID and the stable attachment ID from the details; same Bearer authentication as mail reads; supports `Range` / `If-Range`, returning `Accept-Ranges` / `Content-Range`, 206 or 416 |
 | POST | `/api/v1/mail/messages/{aid}/{uid}/flags` | `{"mailbox","seen"?,"flagged"?}` |
 | POST | `/api/v1/mail/messages/{aid}/{uid}/move` | `{"mailbox","uid_validity","to"?,"to_mailbox"?}`. Returns `{"mailbox","uid"?,"uid_validity"?}` for the destination |
+| POST | `/api/v1/mail/messages/{aid}/move` | `{"uids":[…],"mailbox","uid_validity","to"?,"to_mailbox"?}` (1..500 positive UIDs, checked before deduplication). Returns `{"mailbox","total","moved","missing","failed","partial","unknown","skipped","results":[{"uid","status","dest_uid"?,"dest_uid_validity"?,"code"?,"error"?}]}` |
 | POST | `/api/v1/mail/send` | `{"account_id","to":[],"cc":[],"bcc":[],"subject","text","html"?,"in_reply_to"?,"references"?}`; `references` is a space-separated Message-ID string, but a string array is also accepted (old iOS sends this; the hub joins it with spaces) |
 
 A move requires a nonzero source UID and UIDVALIDITY and exactly one target: `to` (`archive`, `junk`, `trash` or `inbox`)
@@ -6791,6 +6810,24 @@ HTTP 409 with `mail_move_unknown` means the outcome could not be confirmed. This
 cases, refresh both mailboxes before attempting a new move. A reconnect cannot replay an already-started write. A
 new request is a separate operation and may leave another copy. The UIDPLUS path expunges only the selected UID
 after copying it, including when restoring that message from Trash.
+
+The batch route (`POST /api/v1/mail/messages/{aid}/move`, and `mail_move` with `uids`) accepts 1 to 500 nonzero UIDs
+(enforcing the 500-UID limit before deduplication), deduplicates them while preserving first-appearance order, and
+applies the same mailbox, `UIDVALIDITY`, capability, and Gmail `to: "archive"` (`INBOX` -> `\All`) rules. Whole-batch
+preflight failures (invalid params 400, unknown account 404, missing mailbox 404, same mailbox 400, Gmail non-`INBOX`
+archive 422, unsupported provider 422, changed `UIDVALIDITY` 409, or all requested UIDs missing 404) return the
+corresponding HTTP error status and standard error JSON. Once chunked writes (50 UIDs per chunk) begin, the batch
+route always returns HTTP 200 with the full `BatchMoveResult` covering every deduplicated input UID in order (`moved`,
+`missing`, `failed`, `partial`, `unknown`, `skipped`) so already-moved or `partial` `COPYUID` destination identities
+(`dest_uid`, `dest_uid_validity`) are never lost. A disconnect before a chunk issues a write command may reconnect at
+most once and re-verify `LIST`, `SELECT`, and `UIDVALIDITY` (aborting remaining unstarted chunks as `skipped` with
+`mail_uid_validity_changed` if `UIDVALIDITY` changed). Once a chunk issues `UID MOVE` or `UID COPY`, it is never
+replayed: native `BAD` or UIDPLUS `COPY` `NO`/`BAD` marks the chunk `failed` (`mail_move_failed`), native `NO` or a
+lost `UID MOVE`/`UID COPY` reply marks it `unknown` (`mail_move_unknown`), and a failure after UIDPLUS `UID COPY` marks
+it `partial` (`mail_move_partial`, retaining valid `COPYUID` destination mappings); any subsequent chunks are marked
+`skipped`. Batch `COPYUID` destination UIDs are populated only when validity is nonzero and bounded expansion matches
+the chunk 1:1 without wildcards or duplicates; callers can batch-undo by passing the returned `dest_uid`s and
+`dest_uid_validity` back to the batch move route.
 
 The mail details page first reads the body and attachment list, then submits `{"mailbox":"INBOX","seen":true}` via `/flags`. The details GET uses `BODY.PEEK`, preserving old clients' behavior rather than marking messages read automatically. Attachments include a stable `id`, filename, MIME type and decoded size; IDs bind the MIME order, file metadata and decoded content, so attachments with the same name can be distinguished. Downloads also use read-only `BODY.PEEK`, with no dependency on extensions such as BINARY; the server streams decoded content into a temporary file, then returns byte ranges of the decoded content via HTTP Range. Unknown attachments or changed content return 404; an account the manager doesn't have is 404 `mail_account_unknown`, with an `error` that names the account in the request's language (`/test` still answers `{"ok":false,"error"}`); a mailbox that couldn't be reached even after reconnecting once is 502 `mail_unreachable`, its `error` in the request's language.
 
@@ -6868,7 +6905,7 @@ The hub collects Lark, mail and connector data in the background and hands it to
 | GET / PUT | `/api/v1/inbox/folders` | Folder settings and the folders in use: `{enabled, rules, folders: [{path, count, open}]}`; PUT takes `{enabled?, rules?}` and answers the same ([inbox.md](../assistant/inbox.md) "Folders") |
 | GET | `/api/v1/inbox/tree/{kind}/{id...}` | a node's trail: `{node, item?, ancestors:[{kind, id, item?}], children:[InboxItem]}`, children ordered by start time; missing entry 404, invalid `kind` / `id` 400 |
 | POST | `/api/v1/translate` | `{texts:[string]≤30, target}` → `{texts}`, preserving order; missing model outputs are empty strings. target is BCP 47 (zh-Hans, en, ja…, `docs/apple/ios.md` ("Translation")). Like the Inbox, this belongs to the assistant (forwarded through the hub), using the "Translation" use in model configuration |
-| POST | `/api/v1/translate/message` | `{text, target}` → `{text}`: translates one complete reply through purpose `translate`, preserving Markdown. Accepts 1–32000 characters; empty or oversized input is 400 (never silently clipped). Uses the existing translation model/cache, partitioned from clipped short texts and invalidated when its model binding changes. An empty model answer is 502. A model that declined the text is 422 `model_refused` and a used-up quota (a held connection, or a launcher's CLI answering with its limit) 429 `model_quota`, each with a sentence in the request's language saying what to do; the same two codes apply to `/api/v1/translate` and `/api/v1/translate/mail`. Any other model failure stays 502 `internal` with its words as `detail`. The manager logs every failure as `translate: <route>: [<code>: ]<reason>` (the hub relays the answer as bytes, so its request line has no reason), never the text (#18444). |
+| POST | `/api/v1/translate/message` | `{text, target}` → `{text}`: translates one complete reply through purpose `translate`, preserving Markdown. Accepts 1–32000 characters; empty or oversized input is 400 (never silently clipped). Uses the existing translation model/cache, partitioned from clipped short texts and invalidated when its model binding changes. An empty model answer is 502. A model that declined the text is 422 `model_refused` and a used-up quota (a held connection, or a launcher's CLI answering with its limit) 429 `model_quota`, each with a sentence in the request's language saying what to do. A connection held for a busy answer (the account at its concurrency limit) is waited out in the request when the pause is 10 seconds or less, within the request's deadline, and the translation sent once more; a pause that remains is 429 `model_busy` with `Retry-After` (seconds) and a sentence in the request's language (#20110). The same three codes apply to `/api/v1/translate` and `/api/v1/translate/mail`. Any other model failure stays 502 `internal` with its words as `detail`. The manager logs every failure as `translate: <route>: [<code>: ]<reason>` (the hub relays the answer as bytes, so its request line has no reason), never the text (#18444). |
 | POST | `/api/v1/translate/mail` | `{account_id, uid, mailbox, target}` → `{subject, text, clipped?, model_fingerprint?}`: the assistant asks the hub to read this mail (HTML-only mail becomes text preserving paragraphs and links), then translates it itself; returns the Inbox's existing translation if it used the same model; body at most 12000 characters. An account the manager doesn't have is 404 `mail_account_unknown`, as on the mail routes; other failures to read or translate the mail are 502 |
 
 A manual lark-cli Inbox reply can include the displayed `expected_sender_identity` (`bot` or `user`). If the current identity differs, the reply returns HTTP 409 `outbound_sender_changed` with `delivered: "none"`. Refresh the sender before confirming again.

@@ -2,6 +2,7 @@
   "deliverables_title": "Deliverables",
   "reopened": "To-do reopened",
   "completed": "To-do completed",
+  "completed_unread": "Completed, unread",
   "action_failed": "Something went wrong: {error}",
   "deleted": "To-do deleted",
   "delete_failed": "Couldn't delete: {error}",

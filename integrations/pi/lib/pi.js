@@ -27,36 +27,7 @@ const IDLE_EVERY = 5000 // ms: how often to look whether the process is idle eno
 const INTERRUPT_SETTLE = 10_000 // ms: how long an interrupt waits for the turn to end before it reports failure
 const BROWSERS_EVERY = 10_000 // ms: how often pi-web is asked which sessions a browser has open
 
-/**
- * @typedef {object} PiDeps
- * @property {{ listAll(): Promise<object[]>, open(path: string): object }} SessionManager - pi's (sessions on disk).
- * @property {{ port: number, host: string, password?: string } | undefined} web - pi-web's HTTP API (inside its
- *   server, or the companion's).
- * @property {(url: string, init: object) => Promise<Response>} [fetch]
- * @property {(msg: string) => void} [log]
- * @property {(path: string) => import('node:net').Socket} [connect] - tests.
- * @property {number} [pid]
- * @property {string} [paneId] - the terminal pane this pi runs in (HERDR_PANE_ID of a pi in herdr; not pi-web's).
- */
-
-/**
- * @param {PiDeps} deps
- * @param {{ socketPath?: string, answerFirst?: 'auto'|'phone'|'local', approve?: string[], listDays?: number,
- *   maxSessions?: number, retryMs?: number, pushDelayMs?: number, listDisk?: boolean, runtime?: string, interruptSettleMs?: number,
- *   agent?: string, name?: string, instancePrefix?: string, interactionPrefix?: string, resumeCommand?: string[],
- *   instance?: string, update?: { name: string, hash: string, store: string, exit?: (hash: string) => void } }} [options]
- *   listDisk: list the recent sessions on disk too, and start new ones (the companion; needs web). update: this code
- *   runs from a version in a store (selfPackage), so it takes the node's version (docs/integrations/pi.md "Automatic updates"): installs it
- *   as the store's current, then — exit given (the companion) — calls exit for its supervisor to start the new code,
- *   or reloads this process's sessions onto it once they are all idle and no card of theirs is on the phone.
- *   instance: this process's identity on the node, kept by the next version's host in the same process.
- *   agent: the agent this host serves (pi; omp for the pi fork of the same extension API). name: the agent's name in
- *   the apps. instancePrefix: the `<prefix>-<pid>` the runtime and, when instance is not given, the instance take.
- *   interactionPrefix: what a card's id starts with. resumeCommand: how its terminal resumes a session on disk.
- *   settleEvents: which events end a turn for this agent (pi's agent_settled, which also covers its automatic retry,
- *   compaction and queued continuation; omp's pi compatibility layer dispatches only the loop's agent_end).
- *   interruptSettleMs: how long an interrupt waits for the turn to end (tests).
- */
+/** Create the pi runtime host for live sessions or the pi-web disk companion. */
 export function createPiHost(deps, options = {}) {
   const web = deps.web
   const agent = options.agent ?? 'pi'
@@ -204,14 +175,20 @@ export function createPiHost(deps, options = {}) {
     }
   }
 
+  function modifiedMs(value) {
+    const t = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value)
+    return Number.isFinite(t) && Math.abs(t) <= 8.64e15 ? t : 0
+  }
+
   async function listSessions() {
     const rows = [...live.values()].filter((s) => s.ctx && !assistantState(s.ctx.sessionManager)?.closed).map(liveRow)
     if (listDisk) {
       await refreshDisk()
       // The running ones always; on disk, those the phone touched and the recent ones (the SDK's rule).
       const off = rt.recent(disk.rows.filter((d) => !live.has(d.id)), { days: listDays, max: Math.max(0, maxSessions - rows.length),
-        id: (d) => d.id, updatedAt: (d) => new Date(d.modified).getTime() })
+        id: (d) => d.id, updatedAt: (d) => modifiedMs(d.modified) })
       for (const d of off) {
+        const mod = modifiedMs(d.modified)
         const host = hostOfFile(d.path)
         const resume = TERMINAL_HOSTS.has(host) && rt.nodeHas('resume_argv')
         rows.push({
@@ -219,8 +196,8 @@ export function createPiHost(deps, options = {}) {
           title: d.name || snippet(d.firstMessage ?? '') || basename(d.cwd || ''),
           cwd: d.cwd ?? '',
           status: 'offline', // on disk: pi-web opens it when the phone sends to it
-          updated_at: new Date(d.modified).toISOString(),
-          rev: new Date(d.modified).getTime(),
+          updated_at: new Date(mod).toISOString(),
+          rev: mod,
           space_id: d.cwd ?? '',
           space_name: basename(d.cwd || ''),
           // It ran in a terminal (herdr): the node resumes it there (`pi --session`), not here in pi-web.
@@ -237,10 +214,10 @@ export function createPiHost(deps, options = {}) {
   }
 
   function splitItemID(itemID) {
-    const [seqText, idxText] = String(itemID).split('#')
-    const seq = Number(seqText)
-    const idx = Number(idxText)
-    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(idx) || seq < 1) throw new RpcError(`bad item id ${itemID}`, 'bad_request')
+    const m = /^([1-9]\d*)#(0|[1-9]\d*)$/.exec(String(itemID))
+    const seq = m ? Number(m[1]) : Number.NaN
+    const idx = m ? Number(m[2]) : Number.NaN
+    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(idx)) throw new RpcError(`bad item id ${itemID}`, 'bad_request')
     return { seq, idx }
   }
 
