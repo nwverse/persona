@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -300,7 +299,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		for i, c := range a.Checks {
 			for _, prior := range t.Supervision.Criteria {
 				if sameCriterion(prior.Criterion, c.Criterion) && !prior.ReturnPending {
-					a.Checks[i].Met = prior.State == "met" && !slices.ContainsFunc(prior.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
+					a.Checks[i].Met = criterionView(t, prior).State == "met"
 					a.Checks[i].Evidence = prior.Evidence
 					a.Checks[i].Artifacts = slices.Clone(prior.Artifacts)
 					break
