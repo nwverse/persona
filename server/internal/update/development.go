@@ -206,7 +206,7 @@ func PrepareDevelopmentAdoption(dir string, p *Pending) error {
 	return Save(DevelopmentAdoptionPath(dir), p)
 }
 
-// PrepareProgramRecovery saves the preimages before an installer journals a controlled replacement.
+// PrepareProgramRecovery saves the preimages before an installer journals a replacement.
 func PrepareProgramRecovery(p *Pending) error {
 	p.Prev = p.Target + ".prev"
 	if err := copyFile(p.Target, p.Prev); err != nil {
@@ -214,7 +214,7 @@ func PrepareProgramRecovery(p *Pending) error {
 	}
 	for i := range p.Programs {
 		s := &p.Programs[i]
-		if _, err := os.Lstat(s.Target); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(s.Target); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return err

@@ -13,6 +13,61 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 )
 
+func TestOrdinaryReleaseRecoversAnIncompleteProgramSet(t *testing.T) {
+	for _, build := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("build-%d", build), func(t *testing.T) {
+			h := newTestHub(t)
+			h.build.Number = build
+			u := h.upd
+			root := t.TempDir()
+			target := filepath.Join(root, "personad")
+			manager := filepath.Join(root, "persona-manager")
+			added := filepath.Join(root, "persona-hub")
+			next := filepath.Join(root, "candidate")
+			for path, body := range map[string]string{target: "old hub", manager: "old manager", next: "new program"} {
+				if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := update.Pending{FromBuild: 1, ToBuild: 2, Target: target,
+				Programs: []update.Swapped{{Target: added}, {Target: manager}}}
+			if err := update.PrepareProgramRecovery(&p); err != nil {
+				t.Fatal(err)
+			}
+			if err := update.Save(update.PendingPath(u.dir), p); err != nil {
+				t.Fatal(err)
+			}
+			// The main program and one split program were replaced before the installer stopped.
+			for _, path := range []string{target, added} {
+				if err := update.InstallPrepared(path, next); err != nil {
+					t.Fatal(err)
+				}
+			}
+			executed := false
+			u.exec = func(path string) error {
+				if path != target {
+					t.Fatalf("wrong restored program: %s", path)
+				}
+				executed = true
+				return nil
+			}
+			if bootUpdater(t, u) != (build == 2) || executed != (build == 2) {
+				t.Fatal("startup did not take the recovery path for this build")
+			}
+			for path, want := range map[string]string{target: "old hub", manager: "old manager"} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != want {
+					t.Errorf("%s: got %q, %v, want %q", filepath.Base(path), got, err, want)
+				}
+			}
+			for _, path := range []string{added, update.PendingPath(u.dir)} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("recovery left %s: %v", filepath.Base(path), err)
+				}
+			}
+		})
+	}
+}
+
 // Abruptly exit a separate process at the real adoption boundaries: no deferred
 // cleanup or in-memory pending record may assist the subsequent boot.
 func TestDevelopmentCrashRecovery(t *testing.T) {

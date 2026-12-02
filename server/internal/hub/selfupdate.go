@@ -355,24 +355,13 @@ func (u *updater) boot() (bool, error) {
 		ok, err = update.Load(update.DevelopmentAdoptionPath(u.dir), &p)
 		if err == nil && ok && p.RecoveryReady && p.Development != nil &&
 			(u.h.build.Number == p.FromBuild || u.h.build.Number == p.ToBuild) {
-			if u.h.build.Number == p.ToBuild {
-				if err := u.rollback(p, su(u.h.userLang(), "reason_went_back")); err != nil {
-					return false, err
-				}
-				return true, nil // exec normally does not return
-			}
-			if err := u.restorePrograms(p); err != nil {
-				u.h.logf("update: interrupted adoption recovery retained: %v", err)
-				return false, err
-			} else {
-				u.markRolledBack(p, su(u.h.userLang(), "reason_went_back"))
-				update.ClearDevelopmentAdoption(u.dir, p)
-				if !u.adoptionUnresolved() {
-					u.removeDownloads(u.stagedDir(p.ToBuild))
-				}
-			}
+			return u.recoverInterruptedInstall(p)
 		}
 		return false, nil
+	}
+	if p.Development == nil && p.ControlledAttempt == "" && p.RecoveryReady && !p.InstallComplete &&
+		(u.h.build.Number == p.FromBuild || u.h.build.Number == p.ToBuild) {
+		return u.recoverInterruptedInstall(p)
 	}
 	if p.ToBuild != u.h.build.Number {
 		if u.h.build.Number == p.FromBuild {
@@ -406,6 +395,26 @@ func (u *updater) boot() (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+func (u *updater) recoverInterruptedInstall(p update.Pending) (bool, error) {
+	reason := su(u.h.userLang(), "reason_went_back")
+	if u.h.build.Number == p.ToBuild {
+		if err := u.rollback(p, reason); err != nil {
+			return false, err
+		}
+		return true, nil // exec normally does not return
+	}
+	if err := u.restorePrograms(p); err != nil {
+		u.h.logf("update: interrupted installation recovery retained: %v", err)
+		return false, err
+	}
+	u.markRolledBack(p, reason)
+	update.ClearDevelopmentAdoption(u.dir, p)
+	if !u.adoptionUnresolved() {
+		u.removeDownloads(u.stagedDir(p.ToBuild))
+	}
+	return false, nil
 }
 
 // start loads the settings, records an update that went back, confirms one under way, removes the downloads nothing

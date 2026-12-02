@@ -108,6 +108,8 @@ type Pending struct {
 	ControlledReady bool `json:"controlled_ready,omitempty"`
 	// RecoveryReady means every program preimage was saved before any live replacement.
 	RecoveryReady bool `json:"recovery_ready,omitempty"`
+	// InstallComplete means all program replacements completed.
+	InstallComplete bool `json:"install_complete,omitempty"`
 	// Programs are the programs swapped with the hub (persona-hub and persona-manager): going back puts them back too.
 	Programs []Swapped `json:"programs,omitempty"`
 	// Run is the program the hub goes on as, when it is not Target: the persona-hub swapped with personad, for a hub
