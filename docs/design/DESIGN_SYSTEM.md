@@ -5457,3 +5457,11 @@ so the supervisor can explicitly bind the delivery in one tool call after checki
 introduced. Successful reports return the stored canonical delivery URL and repository revision to the Agent.
 Supervision also flags code tasks in review or deployment with no delivery PR. Reuse report deduplication, suppress
 the reminder once a delivery link is present, and do not flag general tasks or tasks still in development.
+
+## New Agent directory admission
+
+Who this serves: people starting an Agent from any web entry, including Inbox. Start accepts an absolute folder path;
+a display name alone is not a destination. Resolve tilde input through the chosen computer's directory response.
+If the workspace list fails or a remembered folder is unresolved, show the reason outside collapsed Advanced options,
+preserve the message, and offer the existing folder picker. Both the Start button and keyboard shortcut enforce this
+rule. Temporary desktop conversations keep their existing empty-directory behavior.
