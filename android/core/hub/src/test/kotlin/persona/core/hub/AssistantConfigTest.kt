@@ -1,6 +1,9 @@
 package persona.core.hub
 
+import persona.core.contracts.api.ASSISTANT_CONFIGURATION_CONFLICT_CODE
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.hubCodedFailure
+import persona.core.contracts.api.isAssistantConfigurationConflict
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
@@ -309,6 +312,55 @@ class AssistantConfigTest {
             assertNull(olderHub.integrationsV2)
             assertFalse(olderHub.unifiedIntegrationsEnabled)
             server.takeRequest()
+            Unit
+        }
+    }
+
+    @Test fun labsFlagsCasRoundTripAndPropagate409ConfigurationConflict(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("assistant")
+
+            server.enqueue(MockResponse().setBody(
+                """{"manager":"assistant","integrations_v2":true,"todos_v2":true,"timeline_highlights":false,"agents_highlights":false}""",
+            ))
+            val initial = api.config()
+            assertEquals(true, initial.integrationsV2)
+            assertEquals(true, initial.todosV2)
+            assertEquals(false, initial.timelineHighlights)
+            assertEquals(false, initial.agentsHighlights)
+            val getReq = server.takeRequest()
+            assertEquals("assistant", getReq.getHeader(ManagerHeader))
+            assertEquals("assistant", getReq.requestUrl?.queryParameter(ManagerQuery))
+
+            server.enqueue(MockResponse().setBody(
+                """{"manager":"assistant","integrations_v2":true,"todos_v2":true,"timeline_highlights":true,"agents_highlights":false}""",
+            ))
+            val saved = api.updateConfig(
+                AssistantConfigUpdate(timelineHighlights = true, expectedTimelineHighlights = false),
+            )
+            val putReq = server.takeRequest()
+            assertEquals("PUT", putReq.method)
+            assertEquals("assistant", putReq.getHeader(ManagerHeader))
+            assertEquals("assistant", putReq.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("""{"timeline_highlights":true,"expected_timeline_highlights":false}""", putReq.body.readUtf8())
+            assertEquals(true, saved.timelineHighlights)
+
+            // 409 configuration_conflict from concurrent write on another device propagates HubCodedFailure cleanly.
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(409)
+                    .setBody("""{"code":"configuration_conflict","error":"agents_highlights setting changed"}"""),
+            )
+            val failure = runCatching {
+                api.updateConfig(AssistantConfigUpdate(agentsHighlights = true, expectedAgentsHighlights = false))
+            }.exceptionOrNull()
+            assertNotNull(failure)
+            val coded = hubCodedFailure(failure!!)
+            assertEquals(409, coded?.status)
+            assertEquals(ASSISTANT_CONFIGURATION_CONFLICT_CODE, coded?.code)
+            assertTrue(isAssistantConfigurationConflict(failure))
+            val conflictReq = server.takeRequest()
+            assertEquals("""{"agents_highlights":true,"expected_agents_highlights":false}""", conflictReq.body.readUtf8())
             Unit
         }
     }

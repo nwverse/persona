@@ -37,16 +37,40 @@ const modulesFeature = "modules"
 // ModuleSwitch is the value of the modules settings row.
 type ModuleSwitch struct {
 	Disabled []string `json:"disabled"`
-	// Enabled are the opt-in modules (modapi.OptInModules) the owner turned on.
+	// Enabled are the opt-in modules (manifest "default": "off" / modapi.OptInModules) the owner turned on.
 	Enabled []string `json:"enabled,omitempty"`
 }
 
-// Off is the effective list of modules switched off: those disabled names, and every opt-in module enabled does not.
-func (sw ModuleSwitch) Off() []string {
+// mergeOptIn merges extra opt-in module ids into modapi.OptInModules without duplicates.
+func mergeOptIn(extra []string) []string {
+	out := slices.Clone(modapi.OptInModules())
+	for _, modID := range extra {
+		if modID != "" && !slices.Contains(out, modID) {
+			out = append(out, modID)
+		}
+	}
+	return out
+}
+
+// optInModuleIDs are the ids of the opt-in modules: modapi.OptInModules (known on any build, core-only included) plus
+// any module in mods whose manifest declares "default": "off".
+func optInModuleIDs(mods []modapi.Module) []string {
+	var extra []string
+	for _, m := range mods {
+		if info := m.Info(); info.DefaultOff() {
+			extra = append(extra, info.ID)
+		}
+	}
+	return mergeOptIn(extra)
+}
+
+// Off is the effective list of modules switched off against mods: those disabled names, and every opt-in module
+// (modapi.OptInModules and any module in mods whose manifest declares "default": "off") enabled does not.
+func (sw ModuleSwitch) Off(mods []modapi.Module) []string {
 	off := slices.Clone(sw.Disabled)
-	for _, id := range modapi.OptInModules() {
-		if !slices.Contains(sw.Enabled, id) && !slices.Contains(off, id) {
-			off = append(off, id)
+	for _, modID := range optInModuleIDs(mods) {
+		if !slices.Contains(sw.Enabled, modID) && !slices.Contains(off, modID) {
+			off = append(off, modID)
 		}
 	}
 	return off
@@ -57,8 +81,14 @@ func (sw ModuleSwitch) Off() []string {
 // once, when it starts (main.go), and hands it to New, so the switch takes effect at the next start; New itself reads
 // no database. A row that cannot be read switches nothing off but the opt-in modules.
 func ReadModuleSwitch(ctx context.Context, st Store, logf func(format string, args ...any)) []string {
+	return readModuleSwitchFor(ctx, st, kernel.Builtin(), logf)
+}
+
+// readModuleSwitchFor is ReadModuleSwitch evaluated against an explicit module list (including any module whose
+// manifest declares "default": "off").
+func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, logf func(format string, args ...any)) []string {
 	if st == nil {
-		return ModuleSwitch{}.Off()
+		return ModuleSwitch{}.Off(mods)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -67,9 +97,9 @@ func ReadModuleSwitch(ctx context.Context, st Store, logf func(format string, ar
 		if logf != nil {
 			logf("modules: reading the %s setting: %v; loading every built-in module but the opt-in ones", modulesKey, err)
 		}
-		return ModuleSwitch{}.Off()
+		return ModuleSwitch{}.Off(mods)
 	}
-	return keepSavedPoolsOn(ctx, st, sw, logf).Off()
+	return keepSavedPoolsOn(ctx, st, sw, logf).Off(mods)
 }
 
 // keepSavedPoolsOn turns the execution-pools module on, once and for good, on a hub that saved pools before the module
@@ -136,6 +166,12 @@ func (s *Service) getModuleSwitch(ctx context.Context) (string, error) {
 	return string(raw), err
 }
 
+// optInModules are the ids of the opt-in modules this hub knows: modapi.OptInModules (known on any build, core-only
+// included) plus any module handed to this service's kernel whose manifest declares "default": "off".
+func (s *Service) optInModules() []string {
+	return mergeOptIn(s.modules.OptIn())
+}
+
 // setModuleSwitch prepares a validated, owner-approved change of the runtime module switch. The manager reads this row
 // only at startup, so saving never pretends to change the modules in the running process.
 func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -143,25 +179,26 @@ func (s *Service) setModuleSwitch(ctx context.Context, raw json.RawMessage) (*ow
 	if err := json.Unmarshal(raw, &next); err != nil {
 		return nil, errors.New("modules must be null or an object with disabled and enabled string lists: " + err.Error())
 	}
+	optIn := s.optInModules()
 	seen := map[string]bool{}
-	for _, id := range next.Disabled {
-		if !s.modules.Loaded(id) && s.modules.Skipped(id) == "" && !slices.Contains(modapi.ClientModules(), id) && !slices.Contains(modapi.OptInModules(), id) && !extensionModule(id) {
-			return nil, errors.New("unknown module " + strconv.Quote(id) + "; client-only modules: " + strings.Join(modapi.ClientModules(), ", ") +
+	for _, modID := range next.Disabled {
+		if !s.modules.Loaded(modID) && s.modules.Skipped(modID) == "" && !slices.Contains(modapi.ClientModules(), modID) && !slices.Contains(optIn, modID) && !extensionModule(modID) {
+			return nil, errors.New("unknown module " + strconv.Quote(modID) + "; client-only modules: " + strings.Join(modapi.ClientModules(), ", ") +
 				"; modules from extensions: " + strings.Join(extensionModuleIDs(), ", "))
 		}
-		if seen[id] {
-			return nil, errors.New("duplicate module " + strconv.Quote(id))
+		if seen[modID] {
+			return nil, errors.New("duplicate module " + strconv.Quote(modID))
 		}
-		seen[id] = true
+		seen[modID] = true
 	}
-	for _, id := range next.Enabled {
-		if !slices.Contains(modapi.OptInModules(), id) {
-			return nil, errors.New("module " + strconv.Quote(id) + " is not opt-in; opt-in modules: " + strings.Join(modapi.OptInModules(), ", "))
+	for _, modID := range next.Enabled {
+		if !slices.Contains(optIn, modID) {
+			return nil, errors.New("module " + strconv.Quote(modID) + " is not opt-in; opt-in modules: " + strings.Join(optIn, ", "))
 		}
-		if seen[id] {
-			return nil, errors.New("module " + strconv.Quote(id) + " is both disabled and enabled, or enabled twice")
+		if seen[modID] {
+			return nil, errors.New("module " + strconv.Quote(modID) + " is both disabled and enabled, or enabled twice")
 		}
-		seen[id] = true
+		seen[modID] = true
 	}
 	next = canonicalModuleSwitch(next)
 	before, err := s.storedModuleSwitch(ctx)

@@ -27,6 +27,20 @@ const (
 	OriginExtension Origin = "extension"
 )
 
+// Default says whether a module is loaded when the modules setting names it in neither enabled nor disabled
+// (omitted means on).
+type Default string
+
+const (
+	DefaultOn  Default = "on"
+	DefaultOff Default = "off"
+)
+
+// Valid reports whether d is a valid manifest default value (omitted, DefaultOn, or DefaultOff).
+func (d Default) Valid() bool {
+	return d == "" || d == DefaultOn || d == DefaultOff
+}
+
 // Info is a module's manifest: the fields of schema/module.schema.json with the same names on every platform
 // (#13430, section 4). Each list names what the module adds through one kind of slot; a module adds nothing it does
 // not declare, and the host refuses a contribution that is not declared. Slots the server does not serve yet are
@@ -38,6 +52,9 @@ type Info struct {
 	// API is the contract version the module was written for (API).
 	API    int    `json:"api"`
 	Origin Origin `json:"origin"`
+	// Default says whether the module is loaded when the modules setting names it in neither enabled nor disabled
+	// (omitted means on).
+	Default Default `json:"default,omitempty"`
 	// Title is a short English label for logs and settings ("Daily briefing"); clients localize by id.
 	Title string `json:"title,omitempty"`
 	// Needs are module ids that must be loaded for this one to load (it may import them); Wants are ones it uses
@@ -64,6 +81,11 @@ type Info struct {
 	ChannelKinds    []string `json:"channel_kinds,omitempty"`    // channel kinds it adds
 	FrameHandlers   []string `json:"frame_handlers,omitempty"`   // hub frame / hello hooks
 	PushCategories  []string `json:"push_categories,omitempty"`  // notification categories
+}
+
+// DefaultOff reports whether the manifest declares the module opt-in ("default": "off").
+func (i Info) DefaultOff() bool {
+	return i.Default == DefaultOff
 }
 
 // Schedule names a Schedules entry the host knows.
@@ -171,7 +193,9 @@ func ClientModules() []string {
 
 // OptInModules are the ids of the built-in modules that are off until the owner turns them on: the modules setting
 // loads one only while its enabled list names it (docs/architecture/core-and-modules.md "The switch"). Every other
-// module is on until the setting's disabled list names it. Only the host adds to this list.
+// module is on until the setting's disabled list names it. Each id here matches a built-in manifest with
+// "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
+// here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
 	return []string{"execution-pools"}
 }

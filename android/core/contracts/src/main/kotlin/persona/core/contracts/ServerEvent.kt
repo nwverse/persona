@@ -5,6 +5,7 @@ package persona.core.contracts
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.contracts.api.decodeSidebarPrefsOrNull
 import persona.core.contracts.stream.NativeStreamSchema
+import persona.core.contracts.generated.CountsView
 import persona.core.contracts.generated.ExtensionNotification
 import persona.core.contracts.generated.ExtensionUIStreamServerEnvelope
 import kotlinx.serialization.KSerializer
@@ -351,6 +352,17 @@ fun pushManager(manager: String?): String = manager?.takeIf { it.isNotBlank() } 
  */
 data object ManagersEvent : ServerEvent
 
+/**
+ * Hub relay of one manager's canonical counts view (docs/protocol/counts.md, "The hub's relay").
+ * [view] is null when the manager's connection to the hub ended; clients retain their last kept view.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = CountsEventSerializer::class)
+data class CountsEvent(
+    val manager: String = "",
+    val view: CountsView? = null,
+) : ServerEvent
+
 data object UnknownEvent : ServerEvent
 
 /** A malformed optional `pages` payload is ignored instead of wiping the arrangement or dropping the event. */
@@ -416,6 +428,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "hub_update" -> input.json.decodeFromJsonElement<HubUpdateEvent>(obj)
             "kb_selection" -> input.json.decodeFromJsonElement<KnowledgeSelectionEvent>(obj)
             "managers" -> ManagersEvent
+            "counts" -> decodeCountsEvent(obj)
             "subscription" -> input.json.decodeFromJsonElement<SubscriptionEvent>(obj)
             "extension_operation" -> input.json.decodeFromJsonElement<ExtensionOperationEvent>(obj).also {
                 require(it.operation.id.isNotEmpty()) { "An operation has its id" }
@@ -488,6 +501,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is HubUpdateEvent -> "hub_update" to output.json.encodeToJsonElement(value)
             is KnowledgeSelectionEvent -> "kb_selection" to output.json.encodeToJsonElement(value)
             ManagersEvent -> "managers" to JsonObject(emptyMap())
+            is CountsEvent -> "counts" to buildJsonObject {
+                put("manager", value.manager)
+                put("view", value.view?.let { CountsWireJson.encodeToJsonElement(CountsView.serializer(), it) } ?: JsonNull)
+            }
             is SubscriptionEvent -> "subscription" to output.json.encodeToJsonElement(value)
             is ExtensionOperationEvent -> "extension_operation" to output.json.encodeToJsonElement(value)
             is ExtensionAuthEvent -> "extension_auth" to output.json.encodeToJsonElement(value)
@@ -521,6 +538,17 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
         output.encodeJsonElement(JsonObject(payload.jsonObject + ("type" to JsonPrimitive(type))))
     }
 }
+
+private fun decodeCountsEvent(obj: JsonObject): ServerEvent {
+    val manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+        ?: return UnknownEvent
+    val rawView = obj["view"] ?: return UnknownEvent
+    if (rawView is JsonNull) return CountsEvent(manager = manager, view = null)
+    val parsed = parseCountsView(rawView) ?: return UnknownEvent
+    return CountsEvent(manager = manager, view = parsed)
+}
+
+object CountsEventSerializer : WireSerializer<CountsEvent>(CountsEvent.generatedSerializer())
 
 object HelloSerializer : WireSerializer<Hello>(Hello.generatedSerializer()) {
     override fun deserialize(decoder: Decoder): Hello {

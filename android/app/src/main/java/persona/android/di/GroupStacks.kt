@@ -11,6 +11,7 @@ import persona.android.PersonaApp
 import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.data.ChatDataRepositories
+import persona.core.data.CountsViewRepository
 import persona.core.data.ScopedHubData
 import persona.core.data.SidebarNavigationRepository
 import persona.core.hub.*
@@ -37,6 +38,8 @@ class GroupStack internal constructor(
     val plainBindings: ChatAppBindings,
     /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), cached per hub group. */
     val sidebarNavigation: SidebarNavigationRepository? = null,
+    /** Hub-relayed canonical counts views (`counts_view`), cached per hub group. */
+    val countsViews: CountsViewRepository? = null,
 ) {
     val id: String get() = group.id
     internal val names = GroupNames(group.namespace)
@@ -116,6 +119,9 @@ class GroupStacks @Inject constructor(application: Application, private val runt
         val view = object : HubConnection {
             override val state = group.state
             override val resumed get() = connection.resumed
+            override val lastHello get() = connection.lastHello
+            override val currentHello get() = connection.currentHello
+            override val latestCountsViews get() = connection.latestCountsViews
             override val events = connection.events
             override fun reconnect() = group.reconnect()
             override fun send(message: JsonObject) = connection.send(message)
@@ -131,7 +137,13 @@ class GroupStacks @Inject constructor(application: Application, private val runt
             scope = data.coroutineScope,
             snapshots = repositories.snapshots,
         )
-        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation)
+        val countsViews = CountsViewRepository(
+            hubKey = data.scope.path,
+            connection = view,
+            scope = data.coroutineScope,
+            snapshots = repositories.snapshots,
+        )
+        return GroupStack(group, data, connection, repositories, plain.inGroup(names), plain, sidebarNavigation, countsViews)
     }
 
     private fun closeStack(stack: GroupStack) {

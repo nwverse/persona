@@ -821,7 +821,7 @@ export class ClientModel {
       this.pendingNotification = undefined; this.notificationEpoch++;
     }
     this.local.allowHub(profile.id); ChatAttachments.allowHub(profile.hubId || profile.id);
-    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
+    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
     if (!keep) { this.pendingContinuationDraft = undefined; }
     const saved = this.persistDraft(); const flushed = this.flushBackgroundCallbacks(); this.closeTranscript(); this.releaseTerminal(); this.repository?.close(); this.repository = undefined;
     const generation = ++this.generation; this.selectionGeneration++; const selection = this.selected;
@@ -993,7 +993,7 @@ export class ClientModel {
     try {
     if (this.profile.id === id) {
       this.ssh.stop();
-      this.stopReconnect(); this.cancelDraftTimer(); this.closeTranscript(); this.releaseTerminal();
+      this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); this.closeTranscript(); this.releaseTerminal();
       this.repository?.close(); this.repository = undefined; this.generation++; this.selectionGeneration++;
       this.profile = new HubProfile(); this.connected = false; this.selected = new ResourceRow();
       this.sendAttempts.clear(); this.feedbackChanged();
@@ -1491,6 +1491,111 @@ export class ClientModel {
       if (this.scope() === scope && this.target() === target) this.error = 'cache_unavailable';
     }
   }
+  private pendingSeenTimers: Map<string, number> = new Map();
+  private clearPendingSeen(key?: string): void {
+    if (key !== undefined) {
+      const timer = this.pendingSeenTimers.get(key);
+      if (timer !== undefined) { clearTimeout(timer); this.pendingSeenTimers.delete(key); }
+      return;
+    }
+    this.pendingSeenTimers.forEach((timer: number) => clearTimeout(timer));
+    this.pendingSeenTimers.clear();
+  }
+  private sessionNeedsSeen(row: ResourceRow): boolean {
+    if (row.kind !== 'session') return false;
+    if (row.state === 'unread') return true;
+    const data = row.data();
+    if (row.state === 'idle' && Wire.bool(Wire.object(data, 'work'), 'just_finished')) return true;
+    const view = Wire.object(data, 'view');
+    const reason = Wire.object(view, 'reason');
+    const kind = Wire.text(reason, 'kind');
+    if (kind === 'unseen' || kind === 'just_finished') return true;
+    return kind === 'asks' && Wire.bool(reason, 'unseen');
+  }
+  private cloneSeenRow(item: ResourceRow): ResourceRow {
+    const next = NavigationContext.rowFrom(JSON.stringify(item));
+    const data = next.data();
+    data['state'] = 'idle';
+    const work = Wire.object(data, 'work');
+    if (Wire.bool(work, 'just_finished')) { work['just_finished'] = false; data['work'] = work; }
+    const view = Wire.object(data, 'view');
+    if (Wire.text(view, 'phase') === 'done') {
+      const reason = Wire.object(view, 'reason');
+      const kind = Wire.text(reason, 'kind');
+      if (kind === 'unseen' || kind === 'just_finished') {
+        data['view'] = Wire.payload(['phase', 'reason', 'rank'], ['idle', Wire.payload(['kind'], ['seen']), 40]);
+      } else if (kind === 'asks' && Wire.bool(reason, 'unseen')) {
+        reason['unseen'] = false;
+        view['reason'] = reason;
+        data['view'] = view;
+      }
+    }
+    next.raw = JSON.stringify(data);
+    next.state = 'idle';
+    return next;
+  }
+  private applyOptimisticSeen(row: ResourceRow): void {
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const session = row.session || Wire.text(row.data(), 'session_id') || row.id;
+    const matches = (item: ResourceRow): boolean => item.kind === 'session' &&
+      (item.machine || Wire.text(item.data(), 'machine_id')) === machine &&
+      (item.session || Wire.text(item.data(), 'session_id') || item.id) === session;
+    let changed = false;
+    this.sessions = this.sessions.map((item: ResourceRow): ResourceRow => {
+      if (!matches(item)) return item;
+      changed = true;
+      return this.cloneSeenRow(item);
+    });
+    if (matches(this.selected)) { this.selected = this.cloneSeenRow(this.selected); }
+    if (changed) this.publishDirectory();
+  }
+  /** Marks a session seen when opened: optimistic local update, WS `seen` frame first, HTTP `/seen` fallback (#12583). */
+  markSessionSeenOnOpen(row: ResourceRow): void {
+    if (!this.sessionNeedsSeen(row)) return;
+    const data = row.data();
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const session = row.session || Wire.text(data, 'session_id') || row.id;
+    if (!machine || !session) return;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, demo = this.demo, demoRepo = this.demoRepository;
+    this.applyOptimisticSeen(row);
+    const seenKey = scope + ':' + machine + '/' + session;
+    this.clearPendingSeen(seenKey);
+    const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(session) + '/seen';
+    const sendHttp = (): void => {
+      if (!this.owns(generation, scope)) return;
+      if (demo && demoRepo) {
+        demoRepo.call(path, 'POST', Wire.payload([], [])).catch(() => {});
+        return;
+      }
+      if (!this.connected || !repo) return;
+      repo.call(path, 'POST', Wire.payload([], [])).catch(() => {});
+    };
+    let wsSent = false;
+    if (!demo && this.connected && repo) {
+      try {
+        wsSent = repo.transport.send(JSON.stringify(
+          Wire.payload(['type', 'machine_id', 'session_id'], ['seen', machine, session])
+        ));
+      } catch (_) { wsSent = false; }
+    }
+    if (!wsSent) {
+      sendHttp();
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingSeenTimers.delete(seenKey);
+      const current = this.sessions.find((item: ResourceRow) =>
+        (item.machine || Wire.text(item.data(), 'machine_id')) === machine &&
+        (item.session || Wire.text(item.data(), 'session_id') || item.id) === session);
+      if (current && !this.sessionNeedsSeen(current) && this.connected && this.owns(generation, scope)) {
+        // Optimistic update already cleared local state; confirm over HTTP once if hub hasn't pushed a seen_at yet.
+        if (!Wire.text(current.data(), 'seen_at')) sendHttp();
+      } else {
+        sendHttp();
+      }
+    }, 4000) as number;
+    this.pendingSeenTimers.set(seenKey, timer);
+  }
   async select(row: ResourceRow): Promise<void> {
     if (row.group && row.group !== this.profile.id || row.manager && row.manager !== this.profile.manager) throw new Error('request_updated');
     const generation = this.generation, scope = this.scope(), selection = ++this.selectionGeneration;
@@ -1526,6 +1631,7 @@ export class ClientModel {
       this.persistDraft().catch(() => {});
     }
     this.chatVisible = this.isChat();
+    if (this.chatVisible && row.kind === 'session') this.markSessionSeenOnOpen(row);
     this.feedbackChanged();
     if (this.chatVisible) await this.loadChat(row);
     // Dedicated resource workspaces own their reads and endpoint-specific loading/error state.

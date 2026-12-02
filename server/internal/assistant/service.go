@@ -117,6 +117,7 @@ type Service struct {
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
 	history            conversationHistoryBook
+	notifs             notificationBook
 	branches           branchBook
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
@@ -415,6 +416,7 @@ type Service struct {
 	cards            cardLedger        // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
 	cardAsks         sync.Map          // card_layers.go: the source of each card ask has up (interaction id → source)
 	live             contextState      // context.go
+	views            rulebookViews     // rulebook_materialize.go: the managed rulebooks' copies on computers
 	todos            todoBook          // todos.go
 	work             workBook          // agents_work.go: the Agents business
 	reply            replyBook         // agents_reply.go: the reminders of questions left unanswered
@@ -570,7 +572,8 @@ func New(o Options) *Service {
 	s.alwaysRoutes()
 	s.infoAccessRoutes()
 	s.trackRoutes()
-	s.captureRoutes() // captures.go: quick capture
+	s.captureRoutes()      // captures.go: quick capture
+	s.notificationRoutes() // notifications_log.go: unified notification log
 	s.healthTellRoutes()
 	s.undeliveredRoutes()
 	s.standingAuthorizationRoutes()
@@ -1238,6 +1241,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	origins, ok := s.conversationOrigins()
 	snap.Partial = snap.Partial || !ok
 	cfg := s.settings(ctx)
+	snap.TasksKernel = cfg.tasksKernelOn()
 	for id, o := range origins {
 		v := view(id, o.machine)
 		v.Origin, v.OriginRef, v.OpenedBy = o.origin, o.ref, o.ext
@@ -1337,8 +1341,6 @@ func (s *Service) UserSpoke(ctx context.Context, r SessionRef) {
 }
 
 func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) {
-	s.rememberTaskCloseExcerpt(r, text)
-	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
 	s.userSpokeMessage(ctx, r, text, "")
 }
 
@@ -1509,6 +1511,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
 	s.todosSessionsChanged(ctx, d)
+	s.rulebookViewsListed(ctx, d) // views waiting for this computer to connect again (rulebook_materialize.go)
 	s.taskSpacesSessionsChanged(ctx, d)
 	s.todoRunsChanged(d.MachineID) // a to-do's view may file it elsewhere now (todo_view_push.go)
 	s.taskStageSessions(ctx, d)

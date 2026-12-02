@@ -98,18 +98,19 @@ class SettingsHomeGroupsTest {
         // Device group aligns with Web General/Appearance/Advanced while preserving mobile-exclusive items.
         val deviceOrder = listOf("This device", "General", "Appearance", "Notifications and background", "Default digital assistant", "Storage", "Advanced")
         deviceOrder.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
-        // Streamlined Hub group keeps Connection, Hubs, Avatar and consolidates Assistants/Devices into Advanced.
-        val hubOrder = listOf("Hub", "Connection", "Hubs", "Avatar")
+        // Streamlined Hub group keeps Connection, Hubs, Avatar, followed by untitled Labs at the bottom.
+        val hubOrder = listOf("Hub", "Connection", "Hubs", "Avatar", "Labs")
         hubOrder.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
-        // Consolidated items and temporary toggle stay off Settings home.
-        listOf("Language", "Organize sidebar", "Translation", "About and updates", "Assistants", "Devices", "Open native chats by default", "Labs")
+        // Consolidated items and temporary native chats toggle stay off Settings home.
+        listOf("Language", "Organize sidebar", "Translation", "About and updates", "Assistants", "Devices", "Open native chats by default")
             .forEach { label -> assertEquals("Expected $label off Settings home", 0, rule.onAllNodesWithText(label).fetchSemanticsNodes().size) }
 
         rule.onNodeWithText("Saved Prompts").performClick()
         assertEquals(listOf<NavKey>(SavedPromptsRoute), navigated)
         rule.onNodeWithText("General").performClick()
         rule.onNodeWithText("Advanced").performClick()
-        assertEquals(listOf(SettingsPage.General, SettingsPage.Advanced), opened)
+        rule.onNodeWithText("Labs").performClick()
+        assertEquals(listOf(SettingsPage.General, SettingsPage.Advanced, SettingsPage.Labs), opened)
     }
 
     @Test fun demoModeHidesSavedPromptsAndAdvancedManagersWhileKeepingAdvancedNonEmpty() {
@@ -151,16 +152,23 @@ class SettingsHomeGroupsTest {
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Appearance").assertExists()
 
-        // Advanced -> Assistants / Devices + native inbox chats toggle.
+        // Advanced -> Assistants / Devices only (native inbox chats moved to Labs).
         rule.onNodeWithText("Advanced").performClick()
         rule.onNodeWithText("Assistants").assertExists()
         rule.onNodeWithText("Devices").assertExists()
-        rule.onNodeWithText("Open native chats by default").performClick()
-        rule.waitForIdle()
-        assertFalse(store.nativeInboxChats.value)
+        assertEquals(0, rule.onAllNodesWithText("Open native chats by default").fetchSemanticsNodes().size)
         rule.onNodeWithText("Devices").performClick()
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Assistants").assertExists()
+        rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        rule.onNodeWithText("Appearance").assertExists()
+
+        // Labs -> hosts consolidated native inbox chats toggle and returns cleanly on back.
+        rule.onNodeWithText("Labs").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Open native chats by default").performClick()
+        rule.waitForIdle()
+        assertFalse(store.nativeInboxChats.value)
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Appearance").assertExists()
     }
@@ -179,6 +187,8 @@ class SettingsHomeGroupsTest {
             assertTrue(settingsHomeEntrySelected(SettingsPageRoute(child), SettingsPageRoute(child), searching = true))
         }
         assertTrue(settingsHomeEntrySelected(SavedPromptsRoute, SavedPromptsRoute, searching = false))
+        assertTrue(settingsHomeEntrySelected(SettingsPageRoute(SettingsPage.Labs), SettingsPageRoute(SettingsPage.Labs), searching = false))
+        assertFalse(settingsHomeEntrySelected(SettingsPageRoute(SettingsPage.Advanced), SettingsPageRoute(SettingsPage.Labs), searching = false))
         assertFalse(settingsHomeEntrySelected(AssistantSettingsRoute, SavedPromptsRoute, searching = false))
     }
 
@@ -210,12 +220,19 @@ class SettingsHomeGroupsTest {
             "update" to "About and updates",
             "assistants" to "Assistants",
             "devices" to "Devices",
-            "native chats" to "Open native chats by default",
+            "native chats" to "Labs",
+            "labs" to "Labs",
         )) {
             rule.runOnIdle { query = term }
             rule.waitForIdle()
             rule.onNodeWithText(expectedLabel).assertExists()
         }
+        rule.runOnIdle { query = "native chats" }
+        rule.waitForIdle()
+        assertEquals(0, rule.onAllNodesWithText("Open native chats by default").fetchSemanticsNodes().size)
+        rule.onNodeWithText("Labs").performClick()
+        assertEquals(listOf(SettingsPage.Labs), opened)
+        opened.clear()
         rule.runOnIdle { query = "devices" }
         rule.waitForIdle()
         rule.onNodeWithText("Devices").performClick()
@@ -236,6 +253,8 @@ class SettingsHomeGroupsTest {
                 res.getString(R.string.settings_home_general_detail), res.getString(R.string.settings_search_general_aliases)))
             assertTrue(settingsSearchMatches(res.getString(R.string.settings_home_advanced), res.getString(R.string.settings_home_advanced),
                 res.getString(R.string.settings_home_advanced_detail), res.getString(R.string.settings_search_advanced_aliases)))
+            assertTrue(settingsSearchMatches(res.getString(R.string.settings_home_labs), res.getString(R.string.settings_home_labs),
+                res.getString(R.string.settings_home_labs_detail), res.getString(R.string.settings_search_labs_aliases)))
         }
     }
 }
