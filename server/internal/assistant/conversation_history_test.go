@@ -49,15 +49,21 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 		from = *p.After
 		rt.after = append(rt.after, from)
 	}
+	if p.Through != nil {
+		from = max(0, intValue(p.From)-1)
+	}
 	for _, it := range rt.items {
 		end = max(end, it.Seq)
 	}
-	if !rt.sdkEnd {
+	if !rt.sdkEnd && p.Through == nil {
 		end = max(end, from)
+	}
+	if p.Through != nil {
+		end = min(end, *p.Through)
 	}
 	items := []proto.Item{}
 	for _, it := range rt.items {
-		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) {
+		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) || (p.Through != nil && it.Seq > *p.Through) {
 			continue
 		}
 		items = append(items, it)
@@ -71,7 +77,7 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 	}
 	more, hasMore := false, false
 	if len(items) > limit {
-		if p.After != nil {
+		if p.After != nil || p.Through != nil {
 			items = items[:limit]
 			end = items[len(items)-1].Seq
 			more = true
@@ -84,8 +90,12 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 	if p.Before != nil && *p.Before > 0 {
 		end = *p.Before - 1
 	}
+	moreAfter := more
+	if p.Through != nil {
+		moreAfter = false
+	}
 	return map[string]any{"items": items, "history": rt.history, "from_seq": from, "to_seq": end,
-		"has_more": hasMore, "more_after": more}, nil
+		"has_more": hasMore, "more_after": moreAfter, "more": p.Through != nil && more}, nil
 }
 
 func historyFixture(t *testing.T, logs ...func(string, ...any)) (*Service, *fakeHub, *db.DB, *historyRuntime) {

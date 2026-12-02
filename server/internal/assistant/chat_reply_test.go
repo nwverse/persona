@@ -525,7 +525,7 @@ func TestChatReplyMutedChatsSetting(t *testing.T) {
 	// Declining the add card changes nothing.
 	answerPhoneSettingsCard(t, h.s, false, func(q proto.Interaction) {
 		want := i18n.T(i18n.Default, "assistant-settings_tool.change_chat_reply_relay_muted_add", i18n.Args{"title": "On-call", "chat": replyChat})
-		if q.Summary != want {
+		if cardChange(q.Summary) != want {
 			t.Errorf("card summary = %q, want %q", q.Summary, want)
 		}
 	})
@@ -593,7 +593,7 @@ func TestChatReplyMutedChatsSetting(t *testing.T) {
 	}
 	answerPhoneSettingsCard(t, h.s, true, func(q proto.Interaction) {
 		want := i18n.T(i18n.Default, "assistant-settings_tool.change_chat_reply_relay_muted_remove", i18n.Args{"title": "On-call", "chat": replyChat})
-		if q.Summary != want {
+		if cardChange(q.Summary) != want {
 			t.Errorf("remove card summary = %q, want %q", q.Summary, want)
 		}
 	})

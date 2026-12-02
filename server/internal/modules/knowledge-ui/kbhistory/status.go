@@ -61,10 +61,16 @@ var historyStatusMu sync.Mutex
 func ReadStatus(data string) map[string]SourceStatus {
 	out := map[string]SourceStatus{}
 	_, _ = ReadJSONFile(historyStatusPath(data), &out)
+	if out == nil {
+		out = map[string]SourceStatus{}
+	}
 	return out
 }
 
 func UpdateStatus(data, source string, f func(*SourceStatus)) {
+	if source == "" || f == nil {
+		return
+	}
 	historyStatusMu.Lock()
 	defer historyStatusMu.Unlock()
 	all := ReadStatus(data)

@@ -123,6 +123,8 @@ const (
 	cardOwnerMoney           = "owner_money"           // trusted server-produced owner decision card: money
 	cardOwnerIrreversible    = "owner_irreversible"    // trusted server-produced owner decision card: irreversible, never said
 	cardOwnerInPerson        = "owner_in_person"       // trusted server-produced owner decision card: only the owner in person
+	cardOwnerTurnQuestion    = "owner_turn_question"   // an Agent's question in a turn the owner started, with no task supervising the session
+	cardAgentCardsToOwner    = "agent_cards_to_owner"  // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
 )
 
 // cardCategories is each source's kind: 1-6 for owner decisions, 7 for owner-subscribed alerts/reminders,
@@ -140,6 +142,7 @@ var cardCategories = map[string]int{
 	cardAskEscalatedOwnerKnows: cardCatOwnerKnows,
 	cardSettingsOwnerKnows:     cardCatOwnerKnows,
 	cardOwnerKnows:             cardCatOwnerKnows,
+	cardOwnerTurnQuestion:      cardCatOwnerKnows, // the owner is in the turn: a supervisor who is not cannot answer it
 
 	// 3, outward as the owner: a connector's write (mail, a chat message, a comment) goes out under their name.
 	cardOutboundWrite:       cardCatOutward,
@@ -168,14 +171,15 @@ var cardCategories = map[string]int{
 	cardOwnerDirection:        cardCatDirection,
 
 	// 7, owner-subscribed alerts and reminders: neither one of the six decisions nor a platform defect.
-	cardTodoRemind:    cardCatSubscribed, // a reminder the owner set
-	cardHealthWater:   cardCatSubscribed, // a reminder the owner switched on
-	cardPageAlert:     cardCatSubscribed, // a watch page alert the owner switched on
-	cardMinutesReady:  cardCatSubscribed, // the minutes of a recording the owner made
-	cardWeeklyReview:  cardCatSubscribed, // the weekly review the owner scheduled
-	cardDayRecap:      cardCatSubscribed, // the recap the owner subscribed to
-	cardBriefFallback: cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
-	cardAgentDone:     cardCatSubscribed, // the owner's own "done" pushes setting
+	cardTodoRemind:        cardCatSubscribed, // a reminder the owner set
+	cardHealthWater:       cardCatSubscribed, // a reminder the owner switched on
+	cardPageAlert:         cardCatSubscribed, // a watch page alert the owner switched on
+	cardMinutesReady:      cardCatSubscribed, // the minutes of a recording the owner made
+	cardWeeklyReview:      cardCatSubscribed, // the weekly review the owner scheduled
+	cardDayRecap:          cardCatSubscribed, // the recap the owner subscribed to
+	cardBriefFallback:     cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
+	cardAgentDone:         cardCatSubscribed, // the owner's own "done" pushes setting
+	cardAgentCardsToOwner: cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
 
 	// 0, none of the six: a bug each time it reaches the owner.
 	cardConfirmOutbound:    cardCatNone, // work handed to another Agent: nobody outside sees it, the owner's identity is not used

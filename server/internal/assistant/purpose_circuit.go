@@ -80,6 +80,7 @@ type purposeHealthEntry struct {
 	activeFallback   string
 	fallbackLogged   bool
 	lastFailure      string
+	lastFailureKind  assistantwire.PurposeFailureKind
 	lastFailedAt     time.Time
 	lastAlertAt      time.Time
 	suppressedAlerts int
@@ -264,22 +265,23 @@ func (e *purposeHealthEntry) snapshot(key purposeHealthKey) assistantwire.Purpos
 		state = assistantwire.PurposeCircuitClosed
 	}
 	return assistantwire.PurposeModelHealth{
-		Purpose:        key.Purpose,
-		Provider:       key.Provider,
-		Model:          key.Model,
-		State:          state,
-		WindowCalls:    e.count,
-		WindowFailures: e.failures,
-		FailureRate:    e.rate(),
-		TotalCalls:     e.totalCalls,
-		TotalFailures:  e.totalFailures,
-		TripCount:      e.tripCount,
-		FallbackRoutes: e.fallbackRoutes,
-		ActiveFallback: e.activeFallback,
-		LastFailure:    e.lastFailure,
-		OpenedAt:       e.openedAt,
-		OpenUntil:      e.openUntil,
-		RecoveredAt:    e.recoveredAt,
+		Purpose:         key.Purpose,
+		Provider:        key.Provider,
+		Model:           key.Model,
+		State:           state,
+		WindowCalls:     e.count,
+		WindowFailures:  e.failures,
+		FailureRate:     e.rate(),
+		TotalCalls:      e.totalCalls,
+		TotalFailures:   e.totalFailures,
+		TripCount:       e.tripCount,
+		FallbackRoutes:  e.fallbackRoutes,
+		ActiveFallback:  e.activeFallback,
+		LastFailure:     e.lastFailure,
+		LastFailureKind: e.lastFailureKind,
+		OpenedAt:        e.openedAt,
+		OpenUntil:       e.openUntil,
+		RecoveredAt:     e.recoveredAt,
 	}
 }
 
@@ -427,6 +429,30 @@ func (b *purposeHealthBook) clearActiveFallback(primary purposeHealthKey) {
 	}
 }
 
+// purposeFailureKind is what err, a purpose's failed call, ran into (#20353).
+func purposeFailureKind(err error) assistantwire.PurposeFailureKind {
+	return purposeFailureKindFor(err, ai.HTTPStatus(err))
+}
+
+// purposeFailureKindFor tells the kind from the error and the HTTP status of the answer it failed on (0 for none),
+// never from the error's text.
+func purposeFailureKindFor(err error, status int) assistantwire.PurposeFailureKind {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || status == http.StatusRequestTimeout || status == http.StatusGatewayTimeout:
+		return assistantwire.PurposeFailureTimeout
+	case errors.Is(err, ai.ErrTruncated) || errors.Is(err, ai.ErrNoObject) || errors.Is(err, ai.ErrUnterminated):
+		return assistantwire.PurposeFailureTruncated
+	case status == http.StatusTooManyRequests || status == 529: // 529: Anthropic's "overloaded"
+		return assistantwire.PurposeFailureRateLimit
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return assistantwire.PurposeFailureAuth
+	case status >= 500 || status == 0 && ai.Transient(err):
+		return assistantwire.PurposeFailureUpstream
+	default:
+		return assistantwire.PurposeFailureOther
+	}
+}
+
 // record observes one finished call for key. Caller cancellations and not-configured errors are excluded from the
 // error-rate window (and cleanly release any matching half-open probe).
 func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool, probeToken uint64, degradedPassthrough bool, logf func(string, ...any)) {
@@ -449,9 +475,10 @@ func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool
 	b.mu.Lock()
 	now := b.clock()
 	e := b.entryLocked(key, now)
-	errReason := ""
+	errReason, errKind := "", assistantwire.PurposeFailureKind("")
 	if err != nil {
 		errReason = textfmt.Clip(textfmt.OneLine(ai.LogReason(err)), 200)
+		errKind = purposeFailureKind(err)
 	}
 
 	switch {
@@ -471,6 +498,7 @@ func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool
 			e.totalFailures++
 			e.lastFailedAt = now
 			e.lastFailure = errReason
+			e.lastFailureKind = errKind
 			e.state = assistantwire.PurposeCircuitOpen
 			e.openUntil = now.Add(b.openDuration())
 			e.tripCount++
@@ -482,6 +510,7 @@ func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool
 			e.totalFailures++
 			e.lastFailedAt = now
 			e.lastFailure = errReason
+			e.lastFailureKind = errKind
 			alert, hook = b.emitAlertLocked(key, e, now)
 		} else if e.state == assistantwire.PurposeCircuitOpen && !now.Before(e.openUntil) {
 			e.resetRecovered(now)
@@ -502,6 +531,7 @@ func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool
 			e.totalFailures++
 			e.lastFailedAt = now
 			e.lastFailure = errReason
+			e.lastFailureKind = errKind
 			if e.state == assistantwire.PurposeCircuitClosed &&
 				e.count >= b.minCount() &&
 				e.failures*purposeCircuitFailDen > e.count*purposeCircuitFailNum {
@@ -676,6 +706,17 @@ func (s *Service) viaMachineUnavailable(ctx context.Context, viaMachine string) 
 // resolvePurposeClient resolves purpose id's API client, applying sliding-window error-rate circuit breaking and
 // configured healthy direct-API fallback routing.
 func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, false)
+}
+
+// resolveDirectPurposeClient resolves a strictly direct-API client for purpose id (never CLI model.run) from a
+// single model/config snapshot. Unconfigured or launcher-backed bindings return (nil, zero, nil) BEFORE acquiring
+// any circuit-breaker half-open probe, avoiding TOCTOU races and leaked probes.
+func (s *Service) resolveDirectPurposeClient(ctx context.Context, id, operation string) (*ai.Client, ai.Config, error) {
+	return s.resolvePurposeClientMode(ctx, id, operation, true)
+}
+
+func (s *Service) resolvePurposeClientMode(ctx context.Context, id, operation string, directOnly bool) (*ai.Client, ai.Config, error) {
 	b, err := s.resolveModel(ctx, id)
 	if err != nil {
 		return nil, ai.Config{}, err
@@ -683,6 +724,9 @@ func (s *Service) resolvePurposeClient(ctx context.Context, id, operation string
 	c, err := s.apiConfig(ctx, b)
 	if err != nil {
 		return nil, ai.Config{}, err
+	}
+	if directOnly && (!c.Configured() || c.RunLauncher != "") {
+		return nil, ai.Config{}, nil
 	}
 	primaryModel := cmp.Or(c.Model, b.Model)
 	primaryKey := purposeHealthKey{Purpose: id, Provider: b.Provider, Model: primaryModel}

@@ -1053,17 +1053,6 @@ nonisolated final class ReplyLayout: NSLayoutManager {
     }
 }
 
-/// What is behind the words' blocks (a code block's background, a quote's bar, a rule), under the text view's
-/// selection highlight (`LiftUITextView.behind`).
-final class ReplyBlocksView: UIView {
-    weak var layout: ReplyLayout?
-
-    override func draw(_ rect: CGRect) {
-        guard let layout, let container = layout.textContainers.first else { return }
-        for (block, lines) in layout.blocks() { block.draw(lines: lines, x: 0, width: container.size.width) }
-    }
-}
-
 /// A line of the selection's highlight (`LiftUITextView.selectionRects(for:)`).
 /// Puts each line of a text view where `targets` says its baseline goes (by the line's first glyph); the rest as laid out.
 nonisolated final class LineSnap: NSObject, NSLayoutManagerDelegate {

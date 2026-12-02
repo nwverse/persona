@@ -568,9 +568,13 @@ func scriptText(path, home string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	shown := path
-	if rel, err := filepath.Rel(home, path); err == nil && home != "" && !strings.HasPrefix(rel, "..") {
-		shown = "~/" + filepath.ToSlash(rel)
+	return "# " + scriptShown(path, home) + "\n" + redactSecrets(strings.TrimSpace(head)), nil
+}
+
+// scriptShown is a wrapper script's path as the apps show it: from "~" under home.
+func scriptShown(path, home string) string {
+	if rel, err := filepath.Rel(home, path); err == nil && home != "" && path != "" && !strings.HasPrefix(rel, "..") {
+		return "~/" + filepath.ToSlash(rel)
 	}
-	return "# " + shown + "\n" + redactSecrets(strings.TrimSpace(head)), nil
+	return path
 }

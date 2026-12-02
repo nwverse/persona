@@ -27,6 +27,9 @@ export struct AssistantMessage {
   @Event onOpenFile: (path: string) => void = (_path: string) => {};
   @Event onLink: (address: string) => void = () => {};
   @Event onOpenResource: (row: ResourceRow) => void = () => {};
+  @Event onQuoteSelection: (text: string) => void = () => {};
+  @Event onCreateTodoSelection: (text: string) => void = () => {};
+  @Event onReadAloudSelection: (text: string) => void = () => {};
   @Local parts: BoundRow<AssistantMessagePart>[] = [];
   @Local item: Record<string, Object> = {};
   private partsOwner: ClientModel | undefined;
@@ -61,7 +64,9 @@ export struct AssistantMessage {
         if (part.value.cardKey) AssistantViewCard({ model: this.model, feed: this.feed, item: this.item, cardKey: part.value.cardKey,
           active: this.active && this.model.connected, onLink: (address: string) => this.onLink(address), onOpenResource: (address: string) => this.openResource(address) })
         else if (part.value.text) MarkdownText({ streaming:this.streaming && index === this.parts.length - 1, transcript: true, chatReply: true, documents:this.documents, narration:this.message.narration, text: part.value.text, mediaModel:this.model, mediaActive:this.active, mediaWidth:this.mediaWidth,
-          mediaTarget:this.message.ownerTarget, messageId:this.message.id, onPreview:this.onPreview, onEditImage:this.onEditImage, workspaceRoot:this.workspaceRoot, onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address) })
+          mediaTarget:this.message.ownerTarget, messageId:this.message.id, onPreview:this.onPreview, onEditImage:this.onEditImage, workspaceRoot:this.workspaceRoot, onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address),
+          onQuoteSelection: (text: string) => this.onQuoteSelection(text), onCreateTodoSelection: (text: string) => this.onCreateTodoSelection(text),
+          onReadAloudSelection: (text: string) => this.onReadAloudSelection(text) })
       }, (part: BoundRow<AssistantMessagePart>) => part.key)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }

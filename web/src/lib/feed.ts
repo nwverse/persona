@@ -12,11 +12,11 @@ import type { AssistantView, ViewAction } from "./extension-wire";
 import { isResumed } from "./reconnect";
 import type { TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
-import type { PlanStartView } from "./plan-start-wire";
-import { deleteTodo, type Todo, type TodoAsk } from "./todos";
+import type { PlanStartView, PlanTaskCoveredBy } from "./plan-start-wire";
+import { deleteTodo, type TaskResultReport, type Todo, type TodoAsk } from "./todos";
 import { getInbox, itemPath } from "./inbox";
 import { closePanel, getPanel } from "./panel";
-import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
+import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, sameManager, stampedHeaders } from "./manager-choice";
 import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } from "./turns";
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
@@ -88,6 +88,15 @@ export interface PlanTask {
   schedule_title?: string;
   /** Hub-owned candidate selection metadata for multi-candidate tiers; absent on older hubs. */
   dispatch?: PlanTaskDispatch;
+  /** Recorded coverage attribution when skipped or auto-reconciled because an existing to-do covers the work. */
+  covered_by?: PlanTaskCoveredBy;
+  /** Whether this task was skipped or automatically covered on start/reconciliation. */
+  skipped?: boolean;
+}
+
+export interface PlanStartOptions {
+  skipIndices?: number[];
+  allowOverlapIndices?: number[];
 }
 
 export interface TaskPlan {
@@ -98,6 +107,7 @@ export interface TaskPlan {
   conversation: string;
   tasks: PlanTask[];
   state: "open" | "started" | "dismissed";
+  resolution?: "covered";
   created_at?: string;
   /** On an open plan: the rule the hub suggests once the owner started this kind of task three times (#4929,
    *  lib/rule-suggestion.ts). Filled in where the plan is read, never stored with it; absent from an older hub. */
@@ -260,6 +270,27 @@ export function feedNotice(it: FeedItem): string | undefined {
  *  it is drawn folded as Persona's (`SentLine`), never as the user's bubble. What the user sent has no `from`. */
 export function sentByPersona(it: FeedItem): boolean {
   return it.kind === "routed" && it.body?.from === "assistant";
+}
+
+/** `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
+ *  reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact
+ *  expandable capsule like `answered`, never as a right-aligned user bubble. */
+export function relayedAnswer(it: FeedItem): boolean {
+  return it.kind === "routed" && it.body?.from !== "assistant" && it.body?.relay === "answer";
+}
+
+/** Concise single-line label for a relayed answer (`routed` with `relay: "answer"`): uses the server's structured
+ *  `answer` field when present, and falls back in a language-agnostic way for historical records that only carry the
+ *  third-person prompt `text` (whose first non-empty line ends with `:` / `：` followed by the chosen option or reply). */
+export function relayedAnswerSummary(it: FeedItem): string | undefined {
+  const answer = field(it, "answer")?.trim();
+  if (answer) return answer;
+  const text = field(it, "text");
+  if (!text) return undefined;
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return undefined;
+  if (lines.length >= 2 && /[:：]$/.test(lines[0])) return lines[1];
+  return lines[0];
 }
 
 /** How long after its task's card a message of Persona's counts as the card's hand-off: agent_send with a task writes the
@@ -663,22 +694,41 @@ export function conversationHeaders(conversation: string): Record<string, string
 
 /** Starts an open plan. `scheduleGrant` (#8045): the owner lets the scheduled task whose run planned it start this kind
  *  of task by itself from now on; sent only when ticked, so a hub before it never sees the key. */
-export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false) {
+export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false, options?: PlanStartOptions): Promise<TaskPlan | undefined> {
   if (st.busy[plan.id]) return;
   set({ busy: { ...st.busy, [plan.id]: true } });
   try {
-    const json = { tasks: edits, remember, ...(scheduleGrant ? { schedule_grant: true } : {}) };
+    const skipIndices = options?.skipIndices?.length ? options.skipIndices : undefined;
+    const allowOverlapIndices = options?.allowOverlapIndices?.length ? options.allowOverlapIndices : undefined;
+    const json = {
+      tasks: edits,
+      remember,
+      ...(scheduleGrant ? { schedule_grant: true } : {}),
+      ...(skipIndices ? { skip_indices: skipIndices } : {}),
+      ...(allowOverlapIndices ? { allow_overlap_indices: allowOverlapIndices } : {}),
+    };
     const path = `/task-plans/${enc(plan.id)}`;
     const headers = conversationHeaders(plan.conversation);
-    const res = await api<{ plan: TaskPlan }>(`${path}/start`, { method: "POST", json, headers }).catch(async (err) => {
+    const res = await api<{ plan: TaskPlan; auto_covered?: boolean }>(`${path}/start`, { method: "POST", json, headers }).catch(async (err) => {
+      if (err instanceof ApiError && err.code === "plan_overlap") {
+        const bodyPlan = err.body.plan;
+        if (bodyPlan && typeof bodyPlan === "object" && typeof (bodyPlan as TaskPlan).id === "string" && Array.isArray((bodyPlan as TaskPlan).tasks)) {
+          const updated = bodyPlan as TaskPlan;
+          planRevisions.set(updated.id, ++feedRevision);
+          set({ plans: { ...st.plans, [updated.id]: { ...updated, manager: plan.manager } } });
+        }
+        throw err;
+      }
       // An older hub can refuse a delayed tap, or the response can be lost after admission.
       const current = await api<{ plan: TaskPlan }>(path, { headers }).catch(() => undefined);
-      if (current?.plan?.state !== "started") throw err;
-      return current;
+      const settled = current?.plan?.state === "started" || (current?.plan?.state === "dismissed" && current?.plan?.resolution === "covered");
+      if (!settled) throw err;
+      return current!;
     });
     planRevisions.set(res.plan.id, ++feedRevision);
     set({ plans: { ...st.plans, [res.plan.id]: { ...res.plan, manager: plan.manager } } });
     void refreshTodos();
+    return res.plan;
   } finally {
     set({ busy: { ...st.busy, [plan.id]: false } });
   }
@@ -698,6 +748,29 @@ export async function dismissPlan(plan: TaskPlan) {
 
 /** The busy key of a task's "Retry" (busy is keyed by plan id otherwise). */
 export const retryKey = (todoId: string) => `retry:${todoId}`;
+
+export const sendResultKey = (todo: Todo) => `send-result:${todo.manager ?? ""}:${todo.id}:${todo.result_report?.id}`;
+
+export async function sendTaskResult(todo: Todo) {
+  const result = todo.result_report;
+  const key = sendResultKey(todo);
+  if (!result?.can_send || st.busy[key]) return;
+  set({ busy: { ...st.busy, [key]: true } });
+  try {
+    const next = await api<TaskResultReport>(`/todos/${enc(todo.id)}/send-result`, {
+      method: "POST", headers: itemHeaders(todo.manager), json: { result_id: result.id },
+    });
+    const current = getState().todos.find((item) => item.id === todo.id && sameManager(item.manager, todo.manager));
+    if (current?.result_report?.id === result.id && current.result_report.state === result.state) {
+      putTodo({ ...current, result_report: next });
+    }
+  } finally {
+    const busy = { ...st.busy };
+    delete busy[key];
+    set({ busy });
+    void refreshTodos();
+  }
+}
 
 /**
  * "Retry" on a task whose agent did not start (#1396): the hub starts the same task again (its plan's machine, directory,
