@@ -81,6 +81,38 @@ function etagMatches(header, etag, allowWeak) {
   return false;
 }
 
+function uploadedMillis(object) {
+  return object.uploaded instanceof Date ? Math.floor(object.uploaded.getTime() / 1000) * 1000 : NaN;
+}
+
+// RFC 9110 §13.2.2 evaluation for conditional HEAD requests against R2 head metadata.
+// Returns 412, 304, or 0 when all preconditions pass.
+function headPreconditionStatus(headers, object) {
+  const ifMatch = headers.get("if-match");
+  if (ifMatch !== null) {
+    if (!etagMatches(ifMatch, object.httpEtag, false)) return 412;
+  } else {
+    const ius = headers.get("if-unmodified-since");
+    if (ius !== null) {
+      const since = Date.parse(ius);
+      const uploaded = uploadedMillis(object);
+      if (!Number.isNaN(since) && !Number.isNaN(uploaded) && uploaded > since) return 412;
+    }
+  }
+  const ifNoneMatch = headers.get("if-none-match");
+  if (ifNoneMatch !== null) {
+    if (etagMatches(ifNoneMatch, object.httpEtag, true)) return 304;
+  } else {
+    const ims = headers.get("if-modified-since");
+    if (ims !== null) {
+      const since = Date.parse(ims);
+      const uploaded = uploadedMillis(object);
+      if (!Number.isNaN(since) && !Number.isNaN(uploaded) && uploaded <= since) return 304;
+    }
+  }
+  return 0;
+}
+
 // RFC 9110 §13.2.2 order for unmet GET preconditions when R2 returns metadata without a body.
 function preconditionStatus(headers, object) {
   const ifMatch = headers.get("if-match");
@@ -90,7 +122,7 @@ function preconditionStatus(headers, object) {
     const ius = headers.get("if-unmodified-since");
     if (ius !== null) {
       const since = Date.parse(ius);
-      const uploaded = object.uploaded instanceof Date ? Math.floor(object.uploaded.getTime() / 1000) * 1000 : NaN;
+      const uploaded = uploadedMillis(object);
       if (!Number.isNaN(since) && (Number.isNaN(uploaded) || uploaded > since)) return 412;
     }
   }
@@ -121,6 +153,8 @@ async function serveDownload(request, env, name, version) {
   headers.set("accept-ranges", "bytes");
   headers.set("cache-control", "public, max-age=0, must-revalidate");
   if (request.method === "HEAD") {
+    const status = headPreconditionStatus(request.headers, object);
+    if (status) return new Response(null, { status, headers });
     headers.set("content-length", String(object.size));
     return new Response(null, { status: 200, headers });
   }

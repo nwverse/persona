@@ -753,8 +753,8 @@ export struct MarkdownText {
               .maxLines(1)
           }
         }
-          .height(26)
-          .padding({ left: 9, right: 9 })
+          .constraintSize({ minHeight: 26 })
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
           .backgroundColor(this.isCodeWrapped(blockKey)
             ? this.effectiveSelection()
             : this.effectivePressOverlay())
@@ -783,8 +783,8 @@ export struct MarkdownText {
               .maxLines(1)
           }
         }
-          .height(26)
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: 26 })
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .backgroundColor(this.copiedCodeKey === blockKey
             ? this.effectiveUnreadWash()
             : this.effectivePressOverlay())

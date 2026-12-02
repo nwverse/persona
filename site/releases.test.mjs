@@ -142,7 +142,7 @@ function fakeEdge(handler) {
     async put(key, res) { store.set(String(key), res.clone()); },
   } };
   globalThis.fetch = async (url, init) => { calls.push({ url: String(url), init }); return handler(String(url), init); };
-  return { calls, restore() { globalThis.caches = saved.caches; globalThis.fetch = saved.fetch; } };
+  return { calls, store, restore() { globalThis.caches = saved.caches; globalThis.fetch = saved.fetch; } };
 }
 
 test("/releases/data.json reads GitHub once while fresh and serves only metadata", async (t) => {
@@ -205,6 +205,37 @@ test("a stale copy outlives GitHub, marked; with no copy the route answers 503",
   assert.equal(none.status, 503);
   assert.equal(none.headers.get("cache-control"), "no-store");
   assert.equal((await none.json()).releases_page, "https://github.com/nwverse/persona/releases");
+});
+
+test("/releases/data.json ignores malformed cached entries and cancels non-OK upstream bodies", async (t) => {
+  let fail = false;
+  let cancelled = 0;
+  const edge = fakeEdge(() => {
+    if (!fail) return Response.json([release("v0.3.0")]);
+    const body = new ReadableStream({
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 });
+    return new Response(body, { status: 502 });
+  });
+  t.after(edge.restore);
+
+  assert.equal((await get()).status, 200);
+  const [cacheKey] = [...edge.store.keys()];
+
+  // Malformed cached entry with a fresh timestamp must be ignored so upstream refreshes it.
+  edge.store.set(cacheKey, Response.json({ fetched_at: new Date().toISOString() }));
+  const refreshed = await get();
+  assert.equal(refreshed.status, 200);
+  assert.equal((await refreshed.json()).latest, "v0.3.0");
+  assert.equal(edge.calls.length, 2);
+
+  // With a malformed cached entry and a failing upstream, respond 503 and cancel the unread error body.
+  fail = true;
+  edge.store.set(cacheKey, Response.json({ fetched_at: new Date().toISOString(), releases: "bad" }));
+  const unavailable = await get();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get("cache-control"), "no-store");
+  assert.equal(cancelled, 1, "non-OK upstream response body must be cancelled");
 });
 
 test("a new release replaces the old copy after it expires, without a site deployment", async (t) => {

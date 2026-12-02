@@ -182,10 +182,15 @@ export struct PhoneChatForwardPicker {
             .maxFontScale(Tokens.typeMaxScale('navTitle'))
             .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%').textAlign(TextAlign.Center)
           this.closeControl(40,tr('close'),'forward.cancel',()=>this.state.cancelPicker())
-        }.width('100%').height(44)
+        }.width('100%').constraintSize({minHeight:44})
       }
       Row({space:10}){
-        Search({value:this.state.query,placeholder:tr('chat_forward_search'),controller:this.searchField}).height(44).layoutWeight(1)
+        Search({value:this.state.query,placeholder:tr('chat_forward_search'),controller:this.searchField})
+          .textFont({size:Tokens.cappedFontVp('bodyUi',this.env.fontScale,this.env.isCompactSlab)})
+          .placeholderFont({size:Tokens.cappedFontVp('bodyUi',this.env.fontScale,this.env.isCompactSlab)})
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .constraintSize({minHeight:44}).layoutWeight(1)
           .onEditChange((editing:boolean)=>{if(editing){this.editingSearch=true;this.state.expanded=true;}})
           .onChange((v:string)=>{this.state.query=v;if(v)this.state.expanded=true;}).id('forward.search')
         if(this.editingSearch){

@@ -215,8 +215,16 @@ class PublisherSetupTests(unittest.TestCase):
             client = MagicMock()
             client.open_sftp.return_value.__enter__.return_value = sftp
             stdout, stderr = MagicMock(), Mock()
+            channel = Mock()
+            channel.recv_ready.return_value = False
+            channel.recv_stderr_ready.return_value = False
+            channel.eof_received = True
+            channel.closed = True
+            channel.exit_status_ready.return_value = True
+            channel.recv_exit_status.return_value = 0
+            stdout.channel = channel
+            stderr.channel = channel
             stdout.__iter__.return_value = iter(())
-            stdout.channel.recv_exit_status.return_value = 0
             stderr.read.return_value = b''
             client.exec_command.return_value = Mock(), stdout, stderr
             connect = Mock(return_value=(client, None))
@@ -252,6 +260,156 @@ class PublisherSetupTests(unittest.TestCase):
                 connect, client = self.last
                 connect.assert_not_called()
                 client.exec_command.assert_not_called()
+
+    def test_main_drains_ssh_streams_with_collect_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / 'runtime'
+            runtime.mkdir()
+            config = root / 'config.json'
+            config.write_text(json.dumps({'credentials_command': ['credentials'],
+                                          'remote_root': str(runtime), 'timeout': 30}))
+            (root / 'artifact.gz').write_bytes(b'fixture')
+            (root / 'latest.json').write_text(json.dumps({
+                'build': 1, 'files': {'linux-amd64': {'name': 'artifact.gz'}}}))
+            sftp = Mock()
+            sftp.lstat.side_effect = lambda path: Path(path).lstat()
+            sftp.normalize.side_effect = lambda path: str(Path(path).resolve(strict=True))
+            sftp.mkdir.side_effect = lambda path, mode: Path(path).mkdir(mode=mode)
+
+            class FakeChannel:
+                def __init__(self, out_chunks, err_chunks, code):
+                    self._out = list(out_chunks)
+                    self._err = list(err_chunks)
+                    self._code = code
+                    self.eof_received = True
+                    self.closed = True
+
+                def recv_ready(self):
+                    return bool(self._out)
+
+                def recv(self, _n):
+                    return self._out.pop(0)
+
+                def recv_stderr_ready(self):
+                    return bool(self._err)
+
+                def recv_stderr(self, _n):
+                    return self._err.pop(0)
+
+                def exit_status_ready(self):
+                    return True
+
+                def recv_exit_status(self):
+                    return self._code
+
+            def run_with_channel(channel):
+                client = MagicMock()
+                client.open_sftp.return_value.__enter__.return_value = sftp
+                stdout, stderr = MagicMock(), Mock()
+                stdout.channel = channel
+                stderr.channel = channel
+                stdout.__iter__.side_effect = AssertionError('must use collect_output instead of blocking on stdout')
+                stderr.read.side_effect = AssertionError('must use collect_output instead of blocking on stderr')
+                client.exec_command.return_value = Mock(), stdout, stderr
+                with patch('sys.argv', ['publisher', '--config', str(config), '--artifact-dir', directory]), \
+                        patch.object(publisher, 'connect_publisher', return_value=(client, None)):
+                    publisher.main()
+
+            run_with_channel(FakeChannel([b'{"phase":"confirmed"}\n'], [b'diagnostic\n'], 0))
+            with self.assertRaisesRegex(RuntimeError, 'exited 7'):
+                run_with_channel(FakeChannel([], [b'remote error\n'], 7))
+
+    def test_http_connect_status_line_validation(self):
+        credentials = json.dumps({'host': 'example.invalid', 'username': 'fixture',
+                                  'password': 'test-secret'}).encode()
+
+        def make_socket(response_bytes):
+            stream = iter(bytes([b]) for b in response_bytes)
+            sock = Mock()
+            sock.recv.side_effect = lambda _n: next(stream, b'')
+            return sock
+
+        # Valid RFC 9110 response with empty reason phrase must be accepted.
+        sock_ok = make_socket(b'HTTP/1.1 200\r\n\r\n')
+        client = Mock()
+        with patch.object(publisher.subprocess, 'check_output', return_value=credentials), \
+                patch.object(publisher.paramiko, 'SSHClient', return_value=client), \
+                patch.object(publisher.socket, 'create_connection', return_value=sock_ok), \
+                patch.object(publisher.time, 'sleep'):
+            connected, used_sock = publisher.connect_publisher({
+                'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
+        self.assertIs(connected, client)
+        self.assertIs(used_sock, sock_ok)
+
+        # Non-200 status whose reason phrase contains " 200 " must be rejected.
+        socks_bad = [make_socket(b'HTTP/1.1 502 Upstream 200 error\r\n\r\n') for _ in range(3)]
+        client_bad = Mock()
+        with patch.object(publisher.subprocess, 'check_output', return_value=credentials), \
+                patch.object(publisher.paramiko, 'SSHClient', return_value=client_bad), \
+                patch.object(publisher.socket, 'create_connection', side_effect=socks_bad), \
+                patch.object(publisher.time, 'sleep'):
+            with self.assertRaisesRegex(OSError, 'refused CONNECT'):
+                publisher.connect_publisher({
+                    'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
+        client_bad.connect.assert_not_called()
+        for sock in socks_bad:
+            sock.close.assert_called()
+
+    def test_empty_port_defaults_to_22_and_ipv6_host_is_bracketed(self):
+        def make_socket():
+            stream = iter(bytes([b]) for b in b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            sock = Mock()
+            sock.recv.side_effect = lambda _n: next(stream, b'')
+            return sock
+
+        fields = [{'id': 'host', 'value': 'example.invalid'},
+                  {'id': 'port', 'value': ''},
+                  {'id': 'username', 'value': 'fixture'},
+                  {'id': 'password', 'value': 'test-secret'}]
+        sock = make_socket()
+        client = Mock()
+        with patch.object(publisher.subprocess, 'check_output',
+                          return_value=json.dumps({'fields': fields}).encode()), \
+                patch.object(publisher.paramiko, 'SSHClient', return_value=client), \
+                patch.object(publisher.socket, 'create_connection', return_value=sock):
+            publisher.connect_publisher({
+                'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
+        sock.sendall.assert_called_once_with(b'CONNECT example.invalid:22 HTTP/1.1\r\nHost: example.invalid:22\r\n\r\n')
+        self.assertEqual(client.connect.call_args.kwargs['port'], 22)
+
+        sock6 = make_socket()
+        client6 = Mock()
+        ipv6_creds = json.dumps({'host': '::1', 'username': 'fixture', 'password': 'test-secret'}).encode()
+        with patch.object(publisher.subprocess, 'check_output', return_value=ipv6_creds), \
+                patch.object(publisher.paramiko, 'SSHClient', return_value=client6), \
+                patch.object(publisher.socket, 'create_connection', return_value=sock6):
+            publisher.connect_publisher({
+                'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
+        sock6.sendall.assert_called_once_with(b'CONNECT [::1]:22 HTTP/1.1\r\nHost: [::1]:22\r\n\r\n')
+
+    def test_invalid_host_port_and_json_shapes_fail_before_connecting(self):
+        bad_creds = (
+            [],
+            {'host': 'example.invalid\r\nX-Injected: 1', 'username': 'fixture', 'password': 'secret'},
+            {'host': 'bad host', 'username': 'fixture', 'password': 'secret'},
+            {'host': '', 'username': 'fixture', 'password': 'secret'},
+            {'host': 'example.invalid', 'port': 0, 'username': 'fixture', 'password': 'secret'},
+            {'host': 'example.invalid', 'port': 70000, 'username': 'fixture', 'password': 'secret'},
+            {'host': 'example.invalid', 'port': True, 'username': 'fixture', 'password': 'secret'},
+            {'host': 'example.invalid', 'username': '', 'password': 'secret'},
+        )
+        for payload in bad_creds:
+            with self.subTest(payload=payload), \
+                    patch.object(publisher.subprocess, 'check_output', return_value=json.dumps(payload).encode()), \
+                    patch.object(publisher.paramiko, 'SSHClient') as client, \
+                    patch.object(publisher.socket, 'create_connection') as conn, \
+                    patch.object(publisher.time, 'sleep'):
+                with self.assertRaises(ValueError):
+                    publisher.connect_publisher({
+                        'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
+                client.assert_not_called()
+                conn.assert_not_called()
 
 
 if __name__ == '__main__':

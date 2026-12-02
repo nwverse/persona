@@ -132,6 +132,8 @@ export struct StarredMessagesSheet {
         .layoutWeight(1)
         .constraintSize({ minHeight: Tokens.controlCompact })
         .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.secondary)
         .backgroundColor(Color.Transparent)
@@ -301,7 +303,7 @@ export struct StarredMessagesSheet {
           .fontColor(Colors.secondary)
       }
 
-      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
         if (!this.unavailableIds.includes(star.id) && isVerifiedStarSource(star)) {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Tokens.spaceXs }) {

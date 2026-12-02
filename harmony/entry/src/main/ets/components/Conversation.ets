@@ -2655,7 +2655,14 @@ export struct Conversation {
           onQuoteText: (text: string) => this.quoteTextFromImage(text),
           onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
       }, (path: string, index: number) => this.imageKey(entry.item.message!, 'path', path, index))
-      ForEach(entry.item.message!.filePaths, (path: string) => { Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL }).height(Tokens.touch).onClick(() => this.onOpenFile(path)) }, (path: string) => path)
+      ForEach(entry.item.message!.filePaths, (path: string) => {
+        Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .constraintSize({ minHeight: Tokens.touch })
+          .onClick(() => this.onOpenFile(path))
+      }, (path: string) => path)
       if (entry.item.message!.imageId && entry.item.message!.ownerTarget === this.model.target()) TranscriptImage({ model: this.model, itemId: entry.item.message!.imageId, active: this.active,
         sourceKey: this.imageKey(entry.item.message!, 'item', entry.item.message!.imageId), galleryEntries: this.imageGallery,
         galleryIndex: this.imageIndex(entry.item.message!, 'item', entry.item.message!.imageId), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
@@ -2852,9 +2859,15 @@ export struct Conversation {
         .fontColor(Colors.secondary).constraintSize({ maxWidth: '100%' }).id('chat.held.update.' + message.held!.id)
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End }) {
         if (this.model.offersHeldAction(message, true)) Button(tr('retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .constraintSize({ minHeight: Tokens.touch, minWidth: Tokens.touch }).enabled(this.model.canActOnHeld(message, true))
           .onClick(() => this.model.actOnHeld(message, true, () => this.sendCurrent())).id('chat.held.retry.' + message.held!.id)
         if (this.model.offersHeldAction(message, false)) Button(tr('cancel')).buttonStyle(ButtonStyleMode.TEXTUAL)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .constraintSize({ minHeight: Tokens.touch, minWidth: Tokens.touch }).enabled(this.model.canActOnHeld(message, false))
           .onClick(() => this.confirmHeldDelete(message)).id('chat.held.cancel.' + message.held!.id)
       }.width('100%')
@@ -3037,7 +3050,11 @@ export struct Conversation {
       }
       if (this.model.unresolvedWrites.length) {
         Row({ space: Tokens.gap }) {
-          Text(tr('result_unknown')).layoutWeight(1)
+          Text(tr('result_unknown'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .layoutWeight(1)
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => this.model.reconcileWrites())
           if (this.model.unresolvedWrites.some((record) => record.state === 'unknown' && !record.requiresReceipt))
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => { const record = this.model.unresolvedWrites.find((item) => item.state === 'unknown' && !item.requiresReceipt); if (record) this.confirmChecked(record.id); })
@@ -3870,6 +3887,8 @@ export struct Conversation {
                 .keyboardAppearance(this.environment.dark ? KeyboardAppearance.DARK_IMMERSIVE : KeyboardAppearance.LIGHT_IMMERSIVE)
                 .maxLength(Tokens.maxMessage).width('100%')
                 .fontSize(this.expandedComposer() ? String(this.readingSize.points) + 'vp' : Tokens.body)
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
                 .placeholderFont({size:String(this.restingSize.promptPoints) + 'vp'})
                 .fontColor(Colors.ink).placeholderColor(Color.Transparent).caretColor(Colors.action).backgroundColor(Color.Transparent)
                 .lineHeight(this.expandedComposer() ? String(this.readingSize.advance) + 'vp' : String(Tokens.lineHeight) + 'fp')

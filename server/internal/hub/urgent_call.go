@@ -143,9 +143,13 @@ func (p *Pusher) ringCall(ctx context.Context, manager string, call assistantwir
 	if len(phones) == 0 {
 		return assistantwire.CallRingResult{Reason: assistantwire.CallNoPhone}
 	}
-	payload := map[string]any{"urgent_call": map[string]any{
+	ring := map[string]any{
 		"id": call.ID, "title": call.Title, "manager": manager, "conversation_id": call.ConversationID, "attempt": call.Attempt,
-	}}
+	}
+	if call.Kind != "" {
+		ring["kind"] = call.Kind // an app from before #19127 ignores it and shows the call as urgent
+	}
+	payload := map[string]any{"urgent_call": ring}
 	if p.hubID != nil {
 		payload["hub_id"] = p.hubID()
 	}

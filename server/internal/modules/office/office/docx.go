@@ -62,10 +62,15 @@ func Docx(src []byte, dir, title string) ([]byte, error) {
 	return pack(parts)
 }
 
+type orderedList struct {
+	level int
+	start int
+}
+
 type docxWriter struct {
 	rels      rels
 	media     []*picture
-	ordered   []int // the first number of each numbered list, by its num id - 2
+	ordered   []orderedList // the nesting level and first number of each numbered list, by its num id - 2
 	numOf     map[int]int
 	pageBreak bool // the next paragraph starts a page (---)
 }
@@ -115,7 +120,7 @@ func (d *docxWriter) num(b block) int {
 	if n, ok := d.numOf[b.list]; ok {
 		return n
 	}
-	d.ordered = append(d.ordered, max(b.start, 1))
+	d.ordered = append(d.ordered, orderedList{level: min(b.level, 8), start: max(b.start, 1)})
 	d.numOf[b.list] = len(d.ordered) + 1
 	return d.numOf[b.list]
 }
@@ -290,13 +295,13 @@ func (d *docxWriter) numbering() string {
 	}
 	b.WriteString(`</w:abstractNum>`)
 	// A numbered list each, starting at its own first number (a startOverride is lost on some viewers).
-	for n, start := range d.ordered {
+	for n, ol := range d.ordered {
 		fmt.Fprintf(&b, `<w:abstractNum w:abstractNumId="%d"><w:multiLevelType w:val="hybridMultilevel"/>`, n+1)
 		for i := range 9 {
 			fmtName := []string{"decimal", "lowerLetter", "lowerRoman"}[i%3]
 			first := 1
-			if i == 0 {
-				first = start
+			if i == ol.level {
+				first = ol.start
 			}
 			fmt.Fprintf(&b, `<w:lvl w:ilvl="%d"><w:start w:val="%d"/><w:numFmt w:val="%s"/><w:lvlText w:val="%%%d."/><w:lvlJc w:val="left"/>`+
 				`<w:pPr><w:ind w:left="%d" w:hanging="360"/></w:pPr></w:lvl>`, i, first, fmtName, i+1, 720*(i+1))

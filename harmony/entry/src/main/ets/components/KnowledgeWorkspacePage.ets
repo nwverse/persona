@@ -634,6 +634,7 @@ export struct KnowledgeWorkspacePage {
     Search({value:this.workspace.query,placeholder:tr(meetings ? 'phone_record_search' : 'kb_search_profiles')})
       .textFont({size:Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact())})
       .placeholderFont({size:Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact())})
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
       .maxFontScale(Tokens.typeMaxScale('bodyUi'))
       .constraintSize({minHeight:this.landingMenu ? PhoneStyle.formSize(44,58,this.environment.fontScale) : Math.max(44,Math.ceil(28*Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(17)))+10)})
       .margin({top:this.landingMenu ? 0 : 8,bottom:this.landingMenu ? 0 : 8})
@@ -1278,7 +1279,7 @@ export struct KnowledgeWorkspacePage {
       Row({space:12}) {
         Stack() { SymbolGlyph(Symbols.check).fontSize('11vp').fontColor([Color.White]) }
           .width(20).height(20).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.positive)
-        Text(tr('recording_facts_deleted')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
+        Text(tr('recording_facts_deleted')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
           .fontColor(Colors.ink).maxLines(3).flexShrink(1)
         Button({type:ButtonType.Normal}) {
           Text(tr('ks_undo')).fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
@@ -1300,12 +1301,12 @@ export struct KnowledgeWorkspacePage {
         Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]) }
           .height(44).width(44).padding(0).backgroundColor(Colors.control)
           .accessibilityText(tr('close')).enabled(!this.workspace.busy).onClick(() => this.facts.close()).id('knowledge.facts.cancel')
-        Text(tr('phone_kb_confirmed')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+        Text(tr('phone_kb_confirmed')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
           .fontColor(Colors.ink).textAlign(TextAlign.Center).layoutWeight(1).maxLines(2)
         Button({type:ButtonType.Capsule}) {
           if (this.workspace.busy) LoadingProgress().width(19).height(19).color(Colors.link)
-          else Text(tr('save')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600).fontColor(this.factsChanged() ? Colors.link : Colors.secondary)
-        }.height(44).constraintSize({minWidth:50}).padding({left:9,right:9}).backgroundColor(Colors.control)
+          else Text(tr('save')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600).fontColor(this.factsChanged() ? Colors.link : Colors.secondary)
+        }.constraintSize({minWidth:50,minHeight:44}).padding({left:9,right:9}).backgroundColor(Colors.control)
           .enabled(this.workspace.supportsExpectedPinned && !this.workspace.busy && !['pending','unknown'].includes(this.workspace.writeState) && this.factsChanged())
           .onClick(() => this.submitFacts()).id('knowledge.facts.save')
       }.width('100%').constraintSize({minHeight:74}).padding({left:16,right:16,top:4,bottom:4})
@@ -1317,14 +1318,15 @@ export struct KnowledgeWorkspacePage {
             .fontColor(Colors.ink).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
             .enabled(!this.workspace.busy).onChange((v:string) => this.facts.edit(v)).id('knowledge.facts.text').onAppear(() => this.focusEmptyFacts())
           Text(tr('recording_facts_instruction').replace('{name}',this.workspace.selected.title || this.workspace.selected.id))
-            .fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary).width('100%')
+            .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary).width('100%')
             .padding({left:20,right:20,bottom:9}).id('knowledge.facts.instruction')
           if (this.facts.conflict) {
-            Text(tr('phone_facts_changed')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.needs).width('100%')
-            Text(this.facts.baseline || tr('empty')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.ink)
+            Text(tr('phone_facts_changed')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.needs).width('100%')
+            Text(this.facts.baseline || tr('empty')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.ink)
               .width('100%').padding(16).backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard).copyOption(CopyOptions.LocalDevice).id('knowledge.facts.latest')
-          } else if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).width('100%')
+          } else if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).width('100%')
           if (this.facts.baseline) Button(tr('recording_facts_delete'),{type:ButtonType.Capsule})
+            .fontSize(Tokens.typeSize('buttonPrimary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
             .width('100%').constraintSize({minHeight:52}).fontColor(Colors.danger).backgroundColor(Colors.surface)
             .enabled(!this.workspace.busy).onClick(() => { this.deleteFacts().catch(() => {}); }).id('knowledge.facts.delete')
         }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:30,bottom:32})
@@ -1444,10 +1446,10 @@ export struct KnowledgeWorkspacePage {
           Row({space:12}) {
             Stack() { SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('22vp').fontColor([Colors.secondary]) }
               .width(48).height(48).backgroundColor(Colors.control).borderRadius(Tokens.radiusCard).id('knowledge.recording.avatar')
-            Text(this.workspace.selected.title || this.workspace.selected.id).fontSize(Tokens.typeTitle).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeTitle)).fontWeight(600).fontColor(Colors.ink).layoutWeight(1).maxLines(3)
+            Text(this.workspace.selected.title || this.workspace.selected.id).fontSize(Tokens.typeTitle).minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeTitle)).fontWeight(600).fontColor(Colors.ink).layoutWeight(1).maxLines(3)
           }.width('100%')
           if (this.workspace.selected.detail) Text(this.workspace.selected.detail).fontSize(Tokens.body)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).opacity(0.85).lineHeight(String(this.recordingMetric(20.3,28.35))+'vp').width('100%').margin({top:12}).id('knowledge.recording.intro')
+            .maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).minFontScale(Tokens.typeMinScale('bodyUi')).fontColor(Colors.ink).opacity(0.85).lineHeight(String(this.recordingMetric(20.3,28.35))+'vp').width('100%').margin({top:12}).id('knowledge.recording.intro')
           Button({type:ButtonType.Capsule}) {
             Row({space:12}) {
               PhoneOutlineIcon({name:'sparkles',iconScale:this.recordingMetric(1,1.33),color:Colors.onAction})
@@ -1753,6 +1755,7 @@ export struct KnowledgeWorkspacePage {
         Column({ space: Tokens.spaceXxs }) {
           Text(item.title || item.id)
             .fontSize(Tokens.typeSecondary)
+            .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
             .fontWeight(FontWeight.Medium)
             .fontColor(item.doneAt ? Colors.secondary : Colors.ink)
@@ -1768,6 +1771,7 @@ export struct KnowledgeWorkspacePage {
             if (kbInboxLine(item)) {
               Text(kbInboxLine(item))
                 .fontSize(Tokens.typeLabel)
+                .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
                 .fontColor(Colors.secondary)
                 .maxLines(2)
@@ -1876,6 +1880,7 @@ export struct KnowledgeWorkspacePage {
             Row({ space: Tokens.spaceS }) {
               Text(debate.question)
                 .fontSize(Tokens.typeSecondary)
+                .minFontScale(Tokens.typeMinScale('secondary'))
                 .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
                 .fontWeight(FontWeight.Bold)
                 .fontColor(Colors.ink)
@@ -1893,6 +1898,7 @@ export struct KnowledgeWorkspacePage {
             if (debate.topic) {
               Text(debate.topic)
                 .fontSize(Tokens.typeLabel)
+                .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
                 .fontColor(Colors.secondary)
             }
@@ -1908,6 +1914,7 @@ export struct KnowledgeWorkspacePage {
                   Column({ space: Tokens.spaceXxs }) {
                     Text(pos.stance)
                       .fontSize(Tokens.typeCaption)
+                      .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                       .fontColor(Colors.ink)
                     if (pos.who || pos.at > 0) {
@@ -1943,11 +1950,13 @@ export struct KnowledgeWorkspacePage {
                 Column({ space: Tokens.spaceXxs }) {
                   Text(tr('knowledge_minutes_debate_outcome'))
                     .fontSize(Tokens.typeLabel)
+                    .minFontScale(Tokens.typeMinScale('label'))
                     .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.unread)
                   Text(debate.outcome.text)
                     .fontSize(Tokens.typeCaption)
+                    .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                     .fontColor(Colors.ink)
                 }
@@ -2015,6 +2024,7 @@ export struct KnowledgeWorkspacePage {
                   .fontColor([this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.onAction : Colors.ink])
                 Text(tr(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? 'read_aloud_stop' : 'read_aloud'))
                   .fontSize(Tokens.typeCaption)
+                  .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.onAction : Colors.ink)
@@ -2155,6 +2165,7 @@ export struct KnowledgeWorkspacePage {
                     .constraintSize({ minHeight: Tokens.controlBar })
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .fontSize(Tokens.typeCaption)
+                    .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                     .fontWeight(FontWeight.Medium)
                     .backgroundColor(this.transcriptBookmarksOnly ? Colors.accentWell : Colors.control)
@@ -2171,6 +2182,7 @@ export struct KnowledgeWorkspacePage {
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                   .fontSize(Tokens.typeCaption)
+                  .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
                   .fontWeight(FontWeight.Medium)
                   .backgroundColor(Colors.control)

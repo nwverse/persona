@@ -300,6 +300,10 @@ func urgentCallView(c db.UrgentCall) map[string]any {
 	if c.RuleID != "" {
 		v["rule"] = map[string]any{"id": c.RuleID, "text": c.RuleText}
 	}
+	if review := reviewOfCall(c); review != "" {
+		// A review meeting's call (#19127): the phone opens the review and walks it, for at most max_seconds.
+		v["kind"], v["review"], v["max_seconds"] = assistantwire.UrgentCallKindReview, review, reviewCallMaxSeconds
+	}
 	for k, t := range map[string]*time.Time{"rang_at": c.RangAt, "answered_at": c.AnsweredAt, "ended_at": c.EndedAt} {
 		if t != nil {
 			v[k] = *t

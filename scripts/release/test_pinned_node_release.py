@@ -31,7 +31,7 @@ class PinnedNodeTests(unittest.TestCase):
         latest['files'] = {'linux-amd64': latest['files']['linux-amd64']}
         (self.staged / 'latest.json').write_text(json.dumps(latest))
         (self.staged / 'worker-receipt.json').write_text(json.dumps(dict(
-            sha=self.manifest['commit'], build=self.manifest['build'], scope='manager', result='validated')))
+            sha=self.manifest['commit'], build=str(self.manifest['build']), scope='manager', result='validated')))
         self.rows = [dict(id='work-node', machine_uid='example-uid', node_version='old'),
                      dict(id='another-node', node_version='untouched')]
         self.calls = []
@@ -124,7 +124,7 @@ class PinnedNodeTests(unittest.TestCase):
     def test_prior_checked_or_failure_receipt_is_not_validation(self):
         for result in ('checked', 'failure', 'pending'):
             (self.staged / 'worker-receipt.json').write_text(json.dumps(dict(
-                sha=self.manifest['commit'], build=self.manifest['build'], scope='manager', result=result)))
+                sha=self.manifest['commit'], build=str(self.manifest['build']), scope='manager', result=result)))
             with self.subTest(result=result), self.assertRaises(ValueError):
                 worker.validated_artifact(self.staged, self.manifest['commit'])
 
@@ -317,11 +317,39 @@ class CandidatePinTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     worker.run_pinned_node(args, cfg)
 
-    def test_non_dict_json_and_non_int_build_raise_value_error(self):
+    def test_production_string_build_receipt_is_accepted(self):
+        # hub_release.py mints build = strftime('%Y%m%d%H%M') (a 12-digit
+        # string) and writes that same value into worker-receipt.json; the
+        # strict int guard introduced by #20346 rejected every genuine
+        # production receipt (ARK P1, merged with the regression).
+        receipt_path = self.staged / 'worker-receipt.json'
+        receipt = json.loads(receipt_path.read_text())
+        receipt['build'] = '202611070001'
+        receipt_path.write_text(json.dumps(receipt))
+        manifest = worker.validated_artifact(self.staged, self.manifest['commit'])
+        self.assertEqual(str(manifest['build']), '202611070001')
+
+    def test_integer_build_receipt_still_accepted(self):
+        # Existing fixtures and older receipts may carry the build as an int;
+        # manager_manifest normalizes both forms via str().
+        receipt_path = self.staged / 'worker-receipt.json'
+        receipt = json.loads(receipt_path.read_text())
+        receipt['build'] = 202611070001
+        receipt_path.write_text(json.dumps(receipt))
+        manifest = worker.validated_artifact(self.staged, self.manifest['commit'])
+        self.assertEqual(manifest['build'], 202611070001)
+
+    def test_non_dict_json_and_invalid_build_raise_value_error(self):
         import argparse
         original_receipt = (self.staged / 'worker-receipt.json').read_text()
-        for bad_worker_receipt in ('[]', json.dumps(dict(
-                sha=self.manifest['commit'], build=True, scope='manager', result='validated'))):
+        bad_receipts = [
+            '[]',
+            json.dumps(dict(sha=self.manifest['commit'], build=True, scope='manager', result='validated')),
+            json.dumps(dict(sha=self.manifest['commit'], build='20261107', scope='manager', result='validated')),
+            json.dumps(dict(sha=self.manifest['commit'], build='202611070001x', scope='manager', result='validated')),
+            json.dumps(dict(sha=self.manifest['commit'], build=202611070001.0, scope='manager', result='validated')),
+        ]
+        for bad_worker_receipt in bad_receipts:
             (self.staged / 'worker-receipt.json').write_text(bad_worker_receipt)
             with self.subTest(worker_receipt=bad_worker_receipt), self.assertRaises(ValueError):
                 worker.validated_artifact(self.staged, self.manifest['commit'])

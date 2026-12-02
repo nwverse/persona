@@ -165,3 +165,18 @@ func TestFromExtensionCapsKeptAccountsAndWindows(t *testing.T) {
 		t.Fatalf("extension kept windows = %d, want %d", len(res.Accounts[0].Windows), WindowsMost)
 	}
 }
+
+func TestFromExtensionKeepsExplicitWindowMinutesOverLabel(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	raw := json.RawMessage(`{"accounts":[{"provider":"claude","name":"Pool","windows":[
+		{"label":"monthly","window_minutes":44640,"used_percent":15},
+		{"label":"daily_3h","window_minutes":180,"used_percent":20}
+	]}]}`)
+	res, err := FromExtension(raw, now)
+	if err != nil || len(res.Accounts) != 1 || len(res.Accounts[0].Windows) != 2 {
+		t.Fatalf("%v %+v", err, res)
+	}
+	if got := res.Accounts[0].Windows; got[0].WindowMinutes != 44640 || got[1].WindowMinutes != 180 {
+		t.Fatalf("explicit window_minutes overwritten by label: %+v", got)
+	}
+}

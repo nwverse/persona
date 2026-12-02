@@ -241,8 +241,8 @@ export struct WorkStepTimeline {
                 Row({ space: Tokens.spaceS }) {
                   if (step.filePath) {
                     Button(tr('open'), { type: ButtonType.Capsule })
-                      .height(28)
-                      .padding({ left: 10, right: 10 })
+                      .constraintSize({ minHeight: 28 })
+                      .padding({ left: 10, right: 10, top: 4, bottom: 4 })
                       .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
                       .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('label'))
@@ -253,8 +253,8 @@ export struct WorkStepTimeline {
                   }
                   Blank().layoutWeight(1)
                   Button(tr('copy'), { type: ButtonType.Capsule })
-                    .height(28)
-                    .padding({ left: 10, right: 10 })
+                    .constraintSize({ minHeight: 28 })
+                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
                     .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
                     .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('label'))
@@ -372,8 +372,8 @@ export struct TurnChangesCard {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (this.changes.files.length > 0) {
           Button(tr('turn_changes_review'), { type: ButtonType.Capsule })
-            .height(30)
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .constraintSize({ minHeight: 30 })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 4, bottom: 4 })
             .responseRegion({ x: 0, y: -7, width: '100%', height: Tokens.controlBar })
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
