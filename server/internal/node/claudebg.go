@@ -196,8 +196,13 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			Model: n.shownModel(id, m.model), LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, st), Rev: st.Size(), AgentSurface: m.surface,
 		}
 		s.Capabilities, s.ReadOnlyReason = outsideCapabilities(c)
-		if s.Capabilities != nil && s.Capabilities.Send && n.ccPluginInput(id, c.pid) {
+		if n.ccPluginInput(id, c.pid) {
+			if s.Capabilities == nil {
+				s.Capabilities = &proto.SessionCapabilities{Read: true}
+			}
+			s.Capabilities.Send = true
 			s.Capabilities.PluginInput = true // the owner's messages go in as their input (ccplugin.go)
+			s.ReadOnlyReason = ""
 			if n.ccPluginSettingsCapable(id, c.pid) {
 				s.Capabilities.Model = proto.Bool(true)
 				s.Efforts = slices.Clone(proto.EffortLevels)
@@ -259,7 +264,7 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			} else {
 				s.AttentionReason = proto.AttentionClaudeComputer // no dialog read from a pane (yet)
 			}
-			if s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && (hasPublishedAsk || n.askingOutside(c)) {
+			if !pluginPerms && s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && (hasPublishedAsk || n.askingOutside(c)) {
 				s.AttentionReason = proto.AttentionClaudeAnswer // a message answers it (sendOutside)
 				// Its question is a card the apps answer (claudeoutside_ask.go): the answer goes as that message.
 				s.Capabilities.Approve = true
@@ -376,9 +381,9 @@ func (n *Node) outsideClaude(id string) (claudeProc, bool) {
 	return claudeProc{}, false
 }
 
-// sendOutside sends text to a session a claude outside Persona's panes has open, through its peer inbox. A verified
+// sendOutside sends text to a session a claude outside Persona's panes has open, through its plugin or peer inbox. A verified
 // owner's ordinary message to a claude in tmux is left for send's usual pane path instead; anyone else's message there
-// still needs the inbox and is refused without one, never typed. With no pane and no inbox, handled is false and the
+// still needs the inbox and is refused without one, never typed. With no plugin delivery, pane or inbox, handled is false and the
 // caller refuses the session as open elsewhere (openElsewhereRefusal). Nothing starts a second claude --resume on the
 // same transcript. A send counts once the session wrote that it took the message (peerTaken); one it did not take in
 // time — held for the person at the computer, dropped as a duplicate — is reported as not confirmed (delivered
@@ -401,13 +406,6 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 	}
 	if forced == "" && pane != "" && ownerDeliveryOf(ctx) != nil {
 		return false, nil // the owner's own words go through send's ordinary tmux-pane checks and confirmation (#5965)
-	}
-	p, has := peerOf(c)
-	if !has {
-		if pane != "" {
-			return true, refusal(peerUnsupported, peerNoInboxMsg, nil) // nobody else's words may be typed into the pane
-		}
-		return false, nil
 	}
 	if strings.HasPrefix(strings.TrimSpace(text), "/") {
 		// The inbox runs no commands (Claude Code takes a peer's message with skipSlashCommands): /exit, /model or
@@ -458,6 +456,13 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 		} else {
 			owner.as, owner.reason = deliveredRelayed, why
 		}
+	}
+	p, has := peerOf(c)
+	if !has {
+		if pane != "" {
+			return true, refusal(peerUnsupported, peerNoInboxMsg, nil) // nobody else's words may be typed into the pane
+		}
+		return false, nil
 	}
 	p.fromMode = n.peerAttest(ctx, c, id)
 	_, p.source = ctx.Value(sourceDeliveryKey{}).(string)
@@ -868,6 +873,55 @@ type paneClaudeSeen struct {
 var outsidePaneGrace = 5 * time.Second
 
 const paneClaudeForget = time.Minute
+
+// drivenClaudePane is the pane of an enabled engine whose live claude has session id open. Persona can type
+// into that pane. A desktop app and a cli with no engine pane variable are not one of these: those stay
+// open_elsewhere, and a second claude must not be resumed onto the transcript. A background daemon (kind bg)
+// is not a pane either.
+func (n *Node) drivenClaudePane(id string) (string, bool) {
+	if id == "" || paneEnvOfPID == nil {
+		return "", false
+	}
+	var refs []string
+	for _, c := range n.liveClaudes() {
+		if c.SessionID != id || c.Kind == "bg" || c.Spare || c.pid <= 0 {
+			continue
+		}
+		refs = append(refs, n.enginePaneRefs(paneEnvOfPID(c.pid))...)
+	}
+	enabled := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		kind := host.ParsePane(ref).Kind
+		if kind != "" && n.hosts != nil && n.hosts.Get(kind) != nil {
+			enabled = append(enabled, ref)
+		}
+	}
+	if len(enabled) == 0 {
+		return "", false
+	}
+	n.mu.Lock()
+	last := n.lastPanes[id]
+	current := map[string]bool{}
+	for _, agents := range n.hostAgents {
+		for _, a := range agents {
+			if a.Agent == "claude" && a.PaneID != "" {
+				current[a.PaneID] = true
+			}
+		}
+	}
+	n.mu.Unlock()
+	for _, ref := range enabled {
+		if ref == last {
+			return ref, true
+		}
+	}
+	for _, ref := range enabled {
+		if current[ref] {
+			return ref, true
+		}
+	}
+	return enabled[0], true
+}
 
 // enginePaneRefs are the panes a process's engine pane variables (enginePaneEnvs) name, as the hosts write PaneIDs.
 func (n *Node) enginePaneRefs(env map[string]string) []string {

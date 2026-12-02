@@ -108,6 +108,12 @@ type Options struct {
 	// AskPrepared retains an assistant-owned mutation through clarification. It is separate from Ask so runtime-owned
 	// coding-Agent permission cards cannot accidentally acquire a second execution path.
 	AskPrepared func(context.Context, proto.Interaction, approval.Operation) (approval.Outcome, error)
+	// SecretFillReady and ApproveSecretFill are the assistant's side of a browser fill (its secret_fill.go;
+	// browser_secrets.go here): why a computer cannot take one now (nil when it can), and its hand-off card or Always
+	// rules for the items on the site, which say who approved it ("rule", "device:<id>") or, "", the tool's answer.
+	// nil: browser_run refuses references.
+	SecretFillReady   func(ctx context.Context, machine string) error
+	ApproveSecretFill func(ctx context.Context, convMachine, session, machine, site string, items []string, card proto.SecretHandoffInput) (approvedBy, answer string, err error)
 	// AssistantMachine is where the assistant's conversations run ("" while not known).
 	AssistantMachine func() string
 	// AssistantTools are the assistant's tools now (a connector's tool may not shadow one).
@@ -171,6 +177,7 @@ type Manager struct {
 	githubExt        githubExtREST
 	media            mediaCache
 	avatars          *remoteimage.Fetcher // the avatars route's (avatars.go)
+	mapTiles         *mapTiles            // the map tiles routes' (map_tiles.go)
 	recalls          recallLocks
 	extensions       *extensions
 	hostCLIMu        sync.Mutex
@@ -272,6 +279,7 @@ func New(opts Options) *Manager {
 	h.extTokens.dropped = h.tellHubDropped
 	h.droppedWait = time.Second
 	h.avatars = newAvatars(cfg.dir, h.avatarDoH, opts.Logf)
+	h.mapTiles = newMapTiles(cfg, h.avatarDoH, opts.Logf)
 	return h
 }
 
@@ -410,7 +418,22 @@ func (h *Manager) approveCardWithClass(ctx context.Context, by asker, tool, summ
 		ToolInput: input, SessionTitle: "Persona", Cwd: h.askerCwd(by), DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: private,
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC(),
 	}
+	var (
+		followRule connector.UserRule
+		canFollow  bool
+	)
+	if !private {
+		followRule, canFollow = h.clubFollowCardRule(ctx, by, tool, input)
+	}
+	if canFollow {
+		yes := true
+		ix.AlwaysLabel = clubFollowAlwaysLabel
+		ix.AlwaysHonored = &yes
+	}
 	r, _ := h.waitInteraction(ctx, ix)
+	if canFollow && r.Allow != nil && *r.Allow && r.Always && r.AnsweredBy == "" && !r.Remembered && !r.Late {
+		h.grantClubFollowCardRule(ctx, followRule, summary)
+	}
 	return r, ix.ID
 }
 

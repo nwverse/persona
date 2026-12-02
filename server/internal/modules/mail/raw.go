@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,9 @@ import (
 // Gmail's query language ("from:foo has:attachment", ...) is far more useful
 // than SEARCH TEXT, so it is worth the extra connection.
 func (s *Service) gmailSearch(ctx context.Context, a *MailAccount, mailbox, query string, beforeUID uint32) ([]imap.UID, error) {
+	if beforeUID == 1 {
+		return nil, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, networkTimeout)
 	defer cancel()
 
@@ -54,12 +58,14 @@ func (s *Service) gmailSearch(ctx context.Context, a *MailAccount, mailbox, quer
 		}
 		for _, tok := range strings.Fields(line)[2:] {
 			n, err := strconv.ParseUint(tok, 10, 32)
-			if err != nil {
+			if err != nil || n == 0 {
 				continue
 			}
 			uids = append(uids, imap.UID(n))
 		}
 	}
+	slices.Sort(uids)
+	uids = slices.Compact(uids)
 	return uids, nil
 }
 

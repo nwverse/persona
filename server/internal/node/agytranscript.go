@@ -62,20 +62,20 @@ type agyStep struct {
 	Thinking                 string            `json:"thinking"`
 	Error                    string            `json:"error"`
 	TurnError                *agyStepTurnError `json:"turn_error,omitempty"`
-	Model                    string          `json:"model"`
-	InputTokens              int64           `json:"input_tokens"`
-	OutputTokens             int64           `json:"output_tokens"`
-	CacheReadTokens          int64           `json:"cache_read_tokens"`
-	CacheReadInputTokens     int64           `json:"cache_read_input_tokens"`
-	CacheWriteTokens         int64           `json:"cache_write_tokens"`
-	CacheCreationInputTokens int64           `json:"cache_creation_input_tokens"`
-	CacheWrite1hTokens       int64           `json:"cache_write_1h_tokens"`
-	ContextWindow            int             `json:"context_window"`
-	ModelContextWindow       int             `json:"model_context_window"`
-	Usage                    *agyStepUsage   `json:"usage"`
-	TruncatedFields          []string        `json:"truncated_fields"`
-	Media                    json.RawMessage `json:"media"`
-	ToolCalls                []*agyToolCall  `json:"tool_calls"`
+	Model                    string            `json:"model"`
+	InputTokens              int64             `json:"input_tokens"`
+	OutputTokens             int64             `json:"output_tokens"`
+	CacheReadTokens          int64             `json:"cache_read_tokens"`
+	CacheReadInputTokens     int64             `json:"cache_read_input_tokens"`
+	CacheWriteTokens         int64             `json:"cache_write_tokens"`
+	CacheCreationInputTokens int64             `json:"cache_creation_input_tokens"`
+	CacheWrite1hTokens       int64             `json:"cache_write_1h_tokens"`
+	ContextWindow            int               `json:"context_window"`
+	ModelContextWindow       int               `json:"model_context_window"`
+	Usage                    *agyStepUsage     `json:"usage"`
+	TruncatedFields          []string          `json:"truncated_fields"`
+	Media                    json.RawMessage   `json:"media"`
+	ToolCalls                []*agyToolCall    `json:"tool_calls"`
 	seq                      int
 	key                      string
 	branch                   string
@@ -1073,7 +1073,8 @@ func agyAttachedImagePaths(text string) map[string]bool {
 }
 
 var agyToolNames = map[string]string{
-	"run_command": "Bash", "view_file": "Read", "read_file": "Read", "write_to_file": "Write", "write_file": "Write",
+	"exit_plan_mode": "ExitPlanMode",
+	"run_command":    "Bash", "view_file": "Read", "read_file": "Read", "write_to_file": "Write", "write_file": "Write",
 	"replace_file_content": "Edit", "edit_file": "Edit", "grep_search": "Grep", "find_by_name": "Glob",
 	"search_web": "WebSearch", "read_url_content": "WebFetch", "ask_question": "AskUserQuestion", "invoke_subagent": "Agent",
 	"bash": "Bash", "read": "Read", "write": "Write", "edit": "Edit", "multi_edit": "MultiEdit", "ls": "LS", "grep": "Grep", "glob": "Glob",

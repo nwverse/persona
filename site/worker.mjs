@@ -64,6 +64,72 @@ function rangeOf(object) {
   return { start, end: Math.min(start + length, object.size) - 1 };
 }
 
+function stripWeak(tag) {
+  return tag.startsWith("W/") || tag.startsWith("w/") ? tag.slice(2) : tag;
+}
+
+function etagMatches(header, etag, allowWeak) {
+  if (!header || !etag) return false;
+  if (header.trim() === "*") return true;
+  const target = allowWeak ? stripWeak(etag) : etag;
+  if (!allowWeak && (etag.startsWith("W/") || etag.startsWith("w/"))) return false;
+  for (const raw of header.split(",")) {
+    const candidate = raw.trim();
+    if (!candidate) continue;
+    if (allowWeak ? stripWeak(candidate) === target : candidate === target) return true;
+  }
+  return false;
+}
+
+function uploadedMillis(object) {
+  return object.uploaded instanceof Date ? Math.floor(object.uploaded.getTime() / 1000) * 1000 : NaN;
+}
+
+// RFC 9110 §13.2.2 evaluation for conditional HEAD requests against R2 head metadata.
+// Returns 412, 304, or 0 when all preconditions pass.
+function headPreconditionStatus(headers, object) {
+  const ifMatch = headers.get("if-match");
+  if (ifMatch !== null) {
+    if (!etagMatches(ifMatch, object.httpEtag, false)) return 412;
+  } else {
+    const ius = headers.get("if-unmodified-since");
+    if (ius !== null) {
+      const since = Date.parse(ius);
+      const uploaded = uploadedMillis(object);
+      if (!Number.isNaN(since) && !Number.isNaN(uploaded) && uploaded > since) return 412;
+    }
+  }
+  const ifNoneMatch = headers.get("if-none-match");
+  if (ifNoneMatch !== null) {
+    if (etagMatches(ifNoneMatch, object.httpEtag, true)) return 304;
+  } else {
+    const ims = headers.get("if-modified-since");
+    if (ims !== null) {
+      const since = Date.parse(ims);
+      const uploaded = uploadedMillis(object);
+      if (!Number.isNaN(since) && !Number.isNaN(uploaded) && uploaded <= since) return 304;
+    }
+  }
+  return 0;
+}
+
+// RFC 9110 §13.2.2 order for unmet GET preconditions when R2 returns metadata without a body.
+function preconditionStatus(headers, object) {
+  const ifMatch = headers.get("if-match");
+  if (ifMatch !== null) {
+    if (!etagMatches(ifMatch, object.httpEtag, false)) return 412;
+  } else {
+    const ius = headers.get("if-unmodified-since");
+    if (ius !== null) {
+      const since = Date.parse(ius);
+      const uploaded = uploadedMillis(object);
+      if (!Number.isNaN(since) && (Number.isNaN(uploaded) || uploaded > since)) return 412;
+    }
+  }
+  if (headers.has("if-none-match") || headers.has("if-modified-since")) return 304;
+  return 412;
+}
+
 async function serveDownload(request, env, name, version) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
@@ -87,12 +153,14 @@ async function serveDownload(request, env, name, version) {
   headers.set("accept-ranges", "bytes");
   headers.set("cache-control", "public, max-age=0, must-revalidate");
   if (request.method === "HEAD") {
+    const status = headPreconditionStatus(request.headers, object);
+    if (status) return new Response(null, { status, headers });
     headers.set("content-length", String(object.size));
     return new Response(null, { status: 200, headers });
   }
   // onlyIf did not hold: R2 gives the metadata without a body.
   if (!("body" in object) || !object.body) {
-    return new Response(null, { status: request.headers.has("if-none-match") ? 304 : 412, headers });
+    return new Response(null, { status: preconditionStatus(request.headers, object), headers });
   }
   const range = ranged ? rangeOf(object) : null;
   if (range) {
@@ -126,7 +194,15 @@ export default {
     if (!env.RELAY_ORIGIN || !env.RELAY_PROXY_SECRET) {
       return Response.json({ error: "push relay not configured" }, { status: 503 });
     }
-    const target = new URL(url.pathname + url.search, env.RELAY_ORIGIN);
+    let target;
+    try {
+      target = new URL(url.pathname + url.search, env.RELAY_ORIGIN);
+    } catch {
+      return Response.json({ error: "push relay not configured" }, { status: 503 });
+    }
+    if (target.protocol !== "https:" && target.protocol !== "http:") {
+      return Response.json({ error: "push relay not configured" }, { status: 503 });
+    }
     const headers = new Headers(request.headers);
     headers.delete("cookie");
     headers.delete("x-relay-proxy-secret"); // only the Worker's own counts
@@ -134,6 +210,10 @@ export default {
     headers.set("x-relay-proxy-secret", env.RELAY_PROXY_SECRET);
     // The relay rate-limits registration by client address.
     headers.set("x-forwarded-for", clientAddress(request, env));
-    return fetch(target, { method: request.method, headers, body: request.body, redirect: "manual" });
+    try {
+      return await fetch(target, { method: request.method, headers, body: request.body, redirect: "manual" });
+    } catch {
+      return Response.json({ error: "push relay unavailable" }, { status: 502 });
+    }
   },
 };

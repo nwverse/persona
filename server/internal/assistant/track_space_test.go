@@ -114,8 +114,9 @@ func TestSpaceTrackPrepare(t *testing.T) {
 	}
 }
 
-// A space track's baseline (#13472): the rules every assistant conversation keeps in every language, within 2 KB
-// without the owner's notes.
+// A space track's baseline (#13472): the rules every assistant conversation keeps in every language, within 3 KB
+// without the owner's notes (2 KB before the shared collaboration rules: Agents and other models through Persona, and
+// the space reaching no other conversation).
 func TestSpaceClaudeMDRules(t *testing.T) {
 	ctx := context.Background()
 	f := healthHub()
@@ -123,7 +124,7 @@ func TestSpaceClaudeMDRules(t *testing.T) {
 	e := trackEntry{Slug: "qa-plain", Kind: trackKindSpace, Title: "QA plain", Template: trackTemplateSpace, DirName: "tracks/qa-plain"}
 	for _, locale := range []string{"", "zh-Hans", "en", "ja"} {
 		f.hello.Locale = locale
-		md := s.spaceClaudeMD(ctx, "server", e)
+		md := s.spaceClaudeMD(ctx, "server", e, false)
 		for _, rule := range []string{
 			"需要用户完整读到的决定确认、清单、数字、代码或长段内容，放在本轮最后的正式回复里，不要只写在工具调用之间的进度说明里。",
 			"工作中写给用户看的每一句（工具调用之间的说明、进度、在等什么）也用这种语言，不因为读的代码、日志或资料是英文就改用英文。",
@@ -132,8 +133,8 @@ func TestSpaceClaudeMDRules(t *testing.T) {
 				t.Errorf("locale %q: no rule %q", locale, rule)
 			}
 		}
-		if len(md) > 2048 {
-			t.Errorf("locale %q: %d bytes, over 2 KB", locale, len(md))
+		if len(md) > 3072 {
+			t.Errorf("locale %q: %d bytes, over 3 KB", locale, len(md))
 		}
 	}
 }
@@ -148,9 +149,9 @@ func TestGoldenSpaceClaudeMD(t *testing.T) {
 		f.hello.OwnerNotes = "I run every day."
 		f.hello.Locale = locale
 		s := newTestService(t, f)
-		golden(t, "space_claude_md."+locale, s.spaceClaudeMD(ctx, "server", e))
+		golden(t, "space_claude_md."+locale, s.spaceClaudeMD(ctx, "server", e, false))
 		golden(t, "space_md."+locale, s.initialSpaceMD(ctx, e))
 	}
 	s := newTestService(t, newFakeHub())
-	golden(t, "space_claude_md.bare", s.spaceClaudeMD(ctx, "server", trackEntry{Slug: "qa-plain", DirName: "tracks/qa-plain"}))
+	golden(t, "space_claude_md.bare", s.spaceClaudeMD(ctx, "server", trackEntry{Slug: "qa-plain", DirName: "tracks/qa-plain"}, false))
 }

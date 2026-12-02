@@ -19,8 +19,12 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
   const [state, setState] = useState<{ scope: string; index: UserInputIndex } | null>(null);
   useEffect(() => {
     if (!enabled || !highlights) return;
-    return onHubEvent("assistant_starred", () => refresh());
-  }, [enabled, highlights]);
+    const offStarred = onHubEvent("assistant_starred", () => refresh());
+    const offJudged = onHubEvent("timeline_highlights", (msg) => {
+      if (typeof msg.conversation === "string" && msg.conversation === sid) refresh();
+    });
+    return () => { offStarred(); offJudged(); };
+  }, [enabled, highlights, sid]);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;

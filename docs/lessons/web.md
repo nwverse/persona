@@ -1,5 +1,11 @@
 # Lessons: web UI and interactions
 
+## Inbox handoff previews need their item identity across a reload (#20746)
+
+A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
+Match the wrapper's item and the full submitted payload, one preview per queue occurrence. Preserve the item ID
+when saving the preview, so a page reload while the handoff is queued still shows a single entry.
+
 ## Importing the store must not read storage (2026-12-01, #19641)
 
 `lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
@@ -48,6 +54,12 @@ Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDG
 Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
 gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
 
+A fix inside a module an idle page bundles fails every build once the tier has no room left (#20587): #20410's Unicode
+case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when the tier had under 120 B of room, and
+`vite build` failed on `main` from then on. Code an idle page needs only once it is open (the palette's file matcher and
+the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
+`lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -86,6 +98,10 @@ the dated rows already in memory.
 Use `board.counts.needs_you` for the Web attention total. The section's visible count includes surfaced rows that
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
+
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
 
 ## Keep to-do projections from one list response (#18344)
 

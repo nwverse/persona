@@ -175,11 +175,15 @@ function useStarAction(origin: StarOrigin | undefined, text: string, ts: string 
     key: "star", label: t(mark.id ? "starred.unstar" : "starred.star"), icon: "star", disabled: Boolean(mark.pending),
     onSelect: () => {
       if (mark.id) void removeStar({ ...source, id: mark.id });
-      else void addStar({
-        ...source, role: isUser ? "user" : "assistant", source_manager: chat.sourceManager,
-        title: chat.title, speaker: isUser ? "" : chat.speaker,
-        written_at: ts && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined, text,
-      }, load ?? starUserText(origin));
+      else {
+        const seq = origin?.seq ?? origin?.userInputs?.[0]?.seq;
+        void addStar({
+          ...source, role: isUser ? "user" : "assistant", source_manager: chat.sourceManager,
+          title: chat.title, speaker: isUser ? "" : chat.speaker,
+          seq: typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined,
+          written_at: ts && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined, text,
+        }, load ?? starUserText(origin));
+      }
     },
   }];
 }
@@ -258,7 +262,7 @@ async function copyQuietly(text: string): Promise<boolean> {
  *  Select have their own controls); no ⋯ without any others. `pinned`: show the bar at rest on the latest finished reply.
  *  `usage`: what the exchange used (lib/turn-usage.ts
  *  usageKey), `usageMs` its work time, `persona` a Persona conversation's plain cost. */
-export function ReplyBar({ text, ts, itemId, more: actions, pinned, usage, usageMs, ttftMs, persona, translation, star, loadStar }: { star?: StarOrigin; loadStar?: () => Promise<string>; text: string; ts?: string; itemId?: string; more: Action[]; pinned?: boolean; usage?: string; usageMs?: number; ttftMs?: number; persona?: boolean; translation?: ReplyTranslation }) {
+export function ReplyBar({ text, copy, ts, itemId, more: actions, pinned, usage, usageMs, ttftMs, persona, translation, star, loadStar }: { star?: StarOrigin; loadStar?: () => Promise<string>; text: string; copy?: () => string; ts?: string; itemId?: string; more: Action[]; pinned?: boolean; usage?: string; usageMs?: number; ttftMs?: number; persona?: boolean; translation?: ReplyTranslation }) {
   const chat = useChatActions();
   const branch = moreActions(itemId, chat?.fork, chat?.assistant)[0];
   const starActions = useStarAction(star, text, ts, false, loadStar);
@@ -328,7 +332,7 @@ export function ReplyBar({ text, ts, itemId, more: actions, pinned, usage, usage
         aria-label={copyLabel}
         title={copyLabel}
         onClick={async () => {
-          if (await copyQuietly(text)) setCopied(true);
+          if (await copyQuietly(copy?.() ?? text)) setCopied(true);
         }}
         className={cx(BUTTON, !copied && "hover:text-ink")}
       >

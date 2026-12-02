@@ -861,6 +861,7 @@ AGY process must also use the proxy for outbound IP traffic. Other runtimes, she
 channels retain their own networking. On systems without this macOS enforcement, an explicit setting returns an error.
 
 To run an additional companion instance alongside the default `agy` companion (for example, a wrapped `agy` executable or separate configuration directory), pass a distinct `--runtime <id>` (default `agy`), and optionally `--launcher <name>` (default `<runtime>`), `--display-name <label>` (default `Antigravity`), `--prefix <prefix>` (default `<runtime>-`), and `--assistant-for <launcher>` to point a non-assistant Agent launcher at this companion in the main-chat picker. Custom runtime IDs keep `agent: "agy"` and do not cause the node's built-in `agy` companion to yield.
+The companion always sends `companion_source`, `companion_hash` and `companion_version` in hello. `--companion-source` / `--source` override the source; otherwise `--parent-stdin` selects `builtin`, and standalone launches select `external`. Media-guard hooks prefer executable Homebrew or PATH Node.js paths outside `/Cellar/`, preserving symlinks across upgrades.
 Models come from authenticated `agy models` discovery and ACP session metadata. The companion discovers the catalog once
 at startup. `models({launcher})` reuses the cache within its five-minute TTL. Discovery runs again on demand after the TTL
 expires or when the picker requests `models({launcher, refresh: true})` (`caps.models` and `launchers.models`, #15253).
@@ -895,6 +896,12 @@ active concurrency. Operators can override `PERSONA_AGY_ASSISTANT_IDLE_MS` (0 di
 and `PERSONA_AGY_ASSISTANT_MAX_IDLE` (0 retains no eligible idle workers, maximum 64). The runtime API equivalents
 are `assistantAcpIdleMs` and `assistantAcpMaxIdle`; invalid values use the defaults.
 
+On Unix, a dedicated Assistant worker resuming a known conversation reserves an empty, private launch directory at
+a stable path. This keeps the process workspace entry in Antigravity's prompt stable across worker restarts. The ACP
+session still receives its own workspace directory, and a fresh `persona-agy-*/native.log` stays discoverable by the
+node's usage probe. The launch path is released with the worker. Session creation, shared Agent workers, Inbox and
+Guest workers, and launches that cannot safely reserve the stable path use a fresh temporary launch directory.
+
 Before any cold ACP start, or native CLI model discovery, the companion waits for other active turns,
 permissions and native RUNNING conversations in its data directory to settle, polling every 250 ms for at most
 12 seconds. `PERSONA_AGY_COLD_START_GATE_MS` / `coldStartGateMs` overrides the window (0 disables it, maximum
@@ -908,8 +915,13 @@ upstream live-process lock. Shared Agent workers retain their existing five-minu
 A sign-in with another account while the CLI stays signed in triggers neither of those, and an `agy acp` process keeps
 the account it read at startup and writes it back at every hourly token refresh (#17860). Each native OAuth ACP process
 (shared, per-channel or assistant) therefore remembers the stamp of the CLI's sign-in it started under
-(`lib/sign-in.js`): the stat of `antigravity-oauth-token`, plus, on macOS, the dates of the login-keychain item
-`security find-generic-password -s gemini -a antigravity` prints without `-g` or `-w`. Nothing reads a token. The
+(`lib/sign-in.js`): which account the stored token belongs to, as hashes of its `id_token_email` and refresh token, read
+from `antigravity-oauth-token` and, on macOS, the login-keychain item (`-s gemini -a antigravity`). The stamp is the
+account, not the write: agy rewrites the token at every hourly access-token refresh, which changes the file's metadata
+and the keychain item's dates for the same account, and stamping those replaced every process each hour (#20670). The
+companion reads the item's dates without its secret, and reads the secret (`-w`) only after the dates changed; it keeps
+only the hash. A secret that cannot be read falls back to the dates. The warm model.run worker's key uses the same
+identity (`server/internal/node/modelrun_agy_account.go`). The
 companion compares the stamp every 15 seconds while a process runs and before each call; a change makes the processes
 that started under the old stamp stale. A turn that fails with a quota or sign-in error (`RESOURCE_EXHAUSTED`,
 `usage_limit`, "please sign in") makes every running process stale too, at most once every five minutes, so a fresh

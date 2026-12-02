@@ -3,8 +3,12 @@ package executionpools
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -248,4 +252,287 @@ func TestAdmissionLimitAndHandleBus(t *testing.T) {
 	if err != nil || !relOut.(assistantwire.ExecutionPoolReleaseResult).Released {
 		t.Fatalf("HandleBus release = %+v, err=%v", relOut, err)
 	}
+}
+
+func TestDefaultPoolFallbackAllowedMachinesAndHTTPGuards(t *testing.T) {
+	h := newFakeHost(t)
+	svc := New(h)
+	ctx := context.Background()
+
+	// 1a. Invalid or reserved ProjectRoute.DefaultPool is rejected on topology save.
+	for _, badPool := range []string{"../bad", "rollback"} {
+		body := `{"zones":[{"id":"office","machines":["m2"]}],"project_routes":[{"id":"site","zone":"office","default_pool":"` + badPool + `"}]}`
+		if code, resp := callRoute(t, svc, http.MethodPut, "/api/v1/execution/topology", body, "full"); code != http.StatusBadRequest {
+			t.Fatalf("PUT topology with default_pool=%q = %d %s, want 400", badPool, code, resp)
+		}
+	}
+
+	// 1b. Valid ProjectRoute.DefaultPool resolves when Pool is omitted, and blank AllowedMachines fails closed.
+	if code, resp := callRoute(t, svc, http.MethodPut, "/api/v1/execution/pools/coding", `{"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT pool = %d %s", code, resp)
+	}
+	if code, resp := callRoute(t, svc, http.MethodPut, "/api/v1/execution/topology", `{
+		"zones": [{"id":"office","machines":["m2"]}],
+		"project_routes": [{"id":"site","zone":"office","default_pool":"coding"}]
+	}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT topology = %d %s", code, resp)
+	}
+	resProj, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Project: "site"}, i18n.En)
+	if err != nil || resProj.PoolID != "coding" || resProj.Machine != "m2" || resProj.MatchedProject != "site" {
+		t.Fatalf("resolveExecutionPool via DefaultPool = %+v, err=%v", resProj, err)
+	}
+	resBlankAllow, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{
+		Pool:            "coding",
+		AllowedMachines: []string{"   "},
+	}, i18n.En)
+	if err != nil || resBlankAllow.Machine != "" || resBlankAllow.Reason != poolReasonNoReadyMachine {
+		t.Fatalf("blank AllowedMachines fell open: %+v, err=%v", resBlankAllow, err)
+	}
+
+	// 2. Multi-value RoleHeader cannot bypass fullRole; blank/duplicate ?revision= fails with 400.
+	mux := http.NewServeMux()
+	svc.Routes(func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) })
+	for _, roles := range [][]string{{"", "read"}, {"full", "read"}} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/execution/pools/coding", strings.NewReader(`{"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`))
+		req.Header[assistantwire.RoleHeader] = roles
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("roles=%v: status=%d, want 403", roles, rec.Code)
+		}
+	}
+	for _, badQuery := range []string{"?revision=", "?revision=1&revision=1"} {
+		if code, resp := callRoute(t, svc, http.MethodDelete, "/api/v1/execution/pools/coding"+badQuery, "", "full"); code != http.StatusBadRequest {
+			t.Fatalf("DELETE %s = %d %s, want 400", badQuery, code, resp)
+		}
+	}
+
+	// 3. Trailing JSON tokens fail with 400; chunked empty body (ContentLength == -1) on rollback succeeds.
+	if code, resp := callRoute(t, svc, http.MethodPost, "/api/v1/execution/pools/rollback", `{"revision":1}{}`, "full"); code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON rollback = %d %s, want 400", code, resp)
+	}
+	chunkedReq := httptest.NewRequest(http.MethodPost, "/api/v1/execution/pools/rollback", io.NopCloser(strings.NewReader("")))
+	chunkedReq.ContentLength = -1
+	chunkedReq.Header.Set(assistantwire.RoleHeader, "full")
+	chunkedRec := httptest.NewRecorder()
+	mux.ServeHTTP(chunkedRec, chunkedReq)
+	if chunkedRec.Code != http.StatusOK {
+		t.Fatalf("chunked empty rollback = %d %s, want 200", chunkedRec.Code, chunkedRec.Body.String())
+	}
+}
+
+func TestCountPoolActiveTasksRespectsLauncherScope(t *testing.T) {
+	h := newFakeHost(t)
+	svc := New(h)
+	ctx := context.Background()
+
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:                 "gw-pool",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Launcher:           "gw-claude",
+		MaxConcurrentTasks: 1,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:                 "native-pool",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Spec:               proto.ExecutionSpec{Runtime: "claude", Channel: "native:claude"},
+		MaxConcurrentTasks: 1,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+		ID:                 "any-claude",
+		Kind:               proto.ExecutionPoolNode,
+		MemberMode:         proto.PoolMembersExplicit,
+		Machines:           []string{"m1"},
+		Spec:               proto.ExecutionSpec{Runtime: "claude"},
+		MaxConcurrentTasks: 2,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Native claude sessions (explicit or empty launcher) must not saturate a gw-claude pool.
+	h.sessions["m1"] = []proto.Session{
+		{State: proto.StateWorking, Launcher: "claude", Agent: "claude"},
+		{State: proto.StateWorking, Launcher: "", Agent: "claude"},
+	}
+	res, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "gw-pool"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ActiveTasks != 0 || res.Saturated {
+		t.Fatalf("gw-pool counted sessions from other launchers: active=%d saturated=%v", res.ActiveTasks, res.Saturated)
+	}
+	reserved, resID, err := svc.reserveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "gw-pool"}, i18n.En)
+	if err != nil || reserved.Saturated || resID == "" {
+		t.Fatalf("gw-pool reserve blocked by other launcher: %+v id=%q err=%v", reserved, resID, err)
+	}
+	svc.releaseExecutionPoolSlot(resID)
+
+	// A gw-claude session must not saturate native-pool, while a blank-launcher native session still counts.
+	h.sessions["m1"] = []proto.Session{
+		{State: proto.StateWorking, Launcher: "gw-claude", Agent: "claude"},
+	}
+	resNative, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "native-pool"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNative.ActiveTasks != 0 || resNative.Saturated {
+		t.Fatalf("native-pool counted gw-claude session: active=%d saturated=%v", resNative.ActiveTasks, resNative.Saturated)
+	}
+
+	h.sessions["m1"] = []proto.Session{
+		{State: proto.StateWorking, Launcher: "gw-claude", Agent: "claude"},
+		{State: proto.StateWorking, Launcher: "", Agent: "claude"},
+	}
+	resNative, err = svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "native-pool"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resNative.ActiveTasks != 1 || !resNative.Saturated {
+		t.Fatalf("native-pool missed blank-launcher native session: active=%d saturated=%v", resNative.ActiveTasks, resNative.Saturated)
+	}
+
+	// A runtime-only pool (no launcher) still counts working sessions across all launchers of that runtime.
+	resAny, err := svc.resolveExecutionPool(ctx, proto.ExecutionPoolResolveRequest{Pool: "any-claude"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAny.ActiveTasks != 2 || !resAny.Saturated {
+		t.Fatalf("runtime-only pool count = %d saturated=%v, want 2 true", resAny.ActiveTasks, resAny.Saturated)
+	}
+}
+
+type hookSettings struct {
+	base *fakeSettings
+	on   func(key string)
+}
+
+func (hs *hookSettings) Setting(ctx context.Context, key string, out any) (bool, error) {
+	ok, err := hs.base.Setting(ctx, key, out)
+	if hs.on != nil {
+		hs.on(key)
+	}
+	return ok, err
+}
+
+func (hs *hookSettings) PutSetting(ctx context.Context, key string, v any) error {
+	return hs.base.PutSetting(ctx, key, v)
+}
+
+type hookHost struct {
+	*fakeHost
+	store settingsStore
+}
+
+func (hh *hookHost) Settings() settingsStore { return hh.store }
+
+func TestPoolCatalogStaleReadDoesNotOverwriteNewerWrite(t *testing.T) {
+	h := newFakeHost(t)
+	ctx := context.Background()
+	if err := h.settings.PutSetting(ctx, execPoolsKey, []storedExecutionPool{{proto.ExecutionPoolConfig{
+		ID: "stale-pool", Launcher: "codex", Source: proto.PoolSourceExplicit,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	readCaptured := make(chan struct{})
+	releaseRead := make(chan struct{})
+	var (
+		hookMu  sync.Mutex
+		blocked bool
+	)
+	hs := &hookSettings{
+		base: h.settings,
+		on: func(key string) {
+			if key != execPoolsKey {
+				return
+			}
+			hookMu.Lock()
+			if blocked {
+				hookMu.Unlock()
+				return
+			}
+			blocked = true
+			hookMu.Unlock()
+			close(readCaptured)
+			<-releaseRead
+		},
+	}
+	svc := New(&hookHost{fakeHost: h, store: hs})
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		_, _ = svc.lookupEffectivePool(ctx, "stale-pool")
+	}()
+
+	<-readCaptured
+	if err := svc.deleteExecutionPool(ctx, "stale-pool", nil); err != nil {
+		t.Fatalf("deleteExecutionPool: %v", err)
+	}
+	close(releaseRead)
+	<-readerDone
+
+	if p, ok := svc.lookupEffectivePool(ctx, "stale-pool"); ok {
+		t.Fatalf("stale catalog read overwrote newer delete in cache: got %+v", p.config)
+	}
+}
+
+func TestExecutionPoolCatalogViewConsistentWithConcurrentMutations(t *testing.T) {
+	h := newFakeHost(t)
+	ctx := context.Background()
+	hs := &hookSettings{
+		base: h.settings,
+		on: func(key string) {
+			if key == execPoolStateKey {
+				runtime.Gosched()
+			}
+		},
+	}
+	svc := New(&hookHost{fakeHost: h, store: hs})
+
+	const rounds = 80
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			view, err := svc.executionPoolCatalogView(ctx)
+			if err != nil {
+				t.Errorf("executionPoolCatalogView: %v", err)
+				return
+			}
+			wantPools := int(view.Revision % 2)
+			if len(view.Pools) != wantPools {
+				t.Errorf("torn catalog view: revision=%d has %d pools, want %d", view.Revision, len(view.Pools), wantPools)
+				return
+			}
+		}
+	}()
+
+	for range rounds {
+		if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+			ID: "toggle", Launcher: "codex",
+		}, nil); err != nil {
+			t.Fatalf("saveExecutionPool: %v", err)
+		}
+		if err := svc.deleteExecutionPool(ctx, "toggle", nil); err != nil {
+			t.Fatalf("deleteExecutionPool: %v", err)
+		}
+	}
+	close(done)
+	wg.Wait()
 }

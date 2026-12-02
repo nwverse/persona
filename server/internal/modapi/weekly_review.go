@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -61,9 +62,52 @@ type WeeklyReviewPort interface {
 	BookMeeting(ctx context.Context, id wireids.TodoID, title, notes string, at time.Time) (wireids.TodoID, error)
 	// CancelMeeting deletes the meeting's to-do; one already gone is no error.
 	CancelMeeting(ctx context.Context, id wireids.TodoID) error
-	// Push tells the owner's devices, as the assistant's own push: title and body in the owner's language, link the
-	// app page a tap opens (assistantwire.Notification.Link). The owner's push settings and quiet hours apply.
-	Push(ctx context.Context, title, body, link string) error
+	// Push tells the owner's devices, as the assistant's own push. The owner's push settings and quiet hours apply.
+	Push(ctx context.Context, p WeeklyReviewPush) error
+
+	// The meeting's call (#19127):
+	//
+	// CallMeeting rings the owner's iPhone now for the review meeting, through the urgent calls' ring but under the
+	// meeting's own rules: the owner booked the time, so it needs no rule or quote, is not counted toward the urgent
+	// calls' daily limit, rings once and pushes nothing when nobody answers (the module does). It does not ring inside
+	// the urgent calls' quiet hours or while another call rings or is on. The call talks in a conversation of its own
+	// that holds the review (Brief is its first message): the same one for every call about the same Review.
+	CallMeeting(ctx context.Context, c WeeklyReviewCall) (WeeklyReviewCallResult, error)
+	// MeetingCall is where the call id stands now: ringing, answered, missed (or declined, or it could not ring) or
+	// ended; false when there is no such call.
+	MeetingCall(ctx context.Context, id assistantwire.UrgentCallID) (assistantwire.WeeklyReviewMeetingCall, bool, error)
+	// FinishMeeting marks the meeting's to-do done once the meeting was held; one done or gone already is no error.
+	FinishMeeting(ctx context.Context, id wireids.TodoID) error
+}
+
+// WeeklyReviewPush is one push about a review.
+type WeeklyReviewPush struct {
+	// Title and Body are in the owner's language.
+	Title, Body string
+	// Link is the app page a tap opens (assistantwire.Notification.Link).
+	Link string
+	// Key names the news: a push with the key of one sent a moment ago is not sent again.
+	Key string
+	// Alert makes a sound (the meeting's time has come, its call was missed); without it the push waits quietly.
+	Alert bool
+}
+
+// WeeklyReviewCall is a review meeting's call, as the module asks for it.
+type WeeklyReviewCall struct {
+	Review assistantwire.WeeklyReviewID
+	// Title is the call's name, a few words the lock screen may show.
+	Title string
+	// Topic names the call's conversation; Brief is its first message: the review as the call walks through it.
+	Topic, Brief string
+}
+
+// WeeklyReviewCallResult is what came of CallMeeting: the call that rings, or none.
+type WeeklyReviewCallResult struct {
+	// ID is the call ringing; "" when none does.
+	ID assistantwire.UrgentCallID
+	// Quiet: none rings because it is inside the owner's quiet hours for calls (otherwise another call was on, or no
+	// iPhone could take it).
+	Quiet bool
 }
 
 // WeeklyReviewWords is one message the owner wrote to Persona.

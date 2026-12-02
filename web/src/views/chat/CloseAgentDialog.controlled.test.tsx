@@ -243,7 +243,21 @@ describe("CloseAgentDialog with controlled data and callbacks", () => {
     expect(onArchiveClose).not.toHaveBeenCalled();
     expect(onCloseSession).not.toHaveBeenCalled();
     expect(onClosed).not.toHaveBeenCalled();
+    // it says why nothing was sent (2026-12-02: a "Close…" that did nothing)
+    expect(onNotice).toHaveBeenCalledWith(t("close-agent.already_closed"), "info");
     expectNoDefaultSingletons();
+  });
+
+  it("offers no button for an agent with nothing to close, and says why", async () => {
+    const onArchiveClose = vi.fn().mockResolvedValue({ ok: true });
+    const onCloseSession = vi.fn().mockResolvedValue(undefined);
+    await mount({ liveSession: { ...idleSession, status: "offline", state: "offline" }, features: archiveFeatures, worktree: null, onClosed, onArchiveClose, onCloseSession, onNotice: vi.fn() });
+    expect(dialog().querySelector("[data-close-offer]")?.getAttribute("data-close-offer")).toBe("no");
+    expect(dialog().textContent).toContain(t("close-agent.nothing_to_close"));
+    expect(dialogButton(t("close-agent.archive_close"))).toBeUndefined();
+    expect(dialogButton(t("close-agent.close_agent"))).toBeUndefined();
+    expect(onArchiveClose).not.toHaveBeenCalled();
+    expect(onCloseSession).not.toHaveBeenCalled();
   });
 
   it("reports controlled close failures and post-close worktree cleanup failures through onNotice", async () => {

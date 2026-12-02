@@ -239,6 +239,10 @@ type extensions struct {
 	// skillsSent remembers which skill digests each machine was sent (machine id → *sync.Map of name → digest), so
 	// the files go once (again after the hub restarts).
 	skillsSent sync.Map
+	// programSkills caches the digests of skills with programs per build (extension_skill_programs.go).
+	programSkills programSkills
+	// agentSkillsState is what each computer took of the skills for its Agents (agent_skills.go).
+	agentSkillsState agentSkillsState
 	// dataMu guards dataState, what the assistant reads now of the extensions' data instructions
 	// (extension_assistant_data.go); nil until first read from the store.
 	dataMu    sync.Mutex
@@ -621,6 +625,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	loadErr := reg.Load(ctx)
 	if loadErr != nil {
 		h.logf("plugins: %v", loadErr)
+		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
+		// sent until the manager starts again (agent_skills.go).
+		ps.agentSkillsState.hold()
 	}
 	h.fixMachineSettings(ctx, reg) // machine names typed into settings become ids (extension_machines.go)
 	reg.OnChange = ps.changed
@@ -635,8 +642,10 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 			ps.apply(ctx, p.Record.ID)
 		}
 	}
-	// A node that connected while the extensions were loading was told of none (agent_filters.go).
+	// A node that connected while the extensions were loading was told of none (agent_filters.go), and was sent no
+	// skills for its Agents (agent_skills.go).
 	h.agentFiltersChanged(ctx)
+	h.syncAgentSkillsEverywhere(ctx)
 }
 
 // dataDirOrTemp is where plugins keep their packages and sockets.
@@ -756,7 +765,8 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.h.syncExtensionNodesEverywhere(ctx) // its program on computers starts, changes or stops there (extension_nodes.go)
 	}
 	if ps.h != nil {
-		ps.h.agentFiltersChanged(ctx) // only when they changed (agent_filters.go)
+		ps.h.agentFiltersChanged(ctx)       // only when they changed (agent_filters.go)
+		ps.h.syncAgentSkillsEverywhere(ctx) // only to computers whose set changed (agent_skills.go)
 	}
 	if ps.h != nil && textLookupTouched(c.Old, c.ID, ps.reg) {
 		ps.h.textLookupChanged() // the apps ask GET /api/v1/text-lookup again
@@ -1602,7 +1612,7 @@ func extensionSource(connectorID string) string {
 // connectorManifest is a contribution to connectors as the connector registry declares it.
 func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 	m := serve.Manifest{ID: c.ID, Name: c.Name, Capabilities: slices.Clone(c.Capabilities), Hosts: c.Hosts, AgentTools: c.AgentTools,
-		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
+		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, WritePolicies: c.WritePolicies, PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
 		MetaDescription: c.MetaDescription, CLI: c.CLI}.Of()
 	slices.Sort(m.Capabilities)
 	return m

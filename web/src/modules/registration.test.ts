@@ -66,6 +66,26 @@ describe("registering the list", () => {
     expect(ep?.newAgentSlots).toEqual(["advanced.options"]);
   });
 
+  it("includes personal-todos gated on module.personal-todos", () => {
+    resetModulesForTest();
+    registerModules();
+    const pt = registeredModules().find((d) => d.id === "personal-todos");
+    expect(pt).toBeDefined();
+    expect(pt?.feature).toBe("module.personal-todos");
+    expect(pt?.routes?.map((r) => r.base)).toEqual(["personal-todos"]);
+    expect(pt?.i18nNamespaces).toEqual(["personal-todos"]);
+  });
+
+  it("includes task-workspace gated on module.task-workspace with tasksSlots", () => {
+    resetModulesForTest();
+    registerModules();
+    const tw = registeredModules().find((d) => d.id === "task-workspace");
+    expect(tw).toBeDefined();
+    expect(tw?.feature).toBe("module.task-workspace");
+    expect(tw?.tasksSlots).toEqual(["tasks.page", "tasks.detail"]);
+    expect(tw?.i18nNamespaces).toEqual(["task-workspace"]);
+  });
+
   it("registers each module once, however often it runs", () => {
     resetModulesForTest();
     registerModules();

@@ -1115,6 +1115,102 @@ func TestSessionLanesEndToEndSessionsChangedWakeup(t *testing.T) {
 	}
 }
 
+func TestSessionLanesCanceledControlWaiterPreservesInflightInteraction(t *testing.T) {
+	h := startLaneTestHarness(t)
+
+	ans1Started := make(chan struct{})
+	releaseAns1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseAns1) }) }
+	defer release()
+	var ansCalls atomic.Int32
+	h.on("codex.answer", func(_ context.Context, _ json.RawMessage) (any, error) {
+		if ansCalls.Add(1) == 1 {
+			close(ans1Started)
+			<-releaseAns1
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	var lifeCalls atomic.Int32
+	h.on("session.close", func(_ context.Context, _ json.RawMessage) (any, error) {
+		lifeCalls.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+
+	ans1Done := make(chan error, 1)
+	go func() {
+		_, err := h.d.Call(context.Background(), devicewire.NodeCall{
+			MachineID: "box",
+			Method:    "codex.answer",
+			Params:    json.RawMessage(`{"session_id":"s-ix-race","id":"ix-race"}`),
+		})
+		ans1Done <- err
+	}()
+	<-ans1Started
+
+	// Drive the exact waitGrant cancellation race for a queued control waiter that was
+	// granted ctrlActive by dispatchLocked before claiming inflightIx.
+	target := parseLaneTarget("codex.answer", json.RawMessage(`{"session_id":"s-ix-race","id":"ix-race"}`))
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ready := make(chan struct{})
+	close(ready)
+	w := &laneWaiter{lane: sessionLaneControl, ready: ready}
+
+	hitCancelPath := false
+	for range 64 {
+		h.m.lanes.mu.Lock()
+		h.m.lanes.sessions["s-ix-race"].ctrlActive++
+		h.m.lanes.mu.Unlock()
+
+		if err := h.m.lanes.waitGrant(canceledCtx, target, w); err != nil {
+			hitCancelPath = true
+			break
+		}
+		// Go's select chose <-w.ready over <-ctx.Done(); undo the simulated grant and retry.
+		h.m.lanes.mu.Lock()
+		h.m.lanes.sessions["s-ix-race"].ctrlActive--
+		h.m.lanes.mu.Unlock()
+	}
+	if !hitCancelPath {
+		t.Fatal("failed to exercise waitGrant ctx.Done() path with already-closed ready channel")
+	}
+
+	// While the first codex.answer is still in flight, a duplicate answer for the same
+	// interaction must still be refused locally and never reach the node.
+	_, dupErr := h.d.Call(context.Background(), devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "codex.answer",
+		Params:    json.RawMessage(`{"session_id":"s-ix-race","id":"ix-race"}`),
+	})
+	var re *rpc.Error
+	if !errors.As(dupErr, &re) || re.Code != proto.CodeStaleInteraction {
+		t.Fatalf("duplicate answer after canceled waiter err = %v, want %s", dupErr, proto.CodeStaleInteraction)
+	}
+	if got := ansCalls.Load(); got != 1 {
+		t.Fatalf("codex.answer calls reaching node = %d, want 1", got)
+	}
+
+	release()
+	if err := <-ans1Done; err != nil {
+		t.Fatalf("first codex.answer failed: %v", err)
+	}
+
+	// Confirm the canceled waiter released its ctrlActive slot so a lifecycle call does not stall.
+	lifeCtx, lifeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer lifeCancel()
+	if _, err := h.d.Call(lifeCtx, devicewire.NodeCall{
+		MachineID: "box",
+		Method:    "session.close",
+		Params:    json.RawMessage(`{"session_id":"s-ix-race"}`),
+	}); err != nil {
+		t.Fatalf("lifecycle call after canceled control waiter failed: %v", err)
+	}
+	if got := lifeCalls.Load(); got != 1 {
+		t.Fatalf("session.close calls = %d, want 1", got)
+	}
+}
+
 func BenchmarkSingleRouteSend(b *testing.B) {
 	host := &fakeHost{}
 	d := New(Options{Hub: host})

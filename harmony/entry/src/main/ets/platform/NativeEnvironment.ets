@@ -16,6 +16,7 @@ export class NativeEnvironment {
   @Trace keyboardHeightPx: number = 0;
   @Trace windowWidthPx: number = 0;
   @Trace windowHeightPx: number = 0;
+  @Trace windowWidthVp: number = 0;
   @Trace isFullScreen: boolean = false;
   @Trace isFoldable: boolean = false;
   @Trace foldStatus: number = 0;
@@ -32,6 +33,25 @@ export class NativeEnvironment {
   private avoidChanged: (event: window.AvoidAreaOptions) => void = (_event: window.AvoidAreaOptions): void => this.refreshWindow();
   private foldStatusListener: ((status: display.FoldStatus) => void) | undefined;
   private foldModeListener: ((mode: display.FoldDisplayMode) => void) | undefined;
+
+  constructor() {
+    this.initWindowWidthVp();
+  }
+
+  private initWindowWidthVp(): void {
+    try {
+      const screen = display.getDefaultDisplaySync();
+      const density = Number.isFinite(screen.densityPixels) && screen.densityPixels > 0 ? screen.densityPixels : 0;
+      const widthPx = Number.isFinite(screen.width) && screen.width > 0 ? screen.width : 0;
+      if (density > 0 && widthPx > 0) {
+        this.windowWidthVp = widthPx / density;
+      }
+    } catch (_) {}
+  }
+
+  @Computed get isCompactSlab(): boolean {
+    return this.windowWidthVp > 0 && this.windowWidthVp <= 380;
+  }
 
   get reduceMotion(): boolean {
     try { return accessibility.isAnimationReduceEnabledSync(); } catch (_) { return false; }
@@ -98,6 +118,12 @@ export class NativeEnvironment {
       }
       this.windowWidthPx = nextWidth;
       this.windowHeightPx = nextHeight;
+      if (nextWidth > 0) {
+        const density = this.displayDensity();
+        if (density > 0) {
+          this.windowWidthVp = nextWidth / density;
+        }
+      }
       this.safeTopPx = this.windowRef.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect?.height || 0;
       this.isFullScreen = this.windowRef.getWindowStatus() === window.WindowStatusType.FULL_SCREEN;
       this.syncPosture();
@@ -155,6 +181,9 @@ export class NativeEnvironment {
     if (widthBreakpoint >= 0) this.lastWidthBreakpoint = widthBreakpoint;
     const density = this.displayDensity();
     const fallbackWidth = widthVp > 0 ? widthVp : (this.lastWidthVp > 0 ? this.lastWidthVp : (this.windowWidthPx > 0 ? this.windowWidthPx / density : 0));
+    if (fallbackWidth > 0) {
+      this.windowWidthVp = fallbackWidth;
+    }
     const fallbackHeight = heightVp > 0 ? heightVp : (this.lastHeightVp > 0 ? this.lastHeightVp : (this.windowHeightPx > 0 ? this.windowHeightPx / density : 0));
     const inferredBreakpoint = fallbackWidth >= 1440 ? 4 : fallbackWidth >= 840 ? 3 : fallbackWidth >= 600 ? 2 : fallbackWidth >= 320 ? 1 : 0;
     const resolvedBreakpoint = widthBreakpoint >= 0 ? widthBreakpoint : (this.lastWidthBreakpoint >= 0 ? this.lastWidthBreakpoint : (fallbackWidth > 0 ? inferredBreakpoint : 1));

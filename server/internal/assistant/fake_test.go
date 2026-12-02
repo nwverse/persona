@@ -53,12 +53,15 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	afterList        map[string]func()
-	sendHangs        bool
-	hello            Hello
-	settings         *Settings
-	launcherList     []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
-	zshrc            map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
+	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
+	// with no fake lock held.
+	beforeSessionGetCall func(machine, sessionID string)
+	afterList            map[string]func()
+	sendHangs            bool
+	hello                Hello
+	settings             *Settings
+	launcherList         []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
+	zshrc                map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
 	// hostLaunchers: a machine's launchers.list for a start in its engine host (the call names a host), answered as an
 	// engine that runs only its own launchers would (host_runtime, #8140).
 	hostLaunchers       map[string][]proto.Launcher
@@ -344,9 +347,17 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		f.mu.Lock()
 		hook := f.beforeSessionGet
 		f.beforeSessionGet = nil
+		onGet := f.beforeSessionGetCall
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if onGet != nil {
+			var args struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(p.Params, &args)
+			onGet(p.Device, args.SessionID)
 		}
 	}
 	if p.Device == DeviceAll && p.Method == DeviceDevicesList {

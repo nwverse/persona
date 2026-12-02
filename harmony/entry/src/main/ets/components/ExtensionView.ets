@@ -1,7 +1,7 @@
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
-import { ButtonStyles } from '../design/Controls';
-import { UIUtils } from '@kit.ArkUI';
+import { ButtonStyles, SelectStyles } from '../design/Controls';
+import { LengthMetrics, UIUtils } from '@kit.ArkUI';
 import type { Binding } from '@kit.ArkUI';
 import { reconcileJsonProjection } from '../core/JsonProjection';
 import { image } from '@kit.ImageKit';
@@ -13,8 +13,9 @@ import { boundedImageSize, chartRows, diffContextRanges, diffContextValues, diff
   controlInputAllowed, ExtensionImageLease, ExtensionImageTicket, LatestControlValue, lineWindowOffset, multiChoiceValue,
   sliderShouldCommit, threadReplyValues, toggleMultiChoice } from '../core/ExtensionReviewPayload';
 import { Wire } from '../models/Wire';
-import { Tokens } from '../design/Tokens';
+import { PersonaTypeRole, Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { MarkdownText } from './MarkdownText';
 
 function records(value: Object | undefined): ExtensionViewRecord[] {
@@ -136,6 +137,7 @@ struct ExtensionImage {
   @Local loading: boolean = false;
   @Local failed: boolean = false;
   @Local remote: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
   private visible: boolean = false;
   private generation: number = 0;
   private sourceKey: string = '';
@@ -222,9 +224,19 @@ struct ExtensionImage {
       else if (this.remote) Image(this.remote).width('100%').height(this.imageHeight)
         .objectFit(this.fit === 'fit' ? ImageFit.Contain : ImageFit.Cover).accessibilityText(this.alt)
       else if (this.loading) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-      else Text(this.alt || tr('extension_ui_image_unavailable')).fontSize(Tokens.meta)
-        .fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center).width('100%').height(this.imageHeight)
-          .padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
+      else Text(this.alt || tr('extension_ui_image_unavailable'))
+        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+        .fontColor($r('sys.color.font_secondary'))
+        .textAlign(TextAlign.Center)
+        .maxLines(3)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+        .constraintSize({ minHeight: this.imageHeight })
+        .padding(Tokens.inset)
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
     }.width('100%').aspectRatio(this.imageAspectRatio())
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => {
         const next = visible && ratio > 0;
@@ -244,6 +256,8 @@ export struct ExtensionView {
   @Param active: boolean = true;
   @Param showTitle: boolean = true;
   @Event onLink: (address: string) => void = (_address: string): void => {};
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private paneWidth: number = 0;
   @Local presentedView: ExtensionViewRecord | undefined = undefined;
   @Local projectionError: boolean = false;
   @Local projectionGeneration: number = 0;
@@ -567,10 +581,30 @@ export struct ExtensionView {
     return result;
   }
 
+  private isCompact(): boolean {
+    return this.compact || this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth);
+  }
+  private textNodeRole(style: string): PersonaTypeRole {
+    if (style === 'title') return 'pageTitle';
+    if (style === 'headline') return 'cardTitle';
+    if (style === 'caption') return 'caption';
+    if (style === 'secondary') return 'secondary';
+    if (style === 'code') return 'inlineCode';
+    return 'bodyReading';
+  }
+
   @Builder private badgeView(badge: ExtensionViewRecord) {
-    if (Wire.text(badge, 'text')) Text(Wire.text(badge, 'text')).fontSize(Tokens.meta - 1)
-      .fontColor($r(toneKey(Wire.text(badge, 'tone')))).padding({ left: Tokens.gap, right: Tokens.gap, top: Tokens.fine, bottom: Tokens.fine })
-      .border({ width: Tokens.hairline, color: $r('sys.color.font_secondary'), radius: Tokens.touch })
+    if (Wire.text(badge, 'text')) Text(Wire.text(badge, 'text'))
+      .fontSize(Tokens.typeSize('badge', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('badge'))
+      .maxFontScale(Tokens.typeMaxScale('badge'))
+      .fontFeature(Tokens.tabularNumerals)
+      .fontWeight(FontWeight.Medium)
+      .fontColor($r(toneKey(Wire.text(badge, 'tone'))))
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .padding({ left: Tokens.gap, right: Tokens.gap, top: Tokens.fine, bottom: Tokens.fine })
+      .border({ width: Tokens.hairline, color: $r('sys.color.font_secondary'), radius: Tokens.radiusCapsule })
   }
 
   @Builder private spark(value: ExtensionViewRecord) {
@@ -586,32 +620,57 @@ export struct ExtensionView {
     return (value[name] as Object[]).filter((item: Object) => typeof item === 'number' && Number.isFinite(item as number)).map((item: Object) => item as number);
   }
 
+  @Builder private toolbarSearchInput() {
+    Search({ value: this.searchDraft, placeholder: Wire.text(Wire.object(this.renderView(), 'search'), 'placeholder', tr('search')) })
+      .textFont({ size: Tokens.typeSize('bodyUi', this.isCompact()) })
+      .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
+      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .constraintSize({ minHeight: Tokens.touch })
+      .onChange((value: string) => { this.searchDraft = value; this.searchDirty = true; this.clearSearchTimer(); this.searchTimer = setTimeout(() => {
+        this.searchTimer = -1; this.runAction(Wire.object(Wire.object(this.renderView(), 'search'), 'action'), this.rootKey(), 'change', this.safeActionValues('q', value));
+      }, 300); })
+  }
+
+  @Builder private toolbarFilterSelect() {
+    if (this.choices(Wire.object(this.renderView(), 'filter')['choices']).length) Select(this.choiceOptions(this.choices(Wire.object(this.renderView(), 'filter')['choices'])))
+      .attributeModifier(SelectStyles.inline)
+      .value(this.filterTitle(this.choices(Wire.object(this.renderView(), 'filter')['choices']), this.filterDraft))
+      .enabled(this.model.canInteract())
+      .onSelect((index: number) => {
+        const choice = this.choices(Wire.object(this.renderView(), 'filter')['choices'])[index]; if (!choice) return;
+        this.filterDraft = Wire.text(choice, 'value'); this.filterDirty = true;
+        const values = this.safeActionValues(Wire.text(Wire.object(this.renderView(), 'filter'), 'name'), this.filterDraft);
+        if (Wire.has(this.renderView(), 'search')) values['q'] = this.searchDraft;
+        this.runAction(Wire.object(Wire.object(this.renderView(), 'filter'), 'action'), this.rootKey(), 'change', values);
+      })
+  }
+
   @Builder private toolbarContent() {
     if (Wire.has(this.renderView(), 'search') || Wire.has(this.renderView(), 'filter')) {
-      Row({ space: Tokens.gap }) {
-        if (Wire.has(this.renderView(), 'search')) {
-          Search({ value: this.searchDraft, placeholder: Wire.text(Wire.object(this.renderView(), 'search'), 'placeholder', tr('search')) })
-            .onChange((value: string) => { this.searchDraft = value; this.searchDirty = true; this.clearSearchTimer(); this.searchTimer = setTimeout(() => {
-              this.searchTimer = -1; this.runAction(Wire.object(Wire.object(this.renderView(), 'search'), 'action'), this.rootKey(), 'change', this.safeActionValues('q', value));
-            }, 300); }).layoutWeight(1)
-        }
-        if (Wire.has(this.renderView(), 'filter')) {
-          if (this.choices(Wire.object(this.renderView(), 'filter')['choices']).length) Select(this.choiceOptions(this.choices(Wire.object(this.renderView(), 'filter')['choices']))).value(this.filterTitle(this.choices(Wire.object(this.renderView(), 'filter')['choices']), this.filterDraft)).enabled(this.model.canInteract())
-            .onSelect((index: number) => {
-              const choice = this.choices(Wire.object(this.renderView(), 'filter')['choices'])[index]; if (!choice) return;
-              this.filterDraft = Wire.text(choice, 'value'); this.filterDirty = true;
-              const values = this.safeActionValues(Wire.text(Wire.object(this.renderView(), 'filter'), 'name'), this.filterDraft);
-              if (Wire.has(this.renderView(), 'search')) values['q'] = this.searchDraft;
-              this.runAction(Wire.object(Wire.object(this.renderView(), 'filter'), 'action'), this.rootKey(), 'change', values);
-            }).layoutWeight(1)
-        }
-      }.width('100%').padding({ top: Tokens.gap, bottom: Tokens.gap })
+      if (this.isCompact() && Wire.has(this.renderView(), 'search') && Wire.has(this.renderView(), 'filter')) {
+        Column({ space: Tokens.gap }) {
+          this.toolbarSearchInput()
+          this.toolbarFilterSelect()
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: Tokens.gap, bottom: Tokens.gap })
+      } else {
+        Row({ space: Tokens.gap }) {
+          if (Wire.has(this.renderView(), 'search')) this.toolbarSearchInput()
+          if (Wire.has(this.renderView(), 'filter')) this.toolbarFilterSelect()
+        }.width('100%').alignItems(VerticalAlign.Center).padding({ top: Tokens.gap, bottom: Tokens.gap })
+      }
     }
     if (Wire.has(this.renderView(), 'tabs')) {
       Scroll() {
         Row({ space: Tokens.fine }) {
           ForEach(this.choices(Wire.object(this.renderView(), 'tabs')['items']), (tab: Record<string, Object>, index: number) => {
             Button(this.choiceTitle(tab), { buttonStyle: Wire.text(tab, 'value') === this.tabDraft ? ButtonStyleMode.NORMAL : ButtonStyleMode.TEXTUAL })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .constraintSize({ minHeight: Tokens.touch })
+              .padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.gap, bottom: Tokens.gap })
               .enabled(this.model.canInteract()).onClick(() => {
                 this.tabDraft = Wire.text(tab, 'value'); this.tabDirty = true;
                 const values = this.safeActionValues(Wire.text(Wire.object(this.renderView(), 'tabs'), 'name'), this.tabDraft);
@@ -630,14 +689,24 @@ export struct ExtensionView {
 
   @Builder private sectionView(section: ExtensionViewRecord, sectionIndex: Binding<number>) {
     Column({ space: Tokens.gap }) {
-      if (Wire.text(section, 'title')) Text(Wire.text(section, 'title')).fontSize(Tokens.title)
-        .fontWeight(FontWeight.Bold).width('100%')
+      if (Wire.text(section, 'title')) Text(Wire.text(section, 'title'))
+        .fontSize(Tokens.typeSize('pageTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('pageTitle'))
+        .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('pageTitle', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Bold)
+        .width('100%')
       ForEach(this.sectionItems(section), (item: ExtensionViewRecord, itemIndex: number) => {
         this.componentView(item, this.itemKey(section, sectionIndex.value, item, itemIndex))
       }, (item: ExtensionViewRecord, itemIndex: number) => this.itemKey(section, sectionIndex.value, item, itemIndex))
       if (Wire.has(section, 'more')) this.actionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(Wire.object(section, 'more'), 'action'), key: this.sectionKey(section, sectionIndex.value), title: Wire.text(Wire.object(section, 'more'), 'title', tr('more')), event: 'press', role: '', summary: '', values: {} })))
-      if (Wire.text(section, 'footer')) Text(Wire.text(section, 'footer')).fontSize(Tokens.meta)
-        .fontColor($r('sys.color.font_secondary')).width('100%')
+      if (Wire.text(section, 'footer')) Text(Wire.text(section, 'footer'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start).padding(this.compact ? Tokens.inset : Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
       .border({ width: Tokens.hairline, color: $r('sys.color.font_secondary'), radius: Tokens.gap })
@@ -671,49 +740,148 @@ export struct ExtensionView {
     else if (Wire.text(item, 'type') === 'grid') this.gridView(item, key)
     else if (Wire.text(item, 'type') === 'carousel') this.carouselView(item, key)
     else Column({ space: Tokens.fine }) {
-      Text(tr('extension_ui_unknown_node')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-      if (Wire.text(item, 'type')) Text(Wire.text(item, 'type')).fontSize(Tokens.meta).fontFamily('monospace')
-      if (Wire.text(item, 'title', Wire.text(item, 'text', Wire.text(item, 'label', Wire.text(item, 'detail'))))) Text(Wire.text(item, 'title', Wire.text(item, 'text', Wire.text(item, 'label', Wire.text(item, 'detail'))))).fontSize(Tokens.body).width('100%').wordBreak(WordBreak.BREAK_WORD)
+      Text(tr('extension_ui_unknown_node'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(item, 'type')) Text(Wire.text(item, 'type'))
+        .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('codeBlock'))
+        .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+        .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+        .fontFamily('monospace')
+      if (Wire.text(item, 'title', Wire.text(item, 'text', Wire.text(item, 'label', Wire.text(item, 'detail'))))) Text(Wire.text(item, 'title', Wire.text(item, 'text', Wire.text(item, 'label', Wire.text(item, 'detail')))))
+        .fontSize(Tokens.typeSize('bodyReading', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.env.fontScale, this.isCompact()))
+        .width('100%').wordBreak(WordBreak.BREAK_WORD)
     }.width('100%').padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
   }
 
   @Builder private textView(item: ExtensionViewRecord) {
-    Text(Wire.text(item, 'text')).fontSize(Wire.text(item, 'style', 'body') === 'title' ? Tokens.title : Wire.text(item, 'style', 'body') === 'headline' ? Tokens.body + 1 : Wire.text(item, 'style', 'body') === 'caption' ? Tokens.meta - 1 : Tokens.body)
+    Text(Wire.text(item, 'text'))
+      .fontSize(Tokens.typeSize(this.textNodeRole(Wire.text(item, 'style', 'body')), this.isCompact()))
+      .minFontScale(Tokens.typeMinScale(this.textNodeRole(Wire.text(item, 'style', 'body'))))
+      .maxFontScale(Tokens.typeMaxScale(this.textNodeRole(Wire.text(item, 'style', 'body'))))
+      .lineHeight(Tokens.typeLineHeightVp(this.textNodeRole(Wire.text(item, 'style', 'body')), this.env.fontScale, this.isCompact()))
+      .fontFeature(Tokens.tabularNumerals)
       .fontWeight(Wire.text(item, 'style', 'body') === 'title' || Wire.text(item, 'style', 'body') === 'headline' ? FontWeight.Bold : FontWeight.Normal)
       .fontFamily(Wire.text(item, 'style', 'body') === 'code' ? 'monospace' : 'sans-serif').fontColor($r(Wire.text(item, 'style', 'body') === 'secondary' || Wire.text(item, 'style', 'body') === 'caption' ? 'sys.color.font_secondary' : 'sys.color.font_primary'))
       .wordBreak(WordBreak.BREAK_WORD).copyOption(CopyOptions.LocalDevice).width('100%')
   }
   @Builder private metricView(item: ExtensionViewRecord) {
     Column({ space: Tokens.fine }) {
-      Text(Wire.text(item, 'label')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
-      Row({ space: Tokens.gap }) {
-        Text(Wire.text(item, 'value')).fontSize(Tokens.title).fontWeight(FontWeight.Bold).fontColor($r(toneKey(Wire.text(item, 'tone'))))
+      Text(Wire.text(item, 'label'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
+        Text(Wire.text(item, 'value'))
+          .fontSize(Tokens.typeSize('metricHero', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('metricHero'))
+          .maxFontScale(Tokens.typeMaxScale('metricHero'))
+          .lineHeight(Tokens.typeLineHeightVp('metricHero', this.env.fontScale, this.isCompact()))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r(toneKey(Wire.text(item, 'tone'))))
         if (Wire.has(item, 'spark')) this.spark(Wire.object(item, 'spark'))
       }.width('100%')
-      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Builder private progressView(item: ExtensionViewRecord) {
     Column({ space: Tokens.fine }) {
-      Row() { Text(Wire.text(item, 'label')).fontSize(Tokens.meta).layoutWeight(1); Text(String(Math.round(Wire.number(item, 'ratio') * 100)) + '%').fontSize(Tokens.meta) }.width('100%')
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
+        Text(Wire.text(item, 'label'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+          .flexGrow(1)
+        Text(String(Math.round(Wire.number(item, 'ratio') * 100)) + '%')
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals)
+      }.width('100%')
       Progress({ value: Math.max(0, Math.min(100, Wire.number(item, 'ratio') * 100)), total: 100, type: ProgressType.Linear }).width('100%')
-      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
     }.width('100%')
+  }
+  @Builder private rowTrailing(item: ExtensionViewRecord) {
+    if (Wire.text(item, 'value')) Text(Wire.text(item, 'value'))
+      .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('secondary'))
+      .fontFeature(Tokens.tabularNumerals)
+      .fontColor($r('sys.color.font_secondary'))
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+    if (Wire.has(item, 'badge')) this.badgeView(Wire.object(item, 'badge'))
+    if (Wire.has(item, 'spark')) this.spark(Wire.object(item, 'spark'))
   }
   @Builder private rowView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
       Row({ space: Tokens.gap }) {
-        if (Wire.text(item, 'icon')) Text(Wire.text(item, 'icon')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width(Tokens.touch).textAlign(TextAlign.Center)
+        if (Wire.text(item, 'icon')) Text(Wire.text(item, 'icon'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary'))
+          .constraintSize({ minWidth: Tokens.controlCompact })
+          .textAlign(TextAlign.Center)
         if (Wire.has(item, 'avatar')) this.avatarView(Wire.object(item, 'avatar'), UIUtils.makeBinding((): string => Wire.text(item, 'title')))
         if (Wire.has(item, 'thumbnail')) this.thumbnailView(Wire.object(item, 'thumbnail'))
         Column({ space: Tokens.fine }) {
-          Text(Wire.text(item, 'title')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-          if (Wire.text(item, 'subtitle')) Text(Wire.text(item, 'subtitle')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).maxLines(2).width('100%')
+          Text(Wire.text(item, 'title'))
+            .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Medium)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          if (Wire.text(item, 'subtitle')) Text(Wire.text(item, 'subtitle'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor($r('sys.color.font_secondary'))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          if (this.isCompact() && (Wire.text(item, 'value') || Wire.has(item, 'badge') || Wire.has(item, 'spark'))) {
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
+              this.rowTrailing(item)
+            }.width('100%')
+          }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        if (Wire.text(item, 'value')) Text(Wire.text(item, 'value')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).maxLines(1)
-        if (Wire.has(item, 'badge')) this.badgeView(Wire.object(item, 'badge'))
-        if (Wire.has(item, 'spark')) this.spark(Wire.object(item, 'spark'))
-      }.width('100%').alignItems(VerticalAlign.Center)
+        if (!this.isCompact()) {
+          this.rowTrailing(item)
+        }
+      }.width('100%').constraintSize({ minHeight: Tokens.touch }).alignItems(VerticalAlign.Center)
         .onClick(() => { if (Wire.has(item, 'action')) this.runAction(Wire.object(item, 'action'), key, 'press', {}, '', Wire.text(item, 'title')); })
       if (Wire.has(item, 'control')) this.rowControl(Wire.object(item, 'control'), key, UIUtils.makeBinding((): string => Wire.text(item, 'title')))
       if (this.choices(item['actions']).some((candidate: Record<string, Object>) => !!Wire.text(Wire.object(candidate, 'action'), 'id'))) Button({ type: ButtonType.Circle }) {
@@ -726,7 +894,12 @@ export struct ExtensionView {
   @Builder private avatarView(avatar: ExtensionViewRecord, title: Binding<string>) {
     if (Wire.text(avatar, 'path') || Wire.text(avatar, 'url')) ExtensionImage({ ui: this.model, budget: this.imageBudget, active: this.active, source: avatar, alt: title.value, aspect: 'square', imageHeight: 36 })
       .width(36).height(36).borderRadius(Tokens.touch)
-    else Text(initials(Wire.text(avatar, 'text'), title.value)).fontSize(Tokens.meta).fontWeight(FontWeight.Medium)
+    else Text(initials(Wire.text(avatar, 'text'), title.value))
+      .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('badge'))
+      .fontWeight(FontWeight.Medium)
+      .maxLines(1)
       .width(36).height(36).textAlign(TextAlign.Center).backgroundColor($r('sys.color.comp_background_tertiary')).borderRadius(Tokens.touch)
   }
   @Builder private thumbnailView(thumbnail: ExtensionViewRecord) {
@@ -808,12 +981,20 @@ export struct ExtensionView {
             this.queueControlValue(control, key, String(value), -1);
             if (sliderShouldCommit(mode)) this.releaseSlider(control, key);
           })
-        Text(this.controlDisplay(control, key)).fontSize(Tokens.meta)
-      }.width('100%')
+        Text(this.controlDisplay(control, key))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals)
+      }.width('100%').alignItems(VerticalAlign.Center)
     } else if (Wire.text(control, 'kind') === 'stepper') {
-      Row({ space: Tokens.gap }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.minus')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('decrease') + ' ' + label.value).enabled(this.controlCanEdit(control, key)).onClick(() => this.stepControl(control, key, -1))
-        Text(this.controlDisplay(control, key)).fontSize(Tokens.body)
+        Text(this.controlDisplay(control, key))
+          .fontSize(Tokens.typeSize('metricCompact', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('metricCompact'))
+          .maxFontScale(Tokens.typeMaxScale('metricCompact'))
+          .fontFeature(Tokens.tabularNumerals)
         Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.plus')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('increase') + ' ' + label.value).enabled(this.controlCanEdit(control, key)).onClick(() => this.stepControl(control, key, 1))
       }.width('100%')
     }
@@ -821,27 +1002,60 @@ export struct ExtensionView {
 
   @Builder private linkView(item: ExtensionViewRecord) {
     if (safeHTTPS(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor($r('sys.color.font_emphasize'))
-      .height(Tokens.touch).onClick(() => this.link(Wire.text(item, 'url')))
-    else Text(Wire.text(item, 'title') + ' · ' + Wire.text(item, 'url')).fontSize(Tokens.body).fontColor($r('sys.color.font_secondary'))
+      .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+      .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+      .labelStyle({ maxLines: 2, overflow: TextOverflow.Ellipsis })
+      .constraintSize({ minHeight: Tokens.touch })
+      .onClick(() => this.link(Wire.text(item, 'url')))
+    else Text(Wire.text(item, 'title') + ' · ' + Wire.text(item, 'url'))
+      .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
+      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.isCompact()))
+      .fontColor($r('sys.color.font_secondary'))
+      .wordBreak(WordBreak.BREAK_WORD)
   }
   @Builder private fieldView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.fine }) {
-      Text(Wire.text(item, 'label')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).width('100%')
+      Text(Wire.text(item, 'label'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
       if (Wire.text(item, 'kind') === 'toggle') Toggle({ type: ToggleType.Switch, isOn: this.model.fieldValue(key, Wire.text(item, 'kind') === 'secret' ? '' : Wire.text(item, 'value')) === 'true' })
         .onChange((checked: boolean) => this.model.setFieldValue(key, String(checked), false))
       else if (Wire.text(item, 'kind') === 'choice' && this.choices(item['choices']).length) {
         Select(this.choiceOptions(this.choices(item['choices'])))
+          .attributeModifier(SelectStyles.inline)
           .value(this.fieldChoiceTitle(this.choices(item['choices']), this.model.fieldValue(key, Wire.text(item, 'kind') === 'secret' ? '' : Wire.text(item, 'value')))).onSelect((index: number) => {
           const choice = this.choices(item['choices'])[index]; if (choice) this.model.setFieldValue(key, Wire.text(choice, 'value'), false);
         })
       } else if (Wire.text(item, 'kind') === 'multichoice' && this.choices(item['choices']).length) this.multiChoiceView(item, key)
-      else if (Wire.text(item, 'kind') === 'multiline') TextArea({ text: this.model.fieldValue(key, Wire.text(item, 'kind') === 'secret' ? '' : Wire.text(item, 'value')), placeholder: Wire.text(item, 'placeholder') }).height(Tokens.inputExpanded)
+      else if (Wire.text(item, 'kind') === 'multiline') TextArea({ text: this.model.fieldValue(key, Wire.text(item, 'kind') === 'secret' ? '' : Wire.text(item, 'value')), placeholder: Wire.text(item, 'placeholder') })
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+        .constraintSize({ minHeight: Tokens.inputExpanded })
         .onChange((next: string) => this.model.setFieldValue(key, next, false))
       else TextInput({ text: this.model.fieldValue(key, Wire.text(item, 'kind') === 'secret' ? '' : Wire.text(item, 'value')), placeholder: Wire.text(item, 'placeholder') || Wire.text(item, 'label') })
         .type(Wire.text(item, 'kind') === 'secret' ? InputType.Password : Wire.text(item, 'kind') === 'number' ? InputType.Number : InputType.Normal)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+        .constraintSize({ minHeight: Tokens.touch })
         .showPasswordIcon(false).onChange((next: string) => this.model.setFieldValue(key, next, Wire.text(item, 'kind') === 'secret'))
-      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail')).fontSize(Tokens.meta - 1)
-        .fontColor($r('sys.color.font_secondary')).width('100%')
+      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   private fieldChoiceTitle(choices: Record<string, Object>[], value: string): string {
@@ -862,8 +1076,13 @@ export struct ExtensionView {
           Toggle({ type: ToggleType.Checkbox, isOn: this.selectedValues(this.model.fieldValue(key, multiChoiceValue(item))).includes(Wire.text(choice, 'value')) })
             .onChange(() => this.model.setFieldValue(key,
               toggleMultiChoice(this.model.fieldValue(key, multiChoiceValue(item)), Wire.text(choice, 'value')), false))
-          Text(this.choiceTitle(choice)).fontSize(Tokens.body).layoutWeight(1)
-        }.width('100%')
+          Text(this.choiceTitle(choice))
+            .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.isCompact()))
+            .layoutWeight(1)
+        }.width('100%').constraintSize({ minHeight: Tokens.touch }).alignItems(VerticalAlign.Center)
       }, (choice: Record<string, Object>, index: number) => Wire.text(choice, 'value', String(index)))
     }.width('100%')
   }
@@ -872,6 +1091,12 @@ export struct ExtensionView {
     Scroll() { Row({ space: Tokens.fine }) {
       ForEach(this.choices(item['choices']), (choice: Record<string, Object>, index: number) => {
         Button(this.choiceTitle(choice), { buttonStyle: Wire.text(choice, 'value') === this.local(key + ':' + Wire.text(item, 'name'), Wire.text(item, 'value')) ? ButtonStyleMode.NORMAL : ButtonStyleMode.TEXTUAL })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.gap, bottom: Tokens.gap })
           .enabled(this.model.canInteract()).onClick(() => {
             const value = Wire.text(choice, 'value'); this.setLocal(key + ':' + Wire.text(item, 'name'), value);
             this.runAction(Wire.object(item, 'action'), key, 'change', this.safeActionValues(Wire.text(item, 'name'), value));
@@ -881,126 +1106,328 @@ export struct ExtensionView {
   }
   @Builder private tableView(item: ExtensionViewRecord) {
     Column({ space: Tokens.gap }) {
-      if (Wire.text(item, 'caption')) Text(Wire.text(item, 'caption')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(item, 'caption')) Text(Wire.text(item, 'caption'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
       Scroll() {
         Column() {
           Row() { ForEach(this.choices(item['columns']), (column: Record<string, Object>, index: number) => Text(Wire.text(column, 'title'))
-            .fontSize(Tokens.meta).fontWeight(FontWeight.Bold).width(160).padding(Tokens.gap), (column: Record<string, Object>, index: number) => String(index)) }
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Bold)
+            .width(Tokens.markdownTableCell)
+            .padding(Tokens.gap), (column: Record<string, Object>, index: number) => String(index)) }
           ForEach(recordArrays(item['rows']), (row: Object[], rowIndex: number) => {
             Row() { ForEach(row, (cell: Object, cellIndex: number) => Text(typeof cell === 'string' ? cell as string : '')
-              .fontSize(Tokens.meta).width(160).padding(Tokens.gap).border({ width: Tokens.hairline, color: $r('sys.color.font_secondary') }), (cell: Object, cellIndex: number) => String(cellIndex) + ':' + String(cell)) }
+              .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+              .fontFeature(Tokens.tabularNumerals)
+              .width(Tokens.markdownTableCell)
+              .padding(Tokens.gap)
+              .border({ width: Tokens.hairline, color: $r('sys.color.font_secondary') }), (cell: Object, cellIndex: number) => String(cellIndex) + ':' + String(cell)) }
           }, (_row: Object[], rowIndex: number) => String(rowIndex))
         }
       }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto).width('100%')
     }.width('100%')
   }
   @Builder private statsView(item: ExtensionViewRecord) {
-    Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+    Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start, alignItems: ItemAlign.Stretch, alignContent: FlexAlign.Start, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
       ForEach(this.choices(item['stats']), (stat: Record<string, Object>, index: number) => Column({ space: Tokens.fine }) {
-        Text(Wire.text(stat, 'label')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
-        Text(Wire.text(stat, 'value')).fontSize(Tokens.title).fontWeight(FontWeight.Bold).fontColor($r(toneKey(Wire.text(stat, 'tone')))).width('100%')
-        if (Wire.text(stat, 'detail')) Text(Wire.text(stat, 'detail')).fontSize(Tokens.meta - 1).width('100%')
+        Text(Wire.text(stat, 'label'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+          .fontColor($r('sys.color.font_secondary'))
+          .width('100%')
+        Text(Wire.text(stat, 'value'))
+          .fontSize(Tokens.typeSize('metricHero', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('metricHero'))
+          .maxFontScale(Tokens.typeMaxScale('metricHero'))
+          .lineHeight(Tokens.typeLineHeightVp('metricHero', this.env.fontScale, this.isCompact()))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r(toneKey(Wire.text(stat, 'tone'))))
+          .width('100%')
+        if (Wire.text(stat, 'detail')) Text(Wire.text(stat, 'detail'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+          .fontFeature(Tokens.tabularNumerals)
+          .width('100%')
         if (Wire.has(stat, 'spark')) this.spark(Wire.object(stat, 'spark'))
-      }.width('48%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
+      }.width(this.isCompact() || this.env.fontScale >= 1.6 ? '100%' : '48%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
         .backgroundColor($r('sys.color.comp_background_tertiary')).borderRadius(Tokens.gap), (_stat: Record<string, Object>, index: number) => String(index))
     }.width('100%')
   }
   @Builder private chartView(item: ExtensionViewRecord) {
     Column({ space: Tokens.gap }) {
-      if (Wire.text(item, 'title')) Text(Wire.text(item, 'title')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
+      if (Wire.text(item, 'title')) Text(Wire.text(item, 'title'))
+        .fontSize(Tokens.typeSize('cardTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
       if (Wire.text(item, 'kind') === 'candlestick') {
         ForEach(chartRows(item), (point: ExtensionChartRow, pointIndex: number) => Column({ space: Tokens.fine }) {
-          Text(this.chartPointLabel(point)).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).width('100%')
+          Text(this.chartPointLabel(point))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Medium)
+            .width('100%')
           Text('O ' + point.open + '   H ' + point.high + '   L ' + point.low + '   C ' + point.close + (point.volume ? '   V ' + point.volume : ''))
-            .fontSize(Tokens.meta - 1).fontFamily('monospace').width('100%').wordBreak(WordBreak.BREAK_WORD)
+            .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('codeBlock'))
+            .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+            .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+            .fontFamily('monospace')
+            .fontFeature(Tokens.tabularNumerals)
+            .width('100%')
+            .wordBreak(WordBreak.BREAK_WORD)
         }.width('100%').padding(Tokens.gap).backgroundColor($r('sys.color.comp_background_secondary')),
           (point: ExtensionChartRow, pointIndex: number) => String(pointIndex) + ':' + point.series + ':' + point.label + ':' + point.open + ':' + point.close)
       } else {
-        ForEach(chartRows(item), (point: ExtensionChartRow, pointIndex: number) => Row({ space: Tokens.gap }) {
-          Text(this.chartPointLabel(point)).fontSize(Tokens.meta - 1).layoutWeight(1).wordBreak(WordBreak.BREAK_WORD)
-          Text(point.value).fontSize(Tokens.meta - 1).textAlign(TextAlign.End).wordBreak(WordBreak.BREAK_WORD)
+        ForEach(chartRows(item), (point: ExtensionChartRow, pointIndex: number) => Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
+          Text(this.chartPointLabel(point))
+            .fontSize(Tokens.typeSize('caption', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+            .flexGrow(1)
+            .wordBreak(WordBreak.BREAK_WORD)
+          Text(point.value)
+            .fontSize(Tokens.typeSize('caption', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+            .fontFeature(Tokens.tabularNumerals)
+            .textAlign(TextAlign.End)
+            .wordBreak(WordBreak.BREAK_WORD)
         }.width('100%').padding({ top: Tokens.fine, bottom: Tokens.fine }), (point: ExtensionChartRow, pointIndex: number) => String(pointIndex) + ':' + point.series + ':' + point.label + ':' + point.value)
       }
-      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail'))
+        .fontSize(Tokens.typeSize('caption', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
     }.width('100%').padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary')).borderRadius(Tokens.gap)
   }
   private chartPointLabel(point: ExtensionChartRow): string { return point.series ? point.series + ' · ' + point.label : point.label; }
   @Builder private emptyView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
-      Text(Wire.text(item, 'icon', '○')).fontSize(Tokens.title).fontColor($r('sys.color.font_secondary'))
-      Text(Wire.text(item, 'title')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%').textAlign(TextAlign.Center)
-      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%').textAlign(TextAlign.Center)
+      Text(Wire.text(item, 'icon', '○'))
+        .fontSize(Tokens.typeSize('pageTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('pageTitle'))
+        .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+        .fontColor($r('sys.color.font_secondary'))
+      Text(Wire.text(item, 'title'))
+        .fontSize(Tokens.typeSize('cardTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
+        .textAlign(TextAlign.Center)
+      if (Wire.text(item, 'detail')) Text(Wire.text(item, 'detail'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
+        .textAlign(TextAlign.Center)
       if (Wire.has(item, 'button')) this.actionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(Wire.object(item, 'button'), 'action'), key: key, title: Wire.text(Wire.object(item, 'button'), 'title'), event: 'press', role: '', summary: '', values: {} })))
     }.width('100%').alignItems(HorizontalAlign.Center).padding(Tokens.page)
   }
   @Builder private loadingView(item: ExtensionViewRecord) {
-    Row({ space: Tokens.gap }) { LoadingProgress().width(Tokens.touch).height(Tokens.touch); Text(Wire.text(item, 'title', tr('loading'))).fontSize(Tokens.meta) }
-      .width('100%').padding(Tokens.inset)
+    Row({ space: Tokens.gap }) {
+      LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      Text(Wire.text(item, 'title', tr('loading')))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+    }.width('100%').alignItems(VerticalAlign.Center).padding(Tokens.inset)
   }
   @Builder private htmlFallback(item: ExtensionViewRecord) {
     Column({ space: Tokens.gap }) {
-      Text(Wire.text(item, 'title', tr('extension_ui_html_unsupported'))).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-      Text(Wire.text(item, 'html')).fontSize(Tokens.meta).fontFamily('monospace').wordBreak(WordBreak.BREAK_WORD)
-        .copyOption(CopyOptions.LocalDevice).width('100%')
+      Text(Wire.text(item, 'title', tr('extension_ui_html_unsupported')))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+      Text(Wire.text(item, 'html'))
+        .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('codeBlock'))
+        .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+        .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+        .fontFamily('monospace')
+        .wordBreak(WordBreak.BREAK_WORD)
+        .copyOption(CopyOptions.LocalDevice)
+        .width('100%')
     }.width('100%').padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
   }
   @Builder private headerView(item: ExtensionViewRecord) {
     Column({ space: Tokens.gap }) {
       if (Wire.has(item, 'avatar')) Row({ space: Tokens.gap }) {
         this.avatarView(Wire.object(item, 'avatar'), UIUtils.makeBinding((): string => Wire.text(item, 'title')))
-        Column({ space: Tokens.fine }) { Text(Wire.text(item, 'title')).fontSize(Tokens.title).fontWeight(FontWeight.Bold)
-          if (Wire.text(item, 'subtitle')) Text(Wire.text(item, 'subtitle')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+        Column({ space: Tokens.fine }) {
+          Text(Wire.text(item, 'title'))
+            .fontSize(Tokens.typeSize('pageTitle', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('pageTitle'))
+            .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+            .lineHeight(Tokens.typeLineHeightVp('pageTitle', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Bold)
+          if (Wire.text(item, 'subtitle')) Text(Wire.text(item, 'subtitle'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+            .fontColor($r('sys.color.font_secondary'))
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.width('100%')
       else {
-        Text(Wire.text(item, 'title')).fontSize(Tokens.title).fontWeight(FontWeight.Bold).width('100%')
-        if (Wire.text(item, 'subtitle')) Text(Wire.text(item, 'subtitle')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+        Text(Wire.text(item, 'title'))
+          .fontSize(Tokens.typeSize('pageTitle', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('pageTitle'))
+          .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+          .lineHeight(Tokens.typeLineHeightVp('pageTitle', this.env.fontScale, this.isCompact()))
+          .fontWeight(FontWeight.Bold)
+          .width('100%')
+        if (Wire.text(item, 'subtitle')) Text(Wire.text(item, 'subtitle'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+          .fontColor($r('sys.color.font_secondary'))
+          .width('100%')
       }
-      Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap }) {
+      Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
         ForEach(this.choices(item['badges']), (badge: Record<string, Object>, index: number) => this.badgeView(badge), (_badge: Record<string, Object>, index: number) => String(index))
       }.width('100%')
-      ForEach(this.choices(item['facts']), (fact: Record<string, Object>, index: number) => Row({ space: Tokens.gap }) {
-        if (Wire.text(fact, 'icon')) Text(Wire.text(fact, 'icon')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width(32)
-        if (!Wire.text(fact, 'icon')) Text(Wire.text(fact, 'label')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width(72)
-        Text(Wire.text(fact, 'value')).fontSize(Tokens.meta).layoutWeight(1)
+      ForEach(this.choices(item['facts']), (fact: Record<string, Object>, index: number) => Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
+        if (Wire.text(fact, 'icon')) Text(Wire.text(fact, 'icon'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary'))
+          .constraintSize({ minWidth: 24 })
+        if (!Wire.text(fact, 'icon')) Text(Wire.text(fact, 'label'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary'))
+          .constraintSize({ minWidth: 56 })
+        Text(Wire.text(fact, 'value'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+          .fontFeature(Tokens.tabularNumerals)
+          .flexGrow(1)
       }.width('100%'), (_fact: Record<string, Object>, index: number) => String(index))
     }.width('100%').padding(Tokens.inset)
   }
   @Builder private breadcrumbView(item: ExtensionViewRecord, key: string) {
     Scroll() { Row({ space: Tokens.fine }) {
       ForEach(this.choices(item['crumbs']), (crumb: Record<string, Object>, index: number) => {
-        if (index > 0) Text('/').fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+        if (index > 0) Text('/')
+          .fontSize(Tokens.typeSize('caption', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor($r('sys.color.font_secondary'))
         if (Wire.has(crumb, 'action') && index < this.choices(item['crumbs']).length - 1) Button(Wire.text(crumb, 'title'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .constraintSize({ minHeight: Tokens.touch })
           .enabled(!this.model.busy).onClick(() => this.runAction(Wire.object(crumb, 'action'), key, 'press'))
-        else Text(Wire.text(crumb, 'title')).fontSize(Tokens.meta).fontWeight(index === this.choices(item['crumbs']).length - 1 ? FontWeight.Bold : FontWeight.Normal)
+        else Text(Wire.text(crumb, 'title'))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(index === this.choices(item['crumbs']).length - 1 ? FontWeight.Bold : FontWeight.Normal)
       }, (_crumb: Record<string, Object>, index: number) => String(index))
-    }}.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+    }.alignItems(VerticalAlign.Center) }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
   }
   @Builder private fileTreeView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.fine }) {
       ForEach(this.choices(item['entries']), (entry: Record<string, Object>, index: number) => {
         Row({ space: Tokens.gap }) {
-          Text(Wire.text(entry, 'kind') === 'dir' ? '▸' : '·').fontSize(Tokens.meta).width(20).textAlign(TextAlign.Center)
+          Text(Wire.text(entry, 'kind') === 'dir' ? '▸' : '·')
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .width(20)
+            .textAlign(TextAlign.Center)
           Button(Wire.text(entry, 'path'), { buttonStyle: ButtonStyleMode.TEXTUAL }).enabled(!this.model.busy)
+            .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .constraintSize({ minHeight: Tokens.touch })
             .layoutWeight(1).onClick(() => {
               const path = Wire.text(entry, 'path');
               const action = Wire.text(entry, 'kind') === 'dir' ? Wire.object(item, 'expand') : Wire.object(item, 'action');
               if (Object.keys(action).length) this.runAction(action, key, 'press', this.safeActionValues('path', path));
             })
-          Text('+' + String(Wire.number(entry, 'additions')) + ' −' + String(Wire.number(entry, 'deletions'))).fontSize(Tokens.meta - 1)
+          Text('+' + String(Wire.number(entry, 'additions')) + ' −' + String(Wire.number(entry, 'deletions')))
+            .fontSize(Tokens.typeSize('badge', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor($r('sys.color.font_secondary'))
-        }.width('100%').padding({ left: Math.min(48, Wire.text(entry, 'path').split('/').length * Tokens.gap), right: Tokens.gap })
+            .maxLines(1)
+        }.width('100%').alignItems(VerticalAlign.Center).padding({ left: Math.min(this.isCompact() ? 24 : 48, Wire.text(entry, 'path').split('/').length * Tokens.gap), right: Tokens.gap })
       }, (entry: Record<string, Object>, index: number) => Wire.text(entry, 'path', String(index)))
     }.width('100%').padding({ top: Tokens.fine, bottom: Tokens.fine })
   }
   @Builder private codeView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
-      if (Wire.text(item, 'path')) Text(Wire.text(item, 'path')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).width('100%')
+      if (Wire.text(item, 'path')) Text(Wire.text(item, 'path'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Medium)
+        .wordBreak(WordBreak.BREAK_WORD)
+        .width('100%')
       Scroll() {
         Column() {
           ForEach(Wire.text(item, 'text').split('\n'), (line: string, index: number) => Row() {
-            Text(String(Wire.number(item, 'start_line', 1) + index)).fontSize(Tokens.meta - 1).fontFamily('monospace').fontColor($r('sys.color.font_secondary')).width(48).textAlign(TextAlign.End).padding({ right: Tokens.gap })
-            Text(line || ' ').fontSize(Tokens.meta).fontFamily('monospace').fontColor($r('sys.color.font_primary'))
+            Text(String(Wire.number(item, 'start_line', 1) + index))
+              .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('codeBlock'))
+              .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+              .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+              .fontFamily('monospace')
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor($r('sys.color.font_secondary'))
+              .constraintSize({ minWidth: 44 })
+              .textAlign(TextAlign.End)
+              .padding({ right: Tokens.gap })
+            Text(line || ' ')
+              .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('codeBlock'))
+              .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+              .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+              .fontFamily('monospace')
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor($r('sys.color.font_primary'))
               .backgroundColor(Wire.number(item, 'start_line', 1) + index >= Wire.number(Wire.object(item, 'highlight'), 'start', -1) && Wire.number(item, 'start_line', 1) + index <= Wire.number(Wire.object(item, 'highlight'), 'end', -1) ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
               .copyOption(CopyOptions.LocalDevice).layoutWeight(1)
           }.width('100%'), (line: string, index: number) => String(index) + ':' + line)
@@ -1131,9 +1558,22 @@ export struct ExtensionView {
   }
   @Builder private returnedLines(key: string, path: Binding<string>) {
     if (this.lineResultValues(key, path.value).length) {
-      Text(this.lineResultHeader(key, path.value)).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).width('100%')
+      Text(this.lineResultHeader(key, path.value))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
       ForEach(this.lineResultValues(key, path.value), (line: Object, index: number) => Text(String(Wire.number(this.matchingLineResult(key, path.value), 'start', 1) + this.lineResultOffset(key, path.value) + index) + '  ' + String(line))
-        .fontSize(Tokens.meta).fontFamily('monospace').width('100%'), (line: Object, index: number) => String(index) + ':' + String(line))
+        .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('codeBlock'))
+        .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+        .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+        .fontFamily('monospace')
+        .fontFeature(Tokens.tabularNumerals)
+        .width('100%'), (line: Object, index: number) => String(index) + ':' + String(line))
       Row({ space: Tokens.gap }) {
         if (this.hasEarlierLineWindow(key, path.value)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('back')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('back', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('back')).bindTips(tr('back')).onClick(() => this.moveLineWindow(key, path.value, false))
         if (this.hasMoreLineWindows(key, path.value)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('more')).bindTips(tr('more')).onClick(() => this.moveLineWindow(key, path.value, true))
@@ -1177,14 +1617,38 @@ export struct ExtensionView {
   }
   @Builder private diffView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
-      Row({ space: Tokens.gap }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
         Column({ space: Tokens.fine }) {
-          Text(Wire.text(item, 'path')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).width('100%')
-          if (Wire.text(item, 'old_path')) Text(Wire.text(item, 'old_path') + ' → ' + Wire.text(item, 'path')).fontSize(Tokens.meta - 1).fontColor($r('sys.color.font_secondary'))
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Text('+' + String(Wire.number(item, 'additions')) + ' −' + String(Wire.number(item, 'deletions'))).fontSize(Tokens.meta - 1)
+          Text(Wire.text(item, 'path'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Medium)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .width('100%')
+          if (Wire.text(item, 'old_path')) Text(Wire.text(item, 'old_path') + ' → ' + Wire.text(item, 'path'))
+            .fontSize(Tokens.typeSize('caption', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+            .fontColor($r('sys.color.font_secondary'))
+            .wordBreak(WordBreak.BREAK_WORD)
+            .width('100%')
+        }.flexGrow(1).alignItems(HorizontalAlign.Start)
+        Text('+' + String(Wire.number(item, 'additions')) + ' −' + String(Wire.number(item, 'deletions')))
+          .fontSize(Tokens.typeSize('badge', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('badge'))
+          .maxFontScale(Tokens.typeMaxScale('badge'))
+          .fontFeature(Tokens.tabularNumerals)
+          .maxLines(1)
       }.width('100%')
-      if (Wire.bool(item, 'binary')) Text(tr('extension_ui_binary_diff')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+      if (Wire.bool(item, 'binary')) Text(tr('extension_ui_binary_diff'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
       else if ((Wire.bool(item, 'collapsed') || !this.choices(item['hunks']).length) && Wire.has(item, 'load')) this.actionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(item, 'load'), key: key, title: tr('extension_ui_load_diff'), event: 'press', role: '', summary: '', values: this.safeActionValues('path', Wire.text(item, 'path')) })))
       else {
         if (Wire.has(item, 'context')) this.diffContextButtons(item, key, 'top')
@@ -1192,9 +1656,25 @@ export struct ExtensionView {
           if (Wire.has(item, 'context')) this.diffContextButtons(item, key, 'between', hunkIndex - 1)
           else if (Wire.has(item, 'expand')) this.diffExpandButtons(item, key, hunkIndex, 'up')
           Column({ space: Tokens.fine }) {
-            if (Wire.text(hunk, 'header')) Text(Wire.text(hunk, 'header')).fontSize(Tokens.meta - 1).fontFamily('monospace').fontColor($r('sys.color.font_secondary')).width('100%')
+            if (Wire.text(hunk, 'header')) Text(Wire.text(hunk, 'header'))
+              .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('codeBlock'))
+              .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+              .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+              .fontFamily('monospace')
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor($r('sys.color.font_secondary'))
+              .width('100%')
             if (Array.isArray(hunk['lines'])) ForEach(objectValues(hunk['lines']), (line: Object, lineIndex: number) => {
-              Text(diffLineText(line) || ' ').fontSize(Tokens.meta).fontFamily('monospace').wordBreak(WordBreak.BREAK_ALL).width('100%')
+              Text(diffLineText(line) || ' ')
+                .fontSize(Tokens.typeSize('codeBlock', this.isCompact()))
+                .minFontScale(Tokens.typeMinScale('codeBlock'))
+                .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+                .lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact()))
+                .fontFamily('monospace')
+                .fontFeature(Tokens.tabularNumerals)
+                .wordBreak(WordBreak.BREAK_ALL)
+                .width('100%')
                 .fontColor($r(diffLineText(line).charAt(0) === '+' ? 'app.color.persona_brand' : diffLineText(line).charAt(0) === '-' ? 'app.color.persona_danger' : 'sys.color.font_primary'))
             }, (line: Object, lineIndex: number) => String(lineIndex) + ':' + diffLineText(line))
           }.width('100%').padding(Tokens.gap).backgroundColor($r('sys.color.comp_background_secondary'))
@@ -1214,15 +1694,31 @@ export struct ExtensionView {
   @Builder private comments(threadsValue: Binding<Object | undefined>, key: string) {
     ForEach(records(threadsValue.value), (thread: Record<string, Object>, index: number) => {
       Column({ space: Tokens.gap }) {
-        Text(tr('extension_ui_comment_line') + ' ' + String(Wire.number(thread, 'line'))).fontSize(Tokens.meta).fontWeight(FontWeight.Medium)
+        Text(tr('extension_ui_comment_line') + ' ' + String(Wire.number(thread, 'line')))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontWeight(FontWeight.Medium)
         ForEach(this.choices(thread['comments']), (comment: Record<string, Object>, commentIndex: number) => {
           Column({ space: Tokens.fine }) {
-            Text(Wire.text(comment, 'author')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium)
+            Text(Wire.text(comment, 'author'))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+              .fontWeight(FontWeight.Medium)
             MarkdownText({ text: Wire.text(comment, 'body'), onLink: (address: string) => this.link(address) })
           }.width('100%').padding(Tokens.gap).backgroundColor($r('sys.color.comp_background_secondary'))
         }, (comment: Record<string, Object>, commentIndex: number) => Wire.text(comment, 'id', String(commentIndex)))
         if (Wire.has(thread, 'reply')) {
-          TextArea({ text: this.model.fieldValue(key + ':reply:' + String(index)), placeholder: tr('reply') }).height(Tokens.input)
+          TextArea({ text: this.model.fieldValue(key + ':reply:' + String(index)), placeholder: tr('reply') })
+            .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+            .constraintSize({ minHeight: Tokens.input })
             .onChange((value: string) => this.model.setFieldValue(key + ':reply:' + String(index), value))
         }
         this.actionGroup(this.threadActions(thread, key, index))
@@ -1236,15 +1732,29 @@ export struct ExtensionView {
     return buttons;
   }
   @Builder private commentComposer(item: ExtensionViewRecord, key: string) {
-    Row({ space: Tokens.gap }) {
-      Text(tr('extension_ui_comment_line')).fontSize(Tokens.meta)
+    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
+      Text(tr('extension_ui_comment_line'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
       TextInput({ text: this.local(key + ':comment-line', '1'), placeholder: tr('extension_ui_comment_line') }).type(InputType.Number)
-        .width(92).onChange((value: string) => this.setLocal(key + ':comment-line', value))
-      Select(this.choiceOptions(commentSideChoices())).value(this.local(key + ':comment-side', 'new')).onSelect((index: number) => {
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+        .fontFeature(Tokens.tabularNumerals)
+        .constraintSize({ minWidth: 80, maxWidth: 108, minHeight: Tokens.touch })
+        .onChange((value: string) => this.setLocal(key + ':comment-line', value))
+      Select(this.choiceOptions(commentSideChoices())).attributeModifier(SelectStyles.inline).value(this.local(key + ':comment-side', 'new')).onSelect((index: number) => {
         const side = commentSideChoices()[index]; if (side) this.setLocal(key + ':comment-side', Wire.text(side, 'value'));
-      }).layoutWeight(1)
+      }).constraintSize({ minWidth: 96, minHeight: Tokens.touch })
     }.width('100%')
-    TextArea({ text: this.model.fieldValue(key + ':comment'), placeholder: tr('extension_ui_comment_placeholder') }).height(Tokens.inputExpanded)
+    TextArea({ text: this.model.fieldValue(key + ':comment'), placeholder: tr('extension_ui_comment_placeholder') })
+      .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
+      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+      .constraintSize({ minHeight: Tokens.inputExpanded })
       .onChange((value: string) => this.model.setFieldValue(key + ':comment', value))
     this.actionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.has(item, 'draft') ? Wire.object(item, 'draft') : Wire.object(item, 'comment'), key: key, title: tr('comment'), event: 'submit', role: '', summary: Wire.text(item, 'path'), values: {
       path: Wire.text(item, 'path'), side: this.local(key + ':comment-side', 'new'), line: this.local(key + ':comment-line', '1'), body: this.model.fieldValue(key + ':comment')
@@ -1252,16 +1762,32 @@ export struct ExtensionView {
   }
   @Builder private threadView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
-      if (Wire.text(item, 'title')) Text(Wire.text(item, 'title')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
+      if (Wire.text(item, 'title')) Text(Wire.text(item, 'title'))
+        .fontSize(Tokens.typeSize('cardTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
       ForEach(this.choices(item['comments']), (comment: Record<string, Object>, index: number) => {
         Column({ space: Tokens.fine }) {
-          Text(Wire.text(comment, 'author')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium)
+          Text(Wire.text(comment, 'author'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Medium)
           if (Wire.text(comment, 'body')) MarkdownText({ text: Wire.text(comment, 'body'), onLink: (address: string) => this.link(address) })
           if (Wire.has(comment, 'badge')) this.badgeView(Wire.object(comment, 'badge'))
         }.width('100%').padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_secondary'))
       }, (comment: Record<string, Object>, index: number) => Wire.text(comment, 'id', String(index)))
       if (Wire.has(item, 'reply')) {
-        TextArea({ text: this.model.fieldValue(key + ':reply'), placeholder: tr('reply') }).height(Tokens.input)
+        TextArea({ text: this.model.fieldValue(key + ':reply'), placeholder: tr('reply') })
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+          .constraintSize({ minHeight: Tokens.input })
           .onChange((value: string) => this.model.setFieldValue(key + ':reply', value))
         this.actionButton(UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(item, 'reply'), key: key, title: tr('reply'), event: 'submit', role: '', summary: Wire.text(item, 'title'), values: threadReplyValues(Wire.text(item, 'id'), this.model.fieldValue(key + ':reply')) })))
       }
@@ -1270,8 +1796,13 @@ export struct ExtensionView {
   @Builder private composerView(item: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
       TextArea({ text: this.model.fieldValue(key + ':' + Wire.text(item, 'name'), Wire.text(item, 'value')), placeholder: Wire.text(item, 'placeholder') })
-        .height(Tokens.inputExpanded).onChange((value: string) => this.model.setFieldValue(key + ':' + Wire.text(item, 'name'), value))
-      Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap }) {
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+        .constraintSize({ minHeight: Tokens.inputExpanded })
+        .onChange((value: string) => this.model.setFieldValue(key + ':' + Wire.text(item, 'name'), value))
+      Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
         this.actionGroup(this.choices(item['buttons']).map((button: Record<string, Object>): Binding<NativeActionButton> => UIUtils.makeBinding((): NativeActionButton => ({ action: Wire.object(button, 'action'), key: key, title: Wire.text(button, 'title'), event: 'submit', role: Wire.text(button, 'role'), tone: Wire.text(button, 'tone'), summary: Wire.text(item, 'title'), values: this.safeActionValues(Wire.text(item, 'name'), this.model.fieldValue(key + ':' + Wire.text(item, 'name'), Wire.text(item, 'value'))) }))))
       }.width('100%')
     }.width('100%')
@@ -1279,10 +1810,16 @@ export struct ExtensionView {
   @Builder private imageView(item: ExtensionViewRecord) {
     ExtensionImage({ ui: this.model, budget: this.imageBudget, active: this.active, source: Wire.object(item, 'src'), alt: Wire.text(item, 'alt'),
       aspect: Wire.text(item, 'aspect', 'landscape'), fit: Wire.text(item, 'fit', 'fill'), imageHeight: this.compact ? 160 : 320 })
-    if (Wire.text(item, 'caption')) Text(Wire.text(item, 'caption')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+    if (Wire.text(item, 'caption')) Text(Wire.text(item, 'caption'))
+      .fontSize(Tokens.typeSize('caption', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.isCompact()))
+      .fontColor($r('sys.color.font_secondary'))
+      .width('100%')
   }
   @Builder private gridView(item: ExtensionViewRecord, parentKey: string) {
-    Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+    Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start, alignItems: ItemAlign.Stretch, alignContent: FlexAlign.Start, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
       ForEach(this.choices(item['tiles']).slice(0, this.compact ? 8 : 60), (tile: Record<string, Object>, index: number) => this.tileView(tile, this.tileKey(parentKey, tile, index)),
         (tile: Record<string, Object>, index: number) => this.tileKey(parentKey, tile, index))
     }.width('100%')
@@ -1291,7 +1828,13 @@ export struct ExtensionView {
     return Wire.text(tile, 'key', parentKey + ':tile:' + String(index));
   }
   @Builder private carouselView(item: ExtensionViewRecord, parentKey: string) {
-    if (Wire.text(item, 'title')) Text(Wire.text(item, 'title')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
+    if (Wire.text(item, 'title')) Text(Wire.text(item, 'title'))
+      .fontSize(Tokens.typeSize('cardTitle', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('cardTitle'))
+      .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+      .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact()))
+      .fontWeight(FontWeight.Medium)
+      .width('100%')
     Scroll() {
       Row({ space: Tokens.gap }) {
         ForEach(this.choices(item['tiles']).slice(0, this.compact ? 6 : 20), (tile: Record<string, Object>, index: number) => this.tileView(tile, this.tileKey(parentKey, tile, index)),
@@ -1302,26 +1845,65 @@ export struct ExtensionView {
   @Builder private tileView(tile: ExtensionViewRecord, key: string) {
     Column({ space: Tokens.gap }) {
       if (Wire.has(tile, 'image')) this.thumbnailView(Wire.object(tile, 'image'))
-      else if (Wire.text(tile, 'icon')) Text(Wire.text(tile, 'icon')).fontSize(Tokens.title).fontColor($r('sys.color.font_secondary'))
-      Text(Wire.text(tile, 'title')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
-      if (Wire.text(tile, 'subtitle')) Text(Wire.text(tile, 'subtitle')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
-      if (Wire.text(tile, 'value')) Text(Wire.text(tile, 'value')).fontSize(Tokens.title).width('100%')
+      else if (Wire.text(tile, 'icon')) Text(Wire.text(tile, 'icon'))
+        .fontSize(Tokens.typeSize('pageTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('pageTitle'))
+        .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+        .fontColor($r('sys.color.font_secondary'))
+      Text(Wire.text(tile, 'title'))
+        .fontSize(Tokens.typeSize('cardTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
+      if (Wire.text(tile, 'subtitle')) Text(Wire.text(tile, 'subtitle'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
+      if (Wire.text(tile, 'value')) Text(Wire.text(tile, 'value'))
+        .fontSize(Tokens.typeSize('metricHero', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('metricHero'))
+        .maxFontScale(Tokens.typeMaxScale('metricHero'))
+        .lineHeight(Tokens.typeLineHeightVp('metricHero', this.env.fontScale, this.isCompact()))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontWeight(FontWeight.Bold)
+        .width('100%')
       if (Wire.has(tile, 'badge')) this.badgeView(Wire.object(tile, 'badge'))
       if (Wire.has(tile, 'spark')) this.spark(Wire.object(tile, 'spark'))
       if (Wire.has(tile, 'control')) this.rowControl(Wire.object(tile, 'control'), key, UIUtils.makeBinding((): string => Wire.text(tile, 'title')))
       this.actionGroup(this.tileActions(tile, key))
-    }.width(200).padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
+    }.width(200).constraintSize({ maxWidth: '100%' }).padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
       .border({ width: Tokens.hairline, color: $r('sys.color.font_secondary'), radius: Tokens.gap })
   }
 
   @Builder private reviewBar() {
     if (Wire.has(this.renderView(), 'review')) {
       Column({ space: Tokens.gap }) {
-        Row({ space: Tokens.gap }) {
-          Text(Wire.text(Wire.object(this.renderView(), 'review'), 'name')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).layoutWeight(1)
-          Text(String(Wire.number(Wire.object(this.renderView(), 'review'), 'count'))).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.fine) } }) {
+          Text(Wire.text(Wire.object(this.renderView(), 'review'), 'name'))
+            .fontSize(Tokens.typeSize('cardTitle', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact()))
+            .fontWeight(FontWeight.Medium)
+            .flexGrow(1)
+          Text(String(Wire.number(Wire.object(this.renderView(), 'review'), 'count')))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor($r('sys.color.font_secondary'))
         }.width('100%')
-        TextArea({ text: this.model.fieldValue('@review'), placeholder: Wire.text(Wire.object(this.renderView(), 'review'), 'placeholder') }).height(Tokens.input)
+        TextArea({ text: this.model.fieldValue('@review'), placeholder: Wire.text(Wire.object(this.renderView(), 'review'), 'placeholder') })
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+          .constraintSize({ minHeight: Tokens.input })
           .onChange((value: string) => this.model.setFieldValue('@review', value))
         this.actionGroup(this.reviewActions())
       }.width('100%').padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
@@ -1332,15 +1914,31 @@ export struct ExtensionView {
   build() {
     Column({ space: this.compact ? Tokens.gap : Tokens.page }) {
       ForEach([this.projectionGeneration], (_generation: number) => {
-      if (this.projectionError) Text(tr('extension_ui_invalid_view')).fontSize(Tokens.meta).width('100%')
+      if (this.projectionError) Text(tr('extension_ui_invalid_view'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact()))
+        .fontColor($r('sys.color.font_secondary'))
+        .width('100%')
       else {
       this.toolbarContent()
-      if (this.showTitle && Wire.text(this.renderView(), 'title')) Text(Wire.text(this.renderView(), 'title')).fontSize(Tokens.title).fontWeight(FontWeight.Bold).width('100%')
+      if (this.showTitle && Wire.text(this.renderView(), 'title')) Text(Wire.text(this.renderView(), 'title'))
+        .fontSize(Tokens.typeSize('pageTitle', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('pageTitle'))
+        .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('pageTitle', this.env.fontScale, this.isCompact()))
+        .fontWeight(FontWeight.Bold)
+        .width('100%')
       ForEach(this.sections(), (section: ExtensionViewRecord, index: number) => this.sectionView(section, UIUtils.makeBinding((): number => this.sections().indexOf(section))),
         (section: ExtensionViewRecord, index: number) => this.projectionScope + ':' + this.sectionKey(section, index))
       if (Wire.has(this.renderView(), 'review')) this.reviewBar()
       }
       }, (generation: number) => String(generation))
     }.width('100%').padding(this.compact ? Tokens.inset : 0).alignItems(HorizontalAlign.Start)
+      .onAreaChange((_old: Area, area: Area) => {
+        const w = Number(area.width);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+      })
   }
 }

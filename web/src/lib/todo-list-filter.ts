@@ -179,11 +179,11 @@ export function todoDueStart(todo: Todo): number | undefined {
 function span(filter: "today" | "week" | "month", now: number, first: number): [number, number] {
   if (filter === "today") {
     const d = startOfDay(now);
-    return [d, addDays(d, 1)];
+    return [d, startOfDay(addDays(d, 1))];
   }
   if (filter === "week") {
     const w = startOfWeek(now, first);
-    return [w, addDays(w, 7)];
+    return [w, startOfDay(addDays(w, 7))];
   }
   const d = new Date(now);
   return [new Date(d.getFullYear(), d.getMonth(), 1).getTime(), new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime()];
