@@ -87,6 +87,10 @@ Use `board.counts.needs_you` for the Web attention total. The section's visible 
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
 
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
+
 ## Keep to-do projections from one list response (#18344)
 
 Read the selected assistant's board from `boards_by_manager` in the same response as its rows. A legacy scoped read
@@ -1711,6 +1715,12 @@ A foreground dock timer flag in `ChatContext` invalidates every historical excha
 even through memoized rows. Carry it as a prop only on live transcript lines (including live children of an opened
 background round). Compare message-action renders for starting and ending separately against different history
 lengths, and retain the single-timer tests for Agent and Persona chats.
+
+## Direct links and local selection both drive the split pane (#19908)
+
+The address identifies the to-do to cold-read. In the wide To-dos workspace, a row or prerequisite click can select
+another item immediately. Keep the local selection for those clicks, and synchronize it to a changed link before
+paint. The existing row, prerequisite and subtask tests exercise this alongside the direct-link tests.
 
 ## Same-address history replacements need a route snapshot change (#12055)
 

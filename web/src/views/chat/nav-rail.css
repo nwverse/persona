@@ -9,6 +9,121 @@
   padding-inline-start: var(--nav-compact-inset);
 }
 
+/* Comment preview block inside the NavRail hover card (#20075). */
+.nav-preview-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nav-preview-comment-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--accent-ink);
+  white-space: nowrap;
+}
+
+.nav-preview-comment-primary {
+  margin-top: 4px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.nav-preview-comments {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 6px 9px 6px 12px;
+  border-radius: 8px;
+  background: var(--inset);
+}
+
+.nav-preview-comments::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 9999px;
+  background: var(--accent);
+}
+
+.nav-preview-comments-solo {
+  margin-top: 6px;
+}
+
+.nav-preview-comment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.nav-preview-comment-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nav-preview-comment-index {
+  flex-shrink: 0;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-preview-comment-text {
+  min-width: 0;
+  flex: 1;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.nav-preview-comment-text-lead {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.nav-preview-comment-clamp-1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-preview-comment-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.nav-preview-comment-more {
+  font-size: 0.6875rem;
+  line-height: 1.3;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Experimental timeline highlights (#18813, #18867) — loaded lazily with NavRail only. */
 .nav-hl-active-bar {
   position: absolute;

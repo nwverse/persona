@@ -804,7 +804,7 @@ test('a foreground appearance change recreates just the retained session header 
 test('the phone More button follows the restored session when Files or Git returns to its parent', () => {
   const header = formSource.slice(formSource.indexOf('  @Builder compactPlaces()'),formSource.indexOf('  private parentIndexes()'));
   const button = formSource.slice(formSource.indexOf('  @Builder compactSessionMore()'),formSource.indexOf('  @Builder destinationMenus('));
-  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{\s*this\.compactSessionMore\(\)/);
+  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{(?:(?!else if)[\s\S])*?this\.compactSessionMore\(\)/);
   assert.match(button,/\.enabled\(this\.phoneChatActionsReady\)\.onClick\(\(\) => this\.showChatActions\(this\.phoneTop,this\.phoneParam\)\)/);
   assert.match(button,/\.bindMenu\(this\.chatTitleMenuVisible && this\.phoneChatActionsReady,/);
   const expression=formSource.match(/@Computed get phoneChatActionsReady\(\): boolean \{\s*return ([\s\S]+?);\s*\}/)[1];
@@ -875,4 +875,28 @@ test('clearing a compact settings query keeps the field active and dismissing st
   assert.doesNotMatch(clear,/onDismissSearch/);
   assert.match(source,/this\.field\.stopEditing\(\); this\.onDismissSearch\(\); \}\)\.id\('settings.close'\)/);
   assert.match(source,/style:this.showDismissSearch \? CancelButtonStyle.INVISIBLE : CancelButtonStyle.INPUT/);
+});
+
+
+test('ChatExportSheet stacks card toggles cleanly without truncating Include Timestamps and locks shareCardCanvas to vp', () => {
+  const exportSrc = readFileSync(new URL('../entry/src/main/ets/components/ChatExportSheet.ets', import.meta.url), 'utf8');
+  const cardOptions = exportSrc.slice(exportSrc.indexOf("if (this.mode === 'card')"), exportSrc.indexOf('this.shareCardCanvas()'));
+  assert.match(cardOptions, /Column\(\{ space: 0 \}\)\s*\{\s*this\.optionRow\(tr\('export_include_timestamps'\)/);
+  assert.match(cardOptions, /Divider\(\)/);
+  assert.doesNotMatch(cardOptions, /\.borderRadius\(Tokens\.radiusCapsule\)\s*\.margin\(/);
+  assert.match(exportSrc, /maxLines\(2\)/);
+  const canvas = exportSrc.slice(exportSrc.indexOf('@Builder shareCardCanvas()'), exportSrc.indexOf('  build()'));
+  assert.match(canvas, /Tokens\.cappedFontVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /Tokens\.typeLineHeightVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /fixedType:\s*true/);
+  assert.match(canvas, /compactHeadings:\s*true/);
+  assert.match(canvas, /Tokens\.tabularNumerals/);
+
+  const ruleBar = readFileSync(new URL('../entry/src/main/ets/components/RuleSuggestionBar.ets', import.meta.url), 'utf8');
+  assert.match(ruleBar, /wrap:\s*FlexWrap\.Wrap/);
+  assert.match(ruleBar, /minHeight:\s*34/);
+
+  const talkCapsule = readFileSync(new URL('../entry/src/main/ets/components/ComposerTalkCapsule.ets', import.meta.url), 'utf8');
+  assert.match(talkCapsule, /minWidth:\s*160/);
+  assert.match(talkCapsule, /TextOverflow\.Ellipsis/);
 });

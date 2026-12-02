@@ -450,6 +450,12 @@ export interface SkillItem {
   /** The directory, relative to the package (or to the data directory with source data). */
   dir: string;
   source?: ContentSource;
+  /**
+   * Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+   * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
+   * (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+   */
+  programs?: Record<string, Record<string, string>>;
 }
 
 /**
@@ -1447,6 +1453,11 @@ export interface UIParams {
   state: string;
   action?: string;
   values?: Record<string, string>;
+  /**
+   * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
+   * the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+   */
+  owner_ui_token?: string;
   placement: Placement;
   size: Size;
   ui_version: number;

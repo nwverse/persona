@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,6 +50,7 @@ var setDirs = []struct {
 type DB struct {
 	pool          *guardedPool // the pools and their guards (guardedpool.go)
 	sets          Sets
+	compatibility CompatibilityPolicy
 	todoStateOnce sync.Once
 	todoState     TodoStateMachine
 	// olderHub: the hub's database is shared with the default manager's settings table, which a hub build from before
@@ -158,7 +160,7 @@ func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB,
 	if err != nil {
 		return nil, err
 	}
-	return &DB{pool: pool, sets: sets, pids: pids}, nil
+	return &DB{pool: pool, sets: sets, pids: pids, compatibility: cfg.compatibility}, nil
 }
 
 // Check connects the way Open does and lets go again, migrating nothing: a new hub binary waiting to take over
@@ -341,6 +343,11 @@ func (d *DB) migrate(ctx context.Context) error {
 	return d.migrateFrom(ctx, migrations)
 }
 
+// ErrUnsupportedGeneration means this build cannot write the track's data generation.
+var ErrUnsupportedGeneration = errors.New("unsupported database data generation")
+
+const schemaMigrationLock int64 = 424242
+
 // renumbered are migrations a database may have recorded under the number they had before a merge gave them another
 // one (two lines of work picked the same number). Such a record would make migrate skip the migration that has the old
 // number now, and run the renumbered one again; so it is moved to the new number first, or dropped when the new number
@@ -391,47 +398,62 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		return err
 	}
 	defer conn.Release()
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(424242)`); err != nil {
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLock); err != nil {
 		return err
 	}
-	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock(424242)`) //nolint:errcheck
-	if err := splitSchemaMigrations(ctx, conn); err != nil {
-		return err
-	}
-	recs, err := readSchemaRecords(ctx, conn)
+	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, schemaMigrationLock) //nolint:errcheck
+	layout, err := readMigrationLayout(ctx, conn)
 	if err != nil {
 		return err
 	}
+	ledger, err := layout.read(ctx, conn)
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		track := MigrationTrack{part}
+		gen := ledger.Generation(track)
+		if d.compatibility.Track == track {
+			// Compatibility recognizes historical aliases before they are rewritten below.
+			candidate := ledger
+			if len(d.compatibility.RequiredMigrations) != 0 {
+				// Keep the original names for the actual renumbering step.
+				candidate.records = make(schemaRecords, len(ledger.records))
+				for version, records := range ledger.records {
+					candidate.records[version] = slices.Clone(records)
+				}
+				candidate.normalizeRenumbered()
+			}
+			if err := candidate.requireWritable(d.compatibility); err != nil {
+				return err
+			}
+		} else if !CurrentCompatibility(track).Write.includes(gen) {
+			return fmt.Errorf("%w: %s generation %d", ErrUnsupportedGeneration, track, gen)
+		}
+	}
+	if !layout.split {
+		if err := splitSchemaMigrations(ctx, conn); err != nil {
+			return err
+		}
+	}
 	for _, r := range renumbered {
-		if !recs.named(r.from) {
+		if !ledger.records.named(r.from) {
 			continue // renumberMigration would change no row
 		}
 		if err := renumberMigration(ctx, conn, r.from, r.to); err != nil {
 			return fmt.Errorf("renumber migration %s: %w", r.from, err)
 		}
-		if recs, err = readSchemaRecords(ctx, conn); err != nil {
+		if ledger, err = readSchemaRecords(ctx, conn, true); err != nil {
 			return err
 		}
 	}
 	for _, part := range parts {
-		if err := migrateSet(ctx, conn, fsys, part, plan[part], recs); err != nil {
+		if err := migrateSet(ctx, conn, fsys, part, plan[part], ledger.records); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-// schemaMigrationsSplit says whether schema_migrations is already as splitSchemaMigrations' statements leave it: a
-// table in the schema CREATE TABLE makes it in, with a part column and a bigint version, without
-// schema_migrations_pkey, and with a relation named schema_migrations_version_part next to it. Each condition is what
-// one statement's IF [NOT] EXISTS, or the type it sets, looks at.
-const schemaMigrationsSplit = `SELECT coalesce((
-	SELECT c.relkind = 'r' AND n.nspname = current_schema()
-		AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'part' AND a.attnum > 0 AND NOT a.attisdropped)
-		AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'version' AND a.atttypid = 'bigint'::regtype)
-		AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.conname = 'schema_migrations_pkey')
-		AND EXISTS (SELECT 1 FROM pg_class i WHERE i.relnamespace = c.relnamespace AND i.relname = 'schema_migrations_version_part')
-	FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('schema_migrations')), false)`
 
 // splitSchemaMigrations makes schema_migrations, or gives one from before the split its part column: the rows it has
 // keep part NULL, and a version may have a row for each part. It also widens an int version to bigint, as a
@@ -441,13 +463,6 @@ const schemaMigrationsSplit = `SELECT coalesce((
 // replays only its catalog check and its read). A table that is so already is left alone: an ALTER TABLE
 // that changes nothing still takes an ACCESS EXCLUSIVE lock and a transaction id, on every start.
 func splitSchemaMigrations(ctx context.Context, conn *pgxpool.Conn) error {
-	var split bool
-	if err := conn.QueryRow(ctx, schemaMigrationsSplit).Scan(&split); err != nil {
-		return fmt.Errorf("schema_migrations: %w", err)
-	}
-	if split {
-		return nil
-	}
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS schema_migrations (
 			version bigint NOT NULL, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), part text)`,
@@ -471,21 +486,6 @@ type schemaRecord struct {
 
 // schemaRecords are schema_migrations' rows by version.
 type schemaRecords map[int64][]schemaRecord
-
-func readSchemaRecords(ctx context.Context, conn *pgxpool.Conn) (schemaRecords, error) {
-	rows, err := conn.Query(ctx, `SELECT version, name, part FROM schema_migrations`)
-	if err != nil {
-		return nil, err
-	}
-	recs := schemaRecords{}
-	var version int64
-	var r schemaRecord
-	_, err = pgx.ForEachRow(rows, []any{&version, &r.name, &r.part}, func() error {
-		recs[version] = append(recs[version], r)
-		return nil
-	})
-	return recs, err
-}
 
 // named says whether a row records the file name.
 func (recs schemaRecords) named(name string) bool {
@@ -565,14 +565,10 @@ func migrateSet(ctx context.Context, conn *pgxpool.Conn, fsys fs.FS, part string
 			return err
 		}
 		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+			return applyMigration(ctx, tx, part, f, func() error {
+				_, err := tx.Exec(ctx, string(sql))
 				return err
-			}
-			if _, err := tx.Exec(ctx, string(sql)); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version, name, part) VALUES ($1, $2, $3)`, f.version, f.name, part)
-			return err
+			})
 		})
 		if err != nil {
 			return fmt.Errorf("migration %s/%s: %w", part, f.name, err)
@@ -580,6 +576,18 @@ func migrateSet(ctx context.Context, conn *pgxpool.Conn, fsys fs.FS, part string
 		recs[f.version] = append(recs[f.version], schemaRecord{name: f.name, part: pgtype.Text{String: part, Valid: true}})
 	}
 	return nil
+}
+
+// applyMigration records a migration in the same transaction as its changes and assertions.
+func applyMigration(ctx context.Context, tx pgx.Tx, part string, f migrationFile, change func() error) error {
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+		return err
+	}
+	if err := change(); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version, name, part) VALUES ($1, $2, $3)`, f.version, f.name, part)
+	return err
 }
 
 // A migration file is named YYYYMMDDHHMMSS_<name>.sql, the UTC second it was written, so two lines of work adding one

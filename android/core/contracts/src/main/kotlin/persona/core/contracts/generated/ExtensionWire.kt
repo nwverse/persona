@@ -701,6 +701,12 @@ data class ExtensionSkillItem(
      */
     val dir: String = "",
     val source: String? = null,
+    /**
+     * Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+     * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the
+     * skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+     */
+    val programs: Map<String, Map<String, String>>? = null,
 )
 
 /**
@@ -2047,6 +2053,11 @@ data class ExtensionUIParams(
     val state: String = "",
     val action: String? = null,
     val values: Map<String, String>? = null,
+    /**
+     * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that
+     * lets the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+     */
+    @SerialName("owner_ui_token") val ownerUiToken: String? = null,
     val placement: String = "",
     val size: String = "",
     @SerialName("ui_version") val uiVersion: Int = 0,

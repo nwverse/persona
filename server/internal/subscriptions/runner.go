@@ -354,7 +354,11 @@ func (s *Service) execute(ctx context.Context, sub Subscription, asked bool, sta
 	next.SourceMin, next.MaxCallsPerHour = intOr(src.MinIntervalSeconds), intOr(src.MaxCallsPerHour)
 	if fp := fingerprint(tool); fp != sub.ToolFingerprint {
 		// The tool changed: carry on only while the recipe's arguments still fit it.
-		args, err := fillArgs(sub.Recipe.Args, vars(start, s.o.Location()))
+		cont := sub.Continuation
+		if checkContinuation(sub.Recipe, cont) != nil {
+			cont = nil
+		}
+		args, err := fillPullArgs(sub.Recipe, start, s.o.Location(), cont)
 		if err == nil {
 			err = checkArgs(tool.InputSchema, args)
 		}

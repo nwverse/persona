@@ -1,5 +1,19 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A Claude Code `queued_command` absorbed mid-turn is delivery of that supervision send (#20091). The parser sets
+  `Item.Queued` on the user text item; a matching `relay_id` in its message-source block completes confirmation.
+  Do not require a non-queued user line, and do not read the attachment's `delivery_id` — that UUID is the runtime's,
+  not the `relay-` id. `assistant.send` returning `queued: true` is a different flag: no transcript item exists yet,
+  so the relay waits without spending confirmation retries (#19292). When confirmation is exhausted, keep the notice
+  with `keepRelayLater` for `nonOwnerCardTarget`. Do not push it; `relay_refusal` is none of the six card kinds.
+
+- A completed Agent can leave the live session inventory before its read-only result is accepted (#19860). Absence alone
+  never proves settlement: require a known current-connection list, a fresh node probe that omits both the session id
+  and every alias (any alias fork fails closed), no pending interaction, and a persisted closed turn or an exact
+  `turnDone` receipt. Keep supersession fixed to the actual live rows so a synthetic archived row cannot hide an older
+  active worker. The acceptance transaction's final guard must recheck current-list absence, connectivity and pending
+  interactions without RPC or database reads.
+
 - An Outbox-owned wake always waits in the relay queue, so the drain's recheck routes every one of them (#19003). The
   recheck sends a signal of a ledger with no assignment source to its recorded supervisor, while dispatch sends it to
   main, so the wake left main's queue for a side conversation. Compare a queued relay with the conversation dispatch
@@ -635,6 +649,10 @@ blocked and again after the queue removal is durable. A pending card gets a fres
 wake against the current route before looking for an earlier send in the transcript, so the previous route's retry
 timer cannot delay the fresh wake.
 
+For the explicit handoff without a supervised to-do (#20059), check the current reviewer and release the route in
+one operation. Retire the wake for that route generation. A late delivery or retry may still refer to the old route
+after the owner can answer, so recheck it before registering another wake.
+
 ## One `todos` event per write, and nothing that copies every finished task on a timer (#5995)
 
 Every `{"type":"todos"}` makes every app read the whole `GET /api/v1/todos` (about 1 MB at ~500 to-dos), and one step of
@@ -1023,6 +1041,11 @@ side effects, commit the rows and their related records in PostgreSQL, then publ
 A split retry uses the existing child identities, and a merge's source closes only after its target's changes.
 Auto-seen checks both the completion and reopen timestamps. A reopen clears the previous round's seen and Undo marks.
 
+Lock the owning to-do and its prerequisites in the same ID order for dispatch claims and topology writes.
+Read the gates again after acquiring the locks. The read that selected the lock targets can still reflect the
+previous edge epoch while a reopen is committing. Keep the upstream ID when it is deleted so the wait can still be
+released explicitly. Check both active waits and previously settled waits after deletion, cancellation or a failed start.
+
 ## Reserve a conversation for replacement in the same step as the check that nothing goes in (#7315)
 
 The background supervisor is replaced when its rounds outgrow it, and the first version checked that no queued message
@@ -1284,6 +1307,17 @@ response body. The line is written for every purpose, so Agent naming's failed c
 which its failure logs promise never to show (#7337), and its two tests went red on every run (#18514). A log line
 shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
 gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
+
+## A busy pause is seconds: a request someone waits for sits it out (#20110)
+
+Clicking Translate answered 502 with the gate's raw "busy, retry in 5 seconds" text, worded by every client as its
+generic "try again later". A busy answer holds the connection for five seconds the first time (`ai/limit.go`), and
+an account shared with the Inbox's background work reaches its concurrency limit several times a day, so a person ran
+into a pause they would hardly have noticed. Background work is right to take a `PausedError` as "not now" and move
+on; a request someone is waiting for is not: the translate routes sit out a busy pause of up to ten seconds inside the
+request's deadline and send once more (`translateWaitingOut`), and a pause that remains is 429 `model_busy` with
+`Retry-After`, which the web's button waits out once more on its own. A used-up quota is never waited for
+(`server/internal/assistant/translate_busy_test.go`).
 
 ## A status read for a handover is not a routing fact (#18782)
 

@@ -1,5 +1,16 @@
 # Lessons: hub / node and networking
 
+## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
+
+- systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
+  shared herdr's transient unit (or the node's unit) were all lost when one Agent's heavy build was killed, and their
+  half-finished tool calls then ended turns with only "No response requested.".
+- `systemd-run --scope` only wraps a new command, so it cannot hold a launcher that is a shell alias or function. A start
+  file moves its own shell instead: `busctl --user call … StartTransientUnit` with `PIDs au 1 "$$"`. The move lands when the
+  job runs, after the call returns: wait until `/proc/$$/cgroup` names the scope before starting the Agent.
+- `OOMPolicy=` exists for services from systemd 243 and for scopes from 253; an older manager refuses the whole request, so
+  pass it only after reading `systemctl --version`.
+
 ## A probe that kills its CLI leaves the CLI's files, and every scan pays for them (2026-12-01, #19447)
 
 A hub machine's node used 275% CPU. Read-only sampling with inotify from another process on the same kernel (directory
@@ -2517,6 +2528,17 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 
 `pgxpool.Pool.Close` waits until every acquired connection is released. A test that holds one (an advisory lock on a connection of its own, `KeyRotationLock`) and then fails with `t.Fatal` runs its deferred `Close` before anything releases the connection, and hangs until the 10-minute test timeout, with no output. Release a held connection in a `defer` registered after the pool's `Close` (deferred calls run last-in first-out), and wait for the backends of a closed pool to leave `pg_stat_activity` by polling, not with a fixed sleep. Also, the hub and manager migration sets share a table (`sent_messages`, created in both before the split): "does this database have the hub's tables" must test the hub set minus the manager set (`db.hubOnlyTables`), or every manager database looks like the hub's.
 
+## Read the migration receipt after waiting for the lock (#19841)
+
+A repeatable-read transaction can take its snapshot while waiting in `pg_advisory_xact_lock` and miss the previous installer's commit. Controlled migrations use explicit `READ COMMITTED` and read the ledger in a separate statement after acquiring the lock. The waiting installer then sees the committed receipt and returns it before running the transform.
+
+## Reserve controlled rollback before restoring a program (#19841)
+
+A watchdog can read a pre-commit attempt just as the candidate is about to commit. The two paths take the same
+install journal lock and persist either the rollback claim or `may_commit` before acting. A subsequent process
+can resume the winning transition by attempt ID. Keep the local recovery checklist beside the journal so the
+operator still has the backup and program locations if the journal cannot be read.
+
 ## Notification choices must bind to complete, current options (#5113)
 
 - Display text is not answer data: an alert may clip labels that a runtime would silently accept as a custom answer. Carry complete labels separately, submit indexes with a revision, and map them to the current card's labels before forwarding through resolve. Hash an unambiguous encoding such as JSON; NUL-separated labels collide structurally when a label contains NUL.
@@ -3418,3 +3440,11 @@ serialize before checking reachability. The wake receipt and its settlement comm
   would have moved from `can_wait, done, …` to `needs_you, can_wait, …`, changing manager answers and the ETags hashed
   from them. Semantic fixture comparisons (decode, then `reflect.DeepEqual`) do not notice; keep the old order with a
   `MarshalJSON` (`assistantwire/todo_counts_sections.go`) and pin the exact bytes in a test.
+
+## Claim rollback before touching any previous program (#19841)
+
+An Edge can outlive many Hub updates and a Watchdog runs code from the previous program. Both need the install
+journal's verdict before restoring any bytes, even if the new program failed before health or exited without a
+message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
+material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
+rollback path.

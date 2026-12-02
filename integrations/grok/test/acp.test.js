@@ -40,3 +40,68 @@ test('a Grok version lacking mandatory tool hooks is refused', async (t) => {
   await assert.rejects(acp.ready(), /does not support the tool hooks/)
   assert.equal(acp.child, null)
 })
+
+test('GrokAcp ignores non-object JSON stdout lines and rejects null initialize replies', async (t) => {
+  const noisy = `
+    const { createInterface } = require('node:readline');
+    process.stdout.write('null\\n42\\n[]\\n"str"\\n');
+    createInterface({ input: process.stdin }).on('line', (line) => {
+      const v = JSON.parse(line);
+      process.stdout.write('null\\n');
+      if (v.method === 'initialize') {
+        const result = process.env.NULL_INIT ? null : { agentCapabilities: { _meta: { 'x.ai/hooks': { blockingEvents: ['pre_tool_use'] } } } };
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: v.id, result }) + '\\n');
+      } else if (v.id !== undefined) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: v.id, result: v.params }) + '\\n');
+      }
+    });
+  `
+  const acp = new GrokAcp({ bin: process.execPath, args: ['-e', noisy] })
+  t.after(() => acp.stop())
+  await acp.ready()
+  assert.deepEqual(await acp.call('echo', { ok: true }), { ok: true })
+
+  const badInit = new GrokAcp({ bin: process.execPath, args: ['-e', noisy], env: { ...process.env, NULL_INIT: '1' } })
+  t.after(() => badInit.stop())
+  await assert.rejects(badInit.ready(), /does not support the tool hooks/)
+  assert.equal(badInit.child, null)
+})
+
+test('GrokAcp cleans up pending entries on write errors, closes readline on lost, and shares in-flight stop()', async (t) => {
+  const trapScript = `
+    const { createInterface } = require('node:readline');
+    process.on('SIGTERM', () => {});
+    process.on('SIGUSR2', () => process.exit(0));
+    createInterface({ input: process.stdin }).on('line', (line) => {
+      const v = JSON.parse(line);
+      if (v.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: v.id, result: { agentCapabilities: { _meta: { 'x.ai/hooks': { blockingEvents: ['pre_tool_use'] } } } } }) + '\\n');
+      }
+    });
+  `
+  const acp = new GrokAcp({ bin: process.execPath, args: ['-e', trapScript] })
+  t.after(async () => {
+    try { child?.kill('SIGKILL') } catch {}
+    await acp.stop()
+  })
+  await acp.ready()
+  const child = acp.child
+  assert.ok(child)
+
+  const originalWrite = child.stdin.write.bind(child.stdin)
+  child.stdin.write = () => { throw new Error('broken pipe') }
+  await assert.rejects(acp.raw('echo', {}), /broken pipe/)
+  assert.equal(acp.pending.size, 0, 'synchronous write failure must clean up pending map and timer')
+  child.stdin.write = originalWrite
+
+  const stop1 = acp.stop()
+  const stop2 = acp.stop()
+  let stop2Resolved = false
+  stop2.then(() => { stop2Resolved = true })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(child.stdout.listenerCount('data'), 0, 'lost() must close stdout readline interface')
+  assert.equal(stop2Resolved, false, 'concurrent stop() must wait for the child process to exit')
+  child.kill('SIGUSR2')
+  await Promise.all([stop1, stop2])
+})

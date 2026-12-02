@@ -38,6 +38,8 @@ const (
 	OriginSpawned   = "spawned"
 	OriginLarkAgent = "lark_agent"
 	OriginExtension = "extension"
+	// OriginWeeklyReview is a weekly review meeting's call conversation (#19127); origin_ref is the review's id.
+	OriginWeeklyReview = "weekly_review"
 )
 
 // purposeLarkAgent is the model purpose the Feishu plugin's /agent conversations run under.

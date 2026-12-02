@@ -386,6 +386,7 @@
   "rewind.edit_last",
   "runtime-session",
   "session-history.open_terminals",
+  "settings-features.module_execution_pools",
   "settings-features.module_mail",
   "settings-features.module_office",
   "settings-features.module_voice",

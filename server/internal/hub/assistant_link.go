@@ -63,6 +63,21 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		switch pattern {
+		case assistantwire.RouteTaskList:
+			api.HandleFunc(pattern, h.mergeTaskList)
+			continue
+		case assistantwire.RouteTaskRevision:
+			api.HandleFunc(pattern, h.mergeTaskRevision)
+			continue
+		case assistantwire.RouteTaskDetail, assistantwire.RouteTaskTimeline, assistantwire.RouteTaskImage:
+			api.HandleFunc(pattern, h.forwardTaskRead)
+			continue
+		}
+		if slices.Contains(assistantwire.TaskWriteRoutes, pattern) {
+			api.HandleFunc(pattern, h.taskWriteRelay(pattern))
+			continue
+		}
 		if pattern == "GET /api/v1/sessions/archived" || pattern == "POST /api/v1/sessions/{mid}/{sid}/archive" || pattern == "POST /api/v1/sessions/{mid}/{sid}/unarchive" {
 			api.HandleFunc(pattern, h.forwardAgentArchives)
 			continue
@@ -140,6 +155,9 @@ var storedTerminalTexts = []string{
 	"POST /api/v1/todos",
 	"PATCH /api/v1/todos/{id}",
 	"POST /api/v1/todos/{id}/decisions",
+	assistantwire.RouteTaskCreate,
+	assistantwire.RouteTaskEdit,
+	assistantwire.RouteTaskRecordDecision,
 	"PUT /api/v1/kb/{kind}/{id}",
 	"PUT /api/v1/kb/docs/{id}/content",
 }
@@ -444,7 +462,11 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 		a.profile = s.Profile
 	}
 	c.extensionOwnerProfile.Store(s.Profile)
+	taskContractsChanged := h.updateManagerTasksKernel(c, s.TasksKernel)
 	a.mu.Unlock()
+	if taskContractsChanged {
+		h.tellManagers()
+	}
 	// The hub keeps one profile as its own (assistant_profile.go): the assistant it starts.
 	if s.Profile != nil && !jsonSame(oldProfile, s.Profile) && from == assistantwire.AssistantID {
 		h.keepAssistantProfile(context.Background(), s.Profile)

@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Claude sessions that run where Persona has no terminal pane: a background session Claude's own daemon runs (/fork,
@@ -277,8 +279,18 @@ func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePane
 			s.Title = c.Name
 		}
 		n.setSessionContext(&s, m)
-		if s.ContextTokens > 0 && c.pid > 0 && paneEnvOfPID != nil {
-			setClaudeProcessWindow(&s, paneEnvOfPID(c.pid))
+		if m.agentIntroduced || (desktop != nil && desktop.scheduled[id]) ||
+			(transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop) {
+			s.SetAgentIntroduced(true)
+		}
+		if c.pid > 0 && paneEnvOfPID != nil && (s.ContextTokens > 0 || !s.AgentIntroduced()) {
+			env := paneEnvOfPID(c.pid)
+			if s.ContextTokens > 0 {
+				setClaudeProcessWindow(&s, env)
+			}
+			if !s.AgentIntroduced() && agentIntroducedByEnv(env, "claude", id) {
+				s.SetAgentIntroduced(true)
+			}
 		}
 		s.ModelFallback = m.modelFallback
 		s.Activity, s.ActivityAt = m.activityOf()
@@ -857,6 +869,55 @@ var outsidePaneGrace = 5 * time.Second
 
 const paneClaudeForget = time.Minute
 
+// drivenClaudePane is the pane of an enabled engine whose live claude has session id open. Persona can type
+// into that pane. A desktop app and a cli with no engine pane variable are not one of these: those stay
+// open_elsewhere, and a second claude must not be resumed onto the transcript. A background daemon (kind bg)
+// is not a pane either.
+func (n *Node) drivenClaudePane(id string) (string, bool) {
+	if id == "" || paneEnvOfPID == nil {
+		return "", false
+	}
+	var refs []string
+	for _, c := range n.liveClaudes() {
+		if c.SessionID != id || c.Kind == "bg" || c.Spare || c.pid <= 0 {
+			continue
+		}
+		refs = append(refs, n.enginePaneRefs(paneEnvOfPID(c.pid))...)
+	}
+	enabled := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		kind := host.ParsePane(ref).Kind
+		if kind != "" && n.hosts != nil && n.hosts.Get(kind) != nil {
+			enabled = append(enabled, ref)
+		}
+	}
+	if len(enabled) == 0 {
+		return "", false
+	}
+	n.mu.Lock()
+	last := n.lastPanes[id]
+	current := map[string]bool{}
+	for _, agents := range n.hostAgents {
+		for _, a := range agents {
+			if a.Agent == "claude" && a.PaneID != "" {
+				current[a.PaneID] = true
+			}
+		}
+	}
+	n.mu.Unlock()
+	for _, ref := range enabled {
+		if ref == last {
+			return ref, true
+		}
+	}
+	for _, ref := range enabled {
+		if current[ref] {
+			return ref, true
+		}
+	}
+	return enabled[0], true
+}
+
 // enginePaneRefs are the panes a process's engine pane variables (enginePaneEnvs) name, as the hosts write PaneIDs.
 func (n *Node) enginePaneRefs(env map[string]string) []string {
 	var out []string
@@ -876,6 +937,11 @@ func (n *Node) enginePaneRefs(env map[string]string) []string {
 	add(host.Rex, env[rexPaneEnv])
 	return out
 }
+
+const (
+	ternPaneEnv = nodeclient.TernPaneEnv
+	rexPaneEnv  = nodeclient.RexPaneEnv
+)
 
 // enginePaneEnvs are the variables Persona's engines set in their panes' processes.
 // herdrSessionEnv and herdrSocketEnv come along to tell which herdr server's pane HERDR_PANE_ID is.

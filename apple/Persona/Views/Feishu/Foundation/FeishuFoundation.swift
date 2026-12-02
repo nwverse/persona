@@ -11,17 +11,6 @@ extension APIClient {
     func larkRaw<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type = T.self) async throws -> T {
         try await get("/api/v1/lark/raw/" + path, query: query)
     }
-
-    /// GET one route as untyped JSON (for shapes that vary).
-    func larkRawJSON(_ path: String, query: [String: String] = [:]) async throws -> JSONValue {
-        try await get("/api/v1/lark/raw/" + path, query: query)
-    }
-
-    /// The Lark gateway's paged, filtered search (`POST search/page`, read-only): tab, query, cursor, limit and filters
-    /// (senderIds, chatIds, feedId, startTime, endTime, docTypes, ownerIds, sortType…).
-    func larkSearchPage<T: Decodable>(_ body: [String: JSONValue], as: T.Type = T.self) async throws -> T {
-        try JSON.decoder.decode(T.self, from: try await request("POST", "/api/v1/lark/raw/search/page", body: body))
-    }
 }
 
 // MARK: - Routes

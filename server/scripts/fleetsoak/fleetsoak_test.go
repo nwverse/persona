@@ -347,3 +347,110 @@ func TestComparison(t *testing.T) {
 		t.Error("a report that is not there was compared")
 	}
 }
+
+func TestReadProcessHandlesGlobPathsOutOfOrderSamplesAndEmptySlice(t *testing.T) {
+	start := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+
+	writeSampleFile := func(t *testing.T, statsDir string) {
+		t.Helper()
+		if err := os.MkdirAll(statsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		lines := []soakSampleLine{
+			{UnixMilli: start.Add(-5 * time.Second).UnixMilli(), AllocBytes: 0, LiveBytes: 8 << 20},
+			{UnixMilli: start.UnixMilli(), AllocBytes: 5 << 20, LiveBytes: 8 << 20},
+			{UnixMilli: start.Add(65 * time.Second).UnixMilli(), AllocBytes: 70 << 20, LiveBytes: 8 << 20},
+			// Trailing out-of-order wall-clock timestamp after an NTP backward step:
+			{UnixMilli: start.Add(50 * time.Second).UnixMilli(), AllocBytes: 55 << 20, LiveBytes: 8 << 20},
+		}
+		for _, line := range lines {
+			if err := json.NewEncoder(&b).Encode(line); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(statsDir, "assistant-99.jsonl"), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("out_of_order_samples", func(t *testing.T) {
+		outOfOrderDir := filepath.Join(t.TempDir(), "stats")
+		writeSampleFile(t, outOfOrderDir)
+		p, err := readProcess(outOfOrderDir, "assistant", start, 1)
+		if err != nil {
+			t.Fatalf("readProcess with out-of-order sample failed: %v", err)
+		}
+		if len(p.PerMinute) != 1 || p.PerMinute[0].AllocMB < 59.9 || p.PerMinute[0].AllocMB > 60.1 {
+			t.Fatalf("per_minute = %+v, want 1 minute near 60 MB", p.PerMinute)
+		}
+	})
+
+	t.Run("glob_metachar_stats_dir", func(t *testing.T) {
+		globDir := filepath.Join(t.TempDir(), "fleetsoak-exp[1-", "stats")
+		writeSampleFile(t, globDir)
+		pGlob, err := readProcess(globDir, "assistant", start, 1)
+		if err != nil || len(pGlob.PerMinute) != 1 {
+			t.Fatalf("readProcess on glob-metacharacter path = (%+v, %v), want 1 measured minute", pGlob, err)
+		}
+	})
+
+	t.Run("empty_samples", func(t *testing.T) {
+		if got := sampleAt(nil, start); got != (counters{}) {
+			t.Fatalf("sampleAt(nil) = %+v, want zero counters", got)
+		}
+	})
+}
+
+func TestReadProcessSkipsMinutesBeforeFirstSample(t *testing.T) {
+	start := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+
+	writeLinear := func(t *testing.T, statsDir string, firstOffset, lastOffset time.Duration) {
+		t.Helper()
+		var b bytes.Buffer
+		for off := firstOffset; off <= lastOffset; off += 5 * time.Second {
+			at := start.Add(off)
+			sec := (off - firstOffset).Seconds()
+			if err := json.NewEncoder(&b).Encode(soakSampleLine{
+				UnixMilli:    at.UnixMilli(),
+				AllocBytes:   uint64(sec * (1 << 20)),
+				AllocObjects: uint64(sec * 1000),
+				LiveBytes:    8 << 20,
+				CPUSeconds:   sec / 100,
+				GCCPUSeconds: sec / 1000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(statsDir, "assistant-55.jsonl"), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("late_start_skips_zero_and_partial_minutes", func(t *testing.T) {
+		dir := t.TempDir()
+		// Samples begin 90s after start (skipping minute 0 completely and half of minute 1);
+		// only minute 2 ([120s, 180s]) is bracketed on both sides.
+		writeLinear(t, dir, 90*time.Second, 185*time.Second)
+		p, err := readProcess(dir, "assistant", start, 3)
+		if err != nil {
+			t.Fatalf("readProcess failed: %v", err)
+		}
+		if len(p.PerMinute) != 1 {
+			t.Fatalf("got %d minutes (%+v), want 1 fully bracketed minute", len(p.PerMinute), p.PerMinute)
+		}
+		got := p.PerMinute[0]
+		if got.AllocMB < 59.9 || got.AllocMB > 60.1 || got.CPUMs < 599 || got.CPUMs > 601 {
+			t.Fatalf("minute 0 = %+v, want ~60 MB and ~600 ms CPU", got)
+		}
+	})
+
+	t.Run("no_bracketed_minute_returns_error", func(t *testing.T) {
+		dir := t.TempDir()
+		// Minute 0 ([0s, 60s]) is only sampled from +30s to +65s.
+		writeLinear(t, dir, 30*time.Second, 65*time.Second)
+		if p, err := readProcess(dir, "assistant", start, 1); err == nil {
+			t.Fatalf("readProcess succeeded with unbracketed start minute: %+v", p)
+		}
+	})
+}

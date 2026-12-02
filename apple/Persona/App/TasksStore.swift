@@ -369,10 +369,6 @@ final class TasksStore {
         TaskStartRemedy.retryLauncher(planTask(todo), features: features)
     }
 
-    func startQuestion(_ todo: TodoItem, features: Set<String> = AppModel.shared.hubFeatures, now: Date = .now) -> ShellQuestion? {
-        TaskStartRemedy.taskQuestion(planTask(todo), features: features, now: now)
-    }
-
     func startFailureRow(_ todo: TodoItem) -> String? {
         let task = planTask(todo)
         if let line = TaskStartRemedy.failureLine(code: task?.errorCode, args: task?.errorArgs) { return line }
