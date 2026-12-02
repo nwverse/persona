@@ -756,6 +756,9 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 		}
 		params := map[string]any{"operation_id": logicalNodeOperation(c, op.OperationID), "launcher": p.Launcher, "model": p.Model, "effort": p.Effort, "permission_mode": p.PermissionMode, "is_main": c.SessionID == s.settings(ctx).Main}
 		s.withSwitchExec(ctx, params, p)
+		if err := s.fingerprintSegmentTurn(ctx, params); err != nil {
+			s.logf("[%s] %s: prepared segment's model: %v", c.MachineID, short(c.SessionID), err)
+		}
 		if method == "assistant.segment.prepare" {
 			row, _ := s.session(ctx, c.MachineID, c.SessionID)
 			params["title"] = row.Title
@@ -1086,6 +1089,11 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		queued.Params["launcher"], queued.Params["model"], queued.Params["effort"], queued.Params["permission_mode"] = a.Launcher, a.Model, a.Effort, a.PermissionMode
 		route := c.Route(a.ID)
 		s.withSwitchExec(ctx, queued.Params, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
+		// Fingerprinted like the preparation and a direct send: a choice that no longer checks goes on as before
+		// rather than holding the queue.
+		if err := s.fingerprintSegmentTurn(ctx, queued.Params); err != nil {
+			s.logf("[%s] %s: queued input's segment model: %v", c.MachineID, short(c.SessionID), err)
+		}
 		// The active segment's mode is inherited state, not the queued caller's explicit choice. A Claude segment uses
 		// the current default; non-Claude and external segments keep their legacy generic mode without a resume default.
 		delete(queued.Params, assistantwire.PermissionModeExplicitParam)
