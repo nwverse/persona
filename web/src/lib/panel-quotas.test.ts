@@ -47,10 +47,14 @@ describe("quotaFetchSkipped", () => {
     expect(quotaFetchSkipped("orca-antigravity", { name: "orca-antigravity", source: "orca", agent: "antigravity" })).toBe(true);
   });
 
-  it("queries plain claude without a base url so a cached quota or unsupported answer can resolve", () => {
+  it("queries a known plain claude entry without a known gatewayless source", () => {
     expect(quotaFetchSkipped("claude", { name: "claude", source: "zshrc", agent_type: "claude", base_url: "" })).toBe(false);
-    expect(quotaFetchSkipped("claude", null)).toBe(false);
-    expect(quotaFetchSkipped("claude")).toBe(false);
+    expect(quotaFetchSkipped("claude", { name: "claude" })).toBe(false);
+  });
+
+  it("skips plain claude before its launcher list entry is available", () => {
+    expect(quotaFetchSkipped("claude", null)).toBe(true);
+    expect(quotaFetchSkipped("claude")).toBe(true);
   });
 
   it("still skips the built-in claude without a base url", () => {
