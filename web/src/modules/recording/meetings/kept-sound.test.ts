@@ -83,6 +83,13 @@ describe("a long outage's sound", () => {
     expect(ats.filter((at) => at >= 300 && at < 310)).toHaveLength(20); // the failed window's start, again
     expect(await kept.bounds("m1")).toBeNull();
   });
+
+  it("forgets only the seconds that went up whole when only part was sent", async () => {
+    for (let at = 0; at < 10; at++) await kept.add("m1", second(at));
+    const d = { kept, uploadAudio: vi.fn(async () => ({})), upload: vi.fn(), now: () => 0 };
+    await sendKept(d, "m1", [[0.5, 5]], true);
+    expect((await kept.read("m1")).map((c) => c.at)).toEqual([0, 5, 6, 7, 8, 9]);
+  });
 });
 
 describe("finishing a kept meeting", () => {

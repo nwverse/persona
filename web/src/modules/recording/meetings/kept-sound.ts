@@ -190,7 +190,11 @@ export async function sendKept(d: SendDeps, id: string, only?: [number, number][
         await d.uploadAudio(id, a, pcm.slice());
         sent += pcm.length / RATE;
       }
-      if (removeSent) await d.kept.remove(id, w, w + WINDOW);
+      if (!removeSent) continue;
+      // only what went up whole is forgotten: with `only`, a chunk (a second) wholly inside [from, to)
+      const lo = only ? Math.max(w, Math.ceil(from)) : w;
+      const hi = only ? Math.min(w + WINDOW, Math.floor(to)) : w + WINDOW;
+      if (hi > lo) await d.kept.remove(id, lo, hi);
     }
   }
   return sent;
