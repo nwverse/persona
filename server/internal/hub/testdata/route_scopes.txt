@@ -845,6 +845,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/model-profiles/{id}/apply
 -                    POST /api/v1/modules/personal-todos/import/reminders
 -                    POST /api/v1/modules/personal-todos/items
+-                    POST /api/v1/modules/personal-todos/items/{id}/delegate
 notify               POST /api/v1/notify
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel

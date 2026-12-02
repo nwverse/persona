@@ -2,6 +2,7 @@ package personaltodos
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,20 @@ import (
 type service struct {
 	port modapi.PersonalTodoPort
 	logf func(string, ...any)
+}
+
+type createItemRequest struct {
+	modapi.PersonalTodoPlan
+	Title string `json:"title"`
+	Notes string `json:"notes"`
+}
+
+type itemResponse struct {
+	Item modapi.PersonalTodo `json:"item"`
+}
+
+type listResponse struct {
+	Items []modapi.PersonalTodo `json:"items"`
 }
 
 func (s service) ownerRoute(next http.HandlerFunc) http.HandlerFunc {
@@ -31,10 +46,18 @@ func (s service) ownerRoute(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s service) list(w http.ResponseWriter, r *http.Request) {
-	items, err := s.port.List(r.Context())
+	result, err := s.listItems(r.Context())
 	if err != nil {
 		s.fail(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s service) listItems(ctx context.Context) (listResponse, error) {
+	items, err := s.port.List(ctx)
+	if err != nil {
+		return listResponse{}, err
 	}
 	items = slices.DeleteFunc(items, func(item modapi.PersonalTodo) bool { return item.ScheduleOnly })
 	slices.SortFunc(items, func(a, b modapi.PersonalTodo) int {
@@ -43,9 +66,7 @@ func (s service) list(w http.ResponseWriter, r *http.Request) {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	writeJSON(w, http.StatusOK, struct {
-		Items []modapi.PersonalTodo `json:"items"`
-	}{items})
+	return listResponse{Items: items}, nil
 }
 
 func itemID(r *http.Request) modapi.PersonalTodoID { return modapi.PersonalTodoID(r.PathValue("id")) }
@@ -56,11 +77,7 @@ func (s service) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s service) create(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		modapi.PersonalTodoPlan
-		Title string `json:"title"`
-		Notes string `json:"notes"`
-	}
+	var in createItemRequest
 	if err := decodeBody(w, r, &in); err != nil {
 		writeDecodeError(w, err)
 		return
@@ -77,6 +94,15 @@ func (s service) edit(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.port.Edit(r.Context(), itemID(r), in)
 	s.answerItem(w, http.StatusOK, item, err)
+}
+
+func (s service) delegate(w http.ResponseWriter, r *http.Request) {
+	result, err := s.port.Delegate(r.Context(), itemID(r))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s service) delete(w http.ResponseWriter, r *http.Request) {
@@ -130,9 +156,7 @@ func (s service) answerItem(w http.ResponseWriter, status int, item modapi.Perso
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, status, struct {
-		Item modapi.PersonalTodo `json:"item"`
-	}{item})
+	writeJSON(w, status, itemResponse{Item: item})
 }
 
 func (s service) fail(w http.ResponseWriter, err error) {

@@ -20,6 +20,7 @@ type PersonalTodoPort interface {
 	Get(ctx context.Context, id PersonalTodoID) (PersonalTodo, error)
 	Create(ctx context.Context, title, notes string, plan PersonalTodoPlan) (PersonalTodo, error)
 	Edit(ctx context.Context, id PersonalTodoID, edit PersonalTodoEdit) (PersonalTodo, error)
+	Delegate(ctx context.Context, id PersonalTodoID) (PersonalTodoDelegation, error)
 	Delete(ctx context.Context, id PersonalTodoID) error
 	Someday(ctx context.Context, id PersonalTodoID, until PersonalTodoTime) (PersonalTodo, error)
 	ClearSomeday(ctx context.Context, id PersonalTodoID) (PersonalTodo, error)
@@ -31,6 +32,11 @@ type PersonalTodoPort interface {
 
 // PersonalTodoID is the same ID the legacy to-do API returns.
 type PersonalTodoID = wireids.TodoID
+
+// PersonalTodoDelegation identifies the task in the same manager as the checklist item.
+type PersonalTodoDelegation struct {
+	TaskID assistantwire.TaskID `json:"task_id"`
+}
 
 // PersonalTodo is the individual checklist item. A historical item with task work can be read here and edited for
 // scheduling, while its content and completion remain managed by the task.
