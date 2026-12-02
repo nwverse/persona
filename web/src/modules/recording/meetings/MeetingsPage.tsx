@@ -9,7 +9,8 @@ import type { KBEntry, KBList } from "../../../lib/kb";
 import { navigate } from "../../../lib/router";
 import { Button, cx, Dialog, Menu, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { bookmark, clearRecording, pauseRecording, recording, startRecording, stopRecording, subscribeRecording, type MeetingSource, type Recording } from "./recorder";
+import { DictationWave } from "../../../views/chat/DictationWave";
+import { bookmark, clearRecording, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording, type MeetingSource, type Recording } from "./recorder";
 import { liveClock, sourceSupport } from "./meeting-parts";
 
 const SOURCE_KEY = "persona.meetings.source";
@@ -144,15 +145,16 @@ function LiveMeeting({ rec }: { rec: Recording }) {
         <span className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{rec.title || t("recording.meet_meeting_now")}</span>
         <span className="shrink-0 text-meta text-ink-2 tabular-nums">{liveClock(rec.seconds * 1000)}</span>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 text-label">
-        <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{t(`recording.meet_source_${rec.source}`)}</span>
-        {rec.source !== "mic" && !rec.shared && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_no_shared_sound")}</span>}
-        {rec.link !== "live" && rec.phase !== "starting" && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_link_down")}</span>}
-        {rec.problem && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_problem")}</span>}
-        {rec.error && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_stopped")}</span>}
-      </div>
-      <div className="h-1 overflow-hidden rounded-full bg-field">
-        <div className="h-full rounded-full bg-red transition-[width] duration-100" style={{ width: `${Math.round((paused ? 0 : rec.level) * 100)}%` }} />
+      <div className="flex min-w-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-label">
+          <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{t(`recording.meet_source_${rec.source}`)}</span>
+          {rec.source !== "mic" && !rec.shared && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_no_shared_sound")}</span>}
+          {rec.link !== "live" && rec.phase !== "starting" && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_link_down")}</span>}
+          {rec.problem && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_problem")}</span>}
+          {rec.error && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_stopped")}</span>}
+        </div>
+        {/* what the microphone hears, the dictation bar's wave: a level, never a progress bar */}
+        <DictationWave level={meterLevel} paused={paused || rec.phase === "starting"} />
       </div>
       <div data-testid="meeting-captions" className="flex min-h-24 flex-col gap-1.5">
         {shown.length === 0 ? (

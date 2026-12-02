@@ -62,6 +62,23 @@ describe("a meeting recorded in this browser", () => {
     expect(r.recording()?.seconds).toBeCloseTo(0.3);
   });
 
+  it("keeps the level out of the state and tells the page once a frame is whole, not every block it hears", async () => {
+    const h = harness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "");
+    let told = 0;
+    r.subscribeRecording(() => told++);
+    h.speak(0.05); // half a frame
+    expect(r.meterLevel.current).toBe(0.4);
+    expect(told).toBe(0);
+    h.speak(0.05);
+    expect(told).toBe(1);
+    expect(r.recording()?.seconds).toBeCloseTo(0.1);
+    r.pauseRecording(true);
+    expect(r.meterLevel.current).toBe(0);
+  });
+
   it("shows the hub's captions as they settle and its sentences in their place", async () => {
     const h = harness();
     const r = await import("./recorder");

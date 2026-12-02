@@ -34,7 +34,6 @@ export interface Recording {
   startedAt: number;
   /** Seconds recorded (paused time left out): the recording's own clock. */
   seconds: number;
-  level: number;
   /** What was said: the hub's sentences, else its captions as they settled. */
   lines: Caption[];
   /** The caption being said now. */
@@ -94,6 +93,8 @@ function socketURL(id: string): string {
 }
 
 let current: Recording | null = null;
+/** The sound's level now (0–1), outside the recording's state: the meeting's wave reads it every frame, no render. */
+export const meterLevel = { current: 0 };
 let deps: RecorderDeps = browserDeps;
 const listeners = new Set<() => void>();
 const set = (patch: Partial<Recording>) => {
@@ -170,6 +171,8 @@ function onFrame(pcm: Int16Array, level: number) {
   next.set(pending);
   next.set(pcm, pending.length);
   pending = next;
+  meterLevel.current = level;
+  const before = samples;
   while (pending.length >= FRAME) {
     const frame = pending.slice(0, FRAME);
     pending = pending.slice(FRAME);
@@ -179,7 +182,8 @@ function onFrame(pcm: Int16Array, level: number) {
     if (held.length > KEEP) held.shift();
     if (ready && socket?.readyState === 1) socket.send(frame.buffer as ArrayBuffer);
   }
-  set({ seconds: samples / RATE, level });
+  // the page and the shell's panel follow the clock frame by frame (10 a second), not every block the browser hands on
+  if (samples !== before) set({ seconds: samples / RATE });
 }
 
 function connect() {
@@ -262,7 +266,7 @@ export async function startRecording(source: MeetingSource, title: string): Prom
   const opening = deps.openAudio(source);
   const id = deps.uuid();
   current = {
-    phase: "starting", id, title, source, shared: false, startedAt: deps.now(), seconds: 0, level: 0, lines: [], interim: null,
+    phase: "starting", id, title, source, shared: false, startedAt: deps.now(), seconds: 0, lines: [], interim: null,
     link: "connecting", problem: null, error: null, bookmarks: [],
   };
   listeners.forEach((l) => l());
@@ -303,6 +307,7 @@ export async function startRecording(source: MeetingSource, title: string): Prom
 export function pauseRecording(on: boolean): void {
   if (!current || (current.phase !== "recording" && current.phase !== "paused")) return;
   audio?.pause(on);
+  if (on) meterLevel.current = 0;
   set({ phase: on ? "paused" : "recording" });
 }
 
@@ -320,7 +325,8 @@ export async function stopRecording(): Promise<void> {
   audio = null;
   deps.clearTimer(uploadTimer);
   deps.clearTimer(retryTimer);
-  set({ phase: "ending", level: 0 });
+  meterLevel.current = 0;
+  set({ phase: "ending" });
   if (socket?.readyState === 1) socket.send(JSON.stringify({ type: "end", at: samples / RATE }));
   try {
     await deps.upload(current.id, body(true));

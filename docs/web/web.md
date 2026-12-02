@@ -3664,9 +3664,11 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   seconds and once `complete`); a hub that would not take it in hub mode fails the start with why. Its sound goes over
   `…/audio` (start, then 100 ms frames from `ready.from`, then `end` with the last second) and the hub's captions
   (`interim`) and sentences (`line`) show as it speaks; the last 60 seconds stay in memory and are sent again after a
-  reconnect (1, 4, 10, 30 s). The page shows the clock, the level, the source, what was said, **Bookmark**, **Pause** and
-  **End** (asked first); a dropped link or a transcription problem shows as an orange chip. Closing the tab asks first,
-  and ends it.
+  reconnect (1, 4, 10, 30 s). The page shows the clock, the source with what the microphone hears beside it (the
+  dictation bar's wave, never a bar that could pass for progress), what was said, **Bookmark**, **Pause** and **End**
+  (asked first); a dropped link or a transcription problem shows as an orange chip. Closing the tab asks first, and ends
+  it. The level stays out of the recording's state (`meterLevel`, read by the wave every frame): the page and the
+  shell's panel are told once per whole 100 ms frame, not for every block the browser hands on.
 - **Away from the page** the shell's live panel shows it (`meetings/LiveRecording.tsx`, `shell.live`): its name, the
   clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail.
 - **After End**: Saved, then Writing the minutes, with **Open Meeting** (its knowledge page, where the minutes appear)
