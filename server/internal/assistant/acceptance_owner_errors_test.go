@@ -98,9 +98,10 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 			ctx := t.Context()
 			store := repositorystore.New(todoTestDB(t))
 			s, f, todo, _, _ := conclusionServiceOn(t, store, false)
-			s.deploy.forge = &fakeForge{merged: true}
+			s.deploy.forge = &fakeForge{merged: true, issueState: "closed"}
 			const pr = "https://github.com/example/app/pull/42"
-			if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: pr, Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
+			const issue = "https://github.com/example/app/issues/7"
+			if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: pr, Role: repository.LinkRoleDelivery}, {URL: issue, Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
 				t.Fatal(err)
 			}
 			s.setTaskStage(ctx, todo.ID, "deploy", pr)
@@ -128,7 +129,7 @@ func TestOwnerPassRepositoryBackedRound(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				updated, err := store.SetTodoRepositoryLinks(ctx, todo.ID, saved.Repositories[0].RepoID, repository.LinksInput{ExpectedRevision: &saved.Revision, Links: []repository.LinkInput{{URL: pr, Title: "Merged delivery", Role: repository.LinkRoleDelivery}}})
+				updated, err := store.SetTodoRepositoryLinks(ctx, todo.ID, saved.Repositories[0].RepoID, repository.LinksInput{ExpectedRevision: &saved.Revision, Links: []repository.LinkInput{{URL: pr, Title: "Merged delivery", Role: repository.LinkRoleDelivery}, {URL: issue, Role: repository.LinkRoleDelivery}}})
 				if err != nil {
 					t.Fatal(err)
 				}
