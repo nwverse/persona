@@ -271,4 +271,3 @@ func TestLarkGateRejectsInvalidClientIDBeforePoppingCard(t *testing.T) {
 		}
 	})
 }
-
