@@ -2697,6 +2697,21 @@ When a coding Agent cannot continue a to-do on its current provider or launcher 
   - `GET /api/v1/todos/{id}/handoffs` returns all recorded handoff artifacts for the to-do, newest first.
   - `POST /api/v1/todos/{id}/handoff` lets the owner preview (`preview: true`), defer on missing sources (`defer_on_missing_sources: true`), or execute an auditable continuation onto an eligible target without requiring a response from the previous model.
 
+### Observable external waits
+
+A non-GitHub external URL is evidence, not a subscription. Parking such a dependency requires an explicit `until`
+recheck time or the command-watch form below. An explicit merge `pr_event` on a registered repository-provider or
+GitLab MR uses the existing code-host status sweep; unsupported hosts retain only their requested timer. Use a
+command watch for arbitrary external systems or output/head changes. No provider credentials or commands are
+inferred from an untrusted URL.
+
+An external `wait_state` report without a known GitHub observer likewise requires an explicit `until`, or a blocked
+report with a command watch. A waiting progress report does not need to claim it is blocked to receive its deadline
+signal. Older progress-only records reconstruct that signal from their persisted runtime time and single current
+Agent binding; a missing old deadline uses the existing two-hour fallback. Closed tasks, accepted personal checks,
+newer Agent bindings and active workers retain their existing protections. A deadline requests supervisor follow-up,
+not task completion, and repeated reads/restarts keep the same deduplication identity.
+
 ### Command-backed parked waits
 
 A `task_review` with verdict `parked` can use `evidence.kind: "watch"`, `waiting_on: "external_event"`, and a `watch` object containing `machine`, `command`, and `trigger`. The evidence still names its `target`, observable `wake`, and `next_actor: "external"`. `interval_s` defaults to 300 (minimum 60); `timeout_s` defaults to 30 (maximum 120). The watch ends with its parking round, its explicit stop, or its deadline, at most 30 days away.
