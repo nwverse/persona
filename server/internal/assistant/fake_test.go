@@ -1716,7 +1716,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 		t.Fatal(err)
 	}
 	s.settingsChanged(context.Background())
-	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
+	s.waitSpaceBackfillScan()
 }
 
 // todoNow is todo id as the assistant has it now ({} when there is none).
