@@ -1,0 +1,22 @@
+{
+  "$schema": "../../../../schema/module.schema.json",
+  "id": "personal-todos",
+  "api": 1,
+  "origin": "builtin",
+  "default": "off",
+  "title": "Personal to-dos",
+  "feature": "module.personal-todos",
+  "hub_routes": [
+    "GET /api/v1/modules/personal-todos/items",
+    "POST /api/v1/modules/personal-todos/items",
+    "GET /api/v1/modules/personal-todos/items/{id}",
+    "PATCH /api/v1/modules/personal-todos/items/{id}",
+    "DELETE /api/v1/modules/personal-todos/items/{id}",
+    "PUT /api/v1/modules/personal-todos/items/{id}/someday",
+    "DELETE /api/v1/modules/personal-todos/items/{id}/someday",
+    "PUT /api/v1/modules/personal-todos/items/{id}/restored",
+    "GET /api/v1/modules/personal-todos/calendar",
+    "POST /api/v1/modules/personal-todos/import/reminders"
+  ],
+  "background_jobs": ["todo-reminders"]
+}

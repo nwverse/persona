@@ -99,7 +99,25 @@ func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, lo
 		}
 		return ModuleSwitch{}.Off(mods)
 	}
-	return keepSavedPoolsOn(ctx, st, sw, logf).Off(mods)
+	off := keepSavedPoolsOn(ctx, st, sw, logf).Off(mods)
+	var experiment []string
+	for _, id := range modapi.TasksExperimentModules() {
+		if !slices.Contains(off, id) {
+			experiment = append(experiment, id)
+		}
+	}
+	if len(experiment) == 0 {
+		return off
+	}
+	var settings Settings
+	_, err := st.Setting(ctx, settingsKey, &settings)
+	if err != nil && logf != nil {
+		logf("modules: reading the Tasks Kernel setting: %v", err)
+	}
+	if err != nil || !settings.tasksKernelOn() {
+		off = append(off, experiment...)
+	}
+	return off
 }
 
 // keepSavedPoolsOn turns the execution-pools module on, once and for good, on a hub that saved pools before the module

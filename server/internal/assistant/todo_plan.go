@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 // A todo's plan (#1683, docs/assistant/todos.md "Due date, reminder, priority"): when it is due (a moment, or a day in the
@@ -288,6 +289,11 @@ func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db
 }
 
 func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings) (Todo, error) {
+	return s.editTodoChecked(ctx, id, e, checkActivity, blockers, nil)
+}
+
+// editTodoChecked runs an entry point's restriction against the current row while the ledger writer is held.
+func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings, check func(Todo) error) (Todo, error) {
 	if e.Audience != nil {
 		if err := db.ValidateTodoAudience(*e.Audience); err != nil {
 			return Todo{}, err
@@ -335,6 +341,17 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 			s.supervise.writeMu.Unlock()
 		}
 		s.todos.writing.Unlock()
+	}
+	if check != nil {
+		current, ok := s.todoNow(id)
+		if !ok {
+			unlock()
+			return Todo{}, db.ErrTodoNotFound
+		}
+		if err := check(current); err != nil {
+			unlock()
+			return Todo{}, err
+		}
 	}
 	if e.Done != nil && *e.Done {
 		if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
@@ -476,6 +493,10 @@ func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.To
 
 // deleteTodo deletes todo id as the user's DELETE does; db.ErrTodoNotFound when it is not there.
 func (s *Service) deleteTodo(ctx context.Context, id string) error {
+	return s.deleteTodoChecked(ctx, id, nil)
+}
+
+func (s *Service) deleteTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
 	cur, ok := s.todoNow(id)
 	if !ok {
 		return db.ErrTodoNotFound
@@ -483,7 +504,7 @@ func (s *Service) deleteTodo(ctx context.Context, id string) error {
 	if s.outsideBackingPending(id) {
 		return errOutsideDecisionPending
 	}
-	if err := s.removeTodo(ctx, id); err != nil {
+	if err := s.removeTodoChecked(ctx, id, check); err != nil {
 		return err
 	}
 	s.todoPushOver(id)
@@ -513,6 +534,15 @@ func (s *Service) remindSoon() {
 	select {
 	case s.todos.remindWakeup() <- struct{}{}:
 	default:
+	}
+}
+
+// startTodoReminderFallback keeps the existing reminders running when the module does not start the shared loop.
+func (s *Service) startTodoReminderFallback(ctx context.Context) {
+	if !slices.ContainsFunc(s.modules.BackgroundJobs(), func(job modapi.BackgroundJob) bool {
+		return job.Name == modapi.TodoRemindersJob
+	}) {
+		go s.remindLoop(ctx)
 	}
 }
 
