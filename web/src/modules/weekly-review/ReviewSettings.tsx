@@ -8,7 +8,7 @@ import { credentialOwner, errorText } from "../../lib/api";
 import { navigate } from "../../lib/router";
 import { Button, Loading, Pill, toast } from "../../ui/atoms";
 import { Group, Row, RowFailed, settingsInputClass, Switch } from "../../views/settings/SettingsParts";
-import type { WeeklyReviewCallMode, WeeklyReviewSettings, WeeklyReviewSummary } from "../../lib/weekly-review-wire";
+import { WEEKLY_REVIEW_CALL_MODES, type WeeklyReviewCallMode, type WeeklyReviewSettings, type WeeklyReviewSummary } from "../../lib/weekly-review-wire";
 import { getReviewSettings, listReviews, putReviewSettings, reviewPath, startReview } from "./api";
 
 /** Monday first, as the hub numbers them (1 Monday … 7 Sunday). */
@@ -103,9 +103,9 @@ export function ReviewSettings(_: ModuleSettingsProps) {
               <Switch on={value.sources.knowledge} disabled={busy} label={t("weekly-review.source_knowledge")} onChange={(on) => void save({ ...value, sources: { ...value.sources, knowledge: on } })} />
             </Row>
           </Group>
-          {/* the meeting's call (#19127): only where the hub's settings carry it, since a module from before refuses a
-              PUT with a field it does not know */}
-          {value.call !== undefined && (
+          {/* the meeting's call (#19127): only where the hub's settings carry a mode this app knows, since a module from
+              before refuses a PUT with a field it does not know, and a newer mode would read as one it is not */}
+          {value.call !== undefined && WEEKLY_REVIEW_CALL_MODES.includes(value.call) && (
             <Group title={t("weekly-review.call_group")} footer={t("weekly-review.call_hint")}>
               <Row label={t("weekly-review.call_label")}>
                 <select className={settingsInputClass} value={value.call} disabled={busy} aria-label={t("weekly-review.call_label")} data-testid="weekly-review-call-mode"

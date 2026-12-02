@@ -105,6 +105,12 @@ describe("weekly review settings", () => {
     expect(host.querySelector('[data-testid="weekly-review-call-mode"]')).toBeNull(); // a module from before
     act(() => root.unmount());
     const before = hub.settings;
+    hub.settings = { ...before, call: "page_me" } as unknown as typeof before; // a newer mode: not shown as one it is not
+    root = createRoot(host);
+    act(() => root.render(<ReviewSettings tab="weekly-review" />));
+    await flush();
+    expect(host.querySelector('[data-testid="weekly-review-call-mode"]')).toBeNull();
+    act(() => root.unmount());
     hub.settings = { ...before, call: "ring" } as typeof before;
     try {
       root = createRoot(host);
