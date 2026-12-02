@@ -1413,7 +1413,10 @@ Use an invalidation revision as the task key and handle the flag after completio
     its 33 pt height). The table's columns used to wait for its width that way: on a phone a table ran off the right edge with no fade and was cut
     under a row, the heading after it drawn on its lower edge. MarkdownUI also makes a block anew whenever its words change (`BlockSequence` keys
     blocks by index and value), so a streamed table started from its first layout every few characters. Now a table that fits is in no scroll view
-    (its Grid shares the width in the same layout), and a table that scrolls has fixed columns that depend only on its words. Check a sizing
+    (its Grid shares the width in the same layout), and a table that scrolls has fixed columns that depend only on its words. A view drawn as a
+    fitting table before it is known not to fit must report the width it was offered, not its own: a Grid wider than that, reported through
+    `frame(maxWidth: .infinity)`, made MarkdownUI's stack and the whole reply as wide, and the table then fitted the reply it had widened and never
+    scrolled (`RichReplyTests` caught it; `OfferedWidth`). Check a sizing
     question with a swiftc probe (`NSHostingView`, a custom `Layout` that prints) before a build ticket; `ReplyBlockHeightTests` compares a
     table's height after one layout with its settled height.
   - A fitted cell is framed to its column's whole width, so the `gridColumnAlignment` MarkdownUI sets from the delimiter row no longer moves

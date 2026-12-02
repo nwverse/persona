@@ -264,9 +264,7 @@ struct FittedTable: View {
             } else {
                 // No scroll view: one measures its content once and keeps that size while the width it shares changes,
                 // which cut a table that grew taller as its columns narrowed (#21184). As tall as its rows (#10012).
-                table
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                OfferedWidth { table }
             }
         }
         // Both are as wide as they are offered: whether the narrowest columns fit, set only when that changes.
@@ -276,6 +274,22 @@ struct FittedTable: View {
             if scrolls != now { scrolls = now }
         }
         .markdownMargin(top: 4, bottom: 12)
+    }
+}
+
+/// Exactly as wide as it is offered and as tall as its content (`FittedTable` drawn as it is). A table drawn so before
+/// it is known not to fit is wider than that: reported as it is, it made the reply around it as wide, paragraphs and
+/// all, and then it fitted the reply it had widened, so it never scrolled. Offered no width, it is its content's size.
+private struct OfferedWidth: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let size = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        guard let width = proposal.width, width.isFinite else { return size }
+        return CGSize(width: width, height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
 }
 

@@ -188,13 +188,18 @@ struct ReplyBlockHeightTests {
     }
 
     /// A table that fits sits in no sideways scroll view, which would keep the size it first measured; one that cannot
-    /// fit scrolls to its last column and is as tall as its rows (#21184).
+    /// fit scrolls to its last column and is as tall as its rows (#21184). The wide table is drawn first where it fits, so
+    /// on the phone's width it starts as one that fits (a new table starts from the last one's width) and has to find out
+    /// it does not: drawn so, it once widened the whole reply around it and then fitted that, never scrolling.
     @Test func onlyATableThatCannotFitScrolls() async throws {
         let fits = try await scrollViews(Shown(width: Self.narrow, text: Self.fourColumns))
         #expect(fits.isEmpty, "a table that fits in a scroll view: \(fits)")
+        let roomy = try await scrollViews(Shown(width: Self.wide, text: Self.wideTable))
+        #expect(roomy.isEmpty, "a table that fits at \(Self.wide) pt in a scroll view: \(roomy)")
         let wide = try await scrollViews(Shown(width: Self.narrow, text: Self.wideTable))
         #expect(wide.count == 1, "\(wide)")
         if let s = wide.first {
+            #expect(s.bounds.width <= Self.narrow, "wider than the reply: \(s)")
             #expect(s.content.width > s.bounds.width + 1, "nothing to scroll to: \(s)")
             #expect(abs(s.content.height - s.bounds.height) <= 1, "cut: shows \(s.bounds.height) pt of \(s.content.height) pt")
         }
