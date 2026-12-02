@@ -424,6 +424,8 @@ type tasksState struct {
 	limitLooks     map[SessionRef]time.Time
 	recheckStopped bool
 	recheckTimers  map[*time.Timer]struct{}
+	recheckCtx     context.Context
+	recheckCancel  context.CancelFunc
 	recheckWG      sync.WaitGroup
 	reachAttempts  int
 	reachBackoff   time.Duration
@@ -1574,6 +1576,18 @@ func (s *Service) taskRoutes() {
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
+			}
+			if ext {
+				for id := range views {
+					if extensionViewHidden(id) {
+						delete(views, id)
+					}
+				}
+				for key := range actions {
+					if extensionViewHidden(key) {
+						delete(actions, key)
+					}
+				}
 			}
 			out["views"] = views
 			out["view_actions"] = actions

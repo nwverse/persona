@@ -187,8 +187,9 @@ type workingInlineUpdate struct {
 	agy bool
 }
 
-// inlineReconcileState coalesces concurrent working-session inline-view scans per session and deduplicates
-// bounded Antigravity post-settle retries so rapid Rev/LastText ticks during queued turns never pile up.
+// inlineReconcileState coalesces concurrent inline-view reconciles per session (working-session ticks,
+// active-turn settle scans, and bounded +4s/+20s Antigravity retries) and deduplicates armed retry timers
+// so rapid Rev/LastText ticks during queued turns never pile up or overlap.
 type inlineReconcileState struct {
 	mu           sync.Mutex
 	running      map[SessionRef]bool
@@ -284,9 +285,9 @@ func (s *Service) registerInlineTurnRun(parent context.Context, r SessionRef, sc
 		s.scheduleInlineReconcileRetries(parent, r)
 	}
 	if isInlineViewActiveStatus(session.Status) {
-		// Another queued turn is already running: reconcile only provably settled prior turns and never
-		// report errors against the open streaming turn.
-		s.reconcileInlineTurnWithStore(ctx, st, r, true)
+		// Another queued turn is already running: reconcile only provably settled prior turns through the
+		// per-session singleflight coalescer and never report errors against the open streaming turn.
+		s.runCoalescedInlineReconcile(parent, r, false)
 		return
 	}
 	var result struct {
@@ -299,6 +300,9 @@ func (s *Service) registerInlineTurnRun(parent context.Context, r SessionRef, sc
 }
 
 func (s *Service) scheduleInlineReconcileRetries(ctx context.Context, r SessionRef) {
+	if ctx.Err() != nil {
+		return
+	}
 	if _, ok := s.store().(inlineViewStore); !ok {
 		return
 	}
@@ -323,9 +327,7 @@ func (s *Service) scheduleInlineReconcileRetries(ctx context.Context, r SessionR
 			ir.mu.Lock()
 			delete(ir.delayedEarly, r)
 			ir.mu.Unlock()
-			if ctx.Err() == nil {
-				s.reconcileInlineTurn(ctx, r)
-			}
+			s.runCoalescedInlineReconcile(ctx, r, false)
 		})
 	}
 	if scheduleLate {
@@ -333,9 +335,7 @@ func (s *Service) scheduleInlineReconcileRetries(ctx context.Context, r SessionR
 			ir.mu.Lock()
 			delete(ir.delayedLate, r)
 			ir.mu.Unlock()
-			if ctx.Err() == nil {
-				s.reconcileInlineTurn(ctx, r)
-			}
+			s.runCoalescedInlineReconcile(ctx, r, false)
 		})
 	}
 }
@@ -346,6 +346,13 @@ func (s *Service) reconcileWorkingInlineTurn(ctx context.Context, r SessionRef, 
 	}
 	if agy {
 		s.scheduleInlineReconcileRetries(ctx, r)
+	}
+	s.runCoalescedInlineReconcile(ctx, r, true)
+}
+
+func (s *Service) runCoalescedInlineReconcile(ctx context.Context, r SessionRef, async bool) {
+	if ctx.Err() != nil {
+		return
 	}
 	ir := &s.inlineReconcile
 	ir.mu.Lock()
@@ -361,7 +368,7 @@ func (s *Service) reconcileWorkingInlineTurn(ctx context.Context, r SessionRef, 
 	ir.running[r] = true
 	ir.mu.Unlock()
 
-	go func() {
+	run := func() {
 		for {
 			s.reconcileInlineTurn(ctx, r)
 			ir.mu.Lock()
@@ -374,7 +381,12 @@ func (s *Service) reconcileWorkingInlineTurn(ctx context.Context, r SessionRef, 
 			delete(ir.dirty, r)
 			ir.mu.Unlock()
 		}
-	}()
+	}
+	if async {
+		go run()
+		return
+	}
+	run()
 }
 
 func (s *Service) reconcileInlineTurn(parent context.Context, r SessionRef) {

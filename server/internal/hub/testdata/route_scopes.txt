@@ -380,6 +380,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/claude-dirs
 -                    GET /api/v1/machines/{mid}/claude-live-replies
 -                    GET /api/v1/machines/{mid}/claude-settings
+-                    GET /api/v1/machines/{mid}/claude/{sid}/takeover
 -                    GET /api/v1/machines/{mid}/clipboard
 -                    GET /api/v1/machines/{mid}/clipboard/settings
 -                    GET /api/v1/machines/{mid}/cloud
@@ -796,6 +797,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/launchers/catalog
 -                    POST /api/v1/launchers/discover
 -                    POST /api/v1/launchers/health/check
+-                    POST /api/v1/launchers/health/quota/check
 -                    POST /api/v1/launchers/import
 -                    POST /api/v1/launchers/import/parse
 -                    POST /api/v1/launchers/test
@@ -807,6 +809,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{id}/reject
 -                    POST /api/v1/machines/{mid}/browser/cookies
 -                    POST /api/v1/machines/{mid}/browser/{action}
+-                    POST /api/v1/machines/{mid}/claude/{sid}/takeover
 -                    POST /api/v1/machines/{mid}/cleanup
 -                    POST /api/v1/machines/{mid}/cloud/actions
 -                    POST /api/v1/machines/{mid}/codex/{sid}/takeover

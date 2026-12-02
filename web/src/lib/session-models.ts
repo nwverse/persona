@@ -48,10 +48,37 @@ const changed = () => {
   version++;
   for (const f of subscribers) f();
 };
+let offHealth: (() => void) | undefined;
+let healthGeneration = 0;
 const subscribe = (f: () => void) => {
   subscribers.add(f);
-  return () => void subscribers.delete(f);
+  if (subscribers.size === 1) {
+    const generation = ++healthGeneration;
+    void import("./store").then(({ onHubEvent }) => {
+      if (generation === healthGeneration && subscribers.size) offHealth = onHubEvent("launcher_health", refreshHealthModels);
+    });
+  }
+  return () => {
+    subscribers.delete(f);
+    if (!subscribers.size) { healthGeneration++; offHealth?.(); offHealth = undefined; }
+  };
 };
+
+function refreshHealthModels(msg: unknown): void {
+  const record = (msg as { record?: { machine?: string; launcher?: string } }).record;
+  if (!record?.machine || !record.launcher) return;
+  for (const key of lists.keys()) {
+    const [owner, manager, mid, name, purpose, host] = JSON.parse(key) as string[];
+    if (mid !== record.machine || name !== record.launcher) continue;
+    const p = purpose === "assistant" ? "assistant" : undefined;
+    const scope = catalogScope(p);
+    if (owner !== scope.owner || manager !== (scope.manager ?? "")) continue;
+    const refresh = () => key === listKey(mid, name, p, undefined, host) ? readModels(mid, name, { purpose: p, host, again: true }) : Promise.resolve();
+    const pending = reads.get(key)?.promise;
+    // A GET started before the event may return stale quota metadata; refresh after it settles.
+    void (pending ? pending.then(refresh) : refresh());
+  }
+}
 type CatalogScope = { owner: string; manager?: string };
 const catalogScope = (purpose?: "assistant"): CatalogScope => ({ owner: credentialOwner(),
   manager: (purpose === "assistant" ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined) });

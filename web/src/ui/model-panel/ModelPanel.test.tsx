@@ -884,16 +884,16 @@ describe("model families", () => {
     });
     act(() => launcher("claude-max").click());
     expect([...document.body.querySelectorAll("[data-panel-family]")].map((f) => f.getAttribute("aria-label"))).toEqual(["Claude"]);
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Opus 5.5"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Opus 5.5"]);
     expect(row("Opus 5.5").querySelector("[data-row-latest]")?.textContent).toBe("最新");
-    expect(row("Default (recommended)").querySelector("[data-row-latest]")).toBeNull();
+    expect(row(t("ui-modelpanel.default_recommended")).querySelector("[data-row-latest]")).toBeNull();
 
     const claudeFold = fold("claude");
     expect(claudeFold.textContent).toBe("更早版本 · 3");
     expect(claudeFold.getAttribute("aria-label")).toBe("Claude：显示 3 个更早版本");
     expect(claudeFold.getAttribute("aria-expanded")).toBe("false");
     act(() => claudeFold.click());
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Fable 5", "Opus 5.5", "Opus 4.8", "Opus 4.7"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Fable 5", "Opus 5.5", "Opus 4.8", "Opus 4.7"]);
     expect(fold("claude").getAttribute("aria-expanded")).toBe("true");
     expect(fold("claude").textContent).toBe("收起更早版本");
     act(() => fold("claude").click());
@@ -913,7 +913,7 @@ describe("model families", () => {
         starting: true,
       },
     });
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Opus 5.5", "Opus 4.7"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Opus 5.5", "Opus 4.7"]);
     expect(fold("claude").textContent).toBe("更早版本 · 2");
     const now = row("Opus 4.7");
     expect(now.hasAttribute("data-current")).toBe(true);
@@ -962,7 +962,7 @@ describe("model families", () => {
       "Acme Custom 1",
       "vendor/model-x",
     ]);
-    expect(row("Default (recommended)").closest("[data-panel-family]")).toBeNull();
+    expect(row(t("ui-modelpanel.default_recommended")).closest("[data-panel-family]")).toBeNull();
 
     const glmRow = row("GLM 5.3");
     act(() => glmRow.focus());

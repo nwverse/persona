@@ -504,7 +504,7 @@ describe("a provider's Default row (Claude Code's `default` entry, #18970's word
 
   it("reads the entry as New Agent's Default row: what it follows, the model it runs first on its second line, then its own description", () => {
     const row = followDefaultRow(entry("Use the default model"), "Opus 5.5", { own: true });
-    expect(row).toEqual({ id: "default", name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5 · Use the default model", runs: "Opus 5.5", providerDefault: true, efforts: CLAUDE_EFFORTS });
+    expect(row).toEqual({ id: "default", name: t("lib-new-agent-panel.follow_launcher"), description: `Opus 5.5 · ${t("ui-modelpanel.desc_use_default")}`, runs: "Opus 5.5", providerDefault: true, efforts: CLAUDE_EFFORTS });
     // nothing known it runs: the label alone, no second line made up
     expect(followDefaultRow({ id: "default", name: "Default (recommended)", efforts: [] }, "", { own: true })).toEqual({ id: "default", name: t("lib-new-agent-panel.follow_launcher"), providerDefault: true, efforts: [] });
     // a Default row is not a model of its own: a launcher's "N models" leaves it out
