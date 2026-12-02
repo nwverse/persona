@@ -320,15 +320,18 @@ func (s *Service) ringNew(ctx context.Context, st urgentStore, c *db.UrgentCall,
 	return res, nil
 }
 
-// ring has the hub ring the owner's phones once for c.
+// ring has the hub ring the owner's phones once for c, and the computers unless the owner turned that off. A ring that
+// reached a device is told to the apps (urgent_call, state ringing): an open page that rings shows the call from it.
 func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallRingResult {
 	r, ok := s.hub.(callRinger)
 	if !ok {
 		return assistantwire.CallRingResult{Reason: assistantwire.CallNoPhone}
 	}
+	set, _ := s.urgentSettings(ctx)
 	ring := assistantwire.CallRing{
 		ID: assistantwire.UrgentCallID(c.ID), Title: c.Title,
 		ConversationID: wireids.ConversationID(c.Conversation), Attempt: c.Attempt, TTL: urgentRingTTL,
+		Computers: set.ringsComputers(),
 	}
 	if c.Why == urgentWhyReview {
 		ring.Kind = assistantwire.UrgentCallKindReview
@@ -337,6 +340,9 @@ func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallR
 	if err != nil {
 		s.logf("assistant: urgent call %s: ring: %v", c.ID, err)
 		return assistantwire.CallRingResult{Reason: assistantwire.CallRefused}
+	}
+	if res.Devices > 0 {
+		s.urgentBroadcast(ctx, c)
 	}
 	return res
 }

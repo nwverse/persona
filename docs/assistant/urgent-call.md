@@ -47,6 +47,8 @@ The call record keeps which rule matched (id and its text at the time).
 assistant / supervisor: urgent_call{title, why, owner_quote | rule + happening, card?}
   → manager gates → urgent_calls row (ringing) → bus call.ring → hub
 hub → each phone with a VoIP token: voip push, sealed, ttl 30 s
+    + with computers: each browser that rings, no page open: Web Push kind call; each page that rings: counted
+manager → urgent_call {state: ringing} to the apps once a device took the ring (pages that ring show the call)
 phone: PushKit → open the payload → report the call (LiveCommunicationKit) + companion notification
   ├─ 45 s unanswered → missed → manager rings once more after 3 minutes → still missed: fallback
   ├─ declined → no retry; P0 push, the card stays in Needs you
@@ -65,6 +67,21 @@ LiveCommunicationKit, not CallKit's `CXProvider`: apps on the China App Store ma
 After two unanswered calls: a time-sensitive push "Missed urgent call: <title>", the Feishu reminder where set up, the card at the top of Needs you with **Call back**, and reminders at 10 and 30 minutes until it is handled anywhere.
 
 Calls ring like ordinary calls: aloud in ring mode, vibration only in silent mode.
+
+### Who rings (#20622 plan, decision D1)
+
+Every device that can ring rings at once, and the first to answer has the call (`POST /api/v1/assistant/calls/{id}/state`
+answered; a later answer gets 409); the others stop on the `urgent_call` event (a phone) or the next page load (a
+browser's notification). Besides the phones, the computers ring unless the owner turned off `ring_computers` (on by
+default): `call.ring` carries `computers`, and the hub (`server/internal/hub/urgent_call_web.go`) counts every full-role
+Persona page open now that rings for calls, and pushes `kind: "call"` (the call's `id`, `call_kind`, `conversation_id`,
+`attempt`, a title by kind in the browser's language, the matter's title, a link to its conversation; tag `call:<id>`,
+high urgency, the ring's TTL) to every browser with Web Push and no page open that rings for calls. A page and a
+browser say they ring with `urgent_call_ring`: in `client_hello`'s features, in the push subscription's. One that does
+not (a page from before) is neither counted nor pushed, so a call never counts as rung where nothing shows it, and
+`no_phone` still means no device can ring. Once a device took the ring the manager tells the apps (`urgent_call`,
+`state: "ringing"`): a page that rings shows the incoming call from it; the iPhone app ignores `ringing`. Quiet hours,
+the daily cap and the other gates are the manager's, before any device rings.
 
 ### On the phone: the shared call manager (#9290)
 
@@ -124,9 +141,13 @@ On the call the owner may approve the call's own card, plans and tool permission
   ],
   "daily_cap": 3,
   "quiet": null,
-  "retry_minutes": 3
+  "retry_minutes": 3,
+  "ring_computers": true
 }
 ```
+
+`ring_computers` ("Who rings" above) is said either way in `GET`; a `PUT` without it (an app from before) keeps the saved
+value.
 
 `builtin` rules without `text` use the built-in wording in the owner's language; editing one stores its `text`. `quiet` is `{"start":"23:00","end":"07:00"}` in the owner's time zone, or null.
 

@@ -75,5 +75,6 @@
   "cron_example_weekdays": "Weekdays at 9:00",
   "cron_example_monthly": "1st of the month at 10:00",
   "skip_next_pending": "Will skip {when}",
-  "status_owner_skipped": "Skipped by you"
+  "status_owner_skipped": "Skipped by you",
+  "status_quiet": "Nothing to report"
 }

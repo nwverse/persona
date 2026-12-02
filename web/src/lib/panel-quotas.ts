@@ -1,7 +1,7 @@
 // Quota answers for the unified model panel's rail (SessionModelPanel, AssistantModelPanel): each provider's gateway
 // quota from GET /api/v1/launchers/{name}/quota, falling back to the live local subscription window (useUsageWindows)
 // for plain local `codex` / `claude` launchers so the rail matches the sidebar's subscription bars.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, pastHub } from "./api";
 import type { LauncherQuotaAnswer } from "./quota";
 import { useStore } from "./store";
@@ -12,6 +12,26 @@ export interface QuotaLauncher {
   agent?: string;
   agent_type?: string;
   base_url?: string;
+  /** Where the launcher comes from ("zshrc" | "path" | "persona" | "builtin" | "orca" | "external" | …). */
+  source?: string;
+  /** "api" for a Persona-managed direct API provider. */
+  kind?: string;
+}
+
+/**
+ * Launcher sources whose quota the core endpoint cannot infer a gateway+key for: runtime/bridge launchers (Orca's
+ * orca-* synthesized by the Orca bridge), the built-in default Claude, external adapters and the desktop-app
+ * launchers. The manager answers these 200 `{unsupported:true}` anyway; the rail skips the request entirely and uses
+ * the local subscription-window fallback (localSubscriptionQuota) for plain claude/codex accounts. A launcher that
+ * advertises a base_url is always queried: it has a gateway the node can read.
+ */
+const GATEWAYLESS_QUOTA_SOURCES = new Set(["orca", "builtin", "external", "claude_desktop", "codex_app"]);
+
+/** True when the panel should not poll GET /launchers/{name}/quota for this provider: no gateway can be inferred. */
+export function quotaFetchSkipped(name: string, launcher?: QuotaLauncher | null): boolean {
+  if (launcher?.base_url) return false;
+  if (name === "claude") return true; // the built-in/default Claude launcher (also when its list entry is not loaded yet)
+  return !!launcher?.source && GATEWAYLESS_QUOTA_SOURCES.has(launcher.source);
 }
 
 /** Provider name for matching a local subscription account ("codex" | "claude"), matching unconnectedUsageProviders. */
@@ -51,12 +71,18 @@ export function usePanelQuotas(mid: string, providers: readonly { id: string }[]
   const usage = useUsageWindows();
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
   const providerIDs = JSON.stringify(providers.map((p) => p.id));
+  // The effect's identity stays on the provider ids (a launcher-list refresh must not refetch every quota); the
+  // latest launcher metadata is read through the ref to decide which providers have no inferable gateway.
+  const launchersRef = useRef(launchers);
+  launchersRef.current = launchers;
 
   useEffect(() => {
     if (!mid) return;
     let dead = false;
     setFetched({});
     for (const name of JSON.parse(providerIDs) as string[]) {
+      const launcher = launchersRef.current?.find((x) => x.name === name);
+      if (quotaFetchSkipped(name, launcher)) continue; // unsupported source: the local subscription fallback draws the rail
       // No refresh=1: the hub's one-minute answer is the cheap read; unsupported gateways simply draw no bar.
       api<LauncherQuotaAnswer>(`/launchers/${enc(name)}/quota?machine=${enc(mid)}`, { timeout: pastHub(45_000) })
         .then((answer) => {

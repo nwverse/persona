@@ -444,11 +444,17 @@ func (s *Session) addTransportLocked(relay bool, homeFor byte, pending bool) *tr
 func (s *Session) startTransport(t *transport) io.ReadWriteCloser {
 	mine, theirs := net.Pipe()
 	s.mu.Lock()
+	if t.dead || s.ended {
+		s.mu.Unlock()
+		_ = mine.Close()
+		return theirs
+	}
 	t.conn = mine
+	pending := t.pending
 	s.mu.Unlock()
 	go s.writeLoop(t)
 	go s.readFrom(t, newReader(mine))
-	if t.pending {
+	if pending {
 		time.AfterFunc(s.limits.AttachWait, func() {
 			s.mu.Lock()
 			late := t.pending && !t.dead

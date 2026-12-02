@@ -69,6 +69,8 @@
   "replace_confirm": "終了して発信",
   "live_on_call": "通話中 {time}",
   "live_back": "会話に戻る",
+  "on_call": "通話中",
+  "pip": "ピクチャー・イン・ピクチャー",
   "interrupt": "音声を中断",
   "more": "その他",
   "type_line": "入力して伝える",

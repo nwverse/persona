@@ -25,6 +25,18 @@ func RenderMessage(req SendRequest, from Address) ([]byte, error) {
 	if len(req.To) == 0 && len(req.Cc) == 0 && len(req.Bcc) == 0 {
 		return nil, errors.New("mail: no recipients")
 	}
+	if err := validateAddresses(from); err != nil {
+		return nil, err
+	}
+	if err := validateAddresses(req.To...); err != nil {
+		return nil, err
+	}
+	if err := validateAddresses(req.Cc...); err != nil {
+		return nil, err
+	}
+	if err := validateAddresses(req.Bcc...); err != nil {
+		return nil, err
+	}
 
 	var h gomail.Header
 	h.SetDate(time.Now())
@@ -114,6 +126,15 @@ func htmlPartHeader() gomail.InlineHeader {
 	var h gomessage.Header
 	h.SetContentType("text/html", map[string]string{"charset": "utf-8"})
 	return gomail.InlineHeader{Header: h}
+}
+
+func validateAddresses(addrs ...Address) error {
+	for _, a := range addrs {
+		if strings.ContainsAny(a.Email, "\r\n") || strings.ContainsAny(a.Name, "\r\n") {
+			return errors.New("mail: invalid address: contains CR or LF")
+		}
+	}
+	return nil
 }
 
 func toNetAddresses(addrs []Address) []*mail.Address {

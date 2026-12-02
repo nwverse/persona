@@ -48,6 +48,7 @@ import type { KBDetail, KBEntry } from "../lib/kb";
 import type { AgentLaunch } from "../lib/new-agent";
 import type { State } from "../lib/store";
 import type { Interaction, Item, Session } from "../lib/types";
+import type { TaskDetailsResponse, TaskSummary } from "../features/tasks/types";
 import { moduleSwitchedOff, subscribeModuleSwitches } from "./module-switch";
 import { readHubModules, rememberHubModules } from "./module-hub-storage";
 
@@ -227,6 +228,61 @@ export interface NewAgentSlotComponents {
   "advanced.options"?: ComponentType<NewAgentSlotProps>;
 }
 
+/** The typed slots a module may fill in Core `/tasks` and `/tasks/:id` (#19908). */
+export type TasksSlot = "tasks.page" | "tasks.detail";
+export const TASKS_SLOTS: readonly TasksSlot[] = ["tasks.page", "tasks.detail"];
+
+/** What Core `/tasks` hands a `tasks.page` slot filler. */
+export interface TasksPageSlotProps {
+  selectedId?: string;
+  /** Scoped manager target for list/board headers (`undefined` follows active hub scope). */
+  manager?: string;
+  /** Effective manager for the open task detail pane. */
+  detailManager: string;
+  /** Core task summaries already loaded by `/tasks` to enrich board rows without redundant reads. */
+  tasks: readonly TaskSummary[];
+  /** Whether the owning manager supports Core task writes. */
+  canWrite: boolean;
+  /** Narrow single-pane viewport. */
+  narrow: boolean;
+  /** Monotonically increments on manual refresh or task mutations. */
+  refreshTick: number;
+  /** Opens a task in Core `/tasks/:id`. */
+  onSelectTask: (id: string, manager?: string) => void;
+  /** Switches back to Core's minimalist flat list view. */
+  onSwitchToBasic: () => void;
+  /** Requests a Core list/board refresh. */
+  onRefresh: () => void;
+  /** Opens Core's quick-create form when writing is supported. */
+  onNewTask?: () => void;
+  /** Optional mobile sidebar toggle. */
+  onToggleSidebar?: () => void;
+  /** Core quick-create form when currently open. */
+  composerSlot?: ReactNode;
+  /** Core detail pane (`TaskDetailView` or empty placeholder). */
+  detailPane: ReactNode;
+}
+
+/** What Core `/tasks/:id` (`TaskDetailView`) hands a `tasks.detail` slot filler. */
+export interface TaskDetailSlotProps {
+  taskId: string;
+  /** Effective owning manager ID. */
+  manager: string;
+  /** Loaded Core task detail envelope. */
+  detail: TaskDetailsResponse;
+  /** Whether the owning manager supports writes. */
+  canWrite: boolean;
+  /** Opens another task in Core `/tasks/:id`. */
+  onOpenTask: (id: string, manager?: string) => void;
+  /** Triggers a Core detail reload after a module-side update. */
+  onMutated: () => void;
+}
+
+export interface TasksSlotComponents {
+  "tasks.page"?: ComponentType<TasksPageSlotProps>;
+  "tasks.detail"?: ComponentType<TaskDetailSlotProps>;
+}
+
 /** A Settings category of the module (#13430 `settings`), in one of Settings' groups. Its words are read before the
  *  module's strings are in (the Settings sidebar, its search), so its keys live in the shell's namespaces. */
 export interface ModuleSettingsTab {
@@ -356,6 +412,8 @@ export interface ModuleCode {
   settingsRows?: Partial<Readonly<Record<SettingsRowPlace, ComponentType>>>;
   /** What it draws in the New Agent slots its descriptor names (`newAgentSlots`). */
   newAgent?: NewAgentSlotComponents;
+  /** What it draws in the Tasks slots its descriptor names (`tasksSlots`). */
+  tasks?: TasksSlotComponents;
   /** The page its `standalonePages` open (main.tsx draws what it returns as the whole page, with no app shell), given
    *  the page's address. It takes from the address what must not stay there (a token in the fragment) before App
    *  could read it; null when the address is not one of its pages after all, and the app opens instead. */
@@ -408,6 +466,8 @@ export interface ModuleDescriptor {
   settingsRows?: readonly SettingsRowPlace[];
   /** The New Agent slots it fills; its code's `newAgent` draws each. */
   newAgentSlots?: readonly NewAgentSlot[];
+  /** The Tasks slots it fills; its code's `tasks` draws each. */
+  tasksSlots?: readonly TasksSlot[];
   /** The chat slots it fills; its code's `chat` draws each. */
   chatSlots?: readonly ChatSlot[];
   /** The shell slots it fills; its code's `shell` draws each, once a page loaded that code. */
@@ -510,6 +570,9 @@ export function registerModule(d: ModuleDescriptor): void {
   }
   for (const slot of d.newAgentSlots ?? []) {
     if (!NEW_AGENT_SLOTS.includes(slot)) fail(`fills the New Agent slot "${slot}", which the web shell does not have`);
+  }
+  for (const slot of d.tasksSlots ?? []) {
+    if (!TASKS_SLOTS.includes(slot)) fail(`fills the Tasks slot "${slot}", which the web shell does not have`);
   }
   const ownModelsPages = new Set<string>();
   for (const page of d.modelsPages ?? []) {
@@ -718,6 +781,7 @@ function checkCode(d: ModuleDescriptor, code: ModuleCode): ModuleCode {
     ...miss(d.modelsPages?.map((x) => x.key), code.modelsPages, "Models page"),
     ...miss(d.settingsRows, code.settingsRows, "Settings rows"),
     ...miss(d.newAgentSlots, code.newAgent as Readonly<Record<string, unknown>> | undefined, "New Agent slot"),
+    ...miss(d.tasksSlots, code.tasks as Readonly<Record<string, unknown>> | undefined, "Tasks slot"),
     ...miss(d.cardRenderers, code.cards, "card kind"),
     ...(d.kbKinds?.length && !code.KBDetail ? [`the knowledge kind "${d.kbKinds[0]}"`] : []),
     ...(d.standalonePages?.length && !code.Standalone ? [`the page of its own /${d.standalonePages[0]}`] : []),
@@ -819,6 +883,16 @@ export function newAgentSlotFillers<S extends NewAgentSlot>(
   return enabledModules(s)
     .filter((d) => d.newAgentSlots?.includes(slot))
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.newAgent?.[slot] as NonNullable<NewAgentSlotComponents[S]> | undefined }));
+}
+
+/** The enabled modules that fill a Tasks slot, each with what its code draws there once it is in. */
+export function tasksSlotFillers<S extends TasksSlot>(
+  slot: S,
+  s?: Pick<State, "features" | "loaded">,
+): { id: string; Component: NonNullable<TasksSlotComponents[S]> | undefined }[] {
+  return enabledModules(s)
+    .filter((d) => d.tasksSlots?.includes(slot))
+    .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.tasks?.[slot] as NonNullable<TasksSlotComponents[S]> | undefined }));
 }
 
 /** The enabled module that renders a card kind. */

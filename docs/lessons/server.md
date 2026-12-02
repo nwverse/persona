@@ -2554,6 +2554,9 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 - Stopping HTTP and manager admission does not stop the Hub's final event-log handoff. Use a writer acknowledgement
   after the final writes and the pool close. Require it again in the candidate, since the Edge can time out and kill
   the previous slot. The disposable PostgreSQL drill restores the event log and a Manager row written on shutdown.
+- A standalone Manager cannot follow a package until the Hub confirms it. Waiting for that Manager's machines
+  before clearing the Hub's pending marker can deadlock the switch. The Hub's controlled confirmation retains
+  its built-in dependencies. Each standalone Manager supervises its own stopped database and confirms afterward.
 
 ## Read the migration receipt after waiting for the lock (#19841)
 

@@ -38,6 +38,8 @@ extension Theme {
         static let backgroundWaiting = "clock.fill"
         /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
         static let byState = "circle.grid.2x1"
+        /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
+        static let fixedOrder = listView
         /// Agents grouped by the app they run in (the Agents list's By App, #3756).
         static let byApp = "macwindow"
         static let muted = "bell.slash.fill"

@@ -69,6 +69,8 @@
   "replace_confirm": "结束并呼叫",
   "live_on_call": "通话中 {time}",
   "live_back": "回到对话",
+  "on_call": "通话中",
+  "pip": "小窗",
   "interrupt": "打断语音",
   "more": "更多",
   "type_line": "输入文字",

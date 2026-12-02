@@ -339,3 +339,128 @@ func TestSessionsHistoryPagesPastAMachinesRowsLeftOut(t *testing.T) {
 		t.Fatalf("rows %v; want a0,a1,b0,b1", ids)
 	}
 }
+
+func TestSessionsHistoryMergesLaterPageSourceFailures(t *testing.T) {
+	t.Run("later page degraded source updates sources and marks history incomplete", func(t *testing.T) {
+		h := newTestHub(t)
+		now := time.Now().UTC().Add(-time.Minute)
+		historyNode(t, h, "ma", func(method string, params json.RawMessage) (any, error) {
+			if method != "sessions.history" {
+				return nil, fmt.Errorf("unknown method %s", method)
+			}
+			var p struct{ Cursor string }
+			_ = json.Unmarshal(params, &p)
+			if p.Cursor == "" {
+				// Page 1 has only a deleted row so Collect fetches page 2.
+				return sessionhistory.Answer{
+					Rows: []sessionhistory.Row{{
+						Session: proto.Session{
+							SessionID: "del-1",
+							Status:    proto.StatusOffline,
+							UpdatedAt: now,
+							Hierarchy: &proto.SessionHierarchy{Deleted: true},
+						},
+						Source: sessionhistory.SourceClaude,
+					}},
+					NextCursor: "page-2",
+					Complete:   true,
+					Sources: []sessionhistory.SourceState{
+						{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
+						{Source: sessionhistory.SourceRuntime, Runtime: "r1", Honored: true, Complete: true},
+					},
+				}, nil
+			}
+			return sessionhistory.Answer{
+				Rows: []sessionhistory.Row{{
+					Session: proto.Session{SessionID: "vis-1", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)},
+					Source:  sessionhistory.SourceClaude,
+				}},
+				Complete: false,
+				Sources: []sessionhistory.SourceState{
+					{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
+					{Source: sessionhistory.SourceRuntime, Runtime: "r1", Honored: false, Complete: false, Reason: sessionhistory.ReasonFailed},
+				},
+			}, nil
+		})
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+
+		path := "/api/v1/sessions?include_inactive=1&limit=10&since=" + now.Add(-time.Hour).Format(time.RFC3339Nano)
+		code, body := historyGet(t, srv, h.cfg.Token, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, code, body)
+		}
+		var resp historyResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Sessions) != 1 || resp.Sessions[0].Session.SessionID != "vis-1" {
+			t.Fatalf("sessions = %+v, want [vis-1]", resp.Sessions)
+		}
+		if resp.History.Complete {
+			t.Fatalf("history.complete = true, want false after page 2 runtime source failed (sources=%+v)", resp.History.Sources)
+		}
+		var foundRuntime *sessionhistory.SourceState
+		for i := range resp.History.Sources {
+			s := &resp.History.Sources[i]
+			if s.Source == sessionhistory.SourceRuntime && s.Runtime == "r1" {
+				foundRuntime = s
+			}
+		}
+		if foundRuntime == nil || foundRuntime.Honored || foundRuntime.Complete || foundRuntime.Reason != sessionhistory.ReasonFailed {
+			t.Fatalf("runtime r1 source state = %+v, want honored=false complete=false reason=%q", foundRuntime, sessionhistory.ReasonFailed)
+		}
+	})
+
+	t.Run("later page top-level Complete=false marks history incomplete", func(t *testing.T) {
+		h := newTestHub(t)
+		now := time.Now().UTC().Add(-time.Minute)
+		historyNode(t, h, "ma", func(method string, params json.RawMessage) (any, error) {
+			var p struct{ Cursor string }
+			_ = json.Unmarshal(params, &p)
+			if p.Cursor == "" {
+				return sessionhistory.Answer{
+					Rows: []sessionhistory.Row{{
+						Session: proto.Session{
+							SessionID: "del-2",
+							Status:    proto.StatusOffline,
+							UpdatedAt: now,
+							Hierarchy: &proto.SessionHierarchy{Deleted: true},
+						},
+						Source: sessionhistory.SourceClaude,
+					}},
+					NextCursor: "page-2",
+					Complete:   true,
+					Sources: []sessionhistory.SourceState{
+						{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
+					},
+				}, nil
+			}
+			return sessionhistory.Answer{
+				Rows: []sessionhistory.Row{{
+					Session: proto.Session{SessionID: "vis-2", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)},
+					Source:  sessionhistory.SourceClaude,
+				}},
+				Complete: false,
+				Sources: []sessionhistory.SourceState{
+					{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
+				},
+			}, nil
+		})
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+
+		path := "/api/v1/sessions?include_inactive=1&limit=10&since=" + now.Add(-time.Hour).Format(time.RFC3339Nano)
+		code, body := historyGet(t, srv, h.cfg.Token, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, code, body)
+		}
+		var resp historyResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.History.Complete {
+			t.Fatalf("history.complete = true, want false when page 2 returned Complete=false (sources=%+v)", resp.History.Sources)
+		}
+	})
+}

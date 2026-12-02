@@ -89,6 +89,53 @@ check_versioned() {
   done < <(node_archives "$dir")
 }
 same_as_served() { curl -fsSL "$PERSONA_PUBLISH_URL/$1" | cmp -s - "$2"; }
+# fetch_served_manifest <dest>: fetch dl/latest.json; only HTTP 404 means no release is served yet.
+fetch_served_manifest() {
+  local dest="$1" status
+  status="$(curl -sSL --retry 5 --retry-delay 3 --max-time 60 "$PERSONA_PUBLISH_URL/dl/latest.json" -o "$dest" -w '%{http_code}')" \
+    || { rm -f "$dest"; echo "could not fetch served dl/latest.json" >&2; return 1; }
+  case "$status" in
+    200)
+      [ -s "$dest" ] || { rm -f "$dest"; echo "served dl/latest.json was empty (HTTP 200)" >&2; return 1; }
+      return 0
+      ;;
+    404)
+      : > "$dest"
+      return 0
+      ;;
+    *)
+      rm -f "$dest"
+      echo "could not fetch served dl/latest.json (HTTP $status)" >&2
+      return 1
+      ;;
+  esac
+}
+# select_next_slot: print the inactive R2 slot (a or b); only HTTP 404 initializes slot a.
+select_next_slot() {
+  (
+    tmp="$(mktemp "${TMPDIR:-/tmp}/persona-slot.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    status="$(curl -sSL --retry 5 --retry-delay 3 --max-time 60 "$PERSONA_PUBLISH_URL/dl/SLOT" -o "$tmp" -w '%{http_code}')" \
+      || { echo "could not fetch served dl/SLOT" >&2; exit 1; }
+    case "$status" in
+      200)
+        served_slot="$(tr -d '\r' < "$tmp")"
+        case "$served_slot" in
+          a) printf 'b\n' ;;
+          b) printf 'a\n' ;;
+          *) echo "unexpected served dl/SLOT: $served_slot" >&2; exit 1 ;;
+        esac
+        ;;
+      404)
+        printf 'a\n'
+        ;;
+      *)
+        echo "could not fetch served dl/SLOT (HTTP $status)" >&2
+        exit 1
+        ;;
+    esac
+  )
+}
 # relay_ok: the push relay the site runs (/relay/*, docs/operations/push-relay.md) answers its health check with ok and
 # apns both true. Its settings are secrets of the Worker, kept under the Worker's name: deployed under a new name, the
 # site answers 503 "push relay not configured" and no phone gets a push (#1263, docs/operations/site.md).
@@ -342,7 +389,7 @@ for p in persona-hub persona-manager; do
 done
 
 # Releases only move forward: a larger build number than the one served, and the served commit an ancestor of this one.
-curl -fsSL "$PERSONA_PUBLISH_URL/dl/latest.json" -o "$OUT/served.json" 2>/dev/null || : > "$OUT/served.json"
+fetch_served_manifest "$OUT/served.json"
 RETRY_SAME_BUILD=0
 if ! "$host_bin" release check-next "$OUT/served.json" --build "$BUILD" --commit "$COMMIT"; then
   # A retry of the exact same commit/build is allowed only after the served manifest verifies against these bytes.
@@ -392,9 +439,7 @@ rm -rf "$OUT/site"
 cp -R site "$OUT/site"
 mkdir -p "$OUT/site/public/dl"
 # The slot not served now (a when nothing is): the release before stays in the other one until the next release.
-served_slot="$(curl -fsSL "$PERSONA_PUBLISH_URL/dl/SLOT" 2>/dev/null || true)"
-SLOT=a
-[ "$served_slot" = a ] && SLOT=b
+SLOT="$(select_next_slot)"
 printf '%s\n' "$SLOT" > "$OUT/bin/SLOT"
 cp "$OUT/bin/SHA256SUMS" "$OUT/bin/VERSION" "$OUT/bin/latest.json" "$OUT/bin/SLOT" "$OUT/site/public/dl/"
 cp "$OUT/install.sh" "$OUT/site/public/install.sh"

@@ -75,18 +75,28 @@ type timelineEvalReport struct {
 	Conclusion    timelineEvalClassMetrics
 }
 
-func loadTimelineEvalDataset(t *testing.T) timelineEvalDataset {
+func loadTimelineEvalDatasetFile(t *testing.T, filename string) timelineEvalDataset {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "spec", "fixtures", "timeline-importance", "eval-cases.json")
+	path := filepath.Join("..", "..", "..", "spec", "fixtures", "timeline-importance", filename)
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read eval dataset: %v", err)
+		t.Fatalf("read eval dataset %s: %v", filename, err)
 	}
 	var ds timelineEvalDataset
 	if err := json.Unmarshal(raw, &ds); err != nil {
-		t.Fatalf("unmarshal eval dataset: %v", err)
+		t.Fatalf("unmarshal eval dataset %s: %v", filename, err)
 	}
 	return ds
+}
+
+func loadTimelineEvalDataset(t *testing.T) timelineEvalDataset {
+	t.Helper()
+	return loadTimelineEvalDatasetFile(t, "eval-cases.json")
+}
+
+func loadTimelineHoldoutDataset(t *testing.T) timelineEvalDataset {
+	t.Helper()
+	return loadTimelineEvalDatasetFile(t, "holdout-cases.json")
 }
 
 func scoreTimelineImportanceEval(ds timelineEvalDataset, preds map[string]timelineEvalPrediction) timelineEvalReport {
@@ -274,6 +284,69 @@ func TestTimelineImportanceEvalDatasetIntegrityAndContextClipping(t *testing.T) 
 	if fails := checkTimelineEvalThresholds(rep, ds.Thresholds); len(fails) > 0 {
 		t.Fatalf("ground truth failed thresholds: %v (report=%+v)", fails, rep)
 	}
+
+	// Verify held-out dataset integrity: separate topics, disjoint IDs, 10-20% marked, noise traps present.
+	holdout := loadTimelineHoldoutDataset(t)
+	if len(holdout.Scenarios) < 2 || len(holdout.Scenarios) > 3 {
+		t.Fatalf("holdout scenario count = %d, want 2..3", len(holdout.Scenarios))
+	}
+	primaryScenarios := map[string]bool{}
+	for _, sc := range ds.Scenarios {
+		primaryScenarios[sc.ID] = true
+	}
+	holdoutSeen := map[string]bool{}
+	holdoutTotal := 0
+	holdoutTraps := 0
+	holdoutPerfect := map[string]timelineEvalPrediction{}
+	for _, sc := range holdout.Scenarios {
+		if primaryScenarios[sc.ID] {
+			t.Fatalf("holdout scenario %q overlaps primary dataset", sc.ID)
+		}
+		mats := scenarioToTurnMaterials(sc)
+		for i, turn := range sc.Turns {
+			holdoutTotal++
+			if seen[turn.ID] || holdoutSeen[turn.ID] {
+				t.Fatalf("holdout turn id %q collides with an existing turn id", turn.ID)
+			}
+			holdoutSeen[turn.ID] = true
+			if strings.TrimSpace(turn.Ask) == "" || strings.TrimSpace(turn.Answer) == "" {
+				t.Fatalf("holdout turn %s has empty ask or answer", turn.ID)
+			}
+			for _, m := range turn.Expected {
+				if m != proto.MarkDecision && m != proto.MarkConclusion {
+					t.Fatalf("holdout turn %s has invalid expected mark %q", turn.ID, m)
+				}
+			}
+			if turn.NoiseTrap != "" {
+				holdoutTraps++
+				if len(turn.Expected) > 0 {
+					t.Fatalf("holdout noise trap %s must expect empty marks, got %v", turn.ID, turn.Expected)
+				}
+			}
+			prev := buildTimelinePrevSummary(mats, i, nil)
+			prevLen := 0
+			for _, p := range prev {
+				prevLen += utf8.RuneCountInString(p)
+			}
+			if prevLen > timelinePrevMaxRunes+10 {
+				t.Fatalf("holdout turn %s prev summary exceeded budget: %d runes", turn.ID, prevLen)
+			}
+			holdoutPerfect[turn.ID] = timelineEvalPrediction{Marks: turn.Expected, ValidJSON: true}
+		}
+	}
+	if holdoutTotal < 45 || holdoutTotal > 60 {
+		t.Fatalf("holdout turn count = %d, want 45..60", holdoutTotal)
+	}
+	if holdoutTraps == 0 {
+		t.Fatal("holdout dataset must include noise traps")
+	}
+	holdoutRep := scoreTimelineImportanceEval(holdout, holdoutPerfect)
+	if holdoutRep.Density < 0.10 || holdoutRep.Density > 0.20 {
+		t.Fatalf("holdout ground-truth density = %.3f, want [0.10, 0.20]", holdoutRep.Density)
+	}
+	if fails := checkTimelineEvalThresholds(holdoutRep, holdout.Thresholds); len(fails) > 0 {
+		t.Fatalf("holdout ground truth failed thresholds: %v (report=%+v)", fails, holdoutRep)
+	}
 }
 
 func TestTimelineImportanceEvalScorerAndPipelineRoundTrip(t *testing.T) {
@@ -369,5 +442,463 @@ func TestTimelineImportanceEvalScorerAndPipelineRoundTrip(t *testing.T) {
 	}
 	if fails := checkTimelineEvalThresholds(scoreTimelineImportanceEval(ds, batchPreds), ds.Thresholds); len(fails) > 0 {
 		t.Fatalf("batch pipeline eval failed: %v", fails)
+	}
+}
+
+type timelineEvalPromptItem struct {
+	ID     string `json:"id"`
+	System string `json:"system"`
+	User   string `json:"user"`
+}
+
+type timelineEvalOutputItem struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+type timelineEvalBatchPlan struct {
+	BatchID string
+	TurnIDs []proto.UserInputItemID
+}
+
+func buildTimelineEvalPrompts(ds timelineEvalDataset) ([]timelineEvalPromptItem, []timelineEvalPromptItem, []timelineEvalBatchPlan, error) {
+	single := make([]timelineEvalPromptItem, 0, 140)
+	batch := make([]timelineEvalPromptItem, 0, 24)
+	plans := make([]timelineEvalBatchPlan, 0, 24)
+
+	for _, sc := range ds.Scenarios {
+		mats := scenarioToTurnMaterials(sc)
+		for i, mat := range mats {
+			system, user, err := renderTimelineSinglePrompt(mat, buildTimelinePrevSummary(mats, i, nil))
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("render single %s: %w", mat.item, err)
+			}
+			single = append(single, timelineEvalPromptItem{
+				ID:     string(mat.item),
+				System: system,
+				User:   user,
+			})
+		}
+
+		idxs := make([]int, len(mats))
+		for i := range mats {
+			idxs[i] = i
+		}
+		batchIdx := 0
+		for off := 0; off < len(idxs); off += timelineImportanceBatchSize {
+			end := min(off+timelineImportanceBatchSize, len(idxs))
+			slice := idxs[off:end]
+			system, user, err := renderTimelineBatchPrompt(mats, slice, nil)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("render batch %s[%d:%d]: %w", sc.ID, off, end, err)
+			}
+			bid := fmt.Sprintf("%s:batch%d", sc.ID, batchIdx)
+			batchIdx++
+			batch = append(batch, timelineEvalPromptItem{
+				ID:     bid,
+				System: system,
+				User:   user,
+			})
+			turnIDs := make([]proto.UserInputItemID, 0, len(slice))
+			for _, idx := range slice {
+				turnIDs = append(turnIDs, mats[idx].item)
+			}
+			plans = append(plans, timelineEvalBatchPlan{
+				BatchID: bid,
+				TurnIDs: turnIDs,
+			})
+		}
+	}
+	return single, batch, plans, nil
+}
+
+func dumpTimelineEvalPromptsWithNames(ds timelineEvalDataset, dir, singleName, batchName string) (int, int, error) {
+	single, batch, _, err := buildTimelineEvalPrompts(ds)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, 0, err
+	}
+	writeJSON := func(name string, items []timelineEvalPromptItem) error {
+		raw, err := json.MarshalIndent(items, "", "  ")
+		if err != nil {
+			return err
+		}
+		raw = append(raw, '\n')
+		dst := filepath.Join(dir, name)
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+			return err
+		}
+		return os.Rename(tmp, dst)
+	}
+	if err := writeJSON(singleName, single); err != nil {
+		return 0, 0, err
+	}
+	if err := writeJSON(batchName, batch); err != nil {
+		return 0, 0, err
+	}
+	return len(single), len(batch), nil
+}
+
+func dumpTimelineEvalPrompts(ds timelineEvalDataset, dir string) (int, int, error) {
+	return dumpTimelineEvalPromptsWithNames(ds, dir, "prompts-single.json", "prompts-batch.json")
+}
+
+func scoreTimelineEvalSingleOutputs(ds timelineEvalDataset, outputs []timelineEvalOutputItem) (timelineEvalReport, map[string]timelineEvalPrediction, map[string]string) {
+	byID := make(map[string]string, len(outputs))
+	for _, out := range outputs {
+		byID[out.ID] = out.Text
+	}
+	preds := make(map[string]timelineEvalPrediction, 140)
+	reasons := make(map[string]string, 140)
+	for _, sc := range ds.Scenarios {
+		for _, turn := range sc.Turns {
+			raw, ok := byID[turn.ID]
+			if !ok {
+				preds[turn.ID] = timelineEvalPrediction{ValidJSON: false}
+				continue
+			}
+			marks, reason, err := parseTimelineSingleResponse(raw)
+			if err != nil {
+				preds[turn.ID] = timelineEvalPrediction{ValidJSON: false}
+				continue
+			}
+			preds[turn.ID] = timelineEvalPrediction{Marks: marks, ValidJSON: true}
+			reasons[turn.ID] = reason
+		}
+	}
+	return scoreTimelineImportanceEval(ds, preds), preds, reasons
+}
+
+func scoreTimelineEvalBatchOutputs(ds timelineEvalDataset, outputs []timelineEvalOutputItem) (timelineEvalReport, map[string]timelineEvalPrediction, map[string]string) {
+	_, _, plans, err := buildTimelineEvalPrompts(ds)
+	if err != nil {
+		return timelineEvalReport{}, nil, nil
+	}
+	byID := make(map[string]string, len(outputs))
+	for _, out := range outputs {
+		byID[out.ID] = out.Text
+	}
+	preds := make(map[string]timelineEvalPrediction, 140)
+	reasons := make(map[string]string, 140)
+	for _, plan := range plans {
+		raw, ok := byID[plan.BatchID]
+		if !ok {
+			for _, tid := range plan.TurnIDs {
+				preds[string(tid)] = timelineEvalPrediction{ValidJSON: false}
+			}
+			continue
+		}
+		known := make(map[proto.UserInputItemID]bool, len(plan.TurnIDs))
+		for _, tid := range plan.TurnIDs {
+			known[tid] = true
+		}
+		parsed, err := parseTimelineBatchResponse(raw, known)
+		if err != nil {
+			for _, tid := range plan.TurnIDs {
+				preds[string(tid)] = timelineEvalPrediction{ValidJSON: false}
+			}
+			continue
+		}
+		for _, tid := range plan.TurnIDs {
+			item, hit := parsed[tid]
+			if !hit {
+				preds[string(tid)] = timelineEvalPrediction{ValidJSON: false}
+				continue
+			}
+			marks := filterModelImportanceMarks(item.Marks)
+			preds[string(tid)] = timelineEvalPrediction{Marks: marks, ValidJSON: true}
+			if len(marks) > 0 {
+				reasons[string(tid)] = clipRunes(collapseSpaces(item.Reason), timelineReasonMaxRunes)
+			}
+		}
+	}
+	return scoreTimelineImportanceEval(ds, preds), preds, reasons
+}
+
+func formatTimelineEvalReport(mode string, rep timelineEvalReport) string {
+	return fmt.Sprintf(
+		"mode=%s prompt_version=%d turns=%d marked=%d (%.1f%%) decision(P=%.1f%% [%d/%d] R=%.1f%% [%d/%d]) conclusion(P=%.1f%% [%d/%d] R=%.1f%% [%d/%d]) noiseFPR=%.1f%% (%d/%d) validJSON=%.1f%% (%d/%d)",
+		mode, timelineImportancePromptVer, rep.TotalTurns, rep.MarkedTurns, rep.Density*100,
+		rep.Decision.Precision*100, rep.Decision.TP, rep.Decision.TP+rep.Decision.FP,
+		rep.Decision.Recall*100, rep.Decision.TP, rep.Decision.TP+rep.Decision.FN,
+		rep.Conclusion.Precision*100, rep.Conclusion.TP, rep.Conclusion.TP+rep.Conclusion.FP,
+		rep.Conclusion.Recall*100, rep.Conclusion.TP, rep.Conclusion.TP+rep.Conclusion.FN,
+		rep.NoiseFPR*100, rep.NoiseFP, rep.NoiseTraps,
+		rep.ValidJSONRate*100, rep.ValidJSON, rep.TotalTurns,
+	)
+}
+
+func formatTimelineEvalMismatches(ds timelineEvalDataset, preds map[string]timelineEvalPrediction, reasons map[string]string) []string {
+	var out []string
+	for _, sc := range ds.Scenarios {
+		for _, turn := range sc.Turns {
+			pred := preds[turn.ID]
+			got := filterModelImportanceMarks(pred.Marks)
+			want := filterModelImportanceMarks(turn.Expected)
+			if !pred.ValidJSON {
+				out = append(out, fmt.Sprintf("INVALID_JSON %s want=%v", turn.ID, want))
+				continue
+			}
+			if !slices.Equal(want, got) {
+				out = append(out, fmt.Sprintf("MISMATCH %s trap=%q want=%v got=%v reason=%q", turn.ID, turn.NoiseTrap, want, got, reasons[turn.ID]))
+			}
+		}
+	}
+	return out
+}
+
+func TestTimelineImportanceEvalOfflineDumpAndScoreRoundTrip(t *testing.T) {
+	ds := loadTimelineEvalDataset(t)
+	if timelineImportanceSingleMax > 1024 || timelineImportanceBatchMax > 1024 {
+		t.Fatalf("output max tokens must fit within 1024: single=%d batch=%d", timelineImportanceSingleMax, timelineImportanceBatchMax)
+	}
+
+	dir := t.TempDir()
+	singleCount, batchCount, err := dumpTimelineEvalPrompts(ds, dir)
+	if err != nil {
+		t.Fatalf("dumpTimelineEvalPrompts: %v", err)
+	}
+	if singleCount != 140 {
+		t.Fatalf("single prompt count = %d, want 140", singleCount)
+	}
+	if batchCount != 21 {
+		t.Fatalf("batch prompt count = %d, want 21", batchCount)
+	}
+
+	readPrompts := func(name string) []timelineEvalPromptItem {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var items []timelineEvalPromptItem
+		if err := json.Unmarshal(raw, &items); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		return items
+	}
+	singlePrompts := readPrompts("prompts-single.json")
+	batchPrompts := readPrompts("prompts-batch.json")
+	if len(singlePrompts) != 140 || len(batchPrompts) != 21 {
+		t.Fatalf("unexpected prompt lengths: single=%d batch=%d", len(singlePrompts), len(batchPrompts))
+	}
+	for _, p := range singlePrompts {
+		if p.ID == "" || p.System == "" || p.User == "" {
+			t.Fatalf("incomplete single prompt: %+v", p)
+		}
+	}
+	totalBatchTurns := 0
+	for _, p := range batchPrompts {
+		var in timelineBatchInput
+		if err := json.Unmarshal([]byte(p.User), &in); err != nil {
+			t.Fatalf("invalid batch prompt JSON %s: %v", p.ID, err)
+		}
+		if len(in.Turns) == 0 || len(in.Turns) > timelineImportanceBatchSize {
+			t.Fatalf("batch %s turn count = %d, want 1..%d", p.ID, len(in.Turns), timelineImportanceBatchSize)
+		}
+		totalBatchTurns += len(in.Turns)
+	}
+	if totalBatchTurns != 140 {
+		t.Fatalf("total turns across batch prompts = %d, want 140", totalBatchTurns)
+	}
+
+	// Build synthetic ground-truth raw outputs (including fenced JSON) and verify score round-trip.
+	expectedByID := map[string][]string{}
+	for _, sc := range ds.Scenarios {
+		for _, turn := range sc.Turns {
+			expectedByID[turn.ID] = turn.Expected
+		}
+	}
+	singleOut := make([]timelineEvalOutputItem, 0, len(singlePrompts))
+	for i, p := range singlePrompts {
+		raw, _ := json.Marshal(timelineSingleOutput{Marks: expectedByID[p.ID], Reason: "synthetic"})
+		text := string(raw)
+		if i%10 == 0 {
+			text = "```json\n" + text + "\n```"
+		}
+		singleOut = append(singleOut, timelineEvalOutputItem{ID: p.ID, Text: text})
+	}
+	batchOut := make([]timelineEvalOutputItem, 0, len(batchPrompts))
+	for _, p := range batchPrompts {
+		var in timelineBatchInput
+		_ = json.Unmarshal([]byte(p.User), &in)
+		var out timelineBatchOutput
+		for _, item := range in.Turns {
+			out.Results = append(out.Results, timelineBatchItemOutput{
+				Turn:   item.Turn,
+				Marks:  expectedByID[string(item.Turn)],
+				Reason: "synthetic",
+			})
+		}
+		raw, _ := json.Marshal(out)
+		batchOut = append(batchOut, timelineEvalOutputItem{ID: p.ID, Text: string(raw)})
+	}
+
+	sRep, sPreds, sReasons := scoreTimelineEvalSingleOutputs(ds, singleOut)
+	if fails := checkTimelineEvalThresholds(sRep, ds.Thresholds); len(fails) > 0 {
+		t.Fatalf("single offline score failed: %v", fails)
+	}
+	if mm := formatTimelineEvalMismatches(ds, sPreds, sReasons); len(mm) != 0 {
+		t.Fatalf("expected 0 single mismatches, got %v", mm)
+	}
+	bRep, bPreds, bReasons := scoreTimelineEvalBatchOutputs(ds, batchOut)
+	if fails := checkTimelineEvalThresholds(bRep, ds.Thresholds); len(fails) > 0 {
+		t.Fatalf("batch offline score failed: %v", fails)
+	}
+	if mm := formatTimelineEvalMismatches(ds, bPreds, bReasons); len(mm) != 0 {
+		t.Fatalf("expected 0 batch mismatches, got %v", mm)
+	}
+
+	// Verify held-out dump and score round-trip as well.
+	holdout := loadTimelineHoldoutDataset(t)
+	hSingleCount, hBatchCount, err := dumpTimelineEvalPromptsWithNames(holdout, dir, "holdout-single.json", "holdout-batch.json")
+	if err != nil {
+		t.Fatalf("dump holdout prompts: %v", err)
+	}
+	hSinglePrompts := readPrompts("holdout-single.json")
+	hBatchPrompts := readPrompts("holdout-batch.json")
+	if len(hSinglePrompts) != hSingleCount || len(hBatchPrompts) != hBatchCount || hSingleCount < 45 {
+		t.Fatalf("unexpected holdout prompt counts: single=%d batch=%d", hSingleCount, hBatchCount)
+	}
+	hExpected := map[string][]string{}
+	for _, sc := range holdout.Scenarios {
+		for _, turn := range sc.Turns {
+			hExpected[turn.ID] = turn.Expected
+		}
+	}
+	hSingleOut := make([]timelineEvalOutputItem, 0, len(hSinglePrompts))
+	for _, p := range hSinglePrompts {
+		if len(hExpected[p.ID]) == 0 {
+			// Exercise omitted "marks" field on unmarked turns (valid JSON -> []).
+			hSingleOut = append(hSingleOut, timelineEvalOutputItem{ID: p.ID, Text: `{}`})
+			continue
+		}
+		raw, _ := json.Marshal(timelineSingleOutput{Marks: hExpected[p.ID], Reason: "synthetic"})
+		hSingleOut = append(hSingleOut, timelineEvalOutputItem{ID: p.ID, Text: string(raw)})
+	}
+	hBatchOut := make([]timelineEvalOutputItem, 0, len(hBatchPrompts))
+	for _, p := range hBatchPrompts {
+		var in timelineBatchInput
+		_ = json.Unmarshal([]byte(p.User), &in)
+		results := make([]map[string]any, 0, len(in.Turns))
+		for _, item := range in.Turns {
+			if len(hExpected[string(item.Turn)]) == 0 {
+				// Exercise omitted "marks" field on unmarked batch entries (valid JSON -> []).
+				results = append(results, map[string]any{"id": item.Turn})
+				continue
+			}
+			results = append(results, map[string]any{
+				"id":     item.Turn,
+				"marks":  hExpected[string(item.Turn)],
+				"reason": "synthetic",
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{"results": results})
+		hBatchOut = append(hBatchOut, timelineEvalOutputItem{ID: p.ID, Text: string(raw)})
+	}
+	hsRep, _, _ := scoreTimelineEvalSingleOutputs(holdout, hSingleOut)
+	if fails := checkTimelineEvalThresholds(hsRep, holdout.Thresholds); len(fails) > 0 {
+		t.Fatalf("holdout single offline score failed: %v", fails)
+	}
+	hbRep, _, _ := scoreTimelineEvalBatchOutputs(holdout, hBatchOut)
+	if fails := checkTimelineEvalThresholds(hbRep, holdout.Thresholds); len(fails) > 0 {
+		t.Fatalf("holdout batch offline score failed: %v", fails)
+	}
+}
+
+// TestTimelineImportanceEvalDump renders the 140-turn primary synthetic dataset and the held-out
+// synthetic dataset into offline single-turn and 8-turn batched prompt JSON files without calling any API.
+//
+// Usage:
+//
+//	cd server && TIMELINE_EVAL_DUMP_DIR=<dir> go test -v -count=1 -run TestTimelineImportanceEvalDump ./internal/assistant
+func TestTimelineImportanceEvalDump(t *testing.T) {
+	dir := strings.TrimSpace(os.Getenv("TIMELINE_EVAL_DUMP_DIR"))
+	if dir == "" {
+		t.Skip("set TIMELINE_EVAL_DUMP_DIR to dump offline eval prompts")
+	}
+	ds := loadTimelineEvalDataset(t)
+	singleCount, batchCount, err := dumpTimelineEvalPrompts(ds, dir)
+	if err != nil {
+		t.Fatalf("dump prompts: %v", err)
+	}
+	holdout := loadTimelineHoldoutDataset(t)
+	hSingleCount, hBatchCount, err := dumpTimelineEvalPromptsWithNames(holdout, dir, "holdout-single.json", "holdout-batch.json")
+	if err != nil {
+		t.Fatalf("dump holdout prompts: %v", err)
+	}
+	t.Logf("dumped prompt_version=%d primary(single=%d batch=%d) holdout(single=%d batch=%d) max_tokens(single=%d batch=%d) dir=%s",
+		timelineImportancePromptVer, singleCount, batchCount, hSingleCount, hBatchCount, timelineImportanceSingleMax, timelineImportanceBatchMax, dir)
+}
+
+// TestTimelineImportanceEvalScore scores offline raw model outputs (outputs-single.json,
+// outputs-batch.json, and when present holdout-outputs-single.json and holdout-outputs-batch.json)
+// against the synthetic datasets and launch thresholds.
+//
+// Usage:
+//
+//	cd server && TIMELINE_EVAL_SCORE_DIR=<dir> go test -v -count=1 -run TestTimelineImportanceEvalScore ./internal/assistant
+func TestTimelineImportanceEvalScore(t *testing.T) {
+	dir := strings.TrimSpace(os.Getenv("TIMELINE_EVAL_SCORE_DIR"))
+	if dir == "" {
+		t.Skip("set TIMELINE_EVAL_SCORE_DIR to score offline eval outputs")
+	}
+	primary := loadTimelineEvalDataset(t)
+	holdout := loadTimelineHoldoutDataset(t)
+
+	readOutputs := func(t *testing.T, name string, optional bool) ([]timelineEvalOutputItem, bool) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if optional && os.IsNotExist(err) {
+				return nil, false
+			}
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var items []timelineEvalOutputItem
+		if err := json.Unmarshal(raw, &items); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		return items, true
+	}
+
+	type suite struct {
+		name     string
+		mode     string
+		file     string
+		ds       timelineEvalDataset
+		optional bool
+	}
+	suites := []suite{
+		{name: "single", mode: "single", file: "outputs-single.json", ds: primary},
+		{name: "batch", mode: "batch", file: "outputs-batch.json", ds: primary},
+		{name: "holdout_single", mode: "single", file: "holdout-outputs-single.json", ds: holdout, optional: true},
+		{name: "holdout_batch", mode: "batch", file: "holdout-outputs-batch.json", ds: holdout, optional: true},
+	}
+
+	for _, s := range suites {
+		t.Run(s.name, func(t *testing.T) {
+			items, ok := readOutputs(t, s.file, s.optional)
+			if !ok {
+				t.Skipf("%s not present in %s", s.file, dir)
+			}
+			var rep timelineEvalReport
+			var preds map[string]timelineEvalPrediction
+			var reasons map[string]string
+			if s.mode == "single" {
+				rep, preds, reasons = scoreTimelineEvalSingleOutputs(s.ds, items)
+			} else {
+				rep, preds, reasons = scoreTimelineEvalBatchOutputs(s.ds, items)
+			}
+			t.Log(formatTimelineEvalReport(s.name, rep))
+			for _, line := range formatTimelineEvalMismatches(s.ds, preds, reasons) {
+				t.Log(line)
+			}
+			if fails := checkTimelineEvalThresholds(rep, s.ds.Thresholds); len(fails) > 0 {
+				t.Fatalf("offline eval (%s) missed thresholds: %v", s.name, fails)
+			}
+		})
 	}
 }

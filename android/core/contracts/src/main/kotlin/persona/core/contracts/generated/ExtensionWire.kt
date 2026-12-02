@@ -707,6 +707,13 @@ data class ExtensionSkillItem(
      * skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
      */
     val programs: Map<String, Map<String, String>>? = null,
+    /**
+     * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+     * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+     * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+     * data. Hubs before it refuse the manifest.
+     */
+    val agents: Boolean? = null,
 )
 
 /**

@@ -217,11 +217,12 @@ describe("buildUnifiedNotifications", () => {
 });
 
 describe("runsToFallbackNotifications", () => {
-  it("maps non-skipped runs for older hubs without /assistant/notifications", () => {
+  it("maps non-skipped, non-quiet runs for older hubs without /assistant/notifications", () => {
     const runs: Run[] = [
       { id: "r-ok", kind: "routine", ref_id: "t1", title: "Daily brief", due: "2026-12-01T08:00:00Z", at: "2026-12-01T08:00:05Z", status: "ok", machine_id: "mac-1", session_id: "s-brief" },
       { id: "r-skip", kind: "routine", ref_id: "t1", title: "Daily brief", due: "2026-12-01T08:00:00Z", at: "2026-12-01T08:00:05Z", status: "skipped", owner_skipped: true, session_id: "s-brief" },
       { id: "r-fail", kind: "followup", ref_id: "t2", title: "Check deploy", due: "2026-12-01T09:00:00Z", at: "2026-12-01T09:00:02Z", status: "failed", error: "machine offline" },
+      { id: "r-quiet", kind: "routine", ref_id: "t3", title: "Watch CI", due: "2026-12-01T10:00:00Z", at: "2026-12-01T10:00:03Z", status: "ok", quiet: true, summary: "CI passed", session_id: "s-ci" },
     ];
     const mapped = runsToFallbackNotifications(runs);
     expect(mapped.map((n) => n.id)).toEqual(["run:r-ok", "run:r-fail"]);

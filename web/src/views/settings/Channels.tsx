@@ -106,14 +106,31 @@ export function ChannelList({ onOpen, onMarketItem, openBeside, manager }: { onO
   const [list, setList] = useState<Channel[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const load = () => {
+  const loadSeq = useRef(0);
+  const load = useCallback(() => {
+    const n = ++loadSeq.current;
     setLoading(true);
     listChannels(owner)
-      .then((l) => (setList(l), setError("")))
-      .catch((e) => setError(errorText(e)))
-      .finally(() => setLoading(false));
-  };
-  useEffect(load, []);
+      .then((l) => {
+        if (n !== loadSeq.current) return;
+        setList(l);
+        setError("");
+      })
+      .catch((e) => {
+        if (n === loadSeq.current) setError(errorText(e));
+      })
+      .finally(() => {
+        if (n === loadSeq.current) setLoading(false);
+      });
+  }, [owner]);
+  useEffect(() => {
+    setList(null);
+    setError("");
+    load();
+    return () => {
+      loadSeq.current++;
+    };
+  }, [load]);
   const sections = useMemo(() => channelSections(list ?? []), [list]);
 
   return (
@@ -589,17 +606,29 @@ export function BindSteps({ c, bind, onDone, title, footer: startFooter, startLa
   const [busy, setBusy] = useState(false);
   const live = useRef(true);
   const started = useRef(false);
+  const attempt = useRef(0);
   useEffect(() => {
     live.current = true;
-    return () => void (live.current = false);
+    return () => {
+      live.current = false;
+      attempt.current++;
+    };
+  }, []);
+
+  const cancel = useCallback(() => {
+    attempt.current++;
+    setPrompt(null);
+    setValues({});
+    setBusy(false);
   }, []);
 
   /** True when binding is done. */
   const send = useCallback(async (step: string, vals: Record<string, string>, quiet = false): Promise<boolean> => {
+    const run = quiet ? attempt.current : ++attempt.current;
     if (!quiet) setBusy(true);
     try {
       const p = await (bind ? bind(step, vals) : bindChannel(c.id, step, vals));
-      if (!live.current) return false;
+      if (!live.current || run !== attempt.current) return false;
       if (p.done) {
         setPrompt(null);
         setValues({});
@@ -613,9 +642,9 @@ export function BindSteps({ c, bind, onDone, title, footer: startFooter, startLa
         return p;
       });
     } catch (e) {
-      if (live.current && !quiet) toast(errorText(e), "error");
+      if (live.current && run === attempt.current && !quiet) toast(errorText(e), "error");
     } finally {
-      if (!quiet && live.current) setBusy(false);
+      if (!quiet && live.current && run === attempt.current) setBusy(false);
     }
     return false;
   }, [bind, c.id, c.name, onDone]);
@@ -665,7 +694,7 @@ export function BindSteps({ c, bind, onDone, title, footer: startFooter, startLa
         </div>
       )}
       {prompt.kind === "qr" && prompt.qr ? (
-        <QRStep rows={prompt.qr.rows} app={c.name} label={t("settings-channels.qr_label")} onCancel={() => setPrompt(null)} />
+        <QRStep rows={prompt.qr.rows} app={c.name} label={t("settings-channels.qr_label")} onCancel={cancel} />
       ) : prompt.kind === "pair_code" || prompt.kind === "device_code" ? (
         <div className="flex flex-col gap-3 px-4 py-3">
           <div className="flex items-center gap-3">
@@ -681,7 +710,7 @@ export function BindSteps({ c, bind, onDone, title, footer: startFooter, startLa
             {prompt.kind === "pair_code" ? t("settings-channels.waiting_pair", { name: c.name }) : t("settings-channels.waiting_auth")}
           </p>
           <div>
-            <Button tone="quiet" onClick={() => setPrompt(null)} className="-ml-2">{t("common.cancel")}</Button>
+            <Button tone="quiet" onClick={cancel} className="-ml-2">{t("common.cancel")}</Button>
           </div>
         </div>
       ) : (
@@ -714,7 +743,7 @@ export function BindSteps({ c, bind, onDone, title, footer: startFooter, startLa
           })}
           <div className="flex items-center gap-2 px-4 py-2.5">
             <Button type="submit" tone="accent" disabled={!canSend} busy={busy}>{busy ? t("settings-channels.verifying") : t("settings-channels.next")}</Button>
-            <Button tone="quiet" onClick={() => (setPrompt(null), setValues({}))} disabled={busy}>{t("common.cancel")}</Button>
+            <Button tone="quiet" onClick={cancel} disabled={busy}>{t("common.cancel")}</Button>
           </div>
         </form>
       )}
