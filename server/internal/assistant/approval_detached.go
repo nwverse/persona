@@ -30,10 +30,12 @@ var (
 )
 
 type detachedGrant struct {
-	Fingerprint string    `json:"fingerprint"`
-	EditedText  string    `json:"edited_text,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	Fingerprint       string    `json:"fingerprint"`
+	EditedFingerprint string    `json:"edited_fingerprint,omitempty"`
+	EditedText        string    `json:"edited_text,omitempty"`
+	EditedFrom        string    `json:"edited_from,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	ExpiresAt         time.Time `json:"expires_at"`
 }
 
 type detachedGrantBook struct {
@@ -189,6 +191,18 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 	if err != nil {
 		return err
 	}
+	editedFingerprint := ""
+	editedFrom := ""
+	if r.EditedText != "" && ix.EditableText != "" {
+		if _, canonEdited, ok := detachedEditedToolInput(ix.ToolInput, ix.EditableText, r.EditedText); ok {
+			if fp, err := detachedFingerprintInput(ix, canonEdited); err == nil && fp != "" {
+				editedFingerprint = fp
+			}
+		}
+		if r.EditedText != ix.EditableText {
+			editedFrom = ix.EditableText
+		}
+	}
 	b := &s.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -196,7 +210,10 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 		return err
 	}
 	if old, ok := b.grants[ix.ID]; ok {
-		if detachedFingerprintMatches(old.Fingerprint, fingerprint) && old.EditedText == r.EditedText {
+		sameEditedFP := old.EditedFingerprint == editedFingerprint ||
+			old.EditedFingerprint == "" && old.EditedFrom == "" ||
+			old.EditedFingerprint != "" && editedFingerprint != "" && detachedFingerprintMatches(old.EditedFingerprint, editedFingerprint)
+		if detachedFingerprintMatches(old.Fingerprint, fingerprint) && old.EditedText == r.EditedText && sameEditedFP {
 			return nil
 		}
 		return errors.New("the approval already has a different continuation grant")
@@ -217,8 +234,14 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 		}
 		delete(grants, oldest)
 	}
-	grants[ix.ID] = detachedGrant{Fingerprint: fingerprint, EditedText: r.EditedText,
-		CreatedAt: now, ExpiresAt: now.Add(detachedGrantTTL)}
+	grants[ix.ID] = detachedGrant{
+		Fingerprint:       fingerprint,
+		EditedFingerprint: editedFingerprint,
+		EditedText:        r.EditedText,
+		EditedFrom:        editedFrom,
+		CreatedAt:         now,
+		ExpiresAt:         now.Add(detachedGrantTTL),
+	}
 	if err := s.saveDetachedGrantsLocked(ctx, grants); err != nil {
 		return fmt.Errorf("save detached approval grant: %w", err)
 	}
@@ -253,9 +276,31 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 		return a.Before(c)
 	})
 	now := time.Now().UTC()
+	var (
+		candComputed    bool
+		candFingerprint string
+	)
 	for _, id := range ids {
 		grant := b.grants[id]
-		if !detachedFingerprintMatches(grant.Fingerprint, fingerprint) || !grant.ExpiresAt.After(now) {
+		if !grant.ExpiresAt.After(now) {
+			continue
+		}
+		matchedOriginal := detachedFingerprintMatches(grant.Fingerprint, fingerprint)
+		matchedEdited := false
+		if !matchedOriginal && grant.EditedFingerprint != "" {
+			if !candComputed {
+				candComputed = true
+				if canonInput, ok := canonicalizeDetachedEditedCandidate(ix.ToolInput); ok {
+					if fp, err := detachedFingerprintInput(ix, canonInput); err == nil {
+						candFingerprint = fp
+					}
+				}
+			}
+			if candFingerprint != "" {
+				matchedEdited = detachedFingerprintMatches(grant.EditedFingerprint, candFingerprint)
+			}
+		}
+		if !matchedOriginal && !matchedEdited {
 			continue
 		}
 		// A normal retry has a fresh interaction ID. Check the candidate grant's
@@ -275,8 +320,16 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 		}
 		b.grants = grants
 		allow := true
-		return proto.Resolution{Allow: &allow, ApprovalID: id, EditedText: grant.EditedText,
-			Message: "Allowed once by the earlier approval of this exact call."}, true, nil
+		res := proto.Resolution{
+			Allow:      &allow,
+			ApprovalID: id,
+			EditedText: grant.EditedText,
+			Message:    "Allowed once by the earlier approval of this exact call.",
+		}
+		if matchedEdited {
+			res.EditedFrom = grant.EditedFrom
+		}
+		return res, true, nil
 	}
 	return proto.Resolution{}, false, nil
 }
@@ -634,10 +687,11 @@ func detachedWaitingResolution(id string) proto.Resolution {
 }
 
 func detachedContinuationText(ix proto.Interaction, r proto.Resolution) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "The owner approved one retry of this exact tool call. Nothing has run yet. Retry the same tool now with exactly this input: %s. The one-time grant is consumed by that retry; do not repeat the call after it.", ix.ToolInput)
 	if r.EditedText != "" {
-		fmt.Fprintf(&b, " The owner replaced the editable text with: %s. Use the normal edited-answer path for that retry.", r.EditedText)
+		if displayInput, _, ok := detachedEditedToolInput(ix.ToolInput, ix.EditableText, r.EditedText); ok {
+			return fmt.Sprintf("The owner approved one retry of this exact tool call with edited text: %s. Nothing has run yet. Retry the same tool now with exactly this input: %s. The one-time grant is consumed by that retry; do not repeat the call after it.", r.EditedText, displayInput)
+		}
+		return fmt.Sprintf("The owner approved one retry of this exact tool call with edited text: %s. Nothing has run yet. Retry the same tool now with exactly the original unmodified input so the approval gate applies the edited text automatically: %s. The one-time grant is consumed by that retry; do not repeat the call after it.", r.EditedText, ix.ToolInput)
 	}
-	return b.String()
+	return fmt.Sprintf("The owner approved one retry of this exact tool call. Nothing has run yet. Retry the same tool now with exactly this input: %s. The one-time grant is consumed by that retry; do not repeat the call after it.", ix.ToolInput)
 }

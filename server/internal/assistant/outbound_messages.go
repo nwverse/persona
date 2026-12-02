@@ -897,11 +897,17 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					curIdentity, idErr := s.outboundIdentity(applyCtx)
 					s.standingMu.Unlock()
 					if idErr != nil {
+						if edited {
+							idErr = wrapEditedExecutionError(idErr, finalEditableText)
+						}
 						recordFailure(idErr)
 						return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, idErr)
 					}
 					if curIdentity != identity {
 						staleErr := i18n.Err("assistant-outbound.scope_changed")
+						if edited {
+							staleErr = wrapEditedExecutionError(staleErr, finalEditableText)
+						}
 						recordFailure(staleErr)
 						return "", fmt.Errorf("%w: %w", approvalops.ErrStale, staleErr)
 					}
@@ -934,6 +940,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				already, sendErr = s.sendPreparedOutbound(applyCtx, chosen, in.Channel, dispatchTarget, sendText, auditText, sendID, survivingMentions, sendApproval)
 			}
 			if sendErr != nil {
+				if edited {
+					sendErr = wrapEditedExecutionError(sendErr, finalEditableText)
+				}
 				recordFailure(sendErr)
 				if isOutboundScopeChanged(sendErr) {
 					return "", fmt.Errorf("%w: %w", approvalops.ErrStale, sendErr)
