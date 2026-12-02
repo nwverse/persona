@@ -3645,7 +3645,8 @@ hub counts it, and pushes a browser with no page open a `kind: "call"` notificat
   turns the card into **Answered on another device** for two seconds, any other end takes it away, and an answer that
   came second (409) says the same. Answer opens the call's conversation, where its matter and its card are, and asks
   for a voice call there (`lib/voice-request.ts`: the voice module's composer entry takes the request when the page shows
-  that conversation and can call; the request waits 20 s).
+  that conversation and can call; the request waits 20 s), unless a module takes the call's kind first ("Call kinds":
+  a review call walks the review on the weekly review's call page, `docs/assistant/weekly-review.md` "On the web").
 - **With no page open** the service worker shows the push (`lib/sw-push.ts`): tag `call:<id>`, kept on screen until
   handled where the browser does (`requireInteraction`), its click opening the call's conversation with `?call=<id>`.
 - **A missed call** (its row in the conversation, `UrgentCallLine.tsx`) has **Call Back**: the reminders stop (`seen`)
