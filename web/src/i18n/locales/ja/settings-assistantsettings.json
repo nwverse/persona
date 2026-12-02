@@ -1,6 +1,6 @@
 {
   "idle_auto_rotate": "メインチャットの自動切り替え",
-  "idle_auto_rotate_hint": "待機中のメインチャットが回数か日数の上限に達すると、チャットをアーカイブし、残っている要約と最近のメッセージを次のチャットに引き継ぎます。",
+  "idle_auto_rotate_hint": "待機中のメインチャットが回数か日数の上限に達すると、Persona がそのチャットをアーカイブし、残っている要約と最近のメッセージを新しいメインチャットに引き継ぎます。",
   "idle_auto_rotate_clear": "最初から始めたいときは、手動で /clear を使えます。",
   "idle_auto_rotate_minutes": "切り替えまでの待機時間（分）",
   "idle_auto_rotate_minutes_hint": "チャットの最後の活動から数えます。",
@@ -8,7 +8,7 @@
   "idle_auto_rotate_turns_hint": "送信したメッセージ1件を1回と数えます。",
   "idle_auto_rotate_days": "経過日数の上限",
   "idle_auto_rotate_days_hint": "チャットを開始した時点から数えます。",
-  "idle_auto_rotate_unconfirmed": "設定の変更を確認できませんでした。設定を再読み込みしてからお試しください。",
+  "idle_auto_rotate_unconfirmed": "Persona が設定の変更を確認できませんでした。設定を再読み込みしてからお試しください。",
   "auto_naming": "分かりにくいセッション名を修正",
   "auto_naming_hint": "デフォルトでは明らかに使えない名前だけを、セッションごとに1回修正します。情報整理用のモデルを使います。自分で付けた名前は上書きしません。",
   "auto_naming_max": "自動改名の上限",

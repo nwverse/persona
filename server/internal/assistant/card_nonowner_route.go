@@ -25,7 +25,11 @@ func (s *Service) nonOwnerCardTarget(ctx context.Context, machine, sessionID str
 			switch t.Supervision.state(t) {
 			case reviewAccepted, reviewCancelled:
 			default:
-				if sup := s.effectiveSupervisor(ctx, cfg, t); sup != "" && sup != sessionID {
+				if s.agentSupervised(t) {
+					if above, _ := s.supervisorAboveTask(ctx, t); above != "" && above != sessionID {
+						return above, false
+					}
+				} else if sup := s.effectiveSupervisor(ctx, cfg, t); sup != "" && sup != sessionID {
 					return sup, false
 				}
 			}
@@ -73,24 +77,20 @@ func (s *Service) scheduleFailureTarget(ctx context.Context, t Task) (string, bo
 // durable delivery. The pending interaction owns its answer and expiry; stale
 // relays cannot authorize another occurrence. Owner-only cards stay out of it.
 func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
-	// Preserve the existing private standalone permission's App-only boundary:
+	// Preserve the private ("Just me") permission's App-only boundary across every session:
 	// it is neither supervisor-readable nor an alert on another surface.
 	if ix.Private && !secretOrForm(ix) && ix.Kind == proto.IxPermission && s.inputCardSource(ix, false) == cardAgentPermission {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, standalone := s.nonOwnerCardTarget(ctx, ix.MachineID, ix.SessionID); standalone && !s.settings(ctx).supervisorConversation(ix.SessionID) {
-			s.fleet.mu.Lock()
-			p := s.fleet.interactions[ix.ID]
-			if p == nil || p.claimed || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
-				s.fleet.mu.Unlock()
-				return true
-			}
-			p.route, p.ix.Delegating = nil, false
-			shown := p.ix
+		s.fleet.mu.Lock()
+		p := s.fleet.interactions[ix.ID]
+		if p == nil || p.claimed || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
 			s.fleet.mu.Unlock()
-			s.show(shown)
 			return true
 		}
+		p.route, p.ix.Delegating = nil, false
+		shown := p.ix
+		s.fleet.mu.Unlock()
+		s.show(shown)
+		return true
 	}
 	// A private ("Just me") internal ask_user cannot be sent to a supervisor and must never fall through
 	// to an owner push as an untagged category-0 ask_user.
@@ -135,13 +135,10 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return false
 	}
 	to, home := s.internalReviewer(ctx, ix)
-	if to != "" && to == ix.SessionID {
-		return false // never a reviewer of its own card: the owner's (#18719)
-	}
-	if to == "" || home == "" {
+	if to == "" || home == "" || to == ix.SessionID {
 		// Legacy node questions outside the five manager-owned sources keep
 		// their manual-session fallback when Assistant has not been configured.
-		if src == cardAgentQuestion && ix.ToolName != "ask_user" {
+		if src == cardAgentQuestion && ix.ToolName != "ask_user" && to != ix.SessionID {
 			return false
 		}
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src})

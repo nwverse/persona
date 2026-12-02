@@ -8029,7 +8029,7 @@ def recordings_route_locked(h, method, p):
     if not isinstance(body, dict): return h.send_json({"error": "invalid recording"}, 400) or True
     kind = recording_kind(body)  # unknown is a 400, as the hub's clean()
     if type(body.get("revision")) is not int or body["revision"] <= 0 or not body.get("started_at") \
-            or body.get("device") not in ("phone", "watch") or kind is None:
+            or body.get("device") not in ("phone", "watch", "computer") or kind is None:
         return h.send_json({"error": "参数不对"}, 400) or True
     have = RECORDINGS.get(rid)
     if have and (have.get("kind") == "day") != (kind == "day"):
@@ -10827,6 +10827,46 @@ if os.environ.get("MOCK_SECRET_HANDOFF") == "1":
              "prompt": "修发布的 CI：publish 这一步登录 registry 失败。"},
          "summary": "把 Example Vault › Registry token › credential（作为 REGISTRY_TOKEN）交给 MacBook 上的「修发布的 CI」，只用于这一次运行。请在 iPhone 或网页上批准。",
          "always_label": "以后在你自己开的对话里，MacBook 上的 claude 用这些条目不再询问", "always_honored": True})
+
+# MOCK_SECRET_HANDOFF=fill|script|function: the same card as the manager makes it for a browser fill (#20352: `site`,
+# the browser as the Agent, the site's origin as the directory) and for an Agent started by a launcher script or a
+# shell function (#20563: `launcher`, `launcher_kind`, and the summary's sentence naming it).
+_HANDOFF_KIND = os.environ.get("MOCK_SECRET_HANDOFF")
+if _HANDOFF_KIND == "fill":
+    ITEMS[ASK1] = ITEMS[ASK1] + [
+        it("user", "text", 2, text="帮我登录 login.example.com 上的示例后台"),
+        it("assistant", "text", 1.5, text="你在手机上批准后，我用 Example Vault 里的条目把登录信息填进去，我这边看不到它们。")]
+    INTERACTIONS.append(
+        {"id": "ix_secret_handoff", "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
+         "kind": "permission", "created_at": ago(minutes=1), "expires_at": later(minutes=9),
+         "tool_name": "secret_handoff", "tool_title": "把密钥填进网站",
+         "tool_input": {"variables": [
+             {"name": "username", "provider": "example-vault", "provider_name": "Example Vault", "title": "Example Login › username · Personal"},
+             {"name": "password", "provider": "example-vault", "provider_name": "Example Vault", "title": "Example Login › password · Personal"},
+             {"name": "one-time password", "provider": "example-vault", "provider_name": "Example Vault",
+              "title": "Example Login › one-time password · Personal"}],
+             "agent": "浏览器", "machine_name": "MacBook", "cwd": "https://login.example.com",
+             "prompt": "await page.fill(\"@12\", {secret: …});", "site": "login.example.com"},
+         "summary": "MacBook 上的浏览器要把 3 个密钥填进 login.example.com。请在 iPhone 或网页上批准。",
+         "always_label": "以后在你自己开的对话里，MacBook 上往 login.example.com 填这些条目不再询问", "always_honored": True})
+elif _HANDOFF_KIND in ("script", "function"):
+    _launcher = "~/.local/bin/claude-work" if _HANDOFF_KIND == "script" else "cw"
+    ITEMS[ASK1] = ITEMS[ASK1] + [
+        it("user", "text", 2, text="在 MacBook 上开个 Agent 修发布的 CI，它要用 Example Vault 里的 registry token"),
+        it("assistant", "text", 1.5, text="我会把 token 交给这一个 Agent，你在卡片上批准后才会交出去，我这边看不到它。")]
+    INTERACTIONS.append(
+        {"id": "ix_secret_handoff", "machine_id": "server", "session_id": ASK1, "session_title": "Persona",
+         "kind": "permission", "created_at": ago(minutes=1), "expires_at": later(minutes=9),
+         "tool_name": "secret_handoff", "tool_title": "把密钥交给 Agent",
+         "tool_input": {"variables": [
+             {"name": "REGISTRY_TOKEN", "provider": "example-vault", "provider_name": "Example Vault", "title": "Registry token › credential"},
+             {"name": "DEPLOY_KEY", "provider": "example-vault", "provider_name": "Example Vault", "title": "Deploy key › private key"}],
+             "agent": "修发布的 CI", "machine_name": "MacBook", "cwd": "~/code/example-app",
+             "prompt": "修发布的 CI：publish 这一步登录 registry 失败。", "launcher": _launcher, "launcher_kind": _HANDOFF_KIND},
+         "summary": "「修发布的 CI」要 2 个密钥，在 MacBook 上只用这一次。请在 iPhone 或网页上批准。"
+                    + ("启动的是脚本 ~/.local/bin/claude-work。" if _HANDOFF_KIND == "script" else "启动的是 shell 函数 cw。"),
+         "always_label": "以后在你自己开的对话里，MacBook 上的 %s 用这些条目不再询问" % ("claude-work" if _HANDOFF_KIND == "script" else "cw"),
+         "always_honored": True})
 
 # MOCK_SCREEN_DIALOG=1: a terminal dialog (screen interaction) as a newer hub reads it; MOCK_PROMPT_CHANGED=1 makes
 # answering it fail as if the dialog changed on the computer (409 prompt_changed).
