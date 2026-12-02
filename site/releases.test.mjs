@@ -341,10 +341,22 @@ test("each device gets the latest stable file, or the newest stable release that
 
 test("the page links only to GitHub's own download addresses", () => {
   assert.ok(isDirectDownload({ name: "a b.zip", url: `${DL}v0.3.0/a%20b.zip` }));
+  assert.ok(isDirectDownload({ name: "Persona-0.5.0-rc.1-darwin-arm64.tar.gz", url: `${DL}v0.5.0-rc.1/Persona-0.5.0-rc.1-darwin-arm64.tar.gz` }));
   for (const url of [
     "https://personaside.com/dl/a.zip", `${DL}v0.3.0/a.zip/extra`, `${DL}../a.zip`, `${DL}v0.3.0/b.zip`,
     "javascript:alert(1)", `${DL}latest/a.zip`, `http://github.com/nwverse/persona/releases/download/v0.3.0/a.zip`,
+    `${DL}v0.3.0notsemver/a.zip`, `${DL}v0.3.0%2F..%2Fother/a.zip`,
   ]) assert.equal(isDirectDownload({ name: "a.zip", url }), false, url);
+  for (const asset of [
+    { name: "", url: `${DL}v0.3.0/` },
+    { name: "   ", url: `${DL}v0.3.0/%20%20%20` },
+    { name: ".", url: `${DL}v0.3.0/.` },
+    { name: "..", url: `${DL}v0.3.0/..` },
+    { name: "a/b.zip", url: `${DL}v0.3.0/a%2Fb.zip` },
+    { name: "a\\b.zip", url: `${DL}v0.3.0/a%5Cb.zip` },
+    { name: "a\nb.zip", url: `${DL}v0.3.0/a%0Ab.zip` },
+    { name: `${"a".repeat(129)}.zip`, url: `${DL}v0.3.0/${"a".repeat(129)}.zip` },
+  ]) assert.equal(isDirectDownload(asset), false, JSON.stringify(asset));
 });
 
 test("the visitor's system is read from the browser", () => {

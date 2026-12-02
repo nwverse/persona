@@ -618,9 +618,9 @@ func TestMailMoveGmailArchivePrepareMove(t *testing.T) {
 			t.Fatalf("preview: summary=%q, err=%v, commands=%v", summary, err, commands())
 		}
 		shifted.Store(true)
-		result, err := apply(ctx)
-		if err != nil || result.Mailbox != allMail || result.UID == 0 || result.UIDValidity == 0 {
-			t.Fatalf("apply: result=%+v, err=%v", result, err)
+		outcome, err := apply(ctx)
+		if err != nil || outcome.Single == nil || outcome.Single.Mailbox != allMail || outcome.Single.UID == 0 || outcome.Single.UIDValidity == 0 {
+			t.Fatalf("apply: outcome=%+v, err=%v", outcome, err)
 		}
 		if moveBoxCount(t, srv, allMail) != 1 || moveBoxCount(t, srv, "Other") != 0 || moveBoxCount(t, srv, "Archive") != 0 {
 			t.Fatalf("counts: AllMail=%d, Other=%d, Archive=%d", moveBoxCount(t, srv, allMail), moveBoxCount(t, srv, "Other"), moveBoxCount(t, srv, "Archive"))
@@ -915,7 +915,7 @@ func TestMailMoveApprovalBindsDestinationAndRechecksIdentity(t *testing.T) {
 				}
 				srv.appendMessage(t, "Drafts", rawMessage("Replacement", "a@example.com", "body"))
 			}
-			result, err := apply(ctx)
+			outcome, err := apply(ctx)
 			if recreate {
 				requireMoveCode(t, err, "mail_uid_validity_changed")
 				if len(commands()) != 0 {
@@ -923,8 +923,8 @@ func TestMailMoveApprovalBindsDestinationAndRechecksIdentity(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || result.Mailbox != "Archive" || moveBoxCount(t, srv, "Other") != 0 {
-				t.Fatalf("after the role changed, result = %+v, err = %v", result, err)
+			if err != nil || outcome.Single == nil || outcome.Single.Mailbox != "Archive" || moveBoxCount(t, srv, "Other") != 0 {
+				t.Fatalf("after the role changed, outcome = %+v, err = %v", outcome, err)
 			}
 			_, err = apply(ctx)
 			requireMoveCode(t, err, "approval_required")

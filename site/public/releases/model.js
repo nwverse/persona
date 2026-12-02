@@ -88,16 +88,23 @@ export function detectPlatform(nav) {
   return { platform: null, arch: "" };
 }
 
+const RELEASE_TAG = /^v\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,40})?$/;
+const UNSAFE_ASSET_NAME = /[\/\\\u0000-\u001f\u007f]/;
+
 // isDirectDownload: a file address the page will link to. Anything else is dropped rather than shown.
 // It must be GitHub's own download address for this repository: <origin><tag>/<name>, nothing more.
 export function isDirectDownload(asset) {
   if (!asset || typeof asset.url !== "string" || typeof asset.name !== "string") return false;
+  const name = asset.name;
+  if (!name || name.length > 128 || !name.trim() || name === "." || name === ".." || UNSAFE_ASSET_NAME.test(name)) {
+    return false;
+  }
   if (!asset.url.startsWith(DOWNLOAD_ORIGIN)) return false;
   const parts = asset.url.slice(DOWNLOAD_ORIGIN.length).split("/");
   if (parts.length !== 2) return false;
   let tag;
   try { tag = decodeURIComponent(parts[0]); } catch { return false; }
-  return /^v\d+\.\d+\.\d+/.test(tag) && parts[0] === encodeURIComponent(tag) && parts[1] === encodeURIComponent(asset.name);
+  return RELEASE_TAG.test(tag) && parts[0] === encodeURIComponent(tag) && parts[1] === encodeURIComponent(name);
 }
 
 function matches(asset, platform, arch) {

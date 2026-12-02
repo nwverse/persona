@@ -18,6 +18,11 @@ test("Link commands have fixed argv and pairing credentials only on stdin", () =
   assert.equal(linkArguments({ action: "pair-active", value: "https://evil.test" }), undefined);
   assert.equal(linkArguments({ action: "rename", value: "x".repeat(41) }), undefined);
   assert.equal(linkArguments({ action: "pair-passive", value: "--help" }), undefined);
+  assert.equal(linkArguments({ action: "pair-passive", value: ":0" }), undefined);
+  assert.equal(linkArguments({ action: "pair-passive", value: ":65536" }), undefined);
+  assert.equal(linkArguments({ action: "pair-passive", value: ":99999" }), undefined);
+  assert.equal(linkArguments({ action: "pair-passive", value: ":08080" }), undefined);
+  assert.deepEqual(linkArguments({ action: "pair-passive", value: ":8080" }), { args: ["pair", "--listen", ":8080"] });
   assert.deepEqual(linkArguments({ action: "plugin-install" }), { args: ["plugin", "install"] });
   assert.deepEqual(linkArguments({ action: "plugin-uninstall" }), { args: ["plugin", "uninstall"] });
 });
