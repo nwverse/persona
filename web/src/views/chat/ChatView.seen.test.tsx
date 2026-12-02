@@ -94,7 +94,7 @@ it("reconciles an identity-preserving owner replay after an empty main-chat supe
   await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
   const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/messages"));
   const id = JSON.parse(request![1]!.body as string).client_msg_id as string;
-  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.textContent?.includes("Check this passage"));
+  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.querySelector("[data-sent-comments-chip]"));
   expect(bubbles()).toHaveLength(1);
 
   captured.session = { ...captured.session, queued: [text] };
@@ -141,7 +141,7 @@ it("settles one main-chat owner record when its send identity is corrected", asy
   const at = Date.now() - 120_000;
   const owner: Item = { id: "single-owner-record#0", seq: 1, role: "user", kind: "text", text, client_msg_id: "older-unmatched-comment", ts: new Date(at).toISOString() };
   transcript.items = [owner, { id: "owner-work#0", seq: 2, role: "assistant", kind: "thinking", text: "Checking", ts: new Date(at + 13_000).toISOString() }];
-  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.textContent?.includes("Verify the deployed result"));
+  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.querySelector("[data-sent-comments-chip]"));
   await act(async () => render());
   // A different authoritative send ID cannot settle this send by equal words.
   // One canonical record plus its unmatched optimistic copy reproduces two rows.
@@ -214,7 +214,14 @@ it.each([false, true])("settles a five-comment reply before dense supervision pu
   await act(async () => render());
   expect(host.querySelectorAll("[data-user-bubble]:not([data-items])")).toHaveLength(0);
   expect(host.querySelectorAll('[data-user-bubble][data-items="quoted#0"]')).toHaveLength(1);
-  expect(host.textContent?.match(/Synthetic quote [1-5]/g)).toHaveLength(5);
+  const chip = host.querySelector<HTMLButtonElement>('[data-items="quoted#0"] [data-sent-comments-chip]')!;
+  expect(chip).not.toBeNull();
+  await act(async () => { chip.click(); });
+  await vi.waitFor(() => expect(document.querySelector("[data-sent-comments-popover]")).not.toBeNull());
+  const comments = document.querySelector("[data-sent-comments-popover]")!;
+  expect(comments.querySelectorAll("[data-comment-block]")).toHaveLength(5);
+  expect(comments.textContent?.match(/Synthetic quote [1-5]/g)).toHaveLength(5);
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
   expect(host.textContent).not.toContain("未返回正文");
 });
 
