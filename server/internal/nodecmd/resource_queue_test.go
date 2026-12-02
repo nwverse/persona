@@ -266,6 +266,108 @@ func TestGateAbortedSSHLeavesLeaseToExpire(t *testing.T) {
 		}
 	})
 
+	t.Run("fenced", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GATE_HOLD_FIFO", filepath.Join(dir, "hold.fifo"))
+		if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\nmkfifo \"$GATE_HOLD_FIFO\"\nprintf 'STARTED\\n'\nexec < \"$GATE_HOLD_FIFO\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		oldCall, oldInterval := resourceCall, gateRenewInterval
+		t.Cleanup(func() {
+			resourceCall = oldCall
+			gateRenewInterval = oldInterval
+		})
+		gateRenewInterval = 0
+		lease := &rq.Lease{ID: "lease-fenced", State: "granted", Token: 11}
+		out := &startedWriter{started: make(chan struct{})}
+		var releaseCalls atomic.Int32
+		resourceCall = func(callCtx context.Context, name string, args, outArg any) error {
+			var result any
+			switch name {
+			case "resource_status":
+				result = map[string]any{"resources": []rq.Status{{Definition: rq.Definition{ID: "ci.example", Capacity: 1, Mirror: rq.Mirror{Target: "runner.example.com"}}}}}
+			case "resource_acquire":
+				result = rq.Reply{Status: "granted", Lease: lease}
+			case "resource_renew":
+				select {
+				case <-out.started:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				result = rq.Reply{Status: "fenced"}
+			case "resource_release":
+				releaseCalls.Add(1)
+				result = rq.Reply{Status: "released", Lease: lease}
+			default:
+				return fmt.Errorf("unexpected %s", name)
+			}
+			raw, _ := json.Marshal(result)
+			return json.Unmarshal(raw, outArg)
+		}
+
+		var stderr bytes.Buffer
+		code := gateCommand(context.Background(), []string{"example", commit, "web"}, strings.NewReader(""), out, &stderr)
+		if releaseCalls.Load() != 0 {
+			t.Fatalf("fenced gate called resource_release %d times, want 0", releaseCalls.Load())
+		}
+		if code != 75 || !strings.Contains(stderr.String(), "fenced") {
+			t.Fatalf("fenced gate exit code = %d stderr=%q, want 75 mentioning fenced", code, stderr.String())
+		}
+	})
+
+	t.Run("renew_lost", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GATE_HOLD_FIFO", filepath.Join(dir, "hold.fifo"))
+		if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\nmkfifo \"$GATE_HOLD_FIFO\"\nprintf 'STARTED\\n'\nexec < \"$GATE_HOLD_FIFO\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		oldCall, oldInterval, oldGrace := resourceCall, gateRenewInterval, gateRenewGrace
+		t.Cleanup(func() {
+			resourceCall = oldCall
+			gateRenewInterval = oldInterval
+			gateRenewGrace = oldGrace
+		})
+		gateRenewInterval = 0
+		gateRenewGrace = -1
+		lease := &rq.Lease{ID: "lease-renew-lost", State: "granted", Token: 12}
+		out := &startedWriter{started: make(chan struct{})}
+		var releaseCalls atomic.Int32
+		resourceCall = func(callCtx context.Context, name string, args, outArg any) error {
+			var result any
+			switch name {
+			case "resource_status":
+				result = map[string]any{"resources": []rq.Status{{Definition: rq.Definition{ID: "ci.example", Capacity: 1, Mirror: rq.Mirror{Target: "runner.example.com"}}}}}
+			case "resource_acquire":
+				result = rq.Reply{Status: "granted", Lease: lease}
+			case "resource_renew":
+				select {
+				case <-out.started:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				return errors.New("manager temporarily unreachable")
+			case "resource_release":
+				releaseCalls.Add(1)
+				result = rq.Reply{Status: "released", Lease: lease}
+			default:
+				return fmt.Errorf("unexpected %s", name)
+			}
+			raw, _ := json.Marshal(result)
+			return json.Unmarshal(raw, outArg)
+		}
+
+		var stderr bytes.Buffer
+		code := gateCommand(context.Background(), []string{"example", commit, "web"}, strings.NewReader(""), out, &stderr)
+		if releaseCalls.Load() != 0 {
+			t.Fatalf("renew-lost gate called resource_release %d times, want 0", releaseCalls.Load())
+		}
+		if code != 75 || !strings.Contains(stderr.String(), "renewal lost") {
+			t.Fatalf("renew-lost gate exit code = %d stderr=%q, want 75 mentioning renewal lost", code, stderr.String())
+		}
+	})
+
 	t.Run("normal_nonzero_exit_still_releases", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
