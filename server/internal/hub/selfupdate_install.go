@@ -26,6 +26,9 @@ func (u *updater) begin(ctx context.Context, now bool) error {
 }
 
 func (u *updater) beginTarget(ctx context.Context, now bool, target string) error {
+	if err := u.admitUpdate(); err != nil {
+		return err
+	}
 	if !u.h.selfUpdates() && !(u.selectedDevelopment() && u.developmentAvailable()) {
 		return u.whyNot()
 	}
@@ -124,6 +127,9 @@ func (u *updater) installLatestDevelopment(ctx, resolveCtx context.Context) {
 
 // install is one update: download, verify, wait for idle, swap, restart. It returns only when it did not restart.
 func (u *updater) install(ctx context.Context, auto bool) {
+	if u.admitUpdate() != nil {
+		return
+	}
 	u.mu.Lock()
 	if u.updateActiveLocked() || u.adoptionUnresolved() || u.checking || u.release == nil {
 		u.mu.Unlock()
@@ -333,6 +339,10 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			return
 		}
 	}
+	if err := u.admitUpdate(); err != nil {
+		fail(err)
+		return
+	}
 	p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 		Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
 		HealthURL: u.healthURL(), Nodes: nodes, Development: r.Development, Backup: backup}
@@ -360,7 +370,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 	}
 	restore := func() {
-		if err := update.RestoreAll(p); err == nil {
+		if err := u.restorePrograms(p); err == nil {
 			swapped = false
 		} else {
 			u.h.logf("update: restore failed, recovery retained: %v", err)

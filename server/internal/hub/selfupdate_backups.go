@@ -103,6 +103,9 @@ func (u *updater) browseDevelopmentBackup(ctx context.Context, operation, path, 
 // Explicit program rollback uses the same installer, idle wait and confirmation.
 // Database dumps and history archives are never inputs to installation.
 func (u *updater) beginDevelopmentRestore(ctx context.Context, id string) error {
+	if err := u.admitUpdate(); err != nil {
+		return err
+	}
 	u.mu.Lock()
 	if !u.developmentLocked() {
 		u.mu.Unlock()

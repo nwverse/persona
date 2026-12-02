@@ -105,6 +105,9 @@ func (u *updater) check(ctx context.Context) (*update.Published, error) {
 }
 
 func (u *updater) checkMode(ctx context.Context, preview bool) (*update.Published, error) {
+	if err := u.admitUpdate(); err != nil {
+		return nil, err
+	}
 	if err := u.load(ctx); err != nil {
 		return nil, err
 	}
