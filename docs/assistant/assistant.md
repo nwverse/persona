@@ -1912,7 +1912,8 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   of its own), (4) in a direction's lead conversation, the owner's words handed to it (a hand-over,
   `docs/assistant/unified-entry.md` "Across a relay"; in any other conversation one ranks with everything else),
   (5) everything else. After five minutes of queue wait, eligible messages go oldest first ahead of newer ranked
-  messages, so repeated automatic turns cannot starve ordinary conversation input. Aging never bypasses an owner
+  messages, so repeated automatic turns cannot starve ordinary conversation input. The owner's own submitted card
+  answer still goes first. Aging never bypasses an owner
   turn, a not-before time, delivery reconciliation or retry backoff. One message goes per turn, as before. A supervision message or task notice that
   replaces the one still queued for the same conversation or task keeps the time the first one queued (`queued_at`,
   the time the queue wait of "Availability metrics" below counts from), so merging never restarts its wait; one that

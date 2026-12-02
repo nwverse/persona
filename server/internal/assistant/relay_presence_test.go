@@ -795,6 +795,12 @@ func TestRelayRankAgingPreventsAutomaticMessageStarvation(t *testing.T) {
 			t.Fatalf("minute %d: picked %d, want %d", minute, got, want)
 		}
 	}
+	owner := relayMsg{Tool: askAnswerTool, Owner: true, At: now.Add(8 * time.Minute)}
+	b.st.Queue["conv1"] = []relayMsg{old, owner}
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 1 {
+		t.Fatalf("automatic message overtook the owner's answer: picked %d", got)
+	}
+	b.st.Queue["conv1"] = []relayMsg{{Tool: askAnswerTool, At: now.Add(8 * time.Minute)}, old}
 	b.stuck = map[string]relayMsg{"conv1": old}
 	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 1 {
 		t.Fatalf("previous failure starved aged eligible message: picked %d", got)

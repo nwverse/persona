@@ -295,6 +295,13 @@ func (b *relayBook) pickLocked(to string, lead bool, now time.Time) (i int, wait
 			i = j
 			continue
 		}
+		// An answer submitted by the owner is owner input, not automatic traffic to age ahead of it.
+		if m.Owner != q[i].Owner {
+			if m.Owner {
+				i = j
+			}
+			continue
+		}
 		since, pickedSince := m.queuedSince(), q[i].queuedSince()
 		aged := !since.IsZero() && now.Sub(since) >= relayRankMaxWait
 		pickedAged := !pickedSince.IsZero() && now.Sub(pickedSince) >= relayRankMaxWait
