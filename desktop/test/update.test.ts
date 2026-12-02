@@ -121,10 +121,10 @@ test("the tray menu keeps Open and Quit and adds the update section between them
   assert.deepEqual(calls, ["check"]);
 });
 
-test("updates exist only in the packaged macOS and Windows apps", () => {
+test("updates exist in packaged desktop apps; development and the explicit off switch have none", () => {
   assert.equal(updatesSupported(true, "darwin", false), true);
   assert.equal(updatesSupported(true, "win32", false), true);
-  assert.equal(updatesSupported(true, "linux", false), false);
+  assert.equal(updatesSupported(true, "linux", false), true);
   assert.equal(updatesSupported(false, "darwin", false), false);
   assert.equal(updatesSupported(true, "win32", true), false);
 });
@@ -247,4 +247,8 @@ test("no run-time switch can point a packaged app at another update feed", async
   // Windows checkouts may carry CRLF line endings.
   assert.match(testOnly, /appId: com\.example\.persona\.update-test\r?\n/);
   assert.match(testOnly, /provider: generic\r?\n {2}url: http:\/\/127\.0\.0\.1:9\/\r?\n/);
+  const entry = await readFile(join(source, "..", "update-test", "main.mjs"), "utf8");
+  // The production updater supports the AppImage lifecycle too. A second check on the same singleton raced its
+  // controller and quit receipts; the test entry observes and quits, but never starts another update flow.
+  assert.doesNotMatch(entry, /checkForUpdates\s*\(/);
 });

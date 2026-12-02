@@ -7,7 +7,7 @@ import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
 import { healthReadOnlyRoute } from "./health-archive";
-import { resetSeenVisit } from "./seen-rows";
+import { resetSeenVisitOnNavigation } from "./seen-rows";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -50,6 +50,7 @@ export type Route =
   // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
   | { name: "messages"; path: string[] }
   | { name: "starred" }
+  | { name: "notifications" }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -70,8 +71,8 @@ export type Route =
   | { name: "compare"; id: string }
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
-  | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month"; date?: string }
-  | { name: "extension"; extension: string; ui: string }
+  | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string }
+  | { name: "extension"; extension: string; ui: string; state?: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
   // where Feishu / Lark sends the owner back after allowing a bot's app to read as them (`?code=&state=`, the daily sync's
@@ -138,6 +139,7 @@ export function parse(path: string, search = ""): Route {
   }
   if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
+  if (p[0] === "notifications" && p.length === 1) return { name: "notifications" };
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
   // exception: their data and Core read-only detail stay available.
@@ -164,7 +166,9 @@ export function parse(path: string, search = ""): Route {
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
   if ((p[0] === "extension" || p[0] === "plugin") && p[1] && p[2]) {
     // a reserved id a feature module draws is unknown while the module is off (core/module-host.ts)
-    return moduleExtensionAt(p[1]) === "absent" ? notFound(path, search) : { name: "extension", extension: p[1], ui: p[2] };
+    if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
+    const state = new URLSearchParams(search).get("state");
+    return state ? { name: "extension", extension: p[1], ui: p[2], state } : { name: "extension", extension: p[1], ui: p[2] };
   }
   if (p[0] === "todos") {
     // the link's own query (#9930): reading the page's made routeAt() on a /todos?id= link open the to-do on screen
@@ -182,7 +186,7 @@ export function parse(path: string, search = ""): Route {
       return {
         ...r,
         view: "calendar",
-        ...(mode === "day" || mode === "week" || mode === "month" ? { mode } : {}),
+        ...(mode === "day" || mode === "week" || mode === "month" || mode === "year" ? { mode } : {}),
         ...(date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? { date } : {}),
       };
     }
@@ -249,6 +253,8 @@ export function routePath(r: Route): string {
       return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
+    case "notifications":
+      return "/notifications";
     case "routines":
       return "/routines";
     case "kb":
@@ -289,7 +295,7 @@ export function routePath(r: Route): string {
       return s ? `/todos?${s}` : "/todos";
     }
     case "extension":
-      return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}`;
+      return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}${r.state ? `?state=${encodeURIComponent(r.state)}` : ""}`;
     case "subscriptions":
       return "/subscriptions";
     case "lark-oauth":
@@ -335,7 +341,7 @@ function routeChanged() {
   const page = visitPage();
   if (page !== lastVisitPage) {
     lastVisitPage = page;
-    resetSeenVisit(true);
+    resetSeenVisitOnNavigation();
   }
   revision++;
   listeners.forEach((l) => l());
@@ -380,6 +386,15 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
   routeChanged();
+}
+
+/** Returns the app-relative path without `?state=` when present, or null if `state` is absent. */
+export function stripExtensionState(pathname = location.pathname, search = location.search): string | null {
+  const q = new URLSearchParams(search);
+  if (!q.has("state")) return null;
+  q.delete("state");
+  const rest = q.toString();
+  return `${stripBase(pathname)}${rest ? `?${rest}` : ""}`;
 }
 
 /** The route shows this agent's chat: its own address (/s/…) or its tab's (/t/…/<sid>). */
