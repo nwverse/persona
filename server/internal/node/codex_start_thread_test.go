@@ -73,11 +73,13 @@ func codexStartSettingsFixture(t *testing.T) (*Node, *fakeHerdr, string, *remote
 	rf.models = map[string]any{"data": []any{map[string]any{
 		"model": "example", "supportedReasoningEfforts": []any{map[string]any{"reasoningEffort": "low"}},
 	}}}
-	rf.response = func(method string, _ map[string]any) (any, bool) {
+	rf.response = func(method string, p map[string]any) (any, bool) {
 		if method != "thread/start" {
 			return nil, false
 		}
-		return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low"}, true
+		sandbox := map[any]string{"read-only": "readOnly", "danger-full-access": "dangerFullAccess"}[p["sandbox"]]
+		return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low",
+			"sandbox": map[string]string{"type": sandbox}, "approvalPolicy": "never"}, true
 	}
 	server := &http.Server{Handler: http.HandlerFunc(rf.serve)}
 	go server.Serve(listener)
@@ -362,6 +364,8 @@ func TestCodexStartsWithEffortOnSharedDaemon(t *testing.T) {
 		{name: "cannot persist", prompt: "work", initialEffort: "high", lazy: true, cannotPersist: true, refuse: true},
 		{name: "resume exits", prompt: "work", initialEffort: "high", lazy: true, paneFails: true},
 		{name: "unsupported effort", prompt: "work", unsupported: true},
+		{name: "sandbox mismatch", flags: []string{"-s", "read-only"}, sandboxReply: fullAccess, refuse: true},
+		{name: "missing approval policy", flags: []string{"-a", "never"}, refuse: true},
 		{
 			name: "worktree split flag", prompt: "work", initialEffort: "low",
 			flags:   []string{"--sandbox", "workspace-write", "--add-dir", gitDir},
@@ -480,6 +484,9 @@ func TestCodexStartsWithEffortOnSharedDaemon(t *testing.T) {
 				reply := map[string]any{"thread": thread, "reasoningEffort": tc.initialEffort, "model": "example"}
 				if tc.sandboxReply != nil {
 					reply["sandbox"] = tc.sandboxReply
+				}
+				if slices.Contains(tc.flags, "--yolo") {
+					reply["approvalPolicy"] = "never"
 				}
 				return reply, true
 			}

@@ -110,7 +110,8 @@ func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, de
 
 func codexStartPreservesWriteAccess(params map[string]any, sandbox json.RawMessage) bool {
 	roots, _ := params["runtimeWorkspaceRoots"].([]string)
-	if len(roots) == 0 {
+	mode, explicit := params["sandbox"].(string)
+	if len(roots) == 0 && !explicit {
 		return true
 	}
 	var policy struct {
@@ -120,13 +121,17 @@ func codexStartPreservesWriteAccess(params map[string]any, sandbox json.RawMessa
 	if err := json.Unmarshal(sandbox, &policy); err != nil {
 		return false
 	}
-	mode, _ := params["sandbox"].(string)
 	switch policy.Type {
+	case "readOnly":
+		return mode == "read-only" && len(roots) == 0
 	case "dangerFullAccess":
-		return mode == "" || mode == "danger-full-access"
+		return !explicit || mode == "danger-full-access"
 	case "workspaceWrite":
-		if mode != "" && mode != "workspace-write" {
+		if explicit && mode != "workspace-write" {
 			return false
+		}
+		if len(roots) == 0 {
+			return true
 		}
 		for _, dir := range roots[1:] {
 			if sameDir(dir, roots[0]) { // workspace-write always includes cwd
@@ -328,6 +333,8 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		Model       string
 		Effort      string          `json:"reasoningEffort"`
 		Sandbox     json.RawMessage `json:"sandbox"`
+
+		ApprovalPolicy json.RawMessage `json:"approvalPolicy"`
 	}
 	err := c.wire.call(ctx, "thread/start", params, &reply)
 	var re *codexError
@@ -355,9 +362,9 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	if reply.Thread.Ephemeral {
 		return nil, errors.New("Codex app-server created an ephemeral thread that cannot be resumed")
 	}
-	// Servers can ignore an unsupported extra-roots field. Confirm the actual
-	// sandbox before the pane resumes so the native fallback can keep the flags.
-	if !codexStartPreservesWriteAccess(params, reply.Sandbox) {
+	// Check effective permissions before resuming so terminal fallback can preserve the flags.
+	if wantApproval, explicit := params["approvalPolicy"].(string); !codexStartPreservesWriteAccess(params, reply.Sandbox) ||
+		explicit && compactJSON(reply.ApprovalPolicy) != string(rawJSON(wantApproval)) {
 		return nil, nil
 	}
 	tier := codexServiceTier(reply.ServiceTier)

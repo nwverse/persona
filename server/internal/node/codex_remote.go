@@ -1370,6 +1370,7 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
+	leavingPlan := false
 	if planDecision {
 		current, err := c.verifyPlan(ctx, t, decision.plan)
 		if err != nil {
@@ -1393,8 +1394,13 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 				settings["reasoning_effort"] = effort
 			}
 			params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
-			if decision.afterMode != "default" {
+			st, _ := n.state.get(id)
+			leavingPlan = st.AppMode == "plan"
+			if leavingPlan || decision.afterMode != "default" {
 				approval, _ := codexPolicy(decision.afterMode)
+				if leavingPlan && (decision.afterMode == "default" || decision.afterMode == "acceptEdits") {
+					approval = "on-request"
+				}
 				params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(decision.afterMode, "")
 			}
 		}
@@ -1440,6 +1446,15 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	}
 	if err != nil {
 		return uncertain(err)
+	}
+	if leavingPlan {
+		n.state.update(id, func(st *sessionState) bool {
+			if st.AppMode != "plan" {
+				return false
+			}
+			st.AppMode = decision.afterMode
+			return true
+		})
 	}
 	if pModel != "" || pEffort != "" {
 		n.codexTurnSettingsTaken(id, c, t.id, pModel, pEffort)
@@ -1565,11 +1580,10 @@ func (c *codexRemote) message(m codexMessage) {
 		return
 	}
 	var ev struct {
-		ThreadID  string           `json:"threadId"`
-		TurnID    string           `json:"turnId"`
-		Delta     string           `json:"delta"`
-		RequestID json.RawMessage  `json:"requestId"`
-		Thread    remoteThreadData `json:"thread"`
+		ThreadID  string          `json:"threadId"`
+		TurnID    string          `json:"turnId"`
+		Delta     string          `json:"delta"`
+		RequestID json.RawMessage `json:"requestId"`
 		Turn      struct {
 			ID     string          `json:"id"`
 			Status string          `json:"status"`
@@ -1605,20 +1619,6 @@ func (c *codexRemote) message(m codexMessage) {
 		return
 	}
 	c.mu.Lock()
-	if m.Method == "thread/started" {
-		started := ev.Thread
-		if started.ID != "" && started.Cwd != "" && !started.Ephemeral && started.ParentThreadID == "" {
-			for id, current := range c.threads {
-				if id != started.ID && current.plan != nil && current.cwd != "" && sameDir(current.cwd, started.Cwd) {
-					current.plan.stop()
-					current.plan = nil
-					c.threads[id] = current
-				}
-			}
-		}
-		c.mu.Unlock()
-		return
-	}
 	t, ok := c.threads[ev.ThreadID]
 	if !ok {
 		c.mu.Unlock()

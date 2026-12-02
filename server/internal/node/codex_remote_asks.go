@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -37,6 +38,7 @@ type codexRemoteRequest struct {
 		IsSecret    bool   `json:"isSecret"`
 		MultiSelect bool   `json:"multiSelect"`
 	} `json:"questions"`
+	AvailableDecisions []json.RawMessage `json:"availableDecisions"`
 }
 
 type codexNetworkAmendment struct {
@@ -64,7 +66,18 @@ func codexPolicyHost(host string) bool {
 	return len(host) <= 254
 }
 
-func (r codexRemoteRequest) approvalAmendments(ix *proto.Interaction, home string) codexApprovalAmendments {
+func (r codexRemoteRequest) offersDecision(decision any) bool {
+	want := string(rawJSON(decision))
+	return len(r.AvailableDecisions) == 0 || slices.ContainsFunc(r.AvailableDecisions, func(option json.RawMessage) bool {
+		return compactJSON(option) == want
+	})
+}
+
+func (r codexRemoteRequest) offersAlways(a codexApprovalAmendments, allow bool) bool {
+	return r.offersDecision(a.approval(proto.Resolution{Allow: &allow, Always: true}, false))
+}
+
+func (r codexRemoteRequest) approvalAmendments(ix *proto.Interaction, home string, lang i18n.Lang) codexApprovalAmendments {
 	var a codexApprovalAmendments
 	var network []json.RawMessage
 	if json.Unmarshal(r.NetworkAmendments, &network) == nil {
@@ -74,37 +87,37 @@ func (r codexRemoteRequest) approvalAmendments(ix *proto.Interaction, home strin
 				continue
 			}
 			switch {
-			case rule.Action == "allow" && a.allow.Host == "":
+			case rule.Action == "allow" && a.allow.Host == "" && r.offersAlways(codexApprovalAmendments{allow: rule}, true):
 				a.allow = rule
-			case rule.Action == "deny" && a.deny.Host == "":
+			case rule.Action == "deny" && a.deny.Host == "" && r.offersAlways(codexApprovalAmendments{deny: rule}, false):
 				a.deny = rule
 			}
 		}
 	}
 	var details []string
 	if a.allow.Host != "" {
-		ix.AlwaysLabel = "持久允许访问主机（跨会话）：" + a.allow.Host
+		ix.AlwaysLabel = i18n.T(lang, "node-codex-approval.network_allow", i18n.Args{"host": a.allow.Host})
 		details = append(details, ix.AlwaysLabel)
 	} else {
 		var prefix []string
 		if json.Unmarshal(r.ExecAmendment, &prefix) == nil && len(prefix) != 0 &&
 			!slices.ContainsFunc(prefix, func(arg string) bool {
 				return strings.TrimSpace(arg) == "" || strings.ContainsFunc(arg, unicode.IsControl)
-			}) {
+			}) && r.offersAlways(codexApprovalAmendments{exec: prefix}, true) {
 			a.exec = prefix
 			quoted := make([]string, len(prefix))
 			for i, arg := range prefix {
 				quoted[i] = shellQuote(arg)
 			}
-			ix.AlwaysLabel = "持久允许命令前缀（跨会话）：" + strings.Join(quoted, " ")
+			ix.AlwaysLabel = i18n.T(lang, "node-codex-approval.exec_allow", i18n.Args{"prefix": strings.Join(quoted, " ")})
 			details = append(details, ix.AlwaysLabel)
 		}
 	}
 	if a.deny.Host != "" {
-		details = append(details, "持久拒绝访问主机（跨会话）："+a.deny.Host)
+		details = append(details, i18n.T(lang, "node-codex-approval.network_deny", i18n.Args{"host": a.deny.Host}))
 	}
 	if len(details) > 0 {
-		details = append(details, fmt.Sprintf("规则保存在此 Codex 实例的 CODEX_HOME（%q），适用于未来会话。", home))
+		details = append(details, i18n.T(lang, "node-codex-approval.rule_scope", i18n.Args{"home": fmt.Sprintf("%q", home)}))
 		ix.Reason = strings.TrimSpace(ix.Reason + "\n" + strings.Join(details, "\n"))
 	}
 	return a
@@ -151,6 +164,9 @@ func (c *codexRemote) request(m codexMessage) {
 		return
 	}
 	r.ThreadID, r.ItemID = firstNonEmpty(r.ThreadID, r.ConversationID), firstNonEmpty(r.ItemID, r.CallID)
+	if m.Method != "item/commandExecution/requestApproval" {
+		r.AvailableDecisions = nil
+	}
 	key := codexRequestKey(m.ID)
 	if key == "" {
 		return
@@ -189,8 +205,11 @@ func (c *codexRemote) request(m codexMessage) {
 				}
 				command = strings.Join(argv, " ")
 			}
-			ix.ToolName, ix.AlwaysLabel, ix.Summary = "Bash", "本会话不再问这个命令", unwrapShell(command)
-			amendments = r.approvalAmendments(&ix, c.spec.Home)
+			ix.ToolName, ix.Summary = "Bash", unwrapShell(command)
+			if r.offersDecision("acceptForSession") {
+				ix.AlwaysLabel = "本会话不再问这个命令"
+			}
+			amendments = r.approvalAmendments(&ix, c.spec.Home, i18n.From(c.ctx))
 			ix.ToolInput, _ = json.Marshal(map[string]any{"command": ix.Summary})
 		} else {
 			paths = append(paths, slices.Sorted(maps.Keys(r.FileChanges))...)
@@ -203,7 +222,7 @@ func (c *codexRemote) request(m codexMessage) {
 		}
 		response = func(res proto.Resolution) (any, bool) {
 			decision := amendments.approval(res, legacy)
-			return map[string]any{"decision": decision}, decision != nil
+			return map[string]any{"decision": decision}, decision != nil && r.offersDecision(decision)
 		}
 	case "item/permissions/requestApproval":
 		ix.Kind, ix.ToolName, ix.Summary, ix.ToolInput = proto.IxPermission, "权限", "Codex 要更多权限："+compactJSON(r.Permissions), r.Permissions
@@ -379,7 +398,7 @@ func (r codexRemoteRequest) userInputCard(ix *proto.Interaction) bool {
 		}
 		ids[q.ID] = true
 		hasSecret = hasSecret || q.IsSecret
-		hasChoices = hasChoices || (!q.IsSecret && len(q.Options) > 0)
+		hasChoices = hasChoices || len(q.Options) > 0
 		hasOptionalText = hasOptionalText || (len(q.Options) == 0 && q.IsOther)
 	}
 	switch {
@@ -475,7 +494,7 @@ func (c *codexRemote) confirmPlan(ctx context.Context, t remoteThread, plan *rem
 	now := time.Now().UTC()
 	afterMode := firstNonEmpty(proto.PlanAfterMode(c.n.planThen(t.publicID)), "default")
 	ix := proto.Interaction{ID: codexInteractionID(t.publicID, "plan", plan.item, "", ""), SessionID: t.publicID,
-		Cwd: t.cwd, SessionTitle: t.title, Kind: proto.IxPlan, Agent: "codex", ToolUseID: plan.item,
+		Cwd: t.cwd, SessionTitle: t.title, Kind: proto.IxPlan, Agent: "codex", ToolName: "ExitPlanMode", ToolUseID: plan.item,
 		Plan: plan.text, PlanThen: afterMode, CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout)}
 	res, ok := c.askRemote(ctx, ix)
 	if !ok || res.Cancel || res.Approve == nil {
@@ -510,19 +529,19 @@ func (c *codexRemote) continuePlan(ctx context.Context, t remoteThread, plan *re
 			return fmt.Errorf("verify approved plan: %w", err)
 		}
 		params := map[string]string{"threadId": t.id, "markdown": plan.text}
-		err := c.wire.call(ctx, "thread/prepareApprovedPlan", params, &next)
-		switch {
-		case codexMethodMissing(err):
+		// Fresh-thread prep can reject a plan that is already in this thread's history.
+		if err := c.wire.call(ctx, "thread/prepareApprovedPlan", params, &next); err != nil || strings.TrimSpace(next.Prompt) == "" {
 			next.Prompt = "Implement the plan."
-		case err != nil:
-			return fmt.Errorf("prepare approved plan: %w", err)
-		case strings.TrimSpace(next.Prompt) == "":
-			return errors.New("Codex returned no prompt for the approved plan")
 		}
 	} else if feedback := strings.TrimSpace(res.Feedback); feedback != "" {
 		next.Prompt = prompts.RenderRefused(feedback)
 	}
 	if next.Prompt != "" {
+		unlock, err := c.n.inputTurn(ctx, t.publicID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		return c.n.sendCodex(context.WithValue(ctx, codexPlanDecisionKey{}, decision), t.publicID, next.Prompt, nil)
 	}
 	return nil
