@@ -136,7 +136,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
 | `shortcuts` (version 1) | `shortcut.` | `id`, `title` (1–40 characters), `description?` (≤ 200 characters), `params?` (≤ 8 `{name, title, kind: text / number / toggle / choice, choices?, required?}`), `ui?` (a full page from the same extension) | Process speaks the protocol | Actions in Shortcuts and Siri (iPhone, Mac, Apple Watch), see "System-level placements" below |
-| `skills` (version 1) | — | `id`, `title?` (≤ 40 characters, for the contribution switch), `dir` (a directory in the package with `SKILL.md`), `source?` (`package` / `data`: with `data`, `dir` is in the extension's data directory and holds one skill per subdirectory), `programs?` (program name → one package path per `darwin-*` / `linux-*` / `windows-*`; at most 2, not with `source: data`) | Declarative is enough | The assistant's skills, delivered the same way as `assistant.skills`, see "Declarative contributions", "Programs in a skill" and "Assistant content from the data directory" below |
+| `skills` (version 1) | — | `id`, `title?` (≤ 40 characters, for the contribution switch), `dir` (a directory in the package with `SKILL.md`), `source?` (`package` / `data`: with `data`, `dir` is in the extension's data directory and holds one skill per subdirectory), `programs?` (program name → one package path per `darwin-*` / `linux-*` / `windows-*`; at most 2, not with `source: data`), `agents?` (`true`: the Agents Persona starts on every computer get the skill too; not with `source: data`; only a package from the official market or one under `personad extension dev`) | Declarative is enough | The assistant's skills, delivered the same way as `assistant.skills`, and with `agents` the Agents' plugin on every computer, see "Declarative contributions", "Programs in a skill", "Skills for Agents on every computer" and "Assistant content from the data directory" below |
 | `prompts` (version 1) | — | `id`, `kind`: `instructions` (`file`: an `.md` in the package, or in the data directory with `source: "data"`) / `quick` (`title`, `text`) / `project_context` (`dir` in the data directory) / `inbox_context` (`file` in the data directory, `never_quote?`); `source?` (`package` / `data`, not for `quick`; the two context kinds are always `data`) | Declarative is enough | Instructions appended to the assistant's CLAUDE.md; quick prompts in the App's input box; a new Agent's project background; the Inbox's triage and draft prompts; see "Declarative contributions" and "Assistant content from the data directory" |
 | `themes` (version 1) | — | `id`, `name`, `light` / `dark`: `#RRGGBB` for the role colors `accent` (required), `positive`, `caution`, `danger`, `ai` | Declarative is enough | One more option in **Settings › Appearance › Theme Color**, see "Declarative contributions" |
 | `looks` (version 1) | — | `id` (`^[a-z0-9][a-z0-9-]{0,31}$`), `name`, `names?`, `subtitle?`, `subtitles?`, `avatar` (`sizes`: PNG, `svg?`, `safe?`, `dark?`), `colors?`, `dot?`, `app_icon_fallback` (id of a built-in avatar) | Declarative is enough; the package has the images it names | One more **Avatar** in settings: Persona's name, picture, colors and status dot, plus the App icon where it can be changed; see "Avatars" below |
@@ -435,6 +435,7 @@ Following Chrome: declared explicitly, shown in full at install time, and an upg
 | `error_reports` | `true` | Receives the error and crash reports of the hub and the user's devices (#5533); needed by `contributes.error_reports` | Given only to extensions that asked for it and were approved at install; reports are scrubbed by the manager before any extension sees them, see "Error reports" below |
 | `auth_relay` | `true` | Completes sign-in links for your Agents (#5644); needed by `contributes.auth_relay` | Given only links its contributions name, from your own computers, printed by the Agent's own command in its last turn; the contribution still starts off until you turn it on, see [auth-relay.md](../operations/auth-relay.md) |
 | Sends messages as you (implied by `contributes.connectors[].sends_as_user`) | — | A connector of this extension sends messages in your name on its own, without the hub's confirmation card (#5278); shown with the connector's name | Not written in `permissions`; shown on install, and an upgrade that makes another connector send as you needs your consent again (it is part of the digest you agree to). It lets the connector report its sends with `sent.record`; it does not check the sends themselves |
+| Give skills to the Agents on all your computers (implied by `contributes.skills[].agents`) | — | The Agents Persona starts on each of your computers get these skills beside Persona's own (listing each skill's title) | Not written in `permissions`; shown on install, and an upgrade that gives the Agents another skill needs your consent again (it is part of the digest you agree to). Takes effect only for a package from the official market or one under `personad extension dev`, see "Skills for Agents on every computer" |
 | Take back messages it sent in your name (implied by `contributes.connectors[].capabilities` having `recall`) | — | A connector of this extension can take back a message it sent in your name, when you ask for that in the App and confirm (#5278); shown with the connector's name | Not written in `permissions`; **shown on install and in its details, but not asked for**: it is not in the digest you agree to and an upgrade that adds it does not ask again, because the hub asks the program only after you asked for that recall, and it gives the program nothing it can start itself. See "Taking back what it sent: `recall`" below |
 | Shown in the App (implied by `ui` with `nav_page` / `overview_card` / `machine_section` / `inbox_item`) | — | Shows its own UI in the main navigation, the overview, machine details and Inbox item details (listing each place's title) | Like events, not written in `permissions`; counted per contribution into the "It can" list and permission summary shown before install; an upgrade that adds a place needs consent again, see "UI slots", "Permissions" |
 | Secrets (implied by `secrets`) | — | Uses the secrets you fill in | Each extension gets only its own |
@@ -1674,7 +1675,7 @@ only the proxy's port is reachable, direct connections to the internet fail, and
 
 **API**: the `ExtensionView` of installed extensions (list and details) has an extra `sandbox`: `{enabled, default, chosen, active, why?, trusted?, egress: {allowed, denied, last_denied?, denied_at?, recent_denied?}, owner_allowed?}` (`owner_allowed`: `[{host, port?, at}]`, see "Egress").
 
-**Permission summary**: the sha256 of `permissions` (normalized) plus "whether it runs a program"; with `node`, also its systems, node-side permissions and the names of secrets sent to computers (for extensions without `node` the summary is the same as before, so installed ones need no new consent). Installing must send back the summary given by the preview; so must an upgrade with more permissions (if they didn't grow, no new consent is needed, but the upgrade still has to be carried out explicitly).
+**Permission summary**: the sha256 of `permissions` (normalized) plus "whether it runs a program"; with `node`, also its systems, node-side permissions and the names of secrets sent to computers (for extensions without `node` the summary is the same as before, so installed ones need no new consent); with skills marked `agents`, their sorted ids (none marked: the summary is the same as before). Installing must send back the summary given by the preview; so must an upgrade with more permissions (if they didn't grow, no new consent is needed, but the upgrade still has to be carried out explicitly).
 The accepted one is stored in `plugins.granted`.
 
 ## Install, upgrade, roll back, uninstall
@@ -2818,7 +2819,62 @@ used elsewhere in the manifest (a single path for every platform is refused). A 
   digest check (`bin/` is executable there too), and compares the `p2-` digest as an opaque stamp, so it is not sent
   the files again. A node from now on refuses a skill with programs whose digest is not a `p2-` one. Skills without
   programs, and their digests, go exactly as before.
-- Agents that Persona starts on other computers do not get these skills yet; that is `skills[].agents` (#16265, PR A).
+- These skills reach the assistant only. With `agents: true` the Agents Persona starts on every computer get them too,
+  each with its own platform's build: see "Skills for Agents on every computer" below.
+
+### Skills for Agents on every computer
+
+For extension authors whose skill helps the coding Agents Persona starts (Claude Code in herdr or Orca), not only the
+assistant. The owner sees one more line before install, "Give skills to the Agents on all your computers", naming the
+skills; nothing else changes for them.
+
+```json
+"skills": [{"id": "docs", "title": "Docs", "dir": "skills/docs", "agents": true}]
+```
+
+- **What `agents: true` does**: the skill still goes to the assistant as before, and the Agents Persona starts on every
+  computer also get it, in the plugin that holds the built-in skills (`agent-plugin/<version>/skills/<name>`, see
+  `docs/assistant/office.md`). Without it, only the assistant gets the skill. A skill from the data directory
+  (`source: data`) cannot set it; the manifest is refused.
+- **Who may**: only a package from the official market (installed from a market whose address is the official one and
+  verified with the official signing key or a retired one, the rule module providers use too) or one under
+  `personad extension dev`. Any other package's skill marked `agents` still reaches the assistant's computer, and
+  nowhere else; the manager logs why. This is the default until a maintainer confirms it in #16265; it can be widened
+  later without breaking anyone. Removing the official market takes its packages' skills off the Agents.
+- **Consent**: the ids of the skills marked `agents` are part of the digest the owner agrees to (manifests without any
+  are digested as before), and an upgrade that gives the Agents another skill is listed as added and asks again.
+- **Which Agents**: only Claude Code 2.1 and later started by Persona in herdr or Orca, the same as the built-in plugin.
+  Codex, pi, opencode and Paseo Agents get none, nor do sessions the user opens themselves. The skills are not in the
+  session skill catalog (`session.skills`), which reads only the Agent's own skill directories.
+- **Names**: a skill named like a built-in skill that does not give way to extensions (for example `persona-office`)
+  is left out, so the built-in keeps its name and its no-ask rule. Between extensions, the first in the registry's
+  order keeps a name and the others' skill of that name is left out (logged). An extension's skill never gets a no-ask
+  rule: its commands ask like any other.
+- **Delivery**: the manager sends each computer the whole set with `agent.skills.apply`
+  (`docs/protocol/protocol.md`), first every skill's digest only, then, one skill per call, the files of each skill the
+  node says it lacks. Every skill's digest is its `p2-` digest ("Programs in a skill", "Checked before use") over the
+  files as that computer gets them, with or without programs. The node keeps a skill only when its files hash to it,
+  checks it again when it builds a plugin version from it, and leaves out one that no longer does; a skill whose files
+  did not check stays as it was while the others are applied. The node keeps them in `agent-plugin/extension-skills`.
+- **When**: when a computer connects, after the extensions are loaded, after any change to them (install, upgrade,
+  switch, a contribution switched off, rollback, removal, `extension dev`), and when a market is added, removed or
+  moved. A computer whose set did not change since the last one it took completely is not called again until it
+  reconnects. An extension switched off, or the skill's contribution switched off, takes the skill off the Agents.
+- **Running sessions**: each new set makes a new plugin version beside the old one; a running session keeps the version
+  it started with and the next start or resume takes the new one. Three versions are kept.
+- **Size and programs**: an extension's skills for Agents weigh at most 8 MB, counted per platform as that computer
+  gets them; a skill that does not fit is left out. Programs go per platform as in "Programs in a skill": a computer gets
+  only its own platform's build at `bin/<name>`, and a skill one of whose programs has no build for it is left out
+  there. Files under `scripts/` or `bin/`, and `*.sh`, are executable.
+- **A manager that could not read every extension at start** sends nothing to any computer until it restarts, so no
+  computer drops the skills of an extension it failed to read.
+- **Rolling upgrades** (the manifest is read by the manager):
+
+  | Manager | Node | What happens |
+  | --- | --- | --- |
+  | Before | Any | The manager refuses the manifest (unknown field `agents`), so the package does not install there. Set `engines.persona` to a build that knows it |
+  | Now | Before (no `agent_skills_v1`) | Nothing is sent; that computer's Agents keep the built-in skills only. The assistant gets the skill as before |
+  | Now | Now | The Agents get the skill |
 
 ### Assistant content from the data directory (#5770)
 
@@ -2837,7 +2893,7 @@ writing the file is the whole interface.
 | | Instructions (`prompts`, `kind: instructions`) | Skills (`skills`) |
 | --- | --- | --- |
 | Where | `file`, an `.md` relative to the data directory | `dir` relative to the data directory; each subdirectory named `^[a-z0-9][a-z0-9_-]{0,63}$` with a `SKILL.md` is one skill, its name the subdirectory's |
-| Goes to | The assistant's CLAUDE.md / AGENTS.md after the package instructions, under `<!-- plugin <id> (data) -->`; never the health space's | The computer running the assistant, like package skills (`assistant.prepare`); in the skill list their source is `plugin` |
+| Goes to | The assistant's CLAUDE.md / AGENTS.md after the package instructions, under `<!-- plugin <id> (data) -->`; never the health space's | The computer running the assistant, like package skills (`assistant.prepare`); in the skill list their source is `plugin`. Not to the Agents: `agents` cannot be set with `source: data` |
 | Limit | 6 KB per file; a larger file is **not adopted** (the text adopted before stays) and the status says `too_large` | 256 KB and 32 skills per extension, Markdown files only (anything else in the directory is left out); past a limit that contribution sends none |
 | Checked | Valid UTF-8 (else `invalid`); control characters except tab and newline, byte order marks, bidirectional embedding / isolate marks and line / paragraph separators removed; every `<!--` removed, so no part can pose as another extension's header | Valid UTF-8; a name another extension's skill has already is left out |
 | When it changes | Adopted **at most once every 24 hours** per contribution (below) | Read on every render (every minute): a skill change restarts nothing |
