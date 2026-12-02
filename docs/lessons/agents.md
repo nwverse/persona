@@ -1,5 +1,24 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A socket blip must not drop a Claude pane the process still names (#20471)
+
+Orca's control socket can vanish while the claude process and its terminal keep running. A tolerant refresh that
+treats "not running" as an empty agent list drops the session off the live list. The next send then resumes it,
+and `open_elsewhere` refuses because that same process still holds the transcript.
+
+Remember the session the process file named. An empty process read (a missed scan, a pid of 0, the socket down)
+must not fall through to a stale hook binding or the newest transcript. A forked session's parent transcript stays
+newer when background task files live under the parent. A new process file (`/resume`, a fork) replaces the
+remembered session.
+
+A send whose live claude names an enabled engine pane is typed into that pane. A desktop app and a cli with no
+engine pane variable stay `open_elsewhere`. A strict inventory still reports not-running and does not attest a
+pane it could not read.
+
+The Agents needs-you badge counts a listed blocked row, and counts a card nowhere when its asker is not listed.
+`agent_read` prints the stored session state. Dropping the row makes the badge 0 while `agent_read` still says
+needs you. Keeping the blocked row keeps both on the same session. The count formula does not change.
+
 ## Unavailable history is not a stopped turn (#19096)
 
 A bounded history scan can retain a session as Unknown with no read capability. Do not decorate that placeholder
@@ -45,9 +64,13 @@ Fall back to steering after an explicit queue rejection. A lost or incomplete re
   another writer's. Exercise both direct held-rollout selection and new-thread filtering, including a different pane
   that must still be refused. Open-file fixture paths may be canonicalized by the OS; resolve symlinks in assertions.
 
+- ACP pending approvals retain the original permission request and reattach with the same card ID; pause the prompt watchdog while waiting, and clear the pause on resolution or explicit interruption. Never cancel the whole turn to detach an approval (#17414).
+
 ## Shared Codex app-server snapshots can lag events (#17428)
 
 Keep pending requests and same-turn blocked state across metadata refreshes. When waiting for an interrupt, read the current thread on each poll.
+
+Before continuing an approved plan, confirm that its completed turn is still the latest turn on that thread. Other threads can share its working directory.
 ## A delivery label does not prove a disabled feature (#16936)
 
 - A structured closeout can mistakenly say `delivery: off` while its missing work is unrelated data backfill. Require
@@ -66,6 +89,8 @@ Keep pending requests and same-turn blocked state across metadata refreshes. Whe
 
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
+- A herdr-core OSC 7501 blocked can outlive an AGY turn. Heal it only when matching hooks, an idle summary without
+  `not_fully_idle`, and a fresh dialog-free input screen agree; recent sends must never hide real permission dialogs.
 - agy's global `hooks.json` is shared: herdr, Moshi and Orca each own a top-level group. Write only the `persona` key through the ordered-object editor (`editSettings`), never rewrite the others, and treat a changed command (moved binary) as stale, not as foreign.
 - agy runs the hook with the terminal's environment, which has no `PERSONA_HOME`: a node with a non-default directory must put `--persona-home <dir>` in the command, or the hook dials the default node's socket.
 - The hook must print `{}` and exit fast on every path (no node, unknown pane, bad input), or agy waits on it. Subagent conversations inherit the pane's environment and report too, so the node still has to prove the conversation is not a subagent's (#13336) before it reads or resumes.
@@ -716,6 +741,11 @@ Measured with `claude plugin … --json` in throwaway `CLAUDE_CONFIG_DIR`s while
   messages in a row taken during one long turn, the thirteenth never written anywhere). Never treat an inbox write as a
   delivery, and prefer the plugin's `$.prompt.submit({ asUser: true })` for the owner's words whenever the session's
   plugin can take them, busy or not (`docs/integrations/claude-integration.md` "Owner input through the Persona plugin").
+- Active plugin input is independent of peer inbox availability: advertise it and attempt owner delivery before the
+  inbox fallback. While plugin permission bridging is active, reserve questions for native `ix_` cards; restore
+  transcript-based `clq_` cards only when that capability is unavailable (#17407).
+- Count consecutive completed turns with hook-eligible tools before suspending classic bridging. Poll again as soon
+  as `classic.PreToolUse` arrives, and let a brief poll outage preserve recent authorization for new requests (#17407).
 - Run `claude plugin validate` and `claude plugin test` on the exact conflict-resolved head, not only the pre-merge
   branch: one lost `}` kept every hook from loading. A timer that releases a busy poll is only a scheduling boundary,
   never `submitted: true`; let the real submission continuation ack and cover delayed rejection and `drop`, idle and
@@ -853,7 +883,7 @@ Settle the pane before preparing its command. For classic herdr, use the shell i
 - **Allow rules use absolute paths, no wildcards**: `Bash(sh */x/scripts/run.sh *)` also allows an identically named script the Agent wrote in its own directory (acceptEdits doesn't ask before writing); confirmed it actually ran.
   Claude Code splits commands joined with `;` or `&&` and checks each individually; acceptEdits still asks for files under `.claude/`.
 - **An exact path is only as safe as what is at it** (#16265): the assistant's `.claude/skills/persona-office` could be a link the node made to the user's own skill of that name, and the no-ask rule went with it. Issue a rule only after checking that the directory and script are the node's own copy (no link on the way, the bytes the binary carries, the node's stamp naming it), and keep a granted name from being taken by a user's or an extension's skill.
-- **Never rewrite a directory a running session loaded**: a session reads its skills and runs their scripts from its `--plugin-dir` until it ends, so the Agents' plugin lives in `agent-plugin/<version>/`, written once; the next version goes beside it.
+- **Never rewrite a directory a running session loaded**: a session reads its skills and runs their scripts from its `--plugin-dir` until it ends, so the Agents' plugin lives in `agent-plugin/<version>/`, written once; the next version goes beside it. The version must name everything in it: once extension skills go in too, it hashes their digests with the built-ins', or a new skill set would be written over a directory a session loaded.
 - Once allowed, the command's capabilities no longer require human review: if arguments can specify output paths (`-o`), restrict them inside the command itself.
 - Don't approve test cards meant for the user's phone on their behalf: allow through rules first, or let the user approve.
 
@@ -1550,6 +1580,13 @@ while settings-derived sessions reread and reapply `configuredMode()` before the
 retain the native step index separately for output files and client-message bindings. Cover direct and notification
 refusals, repeated starts, all three asking modes, settings changes, notice reloads and en / zh-Hans / ja localization.
 
+## An Antigravity Bash permission can precede the mode inventory update (#20467)
+
+The Assistant list overlays the node's acknowledged mode, while the command gate sees the companion's last inventory
+row. Carry the effective mode with the Bash request so an earlier row cannot cause an extra prompt after a switch.
+The node must also record Full access before the request can override a restrictive row. The command gate still asks
+about an executable found through command substitution, even in Full access.
+
 ## Runtime availability checks need the runtime's authentication context (#3790)
 
 An SSH node and a local companion can have different credential access. A model list and session start succeeding in
@@ -1583,6 +1620,30 @@ A caller that retries every few minutes keeps the stale process from ever idling
 login keychain, so a check on `antigravity-oauth-token` never fires there. Stamp where the CLI keeps its sign-in by
 metadata only (file stat, keychain item dates), compare it per process, treat quota and sign-in errors as a reason to
 replace, rate-limit that, and remember that terminal `agy` sessions on the old account write it back too.
+
+## Saving to the keyring deletes agy's token file (#19904)
+
+agy keeps its sign-in in the OS keyring, or in `antigravity-oauth-token` in its data directory where it can't use the
+keyring: an SSH session, a background session without keychain access, or `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`. After an
+agy saves a token to the keyring (a sign-in, or the refresh about once an hour), it deletes that file as a leftover
+copy. On a Mac whose node runs in the login session, every refresh by the node's agy signed out the agy sessions the
+user started over SSH; long-running ones wrote the file back at their own refresh, so it came and went every hour. Every
+agy the node starts itself (the companion's `acp` and `models`, launcher model lists, warm and cold model.run, usage
+sampling) sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` while the data directory it uses holds the file and leaves the
+choice to agy otherwise; a value from the environment or, for shell launches, the shell's startup files wins. The file
+is shared, too: each agy writes the account it holds in memory back at its refresh, so sessions signed in to different
+accounts keep overwriting each other.
+
+## One look at agy's screen, or at its token file, does not prove agy is signed out (#19638)
+
+With no `settings.json` yet, agy paints its first-run welcome ("Welcome to Antigravity CLI", "Choose your color
+scheme") and prints "You are not logged into Antigravity" while it is still loading its keyring sign-in, then goes on
+to its input box by itself: about half a second on a slow CPU. A start that failed on the first poll showing the
+welcome tore down an agy that was about to come up, and the failure marked the launcher's health failing. A start now
+fails on that screen only when it stays up for `agyWelcomeGrace`. The zero-cost sign-in precheck then reported
+`not_logged_in`, which no recheck cleared: off macOS it took a missing `antigravity-oauth-token` as signed out, but on
+Linux and Windows agy keeps an ordinary sign-in in the system keyring and writes no file. A missing file is unknown
+there and the real probe decides. Treat a state read once, or a file a CLI may not use, as unknown, not as the answer.
 
 ## Codex speed has separate native metadata (#3865)
 
@@ -1931,6 +1992,7 @@ runs its whole session without a lock if that fails (#14561). On Linux, read `/p
 inode; on macOS, ask `fcntl(F_GETLK)`, which reports another process's flock as a conflicting write lock and takes
 none (#18988: the fallback missed a terminal agy idle for over a minute); elsewhere fall back to the presence file plus
 recent transcript writes by another process.
+On macOS, share the pane process lookup deadline with every foreground PID's `lsof` probe so multiple PIDs share one timeout.
 Calls that drive the conversation go to the pane, or are refused (`agy_in_terminal`) while held. So every engine that can
 run agy must list it as a pane and learn the pane's conversation: Orca did neither, and every message to an agy open in
 an Orca terminal was refused (#16531).
@@ -2040,3 +2102,16 @@ supervisor-visible report with the candidate URL and a repair action; the tool e
 - In a report with several candidate PR URLs, inspect every candidate before returning an ownership read error.
   Keep independently verified deliveries even if another candidate fails, and decode each candidate into a fresh
   result so a partial response cannot borrow a previous candidate's viewer, branch or head SHA (#19603).
+
+## A node's session row never says Assistant (space A2A)
+
+A node knows only each conversation's directory, so every row it lists, a space conversation's included, has
+`Assistant=false` and no `Space`; only the hub's decorated lists set them. A2A code that read `nodeSession` or `session`
+directly refused every space conversation as a source and let peers `a2a_read` the main conversation, while tests passed
+because their fixtures set `Assistant: true` by hand. Decorate a raw row with `isAssistantRow` before reading the flag,
+and write fixtures the way a node sends them (directory only). A new conversation also lists its tools before its
+computer lists it: use the directory its node attests with the call (`callerCwd`), as `selfSpace` does.
+
+A caller's own `model` is only spelled-checked, so a family name (`gemini`) used to reach the launcher as a model ID
+and fail there with `Unknown model ID`. Hold it to the launcher's list before starting (`fitStartModel`), and after a
+model failure suggest the same launcher with its default model, not only the others.

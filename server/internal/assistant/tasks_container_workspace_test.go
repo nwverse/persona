@@ -473,6 +473,10 @@ func newWorkspaceTestHarness(t *testing.T, st workspaceFixtureStore) *containerT
 	f.devices = []Device{{ID: "box", Name: "box", Home: "/home/example", Reachable: true, ClaudeVersion: "2.1.0"}}
 	s := newServiceOn(t, f, st)
 	s.briefsOptional = true
+	return workspaceTestHarnessOn(st, s, f)
+}
+
+func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *containerTestHarness {
 	h := &containerTestHarness{
 		s:        s,
 		f:        f,

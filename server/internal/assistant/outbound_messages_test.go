@@ -860,6 +860,8 @@ func TestOutboundRegistryAndLedgerPersistInDatabase(t *testing.T) {
 	ctx := context.Background()
 	database := taskRecoveryDatabase(t)
 	f := newFakeHub().withMachine()
+	f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) { return assistantwire.InboxConfig{}, nil })
+	f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) { return assistantwire.InboxOutboundPrepareResult{}, nil })
 	f.answerApp(AppInbox, assistantwire.InboxMessagePolicy, func(json.RawMessage) (any, error) { return map[string]bool{"sender_identity": true}, nil })
 	sends := 0
 	f.answerApp(AppInbox, assistantwire.InboxReply, func(raw json.RawMessage) (any, error) {

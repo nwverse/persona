@@ -627,21 +627,29 @@ struct TodoDetailView: View {
         .padding(.vertical, Theme.Space.s)
     }
 
-    /// Whether "Hand to Agent" takes primary accent styling: demoted to secondary when a retry takes focus or active
-    /// `part_of` subtasks are already working or waiting on this parent to-do.
-    nonisolated static func handToAgentProminent(canRetry: Bool, hasActiveSubtasks: Bool) -> Bool {
-        !canRetry && !hasActiveSubtasks
+    /// Whether "Hand to Agent" takes primary accent styling: demoted to secondary when a retry, active subtasks, or a
+    /// stopped task's direct completion takes focus.
+    nonisolated static func handToAgentProminent(canRetry: Bool, hasActiveSubtasks: Bool, completionProminent: Bool = false) -> Bool {
+        !canRetry && !hasActiveSubtasks && !completionProminent
     }
 
-    /// Hand to Agent the Theme Color's pill, the one solid button; Done / Reopen the glass one. Each label is measured
-    /// at its full size (`minimumScale: 1`): with the row's 0.8 allowance "Hand to Agent" stayed beside Done at
-    /// xxxLarge, cut to "Hand to Age…" instead of shrunk (#9008).
+    /// A stopped or unread task's Done is an available action, not a disabled-looking secondary pill. Other states and
+    /// tasks with a retry or active subtasks keep their existing hierarchy.
+    nonisolated static func completionProminent(open: Bool, state: TaskState, canRetry: Bool, hasActiveSubtasks: Bool) -> Bool {
+        open && !canRetry && !hasActiveSubtasks && (state == .followup || state == .unread)
+    }
+
+    /// Hand to Agent and Done share the one solid pill: stopped tasks emphasize Done, others keep Hand to Agent primary.
+    /// Each label is measured at its full size (`minimumScale: 1`): with the row's 0.8 allowance "Hand to Agent" stayed
+    /// beside Done at xxxLarge, cut to "Hand to Age…" instead of shrunk (#9008).
     @ViewBuilder private func bottomButtons(_ todo: TodoItem, lookup: @escaping TodosLogic.SessionLookup, hasActiveSubtasks: Bool) -> some View {
         // A failed start can carry done_at while it still checks open and waits for its owner (#3713). The page's own
         // lookup (`content`), not a second read of every Agent (AllSessionsReadersTests).
         let open = TodoTriageLogic.checksAsOpen(todo, among: { store.todos }, lookup: { lookup }, now: .now)
-        let canRetry = open && tasks.state(todo) == .failed && !(todo.origin ?? "").isEmpty
+        let state = tasks.state(todo)
+        let canRetry = open && state == .failed && !(todo.origin ?? "").isEmpty
         let instead = canRetry ? tasks.retryLauncher(todo, features: model.hubFeatures) : nil
+        let doneProminent = Self.completionProminent(open: open, state: state, canRetry: canRetry, hasActiveSubtasks: hasActiveSubtasks)
         let busy = tasks.busyRetries.contains(todo.id)
         if let instead {
             Button { Task { await tasks.retry(todo, launcher: instead, features: model.hubFeatures) } } label: {
@@ -681,7 +689,8 @@ struct TodoDetailView: View {
                     // Its own string (#6151): the sheet's title keeps the longer Japanese, which the half-width button cut off.
                     Text("Hand to Agent [To-do Page Button]").buttonLabelLine(minimumScale: 1)
                 }
-                .floatingPill(prominent: Self.handToAgentProminent(canRetry: canRetry, hasActiveSubtasks: hasActiveSubtasks))
+                .floatingPill(prominent: Self.handToAgentProminent(canRetry: canRetry, hasActiveSubtasks: hasActiveSubtasks,
+                                                                    completionProminent: doneProminent))
             }
             .buttonStyle(.plain)
             .accessibilityShowsLargeContentViewer()
@@ -695,7 +704,7 @@ struct TodoDetailView: View {
                 ThemedIcon(open ? Theme.Icon.done : Theme.Icon.undo)
                 Text(open ? String(localized: "Done [Extension System Presentation c0b3fb]") : String(localized: "Reopen")).buttonLabelLine(minimumScale: 1)
             }
-            .floatingPill(prominent: false)
+            .floatingPill(prominent: doneProminent)
         }
         .buttonStyle(.plain)
         .accessibilityShowsLargeContentViewer()

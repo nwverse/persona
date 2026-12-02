@@ -194,6 +194,10 @@ class OkHttpHubConnection(
     private val policy = config.reconnectPolicy
     @Volatile override var lastHello: Hello? = null
         private set
+    private val countsViewsLock = Any()
+    private val latestCountsByManager = LinkedHashMap<String, persona.core.contracts.generated.CountsView>()
+    override val latestCountsViews: Map<String, persona.core.contracts.generated.CountsView>
+        get() = synchronized(countsViewsLock) { latestCountsByManager.toMap() }
     @Volatile override var resumed = false
         private set
     /**
@@ -964,6 +968,7 @@ class OkHttpHubConnection(
                             }
                             features = event.features.toSet()
                             _serverFeatures.value = features
+                            if (CountsViewFeature !in features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
                             _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
                             if (!features.containsAll(config.requiredFeatures)) {
                                 throw HubFailure(HubError.Incompatible, retryable = false)
@@ -1034,6 +1039,15 @@ class OkHttpHubConnection(
                         }
                         is MessageSendStateEvent -> if (!receivedHello ||
                             _currentHello.value?.takeIf { it.generation == socketNumber }?.hello?.messageSendState != 1) continue
+                        is CountsEvent -> if (event.view != null && event.manager.isNotBlank()) {
+                            val incoming = event.view!!
+                            synchronized(countsViewsLock) {
+                                val previous = latestCountsByManager[event.manager]
+                                if (previous == null || previous.epoch != incoming.epoch || incoming.rev > previous.rev) {
+                                    latestCountsByManager[event.manager] = incoming
+                                }
+                            }
+                        }
                         is Pong -> pendingPing.get()?.takeIf { it.first == event.id }?.second?.complete(Unit)
                         else -> Unit
                     }
@@ -1069,7 +1083,7 @@ class OkHttpHubConnection(
         put("locale", persona.core.contracts.ClientLanguage.tag)
         putJsonArray("features") {
             (setOf("endpoints", "ws_notify", "app_ping", "elicitation", "approval_mirrors", persona.core.contracts.api.AgentMessageHoldFeature,
-                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY) + config.clientFeatures).forEach { add(it) }
+                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY, CountsViewFeature) + config.clientFeatures).forEach { add(it) }
         }
         if ("heartbeat" in features) {
             putJsonObject("heartbeat") {
@@ -1082,7 +1096,7 @@ class OkHttpHubConnection(
     /** The socket's URL; with the stream and last broadcast seen, so the hub replays what was missed (#1574). */
     internal fun socketUrl(base: HttpUrl, resumeFrom: Pair<String, Long>?): HttpUrl =
         base.hubUrl("/api/v1/ws").newBuilder().apply {
-            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS}")
+            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS},$CountsViewFeature")
             resumeFrom?.let { (stream, seq) ->
                 addQueryParameter("event_stream", stream)
                 addQueryParameter("event_seq", seq.toString())

@@ -160,3 +160,20 @@ test('it stays off a node that cannot hand a send over', async (t) => {
   assert.equal(rt.connected, false)
   assert.equal(n.last('runtime.sessions'), undefined)
 })
+
+test('offline listing guards non-array archivedSessionIds and out-of-range timestamps', async (t) => {
+  const { n, st, rt } = await setup(t, {
+    json: {
+      [`${HOME}/storages/workspace.json`]: { global: { archivedSessionIds: { bad: true } } },
+    },
+  })
+  st.add('session-bad-mtime', { createdAt: Date.now() }, [], 1e20)
+  st.add('session-bad-all', { createdAt: 1e20 }, [], Number.NaN)
+  rt.start()
+  await n.ready
+  const { sessions } = await until('offline bad-ts inventory', () => n.last('runtime.sessions'))
+  const row = sessions.find((r) => r.session_id === 'session-bad-mtime')
+  assert.ok(row, 'session with valid createdAt should still be listed when mtime is out of range')
+  assert.ok(Number.isFinite(Date.parse(row.updated_at)))
+  assert.ok(Number.isSafeInteger(row.rev))
+})

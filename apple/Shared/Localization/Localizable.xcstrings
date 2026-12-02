@@ -355,6 +355,462 @@
       },
       "extractionState": "manual"
     },
+    "Anything else?": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anything else?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかにありますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有别的吗？"
+          }
+        }
+      }
+    },
+    "At the Meeting Time": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "At the Meeting Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミーティングの時間になったら"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "到了会议时间"
+          }
+        }
+      }
+    },
+    "Call Me Now": {
+      "comment": "Weekly review presenter: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call Me Now"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今すぐ電話して"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在打给我"
+          }
+        }
+      }
+    },
+    "Let me check.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Let me check."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我查一下。"
+          }
+        }
+      }
+    },
+    "Meeting held %@.": {
+      "comment": "Weekly review presenter: the booked meeting's time, its call over (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting held %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミーティングは %@ に行いました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会议已在 %@ 开过。"
+          }
+        }
+      }
+    },
+    "Notification Only": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notification Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只发通知"
+          }
+        }
+      }
+    },
+    "Okay, we'll stop here. The review stays in Settings › Weekly Review. Goodbye.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Okay, we'll stop here. The review stays in Settings › Weekly Review. Goodbye."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "わかりました、ここまでにします。レビューは「設定 › 週次レビュー」にあります。失礼します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "好的，就到这里。回顾一直在「设置 › 每周回顾」里。再见。"
+          }
+        }
+      }
+    },
+    "Persona Calls You": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona Calls You"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona から電話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 打电话给你"
+          }
+        }
+      }
+    },
+    "Persona is calling you now.": {
+      "comment": "Weekly review presenter: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona is calling you now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が今、電話をかけています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 正在给你打电话。"
+          }
+        }
+      }
+    },
+    "Review Meeting": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Meeting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューミーティング"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾会议"
+          }
+        }
+      }
+    },
+    "Thanks, that's the review. Talk next week. Goodbye.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thanks, that's the review. Talk next week. Goodbye."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ありがとうございました。レビューは以上です。また来週。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "谢谢，回顾就到这里，下周见。"
+          }
+        }
+      }
+    },
+    "That's our time, so I'll stop here. Goodbye.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That's our time, so I'll stop here. Goodbye."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間になりましたので、ここまでにします。失礼します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "时间到了，就先到这里。再见。"
+          }
+        }
+      }
+    },
+    "That's taking a while. The answer will be in the meeting's conversation; let's go on.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That's taking a while. The answer will be in the meeting's conversation; let's go on."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "少し時間がかかりそうです。答えはミーティングの会話に届きます。先に進みましょう。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个要查一会儿，答案会发到会议的对话里，我们先继续。"
+          }
+        }
+      }
+    },
+    "That's the week. Anything you'd like to ask before we finish?": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That's the week. Anything you'd like to ask before we finish?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週はここまでです。終わる前に聞きたいことはありますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周就是这些。结束前还有什么想问的吗？"
+          }
+        }
+      }
+    },
+    "This is Persona, for your weekly review meeting: %@. I'll go a page at a time and pause after each. Say “next”, “back”, “again” or “stop”, or just ask me something.": {
+      "comment": "Weekly review meeting call: the first thing Persona says; the review's title. The quoted words are the ones the call understands (next, back, again, stop).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is Persona, for your weekly review meeting: %@. I'll go a page at a time and pause after each. Say “next”, “back”, “again” or “stop”, or just ask me something."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona です。週次レビューミーティングを始めます：%@。1ページずつ話して、ページごとに少し間を置きます。「次」「戻って」「もう一度」「ここまで」と言うか、そのまま質問してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我是 Persona，来开周回顾会议：%@。我一页一页讲，每页讲完停一下。你可以说「下一页」「上一页」「再讲一遍」或「先到这」，也可以直接问我。"
+          }
+        }
+      }
+    },
+    "Weekly Review Meeting": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekly Review Meeting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週次レビューミーティング"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周回顾会议"
+          }
+        }
+      }
+    },
+    "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again.": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューの時間を予約すると、その時間に Persona が iPhone に電話します。出られなくても、かけ直しはしません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "约好时间一起过回顾时，Persona 会在那个时间给你的 iPhone 打电话。没接到也不会再打。"
+          }
+        }
+      }
+    },
+    "You missed Persona's call at %@. Have Persona call now, or pick another time.": {
+      "comment": "Weekly review presenter: the booked meeting's time, whose call went unanswered (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You missed Persona's call at %@. Have Persona call now, or pick another time."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の Persona からの電話に出られませんでした。今すぐかけてもらうか、別の時間を選べます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ Persona 打来的电话没接到。可以让 Persona 现在打，或者换个时间。"
+          }
+        }
+      }
+    },
+    "You're on the call with Persona.": {
+      "comment": "Weekly review presenter: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You're on the call with Persona."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona と通話中です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在和 Persona 通话。"
+          }
+        }
+      }
+    },
     "archivedAgents.empty": {
       "extractionState": "manual",
       "localizations": {
@@ -198967,6 +199423,78 @@
         }
       }
     },
+    "Original and Translation": {
+      "comment": "How a reply's translation shows: each paragraph's translation under it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original and Translation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文と訳文"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文和译文"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Show Translation As": {
+      "comment": "The menu beside Translate under a reply, and its setting",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Translation As"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訳文の表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "译文显示方式"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Stop Translating [Reply]": {
+      "comment": "Translate's button while a reply's translation comes in: stops it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Translating"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻訳を停止"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止翻译"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "The hub's address and HTTP port in the network on the other side of the tunnel. Change them in this extension's settings on the hub.": {
       "localizations": {
         "en": {
@@ -204089,6 +204617,147 @@
           "stringUnit": {
             "state": "translated",
             "value": "电脑上的输入框里有字"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "This reply is already in your language.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This reply is already in your language."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この返信はすでに表示言語で書かれています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条回复已经是当前语言，不用翻译。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translate [Reply]": {
+      "comment": "The button under a reply that translates it",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translate"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻訳"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translate under a reply shows each paragraph's translation under it, or only the translation. The menu beside Translate switches it on any reply.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translate under a reply shows each paragraph's translation under it, or only the translation. The menu beside Translate switches it on any reply."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信の下の「翻訳」で、段落ごとに原文の下へ訳文を表示するか、訳文だけを表示するかを選べます。翻訳ボタンの横のメニューでいつでも切り替えられます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点回复下的“翻译”后，可以在每段原文下面显示译文，也可以只显示译文。翻译按钮旁的菜单随时切换。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translating Replies": {
+      "comment": "Settings › Translation: the section about Translate under a reply",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translating Replies"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信の翻訳"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译回复"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translation failed. Try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translation failed. Try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻訳に失敗しました。もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译失败，请重试。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Translation Only": {
+      "comment": "How a reply's translation shows: the translation in place of the reply",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translation Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "訳文のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只看译文"
           }
         }
       },
@@ -244098,19 +244767,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "translation translate language"
+            "value": "translation translate language reply bilingual original"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻译 译文 语言"
+            "value": "翻译 译文 语言 回复 双语 原文"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻訳 言語"
+            "value": "翻訳 言語 返信 原文 訳文"
           }
         }
       }
@@ -255408,6 +256077,373 @@
           "stringUnit": {
             "state": "translated",
             "value": "キーボード入力に切り替え"
+          }
+        }
+      }
+    },
+    "Quiet Agent-introduced sessions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quiet Agent-introduced sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "减少 Agent 引入会话的未读提示"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント開始セッションの未読通知を抑える"
+          }
+        }
+      }
+    },
+    "Skip finished notifications and hide sessions introduced by Agents (Codex, Antigravity, Claude, or Persona) from Unread by default. Approvals and questions always stay visible. Syncs across your devices.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip finished notifications and hide sessions introduced by Agents (Codex, Antigravity, Claude, or Persona) from Unread by default. Approvals and questions always stay visible. Syncs across your devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认跳过由 Agent（Codex、Antigravity、Claude 或 Persona）自行引入会话的完成推送，并在「完成未看」中将其隐藏；需要你确认的审批、提问与报错仍会正常提醒。此设置会在你的设备间同步。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント（Codex、Antigravity、Claude、Persona）が開始したセッションの完了通知を省略し、既定で「未読」から非表示にします。承認や質問、エラーはそのまま通知されます。デバイス間で同期されます。"
+          }
+        }
+      }
+    },
+    "Saving Unread noise setting…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving Unread noise setting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存未读降噪设置…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読フィルター設定を保存中…"
+          }
+        }
+      }
+    },
+    "%lld agent-introduced hidden": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld agent-introduced hidden"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已隐藏 %lld 个 Agent 引入会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント開始 %lld 件を非表示"
+          }
+        }
+      }
+    },
+    "Showing %lld agent-introduced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing %lld agent-introduced"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已显示 %lld 个 Agent 引入会话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント開始 %lld 件を表示中"
+          }
+        }
+      }
+    },
+    "%lld unread sessions were started by Agents.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld unread sessions were started by Agents."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 %lld 个完成未看会话由 Agent 自行引入。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読セッション %lld 件はエージェントが開始しました。"
+          }
+        }
+      }
+    },
+    "Quiet in Unread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quiet in Unread"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启降噪"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読から隠す"
+          }
+        }
+      }
+    },
+    "Dismiss tip": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss tip"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭提示"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ヒントを閉じる"
+          }
+        }
+      }
+    },
+    "1 unread session was started by an Agent.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 unread session was started by an Agent."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントが開始した未読セッションが 1 件あります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 1 个未读会话由 Agent 自行引入。"
+          }
+        }
+      }
+    },
+    "Sign In to This Computer's VNC": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign In to This Computer's VNC"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCにサインイン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录这台电脑的 VNC"
+          }
+        }
+      }
+    },
+    "Use the VNC password set on %@, and its account if the server asks for one. They go only to that computer; if remembered, they stay in this device’s keychain and are never uploaded.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the VNC password set on %1$@, and its account if the server asks for one. They go only to that computer; if remembered, they stay in this device’s keychain and are never uploaded."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で設定したVNCパスワードを使います。サーバーが求める場合はアカウントも入力します。そのコンピューターにだけ送信され、記憶する場合はこのデバイスのキーチェーンにだけ保存され、アップロードされません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 %1$@ 上设置的 VNC 密码；服务器要账号时再填账号。只发给那台电脑；记住的话只存在这台设备的钥匙串里，不会上传。"
+          }
+        }
+      }
+    },
+    "Use the VNC password set on %@, and its account if the server asks for one. They go only to that computer and aren’t saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the VNC password set on %1$@, and its account if the server asks for one. They go only to that computer and aren’t saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で設定したVNCパスワードを使います。サーバーが求める場合はアカウントも入力します。そのコンピューターにだけ送信され、保存されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 %1$@ 上设置的 VNC 密码；服务器要账号时再填账号。只发给那台电脑，不保存。"
+          }
+        }
+      }
+    },
+    "See and control this computer's desktop through its VNC server. You sign in with that server's password.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See and control this computer's desktop through its VNC server. You sign in with that server's password."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCサーバーを通じてデスクトップを表示・操作します。そのサーバーのパスワードでサインインします。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过这台电脑的 VNC 服务器查看和操作它的桌面。用那个服务器的密码登录。"
+          }
+        }
+      }
+    },
+    "This computer's VNC server asks for a sign-in method that isn't supported yet. Allow VNC password sign-in on it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This computer's VNC server asks for a sign-in method that isn't supported yet. Allow VNC password sign-in on it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCサーバーは、まだサポートされていないサインイン方法を求めています。VNCパスワードでのサインインを許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑的 VNC 服务器要求的登录方式暂不支持。请在它上面允许用 VNC 密码登录。"
+          }
+        }
+      }
+    },
+    "To see this computer's desktop here, run a VNC server on it, such as TigerVNC, listening on this computer only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To see this computer's desktop here, run a VNC server on it, such as TigerVNC, listening on this computer only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここでこのコンピューターのデスクトップを見るには、TigerVNCなど、このコンピューター内だけで待ち受けるVNCサーバーを実行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要在这里看这台电脑的桌面，请在它上面运行一个只在本机监听的 VNC 服务器，比如 TigerVNC。"
+          }
+        }
+      }
+    },
+    "Desktop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desktop"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デスクトップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面"
           }
         }
       }

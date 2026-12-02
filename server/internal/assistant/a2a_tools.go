@@ -103,15 +103,27 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 		return nil, errA2AInvalid
 	}
 	a.a2aRef = s.a2aResolve(ctx, cfg, a.a2aRef) // an id the session's conversation went by: its row now (a2a_resolve.go)
+	// A conversation in a space acts in its own scope only (a2a.go "the source of the tasks it starts itself").
+	spaceScoped := s.a2aInSpace(ctx, c.Ref)
+	if spaceScoped && !s.a2aSpaceSourceAllowed(ctx, cfg, c.Ref) {
+		return nil, errA2AUnavailable
+	}
 	var t *a2aTask
 	var err error
 	switch name {
 	case "a2a_sessions":
-		if a.Presets { // and where a2a_send can start an Agent, with the Agent presets each computer can start
-			return map[string]any{"sessions": s.a2aDiscover(ctx, cfg, c.Ref, a.Machine), "computers": s.a2aComputers(ctx, cfg, a.Machine)}, nil
+		var sessions any = []any{} // no peer discovery from a space
+		if !spaceScoped {
+			sessions = s.a2aDiscover(ctx, cfg, c.Ref, a.Machine)
 		}
-		return s.a2aDiscover(ctx, cfg, c.Ref, a.Machine), nil
+		if a.Presets { // and where a2a_send can start an Agent, with the Agent presets each computer can start
+			return map[string]any{"sessions": sessions, "computers": s.a2aComputers(ctx, cfg, a.Machine)}, nil
+		}
+		return sessions, nil
 	case "a2a_read":
+		if spaceScoped {
+			return nil, errA2ASpaceScope
+		}
 		return s.a2aRead(ctx, cfg, c.Ref, a.a2aRef, a.Turns)
 	case "a2a_get":
 		if a.Task == "" {
@@ -132,6 +144,8 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 					return nil, err
 				}
 				launch = &a2aLaunch{CWD: a.CWD, Launcher: a.Launcher, Tier: strings.TrimSpace(a.Tier), PermissionMode: a.PermissionMode, Pending: true, Subagent: true}
+			} else if spaceScoped {
+				return nil, errA2ASpaceScope // no unsolicited message to another session from a space
 			} else if err := s.a2aCanSendMessage(ctx, c.Ref, a.a2aRef, a.Text); err != nil {
 				return nil, err
 			}
@@ -311,9 +325,10 @@ func (s *Service) a2aInbox(ctx context.Context, st a2aStore, cfg assistantwire.A
 func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, self a2aRef, machine string) any {
 	type peer struct {
 		a2aRef
-		Title  string `json:"title"`
-		Agent  string `json:"agent,omitempty"`
-		Status string `json:"status"`
+		Title     string `json:"title"`
+		Agent     string `json:"agent,omitempty"`
+		Status    string `json:"status"`
+		Assistant bool   `json:"assistant,omitempty"`
 	}
 	out := []peer{}
 	machines := cfg.Machines
@@ -329,7 +344,7 @@ func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, 
 		for _, sess := range s.a2aSessionsOn(ctx, mid) {
 			ref := a2aRef{mid, sess.SessionID}
 			if ref != self && a2aSendable(sess) && s.a2aAllowed(ctx, cfg, ref) {
-				out = append(out, peer{ref, sess.Title, sess.Agent, sess.Status})
+				out = append(out, peer{a2aRef: ref, Title: sess.Title, Agent: sess.Agent, Status: sess.Status, Assistant: sess.Assistant})
 			}
 		}
 	}

@@ -134,6 +134,7 @@ func (s *Service) setDirectionNotesMode(ctx context.Context, id, notes string, f
 		b.mu.Unlock()
 		return notes, at, nil
 	}
+	previous := *d
 	if d.NotesInEffect == nil && before != nil && before.Notes == d.Notes {
 		// Until this save every send rendered the notes as they were, so that is what the leader runs on.
 		block := prompts.RenderDirectionNotes(*before)
@@ -150,7 +151,11 @@ func (s *Service) setDirectionNotesMode(ctx context.Context, id, notes string, f
 		d.NotesAt, d.NotesLastAt = &at, &at
 	}
 	at := d.NotesAt
-	s.saveDirectionsLocked(ctx)
+	if err := s.saveDirectionsCheckedLocked(ctx); err != nil {
+		*d = previous
+		b.mu.Unlock()
+		return "", nil, err
+	}
 	b.mu.Unlock()
 	s.directionsSoon()
 	return notes, at, nil
@@ -182,22 +187,26 @@ func (s *Service) directionNotesRoutes() {
 			}
 		}
 		notes, at, err := s.setDirectionNotes(r.Context(), r.PathValue("id"), in.Notes, from)
-		var changed *notesChanged
-		switch {
-		case errors.Is(err, errNoDirection):
-			apierr.Write(w, http.StatusNotFound, err)
-			return
-		case errors.As(err, &changed):
-			body := apierr.LocalizedBody(http.StatusConflict, codeNotesChanged, i18n.Err("assistant-direction_notes.changed"), i18n.OfWriter(w))
-			body["notes"], body["notes_at"] = changed.Notes, changed.At
-			apierr.WriteBody(w, http.StatusConflict, body)
-			return
-		case err != nil:
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+		if err != nil {
+			writeDirectionNotesError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"notes": notes, "notes_at": at})
 	})
+}
+
+func writeDirectionNotesError(w http.ResponseWriter, err error) {
+	var changed *notesChanged
+	switch {
+	case errors.Is(err, errNoDirection):
+		apierr.Write(w, http.StatusNotFound, err)
+	case errors.As(err, &changed):
+		body := apierr.LocalizedBody(http.StatusConflict, codeNotesChanged, i18n.Err("assistant-direction_notes.changed"), i18n.OfWriter(w))
+		body["notes"], body["notes_at"] = changed.Notes, changed.At
+		apierr.WriteBody(w, http.StatusConflict, body)
+	default:
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+	}
 }
 
 // codeNotesChanged is the 409 of a notes save that started from notes the direction no longer has.

@@ -203,6 +203,13 @@ def todo_external_runs():
             yield "TodoExternalRun", f"{where}.expected.run", run
 
 
+def task_contracts(schema):
+    """Flat task lists, waiting reasons and external run observations for Core Task (#19908)."""
+    for where, c in domain_cases("task-contracts"):
+        if c["schema"] == schema:
+            yield c["expected"]["definition"], where, c["expected"]["value"]
+
+
 def integrations_projections():
     """Catalog and detail samples for the owning assistant's Integrations API."""
     for where, c in domain_cases("integrations-projection"):
@@ -222,6 +229,8 @@ def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
         yield "PlanStartView", f"{where}.expected.start", c["expected"]["start"]
+        if "covered_by" in c["expected"]:
+            yield "PlanTaskCoveredBy", f"{where}.expected.covered_by", c["expected"]["covered_by"]
 
 
 def prompt_caches():
@@ -247,12 +256,27 @@ def urgent_call_values():
     for where, c in domain_cases("urgent-call"):
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
+def map_tiles():
+    """(definition, sample) of every answer GET /api/v1/map-tiles gives for a manager.json map-tiles pins (#20774)."""
+    for c in cases("map-tiles/descriptors.json"):
+        yield "MapTiles", f"map-tiles/descriptors.json {c['name']}.expected.map_tiles", c["expected"]["map_tiles"]
+
+
+def hub_upgrade_statuses():
+    for where, c in domain_cases("hub-upgrade"):
+        if status := c["event"]["update"].get("upgrade"):
+            yield "HubUpgradeStatus", where, status
+
 
 SAMPLES = {"agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+           "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections,
-           "machine-handoff.schema.json": machine_handoffs, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "recents.schema.json": recent_setups, "urgent-call.schema.json": urgent_call_values,
+           "task-core.schema.json": functools.partial(task_contracts, "task-core"),
+           "task-external-run.schema.json": functools.partial(task_contracts, "task-external-run"),
+           "task-wait.schema.json": functools.partial(task_contracts, "task-wait"),
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
@@ -457,6 +481,11 @@ class WireSchema(unittest.TestCase):
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):
             self.assertEqual(c["expected"]["places"]["counts"], c["expected"]["counts"], where)
+
+    def test_core_task_list_has_no_board(self):
+        defs = wire_schemas()["task-core.schema.json"]["$defs"]
+        for name in ("TaskList", "TaskSummary"):
+            self.assertNotIn("board", defs[name]["properties"], name)
 
     def test_no_hand_written_copy_returns(self):
         tracked = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True,

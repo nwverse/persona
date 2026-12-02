@@ -10,7 +10,7 @@
   "more_agents": "更多…",
   "target_label": "交给谁：{target}",
   "hand_to": "交给 {target}",
-  "one_tap_hint": "按一下就交出去，5 秒内可撤销",
+  "quick_actions": "AI 快捷操作",
   "field_placeholder": "交给 AI 的话…",
   "field_label": "交给 AI 的话",
   "handing": "交给{target}：{what}…",

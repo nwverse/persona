@@ -200,6 +200,8 @@ export class VoiceConversation {
   private hearing = false;
   private hearingTick = 0;
   private resolved = false;
+  private started = false;
+  private voiceChosen = false;
   private format: { inputRate: number; outputRate: number };
   private lastActivity: number;
   /** Bumped by every start and end: an await that comes back after it does nothing. */
@@ -247,6 +249,8 @@ export class VoiceConversation {
    *  Settles once the socket is being opened, or the call ended. */
   async begin(): Promise<void> {
     const epoch = ++this.epoch;
+    this.generation++;
+    this.started = false;
     this.attempt = 0;
     this.ready = false;
     this.everReady = false;
@@ -274,9 +278,10 @@ export class VoiceConversation {
       const pick = await this.deps.resolveModel();
       if (!this.current(epoch)) return;
       if (!pick.ok) return this.end({ kind: "modelUnavailable", why: pick.why });
-      this.set({ model: pick.model, voice: this.deps.voice() });
+      this.set({ model: pick.model, ...(this.voiceChosen ? {} : { voice: this.deps.voice() }) });
       this.resolved = true;
     }
+    this.started = true;
     this.watchIdle(epoch);
     this.connect();
   }
@@ -291,6 +296,8 @@ export class VoiceConversation {
   end(reason: VoiceEnd): void {
     if (this.over) return;
     this.epoch++;
+    this.generation++;
+    this.started = false;
     for (const id of this.timers.values()) this.deps.clearTimer(id);
     this.timers.clear();
     this.closeSocket();
@@ -360,6 +367,7 @@ export class VoiceConversation {
 
   /** Another voice: a new connection that picks the call up where it was. */
   changeVoice(voice: string | undefined): void {
+    this.voiceChosen = true;
     if (voice === this.snap.voice) return;
     this.set({ voice });
     this.reopen();
@@ -385,6 +393,7 @@ export class VoiceConversation {
   private connect(): void {
     const url = this.deps.socketURL();
     if (!url) return this.end({ kind: "signedOut" });
+    this.closeSocket();
     const generation = ++this.generation;
     this.ready = false;
     // A new connection is a new conversation with the extension, which reports again what still holds.
@@ -413,7 +422,7 @@ export class VoiceConversation {
 
   /** A new connection now, not counted as a reconnect (another voice). */
   private reopen(): void {
-    if (this.over || !this.audio) return;
+    if (this.over || !this.started) return;
     this.cancel("ready");
     this.cancel("retry");
     this.closeSocket();
@@ -556,6 +565,8 @@ export class VoiceConversation {
           this.hearing = false;
           this.refreshPhase();
         });
+      } else {
+        this.cancel("hearing");
       }
     }
     if (captions !== this.snap.captions) this.set({ captions });
