@@ -168,6 +168,26 @@ func refusedForGood(err error) bool {
 	return err != nil && relayFailureOf(err) == relayFailedRefused
 }
 
+// relayPermanentRPCError reports whether err is a permanent downstream RPC failure (archived Codex thread,
+// missing rollout, or JSON-RPC -32600 Invalid Request) that should back off exponentially and stop after
+// relayPermanentMaxRetries instead of spinning forever at relayRetryGap.
+func relayPermanentRPCError(err error) (code string, permanent bool) {
+	if err == nil {
+		return "", false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "is archived"):
+		return "conversation_archived", true
+	case strings.Contains(msg, "no rollout found"):
+		return "rollout_missing", true
+	case strings.Contains(msg, "-32600"):
+		return "permanent_rpc_error", true
+	default:
+		return "", false
+	}
+}
+
 // approvalResultFrom starts the From of an approval result's relay message (approval_journal.go), which is otherwise a
 // card answer's (askAnswerTool).
 const approvalResultFrom = "approval-result-"
@@ -193,7 +213,14 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 		// One try and the owner's push; the task stays open for review. Whether it should move to the main
 		// conversation's supervision route instead waits on #11393's decision 2.
 		what = "delivery stopped; the owner is told"
-		return false, push
+		return false, func(ctx context.Context) {
+			outcome := taskResultRetryable
+			if !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() {
+				outcome = taskResultUnconfirmed
+			}
+			s.markRelayTaskResultOutcome(ctx, msg, outcome)
+			push(ctx)
+		}
 	case msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom):
 		// It waits for the conversation the approval came from: it has no fallback (deliverApprovalResults). A
 		// runtime conversation that cannot take it at all ends it with the owner's push, as it always did (#10338).

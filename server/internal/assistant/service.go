@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -116,6 +117,7 @@ type Service struct {
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
 	history            conversationHistoryBook
+	notifs             notificationBook
 	branches           branchBook
 	// agentDirs keeps each computer's hidden Agent folders (hidden_agent_dirs.go); nil: none.
 	agentDirs AgentDirs
@@ -220,6 +222,9 @@ type Service struct {
 	// taskRetry is how long a task waits before its one retry after a dropped link (0: taskStartRetryDelay; tests
 	// shorten it).
 	taskRetry time.Duration
+	// startAutoRetry is the wait before each automatic retry of a task start that failed transiently (nil:
+	// startAutoRetryBackoff; tests shorten it, start_auto_retry.go).
+	startAutoRetry []time.Duration
 	// continuePolled, when set (tests), is told each time a sent "Continue"'s guard begins its next read of the agent
 	// (n from 1), after it handled the read before: a test waits on the guard with it (continueTask).
 	continuePolled func(n int)
@@ -232,6 +237,9 @@ type Service struct {
 	// noReportHold: a report goes out without waiting for its Agent's stop (reportStopHold). Tests about what a report
 	// says set it; supervise_slim_test.go's turn it off again.
 	noReportHold bool
+	// discoveredAllowAll: legacy tests whose fake hubs list synthetic non-core launchers set this so they stay focused
+	// on their own behavior; production always keeps it false, and execution_discovered_test.go verifies production opt-in.
+	discoveredAllowAll bool
 	// todoAskAfter is how long a linked to-do goes without progress before its recurring check asks the owner (0:
 	// scheduleAskAfter's floor; tests shorten it, schedule_todo_evidence.go).
 	todoAskAfter time.Duration
@@ -245,6 +253,9 @@ type Service struct {
 	failureNoticeNow func() time.Time
 	// machineNow is the clock collectMachineSnapshots checks sample freshness and silent-node age against (nil: time.Now, tests set it).
 	machineNow func() time.Time
+	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
+	backlogHintNow func() time.Time
+	backlogHints   backlogHintBook
 
 	mux            *http.ServeMux
 	routes         []string
@@ -255,8 +266,9 @@ type Service struct {
 	kernel  *seam.Registry
 	routing *seam.Kernel
 
-	standingJudgeModel jsonModel  // nil: the configured agent.delegate model; tests can supply a deterministic model.
-	standingMu         sync.Mutex // standing_authorizations.go: revocation and automatic answers serialize
+	standingJudgeModel jsonModel            // nil: the configured agent.delegate model; tests can supply a deterministic model.
+	standingMu         sync.Mutex           // standing_authorizations.go: revocation and automatic answers serialize
+	oneShot            compositeOneShotBook // approval_one_shot.go: composite one-shot bot group send approvals
 
 	// rules: the answers to suggested rules, and the last count of what earns one (rule_suggest.go).
 	rules ruleSuggestState
@@ -315,6 +327,7 @@ type Service struct {
 	taskFileBook     taskFileBook           // task_files.go: the files tasks handed over, by todo id
 	supervise        superviseBook          // supervise_signals.go
 	progress         progressBook           // supervise_progress.go
+	stuck            stuckBook              // stuck_watch.go
 	preempt          preemptBook            // owner_preempt.go
 	tbriefs          taskBriefBook          // task_brief.go
 	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
@@ -337,10 +350,9 @@ type Service struct {
 	conversationsOut     conversationInflight // conversation_inflight.go
 
 	modelPicks modelPickBook // model_pick.go
-	// execChannels caches the managed channels for reads (execution_channels.go); execPools caches saved
-	// execution pools (execution_pools.go); lastGood is the conversations' last known good execution (execution_lastgood.go).
+	// execChannels caches the managed channels for reads (execution_channels.go); lastGood is the conversations'
+	// last known good execution (execution_lastgood.go).
 	execChannels execChannelBook
-	execPools    execPoolBook
 	// lastGood: see execChannels.
 	lastGood lastGoodBook
 	// noBackground: there is no background supervisor whatever the setting says, so the main conversation gets its
@@ -404,6 +416,7 @@ type Service struct {
 	cards            cardLedger        // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
 	cardAsks         sync.Map          // card_layers.go: the source of each card ask has up (interaction id → source)
 	live             contextState      // context.go
+	views            rulebookViews     // rulebook_materialize.go: the managed rulebooks' copies on computers
 	todos            todoBook          // todos.go
 	work             workBook          // agents_work.go: the Agents business
 	reply            replyBook         // agents_reply.go: the reminders of questions left unanswered
@@ -453,11 +466,12 @@ type Service struct {
 	ixResolved func(InteractionResolved)
 	// postCardHook runs after a Feishu post's first terminal/occurrence check and
 	// before it claims the ledger (tests: an older in-flight post racing a replacement).
-	postCardHook func(proto.Interaction)
-	models       modelsState   // models.go: the model configuration
-	health       healthBook    // launcher_health.go: each machine's launchers
-	trust        trustBook     // machine_trust.go: the computers waiting to be confirmed
-	ready        readinessBook // readiness.go: the main conversation's readiness
+	postCardHook  func(proto.Interaction)
+	models        modelsState       // models.go: the model configuration
+	purposeHealth purposeHealthBook // purpose_circuit.go: sliding-window error-rate circuit breaker for API purposes
+	health        healthBook        // launcher_health.go: each machine's launchers
+	trust         trustBook         // machine_trust.go: the computers waiting to be confirmed
+	ready         readinessBook     // readiness.go: the main conversation's readiness
 
 	// pieceWriteHook, when set, runs as a write of part_of/after (editTodo, insertTodo) has passed its caller's check
 	// and is about to take todoBook.writing (tests: two writes held there both passed against the same graph).
@@ -493,6 +507,7 @@ type Service struct {
 	rec          recordingLayer
 	ui           knowledgeuihost.Layer // the knowledge pages' module (knowledge_ui.go); nil without it
 	healthMod    healthhost.Layer      // the Health module, nil without it (health_layer.go)
+	execPools    execpoolhost.Layer    // the execution pools module, nil without it (execpool_layer.go)
 	recOpts      recordingOptions      // Options' recording knobs, for the module's Host
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
@@ -547,7 +562,8 @@ func New(o Options) *Service {
 	s.modelPickRoutes()
 	s.lastGoodRoutes()      // execution_lastgood.go
 	s.executionRoutes()     // execution_routes.go
-	s.executionPoolRoutes() // execution_pools_routes.go
+	s.executionPoolRoutes() // execpool_layer.go
+	s.entityLinksRoutes()   // entity_links.go
 	s.agentArchiveRoutes()
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()
@@ -556,13 +572,15 @@ func New(o Options) *Service {
 	s.alwaysRoutes()
 	s.infoAccessRoutes()
 	s.trackRoutes()
-	s.captureRoutes() // captures.go: quick capture
+	s.captureRoutes()      // captures.go: quick capture
+	s.notificationRoutes() // notifications_log.go: unified notification log
 	s.healthTellRoutes()
 	s.undeliveredRoutes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
 	s.ruleSuggestionRoutes()
 	s.northStarRoutes()
+	s.selfCheckRoutes()
 	s.urgentCallRoutes() // urgent_call.go
 	s.attentionRoutes()  // attention.go
 	s.reporterRoutes()
@@ -627,6 +645,7 @@ func New(o Options) *Service {
 	s.historyRoutes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
 	s.modelConfigRoutes()
+	s.purposeHealthRoutes()
 	s.modelProfileRoutes()
 	s.launcherRoutes()
 	s.machineLauncherRoutes()
@@ -1321,8 +1340,6 @@ func (s *Service) UserSpoke(ctx context.Context, r SessionRef) {
 }
 
 func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) {
-	s.rememberTaskCloseExcerpt(r, text)
-	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
 	s.userSpokeMessage(ctx, r, text, "")
 }
 
@@ -1356,7 +1373,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	if s.suggestDrop(r.MachineID, r.SessionID) { // a message went in: its suggestion is spent (suggest_next.go)
+	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID)
@@ -1493,6 +1510,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
 	s.todosSessionsChanged(ctx, d)
+	s.rulebookViewsListed(ctx, d) // views waiting for this computer to connect again (rulebook_materialize.go)
 	s.taskSpacesSessionsChanged(ctx, d)
 	s.todoRunsChanged(d.MachineID) // a to-do's view may file it elsewhere now (todo_view_push.go)
 	s.taskStageSessions(ctx, d)

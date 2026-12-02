@@ -18,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.serialization.json.int
 import persona.core.contracts.api.AssistantConfig
+import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
@@ -239,5 +240,33 @@ class AssistantSetupTest {
 
         val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
         assertFalse("orchestration_policy" in emptyUpdate)
+    }
+
+    @Test fun integrationsV2DistinguishesTrueFalseAndMissingOlderHub() {
+        val olderHub = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(olderHub.integrationsV2)
+        assertFalse(olderHub.unifiedIntegrationsEnabled)
+
+        val explicitNull = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("integrations_v2", JsonNull) })
+        assertNull(explicitNull.integrationsV2)
+        assertFalse(explicitNull.unifiedIntegrationsEnabled)
+
+        val enabled = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("integrations_v2", true) })
+        assertEquals(true, enabled.integrationsV2)
+        assertTrue(enabled.unifiedIntegrationsEnabled)
+
+        val optedOut = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("integrations_v2", false) })
+        assertEquals(false, optedOut.integrationsV2)
+        assertFalse(optedOut.unifiedIntegrationsEnabled)
+
+        assertFalse("sparse update omits integrations_v2",
+            "integrations_v2" in JsonCodec.encodeToJsonElement(AssistantConfigUpdate(timezone = "UTC")).jsonObject)
+        val writeOff = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(integrationsV2 = false)).jsonObject
+        assertEquals(setOf("integrations_v2"), writeOff.keys)
+        assertEquals(false, writeOff.getValue("integrations_v2").jsonPrimitive.boolean)
+
+        assertFalse(AssistantSnapshot(integrationsV2 = null).unifiedIntegrationsEnabled)
+        assertFalse(AssistantSnapshot(integrationsV2 = false).unifiedIntegrationsEnabled)
+        assertTrue(AssistantSnapshot(integrationsV2 = true).unifiedIntegrationsEnabled)
     }
 }

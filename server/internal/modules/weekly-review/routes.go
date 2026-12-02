@@ -1,7 +1,9 @@
 package weeklyreview
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -49,7 +51,65 @@ func (s *service) getRoute(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
 		return
 	}
-	apierr.WriteJSON(w, review)
+	newest, err := s.newestReady(r.Context(), id)
+	if err != nil {
+		s.logf("read the index: %v", err)
+	}
+	apierr.WriteJSON(w, s.withMeeting(r.Context(), review, newest, nil))
+}
+
+// pickBodyMax bounds a meeting pick.
+const pickBodyMax = 1 << 10
+
+// POST /api/v1/weekly-reviews/{id}/meeting: the owner's pick for the review's meeting (WeeklyReviewMeetingPick). It
+// answers the review as a client reads it; 404 for no such review, 409 for one not ready or a time no longer free (the
+// client reads the review again for the times free now), 400 for anything else.
+func (s *service) meetingRoute(w http.ResponseWriter, r *http.Request) {
+	if !fullRole(w, r) {
+		return
+	}
+	if s.port == nil {
+		unavailable(w)
+		return
+	}
+	id := assistantwire.WeeklyReviewID(r.PathValue("id"))
+	if !idPattern.MatchString(string(id)) {
+		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, pickBodyMax))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			apierr.Write(w, http.StatusRequestEntityTooLarge, i18n.Err("http-status.too_large"))
+			return
+		}
+		apierr.Write(w, http.StatusBadRequest, errPickInvalid)
+		return
+	}
+	var pick assistantwire.WeeklyReviewMeetingPick
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pick); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		apierr.Write(w, http.StatusBadRequest, errPickInvalid)
+		return
+	}
+	review, err := s.pick(r.Context(), id, pick)
+	switch {
+	case errors.Is(err, errReviewNotFound):
+		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
+	case errors.Is(err, errMeetingNotReady):
+		apierr.Write(w, http.StatusConflict, i18n.Err("weekly-review.meeting_not_ready"))
+	case errors.Is(err, errSlotGone):
+		apierr.Write(w, http.StatusConflict, i18n.Err("weekly-review.meeting_slot_gone"))
+	case errors.Is(err, errPickInvalid):
+		apierr.Write(w, http.StatusBadRequest, err)
+	case err != nil:
+		s.logf("meeting %s: %v", id, err)
+		unavailable(w)
+	default:
+		apierr.WriteJSON(w, review)
+	}
 }
 
 // POST /api/v1/weekly-reviews: prepare the review of the last seven days now. It answers 202 at once with the review

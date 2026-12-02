@@ -114,6 +114,11 @@ data class AssistantConfig(
      * `guided` (default) or `model_led`; null from a hub before it.
      */
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
+    /**
+     * Unified Integrations & Extensions (`integrations_v2` on `GET` / `PUT /api/v1/assistant`, #14802 / #17954):
+     * modern hubs report `true` by default (or `false` when opted out); null from an older hub that omits it.
+     */
+    @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
 ) {
     /** Whether the main conversation folds its background rounds: on unless turned off, also on a hub that omits it. */
     val backgroundFolded: Boolean get() = mainBackgroundFolded ?: true
@@ -133,6 +138,9 @@ data class AssistantConfig(
     /** The task orchestration policy in effect, or null when absent/blank on an older hub (#18766). */
     val effectiveOrchestrationPolicy: OrchestrationPolicy?
         get() = orchestrationPolicy?.takeUnless { it.wire.isBlank() }
+
+    /** Whether unified Integrations & Extensions is active; safely degrades to false when omitted by an older hub. */
+    val unifiedIntegrationsEnabled: Boolean get() = integrationsV2 == true
 }
 
 /**
@@ -187,6 +195,8 @@ data class AssistantConfigUpdate(
     @SerialName("memory_dreaming") val memoryDreaming: Boolean? = null,
     /** Task orchestration policy (`guided` / `model_led`, #18766). */
     @SerialName("orchestration_policy") val orchestrationPolicy: OrchestrationPolicy? = null,
+    /** Unified Integrations & Extensions toggle (`integrations_v2`, #14802); null leaves the setting unchanged. */
+    @SerialName("integrations_v2") val integrationsV2: Boolean? = null,
 ) {
     companion object {
         const val CLEAR_MAIN = "-"

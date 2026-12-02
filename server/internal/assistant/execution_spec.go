@@ -83,6 +83,9 @@ type execDecl struct {
 	// claudeOAuthManaged names managed Claude channels with no stored API key or env credentials (profile-bound OAuth
 	// sign-in), which cannot share a private profile directory across channels on resume.
 	claudeOAuthManaged map[string]bool
+	// channelNotLoggedIn tracks (machine -> native channel -> true) for native channels in the neutral not_logged_in
+	// state. Installed runtimes stay in mr.Runtimes so managed channels on the same computer remain 100% allowed.
+	channelNotLoggedIn map[string]map[string]bool
 }
 
 // alias is the launcher called name as an alias; false when there is none.
@@ -245,12 +248,19 @@ func channelModels(models []proto.ProviderModel, protocol proto.WireProtocol) []
 			}
 			continue
 		}
-		efforts := m.Efforts
-		if len(m.AllEfforts) > 0 {
-			efforts = m.AllEfforts
+		cm := proto.ChannelModel{Canonical: m.ID, Name: m.Name,
+			ContextWindow: m.ContextWindow, MaxOutputTokens: m.MaxOutputTokens}
+		if m.NoEffort {
+			cm.EffortWire = &proto.EffortWire{Via: proto.EffortNone}
+		} else {
+			efforts := m.Efforts
+			if len(m.AllEfforts) > 0 {
+				efforts = m.AllEfforts
+			}
+			cm.Efforts = slices.Clone(efforts)
+			cm.DefaultEffort = m.DefaultEffort
 		}
-		out = append(out, proto.ChannelModel{Canonical: m.ID, Name: m.Name, Efforts: slices.Clone(efforts),
-			DefaultEffort: m.DefaultEffort, ContextWindow: m.ContextWindow, MaxOutputTokens: m.MaxOutputTokens})
+		out = append(out, cm)
 	}
 	for i := range out {
 		extra, ok := suffixed[out[i].Canonical]
@@ -263,6 +273,9 @@ func channelModels(models []proto.ProviderModel, protocol proto.WireProtocol) []
 			out[i].DefaultEffort = variantDefaultEffort(out[i].Efforts)
 		}
 		if protocol != "" {
+			if out[i].EffortWire != nil && out[i].EffortWire.Via == proto.EffortNone {
+				out[i].EffortWire = nil
+			}
 			out[i].Edges = []proto.ChannelEdge{{Protocol: protocol, Tier: synthesizedEdgeTier(protocol, out[i]), EffortVia: proto.EffortModelSuffix}}
 		} else {
 			out[i].EffortWire = &proto.EffortWire{Via: proto.EffortModelSuffix}
@@ -616,6 +629,10 @@ func (d execDecl) judgeMachine(v *execVerdict, ch proto.ChannelSupply, label, ma
 	}
 	if !hasRuntime {
 		v.add(proto.ReasonRuntimeNotReady, "runtime", i18n.Args{"runtime": v.spec.Runtime, "machine": name})
+		return
+	}
+	if ch.Kind == proto.ChannelNative && d.channelNotLoggedIn[machine][ch.Name] {
+		v.add(proto.ReasonChannelNotLoggedIn, "channel", i18n.Args{"runtime": v.spec.Runtime, "channel": label, "machine": name})
 		return
 	}
 	if !hasChannel {

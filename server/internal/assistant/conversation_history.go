@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -23,6 +25,18 @@ const (
 	historyOfflineProbeInterval = 10 * time.Minute
 	historyPersistTimeout       = 15 * time.Second
 	historyUpgradeTimeout       = 10 * time.Second
+	// historySharedReadTimeout bounds a source page read shared by several readers: it outlives the reader that
+	// started it (the others still wait for it) but never the hub's own 30 s request deadline.
+	historySharedReadTimeout = 25 * time.Second
+	// historyStoreWait is how long a source read waits for its page to be stored before it answers anyway. A store is
+	// usually a few milliseconds and the reader then finds the page in the database as before; a slow one (full-text
+	// upgrades read one by one from a busy node) finishes behind the answer.
+	historyStoreWait = 300 * time.Millisecond
+	// historyDurableReadTimeout bounds one durable read made while a reader waits (a page, a user-input index, a
+	// handoff). The database answers these in milliseconds; when it does not (a bad plan, a stalled disk) the reader
+	// goes on to the source, which has the same lines, instead of spending the hub's whole 29.5 s deadline there and
+	// then reaching the node with no time left (#19453).
+	historyDurableReadTimeout = 5 * time.Second
 )
 
 var errHistoryGenerationUnavailable = errors.New("runtime did not provide a history generation")
@@ -43,6 +57,34 @@ type conversationHistoryBook struct {
 	changes, checked map[searchKey]uint64
 	probed           map[searchKey]time.Time
 	retry            map[searchKey]historyRetry
+	// reads shares one source read among identical page requests in flight (historySharedRead); persisting is the
+	// conversations whose fetched page is being stored behind a reader's answer (historyRememberLater).
+	reads      singleflight.Group
+	persisting map[searchKey]bool
+	// remembered, when set (tests), is told each time a background store ends.
+	remembered func(searchKey, error)
+	// durableRead, when set (tests), replaces historyDurableReadTimeout.
+	durableRead time.Duration
+}
+
+// historyDurableRead bounds a durable read made on a waiting reader's behalf (historyDurableReadTimeout). A read
+// that runs out of it fails like any database error, and every caller then reads the source with the time left.
+func (s *Service) historyDurableRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	s.history.mu.Lock()
+	limit := s.history.durableRead
+	s.history.mu.Unlock()
+	if limit <= 0 {
+		limit = historyDurableReadTimeout
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
+// historyDurableReadFailed logs a durable read that ran out of its own bound while the reader still had time: the
+// database, not the reader, was slow, and the answer comes from the source instead.
+func (s *Service) historyDurableReadFailed(ctx, read context.Context, h *db.ConversationHistory, what string, err error) {
+	if ctx.Err() == nil && read.Err() != nil {
+		s.logf("assistant: durable history %s for %s/%s took over its bound: %v; reading the source", what, h.MachineID, h.SessionID, err)
+	}
 }
 
 func (s *Service) historyNow() time.Time {
@@ -80,6 +122,22 @@ func withoutLiveHistoryRead(ctx context.Context) context.Context {
 func liveHistoryRead(ctx context.Context) bool {
 	v, _ := ctx.Value(liveHistoryReadKey{}).(bool)
 	return v
+}
+
+type frozenSegmentReadKey struct{}
+
+type frozenSegmentSpec struct {
+	history string
+	end     int
+}
+
+func withFrozenSegmentRead(ctx context.Context, history string, end int) context.Context {
+	return context.WithValue(ctx, frozenSegmentReadKey{}, frozenSegmentSpec{history: history, end: end})
+}
+
+func frozenSegmentRead(ctx context.Context) (frozenSegmentSpec, bool) {
+	v, ok := ctx.Value(frozenSegmentReadKey{}).(frozenSegmentSpec)
+	return v, ok && v.history != "" && v.end > 0
 }
 
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
@@ -161,6 +219,9 @@ type historyPage struct {
 	StrictRead     bool         `json:"strict_read,omitempty"`
 	// Partial marks missing coverage, incomplete payloads or an uncertain offline end.
 	Partial bool `json:"partial,omitempty"`
+	// Fallback marks durable history served when the machine is offline or the live source read failed.
+	// The page may lag behind live items.
+	Fallback bool `json:"fallback,omitempty"`
 }
 
 // historyCall covers both manager-internal reads and hub-proxied node calls. It
@@ -268,9 +329,22 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		if c, ok := s.historySession(ctx, machine, p.SessionID); ok {
 			fresh = c.Rev > 0 && h.Revision == c.Rev && !s.historyDirty(searchKey{machine, p.SessionID})
 		}
-		if h.TailSeq != nil {
-			if out, ok := s.historyPage(ctx, st, h, p, fresh || offline, offline); ok {
-				if offline {
+		frozenCovered := false
+		pageHistory := h
+		if frozen, ok := frozenSegmentRead(ctx); ok && h.History == frozen.history && conversationlog.Covers(h.Coverage, 0, frozen.end) {
+			// Retired frozen segments are immutable within [1..frozen.end] under their verified
+			// generation: serve straight from Postgres even if post-freeze bytes moved c.Rev or
+			// marked durable history dirty, avoiding live multi-megabyte JSONL re-parses on the node.
+			fresh = true
+			frozenCovered = true
+			copied := *h
+			end := frozen.end
+			copied.TailSeq = &end
+			pageHistory = &copied
+		}
+		if pageHistory.TailSeq != nil {
+			if out, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
+				if offline && !frozenCovered {
 					out = partialHistoryPage(out)
 				}
 				return out, true, nil
@@ -284,8 +358,8 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 	if c, known := s.historySession(ctx, machine, p.SessionID); known {
 		sourceRevision = c.Rev
 	}
-	var source historyPage
-	if err := s.historySource(ctx, machine, DeviceSessionItems, params, &source); err != nil {
+	source, err := s.historySharedRead(ctx, machine, params)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, true, ctx.Err()
 		}
@@ -302,8 +376,10 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 		}
 		return nil, true, err
 	}
-	if err := s.historyRemember(ctx, st, machine, p.SessionID, h, p, source, sourceRevision); err != nil && !errors.Is(err, errHistoryGenerationUnavailable) {
-		s.logf("assistant: persist history page: %v", err)
+	select {
+	case <-s.historyRememberLater(ctx, st, machine, p.SessionID, h, p, source, sourceRevision):
+	case <-time.After(historyStoreWait):
+	case <-ctx.Done():
 	}
 	if p.FoldWork && p.After == nil && p.Through == nil {
 		if p.Before == nil || *p.Before <= 0 {
@@ -319,12 +395,93 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 	return out, true, err
 }
 
+// historySharedRead reads a page from the source once for every identical request in flight. The web, the phone and
+// a second tab open on one active conversation ask for its newest page at the same moment; each used to read it from
+// the node separately. The read is detached from the reader that started it so the others can still use it, bounded by
+// historySharedReadTimeout, and every reader still gives up at its own deadline. A reader whose context routes the read
+// differently (a logical conversation's physical source) shares only with readers routed the same way.
+func (s *Service) historySharedRead(ctx context.Context, machine string, params map[string]any) (historyPage, error) {
+	var page historyPage
+	key, err := json.Marshal(struct {
+		Machine string         `json:"m"`
+		Logical bool           `json:"l,omitempty"`
+		Only    bool           `json:"o,omitempty"`
+		Params  map[string]any `json:"p"`
+	}{machine, ctx.Value(logicalSourceKey{}) != nil, ctx.Value(logicalHistoryOnlyKey{}) != nil, params})
+	if err != nil {
+		return page, s.historySource(ctx, machine, DeviceSessionItems, params, &page)
+	}
+	shared := s.history.reads.DoChan(string(key), func() (any, error) {
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historySharedReadTimeout)
+		defer cancel()
+		if runCtx := s.runCtx(); runCtx.Done() != nil {
+			stop := context.AfterFunc(runCtx, cancel)
+			defer stop()
+		}
+		var raw json.RawMessage
+		err := s.historySource(readCtx, machine, DeviceSessionItems, params, &raw)
+		return raw, err
+	})
+	select {
+	case <-ctx.Done():
+		return page, ctx.Err()
+	case r := <-shared:
+		if r.Err != nil {
+			return page, r.Err
+		}
+		// Every reader decodes its own copy: the answer is folded and stripped per request afterwards.
+		err := json.Unmarshal(r.Val.(json.RawMessage), &page)
+		return page, err
+	}
+}
+
+// historyRememberLater stores a page a reader fetched from the source in the background and returns a channel closed
+// when the store ends; the reader waits for it at most historyStoreWait. Storing can take most of
+// historyPersistTimeout (up to 16 full-text upgrades read one by one from the node, a check page, then the write), and
+// an active conversation's durable copy is behind on every read: an 80 MB transcript's newest page used to answer in
+// 10–30 s, past the hub's 30 s deadline. One store per conversation runs at a time; a page arriving while one runs is
+// left to the background sweep, which reads only what the database does not have.
+func (s *Service) historyRememberLater(ctx context.Context, st conversationHistoryStore, machine, sid string, previous *db.ConversationHistory, p historyParams, page historyPage, revision int64) <-chan struct{} {
+	ended := make(chan struct{})
+	k := searchKey{machine, sid}
+	s.history.mu.Lock()
+	if s.history.persisting[k] {
+		s.history.mu.Unlock()
+		s.historyWake()
+		close(ended)
+		return ended
+	}
+	if s.history.persisting == nil {
+		s.history.persisting = map[searchKey]bool{}
+	}
+	s.history.persisting[k] = true
+	done := s.history.remembered
+	s.history.mu.Unlock()
+	page.Items = slices.Clone(page.Items) // the reader folds and strips its copy while this one is stored
+	ctx = context.WithoutCancel(ctx)      // historyRemember bounds itself and stops with the service
+	go func() {
+		defer close(ended)
+		err := s.historyRemember(ctx, st, machine, sid, previous, p, page, revision)
+		if err != nil && !errors.Is(err, errHistoryGenerationUnavailable) {
+			s.logf("assistant: persist history page: %v", err)
+		}
+		s.history.mu.Lock()
+		delete(s.history.persisting, k)
+		s.history.mu.Unlock()
+		if done != nil {
+			done(k, err)
+		}
+	}()
+	return ended
+}
+
 func partialHistoryPage(raw json.RawMessage) json.RawMessage {
 	var page historyPage
 	if json.Unmarshal(raw, &page) != nil {
 		return raw
 	}
 	page.Partial = true
+	page.Fallback = true
 	out, err := json.Marshal(page)
 	if err != nil {
 		return raw
@@ -407,8 +564,11 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	case p.Turns > 0:
 		limit = 2000
 	}
-	rows, err := st.ConversationItems(ctx, h.MachineID, h.SessionID, h.History, from, through, limit, newest)
+	read, cancel := s.historyDurableRead(ctx)
+	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, from, through, limit, newest)
+	cancel()
 	if err != nil {
+		s.historyDurableReadFailed(ctx, read, h, "page", err)
 		return nil, false
 	}
 	windowRows := rows
@@ -520,12 +680,15 @@ func (s *Service) historyUserInputs(ctx context.Context, st conversationHistoryS
 		useCompact = p.MetaOnly && !p.Highlights
 	)
 	after := 0
+	read, cancel := s.historyDurableRead(ctx) // one bound for every batch: the reader waits for all of them
+	defer cancel()
 	for batch := 0; after < end; batch++ {
 		if batch >= maxBatches {
 			return nil, false
 		}
-		rows, err := st.ConversationItems(ctx, h.MachineID, h.SessionID, h.History, after, end, batchLimit, false)
+		rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, after, end, batchLimit, false)
 		if err != nil {
+			s.historyDurableReadFailed(ctx, read, h, "user inputs", err)
 			return nil, false
 		}
 		if len(rows) == 0 {
@@ -696,8 +859,11 @@ func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStor
 	if partial && !allowPartial {
 		return nil, false
 	}
-	rows, err := st.ConversationItems(ctx, h.MachineID, h.SessionID, h.History, 0, *h.TailSeq, 500, true)
+	read, cancel := s.historyDurableRead(ctx)
+	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, 0, *h.TailSeq, 500, true)
+	cancel()
 	if err != nil {
+		s.historyDurableReadFailed(ctx, read, h, "handoff", err)
 		return nil, false
 	}
 	result := mainHandoff{Summary: h.Summary, Partial: partial}

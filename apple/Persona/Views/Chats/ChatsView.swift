@@ -288,10 +288,11 @@ nonisolated enum AgentFilter: String, CaseIterable, Identifiable, Sendable {
     }
     /// A muted agent that is working or finished unread is not counted or listed under Unread / Working (it sits under
     /// Muted); one that needs you still is, the same as the list's order (`AgentListOrder.rank`).
-    func matches(_ s: Session, muted: Bool = false) -> Bool {
+    func matches(_ s: Session, muted: Bool = false, hideAgentIntroducedUnread: Bool = false) -> Bool {
         if let source { return s.source == source }
         if self == .backgroundWaiting { return s.waitsInBackground && !muted }
         guard let state else { return true }
+        if self == .unread && hideAgentIntroducedUnread && s.isAgentIntroduced { return false }
         // One that only waits in the background is not Working (#6045).
         return s.countedState == state && (state == .needsYou || !muted)
     }
@@ -972,6 +973,8 @@ private struct AgentsList: View {
     @State private var startingWorktree: HostWorkspace?
     @State private var startingProject: AgentProjectFolder?
     @State private var renamingWorktree: HostWorkspace?
+    /// The Orca worktree whose Delete Worktree… sheet is open (#17056).
+    @State private var deletingWorktree: WorktreeDeletionTarget?
     /// iPhone Duo's bars down the side: the shell's bar is the side rail, and the list needs no room for it at its top.
     @Environment(\.shellRailEdge) private var railEdge
     static let emptyMessage = String(localized: "Start an agent on any of your computers, then follow it live and take over from your phone.")
@@ -1072,6 +1075,8 @@ private struct AgentsList: View {
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State private var kept = Set<SessionKey>()
+    /// Per-visit inline toggle inside Unread to temporarily reveal hidden agent-introduced sessions.
+    @State private var showHiddenAgentIntroduced = false
     @State private var expandedQuiet = Set<String>()
     @State private var expandedIdle = Set<String>()
     /// The agents whose Subtasks are open (`CodexTasks`), and, searching, those whose found subtasks were folded.
@@ -1191,7 +1196,9 @@ private struct AgentsList: View {
                      pinnedOnly: pinnedOnly, showEmptyWorkspaces: showEmptyWorkspaces, hub: hubFilter, multiHub: model.isMultiHub, kept: kept,
                      held: model.heldInList, heldJustFinished: model.heldJustFinished, heldSeen: heldSeen, preferences: preferences,
                      pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
-                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders)
+                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders,
+                     hideAgentIntroducedUnreadGroups: model.hideAgentIntroducedUnreadGroups,
+                     revealAgentIntroducedUnread: showHiddenAgentIntroduced)
     }
 
     private func listProjection() -> AgentListProjection {
@@ -1396,7 +1403,10 @@ private struct AgentsList: View {
         // update, so the list keeps its identity and state. `MainPagesStackTests` measures the page.
         observedAgentList(
             AnyView(agentList(base: base, filtered: filtered, unpinned: unpinned, pinnedAgents: pinnedAgents,
-                              needsYou: needsYou, unreadShown: unreadShown, active: active, quiet: quiet,
+                              needsYou: needsYou, unreadShown: unreadShown,
+                              agentIntroducedUnreadCount: projection.agentIntroducedUnreadCount,
+                              hiddenAgentIntroducedUnreadCount: projection.hiddenAgentIntroducedUnreadCount,
+                              active: active, quiet: quiet,
                               tree: tree, byHost: byHost, hasSearchResults: projection.hasSearchResults,
                               holdsSeen: !projection.heldSeen.isEmpty)),
             base: base, interactions: interactions, quiet: quiet, matching: matching, needsSeen: projection.needsSeen)
@@ -1426,7 +1436,8 @@ private struct AgentsList: View {
     // Opaque helper boundaries keep the same List/modifier tree while allowing
     // the minimum compiler to solve each expression independently.
     private func agentList(base: [Session], filtered: [Session], unpinned: [Session], pinnedAgents: [Session],
-                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], active: [SpaceGroup], quiet: [SpaceGroup],
+                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], agentIntroducedUnreadCount: Int, hiddenAgentIntroducedUnreadCount: Int,
+                           active: [SpaceGroup], quiet: [SpaceGroup],
                            tree: [RepoTree.Host], byHost: Bool, hasSearchResults: Bool, holdsSeen: Bool) -> some View {
         List {
             // The Sidebar layout (#6332): the pages and Persona's chats first, as the web sidebar has them over its Agents.
@@ -1486,16 +1497,10 @@ private struct AgentsList: View {
             if showingHighlights {
                 highlightsContent(base: base)
             } else {
-                if !needsYou.isEmpty && query.isEmpty {
-                    listSection {
-                        ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
-                    } header: {
-                        SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
-                            .searchTraceMark("needs")
-                            .modifier(NeedsAnchor(unified: unified))
-                    }
-                    .id(UnifiedSidebar.needsAnchor)
-                }
+                // By Status draws it after its Error section, in the phases' order (#19617); every other grouping first.
+                if grouping != .state { needsYouSection(needsYou) }
+
+                if quick == .unread && agentIntroducedUnreadCount > 0 { AgentIntroducedUnreadSection(count: agentIntroducedUnreadCount, hiddenCount: hiddenAgentIntroducedUnreadCount, showing: $showHiddenAgentIntroduced, selectedHub: selectedHub, compact: compact, floating: floating) }
 
                 if quick == .unread && !unreadShown.isEmpty {
                     Section {
@@ -1561,7 +1566,7 @@ private struct AgentsList: View {
                 } else if grouping == .direction {
                     directionSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .state {
-                    stateSections(unpinned.filter { $0.state.isLive })
+                    stateSections(unpinned.filter { $0.state.isLive }, needsYou: needsYou)
                 } else if grouping == .machine {
                     machineSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .app {
@@ -1741,6 +1746,7 @@ private struct AgentsList: View {
                 await model.refresh()
             }
         }
+        .modifier(DeleteWorktreePrompt(target: $deletingWorktree, catalog: workspaceCatalog))
         .confirmClose($closingSession)
         .confirmDeleteSession($deletingSession)
         .nodeActionPrompts()
@@ -1790,6 +1796,8 @@ private struct AgentsList: View {
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
         .onChange(of: matching) { _, now in kept.formUnion(now) }
+        .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
+        .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
         .onChange(of: query.isEmpty, initial: true) { _, empty in feed.searching = !empty }
         .onChange(of: grouping, initial: true) { _, mode in feed.recent = mode == .recent }
@@ -1889,7 +1897,8 @@ private struct AgentsList: View {
         Haptics.tap()
         storedHighlightsSelected = false
         quick = f
-        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0)) }.map(\.key))
+        if f != .unread { showHiddenAgentIntroduced = false }
+        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0), hideAgentIntroducedUnread: f == .unread && !showHiddenAgentIntroduced && model.hidesAgentIntroducedUnread(for: $0)) }.map(\.key))
         releaseSeenRows()
     }
 
@@ -2353,8 +2362,8 @@ private struct AgentsList: View {
     @ViewBuilder private func slotRowDrawn(_ s: Session, time: AgentTime?, context: Bool, inStateSection: Bool, cardLast: Bool?, showHost: Bool = false,
                                            pane: TabPanes.Role? = nil, open: Bool = false, highlightReason: String? = nil,
                                            highlightPinned: Bool = false, hideTodoTag: Bool = false, forHighlights: Bool = false) -> some View {
-        // herdr is where most agents run: only the others name their host
-        let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : $0 } : nil
+        // herdr is where most agents run: only the others name their host, by its name ("Orca", never `orca`, #17056)
+        let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : MachineEngine.displayName($0) } : nil
         let sideUnread = unreadSideSummary(for: s)
         let preferTab = model.prefersHerdrTabName(for: s)
         let pendingTitle = model.pendingAgentTitle(s.key)
@@ -3059,7 +3068,7 @@ private struct AgentsList: View {
         AgentRowMenu(key: s.key, pinned: model.isPinned(s.key), muted: model.isMuted(s), looping: s.loop != nil,
                      live: s.state.isLive, terminal: s.canTerminal, renamable: s.canRename, closable: s.canClose,
                      attachable: s.canAttach, deletable: s.canDelete,
-                     paneActions: NodeMenu.offersPaneActions(s), actions: rowActions)
+                     paneActions: NodeMenu.paneItems(s), actions: rowActions)
     }
     #endif
 
@@ -3071,15 +3080,17 @@ private struct AgentsList: View {
             let open: (HostWorkspace) -> Void = { target in
                 if target.key == worktree.workspace?.key { openWorktree(worktree) } else { openWorktree(target) }
             }
+            let hasChildren = workspaceCatalog.workspaces.contains { $0.parentKey == target.key }
             #if os(iOS)
-            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, handlers: rowActions,
+            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, hasChildren: hasChildren,
+                                handlers: rowActions,
                                 open: open, newSession: { startingWorktree = $0 }, newChild: { creatingChild = $0 },
-                                rename: { renamingWorktree = $0 }).equatable()
+                                rename: { renamingWorktree = $0 }, delete: { deletingWorktree = WorktreeDeletionTarget($0) }).equatable()
             #else
-            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent,
+            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, hasChildren: hasChildren,
                                 menus: direct.map(workspaceAgentMenu),
                                 open: open, newSession: { startingWorktree = $0 }, newChild: { creatingChild = $0 },
-                                rename: { renamingWorktree = $0 }).equatable()
+                                rename: { renamingWorktree = $0 }, delete: { deletingWorktree = WorktreeDeletionTarget($0) }).equatable()
             #endif
         }
     }
@@ -3154,11 +3165,27 @@ private struct AgentsList: View {
         return model.sessionLists.stateCounts?[filter] ?? 0
     }
 
+    /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
+    /// questions and approvals answered in place. Not while searching.
+    @ViewBuilder private func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
+        if !needsYou.isEmpty && query.isEmpty {
+            listSection {
+                ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+            } header: {
+                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                    .searchTraceMark("needs")
+                    .modifier(NeedsAnchor(unified: unified))
+            }
+            .id(UnifiedSidebar.needsAnchor)
+        }
+    }
+
     /// A section per phase (`AgentListOrder.section`), its rows by the view's rank; Idle starts folded, it is the long
     /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
     /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
-    /// ones need no word, the section says it.
-    @ViewBuilder private func stateSections(_ live: [Session]) -> some View {
+    /// ones need no word, the section says it. The Needs You section (`needsYouSection`) comes right after Error, as the
+    /// phases go (#19617): what stopped first, then what waits for the owner.
+    @ViewBuilder private func stateSections(_ live: [Session], needsYou: [AgentsNeedsYou.Row]) -> some View {
         let order = self.order
         let byRank = Dictionary(grouping: live, by: order.section)
         let buckets = Self.stateTitles.enumerated().map { i, t in (key: t.key, title: t.title, rows: byRank[i] ?? [], tint: t.tint) }
@@ -3187,6 +3214,7 @@ private struct AgentsList: View {
                 }
                 .listSectionSpacing(isFolded(id) ? .custom(0) : .default)
             }
+            if b.key == AgentPhaseSection.error.key { needsYouSection(needsYou) }
         }
     }
 
@@ -3254,7 +3282,7 @@ private struct AgentsList: View {
         .accessibilityIdentifier("agents.clearSeen")
     }
 
-    /// One section per todo, its agents ordered; agents opened by hand in the terminal go into "Started Manually", the other
+    /// One section per todo, its agents ordered; agents opened by hand (terminal or Orca) go into "Started Manually", the other
     /// unassigned ones into "Unassigned": each folded by default, open while one of them needs you or nothing is above it
     /// (`TodoAgentGroup.folded`), and listed while empty when nothing narrows the list, to say what it would hold (#6458).
     @ViewBuilder private func todoSections(_ live: [Session]) -> some View {
@@ -4961,15 +4989,24 @@ struct TimeBesideOrUnder<Words: View, Time: View>: View {
     }
 }
 
-/// Where an agent was opened (#2526): Lark Group (botmux; a tap opens its Feishu topic) or Terminal (herdr), each on its own
-/// tint. A small chip under the row's time, so the title keeps its whole line (#3043).
+/// Where an agent was opened (#2526): Lark Group (botmux; a tap opens its Feishu topic) or In a Tab (a terminal engine's
+/// pane), each on its own tint, or Desktop App (an Orca chat, #17056) as a neutral chip. A small chip under the row's
+/// time, so the title keeps its whole line (#3043).
 struct SourceLabel: View {
     var source: SessionSource
     var link: URL?
     @Environment(\.openURL) private var openURL
 
+    private var look: Chip.Look {
+        switch source {
+        case .feishu: .tint(Theme.sourceFeishu)
+        case .terminal: .tint(Theme.sourceTerminal)
+        case .desktop: .neutral
+        }
+    }
+
     var body: some View {
-        let chip = Chip(text: source.label, look: .tint(source == .feishu ? Theme.sourceFeishu : Theme.sourceTerminal), compact: true)
+        let chip = Chip(text: source.label, look: look, compact: true)
         if source == .feishu, let link {
             Button { openURL(link) } label: { chip }
                 .buttonStyle(.plain)
@@ -5761,7 +5798,7 @@ private struct RenameSpaceAlert: ViewModifier {
                     if let g = group { Task { await model.renameSpace(g, to: name) } }
                 }
             } message: {
-                Text(SpaceRenameForm.note(group))
+                if let note = SpaceRenameForm.note(group) { Text(note) }
             }
             .onChange(of: group?.id) { _, _ in name = group?.name ?? "" }
     }
@@ -5797,7 +5834,7 @@ private struct RenameSessionAlert: ViewModifier {
             } message: {
                 if let session {
                     if unified {
-                        Text(SessionRenameForm.unifiedNote)
+                        Text(SessionRenameForm.unifiedNote(session))
                     } else if SessionRenameForm.showsTab(session) {
                         Text(SessionRenameForm.tabNote(session))
                     }

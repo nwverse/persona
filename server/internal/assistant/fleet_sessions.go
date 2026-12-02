@@ -97,6 +97,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			// After its finished push is decided against the mark; held while its background work runs.
 			defer s.justMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 			s.turnEndSeen(machine, sess, now)
+			s.noteAgentSendReplyObserved(machine, sess, now)
 		case (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
 			(sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) &&
 			s.takeTaskAnswerRetry(machine, sess.SessionID):
@@ -128,6 +129,9 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	s.pruneGoneQuiet(machine)        // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
 	s.pruneGoneUpstream(machine, list)
 	s.observeIdleSessions(machine, list, connected)
+	if !connected.IsZero() {
+		s.reconcileAgentSendReplyWaits(machine, list, now)
+	}
 	s.fleetKeep(machine, list, connected, unsure, before, reconnected)
 	for _, ref := range a2aIdleRefs {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
@@ -144,7 +148,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.inOrder(func() { go s.registerInlineTurn(context.Background(), ref) })
 	}
 	for _, sess := range unsure {
-		go s.reconnectedTurnEnd(machine, sess)
+		go s.reconnectedTurnEnd(machine, sess, now)
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
 	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_presence.go, #6394)
@@ -189,7 +193,7 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time)
 // once its transcript shows that turn closed (turnEndOf): a node that started again may not know yet that a turn still
 // runs. Not closed or not read: no end. The next working → stopped edge is its end then, or the supervision sweep
 // takes up one that ended unheard (task_turns.go).
-func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session) {
+func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observedAt time.Time) {
 	items, read := s.lastTurnItems(context.Background(), machine, sess.SessionID)
 	if _, closed := turnEndOf(items); !read || !closed {
 		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(sess.SessionID))
@@ -199,6 +203,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session) {
 		return // no longer listed, or working again: that is its turn now
 	}
 	s.turnEndSeen(machine, sess, time.Now())
+	s.noteAgentSendReplyObserved(machine, sess, observedAt)
 	s.justMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 }
 
@@ -707,6 +712,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	}
 	s.decorateSubagents(context.Background(), machine, list)
 	s.decorateTodos(machine, list)
+	s.applySupervisedQuietUnread(machine, list)
 	for i := range list {
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
@@ -818,5 +824,74 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 			list[i].SetCompletedTodo(&proto.TodoRef{ID: l.TodoID, Title: l.Title, Cancelled: l.Cancelled})
 		}
 		list[i].Quiet = r.quiet[key]
+	}
+}
+
+func (s *Service) supervisedQuietUnreadEnabled() bool {
+	r := &s.fleet.rep
+	r.mu.RLock()
+	p := r.profile
+	r.mu.RUnlock()
+	if p != nil {
+		return p.SupervisedTasksQuietUnread
+	}
+	return s.supervisedTasksQuietUnread(context.Background())
+}
+
+// supervisedSessionDigested reports whether (machine, session) belongs to an assistant/leader-dispatched
+// supervised task under the opt-in supervised_tasks_quiet_unread mode and has not been replied to by the owner.
+func (s *Service) supervisedSessionDigested(machine, session string) bool {
+	if !s.supervisedQuietUnreadEnabled() || machine == "" || session == "" {
+		return false
+	}
+	key := [2]string{s.canonical(machine), session}
+	r := &s.fleet.rep
+	r.mu.RLock()
+	link, ok := r.links[key]
+	if !ok {
+		link, ok = r.completed[key]
+	}
+	r.mu.RUnlock()
+	if !ok || !link.Supervised {
+		return false
+	}
+	s.fleet.mu.Lock()
+	eng := s.fleet.engagement[key]
+	s.fleet.mu.Unlock()
+	if !eng.LastUserMsgAt.IsZero() && (link.LinkedAt.IsZero() || !eng.LastUserMsgAt.Before(link.LinkedAt)) {
+		return false
+	}
+	return true
+}
+
+// applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving
+// Needs you escalations, awaiting-reply questions, and sessions the owner personally replied to.
+func (s *Service) applySupervisedQuietUnread(mid string, list []proto.Session) {
+	if len(list) == 0 || !s.supervisedQuietUnreadEnabled() {
+		return
+	}
+	for i := range list {
+		row := &list[i]
+		if row.Assistant || row.SessionID == "" {
+			continue
+		}
+		if row.State == proto.StateNeedsYou || row.PendingInteractions > 0 || row.Status == proto.StatusBlocked || row.AwaitsReply {
+			continue
+		}
+		if !s.supervisedSessionDigested(mid, row.SessionID) {
+			continue
+		}
+		if row.State == proto.StateUnread {
+			row.State = proto.StateIdle
+		}
+		if row.Todo != nil {
+			t := *row.Todo
+			t.Supervised = true
+			row.Todo = &t
+		} else if ct := row.CompletedTodo(); ct != nil {
+			t := *ct
+			t.Supervised = true
+			row.SetCompletedTodo(&t)
+		}
 	}
 }

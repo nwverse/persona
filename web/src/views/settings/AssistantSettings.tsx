@@ -55,6 +55,11 @@ interface AssistantState extends AgentAutoNamingState {
   launcher?: string;
   cwd?: string;
   timezone?: string;
+  /** Effective legacy values, still persisted by the hub; their defaults are true, 55, 24 and true. */
+  cache_keepalive?: boolean;
+  cache_keepalive_minutes?: number;
+  cache_keepalive_max?: number;
+  work_guide?: boolean;
   /** Only once saved here (or in the app); `notes_effective` is what Persona is told (hub.json's otherwise). */
   notes?: string;
   notes_effective?: string;
@@ -162,8 +167,9 @@ const SUPERVISION_MODES = ["all", "outcomes", "off"] as const;
 const LEGACY_SUPERVISION_MODES = ["all", "off"] as const;
 const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
-  "delivery-gate", "orchestration-policy", "claude-interactive",
+  "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
 ]);
+const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: true, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 
 /** The automatic supervision mode a hub answered: its mode, else its older switch read as all / off, else none. */
 function supervisionModeOf(info: Pick<AssistantState, "auto_supervision_mode" | "auto_supervision_messages"> | null | undefined): string | undefined {
@@ -424,6 +430,36 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
+  const [restoreBusy, setRestoreBusy] = useState<"cache" | "work" | null>(null);
+  // The permanent controls were removed, not the persisted behavior. Offer only the non-default values a way back.
+  const restoreAdvancedDefault = async (kind: "cache" | "work") => {
+    if (!info || restoreBusy) return;
+    const patch = kind === "cache" ? CACHE_KEEPALIVE_DEFAULTS : { work_guide: true, expected_work_guide: info.work_guide };
+    setRestoreBusy(kind);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      const confirmed = kind === "cache"
+        ? r.cache_keepalive === CACHE_KEEPALIVE_DEFAULTS.cache_keepalive
+          && r.cache_keepalive_minutes === CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes
+          && r.cache_keepalive_max === CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max
+        : r.work_guide === true;
+      if (r.manager !== manager || !confirmed) throw new Error(t("settings-assistantsettings.restore_unconfirmed"));
+      setInfo((i) => i ? {
+        ...i,
+        ...(kind === "cache" ? {
+          cache_keepalive: r.cache_keepalive,
+          cache_keepalive_minutes: r.cache_keepalive_minutes,
+          cache_keepalive_max: r.cache_keepalive_max,
+        } : { work_guide: r.work_guide }),
+      } : i);
+      void refreshAssistant().catch(() => {});
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setRestoreBusy(null);
+    }
+  };
+
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
   const setOwnerApproval = async (field: "owner_reply_approval" | "persistent_owner_action_cards", on: boolean) => {
     const before = info;
@@ -625,13 +661,19 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
+  const cacheKeepaliveCustomized = info?.cache_keepalive === false ||
+    (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes) ||
+    (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
+  const workGuideCustomized = info?.work_guide === false;
   const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
     typeof info?.supervision_triage === "boolean" || typeof info?.delivery_gate === "string" ||
-    typeof info?.orchestration_policy === "string" || typeof info?.claude_interactive === "boolean";
+    typeof info?.orchestration_policy === "string" || typeof info?.claude_interactive === "boolean" ||
+    cacheKeepaliveCustomized || workGuideCustomized;
   const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
     (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true ||
     (typeof info?.delivery_gate === "string" && info.delivery_gate !== "merged") ||
-    (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "guided") || info?.claude_interactive === true;
+    (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "guided") || info?.claude_interactive === true ||
+    cacheKeepaliveCustomized || workGuideCustomized;
 
   if (!info && !error) return <Loading />;
 
@@ -808,63 +850,89 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       )}
 
       {hasAdvancedAutomation && info && (
-        <Group anchor="advanced-automation">
+        <div data-settings-group="advanced-automation">
           <Disclosure
             title={t("settings-assistantsettings.advanced_automation")}
             badge={advancedAutomationCustomized ? t("settings-assistantsettings.advanced_automation_customized") : undefined}
             open={advancedOpen}
             onToggle={() => setAdvancedOpen((open) => !open)}
           >
-            {typeof info.main_supervises_own_tasks === "boolean" && (
-              <Row anchor="main-supervises" label={t("settings-assistantsettings.main_supervises")} hint={t("settings-assistantsettings.main_supervises_hint")} wrapHint>
-                <Switch on={info.main_supervises_own_tasks} onChange={(on) => void setAgents({ main_supervises_own_tasks: on })} disabled={agentsBusy} label={t("settings-assistantsettings.main_supervises")} />
-              </Row>
-            )}
-            {supervisionMode !== undefined && (
-              <Row label={t("settings-assistantsettings.auto_supervision_mode")} hint={t("settings-assistantsettings.auto_supervision_mode_hint")} wrapHint stackOnNarrow anchor="auto-supervision-mode">
-                <select aria-label={t("settings-assistantsettings.auto_supervision_mode")} value={supervisionMode}
-                  disabled={info.manager !== manager || supervisionBusy}
-                  className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
-                  onChange={(e) => void setSupervisionMode(e.target.value)}>
-                  {!supervisionChoices.includes(supervisionMode) && <option value={supervisionMode} disabled>{supervisionMode}</option>}
-                  {supervisionChoices.map((m) => <option key={m} value={m}>{t(`settings-assistantsettings.auto_supervision_mode_${m}`)}</option>)}
-                </select>
-              </Row>
-            )}
-            {typeof info.supervision_triage === "boolean" && (
-              <Row label={t("settings-assistantsettings.supervision_triage")} hint={t("settings-assistantsettings.supervision_triage_hint")} wrapHint anchor="supervision-triage">
-                <Switch on={info.supervision_triage} onChange={(on) => void setSupervisionTriage(on)} disabled={info.manager !== manager || supervisionTriageBusy} label={t("settings-assistantsettings.supervision_triage")} />
-              </Row>
-            )}
-            {typeof info.delivery_gate === "string" && (
-              <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
-                <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
-                  disabled={info.manager !== manager || deliveryBusy}
-                  className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
-                  onChange={(e) => void setDeliveryGate(e.target.value)}>
-                  {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>}
-                  {DELIVERY_GATES.map((gate) => <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>)}
-                </select>
-              </Row>
-            )}
-            {typeof info.orchestration_policy === "string" && (
-              <Row label={t("settings-assistantsettings.orchestration_policy")} hint={t("settings-assistantsettings.orchestration_policy_hint")} wrapHint stackOnNarrow anchor="orchestration-policy">
-                <select aria-label={t("settings-assistantsettings.orchestration_policy")} value={info.orchestration_policy}
-                  disabled={info.manager !== manager || orchestrationBusy}
-                  className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
-                  onChange={(e) => void setOrchestrationPolicy(e.target.value)}>
-                  {!(ORCHESTRATION_POLICIES as readonly string[]).includes(info.orchestration_policy) && <option value={info.orchestration_policy} disabled>{info.orchestration_policy}</option>}
-                  {ORCHESTRATION_POLICIES.map((policy) => <option key={policy} value={policy}>{t(`settings-assistantsettings.orchestration_policy_${policy}`)}</option>)}
-                </select>
-              </Row>
-            )}
-            {typeof info.claude_interactive === "boolean" && (
-              <Row anchor="claude-interactive" label={t("settings-assistantsettings.claude_interactive")} hint={t("settings-assistantsettings.claude_interactive_footer")} wrapHint stackOnNarrow>
-                <Switch on={info.claude_interactive} onChange={(on) => void setInteractive(on)} disabled={interactiveBusy} label={t("settings-assistantsettings.claude_interactive")} />
-              </Row>
-            )}
+            <Group>
+              {typeof info.main_supervises_own_tasks === "boolean" && (
+                <Row anchor="main-supervises" label={t("settings-assistantsettings.main_supervises")} hint={t("settings-assistantsettings.main_supervises_hint")} wrapHint>
+                  <Switch on={info.main_supervises_own_tasks} onChange={(on) => void setAgents({ main_supervises_own_tasks: on })} disabled={agentsBusy} label={t("settings-assistantsettings.main_supervises")} />
+                </Row>
+              )}
+              {supervisionMode !== undefined && (
+                <Row label={t("settings-assistantsettings.auto_supervision_mode")} hint={t("settings-assistantsettings.auto_supervision_mode_hint")} wrapHint stackOnNarrow anchor="auto-supervision-mode">
+                  <select aria-label={t("settings-assistantsettings.auto_supervision_mode")} value={supervisionMode}
+                    disabled={info.manager !== manager || supervisionBusy}
+                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    onChange={(e) => void setSupervisionMode(e.target.value)}>
+                    {!supervisionChoices.includes(supervisionMode) && <option value={supervisionMode} disabled>{supervisionMode}</option>}
+                    {supervisionChoices.map((m) => <option key={m} value={m}>{t(`settings-assistantsettings.auto_supervision_mode_${m}`)}</option>)}
+                  </select>
+                </Row>
+              )}
+              {typeof info.supervision_triage === "boolean" && (
+                <Row label={t("settings-assistantsettings.supervision_triage")} hint={t("settings-assistantsettings.supervision_triage_hint")} wrapHint anchor="supervision-triage">
+                  <Switch on={info.supervision_triage} onChange={(on) => void setSupervisionTriage(on)} disabled={info.manager !== manager || supervisionTriageBusy} label={t("settings-assistantsettings.supervision_triage")} />
+                </Row>
+              )}
+              {typeof info.delivery_gate === "string" && (
+                <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
+                  <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
+                    disabled={info.manager !== manager || deliveryBusy}
+                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    onChange={(e) => void setDeliveryGate(e.target.value)}>
+                    {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>}
+                    {DELIVERY_GATES.map((gate) => <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>)}
+                  </select>
+                </Row>
+              )}
+              {typeof info.orchestration_policy === "string" && (
+                <Row label={t("settings-assistantsettings.orchestration_policy")} hint={t("settings-assistantsettings.orchestration_policy_hint")} wrapHint stackOnNarrow anchor="orchestration-policy">
+                  <select aria-label={t("settings-assistantsettings.orchestration_policy")} value={info.orchestration_policy}
+                    disabled={info.manager !== manager || orchestrationBusy}
+                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    onChange={(e) => void setOrchestrationPolicy(e.target.value)}>
+                    {!(ORCHESTRATION_POLICIES as readonly string[]).includes(info.orchestration_policy) && <option value={info.orchestration_policy} disabled>{info.orchestration_policy}</option>}
+                    {ORCHESTRATION_POLICIES.map((policy) => <option key={policy} value={policy}>{t(`settings-assistantsettings.orchestration_policy_${policy}`)}</option>)}
+                  </select>
+                </Row>
+              )}
+              {typeof info.claude_interactive === "boolean" && (
+                <Row anchor="claude-interactive" label={t("settings-assistantsettings.claude_interactive")} hint={t("settings-assistantsettings.claude_interactive_footer")} wrapHint stackOnNarrow>
+                  <Switch on={info.claude_interactive} onChange={(on) => void setInteractive(on)} disabled={interactiveBusy} label={t("settings-assistantsettings.claude_interactive")} />
+                </Row>
+              )}
+              {cacheKeepaliveCustomized && (
+                <Row anchor="cache-keepalive" label={t("settings-assistantsettings.cache_keepalive")}
+                  hint={t("settings-assistantsettings.cache_keepalive_current", {
+                    state: t(info.cache_keepalive === false ? "settings-configuration.off" : "settings-configuration.on"),
+                    minutes: info.cache_keepalive_minutes ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes,
+                    max: info.cache_keepalive_max ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max,
+                  })}
+                  wrapHint stackOnNarrow>
+                  <Button size="sm" className="pointer-coarse:min-h-11" busy={restoreBusy === "cache"} disabled={info.manager !== manager}
+                    aria-label={`${t("settings-assistantsettings.restore_default")}: ${t("settings-assistantsettings.cache_keepalive")}`}
+                    onClick={() => void restoreAdvancedDefault("cache")}>
+                    {t("settings-assistantsettings.restore_default")}
+                  </Button>
+                </Row>
+              )}
+              {workGuideCustomized && (
+                <Row anchor="work-guide" label={t("settings-assistantsettings.work_guide")} hint={t("settings-configuration.off")} wrapHint stackOnNarrow>
+                  <Button size="sm" className="pointer-coarse:min-h-11" busy={restoreBusy === "work"} disabled={info.manager !== manager}
+                    aria-label={`${t("settings-assistantsettings.restore_default")}: ${t("settings-assistantsettings.work_guide")}`}
+                    onClick={() => void restoreAdvancedDefault("work")}>
+                    {t("settings-assistantsettings.restore_default")}
+                  </Button>
+                </Row>
+              )}
+            </Group>
           </Disclosure>
-        </Group>
+        </div>
       )}
       </SettingsChapter>
 

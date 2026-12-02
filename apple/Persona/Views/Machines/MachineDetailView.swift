@@ -336,7 +336,8 @@ struct MachineDetailView: View {
                 HStack(spacing: Theme.Space.s) {
                     Text("Engine").font(Theme.Font.body).lineLimit(1)
                     Spacer(minLength: Theme.Space.s)
-                    Text(machine.engineName).font(Theme.Font.body).foregroundStyle(.secondary).lineLimit(1)
+                    // A set of several engines set up on the web is named in full: "herdr + Orca + Paseo" (#17052).
+                    Text(machine.engineSummary).font(Theme.Font.body).foregroundStyle(.secondary).lineLimit(1)
                     ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, Theme.Space.l)
@@ -347,7 +348,7 @@ struct MachineDetailView: View {
             .accessibilityIdentifier("machine.engine")
             .card(padding: 0)
             Text(machine.engineHosts?.isEmpty == true ? String(localized: "Shows the desktop apps' sessions.")
-                 : String(localized: "Only sessions in the selected engine are shown."))
+                 : String(localized: "Only sessions in the engines this computer uses are shown."))
                 .font(Theme.Font.label).foregroundStyle(.secondary)
                 .padding(.horizontal, Theme.Space.xs)
         }

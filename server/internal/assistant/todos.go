@@ -114,6 +114,8 @@ type Todo struct {
 	// until judged, and again once it is reopened or one of its agents starts a new turn. Clients that do not know it
 	// show the todo as ever.
 	Check *TodoCheck `json:"check,omitempty"`
+	// ResultReport is an optional read projection for one completed turn waiting to be reported.
+	ResultReport *taskResultReport `json:"result_report,omitempty"`
 	// Thread: the chat thread the todo is bound to (#5279, todo_thread.go); nil while it has none.
 	Thread *TodoThread `json:"thread,omitempty"`
 	// Source: where the todo was asked for when that is another chat (#6146, todo_source.go): the outcome is told
@@ -342,12 +344,17 @@ func (s *Service) loadTodoInventory(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.loaded {
+		b.mu.Unlock()
 		return false, nil
 	}
 	err := s.loadTodosLocked(ctx)
-	return b.loaded, err
+	ok := b.loaded
+	b.mu.Unlock()
+	if ok {
+		s.armRecoveredTodoChanged()
+	}
+	return ok, err
 }
 
 func (s *Service) loadTodosLocked(ctx context.Context) error {
@@ -617,6 +624,7 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 		}
 	}
 
+	var goneSnap *Todo
 	s.todos.mu.Lock()
 	if cur, ok := s.todos.todos[id]; ok {
 		if cur.RequireAcceptedAfter {
@@ -633,6 +641,8 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 		for _, sp := range cur.Spaces {
 			delete(s.todos.spacesByKey, sp.MachineID+"/"+sp.Space)
 		}
+		snap := copyTodoLocked(cur)
+		goneSnap = &snap
 		s.todoGone(cur)
 		s.todos.indexTodoLocked(cur, false)
 		delete(s.todos.todos, id)
@@ -640,6 +650,9 @@ func (s *Service) removeTodo(ctx context.Context, id string) error {
 	s.todos.mu.Unlock()
 	s.todos.writing.Unlock()
 
+	if goneSnap != nil {
+		s.todoGonePersist(goneSnap)
+	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	return nil
@@ -1146,6 +1159,7 @@ func (s *Service) todoRoutes() {
 	s.todoTimelineRoutes()
 	s.todoCausalTraceRoutes()
 	s.todoExternalRunRoute()
+	s.taskResultRoutes()
 	// GET /api/v1/todos: list all todos (newest created_at first), agents sorted (active first, then released); a todo
 	// waiting for the owner carries its ask (todo_ask.go), an open one nobody works on why (tasks_orphan.go); each its
 	// view, and the list its counts (todo_view_routes.go); to an extension's token without the to-dos it is not shown,
@@ -2284,6 +2298,9 @@ func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, titl
 			target.Agents = append(target.Agents, TodoAgent{MachineID: mid, SessionID: sid, LinkedAt: now, Title: title, Cwd: cwd,
 				Agent: agent, StartError: startError, Source: source, Via: via})
 		}
+		if source == "assistant_start" || source == sourceSpawned || source == sourceReview || source == "dispatched" {
+			s.recordAgentIntroduced(mid, sid)
+		}
 		target.UpdatedAt = now
 		if target.Supervision != nil && target.Supervision.Progress != nil && target.Supervision.Progress.Kind == upReportDone &&
 			(target.Supervision.Progress.machine != mid || target.Supervision.Progress.session != sid) {
@@ -2409,7 +2426,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	}
 	guard := func() error {
 		if t, ok := s.todoNow(id); ok {
-			if err := s.taskCloseSnapshotError(t, time.Now()); err != nil {
+			if err := s.taskCloseSnapshotError(t, s.taskActivityNow()); err != nil {
 				return err
 			}
 		}
@@ -2444,7 +2461,7 @@ func (s *Service) autoDoneTodo(ctx context.Context, id, reason string, work time
 	var activityErr error
 	_, doneKeys, ok := s.setTodoRow(id, row, func(t *Todo) bool {
 		if st == nil {
-			if activityErr = s.taskCloseSnapshotError(*t, time.Now()); activityErr != nil {
+			if activityErr = s.taskCloseSnapshotError(*t, s.taskActivityNow()); activityErr != nil {
 				return false
 			}
 		}

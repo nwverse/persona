@@ -39,7 +39,7 @@ import persona.core.designsystem.*
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import persona.core.domain.ChatTaps
 import persona.core.domain.chatBubbles
-import persona.core.domain.shownUndelivered
+import persona.core.domain.KeptEchoBridge
 import persona.core.contracts.generated.AgentPhase
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.EmptyResponseGuards
@@ -620,7 +620,8 @@ internal class ChatPageAwait(
 internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings, renderStyle: ChatRenderStyle,
     historyReadOnly: Boolean, historyFooter: (@Composable () -> Unit)?, historySession: Session?,
     res: android.content.res.Resources, sessionList: List<Session>, listedSessions: List<Session>, adoptedSessions: List<Session>,
-    keptReceipts: List<persona.core.contracts.api.MessageSendReceipt>): ChatPageSession {
+    keptReceipts: List<persona.core.contracts.api.MessageSendReceipt>,
+    sessions: SessionsRepository? = null, optimisticUndelivered: List<HeldAgentMessage> = emptyList()): ChatPageSession {
     val (parent, child, workflowParent, workflowAgent, sessionRow) = remember(sessionList, key) {
         val foundParent = sessionList.firstOrNull {
             it.machineId == key.machineId && it.subagents.orEmpty().any { child -> child.sessionId == key.sessionId }
@@ -665,16 +666,17 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     val trackSwitch = !readOnly && renderStyle == ChatRenderStyle.Agent && PersonaTheme.style == AppStyle.Glass &&
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
+    val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val needsOptimisticReconcile = !readOnly && exact && optimisticUndelivered.isNotEmpty() && listed == null
     val refreshDetail: suspend () -> Unit = {
         val actions = chrome.actions
         if (actions != null && row != null && exact &&
-            (trackSwitch || renderStyle == ChatRenderStyle.Assistant && row.waiting != null)) {
-            details.read(row, actions, trackSwitch)
+            (trackSwitch || renderStyle == ChatRenderStyle.Assistant && row.waiting != null || needsOptimisticReconcile)) {
+            details.read(row, actions, trackSwitch, sessions)
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
-    val observeComplete = trackSwitch || (!readOnly && renderStyle == ChatRenderStyle.Assistant && exact)
-    val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val observeComplete = trackSwitch || (!readOnly && exact && (renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
     LaunchedEffect(details, trackSwitch, exact, listed) {
         if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
     }
@@ -732,8 +734,12 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
             queued = null, loop = null, background = null, workflows = null, pendingInteractions = 0,
             model = it.model?.takeIf(String::isNotBlank) ?: workflowParent.model)
     } ?: lastSession
+    val liveWithOptimistic = liveSession?.withOptimisticUndelivered(optimisticUndelivered)
     SideEffect { if (liveSession != null) lastSession = liveSession }
-    val session = liveSession ?: readOnlySessionMetadata(key, historyReadOnly, historySession)
+    val session = liveWithOptimistic ?: readOnlySessionMetadata(key, historyReadOnly, historySession)
+        ?: optimisticUndelivered.takeIf { it.isNotEmpty() && !readOnly }?.let {
+            Session(key.machineId, key.sessionId, assistant = renderStyle == ChatRenderStyle.Assistant, undelivered = it)
+        }
     return ChatPageSession(child, workflowAgent, historyOnly, footer, readOnly, row, session, switch?.version ?: 0L, refreshDetail, ownerOffline != null)
 }
 
@@ -831,6 +837,7 @@ internal fun rememberChatPageSources(key: SessionKey, repository: ChatRepository
     val allMessages by allMessagesState
     val adoptedSessionsState = sessions.adoptedSessions.collectAsStateWithLifecycle()
     val startedThreadsState = sessions.startedThreads.collectAsStateWithLifecycle()
+    val optimisticUndeliveredState = sessions.optimisticUndelivered.collectAsStateWithLifecycle()
     val writtenAtState = sender.writtenAt.collectAsStateWithLifecycle()
     val allSendReceipts by key(sender) { sender.sendReceipts.collectAsStateWithLifecycle() }
     val sendReceipts = remember(allSendReceipts, key, allMessages) {
@@ -840,7 +847,7 @@ internal fun rememberChatPageSources(key: SessionKey, repository: ChatRepository
     }
     return ChatPageSources(scope, haptics, res, recovery, snapshotState, renamer, sessionListState, listedSessionsState,
         managerChoiceState, machinesState, allRequestsState, allMessagesState, adoptedSessionsState, startedThreadsState,
-        writtenAtState, sendReceipts)
+        writtenAtState, sendReceipts, optimisticUndeliveredState)
 }
 
 /** What [rememberChatPageSources] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -861,6 +868,7 @@ internal class ChatPageSources(
     val startedThreads: State<Map<SessionKey, Session>>,
     val writtenAt: State<Map<String, Long>>,
     val sendReceipts: List<MessageSendReceipt>,
+    val optimisticUndelivered: State<Map<SessionKey, List<HeldAgentMessage>>>,
 )
 
 /** ChatPage's folds and terminal: Markdown readiness, folds being fetched, the terminal actions (moved as is). */
@@ -1193,14 +1201,24 @@ internal fun rememberChatPageKeptMessages(session: Session?, renderStyle: ChatRe
     messages: List<OutboxMessage>, edits: MutableState<Map<String, UndeliveredEdit>>): List<UndeliveredMessage> {
     val keptSession = session.takeIf { renderStyle == ChatRenderStyle.Assistant || session?.assistant == true }
     var undeliveredEdits by edits
-    val keptMessages = remember(keptSession, items, messages, undeliveredEdits) {
-        shownUndelivered(keptSession, items, messages).mapNotNull { message ->
+    // A delivered input stays drawn until its transcript echo can be read (a new engine writes it seconds later).
+    val echoBridge = remember(keptSession?.key) { KeptEchoBridge() }
+    var echoHoldEnded by remember(echoBridge) { mutableIntStateOf(0) }
+    val keptMessages = remember(keptSession, items, messages, undeliveredEdits, echoHoldEnded) {
+        echoBridge.shown(keptSession, items, messages, System.currentTimeMillis()).mapNotNull { message ->
             val edit = undeliveredEdits[message.id]
             when {
                 edit == null -> message
                 edit.before == message -> edit.shown
                 else -> message
             }
+        }
+    }
+    val carrying = echoBridge.carrying
+    LaunchedEffect(echoBridge, carrying, echoHoldEnded) {
+        if (carrying) {
+            delay(KeptEchoBridge.DEFAULT_HOLD_MILLIS)
+            echoHoldEnded++
         }
     }
     // A successful action is visible while the row is unchanged; any newer authoritative value replaces it.

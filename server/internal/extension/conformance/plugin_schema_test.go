@@ -140,21 +140,33 @@ var goTypes = map[string]any{
 	"KBChangedEvent":           assistantwire.KBChanged{},
 	"KBForgottenEvent":         assistantwire.KBForgottenEvent{},
 
-	"AssistantEventParams":         assistantwire.AssistantEventParams{},
-	"AssistantEventResult":         assistantwire.AssistantEventResult{},
-	"AssistantConversationsParams": assistantwire.AssistantConversationsParams{},
-	"AssistantConversationsResult": assistantwire.AssistantConversationsResult{},
-	"AssistantMessagesParams":      assistantwire.AssistantMessagesParams{},
-	"AssistantMessagesResult":      assistantwire.AssistantMessagesResult{},
-	"AssistantEntriesParams":       proto.AssistantEntriesParams{},
-	"AssistantEntriesResult":       proto.AssistantEntriesResult{},
-	"AssistantEntriesChangedEvent": proto.AssistantEntriesChanged{},
-	"AssistantMemoryParams":        assistantwire.AssistantMemoryParams{},
-	"AssistantMemoryResult":        assistantwire.AssistantMemoryResult{},
-	"AssistantDataStatusParams":    assistantwire.AssistantDataStatusParams{},
-	"AssistantDataStatusResult":    assistantwire.AssistantDataStatusResult{},
-	"AssistantGateRulesParams":     wire.AssistantGateRulesParams{},
-	"AssistantGateRulesResult":     wire.AssistantGateRulesResult{},
+	"AssistantEventParams":           assistantwire.AssistantEventParams{},
+	"AssistantEventResult":           assistantwire.AssistantEventResult{},
+	"AssistantConversationsParams":   assistantwire.AssistantConversationsParams{},
+	"AssistantConversationsResult":   assistantwire.AssistantConversationsResult{},
+	"AssistantMessagesParams":        assistantwire.AssistantMessagesParams{},
+	"AssistantMessagesResult":        assistantwire.AssistantMessagesResult{},
+	"AssistantEntriesParams":         proto.AssistantEntriesParams{},
+	"AssistantEntriesResult":         proto.AssistantEntriesResult{},
+	"AssistantEntriesChangedEvent":   proto.AssistantEntriesChanged{},
+	"AssistantEntryRule":             proto.AssistantEntryRule{},
+	"AssistantRulebookScope":         assistantwire.RulebookScope{},
+	"AssistantRulebookAudience":      assistantwire.RulebookAudience{},
+	"AssistantRulebookWriters":       assistantwire.RulebookWriters{},
+	"AssistantRulebookMaterialize":   assistantwire.RulebookMaterialize{},
+	"AssistantRulebookConfig":        assistantwire.RulebookConfig{},
+	"AssistantRulebooksListParams":   assistantwire.RulebooksListParams{},
+	"AssistantRulebooksListResult":   assistantwire.RulebooksListResult{},
+	"AssistantEntriesWriteParams":    assistantwire.EntriesWriteParams{},
+	"AssistantEntriesWriteResult":    assistantwire.EntriesWriteResult{},
+	"AssistantEntriesWithdrawParams": assistantwire.EntriesWithdrawParams{},
+	"AssistantEntriesWithdrawResult": assistantwire.EntriesWithdrawResult{},
+	"AssistantMemoryParams":          assistantwire.AssistantMemoryParams{},
+	"AssistantMemoryResult":          assistantwire.AssistantMemoryResult{},
+	"AssistantDataStatusParams":      assistantwire.AssistantDataStatusParams{},
+	"AssistantDataStatusResult":      assistantwire.AssistantDataStatusResult{},
+	"AssistantGateRulesParams":       wire.AssistantGateRulesParams{},
+	"AssistantGateRulesResult":       wire.AssistantGateRulesResult{},
 
 	"ModelCompleteParams": assistantwire.ModelCompleteParams{},
 	"ModelCompleteResult": assistantwire.ModelCompleteResult{},
@@ -211,6 +223,12 @@ var goTypes = map[string]any{
 	// generated result (extmgr/routine_contributions.go), re-checking it before the routine uses it.
 	"RoutineFactsParams": wire.RoutineFactsParams{},
 	"RoutineFactsResult": wire.RoutineFactsResult{},
+
+	// The manager asks a model_channels contribution with the generated wire params and reads its live spec into
+	// the generated result (extmgr/extension_model_channels.go), validating before applying to stored channels.
+	"ModelChannelDescribeParams": wire.ModelChannelDescribeParams{},
+	"ModelChannelSpec":           wire.ModelChannelSpec{},
+	"ModelChannelChangedEvent":   wire.ModelChannelChangedEvent{},
 
 	"MachinesPairLinkParams": wire.MachinesPairLinkParams{},
 	"MachinesPairLinkResult": wire.MachinesPairLinkResult{},
@@ -293,6 +311,7 @@ var transcriptionCalls = []string{assistantwire.MethodTranscriptionStart, assist
 // (assistant_data.schema.json), and the events for those granted assistant.events (assistant.schema.json).
 var assistantCalls = []string{assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages,
 	assistantwire.MethodAssistantMemory, assistantwire.MethodAssistantDataStatus, assistantwire.MethodAssistantEntriesList, "event." + assistantwire.EventAssistantEntriesChanged,
+	assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw,
 	assistantwire.MethodAssistantEvent, extwire.MethodAssistantGateRules}
 
 // The to-do events the hub tells the extensions granted todos.read (todos.schema.json).
@@ -308,6 +327,10 @@ var repoCalls = []string{ext.RepositoryNamespace + ".parse", ext.RepositoryNames
 // The call the manager makes to a routine_facts contribution's program (routine.schema.json;
 // extmgr/routine_contributions.go).
 var routineCalls = []string{"routine_facts.collect"}
+
+// The calls and events of a model_channels contribution's program (model_channel.schema.json;
+// extmgr/extension_model_channels.go).
+var modelChannelCalls = []string{"model_channel.describe", "model_channel.changed"}
 
 // The calls the manager makes to a disk_offload contribution's program (offload.schema.json).
 var offloadCalls = []string{ext.OffloadNamespace + ".inventory", ext.OffloadNamespace + ".run", ext.OffloadNamespace + ".job",
@@ -341,6 +364,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	want = append(want, offloadCalls...)
 	want = append(want, cloudCalls...)
 	want = append(want, routineCalls...)
+	want = append(want, modelChannelCalls...)
 	for _, name := range want {
 		if _, ok := wire.Calls[name]; !ok {
 			t.Errorf("%s: the server has it, schema/extension does not list it (x-methods / x-events)", name)
@@ -348,7 +372,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	}
 	for name := range wire.Calls {
 		if (strings.HasPrefix(name, serve.Namespace+".") || strings.HasPrefix(name, channel.Namespace+".") ||
-			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
+			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, "routine_facts.")) &&
 			!slices.Contains(want, name) {
 			t.Errorf("%s: schema/extension lists it, the server has no such call", name)
 		}

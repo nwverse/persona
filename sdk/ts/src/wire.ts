@@ -405,6 +405,7 @@ export interface Contributes {
   quota?: QuotaItem[];
   usage?: UsageItem[];
   providers?: ProviderItem[];
+  model_channels?: ModelChannelItem[];
   api?: APIItem[];
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
@@ -1006,6 +1007,64 @@ export interface ProviderModel {
   name?: string;
 }
 
+/**
+ * Identifies one model channel contribution within its extension.
+ */
+export type ModelChannelContributionID = string & { readonly __brand: "ModelChannelContributionID" };
+/** A ModelChannelContributionID from its raw string. */
+export function modelChannelContributionID(raw: string): ModelChannelContributionID {
+  return raw as ModelChannelContributionID;
+}
+
+export type ModelChannelProtocol = "anthropic_messages" | "openai_responses" | "openai_chat" | "gemini_native" | (string & {});
+export const MODEL_CHANNEL_PROTOCOLS = ["anthropic_messages", "openai_responses", "openai_chat", "gemini_native"] as const;
+
+export type ModelChannelCredentialMode = "hub_managed" | "none" | (string & {});
+export const MODEL_CHANNEL_CREDENTIAL_MODES = ["hub_managed", "none"] as const;
+
+export type ModelChannelAuthMode = "api_key" | "bearer" | (string & {});
+export const MODEL_CHANNEL_AUTH_MODES = ["api_key", "bearer"] as const;
+
+/**
+ * Credential slot metadata for a model channel. Never carries secret values.
+ */
+export interface ModelChannelCredential {
+  mode: ModelChannelCredentialMode;
+  required?: boolean;
+  auth?: ModelChannelAuthMode;
+  allow_reference?: boolean;
+  key_hint?: string;
+}
+
+/**
+ * One static protocol endpoint declared in the manifest for a non-dynamic model channel.
+ */
+export interface ModelChannelStaticEndpoint {
+  protocol: ModelChannelProtocol;
+  base_url?: string;
+  api?: boolean;
+}
+
+/**
+ * A live model channel backed by an extension. Metadata stays synced with the hub while credentials remain sealed on
+ * the hub.
+ */
+export interface ModelChannelItem {
+  id: ModelChannelContributionID;
+  name: string;
+  description?: string;
+  dynamic?: boolean;
+  default_channel_name?: string;
+  protocols: ModelChannelProtocol[];
+  supports_direct_api?: boolean;
+  base_url?: string;
+  endpoints?: ModelChannelStaticEndpoint[];
+  models?: ProviderModel[];
+  credential?: ModelChannelCredential;
+  config_keys?: string[];
+  adopt_launchers?: string[];
+}
+
 export interface APIItem {
   id: string;
   prefix: string;
@@ -1388,6 +1447,11 @@ export interface UIParams {
   state: string;
   action?: string;
   values?: Record<string, string>;
+  /**
+   * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
+   * the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+   */
+  owner_ui_token?: string;
   placement: Placement;
   size: Size;
   ui_version: number;
@@ -7317,6 +7381,136 @@ export interface ModelRefusal {
   usage: ModelUsage;
 }
 
+export interface ModelChannelDescribeParams {
+  contribution: ModelChannelContributionID;
+  channel?: string;
+  known_etag?: string;
+}
+
+export type ModelChannelSpecState = "ready" | "unconfigured" | "unchanged";
+export const MODEL_CHANNEL_SPEC_STATES: readonly ModelChannelSpecState[] = ["ready", "unconfigured", "unchanged"];
+
+/** A ModelChannelSpecState this app does not know, kept as it came. */
+export interface UnknownModelChannelSpecState {
+  unknown: string;
+}
+
+/** A raw ModelChannelSpecState: one this app knows, or UnknownModelChannelSpecState with the raw value. */
+export function parseModelChannelSpecState(raw: string): ModelChannelSpecState | UnknownModelChannelSpecState {
+  const known = MODEL_CHANNEL_SPEC_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownModelChannelSpecState = { unknown: raw };
+  return unknown;
+}
+
+export interface ModelChannelEndpointSpec {
+  protocol: ModelChannelProtocol;
+  base_url?: string;
+  api?: boolean;
+}
+
+export type ModelChannelDiscoverRefresh = "manual" | "save" | (string & {});
+export const MODEL_CHANNEL_DISCOVER_REFRESHS = ["manual", "save"] as const;
+
+export interface ModelChannelDiscoverSpec {
+  path: string;
+  protocol?: ModelChannelProtocol;
+  refresh?: ModelChannelDiscoverRefresh;
+}
+
+export type ModelChannelPolicyMode = "fixed" | "passthrough" | (string & {});
+export const MODEL_CHANNEL_POLICY_MODES = ["fixed", "passthrough"] as const;
+
+export interface ModelChannelPolicySpec {
+  mode: ModelChannelPolicyMode;
+  discover?: ModelChannelDiscoverSpec;
+}
+
+export type ModelChannelEdgeTier = "native" | "bridged_stable" | "bridged_experimental" | (string & {});
+export const MODEL_CHANNEL_EDGE_TIERS = ["native", "bridged_stable", "bridged_experimental"] as const;
+
+export type ModelChannelEffortVia = "param" | "model_suffix" | "none" | (string & {});
+export const MODEL_CHANNEL_EFFORT_VIAS = ["param", "model_suffix", "none"] as const;
+
+export interface ModelChannelEdgeSpec {
+  protocol: ModelChannelProtocol;
+  tier: ModelChannelEdgeTier;
+  wire_model?: string;
+  effort_via?: ModelChannelEffortVia;
+  warnings?: string[];
+}
+
+export interface ModelChannelModelCaps {
+  tools?: boolean;
+  thinking?: boolean;
+  thinking_text?: boolean;
+  images?: boolean;
+}
+
+export interface ModelChannelEffortWire {
+  via: ModelChannelEffortVia;
+  map?: Record<string, string>;
+}
+
+export interface ModelChannelModelSpec {
+  canonical: string;
+  name?: string;
+  efforts?: string[];
+  default_effort?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  family?: string;
+  caps?: ModelChannelModelCaps;
+  effort_wire?: ModelChannelEffortWire;
+  quota_pool?: string;
+  edges?: ModelChannelEdgeSpec[];
+}
+
+export type ModelChannelQuotaProvider = "claude" | "codex" | "antigravity" | "auto" | (string & {});
+export const MODEL_CHANNEL_QUOTA_PROVIDERS = ["claude", "codex", "antigravity", "auto"] as const;
+
+export interface ModelChannelQuotaSpec {
+  source: string;
+  provider: ModelChannelQuotaProvider;
+}
+
+export type ModelChannelAliasAPI = "messages" | "responses" | "chat" | (string & {});
+export const MODEL_CHANNEL_ALIAS_APIS = ["messages", "responses", "chat"] as const;
+
+export interface ModelChannelDefaultAlias {
+  runtime?: string;
+  api?: ModelChannelAliasAPI;
+  name: string;
+  model?: string;
+  effort?: string;
+  small_model?: string;
+  compact_window?: number;
+  args?: string[];
+}
+
+/**
+ * Live channel metadata returned by model_channel.describe. Never carries API keys or secret headers.
+ */
+export interface ModelChannelSpec {
+  state: ModelChannelSpecState;
+  etag?: string;
+  display_name?: string;
+  base_url?: string;
+  auth?: ModelChannelAuthMode;
+  endpoints?: ModelChannelEndpointSpec[];
+  model_policy?: ModelChannelPolicySpec;
+  models?: ModelChannelModelSpec[];
+  quota?: ModelChannelQuotaSpec;
+  default_aliases?: ModelChannelDefaultAlias[];
+}
+
+export interface ModelChannelChangedEvent {
+  contribution?: ModelChannelContributionID;
+  reason?: string;
+}
+
 /**
  * error.code of the assistant calls besides permission_denied (data {scope: "assistant.read"}, or
  * "assistant.memory.read" for assistant.memory, or "assistant.entries.read" for assistant.entries.list, or
@@ -7326,10 +7520,11 @@ export interface ModelRefusal {
  * connected or not set up: try again); assistant.event only: no_main_conversation (the user has no main conversation:
  * nothing was started or changed, do not retry until they have one); rate_limited (data {retry_after} in seconds: too
  * many events from this extension); queue_full (this extension already has the most events waiting behind a running
- * turn: try again later).
+ * turn: try again later). Managed rulebook writes only: conflict (data {current_head_id, existing_id}: read again and
+ * retry against the current head).
  */
-export type AssistantErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "machine_offline" | "no_main_conversation" | "rate_limited" | "queue_full" | (string & {});
-export const ASSISTANT_ERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full"] as const;
+export type AssistantErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "machine_offline" | "no_main_conversation" | "rate_limited" | "queue_full" | "conflict" | (string & {});
+export const ASSISTANT_ERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full", "conflict"] as const;
 
 /**
  * assistant.conversations (assistant.read): the conversations last active at or after since, newest first.
@@ -7461,6 +7656,8 @@ export interface AssistantEntrySource {
   card_id?: string;
   file?: string;
   line?: number;
+  /** The extension whose app screen the owner wrote the entry on (a managed rulebook's owner write). */
+  ui?: string;
 }
 
 export interface AssistantEntryScope {
@@ -7504,6 +7701,7 @@ export interface AssistantLedgerEntry {
   ext_id?: string;
   origin_space: string;
   category: string[];
+  rule?: AssistantEntryRule;
 }
 
 export interface AssistantEntriesParams {
@@ -7523,10 +7721,136 @@ export interface AssistantEntriesResult {
   has_more: boolean;
 }
 
+/**
+ * The structured part of a managed rulebook entry (type rule). Its rulebook is mirrored as the tag rulebook:<slug>.
+ */
+export interface AssistantEntryRule {
+  rulebook: string;
+  /** The rule's stable key: ^[a-z0-9][a-z0-9._-]{1,79}$; one active entry per key in a rulebook. */
+  key: string;
+  group: string;
+  priority?: number;
+  compact_text?: string;
+  /** A date, YYYY-MM-DD. */
+  review_by?: string;
+  until_condition?: string;
+  supersede_note?: string;
+  provenance_note?: string;
+}
+
+/**
+ * The scope a rulebook's entries are written with.
+ */
+export interface AssistantRulebookScope {
+  executor?: string;
+  machine?: string[];
+  project?: string[];
+  personal?: boolean;
+}
+
+/**
+ * Who reads the rulebook: conversation roles (main, leader, leader:<slug>), a project, and whether its snapshot is
+ * put in their context.
+ */
+export interface AssistantRulebookAudience {
+  roles?: string[];
+  project?: string;
+  inject_snapshot?: boolean;
+}
+
+/**
+ * Who may write it: conversation roles (main, leader, leader:<slug>) and the owner on the extension's app screen.
+ */
+export interface AssistantRulebookWriters {
+  roles?: string[];
+  app_ui?: boolean;
+}
+
+/**
+ * An optional read-only copy on one computer, named by slug only (never a path).
+ */
+export interface AssistantRulebookMaterialize {
+  enabled?: boolean;
+  machine_id?: string;
+  target_slug?: string;
+}
+
+/**
+ * One managed rulebook the owner set up (assistant.rulebooks).
+ */
+export interface AssistantRulebookConfig {
+  slug: string;
+  title: string;
+  description?: string;
+  groups?: string[];
+  max_lines?: number;
+  max_bytes?: number;
+  snapshot_max_bytes?: number;
+  scope?: AssistantRulebookScope;
+  audience?: AssistantRulebookAudience;
+  writers?: AssistantRulebookWriters;
+  header_notice?: string;
+  materialize?: AssistantRulebookMaterialize;
+}
+
+/**
+ * assistant.rulebooks.list (assistant.entries.read): no parameters.
+ */
+export interface AssistantRulebooksListParams {
+}
+
+export interface AssistantRulebooksListResult {
+  rulebooks: AssistantRulebookConfig[];
+}
+
+/**
+ * assistant.entries.write (assistant.entries.write): one type rule entry of a registered rulebook. replace_ids are
+ * active entries of the same rulebook it merges (each gets a superseded record); expected_head_id must still be the
+ * newest entry of its chain; idempotency_key makes a repeat answer the first write with deduplicated true.
+ */
+export interface AssistantEntriesWriteParams {
+  entry: AssistantLedgerEntry;
+  owner_ui_token?: string;
+  caller_session?: string;
+  replace_ids?: string[];
+  expected_head_id?: string;
+  idempotency_key?: string;
+}
+
+export interface AssistantEntriesWriteResult {
+  entry: AssistantLedgerEntry;
+  id: string;
+  head_id: string;
+  replaced_ids?: string[];
+  deduplicated?: boolean;
+}
+
+/**
+ * assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark wrong one active rule of a
+ * registered rulebook, with a reason.
+ */
+export interface AssistantEntriesWithdrawParams {
+  id: string;
+  status: string;
+  reason: string;
+  owner_ui_token?: string;
+  caller_session?: string;
+  expected_head_id?: string;
+  idempotency_key?: string;
+}
+
+export interface AssistantEntriesWithdrawResult {
+  entry: AssistantLedgerEntry;
+  id: string;
+  head_id: string;
+}
+
 export interface AssistantEntriesChangedEvent {
   id: string;
   record_id: string;
-  status: "wrong";
+  status: string;
+  /** The managed rulebook of the changed entry; absent for any other entry. */
+  rulebook?: string;
 }
 
 /**
@@ -9554,10 +9878,15 @@ export const CALLS: Record<string, Call> = {
   "event.leader.changed": { from: "hub", params: "LeaderChangedEvent", event: true },
   "event.leader.report": { from: "hub", params: "LeaderReportEvent", event: true },
   "model.complete": { from: "program", params: "ModelCompleteParams", result: "ModelCompleteResult" },
+  "model_channel.describe": { from: "hub", params: "ModelChannelDescribeParams", result: "ModelChannelSpec" },
+  "model_channel.changed": { from: "program", params: "ModelChannelChangedEvent", event: true },
   "assistant.conversations": { from: "program", params: "AssistantConversationsParams", result: "AssistantConversationsResult" },
   "assistant.messages": { from: "program", params: "AssistantMessagesParams", result: "AssistantMessagesResult" },
   "assistant.memory": { from: "program", params: "AssistantMemoryParams", result: "AssistantMemoryResult" },
   "assistant.entries.list": { from: "program", params: "AssistantEntriesParams", result: "AssistantEntriesResult" },
+  "assistant.rulebooks.list": { from: "program", params: "AssistantRulebooksListParams", result: "AssistantRulebooksListResult" },
+  "assistant.entries.write": { from: "program", params: "AssistantEntriesWriteParams", result: "AssistantEntriesWriteResult" },
+  "assistant.entries.withdraw": { from: "program", params: "AssistantEntriesWithdrawParams", result: "AssistantEntriesWithdrawResult" },
   "assistant.event": { from: "program", params: "AssistantEventParams", result: "AssistantEventResult" },
   "assistant.gate_rules": { from: "hub", params: "AssistantGateRulesParams", result: "AssistantGateRulesResult" },
   "event.assistant.entries.changed": { from: "hub", params: "AssistantEntriesChangedEvent", event: true },

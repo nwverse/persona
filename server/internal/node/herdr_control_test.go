@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Characterization tests of what the node does to herdr to start, prompt, key, close and rename sessions: the exact
@@ -55,11 +57,12 @@ func claudeCmd(launcher, args, dir string, q func(string) string) string {
 }
 
 // ownToolsRule is the --allowedTools of a Claude Agent Persona starts without its plugin: the Agent's own Persona tools
-// under both registered names (agentAllowedTools); with the plugin the office rule follows (pluginToolsRule).
+// under both registered names (agentAllowedTools); with the plugin the no-ask rule of the current version's office
+// script follows (pluginToolsRule).
 var ownToolsRule = strings.Join(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true), ",")
 
 func pluginToolsRule(dir string) string {
-	return ownToolsRule + ",Bash(sh " + filepath.Join(dir, "agent-plugin", "skills", "persona-office", "scripts", "office.sh") + " *)"
+	return ownToolsRule + ",Bash(sh " + filepath.Join(assistantskills.PluginPath(filepath.Join(dir, "agent-plugin")), "skills", "persona-office", "scripts", "office.sh") + " *)"
 }
 
 // resumeHeld are the two reports that give herdr the pane's resume command (herdrresume.go): any stale Persona
@@ -1206,10 +1209,12 @@ func strs(v any) []string {
 }
 
 // space.rename renames the workspace; session.rename renames the tab of a live session and sends /rename for the
-// title, and writes the title into the transcript of a session that is not running.
+// title once the box checks out as for any command (a draft refuses it, #19353), and writes the title into the
+// transcript of a session that is not running.
 func TestHerdrRenames(t *testing.T) {
 	n, f, home := herdrNode(t)
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/r", ""))
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	if _, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w1", "name": "  backend "}); err != nil {
 		t.Fatal(err)
 	}
@@ -1220,11 +1225,27 @@ func TestHerdrRenames(t *testing.T) {
 		"title": "  fix   the\nbuild "}); err != nil {
 		t.Fatal(err)
 	}
-	assertTrace(t, f.trace(), []string{
+	assertTrace(t, squeeze(f.trace()), []string{
 		call("workspace.rename", map[string]any{"workspace_id": "w1", "label": "backend"}),
 		call("tab.rename", map[string]any{"tab_id": "w1:t1", "label": "review"}),
+		readANSI("w1:p1"), // the same box check as a message
 		call("agent.prompt", map[string]any{"target": "w1:p1", "text": "/rename fix the build"}),
 	})
+
+	// A draft typed at the computer: refused with its text, nothing typed (before, /rename went in after the draft and
+	// both were submitted).
+	f.reset()
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi"))
+	_, err := request(t, n, "session.rename", map[string]any{"session_id": sidA, "title": "fix the build"})
+	if code, data := refusalOf(t, err); code != screen.InputDraft || data["draft"] != "fix the flaky test" {
+		t.Fatalf("rename over a draft: %q %v: %v", code, data, err)
+	}
+	for _, c := range f.trace() {
+		if strings.Contains(c, "agent.prompt") || strings.Contains(c, "pane.send") {
+			t.Fatalf("typed over a draft: %v", f.trace())
+		}
+	}
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 
 	// Not running: the tab cannot be renamed; the title goes into the transcript, no herdr call.
 	f.reset()

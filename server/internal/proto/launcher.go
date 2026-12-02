@@ -66,6 +66,10 @@ type Launcher struct {
 	// InboxPolicy: this verified built-in companion enforces Persona's Inbox origin attestation and isolation policy
 	// on origin:inbox. Set only by the node when all built-in companion and local environment requirements hold.
 	InboxPolicy bool `json:"inbox_policy,omitempty"`
+	// GuestIsolation: this verified runtime enforces Persona's Guest isolation attestation and policy contract
+	// (stripped built-in tools, isolated owner setup, strict MCP allowlist, and deterministic teardown) for guest
+	// conversations such as meeting.room (#20011). Set only by the node when attestation requirements hold.
+	GuestIsolation bool `json:"guest_isolation,omitempty"`
 }
 
 // SourceCodexApp is Launcher.Source for the Codex desktop app launcher ("codex-app").
@@ -107,11 +111,13 @@ type LauncherDetail struct {
 type LauncherCheck struct {
 	QuotaScope string `json:"quota_scope,omitempty"`
 	OK         bool   `json:"ok"`
-	Agent      string `json:"agent,omitempty"`
-	Model      string `json:"model,omitempty"` // which model answered
-	Answer     string `json:"answer,omitempty"`
-	Millis     int    `json:"millis"`
-	Error      string `json:"error,omitempty"`
+	// NotLoggedIn reports that a native sign-in channel has no local login credentials (zero-request local probe).
+	NotLoggedIn bool   `json:"not_logged_in,omitempty"`
+	Agent       string `json:"agent,omitempty"`
+	Model       string `json:"model,omitempty"` // which model answered
+	Answer      string `json:"answer,omitempty"`
+	Millis      int    `json:"millis"`
+	Error       string `json:"error,omitempty"`
 	// AssistantTurn: the check ran as the assistant runs a turn of conversation (launchers.check assistant_turn, a node
 	// with launcher_check_assistant_turn, Claude Code launchers only); absent, it was the plain check.
 	AssistantTurn bool `json:"assistant_turn,omitempty"`

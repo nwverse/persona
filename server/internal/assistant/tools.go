@@ -47,7 +47,7 @@ var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "no
 	"conversation_tags_set",
 	"conversation_new", "conversation_send", "task_plan", "task_plan_withdraw", "task_review", "task_scope", "task_decided", "task_start_screen", "task_start_keys", "task_retry",
 	"todo_workspace", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_set", "todo_repository_links_add", "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "concern_report",
-	"direction_name", "leader_progress", "decision_record", "decisions_query"}
+	"direction_name", "leader_progress", "decision_record", "decisions_query", "rulebook_read"}
 
 // Tools are the assistant's tools (assistant.tools).
 func (s *Service) Tools(ctx context.Context) []proto.Tool {
@@ -175,6 +175,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	switch name {
 	case "decision_record", "decisions_query":
 		return s.toolEntries(ctx, machine, self, name, args)
+	case "rulebook_read":
+		return s.toolRulebookRead(ctx, machine, self, args, time.Now()) // rulebook_tool.go
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -351,6 +353,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			copies = s.channelsCopied(machine, self, a.Title, a.Body)
 		}
 		s.recordNotify(ctx, machine, self, notifyMissed(res)) // an interruption when a device took it (north_star.go)
+		s.recordNotification(ctx, notificationEntry{
+			kind:       assistantwire.NotificationKindNotifyUser,
+			source:     cardNotifyUser,
+			title:      a.Title,
+			body:       a.Body,
+			machineID:  machine,
+			sessionID:  self,
+			space:      space,
+			held:       res.Held,
+			heldReason: res.Reason,
+		})
 		return notifyAnswerText(s.lang(ctx), res, copies.wait(notifyCopyWait)), nil
 	case "urgent_call":
 		return s.toolUrgentCall(ctx, machine, self, args) // urgent_call_tool.go
@@ -500,6 +513,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// A same-session resume onto the agent's own still-open to-do (#13192): non-empty only while the link is
 		// reactivated, so a failed start can release it again (sendFailed).
 		resumeTodo := ""
+		origMachine, origSession := am.ID, c.SessionID
+		rollbackResume := func() {
+			if resumeTodo != "" {
+				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, origMachine, origSession)
+				resumeTodo = ""
+			}
+		}
 		if stoppedAgent(c) { // read-only (#4754): a message does not start it; only a resume asked for does (#8099)
 			if exitText(a.Text) {
 				return fmt.Sprintf("%s has already stopped: nothing was sent.", agentLabel(c)), nil
@@ -525,9 +545,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				resumeTodo = todo.ID
 			}
 			if err := s.resumeAllowed(ctx, self, am, c, resume, a.Task, review); err != nil {
-				if resumeTodo != "" {
-					s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
-				}
+				rollbackResume()
 				return "", err
 			}
 		} else if strings.TrimSpace(a.ResumeTodoID) != "" {
@@ -538,20 +556,21 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			atts, err = s.checkAttachments(ctx, machine, self, atts)
 		}
 		if err != nil {
-			if resumeTodo != "" {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
-			}
+			rollbackResume()
 			return "", fmt.Errorf("%w; nothing was sent", err)
 		}
 		if a.Task != nil { // refused before the user is asked to confirm a send that would not go
 			if err := s.sendTaskAllowed(ctx, self, am, c, *a.Task, a.Text); err != nil {
+				rollbackResume()
 				return "", err
 			}
 		} else if err := s.exitAllowed(ctx, self, am, c, a.Text, len(atts)); err != nil {
+			rollbackResume()
 			return "", err
 		}
 		source := PlanTask{InboxItem: strings.TrimSpace(a.InboxItem)}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
+			rollbackResume()
 			return "", err
 		}
 		var inboxTodo Todo
@@ -563,9 +582,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				inboxTodo, mayLink = s.todoNow(handoff.origin)
 			}
 			if exitText(a.Text) || !mayLink {
+				rollbackResume()
 				return "", fmt.Errorf("inbox_item requires work on your own open task; nothing was sent")
 			}
 			if err := s.planExistingTaskInbox(ctx, machine, self, &source, inboxTodo); err != nil {
+				rollbackResume()
 				return "", err
 			}
 		}
@@ -580,42 +601,50 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// Bind approval to the resolved address, even when the caller used a prefix or machine alias.
 		var proposal map[string]json.RawMessage
 		if err := json.Unmarshal(args, &proposal); err != nil {
+			rollbackResume()
 			return "", err
 		}
 		proposal["machine"], _ = json.Marshal(am.ID)
 		proposal["session_id"], _ = json.Marshal(c.SessionID)
 		approvalInput, err := json.Marshal(proposal)
 		if err != nil {
+			rollbackResume()
 			return "", err
 		}
 		ownedFollowUp := a.Task == nil && resume == "" && s.ownedAgentFollowUp(ctx, machine, self, am, c)
-		if ok, outcome, err := s.confirmAgentSend(ctx, ownedFollowUp, machine, self, words, summary, approvalInput); err != nil {
-			if resumeTodo != "" {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
-			}
+		internalDelegation := ownedFollowUp || s.sameOwnerInternalAgentSend(ctx, machine, self, am, c)
+		if ok, outcome, err := s.confirmAgentSend(ctx, internalDelegation, machine, self, words, summary, approvalInput); err != nil {
+			rollbackResume()
 			return "", err
 		} else if !ok {
-			if resumeTodo != "" {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), resumeTodo, am.ID, c.SessionID)
-			}
+			rollbackResume()
 			return outboundNotDone(outcome, "The user declined on the phone: nothing was sent to that agent.", "nothing was sent to that agent"), nil
 		}
 		// Approval may have waited while the target moved to another privacy space or runtime.
 		am, c, err = s.findAgentInSpace(ctx, am.ID, c.SessionID, &space)
 		if err != nil {
+			rollbackResume()
 			return "", err
 		}
 		if c.Assistant || c.SourceKind != "" && (c.Capabilities == nil || !c.Capabilities.Send) && !stoppedAgent(c) {
+			rollbackResume()
 			return "", errors.New("the Agent changed while permission was pending; nothing was sent")
 		}
 		if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
+			rollbackResume()
 			return "", err
 		}
 		if ownedFollowUp && !s.ownedAgentFollowUp(ctx, machine, self, am, c) {
+			rollbackResume()
 			return "", errors.New("the Agent's supervision or privacy space changed; nothing was sent")
+		}
+		if internalDelegation && !ownedFollowUp && !s.sameOwnerInternalAgentSend(ctx, machine, self, am, c) {
+			rollbackResume()
+			return "", errors.New("the Agent's workspace or privacy space changed; nothing was sent")
 		}
 		if source.InboxItem != "" {
 			if err := s.checkExistingTaskInbox(self, source, inboxTodo); err != nil {
+				rollbackResume()
 				return "", fmt.Errorf("%w; nothing was sent", err)
 			}
 		}
@@ -690,20 +719,25 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			inputID = "wait_" + randomHex(16)
 			params["client_msg_id"] = inputID
 		}
-		finish := func(sendCtx context.Context, receipt string) (string, error) {
-			s.clearSpawnedDone(am.ID, c.SessionID)
-			receipt, err := persistInbox(sendCtx, receipt)
-			if err != nil {
-				return receipt, err
-			}
-			return s.waitAgentReply(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID)), nil
-		}
 		var handed handedAttachments
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Text, atts); len(atts)+len(mentioned) > 0 {
 			handed = s.handAttachments(ctx, machine, am.ID, atts, mentioned)
 			params["text"] = withAttachments(text, handed)
 		}
 		sending, _ := params["text"].(string)
+		sentAt := time.Now()
+		finish := func(sendCtx context.Context, receipt string) (string, error) {
+			s.clearSpawnedDone(am.ID, c.SessionID)
+			receipt, err := persistInbox(sendCtx, receipt)
+			if err != nil {
+				return receipt, err
+			}
+			out, observed := s.waitAgentReplyWithOutcome(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID))
+			if handoff == nil && self != "" && shouldTrackAgentSendWake(a.Text, len(atts), observed) {
+				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt)
+			}
+			return out, nil
+		}
 		// A resume goes through the user's Resume's node call, the text as its first message (agent_resume.go).
 		if resume != "" {
 			result, err := s.resumeAndSend(ctx, self, am, c, params, resume, a.Text, handed.said(), task)
@@ -759,7 +793,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if handoff != nil {
 				return finish(lctx, fmt.Sprintf("Handoff %s confirmed for %s. It is waiting for %s to report the result.",
-					handoff.ID, handoff.origin, handoff.Target.Title)+handed.said())
+					handoff.ID, handoff.origin, handoff.Target.Title)+handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
 			}
 			if sent.CompactAfterTurn {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
@@ -2020,6 +2054,9 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 	pending := map[[2]string][]pendingCard{}
 	folded := map[[2]string]bool{}
 	for _, ix := range res.Interactions {
+		if orcaOwnerItemCard(ix) {
+			continue // the owner answers this in Orca; listing its id invites an answer that cannot be delivered
+		}
 		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != space {
 			continue
 		}
@@ -2177,6 +2214,12 @@ func (s *Service) describeAgents(ctx context.Context, state, machine, query stri
 		}
 		if c.Archived {
 			b.WriteString(" · archived")
+			if by := formatArchiveSourceText(c.ArchiveSource()); by != "" {
+				fmt.Fprintf(&b, " (%s)", by)
+			}
+			if c.ArchiveChangedAt != nil && !c.ArchiveChangedAt.IsZero() {
+				fmt.Fprintf(&b, " · archived_at=%s", c.ArchiveChangedAt.UTC().Format(time.RFC3339))
+			}
 		}
 		if c.Launcher != "" && c.SourceKind == "" && !c.Assistant { // what agent_switch moves it from (agent_switch.go)
 			fmt.Fprintf(&b, " · launcher=%s", c.Launcher)
@@ -2276,7 +2319,52 @@ func (s *Service) toolAgentRead(ctx context.Context, machine, id string, turns i
 		state = agentsListLabel(c)
 	}
 	head := fmt.Sprintf("%s on %s (%s, %s)", agentLabel(c), m.Name, state, c.Cwd)
+	if c.Archived {
+		head += " · archived"
+		if by := formatArchiveSourceText(c.ArchiveSource()); by != "" {
+			head += " (" + by + ")"
+		}
+		if c.ArchiveChangedAt != nil && !c.ArchiveChangedAt.IsZero() {
+			head += " · archived_at=" + c.ArchiveChangedAt.UTC().Format(time.RFC3339)
+		}
+	}
 	return transcriptText(head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items), nil
+}
+
+// formatArchiveSourceText renders a concise, machine- and model-readable provenance summary for archived sessions.
+func formatArchiveSourceText(src *proto.ArchiveSource) string {
+	if src.Empty() {
+		return ""
+	}
+	var parts []string
+	if src.Kind != "" {
+		parts = append(parts, "by="+string(src.Kind))
+	}
+	if src.Action != "" && string(src.Action) != string(src.Kind) {
+		parts = append(parts, "action="+string(src.Action))
+	}
+	if src.Client != "" {
+		parts = append(parts, "client="+src.Client)
+	}
+	if src.Device != "" {
+		parts = append(parts, "device="+oneLine(src.Device))
+	}
+	if src.Tool != "" {
+		parts = append(parts, "tool="+src.Tool)
+	}
+	if src.Extension != "" {
+		parts = append(parts, "extension="+src.Extension)
+	}
+	if src.SessionID != "" {
+		parts = append(parts, "from="+string(src.SessionID))
+	}
+	if src.TodoID != "" {
+		parts = append(parts, "todo="+string(src.TodoID))
+	}
+	if src.Reason != "" {
+		parts = append(parts, "reason="+clip(oneLine(src.Reason), 120))
+	}
+	return strings.Join(parts, " ")
 }
 
 // questionSummary is every question of an interaction with its options, so agents_list carries what answering one

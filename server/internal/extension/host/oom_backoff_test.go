@@ -77,6 +77,29 @@ func TestHostOOMScoreAdjAndSafeDegradation(t *testing.T) {
 	}
 }
 
+func TestNonLinuxOOMScoreAdjNoOpDoesNotLogDegraded(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("non-linux only")
+	}
+	if err := applyProcessOOMScoreAdj(1, 500); err != nil {
+		t.Fatalf("non-linux applyProcessOOMScoreAdj = %v, want nil", err)
+	}
+	o := &observed{}
+	s := spec(t, "rpc")
+	s.Startup = true
+	s.OOMScoreAdj = 500
+	s.Observe = o
+	p := Start(context.Background(), s)
+	defer p.Stop()
+	waitState(t, p, StateRunning)
+	_, _, logs := o.snapshot()
+	for _, l := range logs {
+		if strings.Contains(l, "oom_score_adj") {
+			t.Fatalf("unexpected non-linux oom_score_adj warning in logs: %q", logs)
+		}
+	}
+}
+
 // Reproduces the production incident where earlyoom / cgroup OOM kills an extension with SIGKILL
 // after it has already been running for longer than RanAWhile:
 // 1. SIGKILL must NOT be masked as a generic RPC EOF.
@@ -110,7 +133,7 @@ func TestSIGKILLBackoffBreakerAndManualRestart(t *testing.T) {
 
 	waitState(t, p, StateRunning)
 	// Let it run longer than RanAWhile before the first SIGKILL to prove RanAWhile does NOT reset OOM backoff.
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond) // sleep-ok: the real child must run past RanAWhile before each SIGKILL so the OOM-backoff reset assertion is meaningful
 	pid1 := pid(t, p)
 
 	killAt1 := time.Now()
@@ -139,7 +162,7 @@ func TestSIGKILLBackoffBreakerAndManualRestart(t *testing.T) {
 	}
 
 	// Run longer than RanAWhile again before 2nd SIGKILL: backoff must still double (~300ms).
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond) // sleep-ok: the real child must run past RanAWhile before each SIGKILL so the OOM-backoff reset assertion is meaningful
 	killAt2 := time.Now()
 	if err := osproc.Kill(pid2); err != nil {
 		t.Fatalf("SIGKILL pid2: %v", err)
@@ -156,7 +179,7 @@ func TestSIGKILLBackoffBreakerAndManualRestart(t *testing.T) {
 	pid3 := pid(t, p)
 
 	// 3rd SIGKILL within CrashWindow must trip the circuit breaker and pause auto-restart.
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond) // sleep-ok: the real child must run past RanAWhile before each SIGKILL so the OOM-backoff reset assertion is meaningful
 	if err := osproc.Kill(pid3); err != nil {
 		t.Fatalf("SIGKILL pid3: %v", err)
 	}
@@ -171,7 +194,7 @@ func TestSIGKILLBackoffBreakerAndManualRestart(t *testing.T) {
 	}
 
 	// Verify it stays paused (does not auto-restart even after waiting past 2x OOMRestartFirst).
-	time.Sleep(350 * time.Millisecond)
+	time.Sleep(350 * time.Millisecond) // sleep-ok: wait past the doubled OOM backoff to prove the breaker stays paused without auto-restart
 	if st, _ := p.Status(); st != StateError || !p.RestartHealth().Paused() {
 		t.Fatalf("extension auto-restarted while paused: state=%s health=%+v", st, p.RestartHealth())
 	}
@@ -275,7 +298,7 @@ func TestRapidCrashBreakerAndManualRecovery(t *testing.T) {
 		if p.RestartHealth().Paused() {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond) // sleep-ok: polls the real supervisor's paused state, which no channel signals to the test
 	}
 	rh := p.RestartHealth()
 	_, why := p.Status()

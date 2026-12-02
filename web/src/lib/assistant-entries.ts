@@ -155,6 +155,11 @@ export function entryStatus(todo: Todo, lookup: SessionLookup, plans: Record<str
   return st === "not_started" && startFailure(todo, plans) ? "failed" : st;
 }
 
+/** An open task whose supervisor escalated to `needs_user` and whose current round has not been dismissed. */
+export function openSupervisorNeedsUser(todo: Todo): boolean {
+  return !todo.done_at && reviewState(todo) === "needs_user" && !decisionDismissed(todo);
+}
+
 /** The task waits for the user's decision: an open task's ask, or its supervisor's `needs_user` on an open task. A
  *  finished task never does, whatever ask it still carries: the hub's To-dos triage files it with the finished ones
  *  and the tray has nothing to answer, so it would keep the badge up for good (#12974). A `pending_review` is its
@@ -328,7 +333,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const supervisesHere = todo.supervision?.supervisor === conversation;
     const quietOwnerAskHere = todo.quiet && (isMain || supervisesHere) &&
       (reviewState(todo) === "user_check" ||
-        Boolean(taskReviewDecisionAsk(todo) && !input.deferred?.[decisionLaterKey(todo)]));
+        (openSupervisorNeedsUser(todo) && !input.deferred?.[decisionLaterKey(todo)]));
     // The hub's view decides when there is one, so this tray, the To-dos badge and the hub's needs_you agree.
     const hub = hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => carried.has(todo.id) && openOf(id));
     const item: NeedsYouTask = { kind: "task", key, todo, status, asks, countsOpen };
@@ -349,6 +354,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // Completed tasks awaiting optional owner verification (`user_check`) sit in their own calm To verify entry rather
     // than inflating urgent red Needs you or disappearing into In progress.
     else if (userCheck) verify.push({ item: { kind: "task", key, todo, status, asks, countsOpen }, rank: todoRank(todo, status), at: card.at });
+    else if (todo.result_report && todo.result_report.state !== "delivered") open.push({ item: { kind: "task", key, card, todo, status, countsOpen }, rank: todoRank(todo, status), at: card.at });
     // its supervisor's review (#8678): Persona's own work, not the owner's and not a wait on the upstream maintainer, so
     // its own group whatever the To-dos page files it under, even with a fresh open PR; once reviewed (accepted, or parked
     // on the PR) the PR rule below files it
@@ -466,7 +472,7 @@ export function needsYouBySupervisor(items: readonly NeedsYouItem[], conversatio
       if (!shown.asks.length && reviewState(target) === "user_check") {
         supervisor = isMain ? conversation : target.supervision?.supervisor || target.origin || conversation;
       } else {
-        supervisor = (!shown.asks.length && taskReviewDecisionAsk(target) && target.supervision?.supervisor) || todo.origin || conversation;
+        supervisor = (!shown.asks.length && openSupervisorNeedsUser(target) && target.supervision?.supervisor) || todo.origin || conversation;
       }
     } else if (item.kind === "plan") {
       supervisor = item.plan.conversation || conversation;
