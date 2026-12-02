@@ -265,7 +265,7 @@ describe("a Persona chat's model panel", () => {
     // Switch in-place from models view to 3-column routes view.
     await click($<HTMLElement>("[data-panel-view-toggle]"));
     expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
-    const agySide = $<HTMLElement>('[data-panel-side="agy"]')!;
+    const agySide = $<HTMLElement>('[data-panel-axis="runtime"] [data-panel-axis-option="agy"]')!;
     expect(agySide).not.toBeNull();
     await click(agySide);
     await settle();
