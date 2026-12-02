@@ -801,6 +801,40 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   module's entry, address or chunk is there, and stored recordings stay readable. `--modules` is optional (every module
   by default). It has no `on`/`off`/`back-on` and no mock phases; the full gate above covers those.
 
+## Controlled upgrade cutover drill
+
+Run this drill when a pull request introduces a controlled breaking migration unit. Run it by hand from the
+checkout as a non-root Linux user with Python 3.11+, the repository's Go toolchain, Bubblewrap with user namespaces,
+and PostgreSQL server and client tools under `/usr` (`pg_config --bindir`, `initdb`, `postgres`, `psql`,
+`pg_dump` and `pg_restore`).
+
+```sh
+python3 scripts/test/upgrade_cutover_drill.py
+python3 -m unittest discover -s scripts/test -p test_upgrade_cutover_drill.py
+```
+
+The driver builds release-stamped `personad` binaries from the checkout and uses a temporary Go build overlay for
+the controlled candidate's split-table fixture. Each run starts fresh PostgreSQL databases, a loopback release feed,
+a Hub with its built-in Manager, an independent Manager and a resident Node. Bubblewrap gives runtime processes a
+private filesystem, network and process tree. The checkout's Go caches are reused during compilation.
+
+The four scenarios verify ordinary upgrade and rollback without controlled backups, controlled cutover and redacted
+`hub_update` events, automatic rollback on a snapshot failure, and recovery after a failed migration assertion beyond
+`may_commit`. The last scenario exercises the Hub and standalone Manager fences and executes the parked-database and
+`pg_restore` commands from their manifests. The drill requires exact seeded rows, expected migration receipts and
+healthy handshakes after each applicable switch or recovery. A migration PR should adapt the fixture's seed,
+declaration, transform and assertions to cover its own data transition.
+
+Use `--scenario` to run `normal`, `controlled`, `pre-commit-rollback` or `post-commit-restore` on its own.
+`--from-bin` and `--to-bin` take trusted local full-edition release builds with an embedded commit, from outside any
+live Persona home. A supplied controlled candidate must include the drill fixture and declaration. With `--scenario all`,
+the supplied candidate is used for the controlled scenarios and the normal candidate is built from the checkout.
+
+Record the JSON phase timings, assertions and final `PASS` in the PR's Verification section. `FAIL` exits with a
+nonzero status. Files and processes are cleaned up at exit, including on interruption and timeout. With
+`--keep-on-fail`, a failed run retains its private temporary files for diagnosis. Run the full drill explicitly
+when required. The regular Go suite, fast checks and default CI do not start it.
+
 ## Tunnels between computers e2e check
 
 `scripts/ci/net-e2e.py` exercises phase 1 of tunnels between computers (`docs/operations/net.md`, #18406) end to end on
