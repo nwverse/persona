@@ -12,29 +12,37 @@ import { t } from "../../i18n";
  * opened it remembers the Mac's sign-in (#1322: "phone" | "mac"), "" in a browser. */
 export type ScreenTarget = { mid: string; token: string; embedded: boolean; name: string; keep: "" | "phone" | "mac"; unlock: boolean };
 
+const SCREEN_HASH_KEYS = new Set(["token", "embed", "name", "keep", "unlock"]);
+
 /** /screen/<mid> → mid; anything else is not the live screen. */
 export function screenMachine(pathname: string): string | null {
   const p = pathname.split("/").filter(Boolean);
-  return p[0] === "screen" && p[1] ? decodeURIComponentSafe(p[1]) : null;
+  if (p.length !== 2 || p[0] !== "screen" || !p[1]) return null;
+  const decoded = decodeURIComponentSafe(p[1]);
+  return decoded.trim() && !decoded.includes("/") ? decoded : null;
 }
 
 /** The page's machine and token, the fragment's token taken out of the address bar's text (returned as rest). */
 export function screenTarget(href: string, stored: () => string = getToken): { target: ScreenTarget | null; rest: string } {
   const u = new URL(href);
   const mid = screenMachine(stripBase(u.pathname));
-  const hash = new URLSearchParams(u.hash.replace(/^#/, ""));
+  const rawHash = u.hash.replace(/^#/, "");
+  const hash = new URLSearchParams(rawHash);
   const token = hash.get("token")?.trim() ?? "";
   const embedded = hash.get("embed") === "1";
   const name = hash.get("name")?.trim() || "";
   const kept = hash.get("keep");
   const keep = embedded && (kept === "phone" || kept === "mac") ? kept : "";
-  hash.delete("token");
-  hash.delete("embed");
-  hash.delete("name");
-  hash.delete("keep");
   const unlock = keep !== "" && hash.get("unlock") === "1"; // one-tap unlock (#1507 a-2): only where the app keeps the sign-in
-  hash.delete("unlock");
-  const rest = u.pathname + u.search + (hash.toString() ? "#" + hash.toString() : "");
+  const restParts = rawHash
+    ? rawHash.split("&").filter((part) => {
+        const eq = part.indexOf("=");
+        const key = decodeURIComponentSafe((eq < 0 ? part : part.slice(0, eq)).replace(/\+/g, " "));
+        return !SCREEN_HASH_KEYS.has(key);
+      })
+    : [];
+  const restHash = restParts.join("&");
+  const rest = u.pathname + u.search + (restHash ? "#" + restHash : "");
   if (!mid) return { target: null, rest };
   return { target: { mid, token: token || stored(), embedded, name: name || mid, keep, unlock }, rest };
 }

@@ -208,7 +208,7 @@
         },
         "at": {
           "type": "string",
-          "description": "when (the first run, with every); default with every: one interval from now"
+          "description": "when; with every, the first run (default: one interval from now)"
         },
         "every": {
           "type": "string",
@@ -216,7 +216,7 @@
         },
         "cron": {
           "type": "string",
-          "description": "repeat on a cron expression instead of at / every: minute hour day-of-month month day-of-week in the user's time zone, e.g. */30 9-18 * * 1-5"
+          "description": "instead of at/every: minute hour day-of-month month day-of-week in the user's zone, e.g. */30 9-18 * * 1-5"
         },
         "prompt": {
           "type": "string",
@@ -245,22 +245,22 @@
             "worthy",
             "every"
           ],
-          "description": "what of a run goes into the user's Inbox, independent of push: off (default for a new task), worthy (a run puts a row there with inbox_post only when it finds something worth a look), every (every run ends with a row made by Persona). Set it only when the user asked for it. Omit to keep an existing task's"
+          "description": "Inbox rows, independent of push, only when the user asked: off (default), worthy (the run's inbox_post when worth a look), every (a row after each run). Omit keeps"
         },
         "until": {
           "type": [
             "string",
             "null"
           ],
-          "description": "optional end time (RFC 3339 or 30m / 2h / 1d). After it, Persona turns the task off and records a skipped run instead of running. Omit to keep an existing task's end time; null clears it. Ignored for a one-off."
+          "description": "end time (RFC 3339 or 30m/2h/1d); after it the task turns off and records a skipped run. null clears, omit keeps; a one-off ignores it"
         },
         "launcher": {
           "type": "string",
-          "description": "this task's own launcher, instead of Main chat's (a name on the computer where its runs start). Needs new_conversation: true: a follow-up that continues this conversation runs on that conversation's launcher. Empty clears the override and follows Main chat again. Omit to keep an existing task's"
+          "description": "own launcher instead of Main chat's (a name on the computer runs start on); needs new_conversation: true. Empty follows Main chat again; omit keeps"
         },
         "model": {
           "type": "string",
-          "description": "model id for the launcher above; without a launcher it pins the launcher the task runs on now. Empty uses the launcher's default. Omit to keep an existing task's"
+          "description": "model id for the launcher (without one, pins the current launcher); empty uses its default; omit keeps"
         },
         "effort": {
           "type": "string",
@@ -271,7 +271,7 @@
             "xhigh",
             "max"
           ],
-          "description": "thinking effort for Claude launchers; without a launcher it pins the launcher the task runs on now. Omit to keep an existing task's; empty clears it"
+          "description": "Claude thinking effort (without a launcher, pins the current one); empty clears; omit keeps"
         }
       }
     }
@@ -421,6 +421,24 @@
         },
         "text": {
           "type": "string"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "schedule_run_quiet",
+    "description": "End this scheduled run as nothing to report (its task's condition for telling the user not met): no push or unread mark; its history keeps the summary. Only in a run's own turn outside Main chat; never for a failure, an unchecked item or the user's decision, nor with notify_user/ask_user/inbox_post.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "summary"
+      ],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "one line: what was checked and found"
         }
       }
     },
@@ -1615,24 +1633,30 @@
   },
   {
     "name": "message_send",
-    "description": "Send Lark text (default bot), not via CLI/ask_user. Use a revocable channel/chat/scenario/identity grant or owner approval. Repository grants do not apply. If bot cannot send, report it without changing identity. Reuse idempotency_key on retries. Check destination after uncertain delivery. Other approvals stay.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Send IM text (group/DM/reply/thread), not via CLI/ask_user. Uses owner approval or plain oc_ bot-group grant; never auto-switches identity. Reuse idempotency_key on retries; verify uncertain delivery.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
         "channel": {
-          "type": "string",
-          "enum": [
-            "larkcli"
-          ]
+          "type": "string"
         },
         "target": {
           "type": "string",
-          "description": "oc_ chat ID; resolve read-only."
+          "description": "oc_/ou_/feedId; resolve first."
         },
         "text": {
           "type": "string",
           "minLength": 1,
-          "description": "Maximum 16000 UTF-8 bytes."
+          "description": "Max 16000 UTF-8 bytes."
+        },
+        "reply_to": {
+          "type": "string"
+        },
+        "reply_in_thread": {
+          "type": "boolean"
+        },
+        "source_account": {
+          "type": "string"
         },
         "idempotency_key": {
           "type": "string",
@@ -2039,7 +2063,7 @@
   },
   {
     "name": "persona_settings",
-    "description": "Read and change Persona's settings: inbox sorting and task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. List keys and inputs; get reads one. set/add/remove show before → after on the phone and wait for approval; secrets are entered there, never requested in chat. Change only what was asked.\n\nModel groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate` and `model_config.translate`: `get` returns their effective binding, revision and compatible `purpose.provider_ids`. `set` and `test` take one listed provider ID as value. A changed provider clears the old model, effort and permission mode. `test` only checks the connection, without approval or saving; an unverified or offline provider may still be saved.\n\n`assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never automatically approved.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Read and change Persona's settings: inbox sorting and task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. List keys and inputs; get reads one. set/add/remove show before → after on the phone and wait for approval; secrets are entered there, never requested in chat. Change only what was asked.\n\nModel groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate` and `model_config.translate`: `get` returns their effective binding, revision and compatible `purpose.provider_ids`. `set` and `test` take one listed provider ID as value. Changing provider clears the old model, effort and permission mode. `test` only checks the connection (no approval, not saved); an unverified or offline provider may still be saved.\n\n`assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never auto-approved.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2057,7 +2081,7 @@
         },
         "key": {
           "type": "string",
-          "description": "the setting, from list (inbox.rules, mail.accounts, extension.\u003cid\u003e…)"
+          "description": "from list (inbox.rules, mail.accounts, extension.\u003cid\u003e…)"
         },
         "value": {
           "type": [
@@ -2069,11 +2093,18 @@
             "array",
             "null"
           ],
-          "description": "set: the new value; test: the provider ID to check; add: the item (each setting's list entry says what)"
+          "description": "set: new value; test: provider ID; add: item (see its list entry)"
         },
         "id": {
           "type": "string",
-          "description": "remove: which item (from get)"
+          "description": "remove: item ID (from get)"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "user_quote": {
+          "type": "string",
+          "description": "owner's exact words; never invent"
         }
       },
       "additionalProperties": false
@@ -2886,7 +2917,7 @@
               "placement_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Optional auto-placement constraints when machine is omitted.",
+                "description": "Auto-placement constraints when machine is omitted.",
                 "properties": {
                   "os": {
                     "type": "string",
@@ -3143,7 +3174,7 @@
               },
               "due": {
                 "type": "string",
-                "description": "as todo_create; omit: kept/auto"
+                "description": "date/RFC3339 or 2h/3d; omit: kept/auto"
               },
               "continues": {
                 "type": "string",

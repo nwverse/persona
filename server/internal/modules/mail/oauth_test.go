@@ -333,3 +333,59 @@ func TestGmailAPISendAndCheck(t *testing.T) {
 		t.Fatal("profile of another address accepted")
 	}
 }
+
+func TestGmailAPISendRejectsBccHeaderInjection(t *testing.T) {
+	s, _ := newOAuthService(t)
+	s.refreshAccess = func(*OAuthCreds) (string, error) { return "tok", nil }
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Write([]byte(`{"id":"1"}`))
+	}))
+	defer srv.Close()
+	old := gmailAPIBase
+	gmailAPIBase = srv.URL
+	defer func() { gmailAPIBase = old }()
+
+	a := &MailAccount{
+		ID: "acc_g", Email: "me@gmail.com", Username: "me@gmail.com",
+		Provider: ProviderGmail, Auth: AuthOAuth2,
+		OAuth: &OAuthCreds{ClientID: testClientID, RefreshToken: "r"},
+	}
+	s.mu.Lock()
+	s.accts[a.ID.String()] = a
+	s.mu.Unlock()
+
+	cases := []struct {
+		name string
+		bcc  Address
+	}{
+		{name: "crlf in email domain", bcc: Address{Email: "bcc@example.com>\r\nCc: other@example.org\r\nX-Injected: yes"}},
+		{name: "lf in email", bcc: Address{Email: "bcc@example.com\nX-Injected: yes"}},
+		{name: "cr in email", bcc: Address{Email: "bcc@example.com\rX-Injected: yes"}},
+		{name: "crlf in name", bcc: Address{Name: "Hidden\r\nCc: other@example.org", Email: "bcc@example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := SendRequest{
+				AccountID: a.ID,
+				To:        []Address{{Email: "you@example.com"}},
+				Bcc:       []Address{tc.bcc},
+				Subject:   "hi",
+				Text:      "hello",
+			}
+			if _, err := RenderMessage(req, Address{Email: a.Email}); err == nil {
+				t.Fatalf("RenderMessage accepted injected Bcc %+v", tc.bcc)
+			}
+			if err := s.Send(context.Background(), req); err == nil {
+				t.Fatalf("Send accepted injected Bcc %+v", tc.bcc)
+			}
+			if err := s.gmailAPISend(context.Background(), a, []Address{tc.bcc}, []byte("Subject: hi\r\n\r\nhello")); err == nil {
+				t.Fatalf("gmailAPISend accepted injected Bcc %+v", tc.bcc)
+			}
+		})
+	}
+	if calls != 0 {
+		t.Fatalf("Gmail API was called %d times for injected Bcc headers, want 0", calls)
+	}
+}

@@ -15,6 +15,13 @@ type Launcher struct {
 	// Source: "zshrc" (a function in the machine's ~/.zshrc), "path" (a wrapper script on its PATH, node/pathlaunchers.go), "persona" (managed in Settings › Models, the manager's assistant/models_launchers.go) "claude_desktop" (claude-desktop, a new session in Claude's desktop app, node/claudedesktop_new.go) or "codex_app" (codex-app, a new chat in the Codex App, node/codexapp_new.go). Empty
 	// from an older node: zshrc.
 	Source string `json:"source,omitempty"`
+	// Path is where a launcher of source "path" is, from "~" under the home directory: the wrapper script the shell
+	// runs for its name, which a hand-off card names (docs/extensions/secret-providers.md "The hand-off to one Agent
+	// run"). Older nodes leave it out.
+	Path string `json:"path,omitempty"`
+	// ShellKind is what a launcher of source "zshrc" is in the login shell: a function or an alias. Older nodes leave it
+	// out.
+	ShellKind LauncherShellKind `json:"shell_kind,omitempty"`
 	// RuntimeFallback is node-local discovery provenance: an ordinary CLI command yields to a connected runtime
 	// offering the same launcher. Explicit shell definitions never do. This flag is not part of the wire protocol.
 	RuntimeFallback bool `json:"-"`
@@ -71,6 +78,15 @@ type Launcher struct {
 	// conversations such as meeting.room (#20011). Set only by the node when attestation requirements hold.
 	GuestIsolation bool `json:"guest_isolation,omitempty"`
 }
+
+// LauncherShellKind is what defines a launcher in the login shell's startup files.
+type LauncherShellKind string
+
+// The launchers a login shell defines.
+const (
+	LauncherShellFunction LauncherShellKind = "function"
+	LauncherShellAlias    LauncherShellKind = "alias"
+)
 
 // SourceCodexApp is Launcher.Source for the Codex desktop app launcher ("codex-app").
 const SourceCodexApp = "codex_app"

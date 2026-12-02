@@ -13,6 +13,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
+_CLEANUP_DIRS=()
+_cleanup_dirs() {
+  local d
+  for d in ${_CLEANUP_DIRS[@]+"${_CLEANUP_DIRS[@]}"}; do
+    [ -n "$d" ] && rm -rf "$d"
+  done
+}
+_register_cleanup() {
+  _CLEANUP_DIRS+=("$1")
+  trap _cleanup_dirs EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
 link_id() {
   ID=${PERSONA_LINK_BUNDLE_ID:-$(python3 scripts/persona_config.py get mac.link_bundle_id 2>/dev/null || true)}
   if [ -z "$ID" ]; then
@@ -53,11 +66,12 @@ sources_key() {
 }
 # swift_build_helper <package dir> <scratch dir> <product> <archs…>: builds it and prints its executable's path.
 swift_build_helper() {
-  local pkg=$1 scratch=$2 product=$3 flags=()
+  local pkg=$1 scratch=$2 product=$3 bin_dir flags=()
   shift 3
   for a in "$@"; do flags+=(--arch "$a"); done
-  xcrun swift build -c release --package-path "$pkg" --scratch-path "$scratch" --product "$product" "${flags[@]}" >&2
-  echo "$(xcrun swift build -c release --package-path "$pkg" --scratch-path "$scratch" --product "$product" "${flags[@]}" --show-bin-path)/$product"
+  xcrun swift build -c release --package-path "$pkg" --scratch-path "$scratch" --product "$product" "${flags[@]}" >&2 || return 1
+  bin_dir=$(xcrun swift build -c release --package-path "$pkg" --scratch-path "$scratch" --product "$product" "${flags[@]}" --show-bin-path) || return 1
+  echo "$bin_dir/$product"
 }
 # cached_helper <cache> <key> <package dir> <product> <archs…>: prints the kept executable, building it first if the key
 # is new.
@@ -66,13 +80,16 @@ cached_helper() {
   shift 4
   dir="$cache/$key"
   if [ ! -x "$dir/$product" ]; then
-    scratch=$(mktemp -d "${TMPDIR:-/tmp}/$product.XXXXXX")
-    bin=$(swift_build_helper "$pkg" "$scratch" "$product" "$@")
-    mkdir -p "$cache"
-    rm -rf "$dir.part"
-    mkdir "$dir.part"
-    cp "$bin" "$dir.part/$product"
-    mv "$dir.part" "$dir"
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/$product.XXXXXX") || return 1
+    if ! bin=$(swift_build_helper "$pkg" "$scratch" "$product" "$@"); then
+      rm -rf "$scratch"
+      return 1
+    fi
+    if ! { mkdir -p "$cache" && rm -rf "$dir.part" && mkdir "$dir.part" &&
+           cp "$bin" "$dir.part/$product" && rm -rf "$dir" && mv "$dir.part" "$dir"; }; then
+      rm -rf "$dir.part" "$scratch"
+      return 1
+    fi
     rm -rf "$scratch"
   fi
   echo "$dir/$product"
@@ -110,6 +127,7 @@ verify_helper() {
     input) name="Persona Input"; product=PersonaInput; pkg=apple/PersonaLink/Input; sources=("${INPUT_SOURCES[@]}") ;;
   esac
   work=$(mktemp -d "${TMPDIR:-/tmp}/$product-verify.XXXXXX")
+  _register_cleanup "$work"
   arch=$(uname -m)
   for copy in first "second copy"; do
     local root="$work/$copy/repo" path bin
@@ -287,8 +305,11 @@ build() {
   mkdir -p "$APP/Contents/Helpers"
   lipo -create "${helpers[@]}" -output "$APP/Contents/Helpers/persona-link"
   lipo -create "${nodes[@]}" -output "$APP/Contents/Helpers/persona-node"
-  screen_bundle "$screen" "$(screen_binary "${archs[@]}")" "$ID.screen" "$identity"
-  input_bundle "$input" "$(input_binary "${archs[@]}")" "$ID.input" "$identity"
+  local screen_bin input_bin
+  screen_bin=$(screen_binary "${archs[@]}")
+  input_bin=$(input_binary "${archs[@]}")
+  screen_bundle "$screen" "$screen_bin" "$ID.screen" "$identity"
+  input_bundle "$input" "$input_bin" "$ID.input" "$identity"
   mkdir -p "$APP/Contents/Library/LaunchAgents"
   for plist in com.persona.node.agent.plist com.persona.link.agent.plist; do
     sed "s/__BUNDLE_ID__/$ID/g" "$APP_PKG/LaunchAgents/$plist" > "$APP/Contents/Library/LaunchAgents/$plist"
@@ -327,7 +348,7 @@ release_bundle() {
   out_dir="$(cd "$out_dir" && pwd)"
   local work key_file dmg_stage zip_name zip_path dmg_path notarize_zip
   work=$(mktemp -d "${TMPDIR:-/tmp}/persona-link-release.XXXXXX")
-  trap 'rm -rf "${work:-}"' RETURN
+  _register_cleanup "$work"
 
   if [ -n "${APPLE_API_KEY_PATH:-}" ]; then
     key_file="$APPLE_API_KEY_PATH"
@@ -384,6 +405,7 @@ release_bundle() {
 install_bridge() {
   local out
   out=$(mktemp -d)
+  _register_cleanup "$out"
   local plat
   plat="darwin/$(uname -m | sed 's/x86_64/amd64/')"
   local said

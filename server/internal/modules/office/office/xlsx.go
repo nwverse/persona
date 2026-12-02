@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -44,6 +45,13 @@ func Xlsx(src []byte, title string) ([]byte, error) {
 	dec.UseNumber()
 	var spec workbookSpec
 	if err := dec.Decode(&spec); err != nil {
+		return nil, fmt.Errorf("the workbook's JSON: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing JSON value")
+		}
 		return nil, fmt.Errorf("the workbook's JSON: %w", err)
 	}
 	return writeXlsx(spec, title)
@@ -127,7 +135,7 @@ func writeXlsx(spec workbookSpec, title string) ([]byte, error) {
 	}, parts...))
 }
 
-// sheetName is a name Excel takes: at most 31 characters, none of []:*?/\, not used yet.
+// sheetName is a name Excel takes: at most 31 characters, none of []:*?/\, no leading/trailing ', not History, not used yet.
 func sheetName(name string, i int, used map[string]bool) string {
 	name = strings.Map(func(r rune) rune {
 		if strings.ContainsRune(`[]:*?/\`, r) {
@@ -135,16 +143,18 @@ func sheetName(name string, i int, used map[string]bool) string {
 		}
 		return r
 	}, strings.TrimSpace(name))
-	if name == "" {
-		name = fmt.Sprintf("Sheet%d", i+1)
-	}
+	name = strings.Trim(name, "'")
 	if utf8.RuneCountInString(name) > 31 {
-		name = string([]rune(name)[:31])
+		name = strings.TrimRight(string([]rune(name)[:31]), "'")
+	}
+	if name == "" || strings.EqualFold(name, "history") {
+		name = fmt.Sprintf("Sheet%d", i+1)
 	}
 	base := name
 	for n := 2; used[strings.ToLower(name)]; n++ {
 		suffix := fmt.Sprintf(" (%d)", n)
-		name = string([]rune(base)[:min(utf8.RuneCountInString(base), 31-len(suffix))]) + suffix
+		prefix := strings.TrimRight(string([]rune(base)[:min(utf8.RuneCountInString(base), 31-len(suffix))]), "'")
+		name = strings.TrimSpace(prefix + suffix)
 	}
 	used[strings.ToLower(name)] = true
 	return name
@@ -297,8 +307,8 @@ func (g *grid) xml(book *xbook, s sheetSpec) string {
 	if g.cols > 0 {
 		b.WriteString(`<cols>`)
 		for i, w := range widths {
-			if i < len(s.Widths) && s.Widths[i] > 0 {
-				w = s.Widths[i]
+			if i < len(s.Widths) && s.Widths[i] > 0 && !math.IsNaN(s.Widths[i]) {
+				w = math.Min(s.Widths[i], 255)
 			} else {
 				w = math.Min(math.Max(w+2, 8), 60)
 			}
@@ -379,8 +389,31 @@ func textWidth(s string) float64 {
 }
 
 func isDateFormat(f string) bool {
-	f = strings.ToLower(f)
-	return strings.Contains(f, "yy") || strings.Contains(f, "dd") || strings.Contains(f, "mmm")
+	var b strings.Builder
+	inQuote, inBracket := false, false
+	for i := 0; i < len(f); i++ {
+		c := f[i]
+		switch {
+		case inQuote:
+			if c == '"' {
+				inQuote = false
+			}
+		case inBracket:
+			if c == ']' {
+				inBracket = false
+			}
+		case c == '\\':
+			i++
+		case c == '"':
+			inQuote = true
+		case c == '[':
+			inBracket = true
+		default:
+			b.WriteByte(c)
+		}
+	}
+	clean := strings.ToLower(b.String())
+	return strings.Contains(clean, "yy") || strings.Contains(clean, "dd") || strings.Contains(clean, "mmm")
 }
 
 // excelDate is an ISO date (and time) as Excel's day number.

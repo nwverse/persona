@@ -881,3 +881,58 @@ func TestTranscriptionCodeKeepsTheKind(t *testing.T) {
 		t.Errorf("an error that is no failure: %s", got)
 	}
 }
+
+func TestHolePreservesUnsentPreHoleAudio(t *testing.T) {
+	t.Run("replay window dialing across a forward seek keeps pre-hole audio", func(t *testing.T) {
+		fast(t)
+		fake(t)
+		m := dialJob(t, testPlugin(t, Form{}, "k"))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "replay", Speed: 1000, At: extwire.F(0.0)})
+		m.until(extwire.TFReady)
+		m.audio(volctest.PCM(line(1, 1.0, 0.6)))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(60.0)})
+		m.audio(volctest.PCM(line(2, 1.0, 0.6)))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFEnd})
+		got, _ := m.until(extwire.TFDone)
+
+		for _, f := range got {
+			if f.Type == extwire.TFWarning && f.Code == extwire.TWBehind {
+				t.Fatalf("unexpected behind warning across hole: %s", frameList(got))
+			}
+		}
+		want := []string{volctest.Sentence(1), volctest.Sentence(2)}
+		if !slices.Equal(texts(got), want) {
+			t.Fatalf("sentences = %v, want %v; frames: %s", texts(got), want, frameList(got))
+		}
+		s := sentencesOf(got)
+		if !near(*s[0].Start, 0) || !near(*s[0].End, 1.0) || !near(*s[1].Start, 60.0) || !near(*s[1].End, 61.0) {
+			t.Fatalf("sentence times = %s", frameList(s))
+		}
+	})
+
+	t.Run("live paced backlog across a forward seek drains without false behind warning", func(t *testing.T) {
+		fast(t)
+		liveSpeed = 8.0 // 2.8 s burst exceeds 1.0 s paceAhead at seek time, then drains in ~225 ms
+		fake(t)
+		m := dialJob(t, testPlugin(t, Form{}, "k"))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFStart, Mode: "live", At: extwire.F(0.0)})
+		m.until(extwire.TFReady)
+		m.audio(volctest.PCM(line(1, 0.8, 0.6), line(2, 0.8, 0.6)))
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(60.0)})
+		m.send(extwire.TranscriptionFrame{Type: extwire.TFEnd})
+		got, _ := m.until(extwire.TFDone)
+
+		for _, f := range got {
+			if f.Type == extwire.TFWarning && f.Code == extwire.TWBehind {
+				t.Fatalf("unexpected behind warning across hole: %s", frameList(got))
+			}
+			if f.Type == extwire.TFAck && f.At != nil && *f.At > 3.0 {
+				t.Fatalf("ack jumped past pre-hole audio with no post-hole audio sent: %v (%s)", *f.At, frameList(got))
+			}
+		}
+		want := []string{volctest.Sentence(1), volctest.Sentence(2)}
+		if !slices.Equal(texts(got), want) {
+			t.Fatalf("sentences = %v, want %v; frames: %s", texts(got), want, frameList(got))
+		}
+	})
+}

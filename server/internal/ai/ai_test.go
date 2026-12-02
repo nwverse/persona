@@ -50,6 +50,112 @@ func TestJSONCallsMessagesAPI(t *testing.T) {
 	}
 }
 
+func TestJSONRequestPreservesDisableThinkingAndBoundOutputAcrossRetry(t *testing.T) {
+	t.Run("messages retries truncated output once with thinking disabled", func(t *testing.T) {
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			bodies = append(bodies, body)
+			if len(bodies) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"stop_reason": "max_tokens",
+					"content":     []any{map[string]any{"type": "text", "text": `{"goal":"cut`}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"stop_reason": "end_turn",
+				"content":     []any{map[string]any{"type": "text", "text": `{"goal":"complete"}`}},
+			})
+		}))
+		defer srv.Close()
+		c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m", ReasoningEffort: "high"})
+		var out struct{ Goal string }
+		err := c.JSONRequest(context.Background(), Request{
+			System:          "sys",
+			Messages:        []Message{{Role: RoleUser, Content: "user"}},
+			MaxTokens:       4000,
+			DisableThinking: true,
+			BoundOutput:     true,
+		}, &out)
+		if err != nil || out.Goal != "complete" {
+			t.Fatalf("JSONRequest = %+v, %v", out, err)
+		}
+		if len(bodies) != 2 {
+			t.Fatalf("attempts = %d, want 2", len(bodies))
+		}
+		for i, wantMax := range []float64{4000, 8000} {
+			if got, _ := bodies[i]["max_tokens"].(float64); got != wantMax {
+				t.Fatalf("attempt %d max_tokens = %v, want %v", i+1, bodies[i]["max_tokens"], wantMax)
+			}
+			thinking, _ := bodies[i]["thinking"].(map[string]any)
+			if thinking == nil || thinking["type"] != "disabled" {
+				t.Fatalf("attempt %d thinking = %+v, want disabled", i+1, bodies[i]["thinking"])
+			}
+		}
+	})
+
+	t.Run("messages returns ErrTruncated after doubled retry still truncates", func(t *testing.T) {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"stop_reason": "max_tokens",
+				"content":     []any{map[string]any{"type": "text", "text": `{"goal":"still cut`}},
+			})
+		}))
+		defer srv.Close()
+		c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m"})
+		var out struct{ Goal string }
+		err := c.JSONRequest(context.Background(), Request{
+			System:          "sys",
+			Messages:        []Message{{Role: RoleUser, Content: "user"}},
+			MaxTokens:       4000,
+			DisableThinking: true,
+			BoundOutput:     true,
+		}, &out)
+		if !errors.Is(err, ErrTruncated) || calls != 2 || !strings.Contains(err.Error(), "8000") {
+			t.Fatalf("err = %v, calls = %d", err, calls)
+		}
+	})
+
+	t.Run("responses encodes BoundOutput and DisableThinking", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("content-type", "text/event-stream")
+			for _, ev := range []string{
+				`{"type":"response.created"}`,
+				`{"type":"response.output_text.delta","delta":"{\"goal\":\"ok\"}"}`,
+				`{"type":"response.completed"}`,
+			} {
+				_, _ = w.Write([]byte("event: x\ndata: " + ev + "\n\n"))
+			}
+		}))
+		defer srv.Close()
+		c := New(Config{API: "responses", BaseURL: srv.URL, APIKey: "k", Model: "m", ReasoningEffort: "high"})
+		var out struct{ Goal string }
+		err := c.JSONRequest(context.Background(), Request{
+			System:          "sys",
+			Messages:        []Message{{Role: RoleUser, Content: "user"}},
+			MaxTokens:       4000,
+			DisableThinking: true,
+			BoundOutput:     true,
+		}, &out)
+		if err != nil || out.Goal != "ok" {
+			t.Fatalf("JSONRequest = %+v, %v", out, err)
+		}
+		if got, _ := body["max_output_tokens"].(float64); got != 4000 {
+			t.Fatalf("max_output_tokens = %v, want 4000", body["max_output_tokens"])
+		}
+		reasoning, _ := body["reasoning"].(map[string]any)
+		if reasoning == nil || reasoning["effort"] != "none" {
+			t.Fatalf("reasoning = %+v, want effort=none", body["reasoning"])
+		}
+	})
+}
+
 func TestMessagesAPIWithBearer(t *testing.T) {
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

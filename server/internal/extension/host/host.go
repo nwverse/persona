@@ -343,15 +343,18 @@ func (p *Proc) RestartHealth() RestartHealth {
 // Restart resets any crash/OOM backoff or circuit-breaker pause and starts a fresh run immediately when wanted.
 func (p *Proc) Restart() {
 	p.mu.Lock()
-	p.restarting = true
+	kill := p.kill
+	if kill != nil {
+		p.restarting = true
+	} else {
+		select {
+		case p.resetCh <- struct{}{}:
+		default:
+		}
+	}
 	p.health.paused = false
 	p.health.nextRetryAt = time.Time{}
-	kill := p.kill
 	p.mu.Unlock()
-	select {
-	case p.resetCh <- struct{}{}:
-	default:
-	}
 	if kill != nil {
 		kill()
 	}
@@ -588,7 +591,7 @@ func (p *Proc) Notify(event string, params any) error {
 func (p *Proc) strike(why string) {
 	p.mu.Lock()
 	kill := p.kill
-	if kill == nil {
+	if kill == nil || p.sess == nil {
 		p.mu.Unlock()
 		return
 	}
@@ -716,7 +719,7 @@ func (p *Proc) loop(ctx context.Context) {
 			return
 		}
 		start := time.Now()
-		wasUp, err := p.runOnce(ctx)
+		wasUp, err := p.runOnce(ctx, resetBackoff)
 		if (!wasUp || p.spec.attached()) && p.spec.Release != nil {
 			p.spec.Release()
 		}
@@ -952,7 +955,7 @@ type child struct {
 
 // runOnce runs the plugin once: nil when it was stopped because nothing needed it, the reason otherwise.
 // wasUp reports whether the run became ready before teardown cleared readiness.
-func (p *Proc) runOnce(ctx context.Context) (wasUp bool, _ error) {
+func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error) {
 	// An attached plugin keeps the state its last try left (offline): each try is not a start of its own.
 	switch st, _ := p.Status(); {
 	case !p.spec.attached():
@@ -963,21 +966,65 @@ func (p *Proc) runOnce(ctx context.Context) (wasUp bool, _ error) {
 		p.setLocked(StateStarting, "")
 		p.mu.Unlock()
 	}
+	runCtx, stopRun := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, rand.Text()))
+	killed := make(chan struct{})
+	var killOnce sync.Once
+	var ch *child
+	var s *session
+	p.mu.Lock()
+	p.kill = func() {
+		killOnce.Do(func() {
+			stopRun()
+			close(killed)
+		})
+	}
+	p.restarting = false
+	hadReset := false
+	select {
+	case <-p.resetCh:
+		hadReset = true
+	default:
+	}
+	p.mu.Unlock()
+	if hadReset && onReset != nil {
+		onReset()
+	}
+	defer func() {
+		// Fence host callbacks and clear readiness/session before waiting for
+		// child/peer cleanup so callers during slow teardown cannot observe a
+		// dying run as ready or dial its closing peer.
+		stopRun()
+		p.mu.Lock()
+		wasUp = p.ready
+		changed := p.sess != nil || p.ready
+		p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
+		if changed {
+			close(p.change)
+			p.change = make(chan struct{})
+		}
+		p.mu.Unlock()
+		if ch != nil {
+			var peer *rpc.Peer
+			if s != nil {
+				peer = s.peer
+			}
+			p.end(ch, peer)
+		}
+	}()
 	if p.spec.Check != nil {
-		if err := p.spec.Check(ctx); err != nil {
+		if err := p.spec.Check(runCtx); err != nil {
 			return false, err
 		}
 	}
-	ch, out, err := p.spawn(ctx)
+	var out io.Reader
+	var err error
+	ch, out, err = p.spawn(runCtx)
 	if err != nil {
 		return false, err
 	}
 	if !p.spec.attached() { // an attached one's run starts when it comes online (up)
 		p.run(RunStart, "")
 	}
-	runCtx, stopRun := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, rand.Text()))
-	defer stopRun()
-	var s *session
 	if p.spec.RPC {
 		peer := rpc.New("h", writerOf(ch))
 		peer.Limits = p.spec.RPCBounds
@@ -997,8 +1044,9 @@ func (p *Proc) runOnce(ctx context.Context) (wasUp bool, _ error) {
 		go func() { _ = peer.Serve(context.Background(), out) }()
 		s = &session{peer: peer, run: InvocationRun(runCtx)}
 		if err := p.initialize(runCtx, s); err != nil {
+			wasCanceled := runCtx.Err() != nil
 			stopRun()
-			if ch.cmd != nil && !errors.As(err, new(refused)) {
+			if ch.cmd != nil && !wasCanceled && !errors.As(err, new(refused)) {
 				if exitErr := p.waitChildExitBriefly(ctx, ch); exitErr != nil {
 					var ce *childExitError
 					if errors.As(exitErr, &ce) {
@@ -1006,38 +1054,18 @@ func (p *Proc) runOnce(ctx context.Context) (wasUp bool, _ error) {
 					}
 				}
 			}
-			p.end(ch, peer)
 			return false, err
 		}
 	}
-	killed := make(chan struct{})
-	var once sync.Once
 	p.mu.Lock()
+	if runCtx.Err() != nil {
+		p.mu.Unlock()
+		return false, runCtx.Err()
+	}
 	p.generation++
 	p.sess = s
 	p.strikes = 0
-	p.kill = func() { once.Do(func() { close(killed) }) }
 	p.mu.Unlock()
-	defer func() {
-		// Fence host callbacks and clear readiness/session before waiting for
-		// child/peer cleanup so callers during slow teardown cannot observe a
-		// dying run as ready or dial its closing peer.
-		stopRun()
-		p.mu.Lock()
-		wasUp = p.ready
-		changed := p.sess != nil || p.ready
-		p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
-		if changed {
-			close(p.change)
-			p.change = make(chan struct{})
-		}
-		p.mu.Unlock()
-		var peer *rpc.Peer
-		if s != nil {
-			peer = s.peer
-		}
-		p.end(ch, peer)
-	}()
 	if p.spec.RPC {
 		p.up()
 	}

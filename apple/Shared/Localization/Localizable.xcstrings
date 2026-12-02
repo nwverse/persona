@@ -355,6 +355,462 @@
       },
       "extractionState": "manual"
     },
+    "Anything else?": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anything else?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかにありますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有别的吗？"
+          }
+        }
+      }
+    },
+    "At the Meeting Time": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "At the Meeting Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミーティングの時間になったら"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "到了会议时间"
+          }
+        }
+      }
+    },
+    "Call Me Now": {
+      "comment": "Weekly review presenter: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call Me Now"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今すぐ電話して"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在打给我"
+          }
+        }
+      }
+    },
+    "Let me check.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Let me check."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我查一下。"
+          }
+        }
+      }
+    },
+    "Meeting held %@.": {
+      "comment": "Weekly review presenter: the booked meeting's time, its call over (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting held %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミーティングは %@ に行いました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会议已在 %@ 开过。"
+          }
+        }
+      }
+    },
+    "Notification Only": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notification Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知のみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只发通知"
+          }
+        }
+      }
+    },
+    "Okay, we'll stop here. The review stays in Settings › Weekly Review. Goodbye.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Okay, we'll stop here. The review stays in Settings › Weekly Review. Goodbye."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "わかりました、ここまでにします。レビューは「設定 › 週次レビュー」にあります。失礼します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "好的，就到这里。回顾一直在「设置 › 每周回顾」里。再见。"
+          }
+        }
+      }
+    },
+    "Persona Calls You": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona Calls You"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona から電話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 打电话给你"
+          }
+        }
+      }
+    },
+    "Persona is calling you now.": {
+      "comment": "Weekly review presenter: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona is calling you now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が今、電話をかけています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 正在给你打电话。"
+          }
+        }
+      }
+    },
+    "Review Meeting": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Meeting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューミーティング"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回顾会议"
+          }
+        }
+      }
+    },
+    "Thanks, that's the review. Talk next week. Goodbye.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thanks, that's the review. Talk next week. Goodbye."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ありがとうございました。レビューは以上です。また来週。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "谢谢，回顾就到这里，下周见。"
+          }
+        }
+      }
+    },
+    "That's our time, so I'll stop here. Goodbye.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That's our time, so I'll stop here. Goodbye."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間になりましたので、ここまでにします。失礼します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "时间到了，就先到这里。再见。"
+          }
+        }
+      }
+    },
+    "That's taking a while. The answer will be in the meeting's conversation; let's go on.": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That's taking a while. The answer will be in the meeting's conversation; let's go on."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "少し時間がかかりそうです。答えはミーティングの会話に届きます。先に進みましょう。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个要查一会儿，答案会发到会议的对话里，我们先继续。"
+          }
+        }
+      }
+    },
+    "That's the week. Anything you'd like to ask before we finish?": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That's the week. Anything you'd like to ask before we finish?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今週はここまでです。終わる前に聞きたいことはありますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这周就是这些。结束前还有什么想问的吗？"
+          }
+        }
+      }
+    },
+    "This is Persona, for your weekly review meeting: %@. I'll go a page at a time and pause after each. Say “next”, “back”, “again” or “stop”, or just ask me something.": {
+      "comment": "Weekly review meeting call: the first thing Persona says; the review's title. The quoted words are the ones the call understands (next, back, again, stop).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is Persona, for your weekly review meeting: %@. I'll go a page at a time and pause after each. Say “next”, “back”, “again” or “stop”, or just ask me something."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona です。週次レビューミーティングを始めます：%@。1ページずつ話して、ページごとに少し間を置きます。「次」「戻って」「もう一度」「ここまで」と言うか、そのまま質問してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我是 Persona，来开周回顾会议：%@。我一页一页讲，每页讲完停一下。你可以说「下一页」「上一页」「再讲一遍」或「先到这」，也可以直接问我。"
+          }
+        }
+      }
+    },
+    "Weekly Review Meeting": {
+      "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekly Review Meeting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "週次レビューミーティング"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周回顾会议"
+          }
+        }
+      }
+    },
+    "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again.": {
+      "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レビューの時間を予約すると、その時間に Persona が iPhone に電話します。出られなくても、かけ直しはしません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "约好时间一起过回顾时，Persona 会在那个时间给你的 iPhone 打电话。没接到也不会再打。"
+          }
+        }
+      }
+    },
+    "You missed Persona's call at %@. Have Persona call now, or pick another time.": {
+      "comment": "Weekly review presenter: the booked meeting's time, whose call went unanswered (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You missed Persona's call at %@. Have Persona call now, or pick another time."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の Persona からの電話に出られませんでした。今すぐかけてもらうか、別の時間を選べます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ Persona 打来的电话没接到。可以让 Persona 现在打，或者换个时间。"
+          }
+        }
+      }
+    },
+    "You're on the call with Persona.": {
+      "comment": "Weekly review presenter: the review meeting's call (#19127).",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You're on the call with Persona."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona と通話中です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在和 Persona 通话。"
+          }
+        }
+      }
+    },
     "archivedAgents.empty": {
       "extractionState": "manual",
       "localizations": {

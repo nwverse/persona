@@ -338,9 +338,8 @@
       "external_refs": []
     },
     "desktop/scripts/link-real-common.mjs": {
-      "reason": "Receipt redaction retains the exact legacy pairing URL scheme and environment prefix accepted by existing clients.",
+      "reason": "Receipt redaction retains the exact legacy pairing URL scheme accepted by existing clients.",
       "tokens": [
-        "JARVIS_",
         "jarvis"
       ],
       "path_tokens": [],
@@ -614,6 +613,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "integrations/antigravity/lib/inbox-policy.js": {
+      "reason": "Guest policy also matches tool names of the legacy MCP server key that existing generated configurations still use.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "integrations/opencode/test/map.test.js": {
       "reason": "Exact regression fixture for stripping the legacy context marker while preserving visible text.",
       "tokens": [
@@ -665,6 +672,7 @@
     "integrations/paseo/lib/mcp.js": {
       "reason": "Read-only fallback for the legacy MCP server key in an existing generated configuration; the A2A server always uses the Persona name.",
       "tokens": [
+        "jarvis",
         "out.jarvis"
       ],
       "path_tokens": [],
@@ -998,6 +1006,15 @@
         "JARVIS_PLUGIN_CONFIG",
         "JARVIS_PLUGIN_ID",
         "JARVIS_PLUGIN_SECRETS"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "sdk/go/ext/hub_http_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "JARVIS_HUB_TOKEN",
+        "JARVIS_HUB_URL"
       ],
       "path_tokens": [],
       "external_refs": []

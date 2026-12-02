@@ -43,18 +43,110 @@ type conversationTopicResolved struct {
 }
 
 func (s *Service) resolveConversationTopics(ctx context.Context, machine, id string) (conversationTopicResolved, error) {
+	return s.resolveConversationTopicsMode(ctx, machine, id, false)
+}
+
+func (s *Service) resolveConversationTopicsEnsuringLogical(ctx context.Context, machine, id string) (conversationTopicResolved, error) {
+	return s.resolveConversationTopicsMode(ctx, machine, id, true)
+}
+
+func (s *Service) ensureConversationTopicsLogical(ctx context.Context, st conversationTopicStore, machine, id string) (*db.LogicalConversation, error) {
+	if !s.historyEligible(ctx, machine, id) {
+		return nil, errConversationTopicsNotFound
+	}
+	row, known := s.historySession(ctx, machine, id)
+	var sourceEngine string
+	if known && assistantKind(sessionEngineAgent(row)) != "" {
+		sourceEngine = proto.AssistantExecutionIdentity(sessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
+	}
+	if sourceEngine == "" {
+		cfg := s.settings(ctx)
+		agent := s.launcherAgent(ctx, machine, cfg.Launcher)
+		if assistantKind(agent) == "" {
+			agent = "claude"
+		}
+		sourceEngine = proto.AssistantExecutionIdentity(agent, "", "", cfg.Launcher)
+	}
+	var historyGen string
+	if hs, ok := s.store().(conversationHistoryStore); ok {
+		if h, err := hs.ConversationHistory(ctx, machine, id); err == nil && h != nil && h.History != "" {
+			historyGen = h.History
+		}
+	}
+	if historyGen == "" {
+		var page historyPage
+		if err := s.physicalHistoryCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err != nil {
+			return nil, errors.Join(errConversationTopicsUnavailable, err)
+		}
+		historyGen = page.History
+	}
+	if historyGen == "" {
+		return nil, errors.Join(errConversationTopicsUnavailable, errHistoryGenerationUnavailable)
+	}
+	if known && !row.LogicalPlaceholder && s.isAssistantRow(row) {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: runSpace(row)}})
+	} else {
+		cfg := s.settings(ctx)
+		if id == cfg.Main && machine == cfg.mainRouteMachine() {
+			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: ""}})
+		}
+	}
+	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, historyGen, s.physicalAliases(machine)); err != nil {
+		if errors.Is(err, db.ErrConversationDeleted) {
+			return nil, errConversationTopicsNotFound
+		}
+		if !errors.Is(err, db.ErrConversationEpoch) {
+			return nil, errors.Join(errConversationTopicsUnavailable, err)
+		}
+	}
+	s.logicalChanged()
+	c, err := s.physicalLogicalConversation(ctx, st, machine, id)
+	if errors.Is(err, db.ErrConversationDeleted) {
+		return nil, errConversationTopicsNotFound
+	}
+	if err != nil {
+		return nil, errors.Join(errConversationTopicsUnavailable, err)
+	}
+	if c == nil || c.Deleted {
+		return nil, errConversationTopicsNotFound
+	}
+	return c, nil
+}
+
+func (s *Service) resolveConversationTopicsMode(ctx context.Context, machine, id string, ensureLogical bool) (conversationTopicResolved, error) {
 	st, ok := s.store().(conversationTopicStore)
 	if !ok || !validSessionID(id) {
 		return conversationTopicResolved{}, errConversationTopicsUnavailable
 	}
-	c, err := st.LogicalConversation(ctx, machine, id)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, id)
+	if errors.Is(err, db.ErrConversationDeleted) {
+		return conversationTopicResolved{}, errConversationTopicsNotFound
+	}
 	if err != nil {
 		return conversationTopicResolved{}, errors.Join(errConversationTopicsUnavailable, err)
+	}
+	if c == nil && ensureLogical {
+		c, err = s.ensureConversationTopicsLogical(ctx, st, machine, id)
+		if err != nil {
+			return conversationTopicResolved{}, err
+		}
 	}
 	if c == nil || c.Deleted {
 		return conversationTopicResolved{}, errConversationTopicsNotFound
 	}
 	space, known := s.logicalConversationSpace(ctx, c)
+	if !known {
+		if row, ok := s.historySession(ctx, c.MachineID, c.SessionID); ok && !row.LogicalPlaceholder && s.isAssistantRow(row) {
+			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: c.MachineID, SessionID: c.SessionID, Space: runSpace(row)}})
+			space, known = s.logicalConversationSpace(ctx, c)
+		} else {
+			cfg := s.settings(ctx)
+			if c.SessionID == cfg.Main && c.MachineID == cfg.mainRouteMachine() {
+				s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: c.MachineID, SessionID: c.SessionID, Space: ""}})
+				space, known = s.logicalConversationSpace(ctx, c)
+			}
+		}
+	}
 	if !known {
 		return conversationTopicResolved{}, errConversationTopicsUnavailable
 	}
@@ -66,13 +158,36 @@ func (s *Service) resolveConversationTopics(ctx context.Context, machine, id str
 		LogicalConversationID: key.LogicalConversationID}, logical: c, store: st}, nil
 }
 
-func (s *Service) conversationTopicsFromRequest(ctx context.Context, id string) (conversationTopicResolved, error) {
+func (s *Service) conversationTopicRequestMachine(ctx context.Context, id string) string {
 	cfg := s.settings(ctx)
 	machine := cfg.MachineID
 	if id == cfg.Main {
 		machine = cfg.mainRouteMachine()
 	}
-	return s.resolveConversationTopics(ctx, machine, id)
+	return machine
+}
+
+func (s *Service) conversationTopicsFromRequest(ctx context.Context, id string) (conversationTopicResolved, error) {
+	return s.resolveConversationTopics(ctx, s.conversationTopicRequestMachine(ctx, id), id)
+}
+
+func (s *Service) conversationTopicsFromRequestEnsuringLogical(ctx context.Context, id string) (conversationTopicResolved, error) {
+	return s.resolveConversationTopicsEnsuringLogical(ctx, s.conversationTopicRequestMachine(ctx, id), id)
+}
+
+func (s *Service) conversationTopicsEmptyRead(ctx context.Context, machine, id string) assistantwire.ConversationTopicsRead {
+	lang := s.lang(ctx)
+	cfg := s.settings(ctx)
+	return assistantwire.ConversationTopicsRead{
+		Capability: assistantwire.ConversationTopicsAvailable,
+		Labels:     conversationTopicLabels(lang),
+		Board: &assistantwire.ConversationTopicBoard{
+			LogicalConversationID: wireids.ConversationID(id),
+			Persistent:            machine == cfg.mainRouteMachine() && (id == cfg.Main || slices.Contains(cfg.Leaders, id)),
+			Freshness:             "unknown",
+			Topics:                []assistantwire.ConversationTopic{},
+		},
+	}
 }
 
 func conversationTopicLabels(lang i18n.Lang) assistantwire.ConversationTopicLabels {
@@ -220,7 +335,15 @@ func writeConversationTopicError(w http.ResponseWriter, err error) {
 
 func (s *Service) conversationTopicRoutes() {
 	s.handle("GET /api/v1/assistant/conversations/{id}/topics", func(w http.ResponseWriter, r *http.Request) {
-		resolved, err := s.conversationTopicsFromRequest(r.Context(), r.PathValue("id"))
+		id := r.PathValue("id")
+		resolved, err := s.conversationTopicsFromRequest(r.Context(), id)
+		if errors.Is(err, errConversationTopicsNotFound) {
+			machine := s.conversationTopicRequestMachine(r.Context(), id)
+			if validSessionID(id) && s.historyEligible(r.Context(), machine, id) {
+				apierr.WriteJSON(w, s.conversationTopicsEmptyRead(r.Context(), machine, id))
+				return
+			}
+		}
 		if errors.Is(err, errConversationTopicsUnavailable) {
 			apierr.WriteJSON(w, conversationTopicUnavailableRead(s.lang(r.Context())))
 			return
@@ -241,12 +364,13 @@ func (s *Service) conversationTopicRoutes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
-		resolved, err := s.conversationTopicsFromRequest(r.Context(), r.PathValue("id"))
+		resolved, err := s.conversationTopicsFromRequestEnsuringLogical(r.Context(), r.PathValue("id"))
 		if err != nil {
+			s.logf("conversation topics: refresh resolve failed for %s: %v", short(r.PathValue("id")), err)
 			writeConversationTopicError(w, err)
 			return
 		}
-		s.scheduleConversationTopics(resolved)
+		s.refreshConversationTopics(resolved)
 		w.WriteHeader(http.StatusAccepted)
 	})
 	s.handle("POST /api/v1/assistant/conversations/{id}/topics/items", func(w http.ResponseWriter, r *http.Request) {
@@ -254,7 +378,7 @@ func (s *Service) conversationTopicRoutes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
-		resolved, err := s.conversationTopicsFromRequest(r.Context(), r.PathValue("id"))
+		resolved, err := s.conversationTopicsFromRequestEnsuringLogical(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeConversationTopicError(w, err)
 			return
@@ -274,6 +398,9 @@ func (s *Service) conversationTopicRoutes() {
 		topic := db.AssistantConversationTopicRow{LogicalConversationID: resolved.key.LogicalConversationID,
 			ID: string(in.ID), Title: in.Title, Status: string(in.Status), Resolution: in.Resolution, TodoID: string(in.TodoID),
 			TargetConversationID: string(in.TargetConversationID), SourceItemID: string(in.SourceItemID), UserOverride: true, UpdatedAt: now}
+		if topic.TargetConversationID != "" {
+			topic.TargetConversationID = s.normalizeConversationTopicTarget(r.Context(), resolved, topic.TargetConversationID, topic.SourceItemID, nil)
+		}
 		proof, err := s.conversationTopicProof(r.Context(), resolved, nil, topic)
 		var normalized conversationtopicsadapt.Record
 		if err == nil {
@@ -358,6 +485,9 @@ func (s *Service) conversationTopicRoutes() {
 			return
 		}
 		topic.UpdatedAt = now
+		if topic.TargetConversationID != "" {
+			topic.TargetConversationID = s.normalizeConversationTopicTarget(r.Context(), resolved, topic.TargetConversationID, topic.SourceItemID, nil)
+		}
 		proof, err := s.conversationTopicProof(r.Context(), resolved, current, topic)
 		var normalized conversationtopicsadapt.Record
 		if err == nil {
@@ -425,10 +555,17 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 	}
 	resolved, err := s.resolveConversationTopics(ctx, machine, in.SessionID)
 	if err != nil {
+		if !errors.Is(err, errConversationTopicsNotFound) {
+			s.logf("conversation topics: items invalidation resolve failed for %s on %s: %v", short(in.SessionID), short(machine), err)
+		}
 		return
 	}
 	snapshot, err := resolved.store.AssistantConversationTopics(ctx, resolved.key)
-	if err != nil || snapshot == nil || snapshot.Board.Freshness == "stale" {
+	if err != nil {
+		return
+	}
+	s.conversationTopicsClearBackoff(resolved.key)
+	if snapshot == nil || snapshot.Board.Freshness == "stale" {
 		return
 	}
 	updated, err := resolved.store.MarkAssistantConversationTopicsStale(ctx, resolved.key, snapshot.Board.Version, time.Now().UTC())

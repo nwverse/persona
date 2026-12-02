@@ -284,7 +284,7 @@ ORDER BY m.date DESC, m.ROWID DESC, j.chat_id LIMIT %d`, appleNanos(since), scan
 		if m.Retracted != 0 {
 			continue
 		}
-		if text, ok := m.text(); ok && strings.Contains(strings.ToLower(text), q) {
+		if text, ok := m.text(); ok && strings.Contains(strings.ToLower(MaskCodes(text)), q) {
 			found = append(found, m)
 		}
 	}

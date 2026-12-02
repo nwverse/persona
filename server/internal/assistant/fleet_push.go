@@ -328,6 +328,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
 		return
 	}
+	// A scheduled run that ended as nothing to report (schedule_run_quiet, #20495), whatever its task's push.
+	if _, quiet := s.quietRunTurn(context.Background(), machine, sess); quiet {
+		return
+	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was
 	// asked in, so a push and a Lark card would say it a second time, as for a turn asked through the bot
 	// (channelAnsweredPush). An error, a cut-off, a stuck turn or a usage limit is pushed as ever. The to-do's own topic

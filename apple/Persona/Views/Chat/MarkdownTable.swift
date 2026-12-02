@@ -170,7 +170,6 @@ final class MarkdownTablePreparation {
     private var markdown = ""
     private var fontSize: CGFloat?
     private var measured: MarkdownTableText.Measure?
-    private var formattedRows: [[AttributedString]]?
     private let render: (MarkdownContent) -> String
     private let measureText: (String, CGFloat) -> MarkdownTableText.Measure
 
@@ -194,21 +193,8 @@ final class MarkdownTablePreparation {
             markdown = render(content)
             self.content = content
             measured = nil
-            formattedRows = nil
         }
         return markdown
-    }
-
-    func inlineRows(_ content: MarkdownContent) -> [[AttributedString]] {
-        let markdown = source(content)
-        if let formattedRows { return formattedRows }
-        let result = MarkdownTableText.rows(markdown, preservingInline: true).map { row in
-            row.map { cell in
-                (try? AttributedString(markdown: cell, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(cell)
-            }
-        }
-        formattedRows = result
-        return result
     }
 }
 

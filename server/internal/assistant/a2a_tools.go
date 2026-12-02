@@ -103,15 +103,27 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 		return nil, errA2AInvalid
 	}
 	a.a2aRef = s.a2aResolve(ctx, cfg, a.a2aRef) // an id the session's conversation went by: its row now (a2a_resolve.go)
+	// A conversation in a space acts in its own scope only (a2a.go "the source of the tasks it starts itself").
+	spaceScoped := s.a2aInSpace(ctx, c.Ref)
+	if spaceScoped && !s.a2aSpaceSourceAllowed(ctx, cfg, c.Ref) {
+		return nil, errA2AUnavailable
+	}
 	var t *a2aTask
 	var err error
 	switch name {
 	case "a2a_sessions":
-		if a.Presets { // and where a2a_send can start an Agent, with the Agent presets each computer can start
-			return map[string]any{"sessions": s.a2aDiscover(ctx, cfg, c.Ref, a.Machine), "computers": s.a2aComputers(ctx, cfg, a.Machine)}, nil
+		var sessions any = []any{} // no peer discovery from a space
+		if !spaceScoped {
+			sessions = s.a2aDiscover(ctx, cfg, c.Ref, a.Machine)
 		}
-		return s.a2aDiscover(ctx, cfg, c.Ref, a.Machine), nil
+		if a.Presets { // and where a2a_send can start an Agent, with the Agent presets each computer can start
+			return map[string]any{"sessions": sessions, "computers": s.a2aComputers(ctx, cfg, a.Machine)}, nil
+		}
+		return sessions, nil
 	case "a2a_read":
+		if spaceScoped {
+			return nil, errA2ASpaceScope
+		}
 		return s.a2aRead(ctx, cfg, c.Ref, a.a2aRef, a.Turns)
 	case "a2a_get":
 		if a.Task == "" {
@@ -132,6 +144,8 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 					return nil, err
 				}
 				launch = &a2aLaunch{CWD: a.CWD, Launcher: a.Launcher, Tier: strings.TrimSpace(a.Tier), PermissionMode: a.PermissionMode, Pending: true, Subagent: true}
+			} else if spaceScoped {
+				return nil, errA2ASpaceScope // no unsolicited message to another session from a space
 			} else if err := s.a2aCanSendMessage(ctx, c.Ref, a.a2aRef, a.Text); err != nil {
 				return nil, err
 			}
