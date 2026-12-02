@@ -9,11 +9,9 @@ import type { NavRailTick } from "./nav-rail";
 
 export const HIGHLIGHT_MARKS = [
   "needs_you",
-  "error",
-  "interrupted",
   "starred",
   "decision",
-  "delivered",
+  "conclusion",
 ] as const;
 
 export type HighlightMark = (typeof HIGHLIGHT_MARKS)[number];
@@ -32,13 +30,12 @@ export type HighlightFilter =
   | "all"
   | "important"
   | "needs_you"
-  | "error"
   | "starred"
   | "decision"
-  | "delivered";
+  | "conclusion";
 
-export type HighlightShape = "diamond" | "triangle" | "star" | "diamond-open" | "square";
-export type HighlightTone = "orange" | "red" | "attention" | "green";
+export type HighlightShape = "diamond" | "star" | "diamond-open" | "square";
+export type HighlightTone = "orange" | "attention" | "accent" | "green";
 
 export interface HighlightTierSpec {
   width: number;
@@ -49,14 +46,12 @@ export interface HighlightTierSpec {
   pulse?: boolean;
 }
 
-/** Exact static visual dimensions and semantic tones per tier (design doc Section 3.1). */
+/** Static visual dimensions and semantic tones for the importance-based timeline highlights (#18813). */
 export const HIGHLIGHT_TIER_STYLE: Record<HighlightMark, HighlightTierSpec> = {
   needs_you: { width: 16, height: 2.5, opacity: 1, shape: "diamond", tone: "orange", pulse: true },
-  error: { width: 14, height: 2, opacity: 1, shape: "triangle", tone: "red" },
-  interrupted: { width: 14, height: 2, opacity: 1, shape: "triangle", tone: "red" },
   starred: { width: 14, height: 2, opacity: 1, shape: "star", tone: "attention" },
-  decision: { width: 11, height: 1.5, opacity: 0.72, shape: "diamond-open", tone: "orange" },
-  delivered: { width: 11, height: 1.5, opacity: 1, shape: "square", tone: "green" },
+  decision: { width: 14, height: 2, opacity: 1, shape: "diamond-open", tone: "accent" },
+  conclusion: { width: 12, height: 1.5, opacity: 1, shape: "square", tone: "green" },
 };
 
 export const NAV_RAIL_COMPRESS_THRESHOLD = 120;
@@ -65,7 +60,8 @@ export const NAV_RAIL_RECENT_KEEP = 8;
 const MARK_RANK = new Map<string, number>(HIGHLIGHT_MARKS.map((m, i) => [m, i]));
 const ORIGIN_SET = new Set<string>(HIGHLIGHT_ORIGINS);
 
-/** Return known highlight marks deduplicated and sorted in strict P0–P4 priority order. */
+/** Return known highlight marks deduplicated and sorted in canonical priority order.
+ * Legacy Phase 1 marks (error, interrupted, delivered) and unknown future marks are ignored safely. */
 export function normalizeHighlightMarks(marks?: readonly string[]): HighlightMark[] {
   if (!marks || marks.length === 0) return [];
   const seen = new Set<HighlightMark>();
@@ -90,10 +86,10 @@ export function primaryHighlightMark(marks?: readonly string[]): HighlightMark |
   return best;
 }
 
-/** P0/P1 primary marks keep a 3px amber right-edge dot when the turn is also starred (Section 3.2). */
+/** P0 (`needs_you`) primary marks keep a 3px amber right-edge dot when the turn is also starred. */
 export function hasHighlightStarOverlay(marks?: readonly string[]): boolean {
   const primary = primaryHighlightMark(marks);
-  if (primary !== "needs_you" && primary !== "error" && primary !== "interrupted") return false;
+  if (primary !== "needs_you") return false;
   return Boolean(marks?.includes("starred"));
 }
 
@@ -102,14 +98,16 @@ export function isImportantTick(tick: Pick<NavRailTick, "marks">): boolean {
 }
 
 export function normalizeHighlightOrigin(origin?: string): HighlightOrigin | null {
-  return origin && ORIGIN_SET.has(origin) ? (origin as HighlightOrigin) : null;
+  if (!origin) return null;
+  if (origin === "scheduled_task") return "scheduled";
+  if (origin === "conversation") return "relay";
+  return ORIGIN_SET.has(origin) ? (origin as HighlightOrigin) : null;
 }
 
 export function tickMatchesFilter(tick: Pick<NavRailTick, "marks">, filter: HighlightFilter): boolean {
   if (filter === "all") return true;
   const marks = normalizeHighlightMarks(tick.marks);
   if (filter === "important") return marks.length > 0;
-  if (filter === "error") return marks.includes("error") || marks.includes("interrupted");
   return marks.includes(filter);
 }
 
@@ -117,10 +115,9 @@ export interface HighlightCategoryCounts {
   all: number;
   important: number;
   needs_you: number;
-  error: number;
   starred: number;
   decision: number;
-  delivered: number;
+  conclusion: number;
 }
 
 /** Single-pass category counts computed directly from the active UserInputIndex ticks. */
@@ -129,20 +126,18 @@ export function countHighlightCategories(ticks: readonly Pick<NavRailTick, "mark
     all: ticks.length,
     important: 0,
     needs_you: 0,
-    error: 0,
     starred: 0,
     decision: 0,
-    delivered: 0,
+    conclusion: 0,
   };
   for (const tick of ticks) {
     const marks = normalizeHighlightMarks(tick.marks);
     if (marks.length === 0) continue;
     counts.important++;
     if (marks.includes("needs_you")) counts.needs_you++;
-    if (marks.includes("error") || marks.includes("interrupted")) counts.error++;
     if (marks.includes("starred")) counts.starred++;
     if (marks.includes("decision")) counts.decision++;
-    if (marks.includes("delivered")) counts.delivered++;
+    if (marks.includes("conclusion")) counts.conclusion++;
   }
   return counts;
 }

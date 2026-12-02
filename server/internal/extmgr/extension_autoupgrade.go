@@ -783,7 +783,7 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			return
 		}
 		id := r.PathValue("id")
-		p := h.extensions.reg.Get(id)
+		p := h.extensions.reg.Snapshot(id)
 		if p == nil {
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such plugin"))
 			return
@@ -803,6 +803,11 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, detailOut(r, h.extensions.detail(r.Context(), h.extensions.reg.Get(id))))
+		d, ok := h.extensions.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such plugin"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	}))
 }

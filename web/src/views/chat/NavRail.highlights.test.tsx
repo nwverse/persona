@@ -59,9 +59,9 @@ afterEach(() => {
 const mixedTicks: NavRailTick[] = [
   { id: "seg:1", seq: 1, ordinal: 1, preview: "Ordinary question", answerExcerpt: "Ordinary reply." },
   { id: "seg:2", seq: 3, ordinal: 2, preview: "Deploy check", answerExcerpt: "Waiting for approval.", marks: ["needs_you", "starred"], origin: "supervision" },
-  { id: "seg:3", seq: 5, ordinal: 3, preview: "Nightly summary", answerExcerpt: "Provider returned 500.", marks: ["error"], origin: "scheduled" },
-  { id: "seg:4", seq: 7, ordinal: 4, preview: "Split rollout plan", answerExcerpt: "Split into three PRs.", marks: ["starred", "decision", "delivered"], changedFiles: 4 },
-  { id: "seg:5", seq: 9, ordinal: 5, preview: "Final wrap-up", answerExcerpt: "All done.", marks: ["delivered"] },
+  { id: "seg:3", seq: 5, ordinal: 3, preview: "Switch itinerary to Arashiyama", answerExcerpt: "Updated Day 3 plan.", marks: ["decision"], origin: "scheduled_task" },
+  { id: "seg:4", seq: 7, ordinal: 4, preview: "Split rollout plan", answerExcerpt: "Split into three PRs.", marks: ["starred", "decision", "conclusion"] },
+  { id: "seg:5", seq: 9, ordinal: 5, preview: "Final wrap-up", answerExcerpt: "Root cause fixed and verified.", marks: ["conclusion"] },
 ];
 
 describe("NavRail timeline highlights", () => {
@@ -82,7 +82,7 @@ describe("NavRail timeline highlights", () => {
 
     expect(host.querySelector('[data-nav-highlights="true"]')).not.toBeNull();
     expect(host.querySelector('[data-nav-shape="diamond"]')).not.toBeNull();
-    expect(host.querySelector('[data-nav-shape="triangle"]')).not.toBeNull();
+    expect(host.querySelector('[data-nav-shape="diamond-open"]')).not.toBeNull();
     expect(host.querySelector('[data-nav-shape="star"]')).not.toBeNull();
     expect(host.querySelector('[data-nav-shape="square"]')).not.toBeNull();
     expect(host.querySelectorAll('[data-nav-dashed="true"]')).toHaveLength(2);
@@ -95,12 +95,12 @@ describe("NavRail timeline highlights", () => {
     expect([...host.querySelectorAll("[data-nav-mark-pill]")].map((el) => el.getAttribute("data-nav-mark-pill")))
       .toEqual(["needs_you", "starred"]);
 
-    // Hover multi-mark tick: shows up to 3 pills including changed-files count.
+    // Hover multi-mark tick: shows up to 3 importance pills (starred, decision, conclusion).
     const starBtn = host.querySelector<HTMLButtonElement>('[data-highlight-primary="starred"]')!;
     act(() => starBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
     const pills = [...host.querySelectorAll("[data-nav-mark-pill]")];
-    expect(pills.map((el) => el.getAttribute("data-nav-mark-pill"))).toEqual(["starred", "decision", "delivered"]);
-    expect(pills[2].textContent).toContain(t("chat-navrail.mark_changed_files", { count: 4 }));
+    expect(pills.map((el) => el.getAttribute("data-nav-mark-pill"))).toEqual(["starred", "decision", "conclusion"]);
+    expect(pills[2].textContent).toContain(t("chat-navrail.mark_conclusion"));
   });
 
   it("supports prev/next important jump buttons, Shift+Arrow shortcuts, and category filter popover without hiding chat body", async () => {
@@ -143,15 +143,15 @@ describe("NavRail timeline highlights", () => {
       seq: i * 2 + 1,
       ordinal: i + 1,
       preview: `Turn ${i + 1}`,
-      ...(i === 20 ? { marks: ["starred"] } : i === 95 ? { marks: ["error"] } : i === 140 ? { marks: ["delivered"], changedFiles: 2 } : {}),
+      ...(i === 20 ? { marks: ["starred"] } : i === 95 ? { marks: ["decision"] } : i === 140 ? { marks: ["conclusion"] } : {}),
     }));
     act(() => root.render(<NavRail ticks={longTicks} total={180} scroller={scrollerWith(1000, 480)} onJump={() => {}} reset="long" highlights />));
     await settle();
 
     expect(host.querySelectorAll("[data-bucket]").length).toBeGreaterThan(0);
     expect(host.querySelector('[data-highlight-primary="starred"]')).not.toBeNull();
-    expect(host.querySelector('[data-highlight-primary="error"]')).not.toBeNull();
-    expect(host.querySelector('[data-highlight-primary="delivered"]')).not.toBeNull();
+    expect(host.querySelector('[data-highlight-primary="decision"]')).not.toBeNull();
+    expect(host.querySelector('[data-highlight-primary="conclusion"]')).not.toBeNull();
 
     // LOD toggle switches to All turns (no buckets).
     const lod = host.querySelector<HTMLButtonElement>("[data-nav-lod-toggle]")!;
@@ -160,7 +160,7 @@ describe("NavRail timeline highlights", () => {
     expect(host.querySelectorAll("[data-bucket]")).toHaveLength(0);
   });
 
-  it("renders the mobile Important turns bottom drawer with category filtering and jump-to-turn", async () => {
+  it("renders the mobile Important turns bottom drawer with pending hint, category filtering, and jump-to-turn", async () => {
     const jumped: string[] = [];
     const closed = vi.fn();
     act(() => root.render(
@@ -169,19 +169,21 @@ describe("NavRail timeline highlights", () => {
         onClose={closed}
         ticks={mixedTicks}
         onJump={(id) => { jumped.push(id); }}
+        pending
       />,
     ));
     expect(host.querySelector("[data-timeline-highlights-drawer]")).not.toBeNull();
+    expect(host.querySelector("[data-drawer-pending]")?.textContent).toBe(t("chat-navrail.important_turns_pending"));
     // 4 important turns (seg:2, seg:3, seg:4, seg:5).
     expect(host.querySelectorAll("[data-drawer-turn]")).toHaveLength(4);
 
-    // Filter to error only -> 1 turn (seg:3).
-    act(() => host.querySelector<HTMLButtonElement>('[data-drawer-filter="error"]')!.click());
-    expect(host.querySelectorAll("[data-drawer-turn]")).toHaveLength(1);
+    // Filter to conclusion only -> 2 turns (seg:4, seg:5).
+    act(() => host.querySelector<HTMLButtonElement>('[data-drawer-filter="conclusion"]')!.click());
+    expect(host.querySelectorAll("[data-drawer-turn]")).toHaveLength(2);
 
     // Tap row -> closes drawer and jumps.
-    act(() => host.querySelector<HTMLButtonElement>('[data-drawer-turn="seg:3"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-drawer-turn="seg:5"]')!.click());
     expect(closed).toHaveBeenCalledOnce();
-    expect(jumped).toEqual(["seg:3"]);
+    expect(jumped).toEqual(["seg:5"]);
   });
 });

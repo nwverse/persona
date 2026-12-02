@@ -2021,12 +2021,17 @@ internal fun AssistantDrawer(
     val conversationDrag = arranger?.let { controller ->
         rememberConversationDrag(listState, controller) { groups.others.map { it.sessionId } }
     }
-    val holdsActiveChat = active != null && active != groups.main?.key && (
+    val holdsActiveChat = shadeConversations && active != null && active != groups.main?.key && (
         groups.directions.any { it.key == active } ||
             groups.recent.any { it.key == active } ||
             groups.others.any { it.key == active }
         )
-    val narrowChatsOpen = !chatsFolded || arranging || searchVisible || query.isNotBlank() || holdsActiveChat
+    val narrowChatsFold = rememberNarrowChatsFoldState(
+        chatsFolded = chatsFolded,
+        onChatsFoldedChange = { chatsFolded = it; foldStore.setChatsFolded(it) },
+        holdsActiveChat = holdsActiveChat,
+        forceOpen = arranging || searchVisible || query.isNotBlank(),
+    )
     val mainHit = found?.firstOrNull { it.session.key == groups.main?.key }?.hit
     val openMain: () -> Unit = {
         if (arranging) arranger?.done()
@@ -2041,7 +2046,8 @@ internal fun AssistantDrawer(
     Column(Modifier.fillMaxHeight().padding(horizontal = if (drawer || narrowDrawer) Tokens.Space.s else 12.dp.dense)) {
         SidebarDrawerTopBar(
             narrowDrawer = narrowDrawer, assistantName = assistantName, switcher = switcher,
-            drawer = drawer, merged = merged != null, searchInHead = searchInHead, arranging = arranging,
+            drawer = drawer, merged = merged != null, searchInHead = searchInHead,
+            arranging = arranging, onExitArrange = { arranger?.done() },
             query = query, onQuery = onQuery, searchVisible = searchVisible, onSearchVisibleChange = { searchVisible = it },
             main = groups.main, mainSelected = mainSelected, onMain = openMain,
             onEndMain = mainEnd, onCopyMain = { groups.main?.let(onCopy) },
@@ -2168,7 +2174,8 @@ internal fun AssistantDrawer(
                     JEmptyState(stringResource(R.string.assistant_empty_title), stringResource(R.string.assistant_empty_detail))
                 }
             } else if (found != null) {
-                if (narrowDrawer && groups.main != null && found.any { it.session.key == groups.main.key }) {
+                val showFoundMain = narrowDrawer && groups.main != null && found.any { it.session.key == groups.main.key }
+                if (showFoundMain) {
                     item(key = "found-main") { mainRow() }
                 }
                 val rows = found.filter { groups.main == null || it.session.key != groups.main.key }
@@ -2204,7 +2211,7 @@ internal fun AssistantDrawer(
                         showState = external == null,
                         said = row.hit?.takeIf { external == null }?.let(::markedSnippet))
                 }
-                if (rows.isEmpty()) item {
+                if (rows.isEmpty() && !showFoundMain) item {
                     JEmptyState(stringResource(R.string.assistant_no_match), stringResource(R.string.assistant_no_match_detail))
                 }
             } else {
@@ -2330,13 +2337,13 @@ internal fun AssistantDrawer(
             if (narrowDrawer) {
                 item(key = "sidebar-persona-chats") {
                     NarrowChatsSectionHeader(
-                        open = narrowChatsOpen,
+                        open = narrowChatsFold.open,
                         summary = chatsSummary,
-                        onToggle = { chatsFolded = !chatsFolded; foldStore.setChatsFolded(chatsFolded) },
-                        onNew = onNew,
+                        onToggle = narrowChatsFold.toggle,
+                        onNew = { if (arranging) arranger?.done(); onNew() },
                     )
                 }
-                if (narrowChatsOpen) {
+                if (narrowChatsFold.open) {
                     chatRows()
                 }
             } else {

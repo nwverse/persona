@@ -355,7 +355,7 @@ export function createPiHost(deps, options = {}) {
     browsers.asking = (async () => {
       try {
         const res = await doFetch(`http://${web.host}:${web.port}/api/agent/debug`, { method: 'GET', headers, signal: AbortSignal.timeout(5000) })
-        const data = res.ok ? await res.json() : undefined
+        const data = res.ok ? await res.json() : (await res.body?.cancel?.().catch(() => {}), undefined)
         const rows = Array.isArray(data?.sessions) ? data.sessions : undefined
         browsers.open = rows ? new Set(rows.filter((r) => typeof r?.sessionId === 'string' && r.eventStreams > 0).map((r) => r.sessionId)) : undefined
       } catch {
@@ -471,8 +471,11 @@ export function createPiHost(deps, options = {}) {
       return s
     }
     const drop = (id) => {
-      wakeSettled(live.get(id))
-      if (live.get(id)?.pi === pi) live.delete(id)
+      const s = live.get(id)
+      if (s?.pi !== pi) return
+      s.asking?.withdraw()
+      wakeSettled(s)
+      live.delete(id)
       rt.streamEnd(id)
       rt.sessionsChanged()
     }
@@ -846,6 +849,7 @@ export function createPiHost(deps, options = {}) {
     stop() {
       clearInterval(idleTimer)
       clearTimeout(updateRetry)
+      for (const s of live.values()) { s.asking?.withdraw(); wakeSettled(s) }
       rt.stop()
       started = false
     },

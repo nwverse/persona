@@ -50,10 +50,9 @@ const FILTER_OPTIONS: { id: HighlightFilter; labelKey: string; mark?: HighlightM
   { id: "all", labelKey: "filter_all" },
   { id: "important", labelKey: "filter_important" },
   { id: "needs_you", labelKey: "filter_needs_you", mark: "needs_you" },
-  { id: "error", labelKey: "filter_error", mark: "error" },
   { id: "starred", labelKey: "filter_starred", mark: "starred" },
   { id: "decision", labelKey: "filter_decision", mark: "decision" },
-  { id: "delivered", labelKey: "filter_delivered", mark: "delivered" },
+  { id: "conclusion", labelKey: "filter_conclusion", mark: "conclusion" },
 ];
 
 const stateWord = (state: QuestionState) => t(`chat-navrail.state_${state}`);
@@ -84,7 +83,7 @@ function highlightSummaryWords(tick: NavRailTick): string {
   const origin = highlightOriginLabel(tick.origin);
   if (origin) parts.push(origin);
   for (const mark of normalizeHighlightMarks(tick.marks)) {
-    parts.push(highlightMarkLabel(mark, tick.changedFiles));
+    parts.push(highlightMarkLabel(mark));
   }
   return parts.join(", ");
 }
@@ -982,7 +981,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
                     <span
                       aria-hidden
                       data-nav-shape={spec.shape}
-                      className={cx("nav-hl-shape", geom.primary === "decision" ? "nav-hl-shape-decision" : `nav-hl-shape-${spec.tone}`)}
+                      className={cx("nav-hl-shape", `nav-hl-shape-${spec.tone}`)}
                     >
                       <HighlightShapeGlyph shape={spec.shape} size={5} />
                     </span>
@@ -1121,7 +1120,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
                 )}
               </>
             )}
-            {highlights && <HighlightMarkPills marks={previewTick.marks} changedFiles={previewTick.changedFiles} max={3} />}
+            {highlights && <HighlightMarkPills marks={previewTick.marks} max={3} />}
             {previewTick.answerExcerpt && <p data-nav-preview-excerpt className={cx("line-clamp-3 break-words text-sm leading-relaxed text-ink-2", Boolean(previewTitle || hasPreviewComments || previewMark || (highlights && previewTick.marks?.length)) && "mt-2")}>{previewTick.answerExcerpt}</p>}
             {previewRead?.loading && <p data-nav-preview-loading role="status" className="mt-2 text-sm text-ink-3">{t("chat-navrail.loading_preview")}</p>}
           </div>

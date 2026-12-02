@@ -37,7 +37,7 @@ export class NotchIsland {
 
   get supported(): boolean { return process.platform === "darwin"; }
 
-  status(): IslandStatus { return { supported: this.supported, enabled: this.window !== undefined }; }
+  status(): IslandStatus { return { supported: this.supported, enabled: Boolean(this.window && !this.window.isDestroyed()) }; }
 
   setEnabled(on: boolean): IslandStatus {
     if (on && this.supported) this.create();
@@ -70,6 +70,7 @@ export class NotchIsland {
 
   private create(): void {
     if (this.window && !this.window.isDestroyed()) return;
+    this.detach();
     const w = new BrowserWindow({
       ...ISLAND_WINDOW,
       ...this.rect(),
@@ -91,16 +92,21 @@ export class NotchIsland {
     w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     w.webContents.on("will-navigate", event => event.preventDefault());
     w.webContents.on("did-finish-load", this.placeNow);
-    w.once("closed", () => { if (this.window === w) this.window = undefined; });
+    w.once("closed", () => {
+      if (this.window === w) {
+        this.window = undefined;
+        this.detach();
+      }
+    });
     this.window = w;
     this.listen(w);
     screen.on("display-metrics-changed", this.placeNow);
     screen.on("display-added", this.placeNow);
     screen.on("display-removed", this.placeNow);
-    void w.loadURL(ISLAND_URL);
+    void w.loadURL(ISLAND_URL).catch(() => {});
   }
 
-  private destroy(): void {
+  private detach(): void {
     screen.removeListener("display-metrics-changed", this.placeNow);
     screen.removeListener("display-added", this.placeNow);
     screen.removeListener("display-removed", this.placeNow);
@@ -108,6 +114,10 @@ export class NotchIsland {
     if (this.closing) clearTimeout(this.closing);
     this.closing = undefined;
     this.open = false;
+  }
+
+  private destroy(): void {
+    this.detach();
     const w = this.window;
     this.window = undefined;
     if (w && !w.isDestroyed()) w.destroy();
@@ -126,11 +136,14 @@ export class NotchIsland {
         return;
       }
       this.closing = setTimeout(() => { this.closing = undefined; if (this.open) { this.open = false; this.render(); } }, CLOSE_AFTER_MS);
+      this.closing.unref?.();
     });
     ipcMain.on("island:open", (event, value: unknown) => {
       if (!own(event) || typeof value !== "string") return;
       const route = notificationRoute(value);
       if (!route || !this.state.rows.some(r => r.route === route)) return;
+      if (this.closing) clearTimeout(this.closing);
+      this.closing = undefined;
       this.open = false;
       this.render();
       this.openRoute(route);

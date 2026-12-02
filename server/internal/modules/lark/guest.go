@@ -71,6 +71,9 @@ type guestBook struct {
 	// retired holds detached or superseded session IDs so a late reply from an old session cannot post
 	// under a newer turn while its replacement session is starting.
 	retired map[string]time.Time
+	// posting holds the turn ID whose bot_group_reply call is currently in flight per conversation key,
+	// so concurrent replies cannot double-post and GuestTick/guestBegin cannot race with an active post.
+	posting map[string]string
 }
 
 func (b *guestBook) retireLocked(session string, now time.Time) {
@@ -107,10 +110,19 @@ func (b *guestBook) clock() time.Time {
 }
 
 func (t *turns) guests() *guestBook {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.guest == nil {
 		t.guest = &guestBook{records: map[string]*guestConvRecord{}}
 	}
 	return t.guest
+}
+
+func (s core) guestClock() time.Time {
+	b := s.t.guests()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.clock()
 }
 
 // guestGone is the text of larkhost.ErrGuestGone. The module matches it by text: importing internal/larkhost
@@ -156,7 +168,7 @@ func (s core) guestBegin(ctx context.Context, key, chat, id string) (bool, error
 	now := b.clock()
 	r := b.records[key]
 	if r != nil && r.Turn != nil && r.Turn.State == guestStateAccepted {
-		if now.Sub(r.Turn.At) < guestTurnRunningFor {
+		if now.Sub(r.Turn.At) < guestTurnRunningFor || b.posting[key] == r.Turn.ID {
 			return true, nil
 		}
 		// The prior turn timed out before GuestTick swept it: detach and retire its session so a late reply
@@ -182,6 +194,9 @@ func (s core) runGuest(p assistantwire.FeishuGuestTurn) {
 	key := guestKey(string(p.ChatID), p.Conversation)
 	r := s.guestGet(key)
 	id := string(p.ID)
+	if r == nil || r.Turn == nil || r.Turn.ID != id || r.Turn.State != guestStateAccepted {
+		return
+	}
 	tools := sortedTools(p.Tools)
 	render := func(first bool) string {
 		return prompts.RenderBotGuestTurn(prompts.BotGuestTurn{
@@ -190,22 +205,22 @@ func (s core) runGuest(p assistantwire.FeishuGuestTurn) {
 			Max: guestReplyMax, First: first, Tools: len(p.Tools) > 0,
 		})
 	}
-	if r != nil && r.Session != "" && s.t.guests().clock().Sub(r.StartedAt) < guestConvKeepFor && slices.Equal(r.Tools, tools) {
+	if r.Session != "" && s.guestClock().Sub(r.StartedAt) < guestConvKeepFor && slices.Equal(r.Tools, tools) {
 		if err := s.h.SendGroupGuest(ctx, r.Machine, r.Session, id, render(false)); err == nil {
 			return
 		} else if err.Error() != guestGone {
 			s.logf("lark: guest %s: send: %v", id, err)
-			s.guestFail(key, "failed")
+			s.guestFailTurn(key, id, "failed", false)
 			return
 		}
 	}
-	if r != nil && r.Session != "" {
+	if r.Session != "" {
 		s.guestDetachTurn(key, id)
 	}
 	machine, session, err := s.h.StartGroupGuest(ctx, key, render(true), p.Launcher, p.Tools)
 	if err != nil {
 		s.logf("lark: guest %s: start: %v", id, err)
-		s.guestFail(key, "failed")
+		s.guestFailTurn(key, id, "failed", false)
 		return
 	}
 	s.guestBindTurn(key, id, machine, session, tools)
@@ -232,27 +247,19 @@ func (l *Layer) GuestToolCall(ctx context.Context, key, session, name string, ar
 	}
 	text := strings.TrimSpace(in.Text)
 	s := l.chat()
-	r, retired := s.guestLookup(key, session)
-	switch {
-	case r == nil || r.Turn == nil || r.Turn.State != guestStateAccepted || s.t.guests().clock().Sub(r.Turn.At) > guestTurnRunningFor,
-		// Only the session the conversation is bound to answers its turn: a session left behind by an unanswered turn
-		// or a changed tool list must not post under a newer question.
-		r.Session != "" && session != r.Session,
-		r.Session == "" && retired:
-		return proto.TextResult("this request is closed; end your turn", true), true
-	case text == "":
-		return proto.TextResult("bot_group_reply needs a text", true), true
-	case utf8.RuneCountInString(text) > guestReplyMax:
-		return proto.TextResult("the reply is over "+strconv.Itoa(guestReplyMax)+" characters; shorten it and call bot_group_reply once more", true), true
+	turnID, errMsg := s.guestClaimPost(key, session, text)
+	if errMsg != "" {
+		return proto.TextResult(errMsg, true), true
 	}
+	defer s.guestReleasePost(key, turnID)
 	posted := botcard.GuestSafeText(text, s.guestHosts(ctx)) + "\n" + i18n.T(s.botLang(ctx), "assistant-feishu.handoff_reply_footer", i18n.Args{"owner": strings.TrimSpace(s.hello(ctx).Owner)})
-	if err := s.appCall(ctx, assistantwire.FeishuText, map[string]any{"guest": r.Turn.ID, "text": posted}, nil); err != nil {
-		s.logf("lark: guest %s: post: %v", r.Turn.ID, err)
-		s.guestFail(key, "failed")
+	if err := s.appCall(ctx, assistantwire.FeishuText, map[string]any{"guest": turnID, "text": posted}, nil); err != nil {
+		s.logf("lark: guest %s: post: %v", turnID, err)
+		s.guestFailTurn(key, turnID, "failed", true)
 		return proto.TextResult("the reply could not be posted; end your turn", true), true
 	}
-	s.guestSetState(key, guestStatePosted)
-	s.guestCotFinish(ctx, key, true)
+	cot := s.guestFinishPost(key, turnID)
+	s.guestCotFinish(ctx, key, cot, true)
 	return proto.TextResult("posted", false), true
 }
 
@@ -265,33 +272,31 @@ func (s core) guestHosts(ctx context.Context) []string {
 	return []string{st.PublicURL}
 }
 
+type guestDueTurn struct {
+	key, id string
+}
+
 // GuestTick ends turns nobody answered (the core's minute sweep runs it).
 func (l *Layer) GuestTick(ctx context.Context) {
 	s := l.chat()
-	now := s.t.guests().clock()
-	for _, key := range s.guestDue(now) {
-		s.guestFail(key, "no_reply")
+	now := s.guestClock()
+	for _, due := range s.guestDue(now) {
+		s.guestFailTurn(due.key, due.id, "no_reply", false)
 	}
 }
 
-// guestFail ends a turn and tells the manager, which frees the source. A COT that was opened is closed with an error.
-func (s core) guestFail(key, outcome string) {
-	r := s.guestGet(key)
-	if r == nil || r.Turn == nil || r.Turn.State == guestStateClosed || r.Turn.State == guestStatePosted {
+// guestFailTurn ends turnID (if it is still the active accepted turn) and tells the manager, which frees the source.
+// A COT that was opened is closed with an error.
+func (s core) guestFailTurn(key, turnID, outcome string, fromPost bool) {
+	cot, closed := s.guestCloseTurn(key, turnID, outcome, fromPost)
+	if !closed {
 		return
-	}
-	id := r.Turn.ID
-	s.guestSetState(key, guestStateClosed)
-	if outcome == "no_reply" {
-		// The session may still be busy with this question: the next one gets a fresh session, so a late answer
-		// cannot land under it (GuestToolCall checks the session).
-		s.guestBind(key, "", "", nil)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	s.guestCotFinish(ctx, key, false)
-	if err := s.appCall(ctx, assistantwire.FeishuGuestEnd, map[string]any{"guest": id, "outcome": outcome}, nil); err != nil {
-		s.logf("lark: guest %s: end %s: %v", id, outcome, err)
+	s.guestCotFinish(ctx, key, cot, false)
+	if err := s.appCall(ctx, assistantwire.FeishuGuestEnd, map[string]any{"guest": cot.id, "outcome": outcome}, nil); err != nil {
+		s.logf("lark: guest %s: end %s: %v", cot.id, outcome, err)
 	}
 }
 
@@ -345,26 +350,106 @@ func (s core) guestTrim(now time.Time) {
 }
 
 func (s core) guestGet(key string) *guestConvRecord {
-	r, _ := s.guestLookup(key, "")
-	return r
-}
-
-func (s core) guestLookup(key, session string) (*guestConvRecord, bool) {
 	b := s.t.guests()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.guestLoad(context.Background()); err != nil {
-		return nil, false
+		return nil
 	}
 	r := b.records[key]
 	if r == nil {
-		return nil, false
+		return nil
 	}
+	return guestCopy(r)
+}
+
+// guestClaimPost atomically validates session/turn/text and marks the turn as actively posting under b.mu.
+func (s core) guestClaimPost(key, session, text string) (string, string) {
+	b := s.t.guests()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := s.guestLoad(context.Background()); err != nil {
+		return "", "this request is closed; end your turn"
+	}
+	r := b.records[key]
 	retired := false
 	if session != "" {
 		_, retired = b.retired[session]
 	}
-	return guestCopy(r), retired
+	now := b.clock()
+	switch {
+	case r == nil || r.Turn == nil || r.Turn.State != guestStateAccepted || now.Sub(r.Turn.At) > guestTurnRunningFor,
+		b.posting[key] != "",
+		// Only the session the conversation is bound to answers its turn: a session left behind by an unanswered turn
+		// or a changed tool list must not post under a newer question.
+		r.Session != "" && session != r.Session,
+		r.Session == "" && retired:
+		return "", "this request is closed; end your turn"
+	case text == "":
+		return "", "bot_group_reply needs a text"
+	case utf8.RuneCountInString(text) > guestReplyMax:
+		return "", "the reply is over " + strconv.Itoa(guestReplyMax) + " characters; shorten it and call bot_group_reply once more"
+	}
+	if b.posting == nil {
+		b.posting = map[string]string{}
+	}
+	b.posting[key] = r.Turn.ID
+	return r.Turn.ID, ""
+}
+
+func (s core) guestReleasePost(key, turnID string) {
+	b := s.t.guests()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.posting[key] == turnID {
+		delete(b.posting, key)
+	}
+}
+
+func (s core) guestFinishPost(key, turnID string) guestCotTurn {
+	b := s.t.guests()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.posting[key] == turnID {
+		delete(b.posting, key)
+	}
+	r := b.records[key]
+	if r == nil || r.Turn == nil || r.Turn.ID != turnID {
+		return guestCotTurn{id: turnID}
+	}
+	r.Turn.State = guestStatePosted
+	cot := guestCotTurn{id: r.Turn.ID, state: r.Turn.State, cot: r.Turn.CotID, msg: r.Turn.CotMsg, off: r.Turn.CotOff}
+	_ = s.guestSave(context.Background())
+	return cot
+}
+
+func (s core) guestCloseTurn(key, turnID, outcome string, fromPost bool) (guestCotTurn, bool) {
+	b := s.t.guests()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if fromPost && b.posting[key] == turnID {
+		delete(b.posting, key)
+	}
+	r := b.records[key]
+	if r == nil || r.Turn == nil || r.Turn.State != guestStateAccepted {
+		return guestCotTurn{}, false
+	}
+	if turnID != "" && r.Turn.ID != turnID {
+		return guestCotTurn{}, false
+	}
+	if !fromPost && b.posting[key] == r.Turn.ID {
+		return guestCotTurn{}, false
+	}
+	r.Turn.State = guestStateClosed
+	cot := guestCotTurn{id: r.Turn.ID, state: r.Turn.State, cot: r.Turn.CotID, msg: r.Turn.CotMsg, off: r.Turn.CotOff}
+	if outcome == "no_reply" {
+		// The session may still be busy with this question: detach and retire it atomically with closing
+		// the turn so the next question gets a fresh session and a late answer cannot land under it.
+		b.retireLocked(r.Session, b.clock())
+		r.Machine, r.Session, r.Tools = "", "", nil
+	}
+	_ = s.guestSave(context.Background())
+	return cot, true
 }
 
 func guestCopy(r *guestConvRecord) *guestConvRecord {
@@ -390,7 +475,10 @@ func (s core) guestBindTurn(key, turnID, machine, session string, tools []string
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r := b.records[key]
-	if r == nil || (turnID != "" && (r.Turn == nil || r.Turn.ID != turnID)) {
+	if r == nil || (turnID != "" && (r.Turn == nil || r.Turn.ID != turnID || r.Turn.State == guestStateClosed)) {
+		if turnID != "" && session != "" {
+			b.retireLocked(session, b.clock())
+		}
 		return
 	}
 	now := b.clock()
@@ -415,18 +503,19 @@ func (s core) guestSetState(key, state string) {
 	}
 }
 
-// guestDue are the conversations whose turn has been accepted for longer than guestTurnRunningFor.
-func (s core) guestDue(now time.Time) []string {
+// guestDue are the conversations whose turn has been accepted for longer than guestTurnRunningFor
+// and is not currently posting a reply.
+func (s core) guestDue(now time.Time) []guestDueTurn {
 	b := s.t.guests()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.guestLoad(context.Background()); err != nil {
 		return nil
 	}
-	var out []string
+	var out []guestDueTurn
 	for key, r := range b.records {
-		if r.Turn != nil && r.Turn.State == guestStateAccepted && now.Sub(r.Turn.At) > guestTurnRunningFor {
-			out = append(out, key)
+		if r.Turn != nil && r.Turn.State == guestStateAccepted && now.Sub(r.Turn.At) > guestTurnRunningFor && b.posting[key] != r.Turn.ID {
+			out = append(out, guestDueTurn{key: key, id: r.Turn.ID})
 		}
 	}
 	return out
