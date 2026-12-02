@@ -91,5 +91,11 @@
   "personal_todos_requires_kernel": "请先在上方开启 Task Kernel 总开关，才能启用个人待办模块。关闭开关不会删除任何既有待办、提醒或数据。",
   "personal_todos_restart_note": "此处的开关会立即控制当前浏览器显示；修改 Manager 的内置模块启用状态需重启 Manager 生效，且始终保留用户既有数据。",
   "personal_todos_pending_restart": "Task Kernel 已开启，但当前 Manager 尚未加载个人待办模块。请在 Manager 的内置模块设置中启用 personal-todos 并重启 Manager 生效；你已有的数据会完整保留。",
-  "personal_todos_open": "打开个人待办"
+  "personal_todos_open": "打开个人待办",
+  "task_workspace_module_title": "任务工作台",
+  "task_workspace_module_hint": "在 /tasks 提供多桶任务看板、方向/仓库/停滞筛选与详情工作台上下文。",
+  "task_workspace_requires_kernel": "请先在上方开启 Task Kernel 总开关，才能启用任务工作台模块。关闭开关不会删除任何既有任务或数据。",
+  "task_workspace_restart_note": "此处的开关会立即控制当前浏览器显示；修改 Manager 的 task-workspace 启用状态需重启 Manager 生效，且始终保留用户既有数据。",
+  "task_workspace_pending_restart": "Task Kernel 已开启，但当前 Manager 尚未加载任务工作台模块。请在 Manager 的内置模块设置中启用 task-workspace 并重启 Manager 生效；你已有的数据会完整保留。",
+  "task_workspace_open": "打开任务工作台"
 }
