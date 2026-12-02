@@ -57,6 +57,13 @@ placeholders after joining wrapped rows, and preserve text that only starts with
 
 Fall back to steering after an explicit queue rejection. A lost or incomplete receipt may follow a persisted submission, so steering then can deliver a duplicate.
 
+## Native queue acceptance is not transcript delivery (#21040)
+
+A successful send can carry `queued: true`; move that input into the existing queue presentation rather than a sent
+bubble. Rebuild external Codex queues from their persistent home on each inventory pass, retaining duplicates and
+order. A failed read is not consumption. Explicitly disable queue editing and send-now when the native integration
+only supports enqueueing; absent capabilities can enable legacy client defaults.
+
 ## A held Codex rollout needs its engine's pane identity (#17406)
 
 - A no-daemon Codex in herdr-core, Tern or Orca holds its own rollout. Resolve the process's engine-specific pane
