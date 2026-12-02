@@ -220,6 +220,63 @@ describe("Sidebar collapsible pinned tag groups", () => {
     expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 1 }));
   });
 
+  it("excludes folded pinned tag groups from Persona chats header tally and restores them on expand or active-chat reveal", async () => {
+    assistantBody.leaders = [];
+    assistantBody.conversation_tag_filters = ["planning", "trip"];
+    plansBody = {
+      pPlan: { id: "pPlan", conversation: "c-plan", state: "open", created_at: AT, tasks: [] },
+      pTrip: { id: "pTrip", conversation: "c-trip", state: "open", created_at: AT, tasks: [] },
+    };
+    await renderSidebar();
+
+    const headerTally = () => host.querySelector<HTMLElement>("[data-sidebar-rows] [data-direction-counts]")?.textContent ?? "";
+    const groupNeedsYouTally = (tag: string) => groupEl(tag)?.querySelector('[data-testid="state-tally"] [data-state="needs_you"]')?.textContent ?? null;
+
+    // Both groups expanded: header counts c-plan + c-trip = 2; neither group shows a folded tally.
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 2 }));
+    expect(groupNeedsYouTally("planning")).toBeNull();
+
+    // Fold "planning": its rows hide, its own heading shows needs_you=1, and Persona chats header drops to 1 (c-trip only).
+    act(() => groupToggle("planning")!.click());
+    await flush();
+    expect(groupToggle("planning")?.getAttribute("aria-expanded")).toBe("false");
+    expect(groupLinks("planning")).toEqual([]);
+    expect(groupNeedsYouTally("planning")).toBe("1");
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 1 }));
+
+    // Folding the whole Persona chats section still preserves the folded UnreadTally for hidden unread chats (c-plan).
+    const personaToggle = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) => b.textContent?.includes(t("sidebar.persona_chats")))!;
+    act(() => personaToggle.click());
+    await flush();
+    expect(personaToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(personaToggle.parentElement?.querySelector('[data-testid="state-tally"] [data-state="unread"]')?.textContent).toBe("1");
+    act(() => personaToggle.click());
+    await flush();
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 1 }));
+
+    // Re-expanding "planning" hides its folded tally and restores Persona chats header to 2.
+    act(() => groupToggle("planning")!.click());
+    await flush();
+    expect(groupToggle("planning")?.getAttribute("aria-expanded")).toBe("true");
+    expect(groupLinks("planning")).toEqual(["lead-1", "c-both", "c-plan"]);
+    expect(groupNeedsYouTally("planning")).toBeNull();
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 2 }));
+
+    // Fold "planning" again, then navigate to c-plan: active-chat reveal opens the group without overwriting localStorage
+    // and immediately restores Persona chats header tally to 2.
+    act(() => groupToggle("planning")!.click());
+    await flush();
+    expect(localStorage.getItem(`fold:${tagGroupFoldKey("planning")}`)).toBe("1");
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 1 }));
+
+    act(() => root.render(<Sidebar route={{ name: "persona", sid: "c-plan" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(groupToggle("planning")?.getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem(`fold:${tagGroupFoldKey("planning")}`)).toBe("1");
+    expect(groupNeedsYouTally("planning")).toBeNull();
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 2 }));
+  });
+
   it("persists collapse/expand state to localStorage, shows folded unread tally, and auto-reveals active chat", async () => {
     assistantBody.conversation_tag_filters = ["planning", "trip"];
     await renderSidebar();

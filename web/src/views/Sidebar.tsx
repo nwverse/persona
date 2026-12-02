@@ -39,8 +39,10 @@ import { cardState } from "../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../lib/pins";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { recentConversations } from "../lib/conversation-origins";
+import { groupConversationsByPinnedTags } from "../lib/conversation-tag-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
+import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { countsLabel, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
 import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection, type SidebarDirectionEntry } from "./SidebarDirections";
 import { conversationPage } from "../lib/conversation-page";
@@ -406,31 +408,18 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const ownChats = recentConversations(allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats === true, assistant?.conversation_order);
   const tagFiltersSupported = assistant?.conversation_tag_filters !== undefined;
   const tagFiltersCustomized = Array.isArray(assistant?.conversation_tag_filters);
-  const pinnedTags = useMemo(() => {
-    if (!Array.isArray(assistant?.conversation_tag_filters)) return null;
-    const set = new Set<string>();
-    for (const raw of assistant.conversation_tag_filters) {
-      const tag = raw.trim();
-      if (tag) set.add(tag);
-    }
-    return set.size > 0 ? set : null;
-  }, [assistant?.conversation_tag_filters]);
-  const hasPinnedTags = pinnedTags !== null;
   const [arranging, setArranging] = useState(false);
   const [editingTagGroups, setEditingTagGroups] = useState(false);
   // the newest few (the setting's count); the rest are one click away under All chats, with its count: no Show more
   // row repeating what that row says. When pinned tag groups are on, pinned-tag chats render in their groups while
   // ungrouped chats stay capped to recentCount, so header counts only see rows actually drawn in the sidebar.
-  const { pinnedTagChats, recent } = useMemo(() => {
-    if (!pinnedTags) return { pinnedTagChats: NO_CONVERSATIONS, recent: ownChats.slice(0, recentCount) };
-    const tagged: Session[] = [];
-    const ungrouped: Session[] = [];
-    for (const c of ownChats) {
-      if (c.tags?.some((raw) => pinnedTags.has(raw.trim()))) tagged.push(c);
-      else if (ungrouped.length < recentCount) ungrouped.push(c);
-    }
-    return { pinnedTagChats: tagged, recent: ungrouped };
-  }, [pinnedTags, ownChats, recentCount]);
+  const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
+    () => groupConversationsByPinnedTags(ownChats, assistant?.conversation_tag_filters),
+    [ownChats, assistant?.conversation_tag_filters],
+  );
+  const hasPinnedTags = pinnedTagGroups.length > 0;
+  const recent = useMemo(() => ungroupedChats.slice(0, recentCount), [ungroupedChats, recentCount]);
+  const { isFolded: isTagGroupFolded, toggle: toggleTagGroup } = useTagGroupFolds(pinnedTagGroups, activeKey);
   const plans = useFeed((s) => s.plans);
   useEffect(() => { if (active && assistant?.main) void loadFeed(assistant.main); }, [active, assistant?.main, manager]);
   const counts = useMemo(() => {
@@ -450,7 +439,7 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     holds: activeKey === "history"
       || activeKey === "j:new"
       || directions.some((d) => activeKey === `j:${d.id}`)
-      || pinnedTagChats.some((c) => activeKey === `j:${c.session_id}`)
+      || pinnedTagGroups.some((g) => g.items.some((c) => activeKey === `j:${c.session_id}`))
       || recent.some((c) => activeKey === `j:${c.session_id}`),
   });
   // 最近 folds on its own too (#6228): the choice is kept in this browser, and it opens by itself while it holds the
@@ -461,10 +450,11 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // which the seen outbox already holds seen (lib/store.ts holdSeen), so a chat just opened is not counted
   // A pinned direction counts through its conversation; an external one (#12557) has no chat row, so no Unread mark.
   const unreadPinned = directions.filter((d) => d.conversation !== undefined && unreadShown(d.conversation)).length;
+  const unreadPinnedTags = pinnedTagGroups.reduce((n, g) => n + g.items.filter(unreadShown).length, 0);
   const unreadRecent = recent.filter(unreadShown).length;
-  const unreadDrawn = unreadPinned + pinnedTagChats.filter(unreadShown).length + unreadRecent;
+  const unreadDrawn = unreadPinned + unreadPinnedTags + unreadRecent;
   const visibleChatIds = [
-    ...pinnedTagChats.map((c) => c.session_id),
+    ...pinnedTagGroups.flatMap((g) => (isTagGroupFolded(g.tag) ? [] : g.items.map((c) => c.session_id))),
     ...(recentFolded ? [] : recent.map((c) => c.session_id)),
   ];
   const leaderTotal = visibleSectionCounts(counts, directions.map((d) => d.id), visibleChatIds);
@@ -616,12 +606,12 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               ) : hasPinnedTags ? (
                 <Suspense fallback={null}>
                   <SidebarTagGroups
-                    ownChats={ownChats}
-                    pinnedFilters={assistant?.conversation_tag_filters}
-                    recentCount={recentCount}
+                    groups={pinnedTagGroups}
+                    recent={recent}
+                    isGroupFolded={isTagGroupFolded}
+                    onToggleGroup={toggleTagGroup}
                     recentFolded={recentFolded}
                     onToggleRecent={toggleRecent}
-                    activeKey={activeKey}
                     counts={counts}
                     renderRow={recentRow}
                     allChatsRow={allChatsRow}

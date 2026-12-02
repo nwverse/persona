@@ -1,13 +1,12 @@
 // Lazy-loaded collapsible user-pinned tag groups under "Persona chats" in the sidebar.
 // Only fetched when the user has configured at least one pinned tag in `assistant.conversation_tag_filters`,
 // keeping the default first-screen bundle untouched.
-import { useMemo, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { t } from "../i18n";
-import { groupConversationsByPinnedTags, tagGroupFoldedCounts } from "../lib/conversation-tag-groups";
+import { tagGroupFoldedCounts, type ConversationTagGroup } from "../lib/conversation-tag-groups";
 import type { LeaderCounts } from "../lib/direction-names";
 import { hasFoldedCounts } from "../lib/folded-counts";
 import type { Session } from "../lib/types";
-import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { Collapse, sidebarFoldMotion } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { StateTally } from "../ui/StatusMark";
@@ -15,40 +14,34 @@ import { GroupCount } from "./SidebarParts";
 import { SubHeading, unreadShown } from "./SidebarRows";
 
 export interface SidebarTagGroupsProps {
-  ownChats: readonly Session[];
-  pinnedFilters: readonly string[] | null | undefined;
-  recentCount: number;
+  groups: readonly ConversationTagGroup<Session>[];
+  recent: readonly Session[];
+  isGroupFolded: (tag: string) => boolean;
+  onToggleGroup: (tag: string) => void;
   recentFolded: boolean;
   onToggleRecent: () => void;
-  activeKey: string;
   counts: ReadonlyMap<string, LeaderCounts>;
   renderRow: (s: Session) => ReactNode;
   allChatsRow: ReactNode;
 }
 
 export function SidebarTagGroups({
-  ownChats,
-  pinnedFilters,
-  recentCount,
+  groups,
+  recent,
+  isGroupFolded,
+  onToggleGroup,
   recentFolded,
   onToggleRecent,
-  activeKey,
   counts,
   renderRow,
   allChatsRow,
 }: SidebarTagGroupsProps) {
-  const { groups, ungrouped } = useMemo(
-    () => groupConversationsByPinnedTags(ownChats, pinnedFilters),
-    [ownChats, pinnedFilters],
-  );
-  const recent = ungrouped.slice(0, recentCount);
-  const { isFolded, toggle } = useTagGroupFolds(groups, activeKey);
   const unreadRecent = recent.filter(unreadShown).length;
 
   return (
     <>
       {groups.map((group) => {
-        const folded = isFolded(group.tag);
+        const folded = isGroupFolded(group.tag);
         const foldedCounts = folded ? tagGroupFoldedCounts(group.items, counts, unreadShown) : null;
         return (
           <div key={group.tag} data-tag-group={group.tag}>
@@ -57,7 +50,7 @@ export function SidebarTagGroups({
                 <button
                   type="button"
                   aria-expanded={!folded}
-                  onClick={() => toggle(group.tag)}
+                  onClick={() => onToggleGroup(group.tag)}
                   className="touch-hit relative flex w-full min-w-0 items-center gap-1 whitespace-nowrap rounded-[5px] text-left hover:text-ink-2 [@media(pointer:coarse)]:min-h-11"
                 >
                   <Icon name="tag" size={10} stroke={2.2} className="shrink-0 text-ink-3" />
