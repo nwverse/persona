@@ -49,6 +49,9 @@ export interface TasksBasicPageProps {
 }
 
 const LIST_PAGE_LIMIT = 50;
+// Cap consecutive cursor pages that yield zero new matching rows so rolling-upgrade
+// Hub filtering or misbehaving cursors cannot loop forever.
+const MAX_EMPTY_AUTO_PAGES = 8;
 const TASKS_VIEW_KEY = "persona.tasks.view";
 
 type TasksViewMode = "workspace" | "basic";
@@ -141,6 +144,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const [loadingMore, setLoadingMore] = useState(false);
   const [scopedListError, setScopedListError] = useState<{ scope: string; error: unknown } | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<unknown>(null);
+  const [emptyAutoPages, setEmptyAutoPages] = useState(0);
+  const [continueEmptyPaging, setContinueEmptyPaging] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const listError = scopedListError?.scope === requestScope ? scopedListError.error : null;
   const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
@@ -181,6 +186,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     loadingMoreRef.current = false;
     setLoadingMore(false);
     setLoadMoreError(null);
+    setEmptyAutoPages(0);
+    setContinueEmptyPaging(false);
 
     const ac = new AbortController();
     const prev = getCachedTaskList(listManager, filter);
@@ -257,6 +264,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       });
       if (ac.signal.aborted || credentialOwner() !== owner) return;
       if (!res.notModified) {
+        const prevKeys = new Set(current.tasks.map((item) => taskCompositeKey(item.manager, item.id)));
+        const newlyMatched = filterTaskSummaries(res.data.tasks, filter, "").filter(
+          (item) => !prevKeys.has(taskCompositeKey(item.manager, item.id)),
+        ).length;
         const nextCursor =
           res.data.next_cursor && res.data.next_cursor !== current.nextCursor
             ? res.data.next_cursor
@@ -274,9 +285,17 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
           "append",
           filter,
         );
+        if (newlyMatched > 0) {
+          setEmptyAutoPages(0);
+          setContinueEmptyPaging(false);
+        } else {
+          setEmptyAutoPages((n) => n + 1);
+          setContinueEmptyPaging(Boolean(nextCursor));
+        }
       }
     } catch (err) {
       if (ac.signal.aborted || credentialOwner() !== owner) return;
+      setContinueEmptyPaging(false);
       setLoadMoreError(err);
     } finally {
       if (loadMoreAbortRef.current === ac) {
@@ -321,20 +340,33 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const visible = useMemo(() => filterTaskSummaries(tasks, filter, query), [tasks, filter, query]);
   const canLoadMore = useMemo(
     () =>
+      emptyAutoPages < MAX_EMPTY_AUTO_PAGES &&
       shouldContinueTaskPaging({
         filter,
         tasks,
         counts,
         nextCursor: cachedList?.nextCursor,
       }),
-    [filter, tasks, counts, cachedList?.nextCursor],
+    [emptyAutoPages, filter, tasks, counts, cachedList?.nextCursor],
   );
   const autoPagingEmpty = visible.length === 0 && !query.trim() && (canLoadMore || loadingMore || Boolean(loadMoreError));
+  const shouldAutoContinueEmpty =
+    canLoadMore &&
+    !loadMoreError &&
+    ((visible.length === 0 && !query.trim()) || (continueEmptyPaging && (!query.trim() || visible.length > 0)));
 
-  // Automatically load the next cursor page when the bottom sentinel approaches the scroll viewport.
+  // Automatically load the next cursor page when the bottom sentinel approaches the scroll viewport,
+  // or immediately continue when a filtered page returned no matching rows so unchanged list height
+  // cannot stall pagination (bounded by MAX_EMPTY_AUTO_PAGES).
   useEffect(() => {
     if (!canLoadMore || isInitialLoading || loadingMore || loadMoreError) return;
     if (query.trim() && visible.length === 0) return;
+
+    if ((visible.length === 0 && !query.trim()) || continueEmptyPaging) {
+      void loadMore();
+      return;
+    }
+
     const sentinel = sentinelRef.current;
     const root = scrollRef.current;
     if (!sentinel || typeof IntersectionObserver === "undefined") return;
@@ -349,7 +381,17 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     );
     io.observe(sentinel);
     return () => io.disconnect();
-  }, [canLoadMore, isInitialLoading, loadingMore, loadMoreError, cachedList?.nextCursor, query, visible.length, loadMore]);
+  }, [
+    canLoadMore,
+    continueEmptyPaging,
+    isInitialLoading,
+    loadingMore,
+    loadMoreError,
+    cachedList?.nextCursor,
+    query,
+    visible.length,
+    loadMore,
+  ]);
 
   const hasMultipleTaskManagers = useMemo(() => {
     const ids = new Set<string>();
@@ -676,7 +718,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                     </ul>
                   )}
 
-                  {loadingMore && (
+                  {(loadingMore || shouldAutoContinueEmpty) && (
                     <div className="tasks-core-load-footer" data-testid="tasks-loading-more">
                       <Loading label={t("tasks-core.loading_more")} />
                     </div>
@@ -692,14 +734,17 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         size="sm"
                         icon="retry"
                         testId="tasks-load-more-retry"
-                        onClick={() => void loadMore()}
+                        onClick={() => {
+                          setEmptyAutoPages(0);
+                          void loadMore();
+                        }}
                       >
                         {t("tasks-core.retry")}
                       </Button>
                     </div>
                   )}
 
-                  {canLoadMore && !loadingMore && !loadMoreError && (
+                  {canLoadMore && !loadingMore && !loadMoreError && !shouldAutoContinueEmpty && (
                     <div
                       ref={sentinelRef}
                       className="tasks-core-sentinel"

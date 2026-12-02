@@ -305,8 +305,7 @@ export function isTerminalTaskPhase(phase: string): boolean {
 }
 
 export function isNeedsYouTaskPhase(phase: string): boolean {
-  const parsed = parseCoreTaskPhase(phase);
-  return parsed === "needs_you" || parsed === "pending_review";
+  return parseCoreTaskPhase(phase) === "needs_you";
 }
 
 /** Filters flat Core task summaries by filter bucket and search text. */
@@ -359,11 +358,15 @@ export function taskWaitKey(wait: CoreTaskWait | undefined): string | null {
 
 /**
  * Decides whether auto-pagination should request another cursor page.
- * - On upgraded servers that honor `?filter=`, every returned task matches the active tab, so
- *   `nextCursor` is authoritative.
- * - On older servers that ignore `?filter=` and return mixed-phase pages, stops once the target
- *   tab bucket has collected its reported count (preventing endless paging through hundreds of
- *   closed tasks while viewing Active or Needs you).
+ * - On upgraded servers that honor `?filter=` (including rolling-upgrade empty filtered pages where
+ *   `tasks` is empty and `nextCursor` is present), `mixedResponse` is false and `nextCursor` is authoritative.
+ * - On older servers that ignore `?filter=` and return mixed-phase pages:
+ *   - `active` stops once `counts.open` open tasks have been collected.
+ *   - `needs_you` NEVER stops early based on `counts.needs_you` (older servers exclude deferred items
+ *     such as `can_wait` from `counts.needs_you`); because every `needs_you` task is open and
+ *     `counts.open` is consistent across server versions, it stops only once all `counts.open` open
+ *     tasks have been scanned.
+ *   - `done` stops once `counts.closed` terminal tasks have been collected.
  */
 export function shouldContinueTaskPaging({
   filter,
@@ -385,12 +388,8 @@ export function shouldContinueTaskPaging({
     return counts.open > 0 && matchedCount < counts.open;
   }
   if (filter === "needs_you") {
-    if (counts.needs_you > 0 && matchedCount >= counts.needs_you) return false;
-    if (counts.needs_you === 0) {
-      const openScanned = tasks.filter((item) => !isTerminalTaskPhase(item.phase)).length;
-      if (counts.open === 0 || openScanned >= counts.open) return false;
-    }
-    return true;
+    const openScanned = tasks.filter((item) => !isTerminalTaskPhase(item.phase)).length;
+    return counts.open > 0 && openScanned < counts.open;
   }
   return counts.closed > 0 && matchedCount < counts.closed;
 }

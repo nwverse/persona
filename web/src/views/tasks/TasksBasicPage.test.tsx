@@ -645,6 +645,171 @@ describe("TasksBasicPage", () => {
     expect(closedFetches).toBe(2);
     expect(host.textContent).toContain("Done version 2");
   });
+
+  it("keeps pending_review out of Needs you and pages legacy mixed needs_you until all open tasks are scanned", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.includes("filter=needs_you") && url.includes("cursor=legacy_p2")) {
+          return json({
+            tasks: [
+              {
+                id: "todo_needs_2",
+                manager: "assistant",
+                title: "Deferred needs-you task on page 2",
+                phase: "needs_you",
+                updated_at: "2026-12-01T09:00:00Z",
+              },
+              {
+                id: "todo_closed_2",
+                manager: "assistant",
+                title: "Closed page 2",
+                phase: "done",
+                updated_at: "2026-12-01T07:00:00Z",
+              },
+            ],
+            // counts.needs_you under-reports (1 < 2 actual needs_you); all 3 open tasks are now scanned.
+            counts: { open: 3, closed: 500, needs_you: 1 },
+            next_cursor: "legacy_closed_only_p3",
+          });
+        }
+        if (url.includes("filter=needs_you")) {
+          // Legacy server ignores ?filter=needs_you and returns mixed phases: 1 needs_you + 1 pending_review + 1 done.
+          return json({
+            tasks: [
+              {
+                id: "todo_needs_1",
+                manager: "assistant",
+                title: "Immediate needs-you task",
+                phase: "needs_you",
+                updated_at: "2026-12-01T11:00:00Z",
+              },
+              {
+                id: "todo_review_1",
+                manager: "assistant",
+                title: "Supervisor pending review",
+                phase: "pending_review",
+                updated_at: "2026-12-01T10:30:00Z",
+              },
+              {
+                id: "todo_closed_1",
+                manager: "assistant",
+                title: "Closed page 1",
+                phase: "done",
+                updated_at: "2026-12-01T08:00:00Z",
+              },
+            ],
+            counts: { open: 3, closed: 500, needs_you: 1 },
+            next_cursor: "legacy_p2",
+          });
+        }
+        return json({
+          tasks: [
+            {
+              id: "todo_review_1",
+              manager: "assistant",
+              title: "Supervisor pending review",
+              phase: "pending_review",
+              updated_at: "2026-12-01T10:30:00Z",
+            },
+          ],
+          counts: { open: 3, closed: 500, needs_you: 1 },
+        });
+      }),
+    );
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    // Active tab includes pending_review.
+    expect(host.textContent).toContain("Supervisor pending review");
+
+    // Switch to Needs you tab -> excludes pending_review, keeps sentinel mounted because openScanned (2) < counts.open (3)
+    // even though matchedCount (1) >= counts.needs_you (1).
+    const needsTab = [...host.querySelectorAll('[role="tab"]')].find((el) =>
+      el.textContent?.includes(t("tasks-core.filter_needs_you")),
+    ) as HTMLElement;
+    act(() => needsTab.click());
+    await flush();
+
+    expect(host.textContent).toContain("Immediate needs-you task");
+    expect(host.textContent).not.toContain("Supervisor pending review");
+    const sentinel = host.querySelector('[data-testid="tasks-load-more-sentinel"]')!;
+    expect(sentinel).toBeTruthy();
+
+    // Auto-loading page 2 discovers the second needs_you task and stops once openScanned (3) >= counts.open (3).
+    act(() => triggerIntersection(sentinel, true));
+    await flush();
+    expect(host.textContent).toContain("Deferred needs-you task on page 2");
+    expect(host.querySelector('[data-testid="tasks-load-more-sentinel"]')).toBeNull();
+    expect(requestedUrls.some((u) => u.includes("legacy_closed_only_p3"))).toBe(false);
+  });
+
+  it("auto-continues across rolling-upgrade empty pages and stops at the consecutive empty-page safety cap", async () => {
+    const requestedCursors: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        const parsed = new URL(url, "http://localhost");
+        const cursor = parsed.searchParams.get("cursor") ?? "initial";
+        requestedCursors.push(cursor);
+        if (parsed.searchParams.get("filter") === "needs_you") {
+          // Simulate an anomalous server returning rotating cursors with empty pages forever.
+          const step = cursor === "initial" ? 1 : Number(cursor.replace("empty_", "")) + 1;
+          return json({
+            tasks: [],
+            counts: { open: 20, closed: 0, needs_you: 1 },
+            next_cursor: `empty_${step}`,
+          });
+        }
+        // Active tab: page 1 returns an empty filtered page, page 2 is also empty, page 3 has the task.
+        if (cursor === "initial") {
+          return json({ tasks: [], counts: { open: 1, closed: 50, needs_you: 0 }, next_cursor: "p2" });
+        }
+        if (cursor === "p2") {
+          return json({ tasks: [], counts: { open: 1, closed: 50, needs_you: 0 }, next_cursor: "p3" });
+        }
+        return json({
+          tasks: [
+            {
+              id: "todo_found_p3",
+              manager: "assistant",
+              title: "Found after empty filtered pages",
+              phase: "working",
+              updated_at: "2026-12-01T11:00:00Z",
+            },
+          ],
+          counts: { open: 1, closed: 50, needs_you: 0 },
+        });
+      }),
+    );
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    // Automatically walked initial -> p2 -> p3 without getting stuck on unchanged height.
+    expect(requestedCursors).toEqual(["initial", "p2", "p3"]);
+    expect(host.textContent).toContain("Found after empty filtered pages");
+
+    // Switch to Needs you where every page is empty with a fresh cursor: stops cleanly after the safety cap (8).
+    requestedCursors.length = 0;
+    const needsTab = [...host.querySelectorAll('[role="tab"]')].find((el) =>
+      el.textContent?.includes(t("tasks-core.filter_needs_you")),
+    ) as HTMLElement;
+    act(() => needsTab.click());
+    for (let i = 0; i < 4; i++) {
+      await flush();
+    }
+
+    // 1 initial request + 8 bounded auto-continuation requests, then stops cleanly in empty state.
+    expect(requestedCursors).toHaveLength(9);
+    expect(host.querySelector('[data-testid="tasks-list-empty"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tasks-loading-more"]')).toBeNull();
+  });
 });
 
 describe("TaskDetailView independent (manager, id) cold read and 5 closed loops", () => {

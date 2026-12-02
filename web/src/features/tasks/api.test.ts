@@ -20,6 +20,7 @@ import {
   getCachedTaskDetail,
   getCachedTaskList,
   invalidateCachedTaskLists,
+  isNeedsYouTaskPhase,
   isTaskManagerOfflineError,
   isTaskNotFoundError,
   isTasksContractsUnavailableError,
@@ -293,8 +294,11 @@ describe("Core Task Kernel API client & capability negotiation", () => {
       { id: taskID("1"), manager: taskManagerID("m1"), title: "Alpha active", phase: "working", updated_at: "2026-12-01T00:00:00Z" },
       { id: taskID("2"), manager: taskManagerID("m1"), title: "Beta decision", phase: "needs_you", updated_at: "2026-12-01T00:00:00Z" },
       { id: taskID("3"), manager: taskManagerID("m1"), title: "Gamma finished", phase: "done", updated_at: "2026-12-01T00:00:00Z" },
+      { id: taskID("4"), manager: taskManagerID("m1"), title: "Delta supervisor review", phase: "pending_review", updated_at: "2026-12-01T00:00:00Z" },
     ];
-    expect(filterTaskSummaries(rows, "active", "").map((r) => r.id)).toEqual(["1", "2"]);
+    expect(isNeedsYouTaskPhase("needs_you")).toBe(true);
+    expect(isNeedsYouTaskPhase("pending_review")).toBe(false);
+    expect(filterTaskSummaries(rows, "active", "").map((r) => r.id)).toEqual(["1", "2", "4"]);
     expect(filterTaskSummaries(rows, "needs_you", "").map((r) => r.id)).toEqual(["2"]);
     expect(filterTaskSummaries(rows, "done", "").map((r) => r.id)).toEqual(["3"]);
     expect(filterTaskSummaries(rows, "active", "beta").map((r) => r.id)).toEqual(["2"]);
@@ -403,7 +407,27 @@ describe("Core Task Kernel API client & capability negotiation", () => {
       }),
     ).toBe(true);
 
-    // Legacy server stops needs_you once counts.needs_you (>0) items are collected.
+    // Rolling-upgrade Hub filtering an older Manager may return an empty page with a non-empty nextCursor;
+    // mixedResponse is false (0 < 0), so paging must continue.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [],
+        counts: { open: 5, closed: 500, needs_you: 2 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [],
+        counts: { open: 5, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server (mixed phases) MUST NOT stop needs_you early when matchedCount >= counts.needs_you
+    // (older counts.needs_you omits deferred/can_wait items), as long as unscanned open tasks remain.
     const needsRow: TaskSummary = {
       id: taskID("t_needs"),
       manager: taskManagerID("m1"),
@@ -415,6 +439,16 @@ describe("Core Task Kernel API client & capability negotiation", () => {
       shouldContinueTaskPaging({
         filter: "needs_you",
         tasks: [needsRow, doneRow],
+        counts: { open: 3, closed: 500, needs_you: 1 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server stops needs_you once all counts.open open tasks have been scanned (avoiding closed history).
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [needsRow, openRow, doneRow],
         counts: { open: 2, closed: 500, needs_you: 1 },
         nextCursor: "c2",
       }),
@@ -426,6 +460,16 @@ describe("Core Task Kernel API client & capability negotiation", () => {
         filter: "needs_you",
         tasks: [openRow, doneRow],
         counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server stops needs_you immediately when counts.open=0.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [doneRow],
+        counts: { open: 0, closed: 500, needs_you: 0 },
         nextCursor: "c2",
       }),
     ).toBe(false);
