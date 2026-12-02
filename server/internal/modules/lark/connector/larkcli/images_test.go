@@ -2,9 +2,11 @@ package larkcli
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -89,5 +91,52 @@ func TestThreadProjectsImageInsteadOfPlaceholder(t *testing.T) {
 	m := page.Messages[0]
 	if m.Text != "" || len(m.Media) != 1 || m.Media[0].Ref != "om_example/img_example" {
 		t.Fatalf("placeholder survived: %+v", m)
+	}
+}
+
+func TestInboxRestoresRetainedImagePreviewOnUpgrade(t *testing.T) {
+	store := &inboxStateStore{}
+	seed := inboxTestConnector(t, "inbox")
+	seed.SetStateStore(store)
+	if _, err := seed.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var saved persistedInboxState
+	if err := json.Unmarshal(store.raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	const thread = "larkcli:chat:oc_legacy"
+	saved.Things[thread] = connectorwire.InboxThing{Thread: thread, Last: "om_legacy", Preview: "[Image: img_legacy]"}
+	saved.Things["text"] = connectorwire.InboxThing{Thread: "text", Last: "om_text", Preview: "An ordinary message"}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.raw = raw
+	c := inboxTestConnector(t, "inbox")
+	c.SetStateStore(store)
+	log := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("LARKCLI_FAKE_LOG", log)
+	// All source moves are already seen: only the retained media upgrade can emit a change.
+	if moved, err := c.Poll(t.Context()); err != nil || !moved {
+		t.Fatalf("upgrade moved=%v err=%v", moved, err)
+	}
+	got := inboxThings(t, c)[thread]
+	if got.Last != "om_legacy" || len(got.PreviewMedia) != 1 || got.PreviewMedia[0].Ref != "om_legacy/img_legacy" {
+		t.Fatalf("retained image not upgraded: %+v", got)
+	}
+	var persisted persistedInboxState
+	if err := json.Unmarshal(store.raw, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.Things[thread].PreviewMedia) != 1 || len(persisted.Things["text"].PreviewMedia) != 0 {
+		t.Fatal("upgrade not persisted or text became media")
+	}
+	if moved, err := c.Poll(t.Context()); err != nil || moved {
+		t.Fatalf("same media re-emitted: moved=%v err=%v", moved, err)
+	}
+	calls, _ := os.ReadFile(log)
+	if strings.Contains(string(calls), "+messages-mget") || strings.Contains(string(calls), "+messages-resources-download") {
+		t.Fatal("upgrade read or downloaded historical messages")
 	}
 }

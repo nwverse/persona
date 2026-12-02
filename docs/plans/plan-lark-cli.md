@@ -149,6 +149,8 @@ For everyday Inbox readers, standalone image messages expose typed `media` on co
 `preview_media` on the Inbox connector block. Web shows a thumbnail and reuses the full-size image viewer.
 Loading and failure remain visible; Retry requests the image again. Older clients ignore these optional fields.
 The same message can gain preview media after an upgrade without increasing its unread or message count.
+Retained image placeholders are upgraded locally from their saved source projection, without replaying history or
+adding CLI reads. Completed rows also gain this metadata for the exact saved message while staying completed.
 
 The hub re-reads the exact source message and verifies its image key before invoking
 `im +messages-resources-download --as user`. The CLI owns authorization. A private temporary download is removed

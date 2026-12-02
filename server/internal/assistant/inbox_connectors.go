@@ -233,6 +233,16 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			}
 			continue
 		}
+		// Completed rows also gain newly available media for their exact saved move.
+		// Do not reopen, recount or mark them unread during an upgrade.
+		if done != nil && done.Connector != nil && done.Last == t.Last && len(t.PreviewMedia) > 0 &&
+			!slices.Equal(done.Connector.PreviewMedia, t.PreviewMedia) {
+			b.roundWrite(done)
+			done.Connector.PreviewMedia = slices.Clone(t.PreviewMedia)
+			if !containsItem(changed, done) {
+				changed = append(changed, done)
+			}
+		}
 		// Nothing open: only a move not yet seen, unread, recent, starts an item.
 		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.Last == t.Last || !t.At.After(done.UpdatedAt)) {
 			continue
