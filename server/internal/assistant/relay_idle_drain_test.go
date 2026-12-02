@@ -297,3 +297,47 @@ func TestDrainHeldRelaysPreservesSpokeWhenRetractionUnavailable(t *testing.T) {
 		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0
 	})
 }
+
+// A live timer is not evidence that its original owner-turn deadline still applies.
+// In particular, missing a turn-end event must not postpone recovery until the
+// 30-minute safety timer fires. Repeated recovery passes must still protect an
+// actually running owner turn and a message's own not-before deadline.
+func TestDrainHeldRelaysRechecksLiveOwnerHold(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+		due    time.Duration
+		want   int
+	}{
+		{"finished owner turn", proto.StatusIdle, 0, 1},
+		{"active owner turn", proto.StatusWorking, 0, 0},
+		{"future rate limit", proto.StatusIdle, time.Hour, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ownerTurnTimes(t, time.Hour, time.Hour)
+			presenceTimes(t, 0, time.Hour)
+			s, f := newQuietService(t)
+			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+			ctx := context.Background()
+			s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
+			s.ownerRoundsSeen([]proto.Session{{SessionID: "conv1", Status: proto.StatusWorking}})
+			msg := relayMsg{From: "conv2", Tool: "conversation_send", Text: "queued before turn ended", At: time.Now().UTC()}
+			if tc.due > 0 {
+				msg.Due = time.Now().Add(tc.due)
+			}
+			s.queueRelay("conv1", msg)
+			s.drainAfter("server", "conv1", time.Hour)
+			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: tc.status})
+			for range 3 {
+				s.drainHeldRelays(ctx, time.Now())
+			}
+			if tc.want > 0 {
+				waitFor(t, "idle queue recovers despite live owner timer", func() bool {
+					return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0 && !drainingNow(s, "conv1")
+				})
+			} else if got := f.sentTo("conv1"); got != 0 || s.queuedFor("conv1") != 1 {
+				t.Fatalf("sent %d, queued %d; protected message must stay queued", got, s.queuedFor("conv1"))
+			}
+		})
+	}
+}

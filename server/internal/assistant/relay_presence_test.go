@@ -776,3 +776,45 @@ func TestRelayStateReadsAcrossVersions(t *testing.T) {
 		t.Fatalf("read back: %+v", m)
 	}
 }
+
+// New high-priority automatic messages must not consume every idle boundary
+// ahead of an older ordinary relay. Aging changes rank only, never eligibility.
+func TestRelayRankAgingPreventsAutomaticMessageStarvation(t *testing.T) {
+	now := time.Now().UTC()
+	old := relayMsg{Tool: "conversation_send", At: now, QueuedAt: now}
+	b := relayBook{st: relayState{Queue: map[string][]relayMsg{}}}
+	for minute := range 8 {
+		at := now.Add(time.Duration(minute) * time.Minute)
+		urgent := relayMsg{Tool: askAnswerTool, At: at, QueuedAt: at}
+		b.st.Queue["conv1"] = []relayMsg{urgent, old}
+		want := 0
+		if minute >= 5 {
+			want = 1
+		}
+		if got, _ := b.pickLocked("conv1", false, at); got != want {
+			t.Fatalf("minute %d: picked %d, want %d", minute, got, want)
+		}
+	}
+	b.stuck = map[string]relayMsg{"conv1": old}
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 1 {
+		t.Fatalf("previous failure starved aged eligible message: picked %d", got)
+	}
+	b.stuck = nil
+	old.Due = now.Add(time.Hour)
+	b.st.Queue["conv1"][1] = old
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 0 {
+		t.Fatalf("aging bypassed future Due: picked %d", got)
+	}
+	old.Due = time.Time{}
+	old.LookAfter = now.Add(time.Hour)
+	b.st.Queue["conv1"][1] = old
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 0 {
+		t.Fatalf("aging bypassed delivery reconciliation: picked %d", got)
+	}
+	old.LookAfter = time.Time{}
+	b.st.Queue["conv1"][1] = old
+	b.recordMsgFailedLocked("conv1", old, now.Add(8*time.Minute))
+	if got, _ := b.pickLocked("conv1", false, now.Add(8*time.Minute)); got != 0 {
+		t.Fatalf("aging bypassed failure backoff: picked %d", got)
+	}
+}
