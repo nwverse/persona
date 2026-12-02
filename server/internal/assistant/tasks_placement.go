@@ -169,6 +169,11 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 			return startAgent{}, err
 		}
 	}
+	if _, bare := bareModelFamily(t.Model); bare {
+		// A bare family name ("gemini") is now the launcher's model of that family, or left out for its default
+		// (fitStartModel), on the task too whether or not the launcher was swapped: the card and a retry name that.
+		t.Model, _ = params["model"].(string)
+	}
 	if note == "" {
 		return agent, nil
 	}
