@@ -255617,6 +255617,167 @@
           }
         }
       }
+    },
+    "Sign In to This Computer's VNC": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign In to This Computer's VNC"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCにサインイン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录这台电脑的 VNC"
+          }
+        }
+      }
+    },
+    "Use the VNC password set on %@, and its account if the server asks for one. They go only to that computer; if remembered, they stay in this device’s keychain and are never uploaded.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the VNC password set on %1$@, and its account if the server asks for one. They go only to that computer; if remembered, they stay in this device’s keychain and are never uploaded."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で設定したVNCパスワードを使います。サーバーが求める場合はアカウントも入力します。そのコンピューターにだけ送信され、記憶する場合はこのデバイスのキーチェーンにだけ保存され、アップロードされません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 %1$@ 上设置的 VNC 密码；服务器要账号时再填账号。只发给那台电脑；记住的话只存在这台设备的钥匙串里，不会上传。"
+          }
+        }
+      }
+    },
+    "Use the VNC password set on %@, and its account if the server asks for one. They go only to that computer and aren’t saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the VNC password set on %1$@, and its account if the server asks for one. They go only to that computer and aren’t saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@で設定したVNCパスワードを使います。サーバーが求める場合はアカウントも入力します。そのコンピューターにだけ送信され、保存されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 %1$@ 上设置的 VNC 密码；服务器要账号时再填账号。只发给那台电脑，不保存。"
+          }
+        }
+      }
+    },
+    "See and control this computer's desktop through its VNC server. You sign in with that server's password.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See and control this computer's desktop through its VNC server. You sign in with that server's password."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCサーバーを通じてデスクトップを表示・操作します。そのサーバーのパスワードでサインインします。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过这台电脑的 VNC 服务器查看和操作它的桌面。用那个服务器的密码登录。"
+          }
+        }
+      }
+    },
+    "This computer's VNC server asks for a sign-in method that isn't supported yet. Allow VNC password sign-in on it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This computer's VNC server asks for a sign-in method that isn't supported yet. Allow VNC password sign-in on it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのVNCサーバーは、まだサポートされていないサインイン方法を求めています。VNCパスワードでのサインインを許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑的 VNC 服务器要求的登录方式暂不支持。请在它上面允许用 VNC 密码登录。"
+          }
+        }
+      }
+    },
+    "To see this computer's desktop here, run a VNC server on it, such as TigerVNC, listening on this computer only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To see this computer's desktop here, run a VNC server on it, such as TigerVNC, listening on this computer only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここでこのコンピューターのデスクトップを見るには、TigerVNCなど、このコンピューター内だけで待ち受けるVNCサーバーを実行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要在这里看这台电脑的桌面，请在它上面运行一个只在本机监听的 VNC 服务器，比如 TigerVNC。"
+          }
+        }
+      }
+    },
+    "Desktop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desktop"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デスクトップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
