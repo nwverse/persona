@@ -128,7 +128,11 @@ func backoff(failures int) time.Duration {
 func (e *edge) fromActive(p *proc, m Msg) error {
 	switch m.T {
 	case MsgSwitch:
-		if err := validBinary(m.Binary); err != nil {
+		err := validBinary(m.Binary)
+		if err == nil && m.Prev != "" {
+			err = validBinary(m.Prev)
+		}
+		if err != nil {
 			p.send(Msg{T: MsgSwitchFailed, Reason: err.Error()})
 			return nil
 		}
@@ -285,6 +289,9 @@ func (e *edge) unconfirmed() error {
 	}
 	e.logf("hub edge: the update to build %d was not confirmed within %s: going back", build, e.o.ConfirmWait)
 	if err := e.switchTo(switchReq{m: Msg{T: MsgSwitch, Binary: binary, Kind: KindRollback}}); err != nil {
+		if errors.Is(err, errUpdateRecovery) {
+			return err
+		}
 		e.logf("hub edge: going back: %v", err)
 	}
 	return nil
