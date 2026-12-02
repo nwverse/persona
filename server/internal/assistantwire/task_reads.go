@@ -183,6 +183,16 @@ func (p TaskPage) Slice(rows []TaskSummary, more bool) ([]TaskSummary, TaskPageC
 	return rows, ""
 }
 
+// SliceFiltered advances the cursor over the merged page window before filtering it.
+// This preserves pagination when an older Manager returns unfiltered rows.
+func (p TaskPage) SliceFiltered(rows []TaskSummary, more bool) ([]TaskSummary, TaskPageCursor) {
+	rows, next := p.Slice(rows, more)
+	if p.filter != TaskListFilterAll {
+		rows = slices.DeleteFunc(rows, func(row TaskSummary) bool { return !p.Matches(row.Phase) })
+	}
+	return rows, next
+}
+
 // TaskTagMatches compares the weak validators accepted by the task reads.
 func TaskTagMatches(values []string, tag string) bool {
 	for _, value := range values {

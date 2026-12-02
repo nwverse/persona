@@ -32,7 +32,7 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 	personalToken := busToken(t, h, personal, "Personal")
 	teamToken := busToken(t, h, team, "Team")
 	var personalCalls, teamCalls atomic.Int32
-	var teamFails atomic.Bool
+	var teamFails, teamUsesLegacyList atomic.Bool
 	at := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	connect := func(id, token string, supports bool, calls *atomic.Int32) *rawBus {
 		t.Helper()
@@ -66,6 +66,10 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 				switch req.Path {
 				case "/api/v1/tasks":
 					query, _ := url.ParseQuery(req.Query)
+					legacyTeam := teamUsesLegacyList.Load()
+					if legacyTeam && id == team {
+						query.Del("filter")
+					}
 					page, err := assistantwire.ReadTaskPage(query)
 					if err != nil {
 						return nil, err
@@ -76,14 +80,25 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 						{ID: "decision", Manager: mid, Title: "Decision", Phase: assistantwire.CoreTaskPhaseNeedsYou, UpdatedAt: at.Add(-time.Minute)},
 						{ID: "older", Manager: mid, Title: "Finished", Phase: assistantwire.CoreTaskPhaseDone, UpdatedAt: at.Add(-time.Hour)},
 					}
-					if id == team {
+					counts := assistantwire.TaskListCounts{Open: 2, NeedsYou: 1, Closed: 1}
+					switch {
+					case legacyTeam && id == team:
+						candidates = []assistantwire.TaskSummary{
+							{ID: "legacy-done", Manager: mid, Title: "Finished", Phase: assistantwire.CoreTaskPhaseDone, UpdatedAt: at.Add(time.Hour)},
+							{ID: "legacy-decision", Manager: mid, Title: "Decision", Phase: assistantwire.CoreTaskPhaseNeedsYou, UpdatedAt: at},
+						}
+						counts.Open = 1
+					case legacyTeam:
+						candidates = candidates[:1]
+						counts = assistantwire.TaskListCounts{Open: 1}
+					case id == team:
 						candidates[2].Phase = assistantwire.CoreTaskPhaseCancelled
 					}
 					candidates = slices.DeleteFunc(candidates, func(row assistantwire.TaskSummary) bool {
 						return !page.Matches(row.Phase)
 					})
 					rows, next := page.Slice(candidates, false)
-					body = assistantwire.TaskList{Tasks: rows, Counts: assistantwire.TaskListCounts{Open: 2, NeedsYou: 1, Closed: 1}, NextCursor: next}
+					body = assistantwire.TaskList{Tasks: rows, Counts: counts, NextCursor: next}
 				case "/api/v1/tasks/revision":
 					body = assistantwire.TaskRevision{Revision: tag}
 				case "/api/v1/tasks/same/images/photo":
@@ -269,6 +284,22 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 		t.Fatal("different filtered representations shared an ETag")
 	}
 	get("/api/v1/tasks/revision", http.StatusNotModified, revision)
+
+	teamUsesLegacyList.Store(true)
+	const needsYouPath = listPath + "&filter=needs_you"
+	_, body = get(needsYouPath, http.StatusOK, "")
+	var first, second assistantwire.TaskList
+	if err := json.Unmarshal(body, &first); err != nil || first.Tasks == nil || len(first.Tasks) != 0 ||
+		first.NextCursor == "" || first.Counts != (assistantwire.TaskListCounts{Open: 2, NeedsYou: 1, Closed: 1}) {
+		t.Fatalf("mixed-version first page = %s, want an empty page with a cursor and full counts (%v)", body, err)
+	}
+	_, body = get(needsYouPath+"&cursor="+url.QueryEscape(first.NextCursor.String()), http.StatusOK, "")
+	if err := json.Unmarshal(body, &second); err != nil || len(second.Tasks) != 1 || second.Tasks[0].Manager != team ||
+		second.Tasks[0].ID != "legacy-decision" || second.Tasks[0].Phase != assistantwire.CoreTaskPhaseNeedsYou ||
+		second.NextCursor != "" || second.Counts != first.Counts {
+		t.Fatalf("mixed-version second page = %s, want the older Manager's decision on the last page (%v)", body, err)
+	}
+	teamUsesLegacyList.Store(false)
 
 	const extensionToken = extTokenPrefix + "bx-token"
 	before := personalCalls.Load()

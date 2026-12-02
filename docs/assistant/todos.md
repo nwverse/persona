@@ -297,19 +297,26 @@ Keep the same filter when following a cursor. An unsupported value returns
 `400 invalid_task_filter`.
 
 Every page includes totals across the full visible list. `open` counts the
-active tasks and `closed` counts done and cancelled tasks. `needs_you` counts
-all tasks whose Core phase is `needs_you`, including a decision that can wait
-or a quiet task whenever it has that phase.
+active tasks and `closed` counts done and cancelled tasks. The flat Core list
+uses `TaskListCounts.needs_you` for the `needs_you` filter total. It counts
+every task in that phase, including decisions that can wait and quiet tasks
+when they have that phase. Navigation badges and `/api/v1/todos` use
+`TodoCounts.needs_you` (`todos_needs_you`) for immediate attention, excluding
+quiet tasks and decisions that can wait.
 
 Use `X-Persona-Manager` or `?manager=` to choose one Manager. A detail, timeline
 or image read without a selector uses the default Manager. Unqualified device
 list and revision reads aggregate the online Managers that offer the read
-contract. Each Manager applies the filter to its page and supplies its full
-visible totals. The Hub sums those totals and uses the same order and page limit
-to merge the pages. During a rolling upgrade, older Managers can return mixed
-pages because they ignore the filter. A failed participant prevents the Hub
-from issuing a cursor for an incomplete page. A missing or hidden task returns
-`404 task_not_found`.
+contract. Managers with filter support apply it before paging. The Hub takes
+a merged page window in the shared order and derives `next_cursor` from its
+last row if more rows remain. It then keeps the rows that match the filter.
+During a rolling upgrade, older Managers can return unfiltered rows, so a
+merged page can be short or empty. Follow `next_cursor` whenever it is present,
+even if `tasks` is empty. The Hub sums each Manager's full visible totals.
+Older Managers report `needs_you` under their previous counting rule. A
+direct read uses the selected Manager's filter behavior. A failed participant
+prevents the Hub from issuing a cursor for an incomplete page. A missing or
+hidden task returns `404 task_not_found`.
 
 The list's `ETag` identifies the returned page, including its filtered rows.
 `X-Persona-Tasks-Revision`, when present,

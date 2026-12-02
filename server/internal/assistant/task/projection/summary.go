@@ -67,7 +67,10 @@ func waitOf(wait *assistantwire.TodoWait, gate bool) *assistantwire.CoreTaskWait
 	}
 }
 
-// Count adds one visible row using the phase reported by the Core list.
+// Count adds one visible row to the flat Core list's filter totals.
+// TaskListCounts.NeedsYou counts rows in the needs_you phase, including decisions
+// that can wait when they have that phase. Navigation badges and /api/v1/todos use
+// TodoCounts.NeedsYou (todos_needs_you) for immediate, non-quiet attention.
 func Count(c *assistantwire.TaskListCounts, phase assistantwire.CoreTaskPhase) {
 	if assistantwire.TaskListFilterClosed.Matches(phase) {
 		c.Closed++
