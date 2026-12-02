@@ -66,8 +66,9 @@ func TestCalibratedEstimateUsesTheMostSpecificSupportedMedian(t *testing.T) {
 
 func startCalibrationFixture(t *testing.T, s *Service, title string, override any) (Todo, TaskBrief, string) {
 	t.Helper()
-	// Each fixture is its own request from the owner, a minute after the last one: fixtures planned from one message
-	// would be pieces of one request, and an open one would stand for the next (#20861).
+	// Each fixture is its own request from the owner, a minute after the last one, so it needs no distinct_from: fixtures
+	// planned from one message were pieces of one request, and under #20861 an open one stood for the next, a declared
+	// separation from a running Agent needing the separation model's word.
 	if f, ok := s.hub.(*fakeHub); ok {
 		f.mu.Lock()
 		at := time.Date(2026, 11, 3, 9, 30, 0, 0, time.UTC)
@@ -80,18 +81,6 @@ func startCalibrationFixture(t *testing.T, s *Service, title string, override an
 		f.mu.Unlock()
 	}
 	args := map[string]any{"title": title, "expect_minutes": override}
-	var distinct []TaskDistinctFrom
-	s.todos.mu.RLock()
-	for _, existing := range s.todos.todos {
-		if existing.DoneAt == nil && !existing.Cancelled() {
-			distinct = append(distinct, TaskDistinctFrom{TodoID: existing.ID, Reason: "separate calibration fixture task"})
-		}
-	}
-	s.todos.mu.RUnlock()
-	if len(distinct) > 0 {
-		slices.SortFunc(distinct, func(a, b TaskDistinctFrom) int { return strings.Compare(a.TodoID, b.TodoID) })
-		args["distinct_from"] = distinct
-	}
 	answer, isErr := tool(t, s, "task_plan", briefTask(args))
 	if isErr {
 		t.Fatalf("task_plan: %s", answer)
