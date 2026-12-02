@@ -89,9 +89,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const narrow = useMedia(ONE_PANE);
   const isMultiManager = multiManager(roster);
 
-  // Scoped list target: when the user explicitly picked a non-default assistant in the switcher,
-  // read that manager; otherwise pass undefined so the Hub follows the active scope.
-  const listManager = chosenManager ?? undefined;
+  // In a multi-manager hub, omitting the target would read an aggregate even on the default assistant's page.
+  const listManager = isMultiManager ? shownManager : (chosenManager ?? undefined);
   const detailManager = routeManager?.trim() || listManager || defaultManager();
 
   const listCapability = useMemo(

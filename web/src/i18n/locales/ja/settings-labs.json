@@ -28,6 +28,7 @@
   "todos_v2_saved": "保存しました。次の画面表示またはリクエストからすぐに反映されます。",
   "todos_v2_unsupported": "この設定を変更するには、アシスタントを更新してください。",
   "todos_v2_prefs_title": "通知と表示の設定",
+  "todos_v2_prefs_moved_hint": "「設定 › タスクワークスペース」で管理されています。",
   "todos_v2_auto_seen_label": "未確認バッジの自動クリア",
   "todos_v2_auto_seen_hint": "自律的に完了したタスクの未確認バッジを自動で消す範囲を選びます。",
   "todos_v2_auto_seen_off": "オフ",

@@ -3,14 +3,18 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -29,6 +33,7 @@ func TestUndeclaredCandidatePreflightDoesNoWork(t *testing.T) {
 }
 
 func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *testing.T) {
+	t.Parallel()
 	commit := strings.Repeat("a", 40)
 	p := newPublisherWith(t, "v2.0.0", 202611021700, func(m *update.Manifest) {
 		m.MinAppBuild, m.Commit = 20, commit
@@ -81,6 +86,100 @@ func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *
 	api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/hub/update", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("update status: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
+	t.Parallel()
+	p := newPublisherWith(t, "v2.0.0", 202611021700, func(m *update.Manifest) {
+		m.MinClientProtocol = 2
+	})
+	h, _, _, _ := updatingHub(t, p, update.Release)
+	token := "jd_" + randomHex(24)
+	store := newMeshStore()
+	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{ID: "dev_update", Role: roleFull, Kind: "phone"}, hashToken(token)); err != nil {
+		t.Fatal(err)
+	}
+	h.store = store
+	api := httptest.NewServer(h.routes())
+	t.Cleanup(api.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	auth := "Bearer " + token
+	conn, _, err := websocket.Dial(ctx, api.URL+"/api/v1/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {auth}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = conn.CloseNow()
+		h.wsHandlers.Wait()
+	}()
+	waitFrame := func(want string) {
+		t.Helper()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatalf("waiting for %s: %v", want, err)
+			}
+			var frame struct{ Type string }
+			if err := json.Unmarshal(data, &frame); err != nil {
+				t.Fatal(err)
+			}
+			if frame.Type == want {
+				return
+			}
+		}
+	}
+	hello := func(protocol int) {
+		t.Helper()
+		frame := fmt.Sprintf(`{"type":"client_hello","platform":"ios-app","version":"1.2+12","client_protocol":%d}`, protocol)
+		if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		waitFrame("client_hello_ack")
+	}
+	request := func(method, path, body string, status int) updateView {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, api.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := api.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var view updateView
+		if err := json.NewDecoder(resp.Body).Decode(&view); err != nil || resp.StatusCode != status {
+			t.Fatalf("%s %s returned %d, want %d: %+v (%v)", method, path, resp.StatusCode, status, view, err)
+		}
+		return view
+	}
+
+	waitFrame("hello")
+	hello(1)
+	const updatePath = "/api/v1/hub/update"
+	check := request(http.MethodPost, updatePath+"/check", `{"preview":true}`, http.StatusOK)
+	if check.CanUpdate || check.Upgrade == nil || len(check.Upgrade.Checks) != 1 {
+		t.Fatalf("older client preflight: %+v", check)
+	}
+	finding := check.Upgrade.Checks[0]
+	if finding.Code != proto.HubUpgradeCodeClientIncompatible || finding.Severity != proto.HubUpgradeSeverityBlocking ||
+		len(finding.Affected) != 1 || finding.Affected[0] != proto.HubUpgradeAffectedInitiatingClient {
+		t.Fatalf("older client finding: %+v", finding)
+	}
+	request(http.MethodPost, updatePath, `{"now":true}`, http.StatusConflict)
+	request(http.MethodGet, updatePath, "", http.StatusOK)
+
+	// The same authenticated connection can still negotiate, and its new report changes the next preflight.
+	hello(2)
+	check = request(http.MethodPost, updatePath+"/check", `{"preview":true}`, http.StatusOK)
+	if !check.CanUpdate || check.Upgrade != nil && len(check.Upgrade.Checks) != 0 {
+		t.Fatalf("compatible client preflight: %+v", check)
 	}
 }
 

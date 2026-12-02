@@ -2,10 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearTaskCache } from "../../features/tasks";
+import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { t } from "../../i18n";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
-import { resetRoster } from "../../lib/managers";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { reset } from "../../lib/store";
 import { TasksBasicPage } from "./TasksBasicPage";
 import { TaskDetailView } from "./TaskDetailView";
@@ -198,13 +198,34 @@ afterEach(() => {
 });
 
 describe("TasksBasicPage", () => {
-  it("loads flat /api/v1/tasks without ever requesting board, supports filters, search, cursor paging, and quick create", async () => {
+  it.each([
+    { scope: "a single assistant", target: null },
+    { scope: "the default assistant on a mixed-capability hub", target: "assistant" },
+  ])("loads, pages and creates tasks for $scope", async ({ target }) => {
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    };
+    if (target) {
+      roster.managers.push({ id: "team-mgr", name: "Team", online: true, tasks_contracts_v1: false, tasks_write_routes_v1: false });
+    }
+    setRoster(roster);
+
     const requestedUrls: string[] = [];
+    const taskManagers: (string | null)[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string, init?: RequestInit) => {
         const url = String(input);
         requestedUrls.push(url);
+        if (url === "/api/v1/managers") return json(roster);
+        if (url.startsWith("/api/v1/tasks")) {
+          const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+          taskManagers.push(manager);
+          if (target && manager !== target) {
+            return json({ code: "tasks_contracts_unavailable", error: "off" }, 409);
+          }
+        }
         if (url.includes("/api/v1/tasks") && init?.method === "POST") {
           return json({
             task: {
@@ -262,6 +283,9 @@ describe("TasksBasicPage", () => {
     act(() => root.render(<TasksBasicPage />));
     await flush();
 
+    expect(taskManagers).toEqual([target]);
+    expect(getCachedTaskList(target ?? undefined)?.tasks).toHaveLength(2);
+
     // Zero board requests and zero legacy /todos requests.
     expect(requestedUrls.some((u) => u.includes("board"))).toBe(false);
     expect(requestedUrls.some((u) => u.includes("/todos"))).toBe(false);
@@ -299,6 +323,7 @@ describe("TasksBasicPage", () => {
     });
     await flush();
     expect(location.pathname).toBe("/tasks/todo_created");
+    expect(new Set(taskManagers)).toEqual(new Set([target]));
   });
 
   it("shows calm kernel-off state when backend returns 409 tasks_contracts_unavailable", async () => {

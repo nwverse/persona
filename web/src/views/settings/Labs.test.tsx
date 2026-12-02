@@ -650,6 +650,56 @@ describe("Settings › Labs", () => {
       act(() => chooseManager(null));
     }
   });
+
+  it("converges TodosV2AttentionPrefs into a Task Workspace link when tasks_kernel and task-workspace are ON, and restores inline controls when OFF", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/assistant")) {
+        return Response.json({
+          manager: "example",
+          todos_v2: true,
+          tasks_kernel: true,
+          todos_v2_auto_seen: "all_autonomous",
+          todos_v2_digest_window_minutes: 30,
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    connectModuleHub(getState, subscribe);
+    registerModule({
+      id: "task-workspace",
+      feature: "module.task-workspace",
+      title: () => "Task Workspace",
+      description: () => "Task Workspace",
+      load: async () => ({}),
+    });
+    chooseManager("example");
+
+    try {
+      // Module OFF -> inline TodosV2AttentionPrefs stays rendered
+      Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE] });
+      await render();
+      expect(host.querySelector("[data-todos-v2-attention-prefs]")).not.toBeNull();
+      expect(host.querySelector("[data-todos-v2-attention-moved]")).toBeNull();
+
+      // Module ON + tasks_kernel ON -> converges to lightweight link pointing to Task Workspace #attention-prefs
+      Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.task-workspace"] });
+      await render();
+      expect(host.querySelector("[data-todos-v2-attention-prefs]")).toBeNull();
+      const movedLink = host.querySelector<HTMLAnchorElement>("[data-todos-v2-attention-moved] a");
+      expect(movedLink).not.toBeNull();
+      expect(movedLink?.getAttribute("href")).toBe("/settings?tab=task-workspace#attention-prefs");
+
+      // Switching task-workspace off in browser restores inline TodosV2AttentionPrefs
+      const twSwitch = host.querySelector<HTMLButtonElement>('[data-tasks-kernel-module="task-workspace"] [role="switch"]')!;
+      await click(twSwitch);
+      expect(host.querySelector("[data-todos-v2-attention-prefs]")).not.toBeNull();
+      expect(host.querySelector("[data-todos-v2-attention-moved]")).toBeNull();
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
 });
 
 describe.each(["settings", "feature dialog"])("experiment guidance from %s", (entry) => {

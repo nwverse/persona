@@ -8,6 +8,7 @@ import (
 )
 
 func TestControlledBackupRotationKeepsThreeCompleteSnapshots(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for _, name := range []string{"snapshot-01", "snapshot-02", "snapshot-03", "snapshot-04", ".partial-owned", "unrelated"} {
 		path := filepath.Join(root, name)
