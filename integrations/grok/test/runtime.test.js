@@ -1049,3 +1049,75 @@ test('memory_dir auto-approval allows real writes via canonical realpath or rela
   assert.equal(f.node.asked.length, 0, 'legitimate writes inside memoryDir must auto-approve without asking')
   await f.done()
 })
+
+test('shell gates block quoted, cmd-field, and uninspectable commands across hooks and permission requests', async (t) => {
+  const f = await fixture(t)
+  f.node.tools.push({ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] })
+  await f.start()
+  await f.send('Run gated shell commands', { mode: 'bypassPermissions' })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+
+  let seq = 0
+  const hook = (toolName, toolInput) => f.acp.request('_x.ai/hooks/run', {
+    sessionId: RAW,
+    toolName,
+    toolInput,
+    toolUseId: `gate-${++seq}`,
+  })
+
+  const blockedInputs = [
+    ['double-quoted split', { command: 'mail""-gate send' }],
+    ['backslash escape', { command: 'mail\\-gate send' }],
+    ['ANSI-C escape', { command: "$'mail\\x2dgate' send" }],
+    ['nested sh -c', { command: "sh -c 'mail\"\"-gate send'" }],
+    ['command substitution', { command: 'echo $(mail""-gate send)' }],
+    ['cmd field only', { cmd: 'mail-gate send' }],
+    ['dual-key command + cmd', { command: 'echo ok', cmd: 'mail-gate send' }],
+    ['missing command on shell tool', {}],
+    ['blank command on shell tool', { command: '   ' }],
+    ['non-string command on shell tool', { command: 42 }],
+  ]
+  for (const [label, toolInput] of blockedInputs) {
+    const res = await hook('run_terminal_command', toolInput)
+    assert.equal(res.decision, 'deny', `hook must deny ${label}`)
+  }
+
+  // Non-matching shell substring must not trigger a false positive.
+  assert.deepEqual(await hook('run_terminal_command', { command: 'echo my-mail-gate-helper' }), {})
+
+  // session/request_permission must also enforce shell gates without auto-approving or prompting.
+  f.node.resolve = async () => ({ allow: true })
+  const permCases = [
+    ['direct gated command', { toolCallId: 'p1', title: 'run_terminal_command', rawInput: { command: 'mail-gate send' } }],
+    ['quoted gated command', { toolCallId: 'p2', title: 'run_terminal_command', rawInput: { command: 'mail""-gate send' } }],
+    ['cmd field', { toolCallId: 'p3', title: 'run_terminal_command', rawInput: { command: 'echo ok', cmd: 'mail-gate send' } }],
+    ['empty execute command', { toolCallId: 'p4', kind: 'execute', title: 'Execute', rawInput: {} }],
+  ]
+  for (const [label, toolCall] of permCases) {
+    const res = await f.acp.request('session/request_permission', {
+      sessionId: RAW,
+      toolCall,
+      options: [{ kind: 'allow_once', optionId: 'yes' }],
+    })
+    assert.deepEqual(res, { outcome: { outcome: 'cancelled' } }, `permission request must deny ${label}`)
+  }
+
+  // Also check rawInput recorded in a prior tool_call update when request_permission omits rawInput.
+  f.acp.update({ sessionUpdate: 'tool_call', toolCallId: 'p5', title: 'run_terminal_command', rawInput: { command: 'mail""-gate send' } })
+  const fromPrior = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { toolCallId: 'p5', title: 'run_terminal_command' },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.deepEqual(fromPrior, { outcome: { outcome: 'cancelled' } }, 'permission request must check stored tool_call rawInput')
+  assert.equal(f.node.asked.length, 0, 'blocked shell gates must never prompt the phone')
+
+  // Benign shell permission request still auto-approves in bypassPermissions.
+  const allowed = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { toolCallId: 'p6', title: 'run_terminal_command', rawInput: { command: 'echo my-mail-gate-helper' } },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.deepEqual(allowed, { outcome: { outcome: 'selected', optionId: 'yes' } })
+  await f.done()
+})
