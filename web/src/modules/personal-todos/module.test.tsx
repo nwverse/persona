@@ -101,7 +101,9 @@ describe("the personal-todos module", () => {
     expect(personalTodos.feature).toBe("module.personal-todos");
     expect(personalTodos.i18nNamespaces).toEqual(["personal-todos"]);
     expect(personalTodos.routes?.map((r) => r.base)).toEqual(["personal-todos"]);
-    expect(personalTodos.navItems?.map((n) => n.path)).toEqual(["/personal-todos"]);
+    expect(personalTodos.navItems?.map((n) => ({ path: n.path, icon: n.icon, color: n.color }))).toEqual([
+      { path: "/personal-todos", icon: "checklist", color: "teal" },
+    ]);
     expect(personalTodos.chatSlots ?? []).toEqual([]);
     expect(personalTodos.settingsTabs ?? []).toEqual([]);
   });

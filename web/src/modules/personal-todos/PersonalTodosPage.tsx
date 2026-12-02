@@ -525,7 +525,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
               ) : visibleItems.length === 0 ? (
                 <div className="rounded-card bg-surface shadow-card">
                   <Empty
-                    icon={filter === "done" ? "check" : filter === "someday" ? "clock" : "todo"}
+                    icon={filter === "done" ? "check" : filter === "someday" ? "clock" : "checklist"}
                     title={
                       filter === "done"
                         ? t("personal-todos.empty_done_title")
