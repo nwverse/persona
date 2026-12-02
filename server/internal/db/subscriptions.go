@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // ---- source subscriptions (#2038, internal/subscriptions) ----
@@ -87,12 +89,39 @@ func (d *DB) CreateSubscription(ctx context.Context, r SubscriptionRow) error {
 // UpdateSubscription writes r over the subscription if it is still at revision prev; false when it is not (or gone).
 // The lease is left as it is.
 func (d *DB) UpdateSubscription(ctx context.Context, r SubscriptionRow, prev int64) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE subscriptions SET connector = $2, source = $3, revision = $4, data = $5, updated_at = $6
+	// An edit based on a previous read cannot overwrite an alert receipt.
+	tag, err := d.pool.Exec(ctx, `UPDATE subscriptions SET connector = $2, source = $3, revision = $4,
+		data = CASE WHEN data->'keep'->'last_sync_p0_at' IS NULL AND data->'keep'->'last_sync_p1_at' IS NULL THEN $5::json
+			ELSE jsonb_set($5::jsonb, '{keep}', COALESCE($5::jsonb->'keep', '{}'::jsonb) ||
+				jsonb_strip_nulls(jsonb_build_object('last_sync_p0_at', data->'keep'->'last_sync_p0_at',
+					'last_sync_p1_at', data->'keep'->'last_sync_p1_at')))::json END, updated_at = $6
 		WHERE id = $1 AND revision = $7`, r.ID, r.Connector, r.Source, r.Revision, r.Data, r.UpdatedAt, prev)
 	if err != nil {
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// UpdateSubscriptionWithPushes commits notification receipts and pending pushes
+// without changing the subscription's revision or lease.
+func (d *DB) UpdateSubscriptionWithPushes(ctx context.Context, id string, at time.Time, edit func(SubscriptionRow) ([]byte, []assistantwire.Notification, error)) error {
+	return d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		prior, err := scanSubscription(tx.QueryRow(ctx, `SELECT `+subscriptionCols+` FROM subscriptions WHERE id = $1 FOR UPDATE`, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		next, items, err := edit(prior)
+		if err != nil || next == nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE subscriptions SET data = $2 WHERE id = $1`, id, next); err != nil {
+			return err
+		}
+		return insertOutboxPushes(ctx, tx, at, items)
+	})
 }
 
 // DeleteSubscription removes a subscription with its dedup keys and pending items.

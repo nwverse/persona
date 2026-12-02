@@ -18,16 +18,18 @@ const mailSyncHealthKey = "source_sync_health.v1.mail"
 type mailSyncHealth map[connectorwire.SyncStage]map[connectorwire.SyncSubject]connectorwire.SyncHealth
 
 type mailSyncState struct {
-	ListedAt time.Time                   `json:"listed_at,omitzero"`
-	Accounts []connectorwire.SyncSubject `json:"accounts,omitempty"`
-	Stages   mailSyncHealth              `json:"stages"`
+	InboxBlockedSince map[connectorwire.SyncSubject]time.Time `json:"inbox_blocked_since,omitempty"`
+	ListedAt          time.Time                               `json:"listed_at,omitzero"`
+	Accounts          []connectorwire.SyncSubject             `json:"accounts,omitempty"`
+	Stages            mailSyncHealth                          `json:"stages"`
 }
 
 type mailSyncRound struct {
-	at       time.Time
-	interval time.Duration
-	reads    map[connectorwire.SyncStage]map[connectorwire.SyncSubject]connectorwire.SyncReadCode
-	accounts []connectorwire.SyncSubject // nil until discovery completes
+	inboxBlockedSince map[connectorwire.SyncSubject]time.Time
+	at                time.Time
+	interval          time.Duration
+	reads             map[connectorwire.SyncStage]map[connectorwire.SyncSubject]connectorwire.SyncReadCode
+	accounts          []connectorwire.SyncSubject // nil until discovery completes
 }
 
 func (h *Manager) startMailSync(interval time.Duration) mailSyncRound {
@@ -74,10 +76,13 @@ func (h *Manager) saveMailSync(ctx context.Context, round mailSyncRound) mailSyn
 		}
 		if round.accounts != nil && round.at.After(state.ListedAt) {
 			state.ListedAt, state.Accounts = round.at, round.accounts
-			for _, records := range state.Stages {
+			for stage, records := range state.Stages {
 				for subject, previous := range records {
 					if subject != "" && !slices.Contains(state.Accounts, subject) && !previous.LastAttemptAt.After(round.at) {
 						delete(records, subject)
+						if stage == connectorwire.SyncInboxAccount {
+							delete(state.InboxBlockedSince, subject)
+						}
 					}
 				}
 			}
@@ -92,6 +97,20 @@ func (h *Manager) saveMailSync(ctx context.Context, round mailSyncRound) mailSyn
 				}
 				current := state.Stages[stage][subject]
 				current.Stage, current.Subject = stage, subject
+				if stage == connectorwire.SyncInboxAccount && round.at.After(current.LastAttemptAt) {
+					blocked, observed := round.inboxBlockedSince[subject]
+					if code == connectorwire.SyncReadLoginRefused {
+						blocked, observed = round.at, true // confirmed refusal also covers a body read
+					}
+					if observed {
+						if state.InboxBlockedSince == nil {
+							state.InboxBlockedSince = make(map[connectorwire.SyncSubject]time.Time)
+						}
+						if blocked.IsZero() || state.InboxBlockedSince[subject].IsZero() {
+							state.InboxBlockedSince[subject] = blocked
+						}
+					}
+				}
 				state.Stages[stage][subject] = current.Observe(round.at, round.interval, code)
 			}
 		}
@@ -173,7 +192,7 @@ func mailReadNotice(record connectorwire.SyncHealth) assistantwire.MailReadNotic
 	switch {
 	case record.Failures == 0:
 		return ""
-	case record.Failures >= 3 || record.Sustained:
+	case record.Sustained:
 		return assistantwire.MailReadVisible
 	default:
 		return assistantwire.MailReadPending

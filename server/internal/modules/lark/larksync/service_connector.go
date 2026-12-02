@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -159,6 +161,24 @@ func (c syncConnector) Status(ctx context.Context) connectorwire.Status {
 	return last
 }
 
+// SourceSyncHealth distinguishes an unavailable settings read from a healthy source.
+func (c syncConnector) SourceSyncHealth(ctx context.Context) ([]connectorwire.SyncHealth, error) {
+	if !c.s.host.HasSettings() {
+		return nil, nil
+	}
+	var bindings []syncBinding
+	if _, err := c.s.host.Setting(ctx, bindingsKey, &bindings); err != nil {
+		return nil, err
+	}
+	var out []connectorwire.SyncHealth
+	for _, b := range bindings {
+		if !b.pending() {
+			out = append(out, bindingSyncHealth(b)...)
+		}
+	}
+	return out, nil
+}
+
 // bindingSyncHealth reads the existing binding. Its legacy health remains authoritative for
 // reconnection, including a grant that expires outside a scheduled run.
 func bindingSyncHealth(b syncBinding) []connectorwire.SyncHealth {
@@ -171,6 +191,14 @@ func bindingSyncHealth(b syncBinding) []connectorwire.SyncHealth {
 		return []connectorwire.SyncHealth{full.Disabled()}
 	case (b.Health == larksyncwire.HealthNeedsReauth || !b.authorized()) && full.State != connectorwire.SyncReconnect && incremental.State != connectorwire.SyncReconnect:
 		full.State, full.Code, full.Sustained = connectorwire.SyncReconnect, connectorwire.SyncReadLoginRefused, true
+		// Older settings can record a reauthorization requirement without an
+		// attempt timestamp. Give it a stable incident identity until reauth.
+		if full.FailureSince.IsZero() && b.Health == larksyncwire.HealthNeedsReauth {
+			full.FailureSince = b.LastRunAt
+			if full.FailureSince.IsZero() {
+				full.FailureSince = b.AuthorizedAt
+			}
+		}
 	case full.State == "" && incremental.State == "":
 		// Settings written before stage health existed still report their last outcome.
 		code := syncHealthCode(b.Health)
@@ -201,4 +229,55 @@ func syncHealthCode(health string) connectorwire.SyncReadCode {
 	default:
 		return connectorwire.SyncReadFailed
 	}
+}
+
+// QueueSourceSyncNotices shares the binding settings lock with the sync runner.
+func (c syncConnector) QueueSourceSyncNotices(ctx context.Context, at time.Time, build func(connectorwire.SyncNotice) assistantwire.Notification) error {
+	store, ok := c.s.host.(interface {
+		UpdateSettingWithPushes(context.Context, string, time.Time, func(json.RawMessage) (json.RawMessage, []assistantwire.Notification, error)) error
+	})
+	if !ok {
+		return nil
+	}
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return store.UpdateSettingWithPushes(ctx, bindingsKey, at, func(raw json.RawMessage) (json.RawMessage, []assistantwire.Notification, error) {
+		var bindings []syncBinding
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &bindings); err != nil {
+				return nil, nil, err
+			}
+		}
+		var pushes []assistantwire.Notification
+		for i := range bindings {
+			binding := &bindings[i]
+			if binding.pending() || !binding.Enabled {
+				continue
+			}
+			var incidents []connectorwire.SyncIncident
+			for _, health := range bindingSyncHealth(*binding) {
+				incidents = append(incidents, connectorwire.SyncIncident{Source: larksyncwire.ConnectorID, Category: connectorwire.SyncCategoryLark, Health: health})
+			}
+			notices := connectorwire.SyncNotices(incidents, at, true)
+			if len(notices) == 0 {
+				continue
+			}
+			for _, incident := range incidents {
+				h := incident.Health
+				if h.Stage == connectorwire.SyncFull {
+					binding.FullSync.LastP1At = h.LastP1At
+				} else {
+					binding.IncrementalSync.LastP1At = h.LastP1At
+				}
+			}
+			for _, n := range notices {
+				pushes = append(pushes, build(n))
+			}
+		}
+		if len(pushes) == 0 {
+			return nil, nil, nil
+		}
+		next, err := json.Marshal(bindings)
+		return next, pushes, err
+	})
 }

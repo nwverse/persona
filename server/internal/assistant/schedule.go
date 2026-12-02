@@ -1997,6 +1997,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.undeliveredLoop(ctx) // the owner's messages that could not go in (undelivered.go)
 	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
+	go s.sourceSyncLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.wakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	s.scheduleLoop(ctx)
