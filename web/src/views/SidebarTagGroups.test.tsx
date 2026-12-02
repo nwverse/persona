@@ -14,6 +14,7 @@ import { initI18n, t } from "../i18n";
 import { tagGroupFoldKey } from "../lib/conversation-tag-groups";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree } from "../lib/direction-tree";
+import { getFeedState, type TaskPlan } from "../lib/feed";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { refresh, reset } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
@@ -38,6 +39,7 @@ const conv = (session_id: string, title: string, extra: Partial<Session> = {}): 
 let host: HTMLDivElement;
 let root: Root;
 let assistantBody: AssistantInfo;
+let plansBody: Record<string, TaskPlan>;
 let writes: unknown[];
 let failPut: boolean;
 
@@ -65,6 +67,7 @@ beforeEach(async () => {
   await initI18n("zh-Hans");
   writes = [];
   failPut = false;
+  plansBody = {};
   assistantBody = {
     machine_id: "hub",
     main: "main",
@@ -90,6 +93,7 @@ beforeEach(async () => {
       return Promise.resolve(Response.json(assistantBody));
     }
     if (path === "/api/v1/assistant") return Promise.resolve(Response.json(assistantBody));
+    if (path === "/api/v1/assistant/conversations/main/feed") return Promise.resolve(Response.json({ items: [], plans: plansBody, task_cards: [] }));
     if (path === "/api/v1/machines") return Promise.resolve(Response.json({ machines: [{ id: "hub", name: "Hub", online: true }] }));
     return Promise.resolve(Response.json({}));
   }));
@@ -106,6 +110,9 @@ afterEach(async () => {
   reset();
   resetDirectionNames();
   resetDirectionTree();
+  getFeedState().plans = {};
+  delete getFeedState().feeds["main"];
+  delete getFeedState().taskCards["main"];
   vi.unstubAllGlobals();
   await initI18n("zh-Hans");
 });
@@ -173,6 +180,44 @@ describe("Sidebar collapsible pinned tag groups", () => {
     expect(groupLinks("trip")).toEqual(["c-old-trip"]);
     // Recent holds the 5 newest ungrouped chats (u1..u5), capping u6.
     expect(allSidebarChatLinks()).toEqual(["c-old-trip", "u1", "u2", "u3", "u4", "u5"]);
+  });
+
+  it("tallies only drawn chats in Persona chats header: excludes hidden truncated ungrouped chats while counting older pinned-group chats", async () => {
+    setRecentCount(5);
+    assistantBody.leaders = [];
+    assistantBody.conversation_tag_filters = ["trip"];
+    assistantBody.conversations = [
+      conv("main", "Persona", { updated_at: "2026-12-01T10:20:00Z" }),
+      conv("u1", "Visible Recent 1", { updated_at: "2026-12-01T10:16:00Z" }),
+      conv("u2", "Visible Recent 2", { updated_at: "2026-12-01T10:15:00Z" }),
+      conv("u3", "Visible Recent 3", { updated_at: "2026-12-01T10:14:00Z" }),
+      conv("u4", "Visible Recent 4", { updated_at: "2026-12-01T10:13:00Z" }),
+      conv("u5", "Visible Recent 5", { updated_at: "2026-12-01T10:12:00Z" }),
+      // Truncated beyond recentCount and not in any pinned tag group -> never drawn in sidebar.
+      conv("u6", "Hidden Ungrouped", { state: "unread", status: "done", updated_at: "2026-12-01T10:11:00Z" }),
+      // Older than recentCount, but rendered inside the pinned "trip" group -> must stay counted.
+      conv("c-old-trip", "Older Pinned Trip", { tags: ["trip"], updated_at: "2026-12-01T10:01:00Z" }),
+    ];
+    plansBody = {
+      pVisibleRecent: { id: "pVisibleRecent", conversation: "u1", state: "open", created_at: AT, tasks: [] },
+      pHiddenUngrouped: { id: "pHiddenUngrouped", conversation: "u6", state: "open", created_at: AT, tasks: [] },
+      pOldPinnedTag: { id: "pOldPinnedTag", conversation: "c-old-trip", state: "open", created_at: AT, tasks: [] },
+    };
+    await renderSidebar();
+
+    expect(host.querySelector('a[href="/persona/u6"]')).toBeNull();
+    expect(host.querySelector('a[href="/persona/u1"]')).not.toBeNull();
+    expect(host.querySelector('a[href="/persona/c-old-trip"]')).not.toBeNull();
+
+    // Header must count u1 (visible Recent) + c-old-trip (drawn in pinned group) = 2, excluding hidden u6.
+    const headerTally = () => host.querySelector<HTMLElement>("[data-sidebar-rows] [data-direction-counts]")?.textContent ?? "";
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 2 }));
+
+    // Folding Recent hides u1 -> header drops to 1 (c-old-trip only).
+    const recentToggle = [...host.querySelectorAll<HTMLButtonElement>('[role="heading"] button')].find((b) => b.textContent?.includes(t("sidebar.recent_chats")))!;
+    act(() => recentToggle.click());
+    await flush();
+    expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 1 }));
   });
 
   it("persists collapse/expand state to localStorage, shows folded unread tally, and auto-reveals active chat", async () => {

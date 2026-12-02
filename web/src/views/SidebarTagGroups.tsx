@@ -7,7 +7,6 @@ import { groupConversationsByPinnedTags, tagGroupFoldedCounts } from "../lib/con
 import type { LeaderCounts } from "../lib/direction-names";
 import { hasFoldedCounts } from "../lib/folded-counts";
 import type { Session } from "../lib/types";
-import { useFolded } from "../lib/use-folded";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { Collapse, sidebarFoldMotion } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -19,6 +18,8 @@ export interface SidebarTagGroupsProps {
   ownChats: readonly Session[];
   pinnedFilters: readonly string[] | null | undefined;
   recentCount: number;
+  recentFolded: boolean;
+  onToggleRecent: () => void;
   activeKey: string;
   counts: ReadonlyMap<string, LeaderCounts>;
   renderRow: (s: Session) => ReactNode;
@@ -29,6 +30,8 @@ export function SidebarTagGroups({
   ownChats,
   pinnedFilters,
   recentCount,
+  recentFolded,
+  onToggleRecent,
   activeKey,
   counts,
   renderRow,
@@ -40,9 +43,6 @@ export function SidebarTagGroups({
   );
   const recent = ungrouped.slice(0, recentCount);
   const { isFolded, toggle } = useTagGroupFolds(groups, activeKey);
-  const [recentFolded, toggleRecent] = useFolded("recent-chats", false, {
-    holds: recent.some((c) => activeKey === `j:${c.session_id}`),
-  });
   const unreadRecent = recent.filter(unreadShown).length;
 
   return (
@@ -83,7 +83,7 @@ export function SidebarTagGroups({
           <SubHeading
             label={t("sidebar.recent_chats")}
             folded={recentFolded}
-            onToggle={toggleRecent}
+            onToggle={onToggleRecent}
             help={t("sidebar.recent_chats_help")}
             tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
           />
