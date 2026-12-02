@@ -1575,6 +1575,18 @@ func (s *Service) taskRoutes() {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
+			if ext {
+				for id := range views {
+					if extensionViewHidden(id) {
+						delete(views, id)
+					}
+				}
+				for key := range actions {
+					if extensionViewHidden(key) {
+						delete(actions, key)
+					}
+				}
+			}
 			out["views"] = views
 			out["view_actions"] = actions
 			out["view_blocks"] = blocks

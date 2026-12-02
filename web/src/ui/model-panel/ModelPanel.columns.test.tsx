@@ -444,4 +444,38 @@ describe("the columns after a switch (live defects)", () => {
     const auto = document.body.querySelector("[data-panel-auto-route]")!;
     expect(auto.textContent).toContain("Codex · 原生登录 · GPT 5.5 · Medium");
   });
+
+  it("renders compatibility bridge badges for bridged_stable and bridged_experimental models and localizes CLI copy", async () => {
+    const bridgedProviders: PanelProvider[] = [
+      {
+        id: "relaygate",
+        name: "RelayGate",
+        engine: "claude",
+        models: [
+          { id: "claude-opus-5-5", name: "Opus 5.5", description: "Custom Opus model (claude-opus-5-5)", efforts: ["low", "high"] },
+          { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "high"], edgeTier: "bridged_stable" },
+          { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", efforts: ["low", "high"], edgeTier: "bridged_experimental" },
+        ],
+      },
+    ];
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={bridgedProviders}
+          state={{ current: { provider: "relaygate", model: "claude-opus-5-5", effort: "high" }, recommended: [] }}
+          scope="assistant"
+          onPick={vi.fn(async () => true)}
+        />,
+      ),
+    );
+    await flush();
+    const stableBadge = document.body.querySelector('[data-bridge-badge="bridged_stable"]');
+    const expBadge = document.body.querySelector('[data-bridge-badge="bridged_experimental"]');
+    expect(stableBadge?.textContent).toBe(t("ui-modelpanel.bridged"));
+    expect(expBadge?.textContent).toBe(t("ui-modelpanel.bridged_experimental"));
+    const opusRow = rows().find((r) => r.dataset.panelRow === "model:relaygate\nclaude-opus-5-5")!;
+    expect(opusRow.getAttribute("title")).toBe("自定义 Opus 模型（claude-opus-5-5）");
+  });
 });
