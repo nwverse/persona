@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -476,8 +477,40 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, 503, err)
 		return
 	}
+	fresh := r.URL.Query().Get("fresh") == "1"
+	waitCtx := r.Context()
+	var fallback map[string]any
+	if fresh {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(waitCtx, 1500*time.Millisecond)
+		defer cancel()
+		fallback, err = s.workspaceCatalog(r, store, true)
+		if err != nil {
+			apierr.Write(w, 503, err)
+			return
+		}
+	}
+	writeStale := func() {
+		if r.Context().Err() == nil {
+			fallback["stale"] = true
+			apierr.WriteJSON(w, fallback)
+		}
+	}
 	s.board.discoverMu.Lock()
 	flight := s.board.discovery
+	if fresh && flight != nil {
+		// An earlier poll may already have read the host before the mutation.
+		// Drain it before starting (or sharing) a read admitted after this request.
+		s.board.discoverMu.Unlock()
+		select {
+		case <-flight.done:
+		case <-waitCtx.Done():
+			writeStale()
+			return
+		}
+		s.board.discoverMu.Lock()
+		flight = s.board.discovery
+	}
 	if flight == nil {
 		flight = &workspaceDiscovery{done: make(chan struct{})}
 		s.board.discovery = flight
@@ -497,11 +530,23 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	s.board.discoverMu.Unlock()
 	var response map[string]any
-	if len(cached) == 0 {
+	if fresh || len(cached) == 0 {
 		select {
 		case <-flight.done:
 			response, err = flight.response, flight.err
-		case <-r.Context().Done():
+			if fresh {
+				if err != nil || response == nil {
+					writeStale()
+					return
+				}
+				response = maps.Clone(response)
+				failures, _ := response["errors"].([]workspaceDiscoveryError)
+				response["stale"] = len(failures) != 0
+			}
+		case <-waitCtx.Done():
+			if fresh {
+				writeStale()
+			}
 			return
 		}
 	} else {

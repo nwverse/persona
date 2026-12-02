@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CATALOG_POLL_MS, WorkspaceCatalog, workspaceCatalogOwner, workspaceKey, workspaceTarget, type HostWorkspace } from "./workspace-catalog";
+import { CATALOG_POLL_MS, WorkspaceCatalog, refreshWorkspaceCatalog, workspaceCatalogOwner, workspaceKey, workspaceTarget, type HostWorkspace } from "./workspace-catalog";
 import { credentialOwner, setToken } from "./api";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "./manager-choice";
 
@@ -159,4 +159,26 @@ describe("independent workspace catalog", () => {
     await catalog.refresh();
     expect(catalog.snapshot().workspaces.map((w) => w.id).sort()).toEqual(["other-project", "root-a"]);
   });
+});
+
+it("uses bounded fresh discovery after an acknowledged change and retains stale fallback state", async () => {
+  let stale = true;
+  const request = transport(async () => ({ workspaces: [row(stale ? "Before" : "Created")], stale }));
+  const catalog = new WorkspaceCatalog(scope, request, () => scope);
+  await catalog.refresh(true);
+  expect(request).toHaveBeenLastCalledWith("/workspaces", expect.objectContaining({ query: { fresh: "1" } }));
+  expect(catalog.snapshot().stale).toBe(true);
+  stale = false;
+  await catalog.refresh(true);
+  expect(catalog.snapshot().stale).toBe(false);
+  expect(catalog.snapshot().workspaces[0].title).toBe("Created");
+  await catalog.refresh();
+  expect(request).toHaveBeenLastCalledWith("/workspaces", expect.not.objectContaining({ query: expect.anything() }));
+});
+
+it("requests fresh inventory through the post-mutation refresh entry", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const refresh = vi.spyOn(WorkspaceCatalog.prototype, "refresh").mockResolvedValue();
+  await refreshWorkspaceCatalog();
+  expect(refresh).toHaveBeenCalledWith(true);
 });

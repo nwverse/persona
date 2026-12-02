@@ -176,3 +176,16 @@ describe("workspace board polling", () => {
     expect(notified()).toBe(1); expect(model.snapshot().error).toBe(""); expect(model.snapshot().board).toEqual(initial());
   });
 });
+
+
+it("keeps polling cached but makes a manual refresh expose newly created workspaces", async () => {
+  const created = { id: "new", machine_id: "computer", source: "herdr", source_id: "new", title: "Created", cwd: "/projects/new" };
+  const request = vi.fn(async (path: string, init?: { query?: Record<string, string> }) => path === "/workspaces"
+    ? { workspaces: init?.query?.fresh === "1" ? [created] : [], stale: false } : initial());
+  const model = new BoardModel(request as never);
+  await model.refresh();
+  expect(model.snapshot().discovery.workspaces).toEqual([]);
+  await model.refresh(true);
+  expect(request).toHaveBeenLastCalledWith("/workspaces", { query: { fresh: "1" } });
+  expect(model.snapshot().discovery.workspaces).toEqual([created]);
+});
